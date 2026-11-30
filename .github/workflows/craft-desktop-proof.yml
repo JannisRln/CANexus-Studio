@@ -50,6 +50,7 @@ jobs:
           dpkg-deb --info "$package"
           dpkg-deb -x "$package" installed
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
+          xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/dock_proof --smoke
       - name: Smoke-test native Wayland under Weston
         if: runner.os == 'Linux'
         run: |
@@ -69,6 +70,7 @@ jobs:
           done
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
           timeout 20 installed/usr/bin/canexus-studio --smoke
+          timeout 20 target/release/examples/dock_proof --smoke
       - name: Capture the Linux application window
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         run: |
