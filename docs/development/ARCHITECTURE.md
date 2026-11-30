@@ -17,7 +17,7 @@ The Rust workspace contains:
 | Crate | Actual current role |
 |---|---|
 | `crates/canexus-core` | Headless typed CAN/CAN-FD models, timestamp/source/event primitives, deterministic virtual CAN, bounded generic batch ingress and bounded source-local RAM Trace history/query |
-| `crates/canexus-cli` | Minimal headless bootstrap binary, not yet a capture/analysis command interface |
+| `crates/canexus-cli` | Headless `virtual-trace` command runs virtual capture through bounded RAM Trace and reports accepted, received and retained frames plus loss counters. Other capture and analysis command paths remain open. [CLI guide](../../crates/canexus-cli/README.md) |
 | `crates/canexus-gui` | Slint + pbSlintDock single-window feasibility host and comparison baseline through cutover; the isolated egui/Craft preview remains separate and is not production GUI integration |
 
 The current source code does not include a physical HAL, production recorder, protocol engines, central measurement engine, general application service facade or stable external plugin ABI. Successful Rust CI must not be confused with interactive GUI/hardware validation.
