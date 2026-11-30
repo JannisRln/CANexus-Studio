@@ -35,6 +35,14 @@ Appropriate tests, documented errors/limitations, relevant platform builds where
 
 Run project-state validation on Windows and Linux now. Rust fmt, Clippy, build and test are conditional on Cargo.toml until the workspace is created. Native GUI and hardware verification need separate evidence.
 
+To render the current open-task dependency graph as Mermaid while validating project state, run:
+
+```sh
+python scripts/check_project_state.py --dependency-graph
+```
+
+Each arrow points from a task to one of its prerequisites.
+
 ## Rust formatting pre-commit hook
 
 Git does not activate version-controlled hooks automatically. After cloning, enable this repository's hook once per clone from the repository root:

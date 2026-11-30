@@ -21,6 +21,8 @@ jobs:
           python-version: '3.12'
       - name: Validate project state
         run: python scripts/check_project_state.py
+      - name: Test project-state dependency graph
+        run: python -m unittest discover -s tests -p 'test_project_state_graph.py' -v
       - name: Test Rust pre-commit hook
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -p 'test_git_hooks.py' -v
