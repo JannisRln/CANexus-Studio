@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Exercise the Linux desktop through Xvfb, AT-SPI, and actual X11 key input.
+
+Run with the system Python and pass a built canexus-studio binary:
+    /usr/bin/python3 packaging/test_x11_workflow.py target/debug/canexus-studio
+
+Requires PyGObject and the Atspi typelib (python3-gi and gir1.2-atspi-2.0 on
+Debian/Ubuntu), D-Bus and AT-SPI services, Xvfb, xauth, and xdotool.
+Each launch runs in a private display and D-Bus session.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory, TemporaryFile
+
+
+def walk(node):
+    yield node
+    for i in range(node.get_child_count()):
+        child = node.get_child_at_index(i)
+        if child is not None:
+            yield from walk(child)
+
+
+def poll(check, label):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            nodes = [(node.get_role_name(), node.get_name() or "", node)
+                     for node in walk(Atspi.get_desktop(0))]
+            result = check(nodes)
+            if result is not None:
+                return result
+        except GLib.Error:
+            pass
+        time.sleep(0.08)
+    raise AssertionError(label)
+
+
+def find(name, role):
+    return poll(lambda nodes: next((node for r, n, node in nodes if (r, n) == (role, name)), None),
+                f"{role} {name!r} missing")
+
+
+def click(name, role="button"):
+    assert find(name, role).do_action(0), f"cannot click {name}"
+
+
+def accepted(nodes):
+    for r, n, _ in nodes:
+        m = re.match(r"Accepted (\d+)", n)
+        if m:
+            return int(m.group(1))
+
+
+def fixed_rows(nodes):
+    names = [(r, n) for r, n, _ in nodes]
+    headings = [
+        index for index, (role, name) in enumerate(names)
+        if role == "button" and name in ("Data", "Data ↑", "Data ↓")
+    ]
+    if not headings:
+        return []
+    start = headings[0] + 1
+    stop = next(
+        (index for index, item in enumerate(names) if item == ("page tab", "Inspector")),
+        len(names),
+    )
+    rows = names[start:stop]
+    # A Fixed row exposes sequence, time, channel, ID, format and count in order.
+    return [
+        (rows[index + 3][1], rows[index + 4][1], rows[index + 5][1])
+        for index, (role, name) in enumerate(rows[:-5])
+        if role == "toggle button" and name.isdigit()
+    ]
+
+
+def enter(label, value):
+    assert find(label, "entry").grab_focus(), f"cannot focus {label}"
+    subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
+    subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+
+
+def ids(expected):
+    poll(lambda nodes: True if {i for i, _, _ in fixed_rows(nodes)} == expected else None,
+         f"fixed identities should be {expected}")
+
+
+def verify_workflow():
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
+    click("Fixed", "toggle button")
+    find("One row per message · counts within retained history", "label")
+    poll(lambda nodes: True if {i for i, _, _ in fixed_rows(nodes)} == {"123", "1ABCDE", "456", "0"} else None,
+         "unexpected fixed identity grouping")
+    click("Freeze view")
+    find("Resume view", "button")
+    paused_count, paused_rows = poll(lambda nodes: (accepted(nodes), fixed_rows(nodes)), "missing frozen rows")
+    time.sleep(0.55)
+    count, rows = poll(lambda nodes: (accepted(nodes), fixed_rows(nodes)), "missing frozen rows")
+    assert rows == paused_rows, (rows, paused_rows)
+    assert count > paused_count, (count, paused_count)
+    find("Capturing", "label")
+    click("Resume view")
+    click("Stop")
+    find("Stopped", "label")
+    click("FD", "toggle button")
+    poll(lambda nodes: True if [(i, fmt) for i, fmt, _ in fixed_rows(nodes)] == [("1ABCDE", "FD")] else None,
+         "FD format filter should leave only 1ABCDE")
+    click("All", "toggle button")
+    enter("CAN ID", "123")
+    poll(lambda nodes: True if [(i, fmt) for i, fmt, _ in fixed_rows(nodes)] == [("123", "Classic")] else None,
+         "CAN ID filter should leave 123 Classic")
+    click("Chronological", "toggle button")
+    find("Sequence ↑", "button")
+    find("Clear filters", "button")
+    click("Fixed", "toggle button")
+    ids({"123"})
+    click("Clear filters")
+    ids({"123", "1ABCDE", "456", "0"})
+    enter("Channel filter", "2")
+    ids({"1ABCDE", "0"})
+    click("Clear filters")
+    enter("Sequence filter", "1")
+    ids({"1ABCDE"})
+    click("Clear filters")
+    enter("CAN ID", "100..1FF")
+    ids({"123"})
+    click("Clear filters")
+
+    ids({"123", "1ABCDE", "456", "0"})
+    tracked_rows = poll(lambda nodes: fixed_rows(nodes) or None, "no fixed rows")
+    selected_count = min(int(count) for _, _, count in tracked_rows)
+    counted_ids = {identifier for identifier, _, count in tracked_rows if int(count) == selected_count}
+    enter("Count filter", str(selected_count))
+    ids(counted_ids)
+    find(f"Matching rows: {len(counted_ids)}", "label")
+    click("Clear filters")
+    enter("Cycle (ms) filter", "299..301")
+    ids({"123", "1ABCDE", "456", "0"})
+    enter("Cycle (ms) filter", "301")
+    find("Matching rows: 0", "label")
+    click("Clear filters")
+    enter("Data filter", "12 34")
+    ids({"123"})
+    find("Matching rows: 1", "label")
+    enter("Data filter", "A5A5")
+    ids({"1ABCDE"})
+    click("Clear filters")
+    for header in ("Count", "Cycle (ms)", "Data"):
+        click(header)
+        find(f"{header} ↑", "button")
+        click(f"{header} ↑")
+        find(f"{header} ↓", "button")
+
+    click("Chronological", "toggle button")
+    enter("Time (ms) filter", "0..0")
+    find("0", "toggle button")
+    visible = poll(lambda nodes: [n for r, n, _ in nodes if r == "toggle button" and n.isdigit()],
+                   "no chronological rows")
+    assert visible == ["0"], visible
+
+    click("Hide Inspector")
+    find("Show Inspector", "button")
+    click("Save layout")
+    path = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
+    find("Layout saved", "label")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["root"]["panels"] == ["trace"], saved
+
+    click("Reset panels")
+    find("Trace", "page tab")
+    find("Inspector", "page tab")
+    click("Restore layout")
+    find("Trace", "page tab")
+    find("Show Inspector", "button")
+    click("Show Inspector")
+    find("Inspector", "page tab")
+    click("Hide Trace")
+    find("Show Trace", "button")
+    click("Show Trace")
+    find("Trace", "page tab")
+    click("Restore layout")
+    find("Show Inspector", "button")
+    print("Passed capture, Trace filters and sorting, and layout save/reset/restore")
+
+
+def verify_restart():
+    find("Trace", "page tab")
+    find("Show Inspector", "button")
+    click("Show Inspector")
+    find("Inspector", "page tab")
+    print("Passed layout loading across process restarts")
+
+
+def verify_corruption():
+    find("Trace", "page tab")
+    find("Inspector", "page tab")
+    poll(
+        lambda nodes: True if any(
+            role == "label" and name.startswith("Unable to load saved layout:")
+            for role, name, _ in nodes
+        ) else None,
+        "expected startup corruption notice",
+    )
+    click("Start")
+    find("Capturing", "label")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed corrupt-layout fallback, diagnostic and continued capture")
+
+
+def run_on_display(binary, phase):
+    global Atspi, GLib
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+         "--object-path", "/org/a11y/bus", "--method",
+         "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
+        check=True, timeout=10, stdout=subprocess.DEVNULL,
+    )
+    with TemporaryFile(mode="w+b") as output:
+        app = subprocess.Popen([binary], stdout=output, stderr=subprocess.STDOUT)
+        try:
+            windows = subprocess.check_output(
+                ["xdotool", "search", "--sync", "--onlyvisible", "--all",
+                 "--pid", str(app.pid), "--name", "^CANexus Studio$"],
+                timeout=15, text=True,
+            ).splitlines()
+            if len(windows) != 1:
+                raise AssertionError(f"expected one application window, got {windows}")
+            subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
+            Atspi.init()
+            {"workflow": verify_workflow, "restart": verify_restart,
+             "corruption": verify_corruption}[phase]()
+        except Exception:
+            output.seek(0)
+            print(output.read().decode(errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            if app.poll() is None:
+                app.terminate()
+                try:
+                    app.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait(timeout=3)
+
+
+def run_isolated(binary, phase, state_path):
+    environment = dict(os.environ)
+    for name in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS"):
+        environment.pop(name, None)
+    environment.update(
+        XDG_STATE_HOME=str(state_path),
+        XDG_SESSION_TYPE="x11",
+        LIBGL_ALWAYS_SOFTWARE="1",
+        WINIT_X11_SCALE_FACTOR="1",
+    )
+    subprocess.run(
+        ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--",
+         sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase],
+        check=True, timeout=60, env=environment,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--phase", choices=("workflow", "restart", "corruption"),
+                        help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if args.phase:
+        run_on_display(binary, args.phase)
+        return
+
+    with TemporaryDirectory(prefix="canexus-x11-test-") as directory:
+        state_path = Path(directory)
+        run_isolated(binary, "workflow", state_path)
+        run_isolated(binary, "restart", state_path)
+        corrupt_path = state_path / "corrupt" / "canexus-studio" / "workspace-layout.json"
+        corrupt_path.parent.mkdir(parents=True)
+        corrupt_path.write_text("{invalid JSON", encoding="utf-8")
+        run_isolated(binary, "corruption", state_path / "corrupt")
+
+
+if __name__ == "__main__":
+    main()

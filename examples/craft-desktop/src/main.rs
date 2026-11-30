@@ -1,6 +1,8 @@
 mod capture;
 mod native_renderer;
+mod trace_controls;
 mod trace_projection;
+mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -8,31 +10,24 @@ use canexus_core::{
 };
 use capture::{Capture, Snapshot, ROW_LIMIT};
 use craft_ui::{
-    docking::{DockArea, DockContent, DockStyle, Layout, Node},
+    docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
 };
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
     fmt::Write,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
+use trace_controls::{Column, TraceControls};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Panel {
     Trace,
     Inspector,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Column {
-    Sequence,
-    Time,
-    Channel,
-    Id,
-    Format,
 }
 
 const SEQUENCE_WIDTH: f32 = 112.0;
@@ -43,14 +38,14 @@ const COLUMNS: [(Column, &str, f32); 5] = [
     (Column::Id, "CAN ID", 100.0),
     (Column::Format, "Format", 85.0),
 ];
+const FIXED_COLUMNS: [(Column, &str, f32); 2] = [
+    (Column::Count, "Count", 72.0),
+    (Column::Cycle, "Cycle (ms)", 90.0),
+];
 
 struct Trace {
     mode: TraceMode,
-    id: String,
-    format: Option<CanFormat>,
-    sort: Column,
-    descending: bool,
-    follow: bool,
+    controls: TraceControls,
     selected: Option<Observed<CanFrame>>,
 }
 
@@ -58,11 +53,7 @@ impl Default for Trace {
     fn default() -> Self {
         Self {
             mode: TraceMode::Chronological,
-            id: String::new(),
-            format: None,
-            sort: Column::Sequence,
-            descending: false,
-            follow: true,
+            controls: TraceControls::default(),
             selected: None,
         }
     }
@@ -70,46 +61,38 @@ impl Default for Trace {
 
 impl Trace {
     fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
-        let id_filter = match self.id.trim() {
-            "" => None,
-            query => {
-                let value = query
-                    .strip_prefix("0x")
-                    .or_else(|| query.strip_prefix("0X"))
-                    .unwrap_or(query);
-                Some(
-                    u32::from_str_radix(value, 16)
-                        .ok()
-                        .filter(|id| *id <= 0x1fff_ffff)
-                        .ok_or("Enter a hexadecimal CAN ID from 0 to 1FFFFFFF.")?,
-                )
-            }
-        };
-        let matching = snapshot.rows.iter().filter(|event| {
-            id_filter.is_none_or(|id| event.value.id().raw() == id)
-                && self
-                    .format
-                    .is_none_or(|format| event.value.flags().format == format)
-        });
-        let mut rows = project_rows(matching, self.mode);
-        if self.mode == TraceMode::Fixed && self.sort == Column::Sequence {
-            if self.descending {
+        let controls = self.controls.get(self.mode);
+        let filters = controls.parse_filters()?;
+        let mut rows = project_rows(snapshot.rows.iter(), self.mode);
+        rows.retain(|row| filters.matches(row));
+        if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
+            if controls.descending {
                 rows.reverse();
             }
             return Ok(rows);
         }
-        rows.sort_unstable_by_key(|row| {
-            let event = row.event;
-            let key = match self.sort {
-                Column::Sequence => event.id.sequence,
-                Column::Time => event.timestamp.ticks,
-                Column::Channel => u64::from(event.channel.get()),
-                Column::Id => u64::from(event.value.id().raw()),
-                Column::Format => u64::from(event.value.flags().format == CanFormat::Fd),
-            };
-            (key, row.first_sequence)
-        });
-        if self.descending {
+        if controls.sort == Column::Data {
+            rows.sort_unstable_by(|a, b| {
+                (a.event.value.data(), a.first_sequence)
+                    .cmp(&(b.event.value.data(), b.first_sequence))
+            });
+        } else {
+            rows.sort_unstable_by_key(|row| {
+                let event = row.event;
+                let key = match controls.sort {
+                    Column::Sequence => Some(event.id.sequence),
+                    Column::Time => Some(event.timestamp.ticks),
+                    Column::Channel => Some(u64::from(event.channel.get())),
+                    Column::Id => Some(u64::from(event.value.id().raw())),
+                    Column::Format => Some(u64::from(event.value.flags().format == CanFormat::Fd)),
+                    Column::Count => Some(row.count),
+                    Column::Cycle => row.cycle_ticks,
+                    Column::Data => unreachable!("payloads are sorted as byte slices"),
+                };
+                (key, row.first_sequence)
+            });
+        }
+        if controls.descending {
             rows.reverse();
         }
         Ok(rows)
@@ -136,6 +119,10 @@ struct Panels<'a> {
 }
 
 impl DockContent<Panel> for Panels<'_> {
+    fn permissions(&self, panel: &Panel) -> Permissions {
+        panel_permissions(panel)
+    }
+
     fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
         match panel {
             Panel::Trace => self.trace(ui),
@@ -165,34 +152,77 @@ impl Panels<'_> {
                 ui.label("One row per message · counts within retained history");
             }
         });
-        ui.horizontal(|ui| {
-            let id_label = ui.label("CAN ID");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.trace.id)
-                    .hint_text("Hexadecimal")
-                    .desired_width(100.0),
-            )
-            .labelled_by(id_label.id);
-            ui.selectable_value(&mut self.trace.format, None, "All");
-            ui.selectable_value(&mut self.trace.format, Some(CanFormat::Classic), "Classic");
-            ui.selectable_value(&mut self.trace.format, Some(CanFormat::Fd), "FD");
+        let mode = self.trace.mode;
+        ui.push_id(mode == TraceMode::Fixed, |ui| self.trace_view(ui, mode));
+    }
+
+    fn trace_view(&mut self, ui: &mut egui::Ui, mode: TraceMode) {
+        let controls = self.trace.controls.get_mut(mode);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("View filters");
+            for (label, value, hint) in [
+                ("CAN ID", &mut controls.id, "Hex or min..max"),
+                (
+                    "Sequence filter",
+                    &mut controls.sequence,
+                    "Value or min..max",
+                ),
+                (
+                    "Time (ms) filter",
+                    &mut controls.time_ms,
+                    "Value or min..max",
+                ),
+                ("Channel filter", &mut controls.channel, "Value or min..max"),
+            ] {
+                trace_filter_field(ui, label, value, hint);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            trace_filter_field(ui, "Data filter", &mut controls.data, "Hex bytes");
+            if mode == TraceMode::Fixed {
+                trace_filter_field(ui, "Count filter", &mut controls.count, "Value or min..max");
+                trace_filter_field(
+                    ui,
+                    "Cycle (ms) filter",
+                    &mut controls.cycle_ms,
+                    "Value or min..max",
+                );
+            }
+            ui.label("Frame format");
+            ui.selectable_value(&mut controls.format, None, "All");
+            ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+            ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
             ui.add_enabled(
-                self.trace.mode == TraceMode::Chronological,
-                egui::Checkbox::new(&mut self.trace.follow, "Follow"),
+                mode == TraceMode::Chronological,
+                egui::Checkbox::new(&mut controls.follow, "Follow"),
             );
+            if ui.button("Clear filters").clicked() {
+                controls.clear_filters();
+            }
         });
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (column, label, width) in COLUMNS {
+                let controls = self.trace.controls.get_mut(mode);
+                let fixed_columns = if mode == TraceMode::Fixed {
+                    &FIXED_COLUMNS[..]
+                } else {
+                    &[]
+                };
+                for &(column, label, width) in
+                    COLUMNS
+                        .iter()
+                        .chain(fixed_columns)
+                        .chain(&[(Column::Data, "Data", 82.0)])
+                {
                     let label = if self.trace.mode == TraceMode::Fixed && column == Column::Sequence
                     {
                         "First retained".to_owned()
                     } else {
                         label.to_owned()
                     };
-                    let label = if self.trace.sort == column {
-                        format!("{label} {}", if self.trace.descending { "↓" } else { "↑" })
+                    let label = if controls.sort == column {
+                        format!("{label} {}", if controls.descending { "↓" } else { "↑" })
                     } else {
                         label
                     };
@@ -200,21 +230,10 @@ impl Panels<'_> {
                         .add_sized([width, 24.0], egui::Button::new(label))
                         .clicked()
                     {
-                        self.trace.descending = self.trace.sort == column && !self.trace.descending;
-                        self.trace.sort = column;
+                        controls.descending = controls.sort == column && !controls.descending;
+                        controls.sort = column;
                     }
                 }
-                if self.trace.mode == TraceMode::Fixed {
-                    ui.add_sized(
-                        [72.0, 24.0],
-                        egui::Label::new(egui::RichText::new("Count").strong()),
-                    );
-                    ui.add_sized(
-                        [90.0, 24.0],
-                        egui::Label::new(egui::RichText::new("Cycle (ms)").strong()),
-                    );
-                }
-                ui.strong("Data");
             });
             ui.separator();
             let rows = match self.trace.rows(self.snapshot) {
@@ -224,14 +243,16 @@ impl Panels<'_> {
                     return;
                 }
             };
+            ui.label(format!("Matching rows: {}", rows.len()));
             if rows.is_empty() {
                 ui.label("No frames match the current view.");
                 return;
             }
-            let follow = self.trace.mode == TraceMode::Chronological
-                && self.trace.follow
-                && self.trace.sort == Column::Sequence
-                && !self.trace.descending;
+            let controls = self.trace.controls.get(mode);
+            let follow = mode == TraceMode::Chronological
+                && controls.follow
+                && controls.sort == Column::Sequence
+                && !controls.descending;
             egui::ScrollArea::vertical()
                 .stick_to_bottom(follow)
                 .show_rows(ui, 25.0, rows.len(), |ui, visible| {
@@ -267,7 +288,10 @@ impl Panels<'_> {
                             );
                             ui.add_sized(
                                 [72.0, 25.0],
-                                egui::Label::new(format!("CAN {}", event.channel.get() + 1)),
+                                egui::Label::new(format!(
+                                    "CAN {}",
+                                    u64::from(event.channel.get()) + 1
+                                )),
                             );
                             ui.add_sized(
                                 [100.0, 25.0],
@@ -293,6 +317,16 @@ impl Panels<'_> {
                 });
         });
     }
+}
+
+fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    let label = ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(110.0),
+    )
+    .labelled_by(label.id);
 }
 
 fn format_name(format: CanFormat) -> &'static str {
@@ -325,7 +359,7 @@ fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
     ));
     ui.label(format!(
         "CAN {} · {:?} · {}",
-        event.channel.get() + 1,
+        u64::from(event.channel.get()) + 1,
         event.direction,
         format_name(event.value.flags().format)
     ));
@@ -351,6 +385,8 @@ fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
 
 struct App {
     layout: Layout<Panel>,
+    layout_path: Option<PathBuf>,
+    layout_message: Option<String>,
     trace: Trace,
     output: Arc<Mutex<Snapshot>>,
     frozen: Option<Snapshot>,
@@ -364,8 +400,23 @@ struct App {
 
 impl App {
     fn new(smoke: bool, preview_mode: Option<TraceMode>) -> Self {
+        let layout_path = if smoke || preview_mode.is_some() {
+            None
+        } else {
+            workspace_layout::default_path()
+        };
+        let (layout, layout_message) = match layout_path.as_deref().map(workspace_layout::load) {
+            Some(Ok(Some(layout))) => (layout, None),
+            Some(Err(error)) => (
+                default_layout(),
+                Some(format!("Unable to load saved layout: {error}")),
+            ),
+            _ => (default_layout(), None),
+        };
         let mut app = Self {
-            layout: default_layout(),
+            layout,
+            layout_path,
+            layout_message,
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
                 ..Trace::default()
@@ -383,6 +434,56 @@ impl App {
             app.start();
         }
         app
+    }
+
+    fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(path) = &self.layout_path {
+            if ui.button("Save layout").clicked() {
+                self.layout_message = Some(match workspace_layout::save(path, &self.layout) {
+                    Ok(()) => "Layout saved".into(),
+                    Err(error) => format!("Unable to save layout: {error}"),
+                });
+            }
+            if ui.button("Restore layout").clicked() {
+                self.layout_message = Some(match workspace_layout::load(path) {
+                    Ok(Some(layout)) => {
+                        self.layout = layout;
+                        "Layout restored".into()
+                    }
+                    Ok(None) => "No saved layout".into(),
+                    Err(error) => format!("Unable to restore layout: {error}"),
+                });
+            }
+        }
+        if ui.button("Reset panels").clicked() {
+            self.layout = default_layout();
+            self.layout_message = None;
+        }
+        for (panel, hide, show) in [
+            (Panel::Trace, "Hide Trace", "Show Trace"),
+            (Panel::Inspector, "Hide Inspector", "Show Inspector"),
+        ] {
+            let open = self.layout.contains(&panel);
+            if ui.button(if open { hide } else { show }).clicked() {
+                let action = if open {
+                    Action::Close { panel }
+                } else {
+                    Action::Open {
+                        panel,
+                        anchor: self.layout.panels().first().map(|panel| **panel),
+                    }
+                };
+                if let Err(error) = self
+                    .layout
+                    .apply_with_permissions(action, panel_permissions)
+                {
+                    self.layout_message = Some(format!("Unable to change panels: {error:?}"));
+                }
+            }
+        }
+        if let Some(message) = &self.layout_message {
+            ui.label(message);
+        }
     }
 
     fn start(&mut self) {
@@ -444,15 +545,13 @@ impl eframe::App for App {
             {
                 self.frozen = self.frozen.is_none().then(|| snapshot.clone());
             }
-            if ui.button("Reset panels").clicked() {
-                self.layout = default_layout();
-            }
             let mut theme = ui.options(|options| options.theme_preference);
             ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
             ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
             ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
             ui.ctx().set_theme(theme);
         });
+        ui.horizontal_wrapped(|ui| self.layout_controls(ui));
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
@@ -484,7 +583,7 @@ impl eframe::App for App {
                 },
             )
             .actions;
-        if let Err(error) = self.layout.apply_all(actions, |_| Default::default()) {
+        if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
         }
         if self.capture.is_some() {
@@ -519,6 +618,13 @@ impl eframe::App for App {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+}
+
+fn panel_permissions(_: &Panel) -> Permissions {
+    Permissions {
+        floatable: false,
+        ..Permissions::default()
     }
 }
 
@@ -616,10 +722,8 @@ mod tests {
     #[test]
     fn trace_filters_and_sorts_captured_rows() {
         let snapshot = captured_fixture();
-        let mut trace = Trace {
-            id: "0X1ABCDE".into(),
-            ..Trace::default()
-        };
+        let mut trace = Trace::default();
+        trace.controls.get_mut(trace.mode).id = "0X1ABCDE".into();
         assert_eq!(
             trace.rows(&snapshot).unwrap()[0].event.id,
             RawEventId {
@@ -627,12 +731,13 @@ mod tests {
                 sequence: 1
             }
         );
-        trace.id = "bogus".into();
+        trace.controls.get_mut(trace.mode).id = "bogus".into();
         assert!(trace.rows(&snapshot).is_err());
-        trace.id.clear();
-        trace.sort = Column::Id;
-        trace.descending = true;
-        trace.format = Some(CanFormat::Classic);
+        let controls = trace.controls.get_mut(trace.mode);
+        controls.id.clear();
+        controls.sort = Column::Id;
+        controls.descending = true;
+        controls.format = Some(CanFormat::Classic);
         assert_eq!(
             trace
                 .rows(&snapshot)
@@ -650,10 +755,10 @@ mod tests {
         let selected = snapshot.rows[0];
         let mut trace = Trace {
             mode: TraceMode::Fixed,
-            sort: Column::Format,
             selected: Some(selected),
             ..Trace::default()
         };
+        trace.controls.get_mut(trace.mode).sort = Column::Format;
         let before: Vec<_> = trace
             .rows(&snapshot)
             .unwrap()
@@ -676,5 +781,34 @@ mod tests {
         assert_eq!(trace.inspected_frame(&updated), Some(&overwrite));
         trace.mode = TraceMode::Chronological;
         assert_eq!(trace.inspected_frame(&updated), Some(&selected));
+    }
+
+    #[test]
+    fn trace_sorts_payload_bytes_and_fixed_aggregates() {
+        let fixture = captured_fixture();
+        let mut trace = Trace::default();
+        trace.controls.get_mut(trace.mode).sort = Column::Data;
+        assert!(trace
+            .rows(&fixture)
+            .unwrap()
+            .windows(2)
+            .all(|pair| { pair[0].event.value.data() <= pair[1].event.value.data() }));
+
+        let mut repeat = fixture.rows[0];
+        repeat.id.sequence = 4;
+        repeat.timestamp.ticks += 30;
+        let snapshot = Snapshot {
+            rows: fixture.rows.iter().copied().chain([repeat]).collect(),
+            ..fixture
+        };
+        trace.mode = TraceMode::Fixed;
+        let controls = trace.controls.get_mut(trace.mode);
+        controls.sort = Column::Count;
+        controls.descending = true;
+        assert_eq!(trace.rows(&snapshot).unwrap()[0].count, 2);
+        trace.controls.get_mut(trace.mode).sort = Column::Cycle;
+        let rows = trace.rows(&snapshot).unwrap();
+        assert_eq!(rows[0].cycle_ticks, Some(30));
+        assert!(rows[1..].iter().all(|row| row.cycle_ticks.is_none()));
     }
 }
