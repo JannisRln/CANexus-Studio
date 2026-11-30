@@ -226,6 +226,33 @@ fn page_size_bounds_and_stale_cursors_are_explicit() {
 }
 
 #[test]
+fn page_capacity_is_limited_to_retained_rows() {
+    let mut history = TraceHistory::new(SourceId::new(7), limits(8, 4, 8));
+    let empty = history
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: 8,
+            },
+            |_| true,
+        )
+        .unwrap();
+    assert!(empty.rows.is_empty());
+
+    history.append(batch_of([can_event(0)])).unwrap();
+    let page = history
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: 8,
+            },
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(sequences(&page.rows), [0]);
+}
+
+#[test]
 fn can_filter_preserves_format_mask_direction_and_capture_sequence_order() {
     let mut observations = Vec::new();
     for seq in 0..6 {
