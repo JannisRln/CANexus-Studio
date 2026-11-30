@@ -35,8 +35,9 @@ enum Column {
     Format,
 }
 
+const SEQUENCE_WIDTH: f32 = 112.0;
 const COLUMNS: [(Column, &str, f32); 5] = [
-    (Column::Sequence, "Sequence", 80.0),
+    (Column::Sequence, "Sequence", SEQUENCE_WIDTH),
     (Column::Time, "Time (ms)", 90.0),
     (Column::Channel, "Channel", 72.0),
     (Column::Id, "CAN ID", 100.0),
@@ -106,12 +107,26 @@ impl Trace {
                 Column::Id => u64::from(event.value.id().raw()),
                 Column::Format => u64::from(event.value.flags().format == CanFormat::Fd),
             };
-            (key, event.id.sequence)
+            (key, row.first_sequence)
         });
         if self.descending {
             rows.reverse();
         }
         Ok(rows)
+    }
+
+    fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
+        let selected = self.selected.as_ref()?;
+        if self.mode == TraceMode::Fixed {
+            snapshot
+                .rows
+                .iter()
+                .rev()
+                .find(|event| same_identity(event, selected))
+                .or(Some(selected))
+        } else {
+            Some(selected)
+        }
     }
 }
 
@@ -124,7 +139,7 @@ impl DockContent<Panel> for Panels<'_> {
     fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
         match panel {
             Panel::Trace => self.trace(ui),
-            Panel::Inspector => inspector(ui, self.trace.selected.as_ref()),
+            Panel::Inspector => inspector(ui, self.trace.inspected_frame(self.snapshot)),
         }
     }
 
@@ -151,12 +166,13 @@ impl Panels<'_> {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("CAN ID");
+            let id_label = ui.label("CAN ID");
             ui.add(
                 egui::TextEdit::singleline(&mut self.trace.id)
                     .hint_text("Hexadecimal")
                     .desired_width(100.0),
-            );
+            )
+            .labelled_by(id_label.id);
             ui.selectable_value(&mut self.trace.format, None, "All");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Classic), "Classic");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Fd), "FD");
@@ -171,7 +187,7 @@ impl Panels<'_> {
                 for (column, label, width) in COLUMNS {
                     let label = if self.trace.mode == TraceMode::Fixed && column == Column::Sequence
                     {
-                        "First seen".to_owned()
+                        "First retained".to_owned()
                     } else {
                         label.to_owned()
                     };
@@ -212,15 +228,6 @@ impl Panels<'_> {
                 ui.label("No frames match the current view.");
                 return;
             }
-            if self.trace.mode == TraceMode::Fixed {
-                if let Some(latest) =
-                    self.trace.selected.as_ref().and_then(|selected| {
-                        rows.iter().find(|row| same_identity(row.event, selected))
-                    })
-                {
-                    self.trace.selected = Some(*latest.event);
-                }
-            }
             let follow = self.trace.mode == TraceMode::Chronological
                 && self.trace.follow
                 && self.trace.sort == Column::Sequence
@@ -231,15 +238,17 @@ impl Panels<'_> {
                     for row in &rows[visible] {
                         let event = row.event;
                         ui.horizontal(|ui| {
-                            let selected = self
-                                .trace
-                                .selected
-                                .as_ref()
-                                .is_some_and(|row| row.id == event.id);
+                            let selected = self.trace.selected.as_ref().is_some_and(|row| {
+                                if self.trace.mode == TraceMode::Fixed {
+                                    same_identity(row, event)
+                                } else {
+                                    row.id == event.id
+                                }
+                            });
                             let sequence = row.first_sequence;
                             if ui
                                 .add_sized(
-                                    [80.0, 25.0],
+                                    [SEQUENCE_WIDTH, 25.0],
                                     egui::Button::selectable(
                                         selected,
                                         egui::RichText::new(sequence.to_string()).monospace(),
@@ -438,7 +447,11 @@ impl eframe::App for App {
             if ui.button("Reset panels").clicked() {
                 self.layout = default_layout();
             }
-            egui::widgets::global_theme_preference_buttons(ui);
+            let mut theme = ui.options(|options| options.theme_preference);
+            ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
+            ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
+            ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
+            ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
@@ -582,8 +595,7 @@ mod tests {
         SourceId,
     };
 
-    #[test]
-    fn trace_filters_and_sorts_captured_rows() {
+    fn captured_fixture() -> Snapshot {
         let fixture = fixtures::mixed_classic_fd();
         let mut adapter = VirtualCanAdapter::new(
             SourceId::new(1),
@@ -595,10 +607,15 @@ mod tests {
         adapter.start().unwrap();
         adapter.advance_to(25).unwrap();
         let rows = std::iter::from_fn(|| adapter.next_due().unwrap()).collect();
-        let snapshot = Snapshot {
+        Snapshot {
             rows,
             ..Snapshot::default()
-        };
+        }
+    }
+
+    #[test]
+    fn trace_filters_and_sorts_captured_rows() {
+        let snapshot = captured_fixture();
         let mut trace = Trace {
             id: "0X1ABCDE".into(),
             ..Trace::default()
@@ -625,5 +642,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 0, 3]
         );
+    }
+
+    #[test]
+    fn fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace() {
+        let snapshot = captured_fixture();
+        let selected = snapshot.rows[0];
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            sort: Column::Format,
+            selected: Some(selected),
+            ..Trace::default()
+        };
+        let before: Vec<_> = trace
+            .rows(&snapshot)
+            .unwrap()
+            .iter()
+            .map(|row| row.first_sequence)
+            .collect();
+        let mut overwrite = selected;
+        overwrite.id.sequence = 4;
+        let updated = Snapshot {
+            rows: snapshot.rows.iter().copied().chain([overwrite]).collect(),
+            ..snapshot
+        };
+        let after: Vec<_> = trace
+            .rows(&updated)
+            .unwrap()
+            .iter()
+            .map(|row| row.first_sequence)
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(trace.inspected_frame(&updated), Some(&overwrite));
+        trace.mode = TraceMode::Chronological;
+        assert_eq!(trace.inspected_frame(&updated), Some(&selected));
     }
 }
