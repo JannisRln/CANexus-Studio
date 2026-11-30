@@ -55,6 +55,13 @@ jobs:
           readelf -d installed/usr/bin/canexus-studio > dist/installed-imports.txt
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/dock_proof --smoke
+      - name: Exercise the installed Linux app through X11 AT-SPI
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus libglib2.0-bin python3-pyatspi
+          PATH="/usr/bin:$PATH" xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 \
+            timeout 60 bash packaging/run_atspi_x11.sh installed/usr/bin/canexus-studio
       - name: Smoke-test native Wayland under Weston
         if: runner.os == 'Linux'
         run: |
@@ -135,6 +142,13 @@ jobs:
           }
           Get-Content $stdout, $stderr
           if ($smoke.ExitCode -ne 0) { throw "Installed application exited with code $($smoke.ExitCode)" }
+      - name: Exercise the installed Windows app through UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: powershell
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
+          & ./packaging/test_windows_accessibility.ps1 (Join-Path $destination "canexus-studio.exe")
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
