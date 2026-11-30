@@ -106,6 +106,7 @@ function Wait-ForWindowElement {
         [string] $Name,
         [Parameter()]
         [System.Windows.Automation.ControlType] $ControlType,
+        [switch] $Absent,
         [Parameter(Mandatory = $true)]
         [int] $TimeoutSeconds
     )
@@ -118,13 +119,17 @@ function Wait-ForWindowElement {
         else {
             $element = Find-WindowElement -Window $Window -Name $Name
         }
-        if ($null -ne $element) {
+        if ($Absent -and $null -eq $element) {
+            return
+        }
+        if (!$Absent -and $null -ne $element) {
             return $element
         }
         Start-Sleep -Milliseconds 100
     }
 
-    throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in the CANexus Studio window."
+    $expected = if ($Absent) { 'to disappear from' } else { 'to appear in' }
+    throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' $expected the CANexus Studio window."
 }
 
 function Invoke-WindowElement {
@@ -176,10 +181,19 @@ try {
     Invoke-WindowElement -Element $start -Name 'Start'
     [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
 
-    foreach ($modeName in @('Fixed', 'Chronological')) {
-        $mode = Wait-ForWindowElement -Window $window -Name $modeName -TimeoutSeconds $TimeoutSeconds
-        Invoke-WindowElement -Element $mode -Name $modeName
-    }
+    $fdRow = Wait-ForWindowElement -Window $window -Name '1' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $fdRow -Name 'Sequence 1'
+    $fdDetails = 'DLC 15 {0} 64 payload bytes' -f [char] 0x00b7
+    [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
+
+    $fixed = Wait-ForWindowElement -Window $window -Name 'Fixed' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $fixed -Name 'Fixed'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
+
+    $chronological = Wait-ForWindowElement -Window $window -Name 'Chronological' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $chronological -Name 'Chronological'
+    Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -Absent -TimeoutSeconds $TimeoutSeconds
 
     $stop = Wait-ForWindowElement -Window $window -Name 'Stop' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
@@ -187,7 +201,7 @@ try {
     Invoke-WindowElement -Element $stop -Name 'Stop'
     [void] (Wait-ForWindowElement -Window $window -Name 'Stopped' -TimeoutSeconds $TimeoutSeconds)
 
-    Write-Output 'Windows UI Automation passed: CAN ID, theme labels, virtual capture, Fixed and Chronological views, and Stop.'
+    Write-Output 'Windows UI Automation passed: CAN ID, theme labels, virtual capture, FD Inspector, both Trace views, and Stop.'
 }
 finally {
     if ($null -ne $application) {
