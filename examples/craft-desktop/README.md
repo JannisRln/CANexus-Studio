@@ -2,6 +2,10 @@
 
 This desktop preview captures virtual Classic CAN and CAN FD in RAM. Start a session with **Start**, stop and drain it with **Stop**, and select a sequence in **Trace** to inspect its full payload. Sort with the column headings, filter by hexadecimal CAN ID or frame format, and toggle **Follow** to browse older rows. **Freeze view** holds the visible history while capture continues. The latest 512 rows are retained, and the status shows accepted frames, RAM admission rejections, receiver loss and history eviction separately.
 
+Use **Chronological** to see individual frames, or **Fixed** to keep one row per message identity. Fixed updates the payload while keeping the selected message in the Inspector. Counts and cycle times describe the retained history.
+
+For a visual review, open **Virtual desktop app** under the pull request's checks, then download **CANexus-Studio-desktop-screenshot** under the run's artifacts. It contains PNGs of both modes captured from the native Ubuntu app with virtual CAN data.
+
 ## Install
 
 Download the appropriate artifact from a successful **Virtual desktop app** run in GitHub Actions. Extract its ZIP.
