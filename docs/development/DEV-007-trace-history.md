@@ -52,3 +52,5 @@ On successful CI, merge and verify new `main`, update `BACKLOG.md` / `STATUS.md`
 ## Page allocation follow-up
 
 For `REQ-TRACE-045/047`, `TraceHistory::page_with` reserves at most the number of retained events, capped by the requested page limit. The `page_capacity_is_limited_to_retained_rows` regression checks empty and one-row histories with a larger permitted request. It passed on Linux with Rust 1.100.0. The caller's page limit and existing cursor rules still govern returned rows.
+
+For `REQ-TRACE-047` and `REQ-ARCH-016`, a page cursor now identifies its originating in-memory history as well as its version. The `page_cursors_are_scoped_to_their_history_instance` regression exercises two histories with the same source and version and checks that the original history can still resume. Core Clippy and all 12 Trace history tests passed on Linux with Rust 1.100.0. Asynchronous view-query cancellation remains open.
