@@ -132,6 +132,114 @@ function Wait-ForWindowElement {
     throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' $expected the CANexus Studio window."
 }
 
+function Get-RawWindowDescendants {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window
+    )
+
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $pending = New-Object System.Collections.ArrayList
+    $elements = New-Object System.Collections.ArrayList
+    [void] $pending.Add($Window)
+
+    while ($pending.Count -gt 0 -and $elements.Count -lt 1500) {
+        $last = $pending.Count - 1
+        $parent = $pending[$last]
+        $pending.RemoveAt($last)
+
+        try {
+            $child = $walker.GetFirstChild($parent)
+            while ($null -ne $child -and $elements.Count -lt 1500) {
+                [void] $elements.Add($child)
+                [void] $pending.Add($child)
+                $child = $walker.GetNextSibling($child)
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            continue
+        }
+    }
+
+    return $elements
+}
+
+function Find-CanIdInput {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window
+    )
+
+    foreach ($element in (Get-RawWindowDescendants -Window $Window)) {
+        try {
+            $current = $element.Current
+            if ($current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) {
+                continue
+            }
+            if ($current.Name -ceq 'CAN ID') {
+                return $element
+            }
+
+            $label = $current.LabeledBy
+            if ($null -ne $label -and $label.Current.Name -ceq 'CAN ID') {
+                return $element
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            continue
+        }
+    }
+
+    return $null
+}
+
+function Format-WindowAccessibilitySummary {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window
+    )
+
+    $summary = New-Object System.Collections.Generic.List[string]
+    foreach ($element in (Get-RawWindowDescendants -Window $Window)) {
+        if ($summary.Count -ge 200) {
+            break
+        }
+        try {
+            $current = $element.Current
+            $summary.Add(('{0} | {1}' -f $current.ControlType.ProgrammaticName, $current.Name))
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            $summary.Add('<unavailable element>')
+        }
+    }
+
+    if ($summary.Count -eq 0) {
+        return '<no raw descendants exposed>'
+    }
+    return ($summary -join [Environment]::NewLine)
+}
+
+function Wait-ForCanIdInput {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window,
+        [Parameter(Mandatory = $true)]
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $element = Find-CanIdInput -Window $Window
+        if ($null -ne $element) {
+            return $element
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $summary = Format-WindowAccessibilitySummary -Window $Window
+    throw "Timed out after $TimeoutSeconds seconds looking for an Edit named 'CAN ID' or an Edit whose exact LabeledBy name is 'CAN ID'. Raw descendants in the CANexus Studio window (ControlType | Name):`n$summary"
+}
+
 function Invoke-WindowElement {
     param(
         [Parameter(Mandatory = $true)]
@@ -164,9 +272,7 @@ try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
-    $canId = Wait-ForWindowElement -Window $window -Name 'CAN ID' `
-        -ControlType ([System.Windows.Automation.ControlType]::Edit) `
-        -TimeoutSeconds $TimeoutSeconds
+    $canId = Wait-ForCanIdInput -Window $window -TimeoutSeconds $TimeoutSeconds
     if (-not $canId.Current.IsEnabled) {
         throw "The CAN ID input is present but disabled."
     }
