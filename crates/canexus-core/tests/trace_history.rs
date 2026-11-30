@@ -238,6 +238,7 @@ fn page_capacity_is_limited_to_retained_rows() {
         )
         .unwrap();
     assert!(empty.rows.is_empty());
+    assert_eq!(empty.rows.capacity(), 0);
 
     history.append(batch_of([can_event(0)])).unwrap();
     let page = history
@@ -250,6 +251,7 @@ fn page_capacity_is_limited_to_retained_rows() {
         )
         .unwrap();
     assert_eq!(sequences(&page.rows), [0]);
+    assert!(page.rows.capacity() <= 1);
 }
 
 #[test]
