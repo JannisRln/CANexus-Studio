@@ -226,6 +226,50 @@ fn page_size_bounds_and_stale_cursors_are_explicit() {
 }
 
 #[test]
+fn page_cursors_are_scoped_to_their_history_instance() {
+    let source = SourceId::new(7);
+    let page_limits = limits(8, 4, 2);
+    let mut original = TraceHistory::new(source, page_limits);
+    original.append(batch_of((0..4).map(can_event))).unwrap();
+    let first = original
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: 2,
+            },
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(sequences(&first.rows), [0, 1]);
+    let cursor = first.next.unwrap();
+
+    let mut other = TraceHistory::new(source, page_limits);
+    other.append(batch_of((0..4).map(can_event))).unwrap();
+    assert_eq!(other.version(), original.version());
+    assert!(matches!(
+        other.page_with(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 2,
+            },
+            |_| true,
+        ),
+        Err(PageError::StaleCursor)
+    ));
+
+    let next = original
+        .page_with(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 2,
+            },
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(sequences(&next.rows), [2, 3]);
+}
+
+#[test]
 fn page_capacity_is_limited_to_retained_rows() {
     let mut history = TraceHistory::new(SourceId::new(7), limits(8, 4, 8));
     let empty = history
