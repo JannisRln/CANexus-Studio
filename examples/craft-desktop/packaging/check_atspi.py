@@ -12,6 +12,30 @@ def flatten(node):
             yield from flatten(child)
 
 
+def observed_nodes(name, limit=20):
+    matches = []
+    sample = []
+    for app in pyatspi.Registry.getDesktop(0):
+        if app is None or app.name != "canexus-studio":
+            continue
+        for node in flatten(app):
+            node_name = node.name or ""
+            if not node_name:
+                continue
+            try:
+                role = int(node.getRole())
+                role_name = node.getRoleName()
+            except Exception as error:
+                description = f"{node_name!r} (role unavailable: {error})"
+            else:
+                description = f"{node_name!r} (role {role}: {role_name})"
+            if node_name == name:
+                matches.append(description)
+            if len(sample) < limit:
+                sample.append(description)
+    return matches or sample
+
+
 def find(name, role=None, timeout=6, *, absent=False):
     deadline = monotonic() + timeout
     while monotonic() < deadline:
@@ -20,7 +44,7 @@ def find(name, role=None, timeout=6, *, absent=False):
             for app in pyatspi.Registry.getDesktop(0)
             if app is not None and app.name == "canexus-studio"
             for node in flatten(app)
-            if node.name == name and (role is None or node.getRoleName() == role)
+            if node.name == name and (role is None or node.getRole() == role)
         ]
         if absent and not matches:
             return
@@ -28,7 +52,12 @@ def find(name, role=None, timeout=6, *, absent=False):
             return matches[0]
         sleep(0.05)
     expected = "disappear" if absent else "appear"
-    raise AssertionError(f"AT-SPI element {name!r} in role {role!r} did not {expected}")
+    observed = observed_nodes(name)
+    details = "; ".join(observed) if observed else "no named nodes found in the application"
+    expected_role = f" with role {int(role)}" if role is not None else ""
+    raise AssertionError(
+        f"AT-SPI element {name!r}{expected_role} did not {expected}; observed: {details}"
+    )
 
 
 def click(name, role=None):
@@ -42,21 +71,21 @@ def click(name, role=None):
 
 
 def main():
-    find("CAN ID", "entry")
+    find("CAN ID", pyatspi.ROLE_ENTRY)
     for theme in ("System theme", "Dark theme", "Light theme"):
-        find(theme, "toggle button")
-    click("Dark theme", "toggle button")
-    click("Start", "button")
-    find("Capturing", "label")
+        find(theme, pyatspi.ROLE_TOGGLE_BUTTON)
+    click("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    click("Start", pyatspi.ROLE_PUSH_BUTTON)
+    find("Capturing", pyatspi.ROLE_LABEL)
     click("1")
-    find("DLC 15 · 64 payload bytes", "label")
-    click("Fixed", "toggle button")
-    find("Cycle (ms)", "label")
-    find("DLC 15 · 64 payload bytes", "label")
-    click("Chronological", "toggle button")
-    find("Cycle (ms)", "label", absent=True)
-    click("Stop", "button")
-    find("Stopped", "label")
+    find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    click("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
+    find("Cycle (ms)", pyatspi.ROLE_LABEL)
+    find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    click("Chronological", pyatspi.ROLE_TOGGLE_BUTTON)
+    find("Cycle (ms)", pyatspi.ROLE_LABEL, absent=True)
+    click("Stop", pyatspi.ROLE_PUSH_BUTTON)
+    find("Stopped", pyatspi.ROLE_LABEL)
     print(
         "AT-SPI API check passed: named CAN ID and theme controls, Dark theme action, "
         "virtual capture, FD Inspector and both Trace modes"
