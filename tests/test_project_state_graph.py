@@ -27,16 +27,24 @@ class DependencyGraphTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
     def test_graph_shows_open_task_edges_and_named_prerequisites(self):
-        backlog = (ROOT / "docs/development/BACKLOG.md").read_text(encoding="utf-8")
+        backlog = """| ID | Milestone | Priority | Status | Dependencies | Acceptance criteria |
+|---|---|---|---|---|---|
+| DEV-001 | M0 | P0 | Done | None | completed |
+| DEV-002 | M1 | P0 | Ready | DEV-001, DEV-003, project schema decision | next |
+| DEV-003 | M1 | P0 | In Progress | command permission decision | current |
+"""
         graph = CHECKER.render_dependency_graph(backlog)
 
         self.assertTrue(graph.startswith("flowchart TD\n"))
-        self.assertIn('DEV_025["DEV-025 — M1 · Planned"]', graph)
-        self.assertIn("DEV_025 --> DEV_024", graph)
-        self.assertNotIn("DEV_023[", graph)
+        self.assertIn('DEV_002["DEV-002 (M1, Ready)"]', graph)
+        self.assertIn('DEV_003["DEV-003 (M1, In Progress)"]', graph)
+        self.assertNotIn("DEV_001[", graph)
+        self.assertIn("DEV_002 --> DEV_003", graph)
+        self.assertNotIn("DEV_002 --> DEV_001", graph)
+        self.assertIn('external_0["project schema decision"]', graph)
         self.assertIn('external_1["command permission decision"]', graph)
-        self.assertIn("DEV_017 --> external_1", graph)
-        self.assertIn('"project schema decision"', graph)
+        self.assertIn("DEV_002 --> external_0", graph)
+        self.assertIn("DEV_003 --> external_1", graph)
 
     def test_mermaid_labels_escape_structural_characters(self):
         self.assertEqual(

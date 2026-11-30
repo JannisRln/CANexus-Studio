@@ -10,13 +10,18 @@ VALID = {"Planned", "Ready", "In Progress", "Blocked", "Done"}
 TASK_ID = re.compile(r"DEV-\d{3}")
 
 
+def backlog_rows(backlog):
+    """Yield each task row with its pipe-delimited fields."""
+    for row in backlog.splitlines():
+        if re.match(r"^\| DEV-\d{3} \|", row):
+            fields = [value.strip() for value in row.strip().strip("|").split("|")]
+            yield row, fields
+
+
 def parse_tasks(backlog):
     """Return backlog tasks keyed by ID, with parsed dependencies."""
     tasks = {}
-    for row in backlog.splitlines():
-        if not re.match(r"^\| DEV-\d{3} \|", row):
-            continue
-        fields = [value.strip() for value in row.strip().strip("|").split("|")]
+    for _, fields in backlog_rows(backlog):
         if len(fields) == 6:
             tasks[fields[0]] = {
                 "milestone": fields[1],
@@ -70,7 +75,7 @@ def render_dependency_graph(backlog):
     lines = ["flowchart TD"]
     for task_id, task in open_tasks.items():
         node_id = task_id.replace("-", "_")
-        label = f'{task_id} — {task["milestone"]} · {task["status"]}'
+        label = f'{task_id} ({task["milestone"]}, {task["status"]})'
         lines.append(f'    {node_id}["{mermaid_label(label)}"]')
     for label, node_id in external_nodes.items():
         lines.append(f'    {node_id}["{mermaid_label(label)}"]')
@@ -92,10 +97,8 @@ def main():
         return 1
     backlog = (ROOT / "docs/development/BACKLOG.md").read_text(encoding="utf-8")
     status = (ROOT / "docs/development/STATUS.md").read_text(encoding="utf-8")
-    rows = [line for line in backlog.splitlines() if re.match(r"^\| DEV-\d{3} \|", line)]
     ids = []
-    for row in rows:
-        fields = [v.strip() for v in row.strip().strip("|").split("|")]
+    for row, fields in backlog_rows(backlog):
         if len(fields) != 6:
             errors.append(f"Expected 6 task columns: {row}")
             continue

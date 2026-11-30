@@ -41,6 +41,8 @@ To render the current open-task dependency graph as Mermaid while validating pro
 python scripts/check_project_state.py --dependency-graph
 ```
 
+Each arrow points from a task to one of its prerequisites.
+
 ## Rust formatting pre-commit hook
 
 Git does not activate version-controlled hooks automatically. After cloning, enable this repository's hook once per clone from the repository root:
