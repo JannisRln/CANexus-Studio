@@ -44,18 +44,34 @@ const OPTIONAL_COLUMNS: [(Column, &str, f32); 7] = [
     (Column::Cycle, "Cycle (ms)", 90.0),
 ];
 
+#[derive(Clone, Copy)]
+struct TraceColumnDrag {
+    panel: Panel,
+    column: Column,
+}
+
 fn visible_columns(
     mode: TraceMode,
     columns: &workspace_layout::TraceColumns,
-) -> impl Iterator<Item = &'static (Column, &'static str, f32)> + '_ {
-    COLUMNS
+) -> Vec<(Column, &'static str, f32)> {
+    columns
+        .order
         .iter()
-        .chain(OPTIONAL_COLUMNS.iter())
-        .filter(move |(column, _, _)| {
-            *column == Column::Sequence
-                || ((!matches!(column, Column::Count | Column::Cycle) || mode == TraceMode::Fixed)
-                    && columns.visible(*column))
+        .filter_map(|&column| {
+            if column != Column::Sequence
+                && (!columns.visible(column)
+                    || (matches!(column, Column::Count | Column::Cycle)
+                        && mode != TraceMode::Fixed))
+            {
+                return None;
+            }
+            let (_, label, _) = COLUMNS
+                .iter()
+                .chain(OPTIONAL_COLUMNS.iter())
+                .find(|(candidate, _, _)| *candidate == column)?;
+            Some((column, *label, columns.width(column)))
         })
+        .collect()
 }
 
 struct Trace {
@@ -77,6 +93,10 @@ impl Default for Trace {
 }
 
 impl Trace {
+    fn reset_columns(&mut self) {
+        self.columns = workspace_layout::TraceColumns::default();
+    }
+
     fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let controls = self.controls.get(self.mode);
         let filters = controls.parse_filters()?;
@@ -261,17 +281,38 @@ impl Panels<'_> {
             }
         });
         ui.collapsing("Columns", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Sequence is always shown for row selection.");
-                for &(column, label, _) in &OPTIONAL_COLUMNS {
-                    if matches!(column, Column::Count | Column::Cycle) && mode != TraceMode::Fixed {
-                        continue;
+            if ui.button("Reset columns").clicked() {
+                trace.reset_columns();
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Sequence stays selectable and can be moved.");
+                    for &(column, label, _) in &OPTIONAL_COLUMNS {
+                        if matches!(column, Column::Count | Column::Cycle)
+                            && mode != TraceMode::Fixed
+                        {
+                            continue;
+                        }
+                        if let Some(visible) = trace.columns.visible_mut(column) {
+                            ui.checkbox(visible, label);
+                        }
                     }
-                    if let Some(visible) = trace.columns.visible_mut(column) {
-                        ui.checkbox(visible, label);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
+                        if matches!(column, Column::Count | Column::Cycle)
+                            && mode != TraceMode::Fixed
+                        {
+                            continue;
+                        }
+                        ui.label(label);
+                        ui.add(
+                            egui::DragValue::new(trace.columns.width_mut(column))
+                                .range(40.0..=500.0)
+                                .suffix(" px"),
+                        );
                     }
-                }
-            });
+                });
+            }
         });
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -288,12 +329,25 @@ impl Panels<'_> {
                     } else {
                         label
                     };
-                    if ui
-                        .add_sized([width, 24.0], egui::Button::new(label))
-                        .clicked()
-                    {
+                    let drag_id = egui::Id::new(("trace-column", *panel, column));
+                    let response = ui
+                        .dnd_drag_source(
+                            drag_id,
+                            TraceColumnDrag {
+                                panel: *panel,
+                                column,
+                            },
+                            |ui| ui.add_sized([width, 24.0], egui::Button::new(label)),
+                        )
+                        .response;
+                    if response.clicked() {
                         controls.descending = controls.sort == column && !controls.descending;
                         controls.sort = column;
+                    }
+                    if let Some(source) = response.dnd_release_payload::<TraceColumnDrag>() {
+                        if source.panel == *panel {
+                            trace.columns.move_column(source.column, column);
+                        }
                     }
                 }
             });
@@ -315,6 +369,7 @@ impl Panels<'_> {
                 && controls.follow
                 && controls.sort == Column::Sequence
                 && !controls.descending;
+            let row_columns = visible_columns(mode, &trace.columns);
             egui::ScrollArea::vertical()
                 .stick_to_bottom(follow)
                 .show_rows(ui, 25.0, rows.len(), |ui, visible| {
@@ -328,25 +383,9 @@ impl Panels<'_> {
                                     row.id == event.id
                                 }
                             });
-                            let sequence = row.first_sequence;
-                            if ui
-                                .add_sized(
-                                    [SEQUENCE_WIDTH, 25.0],
-                                    egui::Button::selectable(
-                                        selected,
-                                        egui::RichText::new(sequence.to_string()).monospace(),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                trace.selected = Some(*event);
-                                *inspector_source = *panel;
-                            }
-                            for &(column, _, width) in visible_columns(trace.mode, &trace.columns) {
-                                if column == Column::Sequence {
-                                    continue;
-                                }
+                            for &(column, _, width) in &row_columns {
                                 let cell = match column {
+                                    Column::Sequence => row.first_sequence.to_string(),
                                     Column::Time => event.timestamp.ticks.to_string(),
                                     Column::Channel => {
                                         format!("CAN {}", u64::from(event.channel.get()) + 1)
@@ -360,10 +399,23 @@ impl Panels<'_> {
                                     Column::Cycle => row
                                         .cycle_ticks
                                         .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
-                                    Column::Sequence => {
-                                        unreachable!("sequence is rendered as the row selector")
-                                    }
                                 };
+                                if column == Column::Sequence {
+                                    if ui
+                                        .add_sized(
+                                            [width, 25.0],
+                                            egui::Button::selectable(
+                                                selected,
+                                                egui::RichText::new(cell).monospace(),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        trace.selected = Some(*event);
+                                        *inspector_source = *panel;
+                                    }
+                                    continue;
+                                }
                                 let text = egui::RichText::new(cell);
                                 let text =
                                     if matches!(column, Column::Time | Column::Id | Column::Data) {
@@ -863,9 +915,11 @@ mod tests {
 
     #[test]
     fn column_projection_keeps_sequence_and_fixed_columns_mode_specific() {
-        let mut columns = workspace_layout::TraceColumns::default();
-        columns.time = false;
-        columns.count = false;
+        let columns = workspace_layout::TraceColumns {
+            time: false,
+            count: false,
+            ..workspace_layout::TraceColumns::default()
+        };
         let chronological = visible_columns(TraceMode::Chronological, &columns)
             .map(|(column, _, _)| *column)
             .collect::<Vec<_>>();
@@ -894,6 +948,26 @@ mod tests {
                 Column::Cycle
             ]
         );
+    }
+
+    #[test]
+    fn column_order_width_and_reset_are_independent_per_trace() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace::default();
+        primary.columns.width_data = 180.0;
+        primary.columns.move_column(Column::Data, Column::Sequence);
+        comparison.columns.width_data = 240.0;
+        comparison.columns.move_column(Column::Id, Column::Time);
+
+        assert_eq!(primary.columns.width(Column::Data), 180.0);
+        assert_eq!(comparison.columns.width(Column::Data), 240.0);
+        assert_eq!(primary.columns.order[0], Column::Data);
+        assert_eq!(comparison.columns.order[1], Column::Id);
+
+        primary.reset_columns();
+        assert_eq!(primary.columns, workspace_layout::TraceColumns::default());
+        assert_eq!(comparison.columns.width(Column::Data), 240.0);
+        assert_eq!(comparison.columns.order[1], Column::Id);
     }
 
     #[test]

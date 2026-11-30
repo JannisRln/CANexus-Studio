@@ -13,13 +13,14 @@ use craft_ui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::trace_controls::Column;
 use crate::Panel;
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024;
 const MAX_DEPTH: usize = 8;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct TraceColumns {
     pub(crate) time: bool,
@@ -29,7 +30,29 @@ pub(crate) struct TraceColumns {
     pub(crate) data: bool,
     pub(crate) count: bool,
     pub(crate) cycle: bool,
+    pub(crate) order: Vec<Column>,
+    pub(crate) width_sequence: f32,
+    pub(crate) width_time: f32,
+    pub(crate) width_channel: f32,
+    pub(crate) width_id: f32,
+    pub(crate) width_format: f32,
+    pub(crate) width_data: f32,
+    pub(crate) width_count: f32,
+    pub(crate) width_cycle: f32,
 }
+
+const DEFAULT_COLUMN_ORDER: [Column; 8] = [
+    Column::Sequence,
+    Column::Time,
+    Column::Channel,
+    Column::Id,
+    Column::Format,
+    Column::Data,
+    Column::Count,
+    Column::Cycle,
+];
+const MIN_COLUMN_WIDTH: f32 = 40.0;
+const MAX_COLUMN_WIDTH: f32 = 500.0;
 
 impl Default for TraceColumns {
     fn default() -> Self {
@@ -41,6 +64,15 @@ impl Default for TraceColumns {
             data: true,
             count: true,
             cycle: true,
+            order: DEFAULT_COLUMN_ORDER.to_vec(),
+            width_sequence: 112.0,
+            width_time: 90.0,
+            width_channel: 72.0,
+            width_id: 100.0,
+            width_format: 85.0,
+            width_data: 82.0,
+            width_count: 72.0,
+            width_cycle: 90.0,
         }
     }
 }
@@ -75,6 +107,74 @@ impl TraceColumns {
             Column::Count => Some(&mut self.count),
             Column::Cycle => Some(&mut self.cycle),
         }
+    }
+
+    pub(crate) fn width(&self, column: Column) -> f32 {
+        match column {
+            Column::Sequence => self.width_sequence,
+            Column::Time => self.width_time,
+            Column::Channel => self.width_channel,
+            Column::Id => self.width_id,
+            Column::Format => self.width_format,
+            Column::Data => self.width_data,
+            Column::Count => self.width_count,
+            Column::Cycle => self.width_cycle,
+        }
+    }
+
+    pub(crate) fn width_mut(&mut self, column: Column) -> &mut f32 {
+        match column {
+            Column::Sequence => &mut self.width_sequence,
+            Column::Time => &mut self.width_time,
+            Column::Channel => &mut self.width_channel,
+            Column::Id => &mut self.width_id,
+            Column::Format => &mut self.width_format,
+            Column::Data => &mut self.width_data,
+            Column::Count => &mut self.width_count,
+            Column::Cycle => &mut self.width_cycle,
+        }
+    }
+
+    pub(crate) fn move_column(&mut self, source: Column, target: Column) -> bool {
+        let Some(source_index) = self.order.iter().position(|&column| column == source) else {
+            return false;
+        };
+        let Some(target_index) = self.order.iter().position(|&column| column == target) else {
+            return false;
+        };
+        if source_index == target_index {
+            return false;
+        }
+        self.order.swap(source_index, target_index);
+        true
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if self.order.len() != DEFAULT_COLUMN_ORDER.len()
+            || self
+                .order
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != DEFAULT_COLUMN_ORDER.len()
+            || DEFAULT_COLUMN_ORDER
+                .iter()
+                .any(|column| !self.order.contains(column))
+        {
+            return Err(invalid(
+                "Trace column order must contain every column exactly once",
+            ));
+        }
+        if DEFAULT_COLUMN_ORDER.iter().any(|&column| {
+            let width = self.width(column);
+            !width.is_finite() || !(MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)
+        }) {
+            return Err(invalid(
+                "Trace column widths must be between 40 and 500 pixels",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -275,6 +375,8 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     }
     let saved: SavedLayout =
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+    saved.trace_columns.validate()?;
+    saved.comparison_columns.validate()?;
     if saved.version != VERSION {
         return Err(invalid(format!(
             "Unsupported workspace layout version {}",
@@ -300,6 +402,8 @@ pub(crate) fn save(
     comparison_columns: &TraceColumns,
 ) -> io::Result<()> {
     validate(layout)?;
+    trace_columns.validate()?;
+    comparison_columns.validate()?;
     if !layout.floating.is_empty() {
         return Err(invalid("Dock floating panes before saving the workspace"));
     }
@@ -358,11 +462,17 @@ mod tests {
         save_layout(&path, &split).unwrap();
         assert_eq!(loaded_layout(&path).unwrap(), Some(split));
 
-        let mut trace_columns = TraceColumns::default();
-        trace_columns.data = false;
-        trace_columns.count = false;
-        let mut comparison_columns = TraceColumns::default();
-        comparison_columns.id = false;
+        let mut trace_columns = TraceColumns {
+            data: false,
+            count: false,
+            width_data: 210.0,
+            ..TraceColumns::default()
+        };
+        trace_columns.move_column(Column::Data, Column::Sequence);
+        let comparison_columns = TraceColumns {
+            id: false,
+            ..TraceColumns::default()
+        };
         save(
             &path,
             &default_layout(),
@@ -456,6 +566,10 @@ mod tests {
             r#"{"version":1,"root":{"kind":"tabs","panels":["trace","trace"],"active":"trace"}}"#,
             r#"{"version":1,"root":{"kind":"tabs","panels":["other"],"active":"other"}}"#,
             r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":2},"first":{"kind":"tabs","panels":["trace"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector"],"active":"inspector"}}}"#,
+            r#"{"version":1,"root":null,"trace_columns":{"order":["sequence","sequence"]}}"#,
+            r#"{"version":1,"root":null,"trace_columns":{"order":["unknown"]}}"#,
+            r#"{"version":1,"root":null,"trace_columns":{"width_id":39.0}}"#,
+            r#"{"version":1,"root":null,"comparison_columns":{"width_cycle":501.0}}"#,
         ] {
             fs::write(&path, input).unwrap();
             assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
