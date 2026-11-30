@@ -32,21 +32,36 @@ enum Panel {
 }
 
 const SEQUENCE_WIDTH: f32 = 112.0;
-const COLUMNS: [(Column, &str, f32); 5] = [
-    (Column::Sequence, "Sequence", SEQUENCE_WIDTH),
+const COLUMNS: [(Column, &str, f32); 1] = [(Column::Sequence, "Sequence", SEQUENCE_WIDTH)];
+
+const OPTIONAL_COLUMNS: [(Column, &str, f32); 7] = [
     (Column::Time, "Time (ms)", 90.0),
     (Column::Channel, "Channel", 72.0),
     (Column::Id, "CAN ID", 100.0),
     (Column::Format, "Format", 85.0),
-];
-const FIXED_COLUMNS: [(Column, &str, f32); 2] = [
+    (Column::Data, "Data", 82.0),
     (Column::Count, "Count", 72.0),
     (Column::Cycle, "Cycle (ms)", 90.0),
 ];
 
+fn visible_columns(
+    mode: TraceMode,
+    columns: &workspace_layout::TraceColumns,
+) -> impl Iterator<Item = &'static (Column, &'static str, f32)> + '_ {
+    COLUMNS
+        .iter()
+        .chain(OPTIONAL_COLUMNS.iter())
+        .filter(move |(column, _, _)| {
+            *column == Column::Sequence
+                || ((!matches!(column, Column::Count | Column::Cycle) || mode == TraceMode::Fixed)
+                    && columns.visible(*column))
+        })
+}
+
 struct Trace {
     mode: TraceMode,
     controls: TraceControls,
+    columns: workspace_layout::TraceColumns,
     selected: Option<Observed<CanFrame>>,
 }
 
@@ -55,6 +70,7 @@ impl Default for Trace {
         Self {
             mode: TraceMode::Chronological,
             controls: TraceControls::default(),
+            columns: workspace_layout::TraceColumns::default(),
             selected: None,
         }
     }
@@ -244,21 +260,24 @@ impl Panels<'_> {
                 controls.clear_filters();
             }
         });
+        ui.collapsing("Columns", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Sequence is always shown for row selection.");
+                for &(column, label, _) in &OPTIONAL_COLUMNS {
+                    if matches!(column, Column::Count | Column::Cycle) && mode != TraceMode::Fixed {
+                        continue;
+                    }
+                    if let Some(visible) = trace.columns.visible_mut(column) {
+                        ui.checkbox(visible, label);
+                    }
+                }
+            });
+        });
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
-                let fixed_columns = if mode == TraceMode::Fixed {
-                    &FIXED_COLUMNS[..]
-                } else {
-                    &[]
-                };
-                for &(column, label, width) in
-                    COLUMNS
-                        .iter()
-                        .chain(fixed_columns)
-                        .chain(&[(Column::Data, "Data", 82.0)])
-                {
+                for &(column, label, width) in visible_columns(mode, &trace.columns) {
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
@@ -323,39 +342,37 @@ impl Panels<'_> {
                                 trace.selected = Some(*event);
                                 *inspector_source = *panel;
                             }
-                            ui.add_sized(
-                                [90.0, 25.0],
-                                egui::Label::new(
-                                    egui::RichText::new(event.timestamp.ticks.to_string())
-                                        .monospace(),
-                                ),
-                            );
-                            ui.add_sized(
-                                [72.0, 25.0],
-                                egui::Label::new(format!(
-                                    "CAN {}",
-                                    u64::from(event.channel.get()) + 1
-                                )),
-                            );
-                            ui.add_sized(
-                                [100.0, 25.0],
-                                egui::Label::new(
-                                    egui::RichText::new(format!("{:X}", event.value.id().raw()))
-                                        .monospace(),
-                                ),
-                            );
-                            ui.add_sized(
-                                [85.0, 25.0],
-                                egui::Label::new(format_name(event.value.flags().format)),
-                            );
-                            if trace.mode == TraceMode::Fixed {
-                                ui.add_sized([72.0, 25.0], egui::Label::new(row.count.to_string()));
-                                let cycle = row
-                                    .cycle_ticks
-                                    .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string());
-                                ui.add_sized([90.0, 25.0], egui::Label::new(cycle));
+                            for &(column, _, width) in visible_columns(trace.mode, &trace.columns) {
+                                if column == Column::Sequence {
+                                    continue;
+                                }
+                                let cell = match column {
+                                    Column::Time => event.timestamp.ticks.to_string(),
+                                    Column::Channel => {
+                                        format!("CAN {}", u64::from(event.channel.get()) + 1)
+                                    }
+                                    Column::Id => format!("{:X}", event.value.id().raw()),
+                                    Column::Format => {
+                                        format_name(event.value.flags().format).to_owned()
+                                    }
+                                    Column::Data => payload(event.value.data()),
+                                    Column::Count => row.count.to_string(),
+                                    Column::Cycle => row
+                                        .cycle_ticks
+                                        .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
+                                    Column::Sequence => {
+                                        unreachable!("sequence is rendered as the row selector")
+                                    }
+                                };
+                                let text = egui::RichText::new(cell);
+                                let text =
+                                    if matches!(column, Column::Time | Column::Id | Column::Data) {
+                                        text.monospace()
+                                    } else {
+                                        text
+                                    };
+                                ui.add_sized([width, 25.0], egui::Label::new(text));
                             }
-                            ui.monospace(payload(event.value.data()));
                         });
                     }
                 });
@@ -452,23 +469,40 @@ impl App {
         } else {
             workspace_layout::default_path()
         };
-        let (layout, layout_message) = match layout_path.as_deref().map(workspace_layout::load) {
-            Some(Ok(Some(layout))) => (layout, None),
-            Some(Err(error)) => (
-                default_layout(),
-                Some(format!("Unable to load saved layout: {error}")),
-            ),
-            _ => (default_layout(), None),
-        };
+        let (layout, trace_columns, comparison_columns, layout_message) =
+            match layout_path.as_deref().map(workspace_layout::load) {
+                Some(Ok(Some(saved))) => (
+                    saved.layout,
+                    saved.trace_columns,
+                    saved.comparison_columns,
+                    None,
+                ),
+                Some(Err(error)) => (
+                    default_layout(),
+                    workspace_layout::TraceColumns::default(),
+                    workspace_layout::TraceColumns::default(),
+                    Some(format!("Unable to load saved layout: {error}")),
+                ),
+                _ => (
+                    default_layout(),
+                    workspace_layout::TraceColumns::default(),
+                    workspace_layout::TraceColumns::default(),
+                    None,
+                ),
+            };
         let mut app = Self {
             layout,
             layout_path,
             layout_message,
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
+                columns: trace_columns,
                 ..Trace::default()
             },
-            comparison_trace: Trace::default(),
+            comparison_trace: Trace {
+                columns: comparison_columns,
+                ..Trace::default()
+            },
             inspector_source: Panel::Trace,
             output: Arc::new(Mutex::new(Snapshot::default())),
             frozen: None,
@@ -488,15 +522,24 @@ impl App {
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
         if let Some(path) = &self.layout_path {
             if ui.button("Save layout").clicked() {
-                self.layout_message = Some(match workspace_layout::save(path, &self.layout) {
-                    Ok(()) => "Layout saved".into(),
-                    Err(error) => format!("Unable to save layout: {error}"),
-                });
+                self.layout_message = Some(
+                    match workspace_layout::save(
+                        path,
+                        &self.layout,
+                        &self.trace.columns,
+                        &self.comparison_trace.columns,
+                    ) {
+                        Ok(()) => "Layout saved".into(),
+                        Err(error) => format!("Unable to save layout: {error}"),
+                    },
+                );
             }
             if ui.button("Restore layout").clicked() {
                 self.layout_message = Some(match workspace_layout::load(path) {
-                    Ok(Some(layout)) => {
-                        self.layout = layout;
+                    Ok(Some(saved)) => {
+                        self.layout = saved.layout;
+                        self.trace.columns = saved.trace_columns;
+                        self.comparison_trace.columns = saved.comparison_columns;
                         "Layout restored".into()
                     }
                     Ok(None) => "No saved layout".into(),
@@ -805,6 +848,8 @@ mod tests {
         controls.sort = Column::Id;
         controls.descending = true;
         controls.format = Some(CanFormat::Classic);
+        trace.columns.id = false;
+        assert!(!trace.columns.visible(Column::Id));
         assert_eq!(
             trace
                 .rows(&snapshot)
@@ -813,6 +858,41 @@ mod tests {
                 .map(|row| row.event.id.sequence)
                 .collect::<Vec<_>>(),
             [2, 0, 3]
+        );
+    }
+
+    #[test]
+    fn column_projection_keeps_sequence_and_fixed_columns_mode_specific() {
+        let mut columns = workspace_layout::TraceColumns::default();
+        columns.time = false;
+        columns.count = false;
+        let chronological = visible_columns(TraceMode::Chronological, &columns)
+            .map(|(column, _, _)| *column)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chronological,
+            [
+                Column::Sequence,
+                Column::Channel,
+                Column::Id,
+                Column::Format,
+                Column::Data
+            ]
+        );
+
+        let fixed = visible_columns(TraceMode::Fixed, &columns)
+            .map(|(column, _, _)| *column)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fixed,
+            [
+                Column::Sequence,
+                Column::Channel,
+                Column::Id,
+                Column::Format,
+                Column::Data,
+                Column::Cycle
+            ]
         );
     }
 
@@ -835,6 +915,13 @@ mod tests {
 
         assert_eq!(primary.rows(&snapshot).unwrap().len(), 1);
         assert_eq!(comparison.rows(&snapshot).unwrap().len(), 1);
+        primary.columns.count = false;
+        comparison.columns.data = false;
+        assert!(!primary.columns.visible(Column::Count));
+        assert!(primary.columns.visible(Column::Data));
+        assert!(!comparison.columns.visible(Column::Data));
+        assert!(comparison.columns.visible(Column::Count));
+        assert!(primary.columns.visible(Column::Sequence));
         assert_eq!(primary.mode, TraceMode::Fixed);
         assert_eq!(comparison.mode, TraceMode::Chronological);
         assert_eq!(primary.controls.get(TraceMode::Fixed).sort, Column::Count);
@@ -853,6 +940,7 @@ mod tests {
         app.comparison_trace.mode = TraceMode::Fixed;
         app.comparison_trace.controls.get_mut(TraceMode::Fixed).id = "123".into();
         app.comparison_trace.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
+        app.comparison_trace.columns.count = false;
         app.comparison_trace.selected = Some(snapshot.rows[0]);
         app.trace.selected = Some(snapshot.rows[1]);
         app.inspector_source = Panel::ComparisonTrace;
@@ -865,8 +953,15 @@ mod tests {
         assert_eq!(app.inspector_source, Panel::Trace);
         assert!(app.frozen.is_none());
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
-        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).id, "123");
-        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).sort, Column::Count);
+        assert_eq!(
+            app.comparison_trace.controls.get(TraceMode::Fixed).id,
+            "123"
+        );
+        assert_eq!(
+            app.comparison_trace.controls.get(TraceMode::Fixed).sort,
+            Column::Count
+        );
+        assert!(!app.comparison_trace.columns.visible(Column::Count));
     }
 
     #[test]
