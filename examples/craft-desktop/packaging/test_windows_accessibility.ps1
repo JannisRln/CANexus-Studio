@@ -222,21 +222,39 @@ function Format-WindowAccessibilitySummary {
 function Wait-ForCanIdInput {
     param(
         [Parameter(Mandatory = $true)]
-        [System.Windows.Automation.AutomationElement] $Window,
+        [System.Diagnostics.Process] $Process,
         [Parameter(Mandatory = $true)]
         [int] $TimeoutSeconds
     )
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $window = $null
     while ([DateTime]::UtcNow -lt $deadline) {
-        $element = Find-CanIdInput -Window $Window
+        # AccessKit can publish its UIA tree after the native HWND is available.
+        # Reacquire the process window on each poll so a cached UIA proxy from
+        # the first frame cannot hide the subsequently published descendants.
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -eq $window) {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+
+        $element = Find-CanIdInput -Window $window
         if ($null -ne $element) {
-            return $element
+            return [pscustomobject]@{ Window = $window; Element = $element }
         }
         Start-Sleep -Milliseconds 100
     }
 
-    $summary = Format-WindowAccessibilitySummary -Window $Window
+    # Refresh once more for diagnostics so the report describes the live,
+    # process-owned window rather than an earlier cached UIA element.
+    $window = Get-ApplicationWindow -Process $Process
+    $summary = if ($null -eq $window) {
+        '<application window unavailable at timeout>'
+    }
+    else {
+        Format-WindowAccessibilitySummary -Window $window
+    }
     throw "Timed out after $TimeoutSeconds seconds looking for an Edit named 'CAN ID' or an Edit whose exact LabeledBy name is 'CAN ID'. Raw descendants in the CANexus Studio window (ControlType | Name):`n$summary"
 }
 
@@ -272,7 +290,9 @@ try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
-    $canId = Wait-ForCanIdInput -Window $window -TimeoutSeconds $TimeoutSeconds
+    $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
+    $window = $canIdResult.Window
+    $canId = $canIdResult.Element
     if (-not $canId.Current.IsEnabled) {
         throw "The CAN ID input is present but disabled."
     }
