@@ -1,7 +1,7 @@
 # Implementation status
 
 **Phase:** M1 — the virtual analyzer preview is integrated. DEV-024 platform and dependency verification is in progress.
-**Active tasks:** DEV-024 evidence follow-up on `chore/DEV-024-platform-evidence`, owned by this implementation session.
+**Active tasks:** DEV-024 evidence follow-ups in PRs [#32](https://github.com/JannisRln/CANexus-Studio/pull/32) and [#33](https://github.com/JannisRln/CANexus-Studio/pull/33). DEV-025 and DEV-008 groundwork in the isolated preview on `feat/DEV-025-workspace-and-trace`.
 **Latest verified baseline:** Desktop preview [PR #31](https://github.com/JannisRln/CANexus-Studio/pull/31) merged as `9b176e5`. The [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45652171718) and [desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45652171742) passed on Windows and Ubuntu.
 **Last updated:** 2026-11-30
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
@@ -28,6 +28,13 @@ The live baseline for the migration review is `f158f3e`. Its [exact-main CI](htt
 The installable preview on `main` connects the headless capture session to bounded RAM Trace history and exposes Start, Stop, frame inspection, ID and format filters, column sorting, follow and independent freezing of the view. Rust tests cover the worker and Trace projection. The package workflow runs the capture smoke from the installed Windows x64 executable and from the unpacked Ubuntu 24.04 amd64 package under Xvfb.
 
 The preview scope is the virtual desktop workflow. The catalog and production cutover, native Wayland and accessibility evidence, and the wider analyzer requirements retain their existing backlog tasks. The example and installer instructions are in [the desktop preview guide](../../examples/craft-desktop/README.md).
+
+### Workspace and Trace groundwork
+
+- The egui preview saves the placement of its built-in Trace and Inspector panes to a versioned, machine-local workspace file. It validates layouts before replacing the active state or the saved file. Startup recovers to the default layout if a saved file is invalid. Native floating remains on the DEV-022 path.
+- Chronological and Fixed retain separate filters, sort order and widget state. The preview filters and sorts the displayed columns, shows a matching-row count, and keeps capture and freeze independent of both modes. In Fixed, count and cycle describe the retained history.
+- Local Rust 1.100.0 verification passed the desktop tests, formatting, Clippy and both native Linux smoke fixtures. The Linux/X11 AT-SPI workflow exercised live capture, freezing, both Trace modes, filtering with real key input, panel visibility, restart restore and recovery from a corrupt layout.
+- The production cutover, native screen-reader acceptance, persistent Trace presets and the reference performance runs remain open.
 
 ## DEV-028 headless virtual capture sessions
 
