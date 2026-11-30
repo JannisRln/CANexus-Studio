@@ -1,6 +1,6 @@
 # GUI migration execution and verification
 
-**Status** Architecture and planning phase · **Reviewed baseline** [`f158f3e`](https://github.com/JannisRln/CANexus-Studio/commit/f158f3eaac63e09ab93232387bb7b4aa69f3c620)
+**Status** Virtual desktop preview integrated; DEV-024 in progress · **Reviewed baseline** [`9b176e5`](https://github.com/JannisRln/CANexus-Studio/commit/9b176e5b6d8a9e0ac2a1b1249ff55498b8b0a246)
 
 [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) records the direction. [Craft ecosystem assessment](CRAFT-ECOSYSTEM.md) records inspected sources, licensing and adoption gates. The [workspace design](../design/EGUI-WORKSPACE.md) defines the interaction and component showcase. The [backlog](BACKLOG.md) tracks implementation. The [implementation roles](IMPLEMENTATION-ROLES.md) define ownership and handoffs.
 
@@ -11,7 +11,7 @@
 | GUI | `crates/canexus-gui` holds a Slint single-window spike with `src/main.rs`, `ui/main.slint`, `build.rs`, generated bindings and its own unsafe lint allowance for generated code. Windows/Linux CI verified builds and engine tests. Native floating, persistent workspaces and production Trace remain open. Preserve verified tab/split/close/reopen and snapshot behaviors as regression fixtures. |
 | Toolchain and packaging | The workspace and CI pin Rust 1.100.0. CI also checks out pbSlintDock and sets `PBSLINTDOCK_ROOT` for the current Slint host. DEV-024 evaluates one egui family/source on the pinned toolchain. DEV-025 updates the dependency inventory, build commands, CI, native system packages and generated Slint support together after proof. |
 | Core, recorder and clients | DEV-004 through DEV-007 are established. DEV-023 and data-path work own independent budgets and overload behavior. DEV-013 owns record format and streaming. Keep the headless client/provider contract toolkit-independent throughout. Scope analysis and memory settings from [PR #23](https://github.com/JannisRln/CANexus-Studio/pull/23) are tracked separately. |
-| Specs and open work | The accepted UI-presentation requirement keeps its stable ID. Existing ADRs remain useful for behavior and historical prototype evidence. Open architecture PR [#21](https://github.com/JannisRln/CANexus-Studio/pull/21) owns source-level remediation files. Reconcile its host labels when it lands. Open PR [#23](https://github.com/JannisRln/CANexus-Studio/pull/23) owns configurable memory and recording wording. Legacy Slint implementation prompts remain historical and the current backlog governs reassignment. |
+| Specs and open work | The accepted UI-presentation requirement keeps its stable ID. See the [architecture coverage matrix](ARCHITECTURE-COVERAGE.md) for requirement mappings and the [backlog](BACKLOG.md) for active implementation tasks. |
 
 ## Staged delivery
 
@@ -24,6 +24,16 @@
 | 3 · DEV-008/009 and engineering views | Integrate virtual CAN → bounded ingest → history → paged Trace. Ship Chronological/Fixed, independent filters/sorts, Inspector, keyboard/status and loss visibility. DEV-009 supplies end-to-end and soak harness. Follow with hardware DEV-010, DBC DEV-011, recorder DEV-013, then plots, measurement commands, diagnostic views and databases per domain acceptance. |
 | 4 · DEV-026, DEV-017/018 and automation | Validate an external dockable panel and a second provider. Keep built-in descriptors up front and only freeze a public API after lifecycle/compatibility tests. Introduce optional local read-only runtime MCP with cancellation, audit and fixture contracts. Compare optional Craft development tools separately. |
 | 5 · DEV-027 community readiness | Write contributor and release guides, suitable open-source starter tasks, dependency and asset notices, and generic upstream contribution candidates. Document formal association steps as an owner decision. |
+
+## DEV-024 evidence
+
+| Check | Result |
+|---|---|
+| Dependency pins and headless isolation | The [preview lockfile](../../examples/craft-desktop/Cargo.lock) resolves the nine patched egui/eframe packages at `6d518fc799681571963842f95b55a6b68431b15a`, three Craft packages at `249a41bd9306a1b34330ac94e596a1a8b881378a` and winit at `a517b3846ee8457d84ee4975110bfda6797c44dc`. Core has no dependencies and CLI depends only on Core. The preview is a separate Cargo workspace and consumes Core through a path dependency. |
+| Toolchain and features | The pinned Craft and egui manifests declare Rust 1.95, and winit declares 1.70.0. Locked builds passed with the project pin Rust 1.100.0. The [preview manifest](../../examples/craft-desktop/Cargo.toml) enables AccessKit and default fonts on both targets, Glow with X11 and Wayland on Linux, and WGPU with DX12 on Windows. |
+| Dock fixture | [PR #30](https://github.com/JannisRln/CANexus-Studio/pull/30) tested a fixed Trace and Plot dock with a layout serialization round-trip at `16e1cb8`. Its [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45438823872) also ran a display-backed launch on X11. The live preview in PR #31 uses Trace and Inspector. Windows display evidence for the fixed fixture and screen-reader interaction on both operating systems are still open. |
+| Packaged preview | [CI on `9b176e5`](https://github.com/JannisRln/CANexus-Studio/actions/runs/45652171742) passed the installed Windows/DX12 capture smoke and the unpacked Ubuntu/Glow capture smoke under Xvfb. The follow-up workflow also exercises the Ubuntu executable under Weston with X11 unavailable. Native floating, focus, monitor changes and Wayland fallback behavior remain DEV-022 checks. |
+| License and assets | The preview lockfile contains 402 cross-platform records. [Packaging](../../examples/craft-desktop/packaging/package.py) collects per-target Cargo license metadata and available package and upstream notices, including egui font notices. The pinned manifests and notice files identify Craft and egui as MIT OR Apache-2.0 and winit as Apache-2.0. The pinned default-font crate embeds Hack Regular, Ubuntu Light and egui-icons, with additional emoji fonts behind a feature. A complete per-target review of shipped asset notices and native library distribution terms remains open. |
 
 ## Benchmarks and measurement
 

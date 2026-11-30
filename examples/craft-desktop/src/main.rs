@@ -1,4 +1,5 @@
 mod capture;
+mod trace_projection;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -15,6 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Panel {
@@ -40,6 +42,7 @@ const COLUMNS: [(Column, &str, f32); 5] = [
 ];
 
 struct Trace {
+    mode: TraceMode,
     id: String,
     format: Option<CanFormat>,
     sort: Column,
@@ -51,6 +54,7 @@ struct Trace {
 impl Default for Trace {
     fn default() -> Self {
         Self {
+            mode: TraceMode::Chronological,
             id: String::new(),
             format: None,
             sort: Column::Sequence,
@@ -62,10 +66,7 @@ impl Default for Trace {
 }
 
 impl Trace {
-    fn rows<'a>(
-        &self,
-        snapshot: &'a Snapshot,
-    ) -> Result<Vec<&'a Observed<CanFrame>>, &'static str> {
+    fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let id_filter = match self.id.trim() {
             "" => None,
             query => {
@@ -81,17 +82,21 @@ impl Trace {
                 )
             }
         };
-        let mut rows: Vec<_> = snapshot
-            .rows
-            .iter()
-            .filter(|event| {
-                id_filter.is_none_or(|id| event.value.id().raw() == id)
-                    && self
-                        .format
-                        .is_none_or(|format| event.value.flags().format == format)
-            })
-            .collect();
-        rows.sort_unstable_by_key(|event| {
+        let matching = snapshot.rows.iter().filter(|event| {
+            id_filter.is_none_or(|id| event.value.id().raw() == id)
+                && self
+                    .format
+                    .is_none_or(|format| event.value.flags().format == format)
+        });
+        let mut rows = project_rows(matching, self.mode);
+        if self.mode == TraceMode::Fixed && self.sort == Column::Sequence {
+            if self.descending {
+                rows.reverse();
+            }
+            return Ok(rows);
+        }
+        rows.sort_unstable_by_key(|row| {
+            let event = row.event;
             let key = match self.sort {
                 Column::Sequence => event.id.sequence,
                 Column::Time => event.timestamp.ticks,
@@ -133,6 +138,17 @@ impl DockContent<Panel> for Panels<'_> {
 impl Panels<'_> {
     fn trace(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut self.trace.mode,
+                TraceMode::Chronological,
+                "Chronological",
+            );
+            ui.selectable_value(&mut self.trace.mode, TraceMode::Fixed, "Fixed");
+            if self.trace.mode == TraceMode::Fixed {
+                ui.label("One row per message · counts within retained history");
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label("CAN ID");
             ui.add(
                 egui::TextEdit::singleline(&mut self.trace.id)
@@ -142,16 +158,25 @@ impl Panels<'_> {
             ui.selectable_value(&mut self.trace.format, None, "All");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Classic), "Classic");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Fd), "FD");
-            ui.checkbox(&mut self.trace.follow, "Follow");
+            ui.add_enabled(
+                self.trace.mode == TraceMode::Chronological,
+                egui::Checkbox::new(&mut self.trace.follow, "Follow"),
+            );
         });
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (column, label, width) in COLUMNS {
+                    let label = if self.trace.mode == TraceMode::Fixed && column == Column::Sequence
+                    {
+                        "First seen".to_owned()
+                    } else {
+                        label.to_owned()
+                    };
                     let label = if self.trace.sort == column {
                         format!("{label} {}", if self.trace.descending { "↓" } else { "↑" })
                     } else {
-                        label.to_string()
+                        label
                     };
                     if ui
                         .add_sized([width, 24.0], egui::Button::new(label))
@@ -160,6 +185,16 @@ impl Panels<'_> {
                         self.trace.descending = self.trace.sort == column && !self.trace.descending;
                         self.trace.sort = column;
                     }
+                }
+                if self.trace.mode == TraceMode::Fixed {
+                    ui.add_sized(
+                        [72.0, 24.0],
+                        egui::Label::new(egui::RichText::new("Count").strong()),
+                    );
+                    ui.add_sized(
+                        [90.0, 24.0],
+                        egui::Label::new(egui::RichText::new("Cycle (ms)").strong()),
+                    );
                 }
                 ui.strong("Data");
             });
@@ -175,33 +210,49 @@ impl Panels<'_> {
                 ui.label("No frames match the current view.");
                 return;
             }
-            let follow =
-                self.trace.follow && self.trace.sort == Column::Sequence && !self.trace.descending;
+            if self.trace.mode == TraceMode::Fixed {
+                if let Some(latest) =
+                    self.trace.selected.as_ref().and_then(|selected| {
+                        rows.iter().find(|row| same_identity(row.event, selected))
+                    })
+                {
+                    self.trace.selected = Some(*latest.event);
+                }
+            }
+            let follow = self.trace.mode == TraceMode::Chronological
+                && self.trace.follow
+                && self.trace.sort == Column::Sequence
+                && !self.trace.descending;
             egui::ScrollArea::vertical()
                 .stick_to_bottom(follow)
                 .show_rows(ui, 25.0, rows.len(), |ui, visible| {
-                    for event in &rows[visible] {
+                    for row in &rows[visible] {
+                        let event = row.event;
                         ui.horizontal(|ui| {
                             let selected = self
                                 .trace
                                 .selected
                                 .as_ref()
                                 .is_some_and(|row| row.id == event.id);
+                            let sequence = row.first_sequence;
                             if ui
                                 .add_sized(
                                     [80.0, 25.0],
                                     egui::Button::selectable(
                                         selected,
-                                        event.id.sequence.to_string(),
+                                        egui::RichText::new(sequence.to_string()).monospace(),
                                     ),
                                 )
                                 .clicked()
                             {
-                                self.trace.selected = Some(**event);
+                                self.trace.selected = Some(*event);
                             }
                             ui.add_sized(
                                 [90.0, 25.0],
-                                egui::Label::new(event.timestamp.ticks.to_string()),
+                                egui::Label::new(
+                                    egui::RichText::new(event.timestamp.ticks.to_string())
+                                        .monospace(),
+                                ),
                             );
                             ui.add_sized(
                                 [72.0, 25.0],
@@ -218,6 +269,13 @@ impl Panels<'_> {
                                 [85.0, 25.0],
                                 egui::Label::new(format_name(event.value.flags().format)),
                             );
+                            if self.trace.mode == TraceMode::Fixed {
+                                ui.add_sized([72.0, 25.0], egui::Label::new(row.count.to_string()));
+                                let cycle = row
+                                    .cycle_ticks
+                                    .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string());
+                                ui.add_sized([90.0, 25.0], egui::Label::new(cycle));
+                            }
                             ui.monospace(payload(event.value.data()));
                         });
                     }
@@ -289,21 +347,28 @@ struct App {
     error: Option<String>,
     smoke: bool,
     smoke_stopped: bool,
+    preview: bool,
+    preview_ready: bool,
 }
 
 impl App {
-    fn new(smoke: bool) -> Self {
+    fn new(smoke: bool, preview_mode: Option<TraceMode>) -> Self {
         let mut app = Self {
             layout: default_layout(),
-            trace: Trace::default(),
+            trace: Trace {
+                mode: preview_mode.unwrap_or_default(),
+                ..Trace::default()
+            },
             output: Arc::new(Mutex::new(Snapshot::default())),
             frozen: None,
             capture: None,
             error: None,
             smoke,
             smoke_stopped: false,
+            preview: preview_mode.is_some(),
+            preview_ready: false,
         };
-        if smoke {
+        if smoke || preview_mode.is_some() {
             app.start();
         }
         app
@@ -327,7 +392,20 @@ impl eframe::App for App {
             self.capture = None;
         }
         let snapshot = self.output.lock().expect("trace snapshot").clone();
-        ui.horizontal(|ui| {
+        let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
+        if preview_frame {
+            if let Some(capture) = &mut self.capture {
+                capture.stop();
+            } else {
+                self.trace.selected = snapshot
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.value.flags().format == CanFormat::Fd)
+                    .copied();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.heading("CANexus Studio");
             ui.separator();
             ui.label("Virtual CAN / CAN FD");
@@ -397,6 +475,11 @@ impl eframe::App for App {
         if self.capture.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
+        if preview_frame && self.capture.is_none() {
+            self.preview_ready = true;
+            ui.ctx().request_repaint();
+            eprintln!("CANexus Studio preview ready");
+        }
         if self.smoke {
             assert!(self.error.is_none() && snapshot.error.is_none());
             if !self.smoke_stopped
@@ -450,8 +533,33 @@ fn configure_renderer(options: &mut eframe::NativeOptions) {
 #[cfg(not(windows))]
 fn configure_renderer(_: &mut eframe::NativeOptions) {}
 
+fn configure_theme(ctx: &egui::Context) {
+    let color = egui::Color32::from_rgb;
+    // Dark palette from docs/design/tokens.json.
+    let mut dark = egui::Visuals::dark();
+    dark.panel_fill = color(11, 18, 26);
+    dark.window_fill = color(16, 28, 39);
+    dark.faint_bg_color = color(21, 37, 50);
+    dark.extreme_bg_color = color(16, 28, 39);
+    dark.widgets.inactive.weak_bg_fill = color(21, 37, 50);
+    dark.widgets.hovered.weak_bg_fill = color(29, 51, 66);
+    dark.selection.bg_fill = color(29, 51, 66);
+    dark.selection.stroke.color = color(37, 211, 191);
+    ctx.set_visuals_of(egui::Theme::Dark, dark);
+}
+
 fn main() -> eframe::Result {
-    let smoke = std::env::args().any(|arg| arg == "--smoke");
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let smoke = args.iter().any(|arg| arg == "--smoke");
+    let preview_mode = if smoke {
+        None
+    } else {
+        args.iter().find_map(|arg| match arg.as_str() {
+            "--preview" => Some(TraceMode::Chronological),
+            "--preview-fixed" => Some(TraceMode::Fixed),
+            _ => None,
+        })
+    };
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1260.0, 760.0])
@@ -462,7 +570,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "CANexus Studio",
         options,
-        Box::new(move |_| Ok(Box::new(App::new(smoke)))),
+        Box::new(move |creation| {
+            configure_theme(&creation.egui_ctx);
+            if preview_mode.is_some() {
+                creation.egui_ctx.set_theme(egui::Theme::Dark);
+            }
+            Ok(Box::new(App::new(smoke, preview_mode)))
+        }),
     )
 }
 
@@ -498,7 +612,7 @@ mod tests {
             ..Trace::default()
         };
         assert_eq!(
-            trace.rows(&snapshot).unwrap()[0].id,
+            trace.rows(&snapshot).unwrap()[0].event.id,
             RawEventId {
                 source: SourceId::new(1),
                 sequence: 1
@@ -515,7 +629,7 @@ mod tests {
                 .rows(&snapshot)
                 .unwrap()
                 .iter()
-                .map(|row| row.id.sequence)
+                .map(|row| row.event.id.sequence)
                 .collect::<Vec<_>>(),
             [2, 0, 3]
         );
