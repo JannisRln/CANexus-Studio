@@ -1,12 +1,15 @@
 //! Measures bounded typed CAN batch admission and one draining consumer.
 //!
-//! This executable is a headless microbenchmark. It does not measure adapters,
-//! wall-clock pacing, trace queries, a GUI, durable recording, or hardware.
+//! Timing includes per-event fixture construction and mixing, checksum work,
+//! typed batch admission, publication, draining, and per-event identity and
+//! payload validation. The sink is drained synchronously on the producer
+//! thread. This executable does not measure adapters, real input pacing, Trace
+//! queries, GUI work, durable recording, or hardware.
 
 use std::{env, process::ExitCode, sync::mpsc::Receiver, time::Instant};
 
 use canexus_core::{
-    can::{CanFormat, CanFrame, CanFrameFlags, CanId},
+    can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, BoundedIngest, ConsumerId, IngestConfig, OverflowPolicy, SharedBatch},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -25,6 +28,7 @@ struct Producer {
     source: SourceId,
     channel: ChannelId,
     consumer: ConsumerId,
+    next_delivery_sequence: u64,
     ingest: BoundedIngest<CanFrame>,
     sink: Receiver<SharedBatch<CanFrame>>,
 }
@@ -104,6 +108,7 @@ fn run(measured_events: u64) -> Result<(), String> {
             source,
             channel,
             consumer,
+            next_delivery_sequence: 0,
             ingest,
             sink,
         });
@@ -126,7 +131,7 @@ fn run(measured_events: u64) -> Result<(), String> {
                 .flush()
                 .map_err(|error| format!("Cannot flush warmup tail: {error:?}"))?;
         }
-        drain(&producers, &mut totals)?;
+        drain(&mut producers, &mut totals)?;
         println!("warmup_drained_events={}", totals.delivered);
         totals = Totals::default();
     }
@@ -145,7 +150,7 @@ fn run(measured_events: u64) -> Result<(), String> {
             .shutdown()
             .map_err(|error| format!("Cannot shut down producer: {error:?}"))?;
     }
-    drain(&producers, &mut totals)?;
+    drain(&mut producers, &mut totals)?;
     totals.queue_drops = producers
         .iter()
         .map(|producer| {
@@ -164,7 +169,14 @@ fn run(measured_events: u64) -> Result<(), String> {
         0.0
     };
     println!("measurement=headless_typed_ingest_drain");
-    println!("rust_profile=release_expected");
+    println!(
+        "build_profile={}",
+        if cfg!(debug_assertions) {
+            "debug_assertions_enabled"
+        } else {
+            "debug_assertions_disabled"
+        }
+    );
     println!("sources={SOURCE_COUNT}");
     println!("seed=0x{FIXTURE_SEED:014x}");
     println!("pattern=50_percent_classic_8_byte_50_percent_fd_64_byte");
@@ -180,8 +192,8 @@ fn run(measured_events: u64) -> Result<(), String> {
     println!("elapsed_seconds={seconds:.6}");
     println!("delivered_events_per_second={events_per_second:.0}");
     println!("bounded_batch_budget_bytes={budget_bytes}");
-    println!("timing_includes=push_flush_publication_and_consumer_drain");
-    println!("timing_excludes=adapter_io_gui_queries_recording_and_hardware");
+    println!("timing_includes=fixture_construction_and_mixing,checksum,identity_and_payload_validation,push,publication,synchronous_consumer_drain,shutdown_and_tail_drain");
+    println!("timing_excludes=warmup,setup,adapter_io,real_input_pacing,trace_queries,gui,recording,hardware");
 
     let expected_events = measured_events;
     if totals.offered != expected_events
@@ -234,14 +246,14 @@ fn drive(
     Ok(())
 }
 
-fn drain(producers: &[Producer], totals: &mut Totals) -> Result<(), String> {
+fn drain(producers: &mut [Producer], totals: &mut Totals) -> Result<(), String> {
     for producer in producers {
         while let Ok(batch) = producer.sink.try_recv() {
             totals.batches += 1;
             for event in batch.events() {
                 totals.delivered += 1;
                 totals.checksum ^= payload_checksum(event);
-                if !valid_delivered_event(event, producer) {
+                if !validate_and_advance_delivery(event, producer) {
                     totals.checksum_mismatches += 1;
                 }
             }
@@ -250,21 +262,17 @@ fn drain(producers: &[Producer], totals: &mut Totals) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_delivered_event(event: &Observed<CanFrame>, producer: &Producer) -> bool {
-    if event.id.source != producer.source || event.channel != producer.channel {
+fn validate_and_advance_delivery(event: &Observed<CanFrame>, producer: &mut Producer) -> bool {
+    let expected = fixture_event(
+        producer.source,
+        producer.channel,
+        producer.next_delivery_sequence,
+    );
+    if event != &expected {
         return false;
     }
-    let expected_format = if event.id.sequence.is_multiple_of(2) {
-        CanFormat::Classic
-    } else {
-        CanFormat::Fd
-    };
-    let expected_len = if expected_format == CanFormat::Classic {
-        8
-    } else {
-        64
-    };
-    event.value.flags().format == expected_format && event.value.data().len() == expected_len
+    producer.next_delivery_sequence += 1;
+    true
 }
 
 fn fixture_event(source: SourceId, channel: ChannelId, sequence: u64) -> Observed<CanFrame> {
@@ -327,6 +335,7 @@ fn batch_bytes<T>(config: IngestConfig) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canexus_core::can::CanFormat;
 
     #[test]
     fn fixture_is_reproducible_and_alternates_classic_and_fd() {
@@ -349,6 +358,41 @@ mod tests {
             );
             assert_eq!(payload_checksum(&first), payload_checksum(&second));
         }
+    }
+
+    #[test]
+    fn delivery_validation_requires_exact_next_identity_and_payload() {
+        let source = SourceId::new(2);
+        let channel = ChannelId::new(2);
+        let mut ingest = BoundedIngest::new(
+            source,
+            IngestConfig::new(BATCH_EVENTS, QUEUE_BATCHES, MAX_CONSUMERS).unwrap(),
+        );
+        let (consumer, sink) = ingest
+            .subscribe(OverflowPolicy::DropNewest, QUEUE_BATCHES)
+            .unwrap();
+        ingest.start().unwrap();
+        let mut producer = Producer {
+            source,
+            channel,
+            consumer,
+            next_delivery_sequence: 0,
+            ingest,
+            sink,
+        };
+
+        let duplicate = fixture_event(source, channel, 1);
+        assert!(!validate_and_advance_delivery(&duplicate, &mut producer));
+        assert_eq!(producer.next_delivery_sequence, 0);
+
+        let mut corrupted = fixture_event(source, channel, 0);
+        corrupted.value = fixture_event(source, channel, 1).value;
+        assert!(!validate_and_advance_delivery(&corrupted, &mut producer));
+        assert_eq!(producer.next_delivery_sequence, 0);
+
+        let expected = fixture_event(source, channel, 0);
+        assert!(validate_and_advance_delivery(&expected, &mut producer));
+        assert_eq!(producer.next_delivery_sequence, 1);
     }
 
     #[test]
