@@ -10,6 +10,21 @@ APP = Path(__file__).resolve().parents[1]
 REPO = APP.parents[1]
 VERSION = tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 
+# These registry releases omit their upstream license files. The notice
+# directory names are shared across packages from the same source revision.
+UPSTREAM_NOTICE_DIRS = {
+    "accesskit-0.25.2": "accesskit",
+    "accesskit_atspi_common-0.21.1": "accesskit",
+    "accesskit_consumer-0.39.2": "accesskit",
+    "accesskit_unix-0.24.1": "accesskit",
+    "accesskit_windows-0.35.2": "accesskit",
+    "accesskit_winit-0.34.2": "accesskit",
+    "clipboard-win-5.4.3": "clipboard-win",
+    "gl_generator-0.14.0": "gl_generator",
+    "khronos_api-3.1.0": "khronos_api",
+    "profiling-1.0.18": "profiling",
+}
+
 
 def notices(destination, target):
     raw = subprocess.check_output(
@@ -35,6 +50,10 @@ def notices(destination, target):
             files.add(root / package["license_file"])
         if package["name"] == "epaint_default_fonts":
             files.update((root / "fonts").glob("*.txt"))
+        upstream_dir = UPSTREAM_NOTICE_DIRS.get(name)
+        if upstream_dir and package["source"] == "registry+https://github.com/rust-lang/crates.io-index":
+            upstream_root = APP / "packaging" / "upstream-notices" / upstream_dir
+            files.update(p for p in upstream_root.iterdir() if p.is_file())
         lines.append(f"{name}: {package['license'] or 'See included license file'}")
         for file in sorted(files):
             origin = "package" if file.parent == root else ("fonts" if file.parent.name == "fonts" else "upstream")
