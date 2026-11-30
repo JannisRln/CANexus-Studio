@@ -7,9 +7,85 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = ["AGENTS.md", "LICENSE", "docs/requirements/README.md", "docs/development/README.md", "docs/development/STATUS.md", "docs/development/BACKLOG.md", "docs/development/DECISIONS.md"]
 VALID = {"Planned", "Ready", "In Progress", "Blocked", "Done"}
+TASK_ID = re.compile(r"DEV-\d{3}")
+
+
+def parse_tasks(backlog):
+    """Return backlog tasks keyed by ID, with parsed dependencies."""
+    tasks = {}
+    for row in backlog.splitlines():
+        if not re.match(r"^\| DEV-\d{3} \|", row):
+            continue
+        fields = [value.strip() for value in row.strip().strip("|").split("|")]
+        if len(fields) == 6:
+            tasks[fields[0]] = {
+                "milestone": fields[1],
+                "status": fields[3],
+                "dependency_clauses": [
+                    clause.strip()
+                    for clause in re.split(r"[,;]", fields[4])
+                    if clause.strip()
+                ],
+            }
+    return tasks
+
+
+def mermaid_label(value):
+    """Escape text for a quoted Mermaid node label."""
+    value = " ".join(value.split())
+    return (value.replace("&", "&amp;")
+            .replace('"', "#quot;")
+            .replace("[", "#91;")
+            .replace("]", "#93;")
+            .replace("|", "#124;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def render_dependency_graph(backlog):
+    tasks = parse_tasks(backlog)
+    open_tasks = {
+        task_id: task
+        for task_id, task in tasks.items()
+        if task["status"] != "Done"
+    }
+    external_nodes = {}
+    edges = []
+
+    for task_id, task in open_tasks.items():
+        for clause in task["dependency_clauses"]:
+            dependencies = TASK_ID.findall(clause)
+            if dependencies:
+                edges.extend(
+                    (task_id, dependency)
+                    for dependency in dependencies
+                    if dependency in open_tasks
+                )
+            else:
+                external = " ".join(clause.split())
+                if external.lower() != "none":
+                    external_nodes.setdefault(external, f"external_{len(external_nodes)}")
+                    edges.append((task_id, external_nodes[external]))
+
+    lines = ["flowchart TD"]
+    for task_id, task in open_tasks.items():
+        node_id = task_id.replace("-", "_")
+        label = f'{task_id} — {task["milestone"]} · {task["status"]}'
+        lines.append(f'    {node_id}["{mermaid_label(label)}"]')
+    for label, node_id in external_nodes.items():
+        lines.append(f'    {node_id}["{mermaid_label(label)}"]')
+    lines.extend(
+        f"    {task_id.replace('-', '_')} --> {dependency.replace('-', '_') if dependency.startswith('DEV-') else dependency}"
+        for task_id, dependency in edges
+    )
+    return "\n".join(lines)
 
 
 def main():
+    graph_only = sys.argv[1:] == ["--dependency-graph"]
+    if sys.argv[1:] and not graph_only:
+        print("Usage: check_project_state.py [--dependency-graph]", file=sys.stderr)
+        return 2
     errors = [f"Missing {p}" for p in REQUIRED if not (ROOT / p).is_file()]
     if errors:
         print("\n".join(errors), file=sys.stderr)
@@ -34,6 +110,9 @@ def main():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
+    if graph_only:
+        print(render_dependency_graph(backlog))
+        return 0
     print(f"Project state valid: {len(ids)} tracked tasks")
     return 0
 
