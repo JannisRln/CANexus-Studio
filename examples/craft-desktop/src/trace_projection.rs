@@ -1,0 +1,212 @@
+use std::collections::{hash_map::Entry, HashMap};
+
+use canexus_core::{
+    can::{CanFormat, CanFrame, CanId},
+    event::{ChannelId, EventDirection, Observed},
+    SourceId,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TraceMode {
+    #[default]
+    Chronological,
+    Fixed,
+}
+
+#[derive(Debug)]
+pub(crate) struct TraceRow<'a> {
+    pub(crate) event: &'a Observed<CanFrame>,
+    pub(crate) first_sequence: u64,
+    pub(crate) count: u64,
+    pub(crate) cycle_ticks: Option<u64>,
+}
+
+impl<'a> TraceRow<'a> {
+    fn new(event: &'a Observed<CanFrame>) -> Self {
+        Self {
+            event,
+            first_sequence: event.id.sequence,
+            count: 1,
+            cycle_ticks: None,
+        }
+    }
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct MessageIdentity {
+    source: SourceId,
+    channel: ChannelId,
+    id: CanId,
+    direction: EventDirection,
+    format: CanFormat,
+    remote: bool,
+}
+
+impl From<&Observed<CanFrame>> for MessageIdentity {
+    fn from(event: &Observed<CanFrame>) -> Self {
+        let flags = event.value.flags();
+        Self {
+            source: event.id.source,
+            channel: event.channel,
+            id: event.value.id(),
+            direction: event.direction,
+            format: flags.format,
+            remote: flags.remote,
+        }
+    }
+}
+
+pub(crate) fn same_identity(a: &Observed<CanFrame>, b: &Observed<CanFrame>) -> bool {
+    MessageIdentity::from(a) == MessageIdentity::from(b)
+}
+
+/// Projects matching events in capture order. Counts and cycles use the supplied history.
+pub(crate) fn project_rows<'a>(
+    events: impl IntoIterator<Item = &'a Observed<CanFrame>>,
+    mode: TraceMode,
+) -> Vec<TraceRow<'a>> {
+    if mode == TraceMode::Chronological {
+        return events.into_iter().map(TraceRow::new).collect();
+    }
+
+    let mut rows: Vec<TraceRow<'a>> = Vec::new();
+    let mut positions: HashMap<MessageIdentity, usize> = HashMap::new();
+    for event in events {
+        match positions.entry(MessageIdentity::from(event)) {
+            Entry::Vacant(entry) => {
+                entry.insert(rows.len());
+                rows.push(TraceRow::new(event));
+            }
+            Entry::Occupied(entry) => {
+                let row = &mut rows[*entry.get()];
+                row.cycle_ticks = event
+                    .timestamp
+                    .delta_ticks(row.event.timestamp)
+                    .and_then(|delta| u64::try_from(delta).ok());
+                row.event = event;
+                row.count = row.count.saturating_add(1);
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::{
+        can::CanFrameFlags,
+        event::RawEventId,
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+    };
+
+    fn event(sequence: u64) -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(0),
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            direction: EventDirection::Rx,
+            timestamp: EventTimestamp::new(
+                10 * sequence,
+                ClockDomainId::new(0),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            value: CanFrame::new(
+                CanId::standard(0x123).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[u8::try_from(sequence).unwrap()],
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn fixed_updates_in_place_and_chronological_retains_each_event() {
+        let first = event(1);
+        let other = Observed {
+            channel: ChannelId::new(1),
+            ..event(2)
+        };
+        let events = [first, other, event(3), event(4)];
+
+        let fixed = project_rows(&events, TraceMode::Fixed);
+        assert_eq!(fixed.len(), 2);
+        assert_eq!(fixed[0].event, &events[3]);
+        assert_eq!(fixed[0].first_sequence, first.id.sequence);
+        assert!(same_identity(&first, fixed[0].event));
+        assert!(!same_identity(&other, fixed[0].event));
+        assert_eq!(fixed[0].event.value.data(), &[4]);
+        assert_eq!(fixed[0].count, 3);
+        assert_eq!(fixed[0].cycle_ticks, Some(10));
+        assert_eq!(fixed[1].event, &other);
+        assert_eq!(fixed[1].count, 1);
+        assert_eq!(fixed[1].cycle_ticks, None);
+
+        let chronological = project_rows(&events, TraceMode::Chronological);
+        assert!(chronological.iter().map(|row| row.event).eq(&events));
+    }
+
+    #[test]
+    fn fixed_separates_message_identities() {
+        let first = event(1);
+        let remote = CanFrameFlags {
+            remote: true,
+            ..CanFrameFlags::CLASSIC
+        };
+        let events = [
+            first,
+            Observed {
+                id: RawEventId {
+                    source: SourceId::new(1),
+                    ..first.id
+                },
+                ..first
+            },
+            Observed {
+                channel: ChannelId::new(1),
+                ..first
+            },
+            Observed {
+                direction: EventDirection::Tx,
+                ..first
+            },
+            Observed {
+                value: CanFrame::new(
+                    CanId::extended(0x123).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    0,
+                    &[],
+                )
+                .unwrap(),
+                ..first
+            },
+            Observed {
+                value: CanFrame::new(first.value.id(), CanFrameFlags::FD, 0, &[]).unwrap(),
+                ..first
+            },
+            Observed {
+                value: CanFrame::new(first.value.id(), remote, 0, &[]).unwrap(),
+                ..first
+            },
+        ];
+        assert_eq!(project_rows(&events, TraceMode::Fixed).len(), events.len());
+    }
+
+    #[test]
+    fn fixed_cycle_is_unknown_after_clock_change() {
+        let mut second = event(2);
+        second.timestamp.domain = ClockDomainId::new(1);
+        let rows = [event(1), second];
+        let fixed = project_rows(&rows, TraceMode::Fixed);
+
+        assert_eq!(fixed[0].count, 2);
+        assert_eq!(fixed[0].cycle_ticks, None);
+    }
+}
