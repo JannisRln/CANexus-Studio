@@ -18,15 +18,31 @@ if [[ ! -r "$1" ]]; then
   echo "Package file is not readable: $1" >&2
   exit 2
 fi
+host_ca_bundle=/etc/ssl/certs/ca-certificates.crt
+if [[ ! -r "$host_ca_bundle" ]]; then
+  echo "Host CA bundle is not readable: $host_ca_bundle" >&2
+  exit 2
+fi
 
 package=$(realpath "$1")
 
 echo "Checking Ubuntu package in pinned image $image"
 timeout --foreground 240s docker run --rm --platform linux/amd64 \
   --mount "type=bind,source=$package,target=/tmp/canexus-studio.deb,readonly" \
+  --mount "type=bind,source=$host_ca_bundle,target=/tmp/host-ca-certificates.crt,readonly" \
   "$image" bash -euo pipefail -c '
-    apt-get -o APT::Update::Error-Mode=any update
+    for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      if [[ -f "$source" ]]; then
+        sed -i \
+          -e "s|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g" \
+          -e "s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g" \
+          "$source"
+      fi
+    done
+    apt_options=(-o Acquire::https::CaInfo=/tmp/host-ca-certificates.crt -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
+    apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
     DEBIAN_FRONTEND=noninteractive apt-get \
+      "${apt_options[@]}" \
       -oDpkg::Options::=--path-include=/usr/share/doc/canexus-studio/* \
       install --yes --no-install-recommends /tmp/canexus-studio.deb xvfb xauth
 
@@ -44,10 +60,19 @@ timeout --foreground 240s docker run --rm --platform linux/amd64 \
     useradd --create-home --shell /bin/bash canexus-smoke
     runuser --user canexus-smoke -- test -x "$application"
     runuser --user canexus-smoke -- test -r "$notices"
-    runuser --user canexus-smoke -- env \
+    if runuser --user canexus-smoke -- env \
       XDG_CACHE_HOME=/tmp/canexus-smoke-cache \
       LIBGL_ALWAYS_SOFTWARE=1 \
-      xvfb-run --auto-servernum timeout 20 "$application" --smoke
+      xvfb-run --auto-servernum timeout 20 "$application" --smoke; then
+      :
+    else
+      status=$?
+      if [[ $status -eq 124 ]]; then
+        echo "Unprivileged X11 application smoke exceeded its 20 second timeout" >&2
+        exit 125
+      fi
+      exit "$status"
+    fi
     echo "Clean Ubuntu package, notices and unprivileged X11 smoke passed"
   ' || {
     status=$?
