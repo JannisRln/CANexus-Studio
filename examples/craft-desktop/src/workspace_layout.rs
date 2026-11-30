@@ -358,11 +358,15 @@ mod tests {
         save_layout(&path, &split).unwrap();
         assert_eq!(loaded_layout(&path).unwrap(), Some(split));
 
-        let mut trace_columns = TraceColumns::default();
-        trace_columns.data = false;
-        trace_columns.count = false;
-        let mut comparison_columns = TraceColumns::default();
-        comparison_columns.id = false;
+        let trace_columns = TraceColumns {
+            data: false,
+            count: false,
+            ..TraceColumns::default()
+        };
+        let comparison_columns = TraceColumns {
+            id: false,
+            ..TraceColumns::default()
+        };
         save(
             &path,
             &default_layout(),

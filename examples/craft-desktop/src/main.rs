@@ -863,9 +863,11 @@ mod tests {
 
     #[test]
     fn column_projection_keeps_sequence_and_fixed_columns_mode_specific() {
-        let mut columns = workspace_layout::TraceColumns::default();
-        columns.time = false;
-        columns.count = false;
+        let columns = workspace_layout::TraceColumns {
+            time: false,
+            count: false,
+            ..workspace_layout::TraceColumns::default()
+        };
         let chronological = visible_columns(TraceMode::Chronological, &columns)
             .map(|(column, _, _)| *column)
             .collect::<Vec<_>>();
