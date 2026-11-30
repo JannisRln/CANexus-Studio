@@ -5,7 +5,12 @@
 //! Eviction is **retention loss**, not a claim of capture or recorder loss.
 //! Query pages borrow retained events and become stale when history mutates.
 
-use std::{collections::VecDeque, mem::size_of, num::NonZeroUsize};
+use std::{
+    collections::VecDeque,
+    mem::size_of,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 use crate::{
     can::{CanFormat, CanFrame, CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
@@ -13,6 +18,8 @@ use crate::{
     ingest::{BatchLoss, SharedBatch},
     SourceId,
 };
+
+static NEXT_HISTORY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Finite limits for retained raw data, allocation metadata and query pages.
 ///
@@ -143,6 +150,7 @@ pub struct HistoryStats {
 /// A cursor is never a durable recording offset or a wall-clock timestamp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageCursor {
+    history_id: u64,
     source: SourceId,
     version: u64,
     batch_index: usize,
@@ -267,6 +275,7 @@ impl CanTraceFilter {
 /// Views and recorders are separate consumers, and this service never modifies
 /// capture, recorder queues or the source's timestamps.
 pub struct TraceHistory<T> {
+    history_id: u64,
     source: SourceId,
     limits: HistoryLimits,
     batches: VecDeque<SharedBatch<T>>,
@@ -277,9 +286,24 @@ pub struct TraceHistory<T> {
 
 impl<T> TraceHistory<T> {
     /// Initializes an empty source-local history without allocating event storage.
+    ///
+    /// Each instance receives a process-unique identity for its page cursors.
+    /// Creating histories after the process exhausts all nonzero `u64` identities
+    /// panics rather than reusing an identity and accepting an unrelated cursor.
     #[must_use]
     pub fn new(source: SourceId, limits: HistoryLimits) -> Self {
         Self {
+            history_id: NEXT_HISTORY_ID
+                .try_update(Relaxed, Relaxed, |next| {
+                    if next == 0 {
+                        None
+                    } else if next == u64::MAX {
+                        Some(0)
+                    } else {
+                        next.checked_add(1)
+                    }
+                })
+                .expect("trace history identity space exhausted"),
             source,
             limits,
             batches: VecDeque::new(),
@@ -442,7 +466,10 @@ impl<T> TraceHistory<T> {
         let (first_batch, first_event) = match request.cursor {
             None => (0, 0),
             Some(cursor) => {
-                if cursor.source != self.source || cursor.version != self.version {
+                if cursor.history_id != self.history_id
+                    || cursor.source != self.source
+                    || cursor.version != self.version
+                {
                     return Err(PageError::StaleCursor);
                 }
                 (cursor.batch_index, cursor.event_index)
@@ -465,6 +492,7 @@ impl<T> TraceHistory<T> {
                             (batch_index, event_index + 1)
                         };
                         let next = (next_batch < self.batches.len()).then_some(PageCursor {
+                            history_id: self.history_id,
                             source: self.source,
                             version: self.version,
                             batch_index: next_batch,
