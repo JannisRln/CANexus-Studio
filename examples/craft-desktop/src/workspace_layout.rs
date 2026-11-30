@@ -21,7 +21,7 @@ const MAX_BYTES: u64 = 16 * 1024;
 const MAX_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct TraceColumns {
     pub(crate) time: bool,
     pub(crate) channel: bool,
@@ -53,6 +53,43 @@ const DEFAULT_COLUMN_ORDER: [Column; 8] = [
 ];
 const MIN_COLUMN_WIDTH: f32 = 40.0;
 const MAX_COLUMN_WIDTH: f32 = 500.0;
+const MAX_PRESETS: usize = 16;
+const MAX_PRESET_NAME_CHARS: usize = 48;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColumnPreset {
+    pub(crate) name: String,
+    pub(crate) columns: TraceColumns,
+}
+
+pub(crate) fn save_preset(
+    presets: &mut Vec<ColumnPreset>,
+    name: &str,
+    columns: &TraceColumns,
+) -> Result<(), &'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_PRESET_NAME_CHARS {
+        return Err("Enter a preset name of 1 to 48 characters.");
+    }
+    if presets
+        .iter()
+        .any(|preset| preset.name.to_lowercase() == name.to_lowercase())
+    {
+        return Err("A preset with that name already exists.");
+    }
+    if presets.len() >= MAX_PRESETS {
+        return Err("The workspace already has 16 column presets.");
+    }
+    columns
+        .validate()
+        .map_err(|_| "The current column layout is invalid.")?;
+    presets.push(ColumnPreset {
+        name: name.to_owned(),
+        columns: columns.clone(),
+    });
+    Ok(())
+}
 
 impl Default for TraceColumns {
     fn default() -> Self {
@@ -183,6 +220,7 @@ pub(crate) struct SavedWorkspace {
     pub(crate) layout: Layout<Panel>,
     pub(crate) trace_columns: TraceColumns,
     pub(crate) comparison_columns: TraceColumns,
+    pub(crate) column_presets: Vec<ColumnPreset>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -196,6 +234,8 @@ struct SavedLayout {
     trace_columns: TraceColumns,
     #[serde(default)]
     comparison_columns: TraceColumns,
+    #[serde(default)]
+    column_presets: Vec<ColumnPreset>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -377,6 +417,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
     saved.trace_columns.validate()?;
     saved.comparison_columns.validate()?;
+    validate_presets(&saved.column_presets)?;
     if saved.version != VERSION {
         return Err(invalid(format!(
             "Unsupported workspace layout version {}",
@@ -392,6 +433,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         layout,
         trace_columns: saved.trace_columns,
         comparison_columns: saved.comparison_columns,
+        column_presets: saved.column_presets,
     }))
 }
 
@@ -400,10 +442,12 @@ pub(crate) fn save(
     layout: &Layout<Panel>,
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
+    column_presets: &[ColumnPreset],
 ) -> io::Result<()> {
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
+    validate_presets(column_presets)?;
     if !layout.floating.is_empty() {
         return Err(invalid("Dock floating panes before saving the workspace"));
     }
@@ -416,6 +460,7 @@ pub(crate) fn save(
             .transpose()?,
         trace_columns: trace_columns.clone(),
         comparison_columns: comparison_columns.clone(),
+        column_presets: column_presets.to_vec(),
     };
     let directory = path
         .parent()
@@ -434,6 +479,27 @@ pub(crate) fn save(
     Ok(())
 }
 
+fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
+    if presets.len() > MAX_PRESETS {
+        return Err(invalid("Workspace supports at most 16 column presets"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for preset in presets {
+        let normalized = preset.name.trim().to_lowercase();
+        if normalized.is_empty()
+            || preset.name.chars().count() > MAX_PRESET_NAME_CHARS
+            || normalized != preset.name.to_lowercase()
+            || !names.insert(normalized)
+        {
+            return Err(invalid(
+                "Column preset names must be unique and 1 to 48 characters",
+            ));
+        }
+        preset.columns.validate()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +511,7 @@ mod tests {
             layout,
             &TraceColumns::default(),
             &TraceColumns::default(),
+            &[],
         )
     }
 
@@ -473,16 +540,20 @@ mod tests {
             id: false,
             ..TraceColumns::default()
         };
+        let mut presets = Vec::new();
+        save_preset(&mut presets, "High throughput", &trace_columns).unwrap();
         save(
             &path,
             &default_layout(),
             &trace_columns,
             &comparison_columns,
+            &presets,
         )
         .unwrap();
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved.trace_columns, trace_columns);
         assert_eq!(saved.comparison_columns, comparison_columns);
+        assert_eq!(saved.column_presets, presets);
 
         for root in [
             Some(Node::Split {
@@ -538,6 +609,24 @@ mod tests {
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved.trace_columns, TraceColumns::default());
         assert_eq!(saved.comparison_columns, TraceColumns::default());
+        assert!(saved.column_presets.is_empty());
+    }
+
+    #[test]
+    fn preset_names_are_unique_and_duplicate_saves_preserve_the_original() {
+        let mut presets = Vec::new();
+        let compact = TraceColumns {
+            data: false,
+            width_sequence: 72.0,
+            ..TraceColumns::default()
+        };
+        save_preset(&mut presets, "Compact", &compact).unwrap();
+        assert_eq!(
+            save_preset(&mut presets, " compact ", &TraceColumns::default()),
+            Err("A preset with that name already exists.")
+        );
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].columns, compact);
     }
 
     #[test]
@@ -570,6 +659,8 @@ mod tests {
             r#"{"version":1,"root":null,"trace_columns":{"order":["unknown"]}}"#,
             r#"{"version":1,"root":null,"trace_columns":{"width_id":39.0}}"#,
             r#"{"version":1,"root":null,"comparison_columns":{"width_cycle":501.0}}"#,
+            r#"{"version":1,"root":null,"trace_columns":{"width_time":80.0,"unknown":true}}"#,
+            r#"{"version":1,"root":null,"column_presets":[{"name":"Compact","columns":{}},{"name":"compact","columns":{}}]}"#,
         ] {
             fs::write(&path, input).unwrap();
             assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
