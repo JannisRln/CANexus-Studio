@@ -542,13 +542,19 @@ impl App {
 
     fn start(&mut self) {
         self.output = Arc::new(Mutex::new(Snapshot::default()));
-        self.trace.selected = None;
-        self.frozen = None;
+        self.reset_session_view();
         self.error = None;
         match Capture::start(Arc::clone(&self.output)) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
         }
+    }
+
+    fn reset_session_view(&mut self) {
+        self.trace.selected = None;
+        self.comparison_trace.selected = None;
+        self.inspector_source = Panel::Trace;
+        self.frozen = None;
     }
 }
 
@@ -838,6 +844,29 @@ mod tests {
         );
         assert_eq!(primary.selected, Some(snapshot.rows[0]));
         assert_eq!(comparison.selected, Some(snapshot.rows[1]));
+    }
+
+    #[test]
+    fn starting_a_session_clears_both_selections_but_keeps_comparison_view_settings() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.comparison_trace.mode = TraceMode::Fixed;
+        app.comparison_trace.controls.get_mut(TraceMode::Fixed).id = "123".into();
+        app.comparison_trace.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
+        app.comparison_trace.selected = Some(snapshot.rows[0]);
+        app.trace.selected = Some(snapshot.rows[1]);
+        app.inspector_source = Panel::ComparisonTrace;
+        app.frozen = Some(snapshot);
+
+        app.reset_session_view();
+
+        assert_eq!(app.trace.selected, None);
+        assert_eq!(app.comparison_trace.selected, None);
+        assert_eq!(app.inspector_source, Panel::Trace);
+        assert!(app.frozen.is_none());
+        assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
+        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).id, "123");
+        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).sort, Column::Count);
     }
 
     #[test]
