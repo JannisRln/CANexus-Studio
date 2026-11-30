@@ -318,7 +318,7 @@ impl Panels<'_> {
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
-                for &(column, label, width) in visible_columns(mode, &trace.columns) {
+                for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
@@ -329,7 +329,7 @@ impl Panels<'_> {
                     } else {
                         label
                     };
-                    let drag_id = egui::Id::new(("trace-column", *panel, column));
+                    let drag_id = egui::Id::unique(("trace-column", *panel, column));
                     let response = ui
                         .dnd_drag_source(
                             drag_id,
@@ -921,7 +921,8 @@ mod tests {
             ..workspace_layout::TraceColumns::default()
         };
         let chronological = visible_columns(TraceMode::Chronological, &columns)
-            .map(|(column, _, _)| *column)
+            .into_iter()
+            .map(|(column, _, _)| column)
             .collect::<Vec<_>>();
         assert_eq!(
             chronological,
@@ -935,7 +936,8 @@ mod tests {
         );
 
         let fixed = visible_columns(TraceMode::Fixed, &columns)
-            .map(|(column, _, _)| *column)
+            .into_iter()
+            .map(|(column, _, _)| column)
             .collect::<Vec<_>>();
         assert_eq!(
             fixed,
