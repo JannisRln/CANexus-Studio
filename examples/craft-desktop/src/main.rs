@@ -27,6 +27,7 @@ use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Panel {
     Trace,
+    ComparisonTrace,
     Inspector,
 }
 
@@ -115,7 +116,9 @@ impl Trace {
 
 struct Panels<'a> {
     snapshot: &'a Snapshot,
-    trace: &'a mut Trace,
+    primary: &'a mut Trace,
+    comparison: &'a mut Trace,
+    inspector_source: &'a mut Panel,
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -125,14 +128,44 @@ impl DockContent<Panel> for Panels<'_> {
 
     fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
         match panel {
-            Panel::Trace => self.trace(ui),
-            Panel::Inspector => inspector(ui, self.trace.inspected_frame(self.snapshot)),
+            Panel::Trace | Panel::ComparisonTrace => {
+                let (primary, comparison, inspector_source) = (
+                    &mut self.primary,
+                    &mut self.comparison,
+                    &mut self.inspector_source,
+                );
+                let trace = if *panel == Panel::Trace {
+                    primary
+                } else {
+                    comparison
+                };
+                ui.push_id(*panel, |ui| {
+                    Self::trace(ui, self.snapshot, trace, panel, inspector_source)
+                });
+            }
+            Panel::Inspector => {
+                let trace = if *self.inspector_source == Panel::ComparisonTrace {
+                    &self.comparison
+                } else {
+                    &self.primary
+                };
+                inspector(ui, trace.inspected_frame(self.snapshot));
+                ui.label(format!(
+                    "Following {}",
+                    if *self.inspector_source == Panel::ComparisonTrace {
+                        "Comparison Trace"
+                    } else {
+                        "Trace"
+                    }
+                ));
+            }
         }
     }
 
     fn logical_label(&self, panel: &Panel) -> String {
         match panel {
             Panel::Trace => "Trace",
+            Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
         }
         .into()
@@ -140,24 +173,35 @@ impl DockContent<Panel> for Panels<'_> {
 }
 
 impl Panels<'_> {
-    fn trace(&mut self, ui: &mut egui::Ui) {
+    fn trace(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        trace: &mut Trace,
+        panel: &Panel,
+        inspector_source: &mut Panel,
+    ) {
         ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut self.trace.mode,
-                TraceMode::Chronological,
-                "Chronological",
-            );
-            ui.selectable_value(&mut self.trace.mode, TraceMode::Fixed, "Fixed");
-            if self.trace.mode == TraceMode::Fixed {
+            ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
+            ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
+            if trace.mode == TraceMode::Fixed {
                 ui.label("One row per message · counts within retained history");
             }
         });
-        let mode = self.trace.mode;
-        ui.push_id(mode == TraceMode::Fixed, |ui| self.trace_view(ui, mode));
+        let mode = trace.mode;
+        ui.push_id(mode == TraceMode::Fixed, |ui| {
+            Self::trace_view(ui, snapshot, mode, trace, inspector_source, panel)
+        });
     }
 
-    fn trace_view(&mut self, ui: &mut egui::Ui, mode: TraceMode) {
-        let controls = self.trace.controls.get_mut(mode);
+    fn trace_view(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        mode: TraceMode,
+        trace: &mut Trace,
+        inspector_source: &mut Panel,
+        panel: &Panel,
+    ) {
+        let controls = trace.controls.get_mut(mode);
         ui.horizontal_wrapped(|ui| {
             ui.strong("View filters");
             for (label, value, hint) in [
@@ -203,7 +247,7 @@ impl Panels<'_> {
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let controls = self.trace.controls.get_mut(mode);
+                let controls = trace.controls.get_mut(mode);
                 let fixed_columns = if mode == TraceMode::Fixed {
                     &FIXED_COLUMNS[..]
                 } else {
@@ -215,8 +259,7 @@ impl Panels<'_> {
                         .chain(fixed_columns)
                         .chain(&[(Column::Data, "Data", 82.0)])
                 {
-                    let label = if self.trace.mode == TraceMode::Fixed && column == Column::Sequence
-                    {
+                    let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
                         label.to_owned()
@@ -236,7 +279,7 @@ impl Panels<'_> {
                 }
             });
             ui.separator();
-            let rows = match self.trace.rows(self.snapshot) {
+            let rows = match trace.rows(snapshot) {
                 Ok(rows) => rows,
                 Err(error) => {
                     ui.label(error);
@@ -248,7 +291,7 @@ impl Panels<'_> {
                 ui.label("No frames match the current view.");
                 return;
             }
-            let controls = self.trace.controls.get(mode);
+            let controls = trace.controls.get(mode);
             let follow = mode == TraceMode::Chronological
                 && controls.follow
                 && controls.sort == Column::Sequence
@@ -259,8 +302,8 @@ impl Panels<'_> {
                     for row in &rows[visible] {
                         let event = row.event;
                         ui.horizontal(|ui| {
-                            let selected = self.trace.selected.as_ref().is_some_and(|row| {
-                                if self.trace.mode == TraceMode::Fixed {
+                            let selected = trace.selected.as_ref().is_some_and(|row| {
+                                if trace.mode == TraceMode::Fixed {
                                     same_identity(row, event)
                                 } else {
                                     row.id == event.id
@@ -277,7 +320,8 @@ impl Panels<'_> {
                                 )
                                 .clicked()
                             {
-                                self.trace.selected = Some(*event);
+                                trace.selected = Some(*event);
+                                *inspector_source = *panel;
                             }
                             ui.add_sized(
                                 [90.0, 25.0],
@@ -304,7 +348,7 @@ impl Panels<'_> {
                                 [85.0, 25.0],
                                 egui::Label::new(format_name(event.value.flags().format)),
                             );
-                            if self.trace.mode == TraceMode::Fixed {
+                            if trace.mode == TraceMode::Fixed {
                                 ui.add_sized([72.0, 25.0], egui::Label::new(row.count.to_string()));
                                 let cycle = row
                                     .cycle_ticks
@@ -388,6 +432,9 @@ struct App {
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
     trace: Trace,
+    comparison_trace: Trace,
+    // Inspector follows the trace most recently selected from; hiding either pane retains its state.
+    inspector_source: Panel,
     output: Arc<Mutex<Snapshot>>,
     frozen: Option<Snapshot>,
     capture: Option<Capture>,
@@ -421,6 +468,8 @@ impl App {
                 mode: preview_mode.unwrap_or_default(),
                 ..Trace::default()
             },
+            comparison_trace: Trace::default(),
+            inspector_source: Panel::Trace,
             output: Arc::new(Mutex::new(Snapshot::default())),
             frozen: None,
             capture: None,
@@ -461,6 +510,11 @@ impl App {
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
+            (
+                Panel::ComparisonTrace,
+                "Hide Comparison Trace",
+                "Show Comparison Trace",
+            ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
         ] {
             let open = self.layout.contains(&panel);
@@ -579,7 +633,9 @@ impl eframe::App for App {
                 &style,
                 &mut Panels {
                     snapshot: self.frozen.as_ref().unwrap_or(&snapshot),
-                    trace: &mut self.trace,
+                    primary: &mut self.trace,
+                    comparison: &mut self.comparison_trace,
+                    inspector_source: &mut self.inspector_source,
                 },
             )
             .actions;
@@ -637,7 +693,12 @@ fn default_layout() -> Layout<Panel> {
         root: Some(Node::Split {
             axis: SplitAxis::Horizontal,
             size: SplitSize::Ratio(0.73),
-            first: Box::new(tabs(Panel::Trace)),
+            first: Box::new(Node::Split {
+                axis: SplitAxis::Vertical,
+                size: SplitSize::Ratio(0.5),
+                first: Box::new(tabs(Panel::Trace)),
+                second: Box::new(tabs(Panel::ComparisonTrace)),
+            }),
             second: Box::new(tabs(Panel::Inspector)),
         }),
         floating: Vec::new(),
@@ -747,6 +808,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 0, 3]
         );
+    }
+
+    #[test]
+    fn primary_and_comparison_traces_keep_independent_view_state() {
+        let snapshot = captured_fixture();
+        let mut primary = Trace::default();
+        let mut comparison = Trace::default();
+        primary.mode = TraceMode::Fixed;
+        primary.controls.get_mut(TraceMode::Fixed).id =
+            format!("{:X}", snapshot.rows[0].value.id().raw());
+        primary.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
+        primary.selected = Some(snapshot.rows[0]);
+
+        comparison.mode = TraceMode::Chronological;
+        comparison.controls.get_mut(TraceMode::Chronological).id =
+            format!("{:X}", snapshot.rows[1].value.id().raw());
+        comparison.controls.get_mut(TraceMode::Chronological).sort = Column::Time;
+        comparison.selected = Some(snapshot.rows[1]);
+
+        assert_eq!(primary.rows(&snapshot).unwrap().len(), 1);
+        assert_eq!(comparison.rows(&snapshot).unwrap().len(), 1);
+        assert_eq!(primary.mode, TraceMode::Fixed);
+        assert_eq!(comparison.mode, TraceMode::Chronological);
+        assert_eq!(primary.controls.get(TraceMode::Fixed).sort, Column::Count);
+        assert_eq!(
+            comparison.controls.get(TraceMode::Chronological).sort,
+            Column::Time
+        );
+        assert_eq!(primary.selected, Some(snapshot.rows[0]));
+        assert_eq!(comparison.selected, Some(snapshot.rows[1]));
     }
 
     #[test]
