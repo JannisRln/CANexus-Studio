@@ -17,6 +17,13 @@ Review baseline: main at `9f1723b`, 2026-11-24. The [target architecture](TARGET
 | SCR, TEST, CMD, AI | Shared command service, isolated Python workers, optional MCP client. Open. | DEV-017..021 and v0.7 fixtures 8–9: worker crash isolation, GUI/CLI parity, stale handles, denied mutations and audit. |
 | PLG, GEN | Capability registry, versioned external panel contracts and scheduler extension points. Open. | DEV-026: independently built panel, version mismatch, unload and restore. DEV-014/015: post-v1 generator fixtures after scheduler and protocol prerequisites. |
 
+## DEV-009 headless verification
+
+| Requirement | Implementation | Verification and scope |
+|---|---|---|
+| `REQ-ARCH-001`, `REQ-SYS-001` | `canexus-cli virtual-trace` drives the bundled mixed CAN fixture through the capture session, a bounded receiver and the RAM history query without GUI dependencies. | [CLI integration tests](../../crates/canexus-cli/tests/virtual_trace.rs) exercise the binary and check all fixture rows and the final counts. This covers local headless fixture capture. |
+| `REQ-ARCH-005/009`, `REQ-CORE-002` | The command uses the existing shared batches, independent receiver and capture session. | The CLI test checks that all accepted events reach history. The session suite covers sparse timed flush and overload. Production throughput, recording and GUI parity remain open. |
+
 ## Contracts for the first integrated analyzer
 
 1. **Session and time.** The runtime owns start, timed sparse flush, subscription changes, stop/drain and generation invalidation. Every asynchronous result carries a generation. Reconnect creates a fresh generation even for the same adapter. Publication and subscription changes have a defined ordering. On stop, fence intake, flush accepted events, drain or report the recorder incomplete, then invalidate remaining work. Bound drain time. Queues may fill, so final health and known loss ranges must remain readable outside data queues.

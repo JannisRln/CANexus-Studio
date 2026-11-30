@@ -6,6 +6,16 @@ CANexus-Studio is a cross-platform CAN engineering application in development.
 
 Install the Windows x64 or Ubuntu 24.04 amd64 package from the [desktop build workflow](https://github.com/JannisRln/CANexus-Studio/actions/workflows/craft-desktop-proof.yml). The preview includes virtual Classic CAN and CAN FD live capture, Start/Stop, a filterable Trace, and a frame inspector. See the [install and build guide](examples/craft-desktop/README.md).
 
+## Headless virtual Trace
+
+From a source checkout with the pinned Rust toolchain, run:
+
+```sh
+cargo run -p canexus-cli -- virtual-trace
+```
+
+The command captures the bundled Classic CAN and CAN FD fixture in RAM and prints tab-separated frames followed by capture, delivery and retention counts. The fixture runs without a display or a physical adapter. Run `canexus-cli --help` for command usage.
+
 ## Product direction
 
 A standalone Windows/Linux desktop application combining CAN/CAN FD monitoring, analysis, diagnostics, calibration, and automation. The target combines a headless Rust Core, egui desktop UI and Craft components behind a workspace adapter, with typed extension contracts. The [GUI migration ADR](docs/requirements/26-adr-012-egui-craft-ui.md) records the direction and the verified Slint prototype baseline.
