@@ -20,7 +20,7 @@ window=
 for attempt in {1..200}; do
     kill -0 "$app_pid"
     if grep -Fxq 'CANexus Studio preview ready' "$app_log"; then
-        window=$(xdotool search --onlyvisible --pid "$app_pid" --name '^CANexus Studio$' --all || true)
+        window=$(xdotool search --all --onlyvisible --pid "$app_pid" --name '^CANexus Studio$' || true)
         if [[ -n "$window" ]]; then
             break
         fi
