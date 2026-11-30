@@ -1,4 +1,4 @@
-use std::{env, mem::size_of, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, mem::size_of, process::ExitCode, time::Duration};
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -15,7 +15,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
-    match run(env::args().skip(1)) {
+    match run(env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("canexus-cli: {error}");
@@ -24,20 +24,30 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut arguments = arguments;
-    match (arguments.next().as_deref(), arguments.next()) {
-        (None, None) => {
-            println!("CANexus-Studio bootstrap (source {})", SOURCE.get());
+fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let arguments = arguments
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| format!("arguments must be valid Unicode\n\n{HELP}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match arguments.as_slice() {
+        [] => {
+            println!("CANexus-Studio bootstrap (source 0)");
             Ok(())
         }
-        (Some("--help" | "-h"), None) => {
+        [command] if command == "--help" || command == "-h" => {
             print!("{HELP}");
             Ok(())
         }
-        (Some("virtual-trace"), None) => virtual_trace(),
-        (Some(command), _) => Err(format!("unknown command or argument `{command}`\n\n{HELP}")),
-        (None, Some(_)) => Err(format!("unexpected argument\n\n{HELP}")),
+        [command] if command == "virtual-trace" => virtual_trace(),
+        [command, trailing @ ..]
+            if command == "virtual-trace" || command == "--help" || command == "-h" =>
+        {
+            Err(format!("unexpected argument `{}`\n\n{HELP}", trailing[0]))
+        }
+        [command, ..] => Err(format!("unknown command `{command}`\n\n{HELP}")),
     }
 }
 
@@ -113,8 +123,9 @@ fn virtual_trace() -> Result<(), String> {
     if status.incomplete_delivery {
         return Err("Capture ended with incomplete receiver delivery".into());
     }
-    let subscription = receiver
-        .status()
+    let subscription = status
+        .subscriptions
+        .first()
         .ok_or_else(|| "Capture receiver status is unavailable".to_string())?;
     if subscription.overflow_events != 0 || subscription.discarded_events != 0 {
         return Err(format!(
@@ -146,7 +157,7 @@ fn virtual_trace() -> Result<(), String> {
         CanFormat::Classic => "classic",
         CanFormat::Fd => "fd",
     };
-    println!("seq\ttick\tchannel\tdirection\tid\tformat\tdlc\tdata");
+    println!("seq\ttick_us\tchannel\tdirection\tid\tformat\tflags\tdlc\tdata");
     for event in page.rows {
         let id = event.value.id();
         let id_width = if id.is_extended() { 8 } else { 3 };
@@ -161,14 +172,31 @@ fn virtual_trace() -> Result<(), String> {
             canexus_core::event::EventDirection::Rx => "rx",
             canexus_core::event::EventDirection::Tx => "tx",
         };
+        let frame_flags = event.value.flags();
+        let mut flag_names = Vec::with_capacity(3);
+        if frame_flags.remote {
+            flag_names.push("rtr");
+        }
+        if frame_flags.bit_rate_switch {
+            flag_names.push("brs");
+        }
+        if frame_flags.error_state_indicator {
+            flag_names.push("esi");
+        }
+        let flags = if flag_names.is_empty() {
+            "-".to_string()
+        } else {
+            flag_names.join("|")
+        };
         println!(
-            "{}\t{}\t{}\t{}\t{:0id_width$X}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{:0id_width$X}\t{}\t{}\t{}\t{}",
             event.id.sequence,
             event.timestamp.ticks,
             event.channel.get(),
             direction,
             id.raw(),
-            format_name(event.value.flags().format),
+            format_name(frame_flags.format),
+            flags,
             event.value.dlc(),
             data
         );
