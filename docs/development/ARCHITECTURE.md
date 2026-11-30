@@ -22,6 +22,8 @@ The Rust workspace contains:
 
 The current source code does not include a physical HAL, production recorder, protocol engines, central measurement engine, general application service facade or stable external plugin ABI. Successful Rust CI must not be confused with interactive GUI/hardware validation.
 
+Fetched `main` at `4c4c69d` includes merged PR #40's static CRT packaging change and PR #42's dependency graph check. PR #40's Windows package job verified absent direct VCRUNTIME/MSVCP imports at its PR head. The exact post-merge desktop run [46426759200](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426759200) and PR #42 dependency graph workspace run [46426804202](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426804202) are still running. The latest fully verified `main` baseline remains `9b523da`. [PR #40](https://github.com/JannisRln/CANexus-Studio/pull/40) · [PR #42](https://github.com/JannisRln/CANexus-Studio/pull/42)
+
 ## Architectural dependency direction
 
 `GUI / CLI / scripts / optional AI adapters` → **application services** → **headless domain/runtime services** → **typed core and HAL contracts** → vendor/device implementations.
