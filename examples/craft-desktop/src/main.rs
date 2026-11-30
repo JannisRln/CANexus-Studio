@@ -1,4 +1,5 @@
 mod capture;
+mod native_renderer;
 mod trace_projection;
 
 use canexus_core::{
@@ -11,6 +12,7 @@ use craft_ui::{
     layout::{SplitAxis, SplitSize},
 };
 use eframe::egui;
+use native_renderer::configure_renderer;
 use std::{
     fmt::Write,
     sync::{Arc, Mutex},
@@ -522,16 +524,6 @@ fn default_layout() -> Layout<Panel> {
         floating: Vec::new(),
     }
 }
-
-#[cfg(windows)]
-fn configure_renderer(options: &mut eframe::NativeOptions) {
-    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends = wgpu::Backends::DX12;
-    options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
-}
-
-#[cfg(not(windows))]
-fn configure_renderer(_: &mut eframe::NativeOptions) {}
 
 fn configure_theme(ctx: &egui::Context) {
     let color = egui::Color32::from_rgb;
