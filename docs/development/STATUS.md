@@ -1,9 +1,9 @@
 # Implementation status
 
-**Phase:** M1 — GUI migration architecture and ecosystem review prepared. DEV-024 is the next GUI task.
-**Active tasks:** DEV-024 native and dependency proof is in progress on `spike/DEV-024-craft-desktop`, owned by this implementation session.
-**Latest verified baseline:** DEV-028 [PR #28](https://github.com/JannisRln/CANexus-Studio/pull/28) merged as `2bf56dd`. Its [main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45432818018) passed all Windows/Linux jobs.
-**Last updated:** 2026-11-24
+**Phase:** M1 — the virtual analyzer preview is integrated. DEV-024 platform and dependency verification is in progress.
+**Active tasks:** DEV-024 evidence follow-up on `chore/DEV-024-platform-evidence`, owned by this implementation session.
+**Latest verified baseline:** Desktop preview [PR #31](https://github.com/JannisRln/CANexus-Studio/pull/31) merged as `9b176e5`. The [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45652171718) and [desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45652171742) passed on Windows and Ubuntu.
+**Last updated:** 2026-11-30
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
 
 The live baseline for the migration review is `f158f3e`. Its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) completed successfully on Windows and Linux. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
@@ -25,7 +25,7 @@ The live baseline for the migration review is `f158f3e`. Its [exact-main CI](htt
 
 ## Virtual analyzer desktop preview
 
-The `feat/virtual-desktop-app` branch builds an installable preview from the isolated Craft host. It connects the real headless capture session to bounded RAM Trace history and exposes Start, Stop, frame inspection, ID and format filters, column sorting, follow and independent freezing of the view. The worker and Trace projection are covered by local Rust tests. The package workflow builds an Ubuntu 24.04 amd64 package and a Windows x64 per-user installer, then runs an installed-binary capture smoke test.
+The installable preview on `main` connects the headless capture session to bounded RAM Trace history and exposes Start, Stop, frame inspection, ID and format filters, column sorting, follow and independent freezing of the view. Rust tests cover the worker and Trace projection. The package workflow runs the capture smoke from the installed Windows x64 executable and from the unpacked Ubuntu 24.04 amd64 package under Xvfb.
 
 The preview scope is the virtual desktop workflow. The catalog and production cutover, native Wayland and accessibility evidence, and the wider analyzer requirements retain their existing backlog tasks. The example and installer instructions are in [the desktop preview guide](../../examples/craft-desktop/README.md).
 
@@ -115,10 +115,8 @@ DEV-002 through DEV-007 (except separately listed tasks) are integrated, includi
 
 ## Next action
 
-1. Claim DEV-024 on an isolated branch after verifying the current backlog and open PRs. Record exact Cargo sources and native Windows/Linux results using the [GUI migration plan](GUI-MIGRATION.md).
-2. DEV-023 can proceed independently in Core ingestion with shared-batch budget evidence.
-3. After DEV-024, stage DEV-025 desktop cutover and DEV-022 isolated native floating proof. DEV-008 integrates production Trace after the shell lands.
-4. Reconcile shared status and backlog after each verified merge and record GUI, hardware and benchmark evidence separately from Rust CI.
+1. Complete the DEV-024 [platform and dependency checks](GUI-MIGRATION.md#dev-024-evidence), including the native Wayland run, asset review and screen-reader checks.
+2. After DEV-024, stage DEV-025 desktop cutover and DEV-022 isolated native floating proof. DEV-008 integrates production Trace after the shell lands.
 
 ## DEV-003 original PR evidence (minimal spike complete, native float split to DEV-022)
 
