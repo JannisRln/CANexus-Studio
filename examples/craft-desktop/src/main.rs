@@ -865,8 +865,14 @@ mod tests {
         assert_eq!(app.inspector_source, Panel::Trace);
         assert!(app.frozen.is_none());
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
-        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).id, "123");
-        assert_eq!(app.comparison_trace.controls.get(TraceMode::Fixed).sort, Column::Count);
+        assert_eq!(
+            app.comparison_trace.controls.get(TraceMode::Fixed).id,
+            "123"
+        );
+        assert_eq!(
+            app.comparison_trace.controls.get(TraceMode::Fixed).sort,
+            Column::Count
+        );
     }
 
     #[test]
