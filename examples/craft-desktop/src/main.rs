@@ -166,12 +166,13 @@ impl Panels<'_> {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("CAN ID");
+            let id_label = ui.label("CAN ID");
             ui.add(
                 egui::TextEdit::singleline(&mut self.trace.id)
                     .hint_text("Hexadecimal")
                     .desired_width(100.0),
-            );
+            )
+            .labelled_by(id_label.id);
             ui.selectable_value(&mut self.trace.format, None, "All");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Classic), "Classic");
             ui.selectable_value(&mut self.trace.format, Some(CanFormat::Fd), "FD");
@@ -446,7 +447,11 @@ impl eframe::App for App {
             if ui.button("Reset panels").clicked() {
                 self.layout = default_layout();
             }
-            egui::widgets::global_theme_preference_buttons(ui);
+            let mut theme = ui.options(|options| options.theme_preference);
+            ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
+            ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
+            ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
+            ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
