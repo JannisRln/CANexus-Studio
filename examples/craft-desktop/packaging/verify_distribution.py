@@ -25,10 +25,13 @@ def digest(path: Path) -> tuple[int, str]:
     return size, hasher.hexdigest()
 
 
-def verify(staged_root: Path, installed_root: Path) -> tuple[list[str], list[dict[str, object]]]:
+def verify(
+    staged_root: Path, installed_root: Path
+) -> tuple[list[str], list[dict[str, object]], list[dict[str, object]]]:
     staged = files(staged_root)
     installed = files(installed_root)
     errors: list[str] = []
+    verified: list[dict[str, object]] = []
     extras: list[dict[str, object]] = []
 
     for relative in sorted(staged):
@@ -40,12 +43,14 @@ def verify(staged_root: Path, installed_root: Path) -> tuple[list[str], list[dic
         installed_size, installed_hash = digest(installed_path)
         if (staged_size, staged_hash) != (installed_size, installed_hash):
             errors.append(f"installed file differs from staged file: {relative}")
+            continue
+        verified.append({"path": relative, "size": staged_size, "sha256": staged_hash})
 
     for relative in sorted(installed.keys() - staged.keys()):
         size, sha256 = digest(installed[relative])
         extras.append({"path": relative, "size": size, "sha256": sha256})
 
-    return errors, extras
+    return errors, verified, extras
 
 
 def main() -> int:
@@ -62,7 +67,11 @@ def main() -> int:
             print(f"{name} directory does not exist: {root}", file=sys.stderr)
             return 2
 
-    errors, extras = verify(args.staged, args.installed)
+    if not files(args.staged):
+        print(f"staged directory contains no regular files: {args.staged}", file=sys.stderr)
+        return 2
+
+    errors, verified, extras = verify(args.staged, args.installed)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
@@ -71,9 +80,8 @@ def main() -> int:
             json.dumps(
                 {
                     "ok": not errors,
-                    "verified_file_count": len(files(args.staged)) - sum(
-                        error.startswith("missing installed file:") for error in errors
-                    ),
+                    "verified_file_count": len(verified),
+                    "verified_files": verified,
                     "extras": extras,
                     "errors": errors,
                 },
@@ -81,7 +89,7 @@ def main() -> int:
             )
         )
     else:
-        print(f"Verified staged files: {len(staged) - sum(e.startswith('missing ') for e in errors)}")
+        print(f"Verified staged files: {len(verified)}")
         print(f"Installer-added files: {len(extras)}")
         if errors:
             for extra in extras:
