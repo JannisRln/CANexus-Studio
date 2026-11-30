@@ -12,7 +12,7 @@ def flatten(node):
             yield from flatten(child)
 
 
-def find(name, role=None, timeout=6):
+def find(name, role=None, timeout=6, *, absent=False):
     deadline = monotonic() + timeout
     while monotonic() < deadline:
         matches = [
@@ -22,10 +22,13 @@ def find(name, role=None, timeout=6):
             for node in flatten(app)
             if node.name == name and (role is None or node.getRoleName() == role)
         ]
-        if matches:
+        if absent and not matches:
+            return
+        if not absent and matches:
             return matches[0]
         sleep(0.05)
-    raise AssertionError(f"Missing AT-SPI element {name!r} in role {role!r}")
+    expected = "disappear" if absent else "appear"
+    raise AssertionError(f"AT-SPI element {name!r} in role {role!r} did not {expected}")
 
 
 def click(name, role=None):
@@ -51,11 +54,12 @@ def main():
     find("Cycle (ms)", "label")
     find("DLC 15 · 64 payload bytes", "label")
     click("Chronological", "toggle button")
+    find("Cycle (ms)", "label", absent=True)
     click("Stop", "button")
     find("Stopped", "label")
     print(
-        "AT-SPI API check passed: CAN ID, theme names, capture controls, "
-        "FD Inspector and both Trace modes are exposed and actionable"
+        "AT-SPI API check passed: named CAN ID and theme controls, Dark theme action, "
+        "virtual capture, FD Inspector and both Trace modes"
     )
 
 

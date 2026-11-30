@@ -174,6 +174,8 @@ try {
     foreach ($themeName in @('System theme', 'Dark theme', 'Light theme')) {
         [void] (Wait-ForWindowElement -Window $window -Name $themeName -TimeoutSeconds $TimeoutSeconds)
     }
+    $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
 
     $start = Wait-ForWindowElement -Window $window -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
