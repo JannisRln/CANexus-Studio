@@ -21,6 +21,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-011 | 2026-11-24 | Accepted | Pin the workspace, development toolchain and CI to stable Rust 1.100.0. | Use the current stable compiler for the egui/Craft evaluation and keep the existing GUI building through cutover. [Rust release notes](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/) |
 
+| DEV-DEC-012 | 2026-11-30 | Confirmed | Continue with egui and eframe as the production GUI direction and Craft as the preferred workspace implementation. Retain the Slint/pbSlintDock host as the comparison baseline through the DEV-024 and DEV-025 evidence gates. | The owner confirmed ADR-012 as the production direction for the development mission. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) |
+
 ## Pending
 
 - Precise v1 release feature matrix.

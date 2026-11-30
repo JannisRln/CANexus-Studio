@@ -81,7 +81,8 @@ def linux(binary, output):
         "Section: utils\nPriority: optional\nArchitecture: amd64\n"
         "Maintainer: CANexus Studio contributors\n"
         "Depends: libc6 (>= 2.39), libgcc-s1, libegl1, libgl1, libgl1-mesa-dri, libx11-6, "
-        "libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0\n"
+        "libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, "
+        "libwayland-client0\n"
         "Description: CANexus Studio virtual CAN and CAN FD analyzer\n", encoding="utf-8",
     )
     (desktop / "canexus-studio.desktop").write_text(
