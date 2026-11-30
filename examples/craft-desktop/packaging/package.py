@@ -74,7 +74,6 @@ def linux(binary, output):
         directory.mkdir(parents=True)
     installed = bin_dir / "canexus-studio"
     shutil.copyfile(binary, installed)
-    installed.chmod(0o755)
     notices(docs, "x86_64-unknown-linux-gnu")
     (control / "control").write_text(
         "Package: canexus-studio\n"
@@ -89,6 +88,11 @@ def linux(binary, output):
         "[Desktop Entry]\nType=Application\nName=CANexus Studio\n"
         "Exec=canexus-studio\nTerminal=false\nCategories=Development;Engineering;\n", encoding="utf-8",
     )
+    # Archive modes must make the application and notices readable after a
+    # root-owned install, even when the builder uses a private umask.
+    staging.chmod(0o755)
+    for entry in staging.rglob("*"):
+        entry.chmod(0o755 if entry.is_dir() or entry == installed else 0o644)
     subprocess.run(
         ["dpkg-deb", "--root-owner-group", "--build", str(staging),
          str(output / f"CANexus-Studio-{VERSION}-linux-amd64.deb")], check=True,
