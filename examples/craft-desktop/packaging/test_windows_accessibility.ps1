@@ -1,0 +1,201 @@
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [ValidateNotNullOrEmpty()]
+    [string] $ExecutablePath,
+
+    [Parameter()]
+    [ValidateRange(1, 120)]
+    [int] $TimeoutSeconds = 15
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
+    throw "Packaged application executable was not found: $ExecutablePath"
+}
+
+$fullExecutablePath = (Resolve-Path -LiteralPath $ExecutablePath).Path
+if ([System.IO.Path]::GetExtension($fullExecutablePath) -ine '.exe') {
+    throw "Expected a packaged Windows executable (.exe): $fullExecutablePath"
+}
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$application = $null
+
+function Get-ApplicationWindow {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process] $Process
+    )
+
+    $Process.Refresh()
+    if ($Process.HasExited) {
+        throw "CANexus Studio exited before its window became available (exit code $($Process.ExitCode))."
+    }
+    if ($Process.MainWindowHandle -eq [IntPtr]::Zero) {
+        return $null
+    }
+
+    try {
+        return [System.Windows.Automation.AutomationElement]::FromHandle($Process.MainWindowHandle)
+    }
+    catch [System.Windows.Automation.ElementNotAvailableException] {
+        return $null
+    }
+}
+
+function Wait-ForApplicationWindow {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process] $Process,
+        [Parameter(Mandatory = $true)]
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            return $window
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    throw "CANexus Studio did not create its window within $TimeoutSeconds seconds."
+}
+
+function Find-WindowElement {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window,
+        [Parameter(Mandatory = $true)]
+        [string] $Name,
+        [Parameter()]
+        [System.Windows.Automation.ControlType] $ControlType
+    )
+
+    $nameCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,
+        $Name
+    )
+    if ($PSBoundParameters.ContainsKey('ControlType')) {
+        $typeCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            $ControlType
+        )
+        $conditions = [System.Windows.Automation.Condition[]] @($nameCondition, $typeCondition)
+        $condition = [System.Windows.Automation.AndCondition]::new($conditions)
+    }
+    else {
+        $condition = $nameCondition
+    }
+
+    return $Window.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition
+    )
+}
+
+function Wait-ForWindowElement {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Window,
+        [Parameter(Mandatory = $true)]
+        [string] $Name,
+        [Parameter()]
+        [System.Windows.Automation.ControlType] $ControlType,
+        [Parameter(Mandatory = $true)]
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($PSBoundParameters.ContainsKey('ControlType')) {
+            $element = Find-WindowElement -Window $Window -Name $Name -ControlType $ControlType
+        }
+        else {
+            $element = Find-WindowElement -Window $Window -Name $Name
+        }
+        if ($null -ne $element) {
+            return $element
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in the CANexus Studio window."
+}
+
+function Invoke-WindowElement {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Element,
+        [Parameter(Mandatory = $true)]
+        [string] $Name
+    )
+
+    $pattern = $null
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref] $pattern)) {
+        ([System.Windows.Automation.InvokePattern] $pattern).Invoke()
+        return
+    }
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref] $pattern)) {
+        ([System.Windows.Automation.SelectionItemPattern] $pattern).Select()
+        return
+    }
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern)) {
+        $togglePattern = [System.Windows.Automation.TogglePattern] $pattern
+        if ($togglePattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+            $togglePattern.Toggle()
+        }
+        return
+    }
+
+    throw "The '$Name' control exposes no UI Automation Invoke, SelectionItem, or Toggle pattern."
+}
+
+try {
+    $application = Start-Process -FilePath $fullExecutablePath -PassThru
+    $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
+
+    $canId = Wait-ForWindowElement -Window $window -Name 'CAN ID' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) `
+        -TimeoutSeconds $TimeoutSeconds
+    if (-not $canId.Current.IsEnabled) {
+        throw "The CAN ID input is present but disabled."
+    }
+
+    foreach ($themeName in @('System theme', 'Dark theme', 'Light theme')) {
+        [void] (Wait-ForWindowElement -Window $window -Name $themeName -TimeoutSeconds $TimeoutSeconds)
+    }
+
+    $start = Wait-ForWindowElement -Window $window -Name 'Start' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $start -Name 'Start'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
+
+    foreach ($modeName in @('Fixed', 'Chronological')) {
+        $mode = Wait-ForWindowElement -Window $window -Name $modeName -TimeoutSeconds $TimeoutSeconds
+        Invoke-WindowElement -Element $mode -Name $modeName
+    }
+
+    $stop = Wait-ForWindowElement -Window $window -Name 'Stop' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $stop -Name 'Stop'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Stopped' -TimeoutSeconds $TimeoutSeconds)
+
+    Write-Output 'Windows UI Automation passed: CAN ID, theme labels, virtual capture, Fixed and Chronological views, and Stop.'
+}
+finally {
+    if ($null -ne $application) {
+        $application.Refresh()
+        if (-not $application.HasExited) {
+            Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
+            [void] $application.WaitForExit(5000)
+        }
+        $application.Dispose()
+    }
+}
