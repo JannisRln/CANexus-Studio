@@ -448,7 +448,7 @@ impl<T> TraceHistory<T> {
                 (cursor.batch_index, cursor.event_index)
             }
         };
-        let mut rows = Vec::with_capacity(request.limit);
+        let mut rows = Vec::with_capacity(request.limit.min(self.stats.retained_events));
         for (batch_index, batch) in self.batches.iter().enumerate().skip(first_batch) {
             let begin = if batch_index == first_batch {
                 first_event

@@ -42,13 +42,17 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release --bins --examples
+      - run: python -m unittest discover -s packaging -p test_verify_distribution.py
       - name: Build Linux package and smoke-test X11
         if: runner.os == 'Linux'
         run: |
+          umask 077
           python packaging/package.py linux target/release/canexus-studio dist
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           dpkg-deb --info "$package"
           dpkg-deb -x "$package" installed
+          python packaging/verify_distribution.py dist/linux-stage/usr installed/usr --json > dist/installed-payload.json
+          readelf -d installed/usr/bin/canexus-studio > dist/installed-imports.txt
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/dock_proof --smoke
       - name: Smoke-test native Wayland under Weston
@@ -113,6 +117,15 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)" }
           $app = Join-Path $destination "canexus-studio.exe"
           if (!(Test-Path $app)) { throw "The installer did not write the application executable" }
+          python packaging/verify_distribution.py dist/windows-stage "$destination" --json > dist/installed-payload.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "Visual Studio C++ tools were not found" }
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dumpbin) { throw "dumpbin was not found" }
+          & $dumpbin.FullName /DEPENDENTS "$app" > dist/installed-imports.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stdout = Join-Path $env:RUNNER_TEMP "canexus-smoke-out.log"
           $stderr = Join-Path $env:RUNNER_TEMP "canexus-smoke-err.log"
           $smoke = Start-Process -FilePath $app -ArgumentList "--smoke" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
@@ -122,6 +135,13 @@ jobs:
           }
           Get-Content $stdout, $stderr
           if ($smoke.ExitCode -ne 0) { throw "Installed application exited with code $($smoke.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CANexus-Studio-payload-${{ matrix.os }}
+          path: |
+            examples/craft-desktop/dist/installed-payload.json
+            examples/craft-desktop/dist/installed-imports.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-${{ matrix.os }}
