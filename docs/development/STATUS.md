@@ -1,9 +1,10 @@
 # Implementation status
 
 **Phase:** M1 — the virtual analyzer preview is integrated. DEV-024 platform and dependency verification is in progress.
-**Active tasks:** DEV-024 distribution verification, DEV-009 headless increments and DEV-007 Trace history follow-ups.
-**Latest verified baseline:** `1e6094f` integrated Fixed Trace, screenshots and the Weston smoke. The Windows and Linux workspace and desktop jobs passed. [PR #32](https://github.com/JannisRln/CANexus-Studio/pull/32) · [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46370948790) · [Desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46370948530)
-**Newer integration:** `75280ee` integrated the native Trace and Plot smoke fixture and supplemental dependency notices. The PR head passed desktop and workspace jobs. See the merge runs for current `main` verification. [PR #33](https://github.com/JannisRln/CANexus-Studio/pull/33) · [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46371982446) · [Desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46371982451)
+**Active task:** DEV-024 desktop accessibility and distribution verification. DEV-009 headless ingredients and the DEV-007 Trace history follow-ups are integrated.
+**Verified GitHub checkpoints:** `75280ee` passed Windows and Linux workspace and desktop CI, then `0095d90` passed workspace CI after the headless Trace command landed. [Desktop CI at `75280ee`](https://github.com/JannisRln/CANexus-Studio/actions/runs/46371982451) · [Workspace CI at `0095d90`](https://github.com/JannisRln/CANexus-Studio/actions/runs/46372882184)
+**Integrated and tested locally:** `9b523da` passed Rustfmt, Clippy with warnings denied, the workspace all-target build, 71 Rust tests and project-state validation on Linux with Rust 1.100.0. The headless example delivered all four fixture observations. See the exact merge's runs for Windows/Linux CI evidence. [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46373722652) · [Desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46373722752)
+**Accessibility verification:** The isolated preview's Linux X11 AT-SPI and Windows UI Automation checks passed at PR head `c0efde1` in [desktop CI 46425806723](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806723) and [workspace CI 46425806718](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806718). The checks verified named controls and their accessible roles/properties. Manual Narrator and Orca acceptance, Wayland accessibility, and production-shell coverage remain open. Merged PR #40's static CRT and PR #42's dependency graph checks are in the latest fetched `main` snapshot `4c4c69d`. Their exact main desktop [46426759200](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426759200) and workspace [46426804202](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426804202) runs were in progress at this update. PR #43's unprivileged clean Ubuntu Xvfb launch passed locally; its first Linux job failed during dependency downloads with HTTP 503 responses and is rerunning.
 **Last updated:** 2026-11-30
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
 
@@ -64,7 +65,7 @@ Latest loss details give the first and last observed sequence plus the actual co
 
 ## Not implemented
 
-No production Trace GUI, physical HAL, disk-backed history, real recorder, GUI trace viewer or protocol implementation yet. DEV-005 provides a headless virtual fixture source and DEV-006 provides bounded fan-out. The CLI is only a bootstrap entry point; DEV-003 is a feasibility spike.
+No production Trace GUI, physical HAL, disk-backed history, real recorder or protocol implementation yet. DEV-005 provides a headless virtual fixture source and DEV-006 provides bounded fan-out. The CLI includes `virtual-trace`, which runs virtual capture through bounded RAM Trace and reports accepted, received and retained frames with loss counters. Other capture and analysis command paths remain open. DEV-003 is a feasibility spike.
 
 ## Verification evidence
 
@@ -114,10 +115,10 @@ DEV-004 PR #11 CI succeeded at head `489f620b`, squash-merged as `e9090748`. DEV
 
 | Workstream | Branch and owner | Reserved area and verification |
 |---|---|---|
-| DEV-024 installed payload | `chore/DEV-024-verify-installed-payload`, packaging and integration | Isolated preview packager and desktop workflow. Local Ubuntu package matched all 522 staged files after extraction. Windows installed-payload evidence is collected by CI. |
-| DEV-009 virtual Trace | `feat/DEV-009-headless-virtual-trace`, CLI | Headless binary and tests. Five CLI tests and Windows/Linux workspace CI passed at `b4f28a2`. [PR #34](https://github.com/JannisRln/CANexus-Studio/pull/34) |
-| DEV-009 ingest benchmark | `feat/DEV-009-headless-ingest-benchmark`, Core performance | Standalone Core example. Two local release runs delivered one million events per run with matching checksum and no observed loss. [PR #36](https://github.com/JannisRln/CANexus-Studio/pull/36) |
-| DEV-007 Trace history | `fix/DEV-007-bound-trace-page-allocation` and its `fix/DEV-007-scope-trace-cursors` follow-up, Core | `trace_history.rs` and its integration tests. Page-allocation PR CI passed. The cursor fix rejects tokens from another history instance and depends on the capacity branch. [PR #35](https://github.com/JannisRln/CANexus-Studio/pull/35) |
+| DEV-024 accessibility | `chore/DEV-024-x11-accessibility-proof`, native QA | Isolated preview automation passed Linux X11 AT-SPI and Windows UI Automation checks at PR head `c0efde1`. Human Narrator/Orca acceptance, Wayland accessibility and production-shell verification remain open. [Desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806723) · [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806718) |
+| DEV-024 distribution | Integrated in `7eca46b`, packaging | Package CI matched 522 staged files on Ubuntu and 374 on Windows. PR #40's Windows package job verified no direct VCRUNTIME/MSVCP imports at PR head `593c702`; its post-merge main checks are still running. A clean Windows installer lifecycle run remains open. [PR #37](https://github.com/JannisRln/CANexus-Studio/pull/37) · [PR #40](https://github.com/JannisRln/CANexus-Studio/pull/40) |
+| DEV-009 headless smoke and benchmark | Integrated in `0095d90` and `202fa50`, CLI and Core | The smoke delivered all four fixture frames. Two local release runs of the ingest benchmark delivered one million events each without drops or checksum differences. GUI end-to-end and reference timing remain open. [PR #34](https://github.com/JannisRln/CANexus-Studio/pull/34) · [PR #36](https://github.com/JannisRln/CANexus-Studio/pull/36) |
+| DEV-007 Trace history | Integrated in `fd21f04` and `9b523da`, Core | Bounded page allocation and history-scoped pagination. All 12 Trace history tests passed on the local integrated Linux build. [PR #35](https://github.com/JannisRln/CANexus-Studio/pull/35) · [PR #39](https://github.com/JannisRln/CANexus-Studio/pull/39) |
 | DEV-025 workspace preview | `feat/DEV-025-workspace-and-trace`, existing desktop branch | Persisted layout and distinct mode state in the isolated preview. Multiple simultaneous Trace panels (`REQ-TRACE-018`) and the production cutover are still open. |
 
 ## Next action
