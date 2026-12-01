@@ -29,9 +29,11 @@ def walk(node):
             yield from walk(child)
 
 
-def poll(check, label):
-    deadline = time.monotonic() + 5
+def poll(check, label, process=None, timeout=5):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise AssertionError(f"{label}; application exited with status {process.returncode}")
         try:
             nodes = [(node.get_role_name(), node.get_name() or "", node)
                      for node in walk(Atspi.get_desktop(0))]
@@ -266,7 +268,7 @@ def trace_drag(source, target):
     time.sleep(.5)
 
 
-def verify_trace_columns():
+def verify_trace_columns(app):
     find("Trace", "page tab")
     find("Comparison Trace", "page tab")
     columns = poll(lambda nodes: [node for role, name, node in nodes
@@ -317,13 +319,23 @@ def verify_trace_columns():
 
     click("Start")
     find("Capturing", "label")
-    row = poll(lambda nodes: next((node for role, name, node in nodes
-                                   if role == "toggle button" and name.isdigit()), None),
-               "no selectable frame appeared after capture")
-    assert row.do_action(0), "cannot select captured frame"
+    def frame_position(nodes):
+        for role, name, node in nodes:
+            if role == "toggle button" and name.isdigit():
+                try:
+                    rect = node.get_extents(Atspi.CoordType.SCREEN)
+                except GLib.Error:
+                    continue
+                return rect.x + rect.width // 2, rect.y + rect.height // 2
+
+    x, y = poll(frame_position, "no selectable frame appeared after capture", process=app)
+    # AT-SPI exposes the selectable row, but its action proxy can become stale as egui
+    # refreshes the accessibility tree. Click its freshly queried screen bounds instead.
+    subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y), "click", "1"],
+                   check=True, timeout=5)
     poll(lambda nodes: True if any(role == "label" and name.startswith("Sequence ")
                                   for role, name, _ in nodes) else None,
-         "selection did not update Inspector after column reorder")
+         "selection did not update Inspector after column reorder", process=app)
 
     click("Reset columns", "button")
     assert trace_order("primary")[:6] == default
@@ -376,9 +388,12 @@ def run_on_display(binary, phase):
                 raise AssertionError(f"expected one application window, got {windows}")
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
             Atspi.init()
-            {"workflow": verify_workflow, "restart": verify_restart,
-             "corruption": verify_corruption, "trace-columns": verify_trace_columns,
-             "trace-columns-restart": verify_trace_columns_restart}[phase]()
+            if phase == "trace-columns":
+                verify_trace_columns(app)
+            else:
+                {"workflow": verify_workflow, "restart": verify_restart,
+                 "corruption": verify_corruption,
+                 "trace-columns-restart": verify_trace_columns_restart}[phase]()
         except Exception:
             output.seek(0)
             print(output.read().decode(errors="replace"), file=sys.stderr)
