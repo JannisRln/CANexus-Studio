@@ -53,6 +53,8 @@ const DEFAULT_COLUMN_ORDER: [Column; 8] = [
 ];
 const MIN_COLUMN_WIDTH: f32 = 40.0;
 const MAX_COLUMN_WIDTH: f32 = 500.0;
+// Keep the dropdown bounded; the entire workspace file is capped at 16 KiB.
+// Named presets can be deleted to free slots when this limit is reached.
 const MAX_PRESETS: usize = 16;
 const MAX_PRESET_NAME_CHARS: usize = 48;
 
