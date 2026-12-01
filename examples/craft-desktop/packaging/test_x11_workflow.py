@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -420,17 +421,60 @@ def run_isolated(binary, phase, state_path):
         xvfb = subprocess.Popen(isolated, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, env=environment)
         try:
-            display_number = xvfb.stdout.readline().strip()
-            if not display_number:
-                raise AssertionError("private Xvfb did not allocate a display")
+            display_number = read_display_number(xvfb, timeout=5)
             environment["DISPLAY"] = f":{display_number}"
             subprocess.run(["dbus-run-session", "--", *command], check=True,
                            timeout=60, env=environment)
         finally:
-            xvfb.terminate()
-            xvfb.wait(timeout=5)
+            stop_process(xvfb)
         return
     subprocess.run(isolated, check=True, timeout=60, env=environment)
+
+
+def read_display_number(process, timeout):
+    """Read Xvfb's displayfd line without blocking on a partial pipe line."""
+    descriptor = process.stdout.fileno()
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN | select.POLLHUP | select.POLLERR)
+    deadline = time.monotonic() + timeout
+    result = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"private Xvfb did not allocate a display within {timeout:g} seconds"
+            )
+        events = poller.poll(max(1, int(remaining * 1000)))
+        if not events:
+            raise AssertionError(
+                f"private Xvfb did not allocate a display within {timeout:g} seconds"
+            )
+        try:
+            byte = os.read(descriptor, 1)
+        except InterruptedError:
+            continue
+        if not byte:
+            raise AssertionError("private Xvfb exited before allocating a display")
+        if byte == b"\n":
+            display_number = result.decode("ascii", errors="strict").strip()
+            if not display_number.isdecimal():
+                raise AssertionError(f"private Xvfb returned invalid display number {display_number!r}")
+            return display_number
+        result.extend(byte)
+        if len(result) > 10:
+            raise AssertionError("private Xvfb returned an oversized display number")
+
+
+def stop_process(process):
+    """Terminate a child with bounded waits and a kill fallback."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
 
 
 def main():
