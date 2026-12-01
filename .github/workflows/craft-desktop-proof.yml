@@ -41,16 +41,34 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked --release --bins --examples
+      - name: Build the Linux release
+        if: runner.os == 'Linux'
+        run: cargo build --locked --release --bins --examples
+      - name: Build the Windows release with static CRT linkage
+        if: runner.os == 'Windows'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --bins --examples --target x86_64-pc-windows-msvc
+      - run: python -m unittest discover -s packaging -p test_verify_distribution.py
       - name: Build Linux package and smoke-test X11
         if: runner.os == 'Linux'
         run: |
+          umask 077
           python packaging/package.py linux target/release/canexus-studio dist
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           dpkg-deb --info "$package"
           dpkg-deb -x "$package" installed
+          python packaging/verify_distribution.py dist/linux-stage/usr installed/usr --json > dist/installed-payload.json
+          readelf -d installed/usr/bin/canexus-studio > dist/installed-imports.txt
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/dock_proof --smoke
+      - name: Exercise the installed Linux app through X11 AT-SPI
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus libglib2.0-bin python3-pyatspi
+          PATH="/usr/bin:$PATH" xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 \
+            timeout 60 bash packaging/run_atspi_x11.sh installed/usr/bin/canexus-studio
       - name: Smoke-test native Wayland under Weston
         if: runner.os == 'Linux'
         run: |
@@ -71,6 +89,12 @@ jobs:
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
           timeout 20 installed/usr/bin/canexus-studio --smoke
           timeout 20 target/release/examples/dock_proof --smoke
+      - name: Verify installation on clean Ubuntu
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
+          bash packaging/check_clean_ubuntu.sh "$package"
       - name: Capture the Linux application window
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         run: |
@@ -95,7 +119,7 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 2
         shell: pwsh
-        run: ./target/release/examples/dock_proof.exe --smoke
+        run: ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
       - name: Build and install Windows package
         if: runner.os == 'Windows'
         shell: pwsh
@@ -105,7 +129,7 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          python packaging/package.py windows target/release/canexus-studio.exe dist --iscc "$iscc"
+          python packaging/package.py windows target/x86_64-pc-windows-msvc/release/canexus-studio.exe dist --iscc "$iscc"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setup = Get-ChildItem dist -Filter "*-setup.exe" | Select-Object -First 1
           $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
@@ -113,6 +137,18 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)" }
           $app = Join-Path $destination "canexus-studio.exe"
           if (!(Test-Path $app)) { throw "The installer did not write the application executable" }
+          python packaging/verify_distribution.py dist/windows-stage "$destination" --json > dist/installed-payload.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "Visual Studio C++ tools were not found" }
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dumpbin) { throw "dumpbin was not found" }
+          & $dumpbin.FullName /DEPENDENTS "$app" > dist/installed-imports.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Path dist/installed-imports.txt -Pattern '^\s*(VCRUNTIME|MSVCP)[a-zA-Z0-9_]*\.dll\s*$' -Quiet) {
+            throw "The installed desktop executable depends on a Visual C++ Redistributable DLL"
+          }
           $stdout = Join-Path $env:RUNNER_TEMP "canexus-smoke-out.log"
           $stderr = Join-Path $env:RUNNER_TEMP "canexus-smoke-err.log"
           $smoke = Start-Process -FilePath $app -ArgumentList "--smoke" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
@@ -122,6 +158,20 @@ jobs:
           }
           Get-Content $stdout, $stderr
           if ($smoke.ExitCode -ne 0) { throw "Installed application exited with code $($smoke.ExitCode)" }
+      - name: Exercise the installed Windows app through UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: powershell
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
+          & ./packaging/test_windows_accessibility.ps1 (Join-Path $destination "canexus-studio.exe")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CANexus-Studio-payload-${{ matrix.os }}
+          path: |
+            examples/craft-desktop/dist/installed-payload.json
+            examples/craft-desktop/dist/installed-imports.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-${{ matrix.os }}

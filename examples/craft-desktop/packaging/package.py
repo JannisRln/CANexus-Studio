@@ -74,7 +74,6 @@ def linux(binary, output):
         directory.mkdir(parents=True)
     installed = bin_dir / "canexus-studio"
     shutil.copyfile(binary, installed)
-    installed.chmod(0o755)
     notices(docs, "x86_64-unknown-linux-gnu")
     (control / "control").write_text(
         "Package: canexus-studio\n"
@@ -82,13 +81,19 @@ def linux(binary, output):
         "Section: utils\nPriority: optional\nArchitecture: amd64\n"
         "Maintainer: CANexus Studio contributors\n"
         "Depends: libc6 (>= 2.39), libgcc-s1, libegl1, libgl1, libgl1-mesa-dri, libx11-6, "
-        "libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0\n"
+        "libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, "
+        "libwayland-client0\n"
         "Description: CANexus Studio virtual CAN and CAN FD analyzer\n", encoding="utf-8",
     )
     (desktop / "canexus-studio.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=CANexus Studio\n"
         "Exec=canexus-studio\nTerminal=false\nCategories=Development;Engineering;\n", encoding="utf-8",
     )
+    # Archive modes must make the application and notices readable after a
+    # root-owned install, even when the builder uses a private umask.
+    staging.chmod(0o755)
+    for entry in staging.rglob("*"):
+        entry.chmod(0o755 if entry.is_dir() or entry == installed else 0o644)
     subprocess.run(
         ["dpkg-deb", "--root-owner-group", "--build", str(staging),
          str(output / f"CANexus-Studio-{VERSION}-linux-amd64.deb")], check=True,
