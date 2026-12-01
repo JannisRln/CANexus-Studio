@@ -165,6 +165,14 @@ jobs:
         run: |
           $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
           & ./packaging/test_windows_accessibility.ps1 (Join-Path $destination "canexus-studio.exe")
+      - name: Verify Windows per-user installer and uninstall lifecycle
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (!$setup) { throw "Windows setup executable was not found" }
+          & ./packaging/test_windows_installer_lifecycle.ps1 -SetupPath $setup.FullName -StagePath ./dist/windows-stage
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
