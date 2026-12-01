@@ -1,14 +1,14 @@
 # Implementation status
 
-**Phase:** M1 — the virtual analyzer preview is integrated. DEV-024 platform and dependency verification is in progress.
-**Active task:** DEV-024 desktop accessibility and distribution verification. DEV-009 headless ingredients and the DEV-007 Trace history follow-ups are integrated.
-**Verified GitHub checkpoints:** `75280ee` passed Windows and Linux workspace and desktop CI, then `0095d90` passed workspace CI after the headless Trace command landed. [Desktop CI at `75280ee`](https://github.com/JannisRln/CANexus-Studio/actions/runs/46371982451) · [Workspace CI at `0095d90`](https://github.com/JannisRln/CANexus-Studio/actions/runs/46372882184)
-**Integrated and tested locally:** `9b523da` passed Rustfmt, Clippy with warnings denied, the workspace all-target build, 71 Rust tests and project-state validation on Linux with Rust 1.100.0. The headless example delivered all four fixture observations. See the exact merge's runs for Windows/Linux CI evidence. [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46373722652) · [Desktop package CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46373722752)
-**Accessibility verification:** The isolated preview's Linux X11 AT-SPI and Windows UI Automation checks passed at PR head `c0efde1` in [desktop CI 46425806723](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806723) and [workspace CI 46425806718](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806718). The checks verified named controls and their accessible roles/properties. Manual Narrator and Orca acceptance, Wayland accessibility, and production-shell coverage remain open. Merged PR #40's static CRT and PR #42's dependency graph checks are in the latest fetched `main` snapshot `4c4c69d`. Their exact main desktop [46426759200](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426759200) and workspace [46426804202](https://github.com/JannisRln/CANexus-Studio/actions/runs/46426804202) runs were in progress at this update. PR #43's unprivileged clean Ubuntu Xvfb launch passed locally; its first Linux job failed during dependency downloads with HTTP 503 responses and is rerunning.
-**Last updated:** 2026-11-30
+**Phase:** M1 — the virtual desktop preview is integrated on `main`; production GUI and cutover remain open.
+**Active task:** DEV-024 platform and accessibility acceptance remains In Progress. DEV-025 has an open preview branch stack; DEV-009 remains Planned for full GUI end-to-end and benchmark acceptance.
+**Verified `main`:** [`fe8c033`](https://github.com/JannisRln/CANexus-Studio/commit/fe8c033ccefa22c6b46e65163f5bfc47903b79c6), merged PR #43. Workspace CI [46431830907](https://github.com/JannisRln/CANexus-Studio/actions/runs/46431830907) and desktop CI [46431830677](https://github.com/JannisRln/CANexus-Studio/actions/runs/46431830677) completed successfully on this exact commit.
+**Integrated evidence:** PR #40 adds static MSVC CRT linkage; PR #42 adds dependency-graph validation; PR #41 adds installed-preview X11 AT-SPI and Windows UI Automation checks; PR #43 adds X11 runtime package dependencies and a clean Ubuntu 24.04 Xvfb smoke; PR #45 records native acceptance evidence and manual screen-reader steps. All are merged on `main`. These checks apply to the virtual desktop preview and do not establish production cutover.
+**Open platform acceptance:** Manual Narrator and Orca workflows, Wayland accessibility, clean Windows installer/uninstaller lifecycle and DEV-022 floating/focus/monitor recovery remain open. DEV-024 is not Done.
+**Last updated:** 2026-12-01
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
 
-The live baseline for the migration review is `f158f3e`. Its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) completed successfully on Windows and Linux. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
+The current verified baseline is `fe8c033` above. The earlier migration checkpoint `f158f3e` and its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
 ## Rust 1.100 and legacy PR reconciliation
 
@@ -27,9 +27,9 @@ The live baseline for the migration review is `f158f3e`. Its [exact-main CI](htt
 
 ## Virtual analyzer desktop preview
 
-The installable preview on `main` connects the headless capture session to bounded RAM Trace history and exposes Start, Stop, frame inspection, ID and format filters, column sorting, follow and independent freezing of the view. Rust tests cover the worker and Trace projection. The package workflow runs the capture smoke from the installed Windows x64 executable and from the unpacked Ubuntu 24.04 amd64 package under Xvfb.
+The installable virtual desktop preview on `main` connects the headless capture session to bounded RAM Trace history and exposes Start, Stop, frame inspection, ID and format filters, column sorting, follow and independent freezing of the view. PRs #40–43 extend package and automated accessibility evidence; PR #45 records manual acceptance steps. This remains preview scope, not the production GUI. Rust tests cover the worker and Trace projection. The package workflow runs the capture smoke from the installed Windows x64 executable and from the unpacked Ubuntu 24.04 amd64 package under Xvfb.
 
-The preview scope is the virtual desktop workflow. Weston smoke verifies a Wayland launch and capture on the CI compositor. Native floating, screen-reader workflows, production cutover and simultaneous independent Trace panels remain open. [Desktop preview guide](../../examples/craft-desktop/README.md) · [Distribution evidence](DEV-024-distribution.md)
+The preview scope is the virtual desktop workflow. Weston smoke verifies a Wayland launch and capture on the CI compositor; Wayland accessibility remains unverified. Native floating, manual Narrator/Orca workflows, clean Windows installer lifecycle, production cutover and simultaneous independent Trace panels remain open. DEV-024, DEV-025 and DEV-009 are not Done. [Desktop preview guide](../../examples/craft-desktop/README.md) · [Distribution evidence](DEV-024-distribution.md)
 
 ## DEV-028 headless virtual capture sessions
 
@@ -65,7 +65,7 @@ Latest loss details give the first and last observed sequence plus the actual co
 
 ## Not implemented
 
-No production Trace GUI, physical HAL, disk-backed history, real recorder or protocol implementation yet. DEV-005 provides a headless virtual fixture source and DEV-006 provides bounded fan-out. The CLI includes `virtual-trace`, which runs virtual capture through bounded RAM Trace and reports accepted, received and retained frames with loss counters. Other capture and analysis command paths remain open. DEV-003 is a feasibility spike.
+The installed virtual analyzer is a desktop preview; a production Trace GUI, production egui/Craft shell, native floating lifecycle, physical HAL, disk-backed history, real recorder and protocol implementation are not yet delivered. DEV-005 provides a headless virtual fixture source and DEV-006 provides bounded fan-out. The CLI includes `virtual-trace`, which runs virtual capture through bounded RAM Trace and reports accepted, received and retained frames with loss counters. DEV-009's full GUI end-to-end/benchmark acceptance remains Planned. Other capture and analysis command paths remain open. DEV-003 is a limited Slint feasibility spike.
 
 ## Verification evidence
 
@@ -115,16 +115,29 @@ DEV-004 PR #11 CI succeeded at head `489f620b`, squash-merged as `e9090748`. DEV
 
 | Workstream | Branch and owner | Reserved area and verification |
 |---|---|---|
-| DEV-024 accessibility | `chore/DEV-024-x11-accessibility-proof`, native QA | Isolated preview automation passed Linux X11 AT-SPI and Windows UI Automation checks at PR head `c0efde1`. Human Narrator/Orca acceptance, Wayland accessibility and production-shell verification remain open. [Desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806723) · [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/46425806718) |
-| DEV-024 distribution | Integrated in `7eca46b`, packaging | Package CI matched 522 staged files on Ubuntu and 374 on Windows. PR #40's Windows package job verified no direct VCRUNTIME/MSVCP imports at PR head `593c702`; its post-merge main checks are still running. A clean Windows installer lifecycle run remains open. [PR #37](https://github.com/JannisRln/CANexus-Studio/pull/37) · [PR #40](https://github.com/JannisRln/CANexus-Studio/pull/40) |
+| DEV-024 accessibility and distribution | PRs #40, #41, #43 and #45 merged on `main` | Main CI at `fe8c033` passed. Automated X11 AT-SPI/UI Automation and clean Ubuntu package smoke are integrated. Manual Narrator/Orca, Wayland accessibility and clean Windows installer lifecycle remain open. [PR #40](https://github.com/JannisRln/CANexus-Studio/pull/40) · [PR #41](https://github.com/JannisRln/CANexus-Studio/pull/41) · [PR #43](https://github.com/JannisRln/CANexus-Studio/pull/43) · [PR #45](https://github.com/JannisRln/CANexus-Studio/pull/45) |
 | DEV-009 headless smoke and benchmark | Integrated in `0095d90` and `202fa50`, CLI and Core | The smoke delivered all four fixture frames. Two local release runs of the ingest benchmark delivered one million events each without drops or checksum differences. GUI end-to-end and reference timing remain open. [PR #34](https://github.com/JannisRln/CANexus-Studio/pull/34) · [PR #36](https://github.com/JannisRln/CANexus-Studio/pull/36) |
 | DEV-007 Trace history | Integrated in `fd21f04` and `9b523da`, Core | Bounded page allocation and history-scoped pagination. All 12 Trace history tests passed on the local integrated Linux build. [PR #35](https://github.com/JannisRln/CANexus-Studio/pull/35) · [PR #39](https://github.com/JannisRln/CANexus-Studio/pull/39) |
-| DEV-025 workspace preview | `feat/DEV-025-workspace-and-trace`, existing desktop branch | Persisted layout and distinct mode state in the isolated preview. Multiple simultaneous Trace panels (`REQ-TRACE-018`) and the production cutover are still open. |
+| DEV-025 preview stack | See dated working-state table below | Preview-only workspace changes are open in stacked PRs. They do not update product requirements or complete the production shell/cutover. |
+
+## Working state — 2026-12-01
+
+The following PRs are an open preview stack, not integrated product functionality. States reflect GitHub on this date; no draft-head CI status is implied.
+
+| PR | State | Stack relationship and scope |
+|---|---|---|
+| [#46](https://github.com/JannisRln/CANexus-Studio/pull/46) | Ready for review (open, non-draft) | Based on `main`; brings existing egui/Craft workspace groundwork onto the current preview. |
+| [#44](https://github.com/JannisRln/CANexus-Studio/pull/44) | Draft | Stacked on #46; adds a second independent Trace panel. |
+| [#47](https://github.com/JannisRln/CANexus-Studio/pull/47) | Draft | Stacked on #44; persists independent column visibility. |
+| [#48](https://github.com/JannisRln/CANexus-Studio/pull/48) | Draft | Stacked on #47; adds per-panel column resize, reorder and reset. |
+| [#49](https://github.com/JannisRln/CANexus-Studio/pull/49) | Draft | Stacked on #48; adds named column presets. |
+
+DEV-025 remains Planned in `BACKLOG.md` at the production level; its open preview stack does not change that task status. DEV-024 remains In Progress and DEV-009 remains Planned. Open acceptance includes manual Narrator/Orca, Wayland accessibility, Windows installer lifecycle, native floating/focus/monitor recovery and full production GUI cutover.
 
 ## Next action
 
-1. Finish DEV-024 distribution, asset and screen-reader checks. The remaining native floating, focus and monitor checks belong to DEV-022.
-2. DEV-024 gates DEV-025 and DEV-022. DEV-025, DEV-007, DEV-023 and DEV-028 gate the production Trace integration in DEV-008. DEV-008 gates the full DEV-009 smoke and benchmark.
+1. Complete DEV-024 manual accessibility and Windows installer lifecycle acceptance; test Wayland accessibility separately. Keep the remaining native floating, focus and monitor checks in DEV-022.
+2. Review and integrate the open DEV-025 preview stack only after its own gates; it does not mark product cutover complete. DEV-025, DEV-007, DEV-023 and DEV-028 gate production Trace integration in DEV-008. DEV-008 gates full DEV-009 GUI end-to-end and benchmark acceptance.
 3. DEV-009 opens DBC (`DEV-011`) and recorder format work (`DEV-013`). The project schema decision and DEV-028 gate the portable loader (`DEV-029`), which joins DEV-009 as a prerequisite for physical HAL (`DEV-010`). Recording verification (`DEV-030`) precedes indexed replay (`DEV-031`) and the live-to-offline analyzer (`DEV-032`).
 
 ## DEV-003 original PR evidence (minimal spike complete, native float split to DEV-022)
