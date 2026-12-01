@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -28,9 +29,11 @@ def walk(node):
             yield from walk(child)
 
 
-def poll(check, label):
-    deadline = time.monotonic() + 5
+def poll(check, label, process=None, timeout=5):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise AssertionError(f"{label}; application exited with status {process.returncode}")
         try:
             nodes = [(node.get_role_name(), node.get_name() or "", node)
                      for node in walk(Atspi.get_desktop(0))]
@@ -217,6 +220,149 @@ def verify_corruption():
     print("Passed corrupt-layout fallback, diagnostic and continued capture")
 
 
+def trace_headers(nodes, panel):
+    """Return Trace header buttons from one panel in their on-screen order."""
+    rows = []
+    for role, name, node in nodes:
+        if role != "button":
+            continue
+        label = name.split(" ", 1)[0] if name.startswith("Sequence ") else name
+        if label not in {"Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"}:
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            if (panel == "primary" and rect.y < 420) or (panel == "comparison" and rect.y >= 420):
+                rows.append((rect.x, rect.y, rect.width, rect.height, label, node))
+        except (AttributeError, GLib.Error):
+            continue
+    return sorted(rows, key=lambda row: row[0])
+
+
+def trace_order(panel):
+    return [row[4] for row in trace_headers(
+        [(node.get_role_name(), node.get_name() or "", node) for node in walk(Atspi.get_desktop(0))], panel
+    )]
+
+
+def trace_spins(panel):
+    result = []
+    for role, _, node in [(n.get_role_name(), n.get_name() or "", n) for n in walk(Atspi.get_desktop(0))]:
+        if role != "spin button":
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            if (panel == "primary" and rect.y < 420) or (panel == "comparison" and rect.y >= 420):
+                result.append((rect.x, node.get_current_value(), node))
+        except (AttributeError, GLib.Error):
+            continue
+    return sorted(result, key=lambda row: row[0])
+
+
+def trace_drag(source, target):
+    sx, sy, sw, sh = source[:4]
+    tx, ty, tw, th = target[:4]
+    subprocess.run(["xdotool", "mousemove", "--sync", str(sx + sw // 2), str(sy + sh // 2),
+                    "mousedown", "1", "sleep", ".35", "mousemove", "--sync",
+                    str(tx + tw // 2), str(ty + th // 2), "sleep", ".25", "mouseup", "1"],
+                   check=True, timeout=10)
+    time.sleep(.5)
+
+
+def verify_trace_columns(app):
+    find("Trace", "page tab")
+    find("Comparison Trace", "page tab")
+    columns = poll(lambda nodes: [node for role, name, node in nodes
+                                  if role == "toggle button" and name == "Columns"]
+                   if len([1 for role, name, _ in nodes if role == "toggle button" and name == "Columns"]) == 2
+                   else None, "both Trace Columns controls missing")
+    for node in columns:
+        assert node.do_action(0), "cannot open Trace Columns controls"
+
+    default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
+    assert trace_order("primary")[:6] == default, ("primary initial headers", trace_order("primary"))
+    assert trace_order("comparison")[:6] == default, ("comparison initial headers", trace_order("comparison"))
+
+    def set_width(panel, index, value):
+        spins = trace_spins(panel)
+        assert len(spins) == 6, (panel, [(x, v) for x, v, _ in spins])
+        x, current, node = spins[index]
+        rect = node.get_extents(Atspi.CoordType.SCREEN)
+        delta = round(value - current)
+        subprocess.run(["xdotool", "mousemove", "--sync", str(rect.x + 24), str(rect.y + 10),
+                        "mousedown", "1", "sleep", ".25", "mousemove", "--sync",
+                        str(rect.x + 24 + delta), str(rect.y + 10), "sleep", ".35", "mouseup", "1"],
+                       check=True, timeout=10)
+        time.sleep(.3)
+        return trace_spins(panel)[index][1]
+
+    assert set_width("primary", 0, 160) == 160
+    assert set_width("comparison", 5, 180) == 180
+    assert set_width("comparison", 0, 130) == 130
+
+    primary = trace_headers([(n.get_role_name(), n.get_name() or "", n)
+                             for n in walk(Atspi.get_desktop(0))], "primary")
+    time_header = next(row for row in primary if row[4] == "Time (ms)")
+    channel_header = next(row for row in primary if row[4] == "Channel")
+    trace_drag(time_header, channel_header)
+    expected_primary = ["Sequence", "Channel", "Time (ms)", "CAN ID", "Format", "Data"]
+    expected_comparison = default
+    assert trace_order("primary")[:6] == expected_primary, trace_order("primary")
+    assert trace_order("comparison")[:6] == expected_comparison, trace_order("comparison")
+
+    comparison = trace_headers([(n.get_role_name(), n.get_name() or "", n)
+                                for n in walk(Atspi.get_desktop(0))], "comparison")
+    trace_drag(next(row for row in comparison if row[4] == "CAN ID"),
+               next(row for row in comparison if row[4] == "Time (ms)"))
+    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+    assert trace_order("comparison")[:6] == expected_comparison, trace_order("comparison")
+    assert trace_order("primary")[:6] == expected_primary, trace_order("primary")
+
+    click("Start")
+    find("Capturing", "label")
+    def frame_position(nodes):
+        for role, name, node in nodes:
+            if role == "toggle button" and name.isdigit():
+                try:
+                    rect = node.get_extents(Atspi.CoordType.SCREEN)
+                except GLib.Error:
+                    continue
+                return rect.x + rect.width // 2, rect.y + rect.height // 2
+
+    x, y = poll(frame_position, "no selectable frame appeared after capture", process=app)
+    # AT-SPI exposes the selectable row, but its action proxy can become stale as egui
+    # refreshes the accessibility tree. Click its freshly queried screen bounds instead.
+    subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y), "click", "1"],
+                   check=True, timeout=5)
+    poll(lambda nodes: True if any(role == "label" and name.startswith("Sequence ")
+                                  for role, name, _ in nodes) else None,
+         "selection did not update Inspector after column reorder", process=app)
+
+    click("Reset columns", "button")
+    assert trace_order("primary")[:6] == default
+    assert trace_order("comparison")[:6] == expected_comparison
+    assert trace_spins("primary")[0][1] == 112
+    assert trace_spins("comparison")[0][1] == 130
+    assert trace_spins("comparison")[5][1] == 180
+    click("Save layout")
+    find("Layout saved", "label")
+    print("Passed Trace width/reorder isolation, post-reorder row selection, per-pane reset and save")
+
+
+def verify_trace_columns_restart():
+    columns = poll(lambda nodes: [node for role, name, node in nodes
+                                  if role == "toggle button" and name == "Columns"]
+                   if len([1 for role, name, _ in nodes if role == "toggle button" and name == "Columns"]) == 2
+                   else None, "both Trace Columns controls missing after restart")
+    for node in columns:
+        assert node.do_action(0), "cannot open Trace Columns controls after restart"
+    assert trace_order("primary")[:6] == ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
+    assert trace_order("comparison")[:6] == ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+    assert trace_spins("primary")[0][1] == 112
+    assert trace_spins("comparison")[0][1] == 130
+    assert trace_spins("comparison")[5][1] == 180
+    print("Passed Trace column widths and order across process restart")
+
+
 def run_on_display(binary, phase):
     global Atspi, GLib
     import gi
@@ -242,8 +388,12 @@ def run_on_display(binary, phase):
                 raise AssertionError(f"expected one application window, got {windows}")
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
             Atspi.init()
-            {"workflow": verify_workflow, "restart": verify_restart,
-             "corruption": verify_corruption}[phase]()
+            if phase == "trace-columns":
+                verify_trace_columns(app)
+            else:
+                {"workflow": verify_workflow, "restart": verify_restart,
+                 "corruption": verify_corruption,
+                 "trace-columns-restart": verify_trace_columns_restart}[phase]()
         except Exception:
             output.seek(0)
             print(output.read().decode(errors="replace"), file=sys.stderr)
@@ -268,22 +418,99 @@ def run_isolated(binary, phase, state_path):
         LIBGL_ALWAYS_SOFTWARE="1",
         WINIT_X11_SCALE_FACTOR="1",
     )
-    subprocess.run(
-        ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--",
-         sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase],
-        check=True, timeout=60, env=environment,
-    )
+    command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
+    if Path("/usr/bin/xvfb-run").exists():
+        isolated = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
+    else:
+        sysroot = Path("/workspace/work/toolchain/apt/sysroot")
+        tool_dir = Path("/workspace/work/dual-trace-native/x11-tools/usr")
+        environment.update(
+            PATH=f"{tool_dir / 'bin'}:{environment.get('PATH', '')}",
+            LD_LIBRARY_PATH=f"{tool_dir / 'lib/x86_64-linux-gnu'}:{environment.get('LD_LIBRARY_PATH', '')}",
+            PYTHONPATH=str(sysroot / "usr/lib/python3/dist-packages"),
+            GI_TYPELIB_PATH=str(sysroot / "usr/lib/x86_64-linux-gnu/girepository-1.0"),
+            GSETTINGS_BACKEND="memory",
+        )
+        isolated = [str(sysroot / "usr/bin/Xvfb"), "-displayfd", "1", "-screen", "0",
+                    "1440x900x24", "-nolisten", "tcp"]
+        xvfb = subprocess.Popen(isolated, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, env=environment)
+        try:
+            display_number = read_display_number(xvfb, timeout=5)
+            environment["DISPLAY"] = f":{display_number}"
+            subprocess.run(["dbus-run-session", "--", *command], check=True,
+                           timeout=60, env=environment)
+        finally:
+            stop_process(xvfb)
+        return
+    subprocess.run(isolated, check=True, timeout=60, env=environment)
+
+
+def read_display_number(process, timeout):
+    """Read Xvfb's displayfd line without blocking on a partial pipe line."""
+    descriptor = process.stdout.fileno()
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN | select.POLLHUP | select.POLLERR)
+    deadline = time.monotonic() + timeout
+    result = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"private Xvfb did not allocate a display within {timeout:g} seconds"
+            )
+        events = poller.poll(max(1, int(remaining * 1000)))
+        if not events:
+            raise AssertionError(
+                f"private Xvfb did not allocate a display within {timeout:g} seconds"
+            )
+        try:
+            byte = os.read(descriptor, 1)
+        except InterruptedError:
+            continue
+        if not byte:
+            raise AssertionError("private Xvfb exited before allocating a display")
+        if byte == b"\n":
+            display_number = result.decode("ascii", errors="strict").strip()
+            if not display_number.isdecimal():
+                raise AssertionError(f"private Xvfb returned invalid display number {display_number!r}")
+            return display_number
+        result.extend(byte)
+        if len(result) > 10:
+            raise AssertionError("private Xvfb returned an oversized display number")
+
+
+def stop_process(process):
+    """Terminate a child with bounded waits and a kill fallback."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--phase", choices=("workflow", "restart", "corruption"),
+    parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
+                                             "trace-columns", "trace-columns-restart"),
                         help=argparse.SUPPRESS)
+    parser.add_argument("--trace-columns", action="store_true",
+                        help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
+        return
+
+    if args.trace_columns:
+        with TemporaryDirectory(prefix="canexus-x11-trace-columns-") as directory:
+            state_path = Path(directory)
+            run_isolated(binary, "trace-columns", state_path)
+            run_isolated(binary, "trace-columns-restart", state_path)
         return
 
     with TemporaryDirectory(prefix="canexus-x11-test-") as directory:
