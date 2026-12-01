@@ -89,6 +89,12 @@ jobs:
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
           timeout 20 installed/usr/bin/canexus-studio --smoke
           timeout 20 target/release/examples/dock_proof --smoke
+      - name: Verify installation on clean Ubuntu
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
+          bash packaging/check_clean_ubuntu.sh "$package"
       - name: Capture the Linux application window
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         run: |
