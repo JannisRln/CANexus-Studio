@@ -146,46 +146,59 @@ fn run(config: Config) -> Result<(), String> {
                 .push(scope.spawn(move || receive_source(source, subscription, history, origin)));
         }
 
-        let mut sequence = [0_u64; SOURCE_COUNT];
-        let mut accepted_checksum = 0_u64;
-        let mut accepted = 0_u64;
-        let mut offered = 0_u64;
-        let mut producer_rejections = 0_u64;
-        let mut pacing_deadline = started;
-        let event_period_ns = 1_000_000_000_u64 / config.rate;
-        for event_index in 0..requested {
-            pacing_deadline += Duration::from_nanos(event_period_ns);
-            wait_until(pacing_deadline);
+        let producer_result = (|| {
+            let mut sequence = [0_u64; SOURCE_COUNT];
+            let mut accepted_checksum = 0_u64;
+            let mut accepted = 0_u64;
+            let mut offered = 0_u64;
+            let mut producer_rejections = 0_u64;
+            let mut pacing_deadline = started;
+            let event_period_ns = 1_000_000_000_u64 / config.rate;
+            for event_index in 0..requested {
+                pacing_deadline += Duration::from_nanos(event_period_ns);
+                wait_until(pacing_deadline);
 
-            let source_index = (event_index % SOURCE_COUNT as u64) as usize;
-            let source = sources[source_index];
-            let channel = ChannelId::new(source_index as u32);
-            let source_sequence = sequence[source_index];
-            let now_ns = elapsed_ns(started)?;
-            let event = make_event(source, channel, source_sequence, now_ns);
-            offered += 1;
-            match input.submit(generation, event) {
-                Ok(()) => {
-                    accepted += 1;
-                    accepted_checksum = accepted_checksum.wrapping_add(event_checksum(&event));
+                let source_index = (event_index % SOURCE_COUNT as u64) as usize;
+                let source = sources[source_index];
+                let channel = ChannelId::new(source_index as u32);
+                let source_sequence = sequence[source_index];
+                let now_ns = elapsed_ns(started)?;
+                let event = make_event(source, channel, source_sequence, now_ns);
+                offered += 1;
+                match input.submit(generation, event) {
+                    Ok(()) => {
+                        accepted += 1;
+                        accepted_checksum = accepted_checksum.wrapping_add(event_checksum(&event));
+                    }
+                    Err(canexus_core::session::SessionError::Ingest(
+                        canexus_core::ingest::IngestError::BatchBudgetExhausted,
+                    )) => producer_rejections += 1,
+                    Err(error) => return Err(format!("Capture input failed: {error:?}")),
                 }
-                Err(canexus_core::session::SessionError::Ingest(
-                    canexus_core::ingest::IngestError::BatchBudgetExhausted,
-                )) => producer_rejections += 1,
-                Err(error) => return Err(format!("Capture input failed: {error:?}")),
+                sequence[source_index] = source_sequence.saturating_add(1);
+                pacing_deadline = pacing_deadline.max(Instant::now());
             }
-            sequence[source_index] = source_sequence.saturating_add(1);
-            pacing_deadline = pacing_deadline.max(Instant::now());
-        }
-
+            Ok((offered, accepted, producer_rejections, accepted_checksum))
+        })();
         let submission_elapsed = started.elapsed();
         let final_status = session.stop();
         let mut summaries = Vec::with_capacity(SOURCE_COUNT);
+        let mut reader_error = None;
         for reader in readers {
-            let summary = reader
-                .join()
-                .map_err(|_| "A Trace receiver worker panicked".to_owned())??;
-            summaries.push(summary);
+            match reader.join() {
+                Ok(Ok(summary)) => summaries.push(summary),
+                Ok(Err(error)) => {
+                    reader_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    reader_error
+                        .get_or_insert_with(|| "A Trace receiver worker panicked".to_owned());
+                }
+            };
+        }
+        let (offered, accepted, producer_rejections, accepted_checksum) = producer_result?;
+        if let Some(error) = reader_error {
+            return Err(error);
         }
         report(
             config,
