@@ -31,7 +31,7 @@ const DEFAULT_RATE: u64 = 50_000;
 const MAX_RATE: u64 = 250_000;
 const DEFAULT_DURATION_MS: u64 = 1_000;
 const MIN_DURATION_MS: u64 = 100;
-const MAX_DURATION_MS: u64 = 5_000;
+const MAX_DURATION_MS: u64 = 30 * 60 * 1_000;
 const BATCH_EVENTS: usize = 64;
 const QUEUE_BATCHES: usize = 32;
 const HISTORY_BYTES_PER_SOURCE: usize = 8 * 1024 * 1024;
@@ -72,6 +72,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS]");
+            eprintln!("DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum).");
             ExitCode::FAILURE
         }
     }
@@ -84,11 +85,7 @@ fn parse_config() -> Result<Config, String> {
 }
 
 fn run(config: Config) -> Result<(), String> {
-    let requested = config
-        .rate
-        .checked_mul(config.duration_ms)
-        .and_then(|value| value.checked_div(1_000))
-        .ok_or_else(|| "Requested event count exceeds u64".to_owned())?;
+    let requested = requested_events(config)?;
     if requested == 0 {
         return Err("Requested pacing window is too short to include one event".into());
     }
@@ -424,6 +421,14 @@ fn parse_args(args: &[&str]) -> Result<Config, String> {
     Ok(Config { rate, duration_ms })
 }
 
+fn requested_events(config: Config) -> Result<u64, String> {
+    config
+        .rate
+        .checked_mul(config.duration_ms)
+        .and_then(|value| value.checked_div(1_000))
+        .ok_or_else(|| "Requested event count exceeds u64".to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn report(
     config: Config,
@@ -514,7 +519,15 @@ fn report(
     );
     println!("target_events_per_second={}", config.rate);
     println!("duration_ms={}", config.duration_ms);
+    println!("duration_semantics=nominal_pacing_schedule_not_wall_deadline");
     println!("sources={SOURCE_COUNT}");
+    println!("process_id={}", std::process::id());
+    println!("platform_os={}", std::env::consts::OS);
+    println!("platform_arch={}", std::env::consts::ARCH);
+    println!(
+        "available_parallelism={}",
+        thread::available_parallelism().map_or(0, usize::from)
+    );
     println!("requested_events={requested}");
     println!("events_offered={offered}");
     println!("events_accepted={accepted}");
@@ -604,10 +617,33 @@ mod tests {
                 duration_ms: 500
             })
         );
+        assert_eq!(
+            parse_args(&["50000", "1800000"]),
+            Ok(Config {
+                rate: 50_000,
+                duration_ms: MAX_DURATION_MS
+            })
+        );
         assert!(parse_args(&["0"]).is_err());
         assert!(parse_args(&["50000", "99"]).is_err());
-        assert!(parse_args(&["50000", "5001"]).is_err());
+        assert!(parse_args(&["50000", "1800001"]).is_err());
         assert!(parse_args(&["1", "100", "extra"]).is_err());
+    }
+
+    #[test]
+    fn maximum_nominal_soak_count_fits_and_event_arithmetic_rejects_overflow() {
+        assert_eq!(
+            requested_events(Config {
+                rate: MAX_RATE,
+                duration_ms: MAX_DURATION_MS,
+            }),
+            Ok(450_000_000)
+        );
+        assert!(requested_events(Config {
+            rate: u64::MAX,
+            duration_ms: MAX_DURATION_MS,
+        })
+        .is_err());
     }
 
     #[test]
