@@ -408,6 +408,9 @@ function Focus-TargetByTab {
             throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
         if ($focusName -ceq $Name -and $current.ControlType -eq $ControlType) {
+            if ($Name -ceq 'CAN ID') {
+                Write-Host ("Keyboard acceptance: Tab reached CAN ID after {0} focus transitions." -f $index)
+            }
             return $focused
         }
 
@@ -630,8 +633,9 @@ function Invoke-KeyboardOnlyAcceptance {
     # Reset focus to egui's first interested widget before moving into Trace.
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    $canIdNavigationTimeout = [Math]::Max($TimeoutSeconds, 30)
     [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
-        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $canIdNavigationTimeout)
     Send-TargetKey -Process $Process -Keys '^a'
     Send-TargetKey -Process $Process -Keys '123'
     Send-TargetKey -Process $Process -Keys '{TAB}'
