@@ -8,7 +8,7 @@
 **Last updated:** 2026-12-02
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
 
-The current verified baseline is `635dfb3` above. The earlier migration checkpoint `f158f3e` and its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
+The current verified baseline is `c00e11f` above. The earlier migration checkpoint `f158f3e` and its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
 ## Rust 1.100 and legacy PR reconciliation
 
@@ -109,7 +109,6 @@ DEV-004 PR #11 CI succeeded at head `489f620b`, squash-merged as `e9090748`. DEV
 
 - DEV-022 native floating-window lifecycle and manual/display-backed Windows/Linux GUI interactions remain unimplemented/unverified.
 - Hardware support and recording format are later decisions, not blockers for virtual CAN.
-- Confirm first CI run after workflow commit.
 
 ## Parallel work coordination
 
