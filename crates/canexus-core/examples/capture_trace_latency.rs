@@ -58,7 +58,7 @@ struct LatencyHistogram {
 #[derive(Clone, Copy, Debug, Default)]
 struct SequenceTracker {
     last_sequence: Option<u64>,
-    gaps: u64,
+    forward_gap_observations: u64,
     order_errors: u64,
 }
 
@@ -310,9 +310,14 @@ fn event_mismatches(expected: &Observed<CanFrame>, actual: &Observed<CanFrame>) 
 impl SequenceTracker {
     fn observe(&mut self, sequence: u64) {
         match self.last_sequence {
-            None => self.gaps = self.gaps.saturating_add(sequence),
+            None => {
+                self.forward_gap_observations =
+                    self.forward_gap_observations.saturating_add(sequence)
+            }
             Some(last) if sequence > last => {
-                self.gaps = self.gaps.saturating_add(sequence - last - 1);
+                self.forward_gap_observations = self
+                    .forward_gap_observations
+                    .saturating_add(sequence - last - 1);
             }
             Some(_) => self.order_errors = self.order_errors.saturating_add(1),
         }
@@ -321,10 +326,15 @@ impl SequenceTracker {
         }
     }
 
-    fn missing_through(self, offered: u64) -> u64 {
+    fn missing_through(self, offered: u64) -> Option<u64> {
+        if self.order_errors != 0 {
+            return None;
+        }
         let next_sequence = self.last_sequence.map_or(0, |last| last.saturating_add(1));
-        self.gaps
-            .saturating_add(offered.saturating_sub(next_sequence))
+        Some(
+            self.forward_gap_observations
+                .saturating_add(offered.saturating_sub(next_sequence)),
+        )
     }
 }
 
@@ -512,7 +522,8 @@ fn report(
     let mut validation_mismatches = 0_u64;
     let mut payload_mismatches = 0_u64;
     let mut metadata_mismatches = 0_u64;
-    let mut sequence_gap_events = 0_u64;
+    let mut forward_gap_observations = 0_u64;
+    let mut missing_sequence_events = Some(0_u64);
     let mut sequence_order_errors = 0_u64;
     let mut clock_anomalies = 0_u64;
     let mut history_admitted = 0_u64;
@@ -526,9 +537,16 @@ fn report(
         validation_mismatches += summary.validation_mismatches;
         payload_mismatches += summary.payload_mismatches;
         metadata_mismatches += summary.metadata_mismatches;
-        sequence_gap_events += summary
-            .sequence
-            .missing_through(offered_per_source[(summary.source.get() - 1) as usize]);
+        forward_gap_observations += summary.sequence.forward_gap_observations;
+        missing_sequence_events = match (
+            missing_sequence_events,
+            summary
+                .sequence
+                .missing_through(offered_per_source[(summary.source.get() - 1) as usize]),
+        ) {
+            (Some(total), Some(source_missing)) => Some(total.saturating_add(source_missing)),
+            _ => None,
+        };
         sequence_order_errors += summary.sequence.order_errors;
         clock_anomalies += summary.clock_anomalies;
         history_admitted += summary.history.stats().admitted_events;
@@ -594,9 +612,12 @@ fn report(
         ],
         "Known missing event",
     )?;
-    let unaccounted_sequence_gaps = sequence_gap_events.saturating_sub(known_missing_events);
+    let reconciled_sequence_gaps =
+        missing_sequence_events.map(|missing| missing == known_missing_events);
+    let unaccounted_sequence_gaps =
+        missing_sequence_events.map(|missing| missing.saturating_sub(known_missing_events));
     let known_missing_without_sequence_gap =
-        known_missing_events.saturating_sub(sequence_gap_events);
+        missing_sequence_events.map(|missing| known_missing_events.saturating_sub(missing));
     let elapsed_seconds = submission_elapsed.as_secs_f64();
     let offered_rate = if elapsed_seconds > 0.0 {
         offered as f64 / elapsed_seconds
@@ -638,13 +659,26 @@ fn report(
     println!("detached_overflow_events={detached_overflow}");
     println!("detached_discarded_events={detached_discarded}");
     println!("known_missing_events={known_missing_events}");
-    println!("sequence_gap_events={sequence_gap_events}");
+    println!("forward_sequence_gap_observations={forward_gap_observations}");
+    match missing_sequence_events {
+        Some(missing) => println!("missing_sequence_events={missing}"),
+        None => println!("missing_sequence_events=unavailable_due_to_order_errors"),
+    }
     println!(
-        "sequence_gap_matches_known_loss={}",
-        sequence_gap_events == known_missing_events
+        "sequence_gaps_match_known_loss={}",
+        reconciled_sequence_gaps
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
     );
-    println!("unaccounted_sequence_gap_events={unaccounted_sequence_gaps}");
-    println!("known_missing_without_sequence_gap={known_missing_without_sequence_gap}");
+    println!(
+        "unaccounted_sequence_gap_events={}",
+        unaccounted_sequence_gaps
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
+    println!(
+        "known_missing_without_sequence_gap={}",
+        known_missing_without_sequence_gap
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
     println!("sequence_order_errors={sequence_order_errors}");
     println!("payload_mismatches={payload_mismatches}");
     println!("metadata_mismatches={metadata_mismatches}");
@@ -696,7 +730,7 @@ fn report(
         || delivered > accepted
         || history_admitted != delivered
         || known_missing_events != 0
-        || sequence_gap_events != known_missing_events
+        || missing_sequence_events != Some(known_missing_events)
         || sequence_order_errors != 0
         || validation_mismatches != 0
         || payload_mismatches != 0
@@ -756,7 +790,7 @@ mod tests {
 
         let expected = expected_delivery_event(source, &after_gap);
         assert_eq!(event_mismatches(&expected, &after_gap), (false, false));
-        assert_eq!(sequence.gaps, 2);
+        assert_eq!(sequence.forward_gap_observations, 2);
 
         let mut corrupted = after_gap;
         corrupted.value = CanFrame::new(
@@ -770,9 +804,31 @@ mod tests {
 
         sequence.observe(2);
         sequence.observe(4);
-        assert_eq!(sequence.gaps, 2);
+        assert_eq!(sequence.forward_gap_observations, 2);
         assert_eq!(sequence.order_errors, 1);
-        assert_eq!(sequence.missing_through(6), 3);
+        assert_eq!(sequence.missing_through(6), None);
+    }
+
+    #[test]
+    fn monotonically_ordered_stream_reports_exact_interior_and_trailing_gaps() {
+        let mut sequence = SequenceTracker::default();
+        for value in [0, 3, 4] {
+            sequence.observe(value);
+        }
+        assert_eq!(sequence.forward_gap_observations, 2);
+        assert_eq!(sequence.order_errors, 0);
+        assert_eq!(sequence.missing_through(6), Some(3));
+    }
+
+    #[test]
+    fn duplicate_sequence_makes_missing_count_unavailable() {
+        let mut sequence = SequenceTracker::default();
+        for value in [0, 1, 1, 2] {
+            sequence.observe(value);
+        }
+        assert_eq!(sequence.forward_gap_observations, 0);
+        assert_eq!(sequence.order_errors, 1);
+        assert_eq!(sequence.missing_through(4), None);
     }
 
     #[test]
