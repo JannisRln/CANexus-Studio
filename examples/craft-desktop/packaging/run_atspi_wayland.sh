@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 1 || ! -x "$1" ]]; then
+  echo "Usage: $0 /path/to/canexus-studio" >&2
+  exit 2
+fi
+
+app=$(realpath "$1")
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker="$script_dir/check_atspi.py"
+PATH="/usr/bin:$PATH"
+export PATH
+
+for command in dbus-run-session gdbus python3 timeout weston; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    echo "Required Wayland accessibility test command is unavailable: $command" >&2
+    exit 2
+  fi
+done
+
+unset DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS
+export XDG_SESSION_TYPE=wayland
+export GSETTINGS_BACKEND=memory
+export LIBGL_ALWAYS_SOFTWARE=1
+runtime_dir=$(mktemp -d)
+test_data_dir=$(mktemp -d)
+chmod 700 "$runtime_dir"
+chmod 700 "$test_data_dir"
+mkdir -p "$test_data_dir/state" "$test_data_dir/config" "$test_data_dir/cache"
+export XDG_RUNTIME_DIR="$runtime_dir"
+export XDG_STATE_HOME="$test_data_dir/state"
+export XDG_CONFIG_HOME="$test_data_dir/config"
+export XDG_CACHE_HOME="$test_data_dir/cache"
+export WAYLAND_DISPLAY=canexus-wayland
+
+cleanup_runtime() {
+  rm -rf -- "$runtime_dir" "$test_data_dir"
+}
+trap cleanup_runtime EXIT
+
+dbus-run-session -- bash -euo pipefail -c '
+  app=$1
+  checker=$2
+  runtime_dir=$3
+  wayland_display=$4
+  weston_log=$(mktemp)
+  app_log=$(mktemp)
+  compositor_pid=
+  app_pid=
+
+  stop_process() {
+    local pid=$1
+    if [[ -z "$pid" ]]; then return; fi
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      for attempt in {1..50}; do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    wait "$pid" 2>/dev/null || true
+  }
+
+  cleanup() {
+    stop_process "$app_pid"
+    stop_process "$compositor_pid"
+    if [[ -s "$app_log" ]]; then cat "$app_log"; fi
+    if [[ -s "$weston_log" ]]; then cat "$weston_log"; fi
+    rm -f "$app_log" "$weston_log"
+  }
+  trap cleanup EXIT
+
+  if [[ -n "${DISPLAY:-}" ]]; then
+    echo "DISPLAY must be unset for the Wayland accessibility test" >&2
+    exit 2
+  fi
+  weston --backend=headless-backend.so --renderer=gl --no-config \
+    --socket="$wayland_display" --idle-time=0 >"$weston_log" 2>&1 &
+  compositor_pid=$!
+  for attempt in {1..50}; do
+    if [[ -S "$runtime_dir/$wayland_display" ]]; then break; fi
+    if ! kill -0 "$compositor_pid" 2>/dev/null; then
+      cat "$weston_log" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+  if [[ ! -S "$runtime_dir/$wayland_display" ]]; then
+    echo "Weston did not create its Wayland socket within 5 seconds" >&2
+    cat "$weston_log" >&2
+    exit 1
+  fi
+
+  timeout --signal=TERM --kill-after=2 10 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+    --method org.a11y.Bus.GetAddress >/dev/null
+  timeout --signal=TERM --kill-after=2 10 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+    --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled "<true>" >/dev/null
+  timeout --signal=TERM --kill-after=2 10 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+    --method org.freedesktop.DBus.Properties.Set org.a11y.Status ScreenReaderEnabled "<true>" >/dev/null
+
+  "$app" >"$app_log" 2>&1 &
+  app_pid=$!
+  timeout --signal=TERM --kill-after=5 60 python3 "$checker"
+  stop_process "$app_pid"
+  app_pid=
+  echo "Wayland AT-SPI workflow passed"
+' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
