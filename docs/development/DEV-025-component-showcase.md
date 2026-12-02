@@ -13,7 +13,9 @@ is capped at 120 rendered frames and reports only regions confirmed visible.
 This increment demonstrates three component families with deterministic sample
 values: theme and semantic ready/active/error/empty states, an editable alarm
 threshold in millivolts with a 0–5000 range check, and a selectable sample table
-with an Inspector. It is an isolated egui/Craft-host showcase, not a production
-component library, a complete workspace catalog, a live data path, or production
-cutover evidence. Snapshot baselines, full screen-reader review, and additional
-scale/platform checks remain separate evidence gates.
+with an Inspector. The initial window is 1120×660 logical pixels; vertical
+scrolling keeps the full content reachable in shorter windows. It is an isolated
+egui/Craft-host showcase, not a production component library, a complete workspace
+catalog, a live data path, or production cutover evidence. Snapshot baselines,
+full screen-reader review, and additional scale/platform checks remain separate
+evidence gates.
