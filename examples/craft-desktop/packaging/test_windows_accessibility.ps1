@@ -389,38 +389,43 @@ function Focus-TargetByTab {
         [System.Diagnostics.Process] $Process,
         [string] $Name,
         [System.Windows.Automation.ControlType] $ControlType,
-        [int] $TimeoutSeconds
+        [int] $TimeoutSeconds,
+        [switch] $Reverse
     )
 
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $focused = Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds
     $limit = 400
-    for ($index = 0; $index -lt $limit; $index++) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $key = if ($Reverse) { '+{TAB}' } else { '{TAB}' }
+    $direction = if ($Reverse) { 'Shift+Tab' } else { 'Tab' }
+    for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
         $current = $focused.Current
         $focusId = [string]::Join(',', $focused.GetRuntimeId())
         if (-not $seen.Add($focusId)) {
-            throw "Keyboard Tab traversal repeated focus before finding '$Name'."
+            throw "Keyboard $direction traversal repeated focus before finding '$Name' after $index transitions."
         }
         if ((Get-AccessibleElementName -Element $focused) -ceq $Name -and $current.ControlType -eq $ControlType) {
             return $focused
         }
 
-        Send-TargetKey -Process $Process -Keys '{TAB}'
+        Send-TargetKey -Process $Process -Keys $key
         $previousId = $focusId
-        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        $focusDeadline = [DateTime]::UtcNow.AddMilliseconds(500)
+        if ($focusDeadline -gt $deadline) { $focusDeadline = $deadline }
         do {
-            Start-Sleep -Milliseconds 50
+            Start-Sleep -Milliseconds 25
             $focused = Get-OwnedFocusedElement -Process $Process
             if ($null -ne $focused) {
                 $nextId = [string]::Join(',', $focused.GetRuntimeId())
                 if ($nextId -ne $previousId) { break }
             }
-        } while ([DateTime]::UtcNow -lt $deadline)
+        } while ([DateTime]::UtcNow -lt $focusDeadline)
         if ($null -eq $focused -or $nextId -eq $previousId) {
-            throw "Keyboard Tab did not move focus while searching for '$Name'."
+            throw "Keyboard $direction did not move focus while searching for '$Name' after $index transitions."
         }
     }
-    throw "Keyboard Tab did not reach '$Name' within $limit focus changes."
+    throw "Keyboard $direction did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes."
 }
 
 function Wait-ForInspectorSelection {
@@ -601,8 +606,9 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
 
+    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; returning focus to Stop with Shift+Tab." -f $selectedRow.Sequence)
     [void] (Focus-TargetByTab -Process $Process -Name 'Stop' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds -Reverse)
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
