@@ -13,6 +13,7 @@ from check_atspi import (
     AppProcessExited,
     AppProcessIdentityError,
     find,
+    query_nodes,
     query_with_transient_retry,
 )
 
@@ -23,6 +24,7 @@ def atspi_error(domain, message, code=0):
 
 class LiveProcess:
     def __init__(self):
+        self.pid = 4242
         self.checks = 0
 
     def ensure_alive(self):
@@ -42,7 +44,7 @@ class DiesAfterTransient:
 class StaleApp:
     name = "canexus-studio"
 
-    def __iter__(self):
+    def get_process_id(self):
         raise atspi_error("atspi_error", "The application no longer exists")
 
 
@@ -59,8 +61,12 @@ class FreshNode:
 class FreshApp:
     name = "canexus-studio"
 
-    def __init__(self, child):
+    def __init__(self, child, pid=4242):
         self.child = child
+        self.pid = pid
+
+    def get_process_id(self):
+        return self.pid
 
     def __iter__(self):
         return iter((self.child,))
@@ -79,6 +85,21 @@ class AtspiRetryTests(unittest.TestCase):
         self.assertIs(result, fresh_node)
         self.assertEqual(registry.call_count, 2)
         self.assertEqual(process.checks, 3)
+
+    def test_same_name_application_is_bound_to_wrapper_pid(self):
+        process = LiveProcess()
+        wrong_node = FreshNode()
+        correct_node = FreshNode()
+        with patch(
+            "check_atspi.pyatspi.Registry.getDesktop",
+            return_value=(
+                FreshApp(wrong_node, pid=9999),
+                FreshApp(correct_node, pid=process.pid),
+            ),
+        ):
+            matches, _sample = query_nodes("Target control", 42, process)
+
+        self.assertEqual(matches, [correct_node])
 
     def test_other_gerrors_propagate_without_retry(self):
         cases = (

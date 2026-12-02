@@ -91,12 +91,16 @@ def flatten(node):
             yield from flatten(child)
 
 
-def query_nodes(name, role):
+def query_nodes(name, role, app_process):
     """Walk one fresh registry snapshot and return matches plus diagnostic names."""
     matches = []
     sample = []
     for app in pyatspi.Registry.getDesktop(0):
-        if app is None or app.name != "canexus-studio":
+        if (
+            app is None
+            or app.name != "canexus-studio"
+            or app.get_process_id() != app_process.pid
+        ):
             continue
         for node in flatten(app):
             node_name = node.name or ""
@@ -115,7 +119,7 @@ def find(name, role=None, timeout=6, *, absent=False, app_process):
     transient_timeout = False
     while monotonic() < deadline:
         result = query_with_transient_retry(
-            lambda: query_nodes(name, role), deadline, app_process
+            lambda: query_nodes(name, role, app_process), deadline, app_process
         )
         if result is _RETRY_DEADLINE:
             transient_timeout = True
