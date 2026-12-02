@@ -5,7 +5,10 @@ param(
 
     [Parameter()]
     [ValidateRange(1, 120)]
-    [int] $TimeoutSeconds = 15
+    [int] $TimeoutSeconds = 15,
+
+    [Parameter()]
+    [switch] $KeyboardOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,6 +133,28 @@ function Wait-ForWindowElement {
 
     $expected = if ($Absent) { 'to disappear from' } else { 'to appear in' }
     throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' $expected the CANexus Studio window."
+}
+
+function Wait-ForApplicationElement {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $Name,
+        [System.Windows.Automation.ControlType] $ControlType,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            $element = Find-WindowElement -Window $window -Name $Name -ControlType $ControlType
+            if ($null -ne $element) {
+                return $element
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in CANexus Studio."
 }
 
 function Get-RawWindowDescendants {
@@ -286,9 +311,292 @@ function Invoke-WindowElement {
     throw "The '$Name' control exposes no UI Automation Invoke, SelectionItem, or Toggle pattern."
 }
 
+function Get-AccessibleElementName {
+    param([System.Windows.Automation.AutomationElement] $Element)
+
+    $current = $Element.Current
+    if (-not [string]::IsNullOrWhiteSpace($current.Name)) {
+        return $current.Name
+    }
+    if ($null -ne $current.LabeledBy) {
+        return $current.LabeledBy.Current.Name
+    }
+    return ''
+}
+
+function Get-OwnedFocusedElement {
+    param([System.Diagnostics.Process] $Process)
+
+    try {
+        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($null -ne $focused -and $focused.Current.ProcessId -eq $Process.Id) {
+            return $focused
+        }
+    }
+    catch [System.Windows.Automation.ElementNotAvailableException] {
+    }
+    return $null
+}
+
+function Assert-KeyboardTarget {
+    param([System.Diagnostics.Process] $Process)
+
+    $Process.Refresh()
+    if ($Process.HasExited -or $Process.MainWindowHandle -eq [IntPtr]::Zero) {
+        throw 'CANexus Studio exited or lost its window during keyboard acceptance.'
+    }
+    $foreground = [CanexusKeyboardNative]::GetForegroundWindow()
+    if ($foreground -ne $Process.MainWindowHandle) {
+        throw 'Refusing to send a key because CANexus Studio is not the foreground window.'
+    }
+    if ($null -eq (Get-OwnedFocusedElement -Process $Process)) {
+        throw 'Refusing to send a key because UI Automation does not report focus inside CANexus Studio.'
+    }
+}
+
+function Send-TargetKey {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $Keys
+    )
+
+    Assert-KeyboardTarget -Process $Process
+    [System.Windows.Forms.SendKeys]::SendWait($Keys)
+    if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle) {
+        throw 'CANexus Studio lost foreground ownership while sending keyboard input.'
+    }
+}
+
+function Wait-ForFocusedElement {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $focused = Get-OwnedFocusedElement -Process $Process
+        if ($null -ne $focused) {
+            return $focused
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "UI Automation did not report focus inside CANexus Studio within $TimeoutSeconds seconds."
+}
+
+function Focus-TargetByTab {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $Name,
+        [System.Windows.Automation.ControlType] $ControlType,
+        [int] $TimeoutSeconds
+    )
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $focused = Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds
+    $limit = 400
+    for ($index = 0; $index -lt $limit; $index++) {
+        $current = $focused.Current
+        $focusId = [string]::Join(',', $focused.GetRuntimeId())
+        if (-not $seen.Add($focusId)) {
+            throw "Keyboard Tab traversal repeated focus before finding '$Name'."
+        }
+        if ((Get-AccessibleElementName -Element $focused) -ceq $Name -and $current.ControlType -eq $ControlType) {
+            return $focused
+        }
+
+        Send-TargetKey -Process $Process -Keys '{TAB}'
+        $previousId = $focusId
+        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        do {
+            Start-Sleep -Milliseconds 50
+            $focused = Get-OwnedFocusedElement -Process $Process
+            if ($null -ne $focused) {
+                $nextId = [string]::Join(',', $focused.GetRuntimeId())
+                if ($nextId -ne $previousId) { break }
+            }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($null -eq $focused -or $nextId -eq $previousId) {
+            throw "Keyboard Tab did not move focus while searching for '$Name'."
+        }
+    }
+    throw "Keyboard Tab did not reach '$Name' within $limit focus changes."
+}
+
+function Wait-ForInspectorSelection {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $Sequence,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $expectedSequence = "Sequence $Sequence ·"
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -eq $window) {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+            try {
+                $name = $element.Current.Name
+                if ($name.StartsWith($expectedSequence, [System.StringComparison]::Ordinal) -and
+                    $name -match ("^Sequence {0} · .* ms$" -f $Sequence)) {
+                    return $name
+                }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Inspector did not report exact sequence $Sequence within $TimeoutSeconds seconds."
+}
+
+function Focus-SequenceRowByTab {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $focused = Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds
+    for ($index = 0; $index -lt 400; $index++) {
+        $current = $focused.Current
+        $focusId = [string]::Join(',', $focused.GetRuntimeId())
+        if (-not $seen.Add($focusId)) {
+            throw 'Keyboard Tab traversal repeated focus before reaching a visible sequence row.'
+        }
+        $name = Get-AccessibleElementName -Element $focused
+        if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $name -match '^\d+$') {
+            return [pscustomobject]@{ Element = $focused; Sequence = [int] $name }
+        }
+
+        Send-TargetKey -Process $Process -Keys '{TAB}'
+        $previousId = $focusId
+        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        do {
+            Start-Sleep -Milliseconds 50
+            $focused = Get-OwnedFocusedElement -Process $Process
+            if ($null -ne $focused) {
+                $nextId = [string]::Join(',', $focused.GetRuntimeId())
+                if ($nextId -ne $previousId) { break }
+            }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($null -eq $focused -or $nextId -eq $previousId) {
+            throw 'Keyboard Tab did not move focus while searching for a visible sequence row.'
+        }
+    }
+    throw 'Keyboard Tab did not reach a visible sequence row within 400 focus changes.'
+}
+
+function Wait-ForMatchingRows {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -eq $window) {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+            try {
+                if ($element.Current.Name -match '^Matching rows: ([1-9]\d*)$') {
+                    return [int] $Matches[1]
+                }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "The CAN ID filter did not produce visible matching rows within $TimeoutSeconds seconds."
+}
+
+function Invoke-KeyboardOnlyAcceptance {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    [void] (Focus-TargetByTab -Process $Process -Name 'Start' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    # Sequence zero is the first fixture; at 75 ms per frame, this leaves 123
+    # in the snapshot before Freeze view stops the visible view from advancing.
+    Start-Sleep -Seconds 11
+    [void] (Focus-TargetByTab -Process $Process -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'View frozen' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '^a'
+    Send-TargetKey -Process $Process -Keys '123'
+    Send-TargetKey -Process $Process -Keys '{TAB}'
+    [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
+
+    $selectedRow = Focus-SequenceRowByTab -Process $Process -TimeoutSeconds $TimeoutSeconds
+    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name '0x123' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
+
+    [void] (Focus-TargetByTab -Process $Process -Name 'Stop' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    return $selectedRow.Sequence
+}
+
 try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
+
+    if ($KeyboardOnly) {
+        if (-not ('CanexusKeyboardNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CanexusKeyboardNative {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+'@
+        }
+        Add-Type -AssemblyName System.Windows.Forms
+        $application.Refresh()
+        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle -and
+            -not [CanexusKeyboardNative]::SetForegroundWindow($application.MainWindowHandle)) {
+            throw 'Windows refused to foreground the CANexus Studio test window; no keyboard input was sent.'
+        }
+        $foregroundDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $foregroundDeadline -and
+            [CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
+            Start-Sleep -Milliseconds 50
+        }
+        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
+            throw 'CANexus Studio did not become the foreground window; no keyboard input was sent.'
+        }
+        $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
+        $window = $canIdResult.Window
+        [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
+        $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
+        return
+    }
 
     $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
     $window = $canIdResult.Window
