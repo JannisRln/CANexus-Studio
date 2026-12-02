@@ -122,6 +122,7 @@ jobs:
         run: ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
       - name: Build and install Windows package
         if: runner.os == 'Windows'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -132,7 +133,8 @@ jobs:
           python packaging/package.py windows target/x86_64-pc-windows-msvc/release/canexus-studio.exe dist --iscc "$iscc"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setup = Get-ChildItem dist -Filter "*-setup.exe" | Select-Object -First 1
-          $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
+          $destination = Join-Path ([System.IO.Path]::GetFullPath($env:RUNNER_TEMP)) ("CANexus Studio test " + [guid]::NewGuid().ToString('N'))
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CANEXUS_TEST_INSTALL_DIR=$destination`n", [System.Text.UTF8Encoding]::new($false))
           $install = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$destination`"" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)" }
           $app = Join-Path $destination "canexus-studio.exe"
@@ -163,8 +165,7 @@ jobs:
         timeout-minutes: 2
         shell: powershell
         run: |
-          $destination = Join-Path $env:RUNNER_TEMP "CANexus Studio test"
-          & ./packaging/test_windows_accessibility.ps1 (Join-Path $destination "canexus-studio.exe")
+          & ./packaging/test_windows_accessibility.ps1 (Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe")
       - name: Verify Windows per-user installer and uninstall lifecycle
         if: runner.os == 'Windows'
         timeout-minutes: 3
@@ -172,7 +173,7 @@ jobs:
         run: |
           $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
           if (!$setup) { throw "Windows setup executable was not found" }
-          & ./packaging/test_windows_installer_lifecycle.ps1 -SetupPath $setup.FullName -StagePath ./dist/windows-stage
+          & ./packaging/test_windows_installer_lifecycle.ps1 -InstallPath $env:CANEXUS_TEST_INSTALL_DIR -StagePath ./dist/windows-stage
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
