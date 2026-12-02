@@ -562,7 +562,8 @@ fn report(
         }
     }
     println!("latency_boundary=before_fixture_construction_to_trace_history_append");
-    println!("timing_includes=fixture_construction_checksums_validation_scheduled_submission_capture_flush_queue_dequeue_and_trace_append");
+    println!("latency_interval_includes=fixture_construction_submission_publication_flush_dequeue_trace_append");
+    println!("run_workload_includes=scheduled_pacing_checksums_validation_and_latency_measurement");
     println!("timing_excludes=gui_adapter_io_recording_and_hardware");
 
     if offered != requested
