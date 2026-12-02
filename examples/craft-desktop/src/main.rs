@@ -718,6 +718,12 @@ fn matching_commands(query: &str) -> Vec<&'static Command> {
         .collect()
 }
 
+fn keyboard_activated_command(query: &str, selected: usize, activate: bool) -> Option<CommandId> {
+    activate
+        .then(|| matching_commands(query).get(selected).map(|item| item.id))
+        .flatten()
+}
+
 fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id]) -> bool {
     focused.is_some_and(|id| palette_ids.contains(&id))
 }
@@ -942,8 +948,6 @@ impl App {
         if !self.palette_open {
             return;
         }
-        let entries = matching_commands(&self.palette_query);
-        self.palette_selected = self.palette_selected.min(entries.len().saturating_sub(1));
         let focused = ctx.memory(|memory| memory.focused());
         let palette_has_focus =
             focus_search || palette_has_keyboard_focus(focused, &self.palette_focus_ids);
@@ -963,18 +967,8 @@ impl App {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
         let activate = palette_has_focus
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        if !entries.is_empty() {
-            if navigate_down {
-                self.palette_selected = (self.palette_selected + 1) % entries.len();
-            }
-            if navigate_up {
-                self.palette_selected = self
-                    .palette_selected
-                    .checked_sub(1)
-                    .unwrap_or(entries.len() - 1);
-            }
-        }
         let mut selected = None;
+        let mut entries = Vec::new();
         let mut focus_ids = Vec::new();
         egui::Window::new("Command palette")
             .id(egui::Id::unique("command-palette"))
@@ -998,6 +992,22 @@ impl App {
                 focus_ids.push(search.id);
                 if focus_search {
                     search.request_focus();
+                }
+                let query_changed = search.changed();
+                entries = matching_commands(&self.palette_query);
+                if query_changed || entries.is_empty() {
+                    self.palette_selected = 0;
+                } else {
+                    self.palette_selected = self.palette_selected.min(entries.len() - 1);
+                    if navigate_down {
+                        self.palette_selected = (self.palette_selected + 1) % entries.len();
+                    }
+                    if navigate_up {
+                        self.palette_selected = self
+                            .palette_selected
+                            .checked_sub(1)
+                            .unwrap_or(entries.len() - 1);
+                    }
                 }
                 for (index, item) in entries.iter().enumerate() {
                     let reason = self.command_availability(item.id);
@@ -1028,8 +1038,9 @@ impl App {
             self.close_command_palette(ctx);
             return;
         }
-        if activate {
-            selected = entries.get(self.palette_selected).map(|item| item.id);
+        if selected.is_none() {
+            selected =
+                keyboard_activated_command(&self.palette_query, self.palette_selected, activate);
         }
         if let Some(id) = selected {
             if self.command_availability(id).is_none() {
@@ -1319,6 +1330,42 @@ mod tests {
         assert!(palette_owns_escape(false, true, false));
         assert!(!palette_owns_escape(false, true, true));
         assert!(!palette_owns_escape(false, false, false));
+    }
+
+    #[test]
+    fn palette_activation_matches_search_text_entered_in_the_same_egui_frame() {
+        let context = egui::Context::default();
+        let mut query = String::new();
+        let mut activated = None;
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut query).id_salt("palette-frame-test-search"))
+                .request_focus();
+        });
+
+        let _ = context.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("layout restore".into()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                // Consume Enter before the editor processes the frame, as the palette does.
+                let activate = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                ui.add(egui::TextEdit::singleline(&mut query).id_salt("palette-frame-test-search"));
+                activated = keyboard_activated_command(&query, 0, activate);
+            },
+        );
+
+        assert_eq!(activated, Some(CommandId::RestoreLayout));
     }
 
     fn captured_fixture() -> Snapshot {
