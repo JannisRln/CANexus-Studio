@@ -19,17 +19,23 @@ for command in dbus-run-session gdbus python3 timeout weston; do
   fi
 done
 
-unset DISPLAY WAYLAND_SOCKET
+unset DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS
 export XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
 export LIBGL_ALWAYS_SOFTWARE=1
 runtime_dir=$(mktemp -d)
+test_data_dir=$(mktemp -d)
 chmod 700 "$runtime_dir"
+chmod 700 "$test_data_dir"
+mkdir -p "$test_data_dir/state" "$test_data_dir/config" "$test_data_dir/cache"
 export XDG_RUNTIME_DIR="$runtime_dir"
+export XDG_STATE_HOME="$test_data_dir/state"
+export XDG_CONFIG_HOME="$test_data_dir/config"
+export XDG_CACHE_HOME="$test_data_dir/cache"
 export WAYLAND_DISPLAY=canexus-wayland
 
 cleanup_runtime() {
-  rm -rf -- "$runtime_dir"
+  rm -rf -- "$runtime_dir" "$test_data_dir"
 }
 trap cleanup_runtime EXIT
 
@@ -99,8 +105,7 @@ dbus-run-session -- bash -euo pipefail -c '
   "$app" >"$app_log" 2>&1 &
   app_pid=$!
   timeout --signal=TERM --kill-after=5 60 python3 "$checker"
-  kill "$app_pid" 2>/dev/null || true
-  wait "$app_pid" 2>/dev/null || true
+  stop_process "$app_pid"
   app_pid=
   echo "Wayland AT-SPI workflow passed"
 ' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
