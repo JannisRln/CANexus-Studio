@@ -647,6 +647,89 @@ struct App {
     smoke_stopped: bool,
     preview: bool,
     preview_ready: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandId {
+    StartCapture,
+    StopCapture,
+    SaveLayout,
+    RestoreLayout,
+    ResetPanels,
+}
+
+#[derive(Clone, Copy)]
+struct Command {
+    id: CommandId,
+    label: &'static str,
+    keywords: &'static str,
+}
+
+const COMMANDS: &[Command] = &[
+    Command {
+        id: CommandId::StartCapture,
+        label: "Start virtual capture",
+        keywords: "capture start virtual CAN",
+    },
+    Command {
+        id: CommandId::StopCapture,
+        label: "Stop virtual capture",
+        keywords: "capture stop virtual CAN",
+    },
+    Command {
+        id: CommandId::SaveLayout,
+        label: "Save workspace layout",
+        keywords: "workspace layout save",
+    },
+    Command {
+        id: CommandId::RestoreLayout,
+        label: "Restore workspace layout",
+        keywords: "workspace layout restore",
+    },
+    Command {
+        id: CommandId::ResetPanels,
+        label: "Reset workspace panels",
+        keywords: "workspace panels reset default",
+    },
+];
+
+fn command(id: CommandId) -> &'static Command {
+    COMMANDS
+        .iter()
+        .find(|item| item.id == id)
+        .expect("command ID is registered")
+}
+
+fn matching_commands(query: &str) -> Vec<&'static Command> {
+    let query = query.trim().to_lowercase();
+    COMMANDS
+        .iter()
+        .filter(|item| {
+            query.is_empty()
+                || item.label.to_lowercase().contains(&query)
+                || item.keywords.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn command_unavailable_reason(
+    id: CommandId,
+    capture_active: bool,
+    capture_stopping: bool,
+    layout_enabled: bool,
+) -> Option<&'static str> {
+    match id {
+        CommandId::StartCapture if capture_active => Some("Capture is already running."),
+        CommandId::StopCapture if !capture_active => Some("No capture is running."),
+        CommandId::StopCapture if capture_stopping => Some("Capture is already stopping."),
+        CommandId::SaveLayout | CommandId::RestoreLayout if !layout_enabled => {
+            Some("Layout persistence is disabled in this preview mode.")
+        }
+        _ => None,
+    }
 }
 
 impl App {
@@ -705,6 +788,9 @@ impl App {
             smoke_stopped: false,
             preview: preview_mode.is_some(),
             preview_ready: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
         };
         if smoke || preview_mode.is_some() {
             app.start();
@@ -713,41 +799,19 @@ impl App {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
-        if let Some(path) = &self.layout_path {
-            if ui.button("Save layout").clicked() {
-                self.layout_message = Some(
-                    match workspace_layout::save(
-                        path,
-                        &self.layout,
-                        &self.trace.columns,
-                        &self.comparison_trace.columns,
-                        &self.column_presets,
-                    ) {
-                        Ok(()) => "Layout saved".into(),
-                        Err(error) => format!("Unable to save layout: {error}"),
-                    },
-                );
+        for id in [
+            CommandId::SaveLayout,
+            CommandId::RestoreLayout,
+            CommandId::ResetPanels,
+        ] {
+            let command = command(id);
+            let available = self.command_availability(id).is_none();
+            let button = ui.add_enabled(available, egui::Button::new(command.label));
+            if !available {
+                button.on_disabled_hover_text(self.command_availability(id).unwrap_or_default());
+            } else if button.clicked() {
+                self.execute_command(id);
             }
-            if ui.button("Restore layout").clicked() {
-                self.layout_message = Some(match workspace_layout::load(path) {
-                    Ok(Some(saved)) => {
-                        self.layout = saved.layout;
-                        self.trace.columns = saved.trace_columns;
-                        self.comparison_trace.columns = saved.comparison_columns;
-                        self.column_presets = saved.column_presets;
-                        self.trace.selected_preset.clear();
-                        self.comparison_trace.selected_preset.clear();
-                        self.preset_message = None;
-                        "Layout restored".into()
-                    }
-                    Ok(None) => "No saved layout".into(),
-                    Err(error) => format!("Unable to restore layout: {error}"),
-                });
-            }
-        }
-        if ui.button("Reset panels").clicked() {
-            self.layout = default_layout();
-            self.layout_message = None;
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -791,6 +855,144 @@ impl App {
         }
     }
 
+    fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        command_unavailable_reason(
+            id,
+            self.capture.is_some(),
+            self.capture.as_ref().is_some_and(Capture::is_stopping),
+            self.layout_path.is_some(),
+        )
+    }
+
+    fn execute_command(&mut self, id: CommandId) {
+        if self.command_availability(id).is_some() {
+            return;
+        }
+        match id {
+            CommandId::StartCapture => self.start(),
+            CommandId::StopCapture => {
+                if let Some(capture) = &mut self.capture {
+                    capture.stop();
+                }
+            }
+            CommandId::SaveLayout => {
+                let path = self.layout_path.as_deref().expect("availability checked");
+                self.layout_message = Some(
+                    match workspace_layout::save(
+                        path,
+                        &self.layout,
+                        &self.trace.columns,
+                        &self.comparison_trace.columns,
+                        &self.column_presets,
+                    ) {
+                        Ok(()) => "Layout saved".into(),
+                        Err(error) => format!("Unable to save layout: {error}"),
+                    },
+                );
+            }
+            CommandId::RestoreLayout => {
+                let path = self.layout_path.as_deref().expect("availability checked");
+                self.layout_message = Some(match workspace_layout::load(path) {
+                    Ok(Some(saved)) => {
+                        self.layout = saved.layout;
+                        self.trace.columns = saved.trace_columns;
+                        self.comparison_trace.columns = saved.comparison_columns;
+                        self.column_presets = saved.column_presets;
+                        self.trace.selected_preset.clear();
+                        self.comparison_trace.selected_preset.clear();
+                        self.preset_message = None;
+                        "Layout restored".into()
+                    }
+                    Ok(None) => "No saved layout".into(),
+                    Err(error) => format!("Unable to restore layout: {error}"),
+                });
+            }
+            CommandId::ResetPanels => {
+                self.layout = default_layout();
+                self.layout_message = None;
+            }
+        }
+    }
+
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        let editable_focused = ctx.egui_wants_keyboard_input();
+        let open_shortcut = !editable_focused
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        let focus_search = open_shortcut && !editable_focused;
+        if focus_search {
+            self.palette_open = true;
+        }
+        if !self.palette_open {
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.palette_open = false;
+            return;
+        }
+        let entries = matching_commands(&self.palette_query);
+        self.palette_selected = self.palette_selected.min(entries.len().saturating_sub(1));
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::N))
+            && !entries.is_empty()
+        {
+            self.palette_selected = (self.palette_selected + 1) % entries.len();
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::P))
+            && !entries.is_empty()
+        {
+            self.palette_selected = self
+                .palette_selected
+                .checked_sub(1)
+                .unwrap_or(entries.len() - 1);
+        }
+        let activate =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let mut selected = None;
+        egui::Window::new("Command palette")
+            .id(egui::Id::unique("command-palette"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+            .show(ctx, |ui| {
+                ui.label("Search commands · Enter to run · Alt+N/P to select · Esc to close");
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Type a command")
+                        .desired_width(360.0)
+                        .id_salt("command-palette-search"),
+                );
+                if focus_search {
+                    search.request_focus();
+                }
+                for (index, item) in entries.iter().enumerate() {
+                    let reason = self.command_availability(item.id);
+                    let text = if let Some(reason) = reason {
+                        format!("{} — unavailable: {reason}", item.label)
+                    } else {
+                        item.label.to_owned()
+                    };
+                    let response = ui
+                        .add_enabled(
+                            reason.is_none(),
+                            egui::Button::new(text).selected(index == self.palette_selected),
+                        )
+                        .on_hover_text(item.keywords);
+                    if response.clicked() {
+                        selected = Some(item.id);
+                    }
+                }
+            });
+        if activate {
+            selected = entries.get(self.palette_selected).map(|item| item.id);
+        }
+        if let Some(id) = selected {
+            if self.command_availability(id).is_none() {
+                self.execute_command(id);
+                self.palette_open = false;
+                self.palette_query.clear();
+            }
+        }
+    }
+
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -801,6 +1003,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.command_palette(ui.ctx());
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
@@ -822,19 +1025,19 @@ impl eframe::App for App {
             ui.heading("CANexus Studio");
             ui.separator();
             ui.label("Virtual CAN / CAN FD");
-            if ui
-                .add_enabled(self.capture.is_none(), egui::Button::new("Start"))
-                .clicked()
-            {
-                self.start();
+            let start_reason = self.command_availability(CommandId::StartCapture);
+            let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start capture"));
+            if let Some(reason) = start_reason {
+                start.on_disabled_hover_text(reason);
+            } else if start.clicked() {
+                self.execute_command(CommandId::StartCapture);
             }
-            if let Some(capture) = &mut self.capture {
-                if ui
-                    .add_enabled(!capture.is_stopping(), egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    capture.stop();
-                }
+            let stop_reason = self.command_availability(CommandId::StopCapture);
+            let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop capture"));
+            if let Some(reason) = stop_reason {
+                stop.on_disabled_hover_text(reason);
+            } else if stop.clicked() {
+                self.execute_command(CommandId::StopCapture);
             }
             if ui
                 .button(if self.frozen.is_some() {
@@ -1011,6 +1214,31 @@ mod tests {
         virtual_can::{fixtures, VirtualCanAdapter},
         SourceId,
     };
+
+    #[test]
+    fn command_registry_filters_by_meaningful_labels_and_keywords() {
+        assert_eq!(matching_commands("  virtual ").len(), 2);
+        assert_eq!(matching_commands("layout").len(), 2);
+        assert_eq!(matching_commands("nothing matches").len(), 0);
+        assert_eq!(matching_commands("").len(), COMMANDS.len());
+        let mut ids = COMMANDS.iter().map(|item| item.id).collect::<Vec<_>>();
+        ids.sort_by_key(|id| format!("{id:?}"));
+        ids.dedup();
+        assert_eq!(ids.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn command_availability_explains_inapplicable_actions() {
+        assert!(command_unavailable_reason(CommandId::StartCapture, false, false, true).is_none());
+        assert!(command_unavailable_reason(CommandId::StartCapture, true, false, true).is_some());
+        assert!(command_unavailable_reason(CommandId::StopCapture, false, false, true).is_some());
+        assert!(command_unavailable_reason(CommandId::StopCapture, true, true, true).is_some());
+        assert!(command_unavailable_reason(CommandId::SaveLayout, false, false, false).is_some());
+        assert!(
+            command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
+        );
+        assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
 
     fn captured_fixture() -> Snapshot {
         let fixture = fixtures::mixed_classic_fd();
