@@ -389,21 +389,19 @@ function Focus-TargetByTab {
         [System.Diagnostics.Process] $Process,
         [string] $Name,
         [System.Windows.Automation.ControlType] $ControlType,
-        [int] $TimeoutSeconds,
-        [switch] $Reverse
+        [int] $TimeoutSeconds
     )
 
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $focused = Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds
     $limit = 400
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-    $key = if ($Reverse) { '+{TAB}' } else { '{TAB}' }
-    $direction = if ($Reverse) { 'Shift+Tab' } else { 'Tab' }
+    $key = '{TAB}'
     for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
         $current = $focused.Current
         $focusId = [string]::Join(',', $focused.GetRuntimeId())
         if (-not $seen.Add($focusId)) {
-            throw "Keyboard $direction traversal repeated focus before finding '$Name' after $index transitions."
+            throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions."
         }
         if ((Get-AccessibleElementName -Element $focused) -ceq $Name -and $current.ControlType -eq $ControlType) {
             return $focused
@@ -422,10 +420,10 @@ function Focus-TargetByTab {
             }
         } while ([DateTime]::UtcNow -lt $focusDeadline)
         if ($null -eq $focused -or $nextId -eq $previousId) {
-            throw "Keyboard $direction did not move focus while searching for '$Name' after $index transitions."
+            throw "Keyboard Tab did not move focus while searching for '$Name' after $index transitions."
         }
     }
-    throw "Keyboard $direction did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes."
+    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes."
 }
 
 function Wait-ForInspectorSelection {
@@ -606,9 +604,14 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
 
-    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; returning focus to Stop with Shift+Tab." -f $selectedRow.Sequence)
+    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; resetting widget focus before Tab navigation to Stop." -f $selectedRow.Sequence)
+    # In pinned egui, Escape clears widget focus and the following Tab with no
+    # focus selects the first interested widget. Send both under one guard so
+    # keyboard ownership cannot change between these navigation keys.
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Focus-TargetByTab -Process $Process -Name 'Stop' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds -Reverse)
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
