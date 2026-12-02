@@ -24,7 +24,13 @@ cargo run --locked --manifest-path examples/craft-desktop/Cargo.toml --release
 cargo test --locked --manifest-path examples/craft-desktop/Cargo.toml
 ```
 
-To exercise the Linux/X11 app with virtual capture, AT-SPI and real key input, build the preview and pass the binary to the [native workflow test](packaging/test_x11_workflow.py). The test lists its system dependencies and uses a temporary workspace profile.
+To exercise the Linux/X11 app with virtual capture, AT-SPI and real key input, build the preview and pass the binary to the [native workflow test](packaging/test_x11_workflow.py). The test lists its system dependencies and uses a temporary workspace profile. For an opt-in headless Wayland AT-SPI check, use [`run_atspi_wayland.sh`](packaging/run_atspi_wayland.sh) with an installed or extracted binary:
+
+```sh
+examples/craft-desktop/packaging/run_atspi_wayland.sh /path/to/canexus-studio
+```
+
+It starts private D-Bus and Weston sessions, unsets `DISPLAY`, and runs the same AT-SPI checker used for X11. It needs `weston` with its headless GL backend, `at-spi2-core`, `dbus`, Python PyGObject/pyatspi, and `timeout`; the script bounds socket startup and checker time and cleans up both app and compositor. This checks AT-SPI exposure and actions in the headless Weston environment, not human screen-reader acceptance.
 
 Use the repository's Rust 1.100.0 toolchain. Linux needs an X11 or Wayland desktop and a working OpenGL stack. The workflow builds native packages and runs `--smoke` on the packaged app. This mode starts virtual capture, checks Classic and FD frames, stops the session and exits. The normal app starts with capture stopped.
 
