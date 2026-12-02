@@ -526,7 +526,7 @@ function Invoke-KeyboardOnlyAcceptance {
 
     [void] (Focus-TargetByTab -Process $Process -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
-    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
 
@@ -535,7 +535,7 @@ function Invoke-KeyboardOnlyAcceptance {
     Start-Sleep -Seconds 11
     [void] (Focus-TargetByTab -Process $Process -Name 'Freeze view' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
-    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'View frozen' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
 
@@ -547,14 +547,14 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
     $selectedRow = Focus-SequenceRowByTab -Process $Process -TimeoutSeconds $TimeoutSeconds
-    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name '0x123' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
 
     [void] (Focus-TargetByTab -Process $Process -Name 'Stop' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
-    Send-TargetKey -Process $Process -Keys '{SPACE}'
+    Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     return $selectedRow.Sequence
