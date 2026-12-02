@@ -700,13 +700,6 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
-fn command(id: CommandId) -> &'static Command {
-    COMMANDS
-        .iter()
-        .find(|item| item.id == id)
-        .expect("command ID is registered")
-}
-
 fn matching_commands(query: &str) -> Vec<&'static Command> {
     let query = query.trim().to_lowercase();
     COMMANDS
@@ -846,14 +839,13 @@ impl App {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
-        for id in [
-            CommandId::SaveLayout,
-            CommandId::RestoreLayout,
-            CommandId::ResetPanels,
+        for (id, label) in [
+            (CommandId::SaveLayout, "Save layout"),
+            (CommandId::RestoreLayout, "Restore layout"),
+            (CommandId::ResetPanels, "Reset panels"),
         ] {
-            let command = command(id);
             let available = self.command_availability(id).is_none();
-            let button = ui.add_enabled(available, egui::Button::new(command.label));
+            let button = ui.add_enabled(available, egui::Button::new(label));
             if !available {
                 button.on_disabled_hover_text(self.command_availability(id).unwrap_or_default());
             } else if button.clicked() {
@@ -1132,14 +1124,14 @@ impl eframe::App for App {
             ui.separator();
             ui.label("Virtual CAN / CAN FD");
             let start_reason = self.command_availability(CommandId::StartCapture);
-            let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start capture"));
+            let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
             if let Some(reason) = start_reason {
                 start.on_disabled_hover_text(reason);
             } else if start.clicked() {
                 self.execute_command(CommandId::StartCapture);
             }
             let stop_reason = self.command_availability(CommandId::StopCapture);
-            let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop capture"));
+            let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop"));
             if let Some(reason) = stop_reason {
                 stop.on_disabled_hover_text(reason);
             } else if stop.clicked() {
