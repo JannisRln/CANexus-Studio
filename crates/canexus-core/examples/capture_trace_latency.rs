@@ -1,0 +1,627 @@
+//! Measures paced synthetic CaptureSession-to-RAM-Trace delivery latency.
+//!
+//! This headless benchmark uses four synthetic sources and a bounded receiver
+//! and Trace history per source. It measures from a monotonic marker sampled
+//! before each event is constructed through shared-batch publication,
+//! receiver dequeue, and Trace append. It does not measure physical adapter
+//! timing, GUI presentation, or recording latency. Latency uses a fixed 1-us
+//! histogram through 1 ms and a bounded overflow bucket, so measurement memory
+//! does not grow with duration.
+
+use std::{
+    env,
+    process::ExitCode,
+    sync::mpsc::RecvTimeoutError,
+    thread,
+    time::{Duration, Instant},
+};
+
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags, CanId},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig, SharedBatch},
+    session::{CaptureSession, FlushClock, SessionConfig, Subscription},
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    trace_history::{HistoryLimits, PageRequest, TraceHistory},
+    SourceId,
+};
+
+const SOURCE_COUNT: usize = 4;
+const DEFAULT_RATE: u64 = 50_000;
+const MAX_RATE: u64 = 250_000;
+const DEFAULT_DURATION_MS: u64 = 1_000;
+const MIN_DURATION_MS: u64 = 100;
+const MAX_DURATION_MS: u64 = 5_000;
+const BATCH_EVENTS: usize = 64;
+const QUEUE_BATCHES: usize = 32;
+const HISTORY_BYTES_PER_SOURCE: usize = 8 * 1024 * 1024;
+const HISTORY_BATCHES_PER_SOURCE: usize = 256;
+const TRACE_PAGE_ROWS: usize = 64;
+const FLUSH_AFTER: Duration = Duration::from_millis(1);
+const STOP_GRACE: Duration = Duration::from_millis(500);
+const HISTOGRAM_BUCKETS: usize = 1_001;
+const HISTOGRAM_OVERFLOW_BUCKET: usize = HISTOGRAM_BUCKETS - 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Config {
+    rate: u64,
+    duration_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatencyHistogram {
+    buckets: [u64; HISTOGRAM_BUCKETS],
+    samples: u64,
+    overflows: u64,
+}
+
+struct ReaderSummary {
+    source: SourceId,
+    next_sequence: u64,
+    delivered: u64,
+    checksum: u64,
+    validation_mismatches: u64,
+    clock_anomalies: u64,
+    histogram: LatencyHistogram,
+    history: TraceHistory<CanFrame>,
+}
+
+fn main() -> ExitCode {
+    match parse_config().and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS]");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_config() -> Result<Config, String> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    parse_args(&args)
+}
+
+fn run(config: Config) -> Result<(), String> {
+    let requested = config
+        .rate
+        .checked_mul(config.duration_ms)
+        .and_then(|value| value.checked_div(1_000))
+        .ok_or_else(|| "Requested event count exceeds u64".to_owned())?;
+    if requested == 0 {
+        return Err("Requested pacing window is too short to include one event".into());
+    }
+
+    let ingest = IngestConfig::new(BATCH_EVENTS, QUEUE_BATCHES, 1)
+        .map_err(|error| format!("Invalid ingest settings: {error:?}"))?;
+    let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(ingest)
+        .map_err(|error| format!("Batch size overflow: {error:?}"))?;
+    let retained_batch_bytes = batch_bytes
+        .checked_mul(HISTORY_BATCHES_PER_SOURCE)
+        .ok_or_else(|| "Capture budget overflow".to_owned())?;
+    let retained_history_budget = HISTORY_BYTES_PER_SOURCE.max(retained_batch_bytes);
+    let per_source_budget = retained_history_budget
+        .checked_add(batch_bytes.saturating_mul(QUEUE_BATCHES + 1))
+        .ok_or_else(|| "Capture budget overflow".to_owned())?;
+    let budget_bytes = per_source_budget
+        .checked_mul(SOURCE_COUNT)
+        .ok_or_else(|| "Capture budget overflow".to_owned())?;
+    let session_config = SessionConfig {
+        ingest,
+        flush_after: FLUSH_AFTER,
+        stop_grace: STOP_GRACE,
+        clock: FlushClock::RealTime,
+    };
+    let sources: Vec<_> = (0..SOURCE_COUNT)
+        .map(|index| SourceId::new(index as u64 + 1))
+        .collect();
+    let session = CaptureSession::start(session_config, BatchBudget::new(budget_bytes), &sources)
+        .map_err(|error| format!("Cannot start capture session: {error:?}"))?;
+    let input = session.input();
+    let generation = input.generation();
+    let history_limits = HistoryLimits::new(
+        HISTORY_BYTES_PER_SOURCE,
+        HISTORY_BATCHES_PER_SOURCE,
+        TRACE_PAGE_ROWS,
+    )
+    .map_err(|error| format!("Invalid Trace limits: {error:?}"))?;
+    let mut subscriptions = Vec::with_capacity(SOURCE_COUNT);
+    for &source in &sources {
+        let subscription = session
+            .subscribe(source, QUEUE_BATCHES)
+            .map_err(|error| format!("Cannot subscribe to source {}: {error:?}", source.get()))?;
+        subscriptions.push((
+            source,
+            subscription,
+            TraceHistory::new(source, history_limits),
+        ));
+    }
+
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let mut readers = Vec::with_capacity(SOURCE_COUNT);
+        for (source, subscription, history) in subscriptions {
+            let origin = started;
+            readers
+                .push(scope.spawn(move || receive_source(source, subscription, history, origin)));
+        }
+
+        let producer_result = (|| {
+            let mut sequence = [0_u64; SOURCE_COUNT];
+            let mut accepted_checksum = 0_u64;
+            let mut accepted = 0_u64;
+            let mut offered = 0_u64;
+            let mut producer_rejections = 0_u64;
+            let mut pacing_deadline = started;
+            let event_period_ns = 1_000_000_000_u64 / config.rate;
+            for event_index in 0..requested {
+                pacing_deadline += Duration::from_nanos(event_period_ns);
+                wait_until(pacing_deadline);
+
+                let source_index = (event_index % SOURCE_COUNT as u64) as usize;
+                let source = sources[source_index];
+                let channel = ChannelId::new(source_index as u32);
+                let source_sequence = sequence[source_index];
+                let now_ns = elapsed_ns(started)?;
+                let event = make_event(source, channel, source_sequence, now_ns);
+                offered += 1;
+                match input.submit(generation, event) {
+                    Ok(()) => {
+                        accepted += 1;
+                        accepted_checksum = accepted_checksum.wrapping_add(event_checksum(&event));
+                    }
+                    Err(canexus_core::session::SessionError::Ingest(
+                        canexus_core::ingest::IngestError::BatchBudgetExhausted,
+                    )) => producer_rejections += 1,
+                    Err(error) => return Err(format!("Capture input failed: {error:?}")),
+                }
+                sequence[source_index] = source_sequence.saturating_add(1);
+                pacing_deadline = pacing_deadline.max(Instant::now());
+            }
+            Ok((offered, accepted, producer_rejections, accepted_checksum))
+        })();
+        let submission_elapsed = started.elapsed();
+        let final_status = session.stop();
+        let mut summaries = Vec::with_capacity(SOURCE_COUNT);
+        let mut reader_error = None;
+        for reader in readers {
+            match reader.join() {
+                Ok(Ok(summary)) => summaries.push(summary),
+                Ok(Err(error)) => {
+                    reader_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    reader_error
+                        .get_or_insert_with(|| "A Trace receiver worker panicked".to_owned());
+                }
+            };
+        }
+        let (offered, accepted, producer_rejections, accepted_checksum) = producer_result?;
+        if let Some(error) = reader_error {
+            return Err(error);
+        }
+        report(
+            config,
+            requested,
+            offered,
+            accepted,
+            producer_rejections,
+            accepted_checksum,
+            submission_elapsed,
+            &final_status,
+            &summaries,
+            started,
+            budget_bytes,
+        )
+    })
+}
+
+fn receive_source(
+    source: SourceId,
+    subscription: Subscription,
+    history: TraceHistory<CanFrame>,
+    origin: Instant,
+) -> Result<ReaderSummary, String> {
+    let mut summary = ReaderSummary {
+        source,
+        next_sequence: 0,
+        delivered: 0,
+        checksum: 0,
+        validation_mismatches: 0,
+        clock_anomalies: 0,
+        histogram: LatencyHistogram::default(),
+        history,
+    };
+    loop {
+        match subscription.recv_timeout(Duration::from_secs(1)) {
+            Ok(delivery) => {
+                let batch: SharedBatch<CanFrame> = delivery.batch;
+                summary
+                    .history
+                    .append(batch.clone())
+                    .map_err(|error| format!("Trace history append failed: {error:?}"))?;
+                let trace_elapsed_ns = elapsed_ns(origin)?;
+                for event in batch.events() {
+                    record_event(&mut summary, event, trace_elapsed_ns);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(summary)
+}
+
+fn record_event(summary: &mut ReaderSummary, event: &Observed<CanFrame>, trace_elapsed_ns: u64) {
+    summary.delivered += 1;
+    let expected = make_event(
+        summary.source,
+        ChannelId::new((summary.source.get() - 1) as u32),
+        summary.next_sequence,
+        event.timestamp.ticks,
+    );
+    if event != &expected {
+        summary.validation_mismatches += 1;
+    }
+    summary.next_sequence = summary.next_sequence.saturating_add(1);
+    summary.checksum = summary.checksum.wrapping_add(event_checksum(event));
+    if trace_elapsed_ns < event.timestamp.ticks {
+        summary.clock_anomalies += 1;
+    } else {
+        summary
+            .histogram
+            .record(trace_elapsed_ns - event.timestamp.ticks);
+    }
+}
+
+fn make_event(
+    source: SourceId,
+    channel: ChannelId,
+    sequence: u64,
+    elapsed_ns: u64,
+) -> Observed<CanFrame> {
+    let is_fd = sequence.is_multiple_of(2);
+    let (flags, dlc, payload): (CanFrameFlags, u8, &[u8]) = if is_fd {
+        (CanFrameFlags::FD, 15, &[0xa5; 64])
+    } else {
+        (CanFrameFlags::CLASSIC, 8, &[0x12; 8])
+    };
+    let frame = CanFrame::new(
+        if is_fd {
+            CanId::extended(0x1ab_cde).expect("fixed valid FD ID")
+        } else {
+            CanId::standard(0x123).expect("fixed valid Classic ID")
+        },
+        flags,
+        dlc,
+        payload,
+    )
+    .expect("fixed valid synthetic CAN frame");
+    Observed {
+        id: RawEventId { source, sequence },
+        channel,
+        timestamp: EventTimestamp::new(
+            elapsed_ns,
+            ClockDomainId::new(source.get()),
+            TimestampResolution::new(1, 1).expect("positive clock resolution"),
+            TimestampOrigin::Host,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: frame,
+    }
+}
+
+fn event_checksum(event: &Observed<CanFrame>) -> u64 {
+    let mut checksum = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in event
+        .id
+        .source
+        .get()
+        .to_le_bytes()
+        .into_iter()
+        .chain(event.id.sequence.to_le_bytes())
+        .chain(event.channel.get().to_le_bytes())
+        .chain(event.timestamp.ticks.to_le_bytes())
+        .chain(event.value.id().raw().to_le_bytes())
+    {
+        checksum = (checksum ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in event.value.data() {
+        checksum = (checksum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    checksum
+}
+
+fn elapsed_ns(origin: Instant) -> Result<u64, String> {
+    u64::try_from(origin.elapsed().as_nanos())
+        .map_err(|_| "Monotonic benchmark clock exceeded u64 nanoseconds".to_owned())
+}
+
+fn wait_until(deadline: Instant) {
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining > Duration::from_micros(100) {
+            thread::sleep(remaining - Duration::from_micros(50));
+        } else if remaining.is_zero() {
+            break;
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl LatencyHistogram {
+    fn record(&mut self, latency_ns: u64) {
+        let microseconds = latency_ns / 1_000;
+        let bucket = usize::try_from(microseconds)
+            .unwrap_or(usize::MAX)
+            .min(HISTOGRAM_OVERFLOW_BUCKET);
+        self.buckets[bucket] += 1;
+        self.samples += 1;
+        if bucket == HISTOGRAM_OVERFLOW_BUCKET {
+            self.overflows += 1;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (bucket, count) in self.buckets.iter_mut().zip(other.buckets) {
+            *bucket += count;
+        }
+        self.samples += other.samples;
+        self.overflows += other.overflows;
+    }
+
+    fn percentile_upper_ns(self, percentile: u64) -> Option<u64> {
+        if self.samples == 0 {
+            return None;
+        }
+        let rank = self.samples.saturating_mul(percentile).div_ceil(100).max(1);
+        let mut seen = 0_u64;
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            seen = seen.saturating_add(*count);
+            if seen >= rank {
+                return Some(if bucket == HISTOGRAM_OVERFLOW_BUCKET {
+                    1_000_000
+                } else {
+                    (bucket as u64 + 1) * 1_000
+                });
+            }
+        }
+        None
+    }
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: [0; HISTOGRAM_BUCKETS],
+            samples: 0,
+            overflows: 0,
+        }
+    }
+}
+
+fn parse_args(args: &[&str]) -> Result<Config, String> {
+    if args.len() > 2 {
+        return Err("Expected at most an event rate and a duration".into());
+    }
+    let rate = args.first().map_or(Ok(DEFAULT_RATE), |value| {
+        value
+            .parse::<u64>()
+            .map_err(|_| "Event rate must be a positive integer".to_owned())
+    })?;
+    let duration_ms = args.get(1).map_or(Ok(DEFAULT_DURATION_MS), |value| {
+        value
+            .parse::<u64>()
+            .map_err(|_| "Duration must be an integer".to_owned())
+    })?;
+    if !(1..=MAX_RATE).contains(&rate)
+        || !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&duration_ms)
+    {
+        return Err("Invalid rate or duration".into());
+    }
+    Ok(Config { rate, duration_ms })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report(
+    config: Config,
+    requested: u64,
+    offered: u64,
+    accepted: u64,
+    producer_rejections: u64,
+    accepted_checksum: u64,
+    submission_elapsed: Duration,
+    final_status: &canexus_core::session::SessionStatus,
+    summaries: &[ReaderSummary],
+    started: Instant,
+    budget_bytes: usize,
+) -> Result<(), String> {
+    let mut delivered = 0_u64;
+    let mut delivered_checksum = 0_u64;
+    let mut validation_mismatches = 0_u64;
+    let mut clock_anomalies = 0_u64;
+    let mut history_admitted = 0_u64;
+    let mut history_retained = 0_u64;
+    let mut history_evicted = 0_u64;
+    let mut history_pages = 0_u64;
+    let mut histogram = LatencyHistogram::default();
+    for summary in summaries {
+        delivered += summary.delivered;
+        delivered_checksum = delivered_checksum.wrapping_add(summary.checksum);
+        validation_mismatches += summary.validation_mismatches;
+        clock_anomalies += summary.clock_anomalies;
+        history_admitted += summary.history.stats().admitted_events;
+        history_retained += summary.history.stats().retained_events as u64;
+        history_evicted += summary.history.stats().evicted_events;
+        history_pages += summary
+            .history
+            .page_with(
+                PageRequest {
+                    cursor: None,
+                    limit: TRACE_PAGE_ROWS,
+                },
+                |_| true,
+            )
+            .map_err(|error| format!("Trace page query failed: {error:?}"))?
+            .rows
+            .len() as u64;
+        histogram.merge(summary.histogram);
+    }
+
+    let receiver_overflow = final_status
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.overflow_events)
+        .sum::<u64>();
+    let stop_discarded = final_status
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.discarded_events)
+        .sum::<u64>();
+    let budget_rejections = final_status
+        .sources
+        .iter()
+        .map(|source| source.budget_rejections)
+        .sum::<u64>();
+    let session_accepted = final_status
+        .sources
+        .iter()
+        .map(|source| source.ingest.accepted_events)
+        .sum::<u64>();
+    let session_rejected = final_status
+        .sources
+        .iter()
+        .map(|source| source.ingest.rejected_events)
+        .sum::<u64>();
+    let elapsed_seconds = submission_elapsed.as_secs_f64();
+    let offered_rate = if elapsed_seconds > 0.0 {
+        offered as f64 / elapsed_seconds
+    } else {
+        0.0
+    };
+    let completed_elapsed = started.elapsed();
+
+    println!("measurement=paced_capture_session_trace_history");
+    println!(
+        "build_profile={}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "optimized"
+        }
+    );
+    println!("target_events_per_second={}", config.rate);
+    println!("duration_ms={}", config.duration_ms);
+    println!("sources={SOURCE_COUNT}");
+    println!("requested_events={requested}");
+    println!("events_offered={offered}");
+    println!("events_accepted={accepted}");
+    println!("session_accepted_events={session_accepted}");
+    println!("session_rejected_events={session_rejected}");
+    println!("events_delivered={delivered}");
+    println!("producer_rejections={producer_rejections}");
+    println!("shared_budget_rejections={budget_rejections}");
+    println!("receiver_overflow_events={receiver_overflow}");
+    println!("stop_discarded_events={stop_discarded}");
+    println!("validation_mismatches={validation_mismatches}");
+    println!("clock_anomalies={clock_anomalies}");
+    println!("trace_history_admitted={history_admitted}");
+    println!("trace_history_retained={history_retained}");
+    println!("trace_history_evicted={history_evicted}");
+    println!("trace_page_rows={history_pages}");
+    println!("accepted_checksum=0x{accepted_checksum:016x}");
+    println!("delivered_checksum=0x{delivered_checksum:016x}");
+    println!(
+        "checksum_matches={}",
+        accepted_checksum == delivered_checksum
+    );
+    println!("submission_elapsed_seconds={elapsed_seconds:.6}");
+    println!("observed_offered_events_per_second={offered_rate:.0}");
+    println!(
+        "completion_elapsed_seconds={:.6}",
+        completed_elapsed.as_secs_f64()
+    );
+    println!("capture_batch_events={BATCH_EVENTS}");
+    println!("capture_flush_deadline_ms={}", FLUSH_AFTER.as_millis());
+    println!("receiver_queue_batches={QUEUE_BATCHES}");
+    println!("trace_history_max_bytes_per_source={HISTORY_BYTES_PER_SOURCE}");
+    println!("shared_batch_budget_bytes={budget_bytes}");
+    println!("latency_samples={}", histogram.samples);
+    println!("latency_histogram_resolution_us=1");
+    println!("latency_histogram_overflow_threshold_us=1000");
+    println!("latency_histogram_overflows={}", histogram.overflows);
+    for percentile in [50, 95, 99] {
+        match histogram.percentile_upper_ns(percentile) {
+            Some(upper_ns) if upper_ns == 1_000_000 => {
+                println!("trace_latency_p{percentile}_at_least_ns={upper_ns}")
+            }
+            Some(upper_ns) => println!("trace_latency_p{percentile}_upper_bound_ns={upper_ns}"),
+            None => println!("trace_latency_p{percentile}_upper_bound_ns=unavailable"),
+        }
+    }
+    println!("latency_boundary=before_fixture_construction_to_trace_history_append");
+    println!("latency_interval_includes=fixture_construction_submission_publication_flush_dequeue_trace_append");
+    println!("run_workload_includes=scheduled_pacing_checksums_validation_and_latency_measurement");
+    println!("timing_excludes=gui_adapter_io_recording_and_hardware");
+
+    if offered != requested
+        || accepted > offered
+        || session_accepted != accepted
+        || session_rejected != producer_rejections
+        || delivered > accepted
+        || history_admitted != delivered
+        || validation_mismatches != 0
+        || clock_anomalies != 0
+        || accepted_checksum != delivered_checksum
+        || receiver_overflow != 0
+        || stop_discarded != 0
+        || budget_rejections != 0
+    {
+        return Err("Capture counts were internally inconsistent".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing_accepts_defaults_and_bounded_duration() {
+        assert_eq!(
+            parse_args(&[]),
+            Ok(Config {
+                rate: DEFAULT_RATE,
+                duration_ms: DEFAULT_DURATION_MS
+            })
+        );
+        assert_eq!(
+            parse_args(&["40000", "500"]),
+            Ok(Config {
+                rate: 40_000,
+                duration_ms: 500
+            })
+        );
+        assert!(parse_args(&["0"]).is_err());
+        assert!(parse_args(&["50000", "99"]).is_err());
+        assert!(parse_args(&["50000", "5001"]).is_err());
+        assert!(parse_args(&["1", "100", "extra"]).is_err());
+    }
+
+    #[test]
+    fn latency_histogram_has_one_microsecond_buckets_and_bounded_overflow() {
+        let mut histogram = LatencyHistogram::default();
+        histogram.record(0);
+        histogram.record(999);
+        histogram.record(1_000);
+        histogram.record(1_999);
+        histogram.record(1_000_000);
+
+        assert_eq!(histogram.samples, 5);
+        assert_eq!(histogram.overflows, 1);
+        assert_eq!(histogram.percentile_upper_ns(50), Some(2_000));
+        assert_eq!(histogram.percentile_upper_ns(99), Some(1_000_000));
+    }
+}
