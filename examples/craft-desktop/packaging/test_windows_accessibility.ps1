@@ -431,7 +431,7 @@ function Wait-ForInspectorSelection {
     )
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-    $expectedSequence = "Sequence $Sequence ·"
+    $sequencePattern = '^Sequence {0}\D+\d+ ms$' -f [regex]::Escape([string] $Sequence)
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -eq $window) {
@@ -441,8 +441,7 @@ function Wait-ForInspectorSelection {
         foreach ($element in (Get-RawWindowDescendants -Window $window)) {
             try {
                 $name = $element.Current.Name
-                if ($name.StartsWith($expectedSequence, [System.StringComparison]::Ordinal) -and
-                    $name -match ("^Sequence {0} · .* ms$" -f $Sequence)) {
+                if ($name -match $sequencePattern) {
                     return $name
                 }
             }
@@ -451,7 +450,57 @@ function Wait-ForInspectorSelection {
         }
         Start-Sleep -Milliseconds 100
     }
-    throw "Inspector did not report exact sequence $Sequence within $TimeoutSeconds seconds."
+
+    $diagnostics = [System.Collections.Generic.List[string]]::new()
+    $inspectorLabels = [System.Collections.Generic.List[string]]::new()
+    $sequenceRows = [System.Collections.Generic.List[string]]::new()
+    $window = Get-ApplicationWindow -Process $Process
+    if ($null -eq $window) {
+        $diagnostics.Add('Application window unavailable.')
+    }
+    else {
+        foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+            try {
+                $current = $element.Current
+                $name = $current.Name
+                if ($name -match '^(Sequence|0x)') {
+                    $inspectorLabels.Add(('Observed Inspector label: {0}' -f $name))
+                }
+                if ($sequenceRows.Count -lt 20 -and
+                    $current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                    $name -match '^\d+$') {
+                    $selectedState = 'unknown'
+                    $selectionPattern = $null
+                    if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref] $selectionPattern)) {
+                        $selectedState = [string] ([System.Windows.Automation.SelectionItemPattern] $selectionPattern).Current.IsSelected
+                    }
+                    $sequenceRows.Add(('Sequence row button {0}; selected={1}; focused={2}' -f `
+                        $name, $selectedState, $current.HasKeyboardFocus))
+                }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {
+            }
+        }
+        foreach ($label in $inspectorLabels) { $diagnostics.Add($label) }
+        foreach ($row in $sequenceRows) { $diagnostics.Add($row) }
+    }
+
+    $focused = Get-OwnedFocusedElement -Process $Process
+    if ($null -eq $focused) {
+        $diagnostics.Add('Focused UIA element is not owned by the application process.')
+    }
+    else {
+        try {
+            $current = $focused.Current
+            $diagnostics.Add(('Focused element: {0} | {1}' -f $current.ControlType.ProgrammaticName, (Get-AccessibleElementName -Element $focused)))
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            $diagnostics.Add('Focused UIA element became unavailable while collecting diagnostics.')
+        }
+    }
+
+    $detail = if ($diagnostics.Count -eq 0) { '<no relevant UIA labels or rows observed>' } else { $diagnostics -join [Environment]::NewLine }
+    throw "Inspector did not report exact sequence $Sequence within $TimeoutSeconds seconds.`nRead-only UIA diagnostics:`n$detail"
 }
 
 function Focus-SequenceRowByTab {
