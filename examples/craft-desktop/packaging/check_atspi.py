@@ -80,10 +80,10 @@ def main():
     click("1")
     find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
     click("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
-    find("Cycle (ms)", pyatspi.ROLE_LABEL)
+    find("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
     find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
     click("Chronological", pyatspi.ROLE_TOGGLE_BUTTON)
-    find("Cycle (ms)", pyatspi.ROLE_LABEL, absent=True)
+    find("Cycle (ms)", absent=True)
     click("Stop", pyatspi.ROLE_PUSH_BUTTON)
     find("Stopped", pyatspi.ROLE_LABEL)
     print(
