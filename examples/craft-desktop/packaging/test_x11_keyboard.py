@@ -173,7 +173,7 @@ def verify_keyboard_workflow(binary):
                 lambda nodes: any(label(node) == ("button", "Resume view") for node in nodes),
                 "view to freeze",
             )
-            print("Space froze the view while capture continued")
+            print("Space froze the view")
 
             focus_by_tab(
                 lambda role, name: (role, name) == ("entry", "CAN ID"),
@@ -189,22 +189,34 @@ def verify_keyboard_workflow(binary):
             rows = visible_sequence_rows(nodes)
             print(f"CAN ID filter shows visible rows {rows}")
 
-            focus_by_tab(
+            selected_row = focus_by_tab(
                 lambda role, name: role == "toggle button" and name.isdigit(),
                 "visible Trace frame",
             )
-            selected_sequence = label(focused_node())[1]
+            selected_sequence = label(selected_row)[1]
+            if not selected_sequence.isdigit():
+                raise AssertionError(f"Focused Trace row has no sequence number: {selected_sequence!r}")
             key("space")
             inspector = wait_for(
-                lambda items: any(label(node) == ("label", "0x123") for node in items),
-                "Inspector to show selected frame 0x123",
+                lambda items: (
+                    any(label(node) == ("label", "0x123") for node in items)
+                    and any(
+                        role == "label" and name.startswith(f"Sequence {selected_sequence} ·")
+                        for role, name in map(label, items)
+                    )
+                ),
+                f"Inspector to show 0x123 sequence {selected_sequence}",
             )
             details = [
                 name for role, name in map(label, inspector)
                 if role == "label" and (name.startswith("Sequence ") or name.startswith("CAN "))
             ]
-            if not any(name.startswith("Sequence ") for name in details):
-                raise AssertionError(f"Inspector has no selected sequence detail: {details}")
+            if not any(
+                name.startswith(f"Sequence {selected_sequence} ·") for name in details
+            ):
+                raise AssertionError(
+                    f"Inspector does not show selected sequence {selected_sequence}: {details}"
+                )
             print(f"Space selected sequence {selected_sequence}; Inspector shows {details}")
 
             focus_by_tab(lambda role, name: (role, name) == ("button", "Stop"), "Stop")
