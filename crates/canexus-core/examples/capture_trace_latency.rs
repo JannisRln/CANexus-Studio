@@ -31,7 +31,7 @@ const DEFAULT_RATE: u64 = 50_000;
 const MAX_RATE: u64 = 250_000;
 const DEFAULT_DURATION_MS: u64 = 1_000;
 const MIN_DURATION_MS: u64 = 100;
-const MAX_DURATION_MS: u64 = 5_000;
+const MAX_DURATION_MS: u64 = 30 * 60 * 1_000;
 const BATCH_EVENTS: usize = 64;
 const QUEUE_BATCHES: usize = 32;
 const HISTORY_BYTES_PER_SOURCE: usize = 8 * 1024 * 1024;
@@ -55,12 +55,21 @@ struct LatencyHistogram {
     overflows: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SequenceTracker {
+    last_sequence: Option<u64>,
+    forward_gap_observations: u64,
+    order_errors: u64,
+}
+
 struct ReaderSummary {
     source: SourceId,
-    next_sequence: u64,
+    sequence: SequenceTracker,
     delivered: u64,
     checksum: u64,
     validation_mismatches: u64,
+    payload_mismatches: u64,
+    metadata_mismatches: u64,
     clock_anomalies: u64,
     histogram: LatencyHistogram,
     history: TraceHistory<CanFrame>,
@@ -72,6 +81,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS]");
+            eprintln!("DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum).");
             ExitCode::FAILURE
         }
     }
@@ -84,11 +94,7 @@ fn parse_config() -> Result<Config, String> {
 }
 
 fn run(config: Config) -> Result<(), String> {
-    let requested = config
-        .rate
-        .checked_mul(config.duration_ms)
-        .and_then(|value| value.checked_div(1_000))
-        .ok_or_else(|| "Requested event count exceeds u64".to_owned())?;
+    let requested = requested_events(config)?;
     if requested == 0 {
         return Err("Requested pacing window is too short to include one event".into());
     }
@@ -179,7 +185,13 @@ fn run(config: Config) -> Result<(), String> {
                 sequence[source_index] = source_sequence.saturating_add(1);
                 pacing_deadline = pacing_deadline.max(Instant::now());
             }
-            Ok((offered, accepted, producer_rejections, accepted_checksum))
+            Ok((
+                offered,
+                accepted,
+                producer_rejections,
+                accepted_checksum,
+                sequence,
+            ))
         })();
         let submission_elapsed = started.elapsed();
         let final_status = session.stop();
@@ -197,7 +209,8 @@ fn run(config: Config) -> Result<(), String> {
                 }
             };
         }
-        let (offered, accepted, producer_rejections, accepted_checksum) = producer_result?;
+        let (offered, accepted, producer_rejections, accepted_checksum, sequence_counts) =
+            producer_result?;
         if let Some(error) = reader_error {
             return Err(error);
         }
@@ -211,6 +224,7 @@ fn run(config: Config) -> Result<(), String> {
             submission_elapsed,
             &final_status,
             &summaries,
+            &sequence_counts,
             started,
             budget_bytes,
         )
@@ -225,10 +239,12 @@ fn receive_source(
 ) -> Result<ReaderSummary, String> {
     let mut summary = ReaderSummary {
         source,
-        next_sequence: 0,
+        sequence: SequenceTracker::default(),
         delivered: 0,
         checksum: 0,
         validation_mismatches: 0,
+        payload_mismatches: 0,
+        metadata_mismatches: 0,
         clock_anomalies: 0,
         histogram: LatencyHistogram::default(),
         history,
@@ -255,16 +271,14 @@ fn receive_source(
 
 fn record_event(summary: &mut ReaderSummary, event: &Observed<CanFrame>, trace_elapsed_ns: u64) {
     summary.delivered += 1;
-    let expected = make_event(
-        summary.source,
-        ChannelId::new((summary.source.get() - 1) as u32),
-        summary.next_sequence,
-        event.timestamp.ticks,
-    );
-    if event != &expected {
+    summary.sequence.observe(event.id.sequence);
+    let expected = expected_delivery_event(summary.source, event);
+    let (payload_mismatch, metadata_mismatch) = event_mismatches(&expected, event);
+    summary.payload_mismatches += u64::from(payload_mismatch);
+    summary.metadata_mismatches += u64::from(metadata_mismatch);
+    if payload_mismatch || metadata_mismatch {
         summary.validation_mismatches += 1;
     }
-    summary.next_sequence = summary.next_sequence.saturating_add(1);
     summary.checksum = summary.checksum.wrapping_add(event_checksum(event));
     if trace_elapsed_ns < event.timestamp.ticks {
         summary.clock_anomalies += 1;
@@ -272,6 +286,55 @@ fn record_event(summary: &mut ReaderSummary, event: &Observed<CanFrame>, trace_e
         summary
             .histogram
             .record(trace_elapsed_ns - event.timestamp.ticks);
+    }
+}
+
+fn expected_delivery_event(source: SourceId, event: &Observed<CanFrame>) -> Observed<CanFrame> {
+    make_event(
+        source,
+        ChannelId::new((source.get() - 1) as u32),
+        event.id.sequence,
+        event.timestamp.ticks,
+    )
+}
+
+fn event_mismatches(expected: &Observed<CanFrame>, actual: &Observed<CanFrame>) -> (bool, bool) {
+    let payload_mismatch = actual.value != expected.value;
+    let metadata_mismatch = actual.id.source != expected.id.source
+        || actual.channel != expected.channel
+        || actual.timestamp != expected.timestamp
+        || actual.direction != expected.direction;
+    (payload_mismatch, metadata_mismatch)
+}
+
+impl SequenceTracker {
+    fn observe(&mut self, sequence: u64) {
+        match self.last_sequence {
+            None => {
+                self.forward_gap_observations =
+                    self.forward_gap_observations.saturating_add(sequence)
+            }
+            Some(last) if sequence > last => {
+                self.forward_gap_observations = self
+                    .forward_gap_observations
+                    .saturating_add(sequence - last - 1);
+            }
+            Some(_) => self.order_errors = self.order_errors.saturating_add(1),
+        }
+        if self.last_sequence.is_none_or(|last| sequence > last) {
+            self.last_sequence = Some(sequence);
+        }
+    }
+
+    fn missing_through(self, offered: u64) -> Option<u64> {
+        if self.order_errors != 0 {
+            return None;
+        }
+        let next_sequence = self.last_sequence.map_or(0, |last| last.saturating_add(1));
+        Some(
+            self.forward_gap_observations
+                .saturating_add(offered.saturating_sub(next_sequence)),
+        )
     }
 }
 
@@ -424,6 +487,21 @@ fn parse_args(args: &[&str]) -> Result<Config, String> {
     Ok(Config { rate, duration_ms })
 }
 
+fn requested_events(config: Config) -> Result<u64, String> {
+    config
+        .rate
+        .checked_mul(config.duration_ms)
+        .and_then(|value| value.checked_div(1_000))
+        .ok_or_else(|| "Requested event count exceeds u64".to_owned())
+}
+
+fn checked_counter_sum(values: impl IntoIterator<Item = u64>, name: &str) -> Result<u64, String> {
+    values
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or_else(|| format!("{name} counter exceeded u64"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn report(
     config: Config,
@@ -435,12 +513,18 @@ fn report(
     submission_elapsed: Duration,
     final_status: &canexus_core::session::SessionStatus,
     summaries: &[ReaderSummary],
+    offered_per_source: &[u64; SOURCE_COUNT],
     started: Instant,
     budget_bytes: usize,
 ) -> Result<(), String> {
     let mut delivered = 0_u64;
     let mut delivered_checksum = 0_u64;
     let mut validation_mismatches = 0_u64;
+    let mut payload_mismatches = 0_u64;
+    let mut metadata_mismatches = 0_u64;
+    let mut forward_gap_observations = 0_u64;
+    let mut missing_sequence_events = Some(0_u64);
+    let mut sequence_order_errors = 0_u64;
     let mut clock_anomalies = 0_u64;
     let mut history_admitted = 0_u64;
     let mut history_retained = 0_u64;
@@ -451,6 +535,19 @@ fn report(
         delivered += summary.delivered;
         delivered_checksum = delivered_checksum.wrapping_add(summary.checksum);
         validation_mismatches += summary.validation_mismatches;
+        payload_mismatches += summary.payload_mismatches;
+        metadata_mismatches += summary.metadata_mismatches;
+        forward_gap_observations += summary.sequence.forward_gap_observations;
+        missing_sequence_events = match (
+            missing_sequence_events,
+            summary
+                .sequence
+                .missing_through(offered_per_source[(summary.source.get() - 1) as usize]),
+        ) {
+            (Some(total), Some(source_missing)) => Some(total.saturating_add(source_missing)),
+            _ => None,
+        };
+        sequence_order_errors += summary.sequence.order_errors;
         clock_anomalies += summary.clock_anomalies;
         history_admitted += summary.history.stats().admitted_events;
         history_retained += summary.history.stats().retained_events as u64;
@@ -485,6 +582,16 @@ fn report(
         .iter()
         .map(|source| source.budget_rejections)
         .sum::<u64>();
+    let detached_overflow = final_status
+        .sources
+        .iter()
+        .map(|source| source.detached_overflow_events)
+        .sum::<u64>();
+    let detached_discarded = final_status
+        .sources
+        .iter()
+        .map(|source| source.detached_discarded_events)
+        .sum::<u64>();
     let session_accepted = final_status
         .sources
         .iter()
@@ -495,6 +602,22 @@ fn report(
         .iter()
         .map(|source| source.ingest.rejected_events)
         .sum::<u64>();
+    let known_missing_events = checked_counter_sum(
+        [
+            producer_rejections,
+            receiver_overflow,
+            stop_discarded,
+            detached_overflow,
+            detached_discarded,
+        ],
+        "Known missing event",
+    )?;
+    let reconciled_sequence_gaps =
+        missing_sequence_events.map(|missing| missing == known_missing_events);
+    let unaccounted_sequence_gaps =
+        missing_sequence_events.map(|missing| missing.saturating_sub(known_missing_events));
+    let known_missing_without_sequence_gap =
+        missing_sequence_events.map(|missing| known_missing_events.saturating_sub(missing));
     let elapsed_seconds = submission_elapsed.as_secs_f64();
     let offered_rate = if elapsed_seconds > 0.0 {
         offered as f64 / elapsed_seconds
@@ -514,7 +637,15 @@ fn report(
     );
     println!("target_events_per_second={}", config.rate);
     println!("duration_ms={}", config.duration_ms);
+    println!("duration_semantics=nominal_pacing_schedule_not_wall_deadline");
     println!("sources={SOURCE_COUNT}");
+    println!("process_id={}", std::process::id());
+    println!("platform_os={}", std::env::consts::OS);
+    println!("platform_arch={}", std::env::consts::ARCH);
+    println!(
+        "available_parallelism={}",
+        thread::available_parallelism().map_or(0, usize::from)
+    );
     println!("requested_events={requested}");
     println!("events_offered={offered}");
     println!("events_accepted={accepted}");
@@ -525,6 +656,32 @@ fn report(
     println!("shared_budget_rejections={budget_rejections}");
     println!("receiver_overflow_events={receiver_overflow}");
     println!("stop_discarded_events={stop_discarded}");
+    println!("detached_overflow_events={detached_overflow}");
+    println!("detached_discarded_events={detached_discarded}");
+    println!("known_missing_events={known_missing_events}");
+    println!("forward_sequence_gap_observations={forward_gap_observations}");
+    match missing_sequence_events {
+        Some(missing) => println!("missing_sequence_events={missing}"),
+        None => println!("missing_sequence_events=unavailable_due_to_order_errors"),
+    }
+    println!(
+        "sequence_gaps_match_known_loss={}",
+        reconciled_sequence_gaps
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
+    println!(
+        "unaccounted_sequence_gap_events={}",
+        unaccounted_sequence_gaps
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
+    println!(
+        "known_missing_without_sequence_gap={}",
+        known_missing_without_sequence_gap
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
+    println!("sequence_order_errors={sequence_order_errors}");
+    println!("payload_mismatches={payload_mismatches}");
+    println!("metadata_mismatches={metadata_mismatches}");
     println!("validation_mismatches={validation_mismatches}");
     println!("clock_anomalies={clock_anomalies}");
     println!("trace_history_admitted={history_admitted}");
@@ -572,14 +729,19 @@ fn report(
         || session_rejected != producer_rejections
         || delivered > accepted
         || history_admitted != delivered
+        || known_missing_events != 0
+        || missing_sequence_events != Some(known_missing_events)
+        || sequence_order_errors != 0
         || validation_mismatches != 0
+        || payload_mismatches != 0
+        || metadata_mismatches != 0
         || clock_anomalies != 0
         || accepted_checksum != delivered_checksum
         || receiver_overflow != 0
         || stop_discarded != 0
         || budget_rejections != 0
     {
-        return Err("Capture counts were internally inconsistent".into());
+        return Err("Capture had known loss or validation inconsistencies".into());
     }
     Ok(())
 }
@@ -604,10 +766,85 @@ mod tests {
                 duration_ms: 500
             })
         );
+        assert_eq!(
+            parse_args(&["50000", "1800000"]),
+            Ok(Config {
+                rate: 50_000,
+                duration_ms: MAX_DURATION_MS
+            })
+        );
         assert!(parse_args(&["0"]).is_err());
         assert!(parse_args(&["50000", "99"]).is_err());
-        assert!(parse_args(&["50000", "5001"]).is_err());
+        assert!(parse_args(&["50000", "1800001"]).is_err());
         assert!(parse_args(&["1", "100", "extra"]).is_err());
+    }
+
+    #[test]
+    fn sequence_gaps_are_separate_from_payload_corruption_and_order_errors() {
+        let source = SourceId::new(1);
+        let channel = ChannelId::new(0);
+        let mut sequence = SequenceTracker::default();
+        sequence.observe(0);
+        let after_gap = make_event(source, channel, 3, 30);
+        sequence.observe(after_gap.id.sequence);
+
+        let expected = expected_delivery_event(source, &after_gap);
+        assert_eq!(event_mismatches(&expected, &after_gap), (false, false));
+        assert_eq!(sequence.forward_gap_observations, 2);
+
+        let mut corrupted = after_gap;
+        corrupted.value = CanFrame::new(
+            CanId::standard(0x124).unwrap(),
+            CanFrameFlags::CLASSIC,
+            8,
+            &[0x13; 8],
+        )
+        .unwrap();
+        assert_eq!(event_mismatches(&expected, &corrupted), (true, false));
+
+        sequence.observe(2);
+        sequence.observe(4);
+        assert_eq!(sequence.forward_gap_observations, 2);
+        assert_eq!(sequence.order_errors, 1);
+        assert_eq!(sequence.missing_through(6), None);
+    }
+
+    #[test]
+    fn monotonically_ordered_stream_reports_exact_interior_and_trailing_gaps() {
+        let mut sequence = SequenceTracker::default();
+        for value in [0, 3, 4] {
+            sequence.observe(value);
+        }
+        assert_eq!(sequence.forward_gap_observations, 2);
+        assert_eq!(sequence.order_errors, 0);
+        assert_eq!(sequence.missing_through(6), Some(3));
+    }
+
+    #[test]
+    fn duplicate_sequence_makes_missing_count_unavailable() {
+        let mut sequence = SequenceTracker::default();
+        for value in [0, 1, 1, 2] {
+            sequence.observe(value);
+        }
+        assert_eq!(sequence.forward_gap_observations, 0);
+        assert_eq!(sequence.order_errors, 1);
+        assert_eq!(sequence.missing_through(4), None);
+    }
+
+    #[test]
+    fn maximum_nominal_soak_count_fits_and_event_arithmetic_rejects_overflow() {
+        assert_eq!(
+            requested_events(Config {
+                rate: MAX_RATE,
+                duration_ms: MAX_DURATION_MS,
+            }),
+            Ok(450_000_000)
+        );
+        assert!(requested_events(Config {
+            rate: u64::MAX,
+            duration_ms: MAX_DURATION_MS,
+        })
+        .is_err());
     }
 
     #[test]
