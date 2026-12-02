@@ -8,7 +8,7 @@ Run the opt-in [`measure_startup.py`](../../examples/craft-desktop/packaging/mea
 
 Startup time begins immediately before process launch. “Visible” ends when the app process has a visible X11 window titled `CANexus Studio`. “Native-ready” ends when AT-SPI exposes the `Start` button, `Stopped` status and `CAN ID` entry. Polling is 25 ms for the window and 50 ms for native readiness; this measures visible-window/accessibility readiness, not first-pixel presentation or hardware readiness. Idle main-process RSS is read after a 2-second settle from native-ready. Capture RSS is sampled every 100 ms during the virtual capture. The script starts and stops capture through AT-SPI, requires a positive accepted count, verifies zero RAM rejections, queue loss and Trace evictions, and confirms `Stopped` afterward.
 
-The software renderer is forced. The operating-system page cache is not dropped. The run shares one Xvfb, D-Bus/AT-SPI service and temporary Mesa shader cache across its three app processes; these are fresh processes, while services and caches warm after the first sample. AT-SPI service activation is included in first-start timing. RSS covers only the main application process, not Xvfb, D-Bus or AT-SPI. These three samples are descriptive and set no acceptance thresholds or general desktop performance claim.
+The software renderer is forced. The operating-system page cache is not dropped. The run shares one Xvfb, D-Bus/AT-SPI service and temporary Mesa shader cache across its three app processes; these are fresh processes, while services and caches are shared across runs. The AT-SPI bus is enabled and the AT-SPI client initialized before the startup timers begin. The application's accessibility-tree registration after launch is part of the native-ready endpoint. First-sample timing differences are observed but are not isolated to a particular service or cache effect. RSS covers only the main application process, not Xvfb, D-Bus or AT-SPI. These three samples are descriptive and set no acceptance thresholds or general desktop performance claim.
 
 ## Observed sample
 
@@ -18,7 +18,7 @@ The software renderer is forced. The operating-system page cache is not dropped.
 | 2 | 91.137 | 233.886 | 86,092 | 88,140 | 34 | 0 / 0 / 0 |
 | 3 | 91.420 | 187.479 | 85,996 | 88,132 | 34 | 0 / 0 / 0 |
 
-Medians and ranges: visible **91.420 ms** (91.137–319.756); native-ready **233.886 ms** (187.479–569.455); idle RSS **86,092 KiB** (85,996–94,972); capture RSS maximum **88,140 KiB** (88,132–96,424). The first sample includes first-service activation and had higher observed RSS; all rows are retained to show the spread. Each capture lasted 2.5 seconds and observed 32–34 accepted events.
+Medians and ranges: visible **91.420 ms** (91.137–319.756); native-ready **233.886 ms** (187.479–569.455); idle RSS **86,092 KiB** (85,996–94,972); capture RSS maximum **88,140 KiB** (88,132–96,424). The first sample had higher observed startup time and RSS; all rows are retained to show the spread, and no single cause is inferred. Each capture lasted 2.5 seconds and observed 32–34 accepted events.
 
 ## Reproduce
 
