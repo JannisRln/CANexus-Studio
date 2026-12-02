@@ -1,0 +1,344 @@
+//! Standalone interactive component showcase with deterministic synthetic values.
+
+#[path = "../src/native_renderer.rs"]
+mod native_renderer;
+
+use std::{cell::Cell, rc::Rc};
+
+use eframe::egui;
+
+const SMOKE_FRAME_LIMIT: usize = 120;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DemoState {
+    Ready,
+    #[default]
+    Active,
+    Error,
+    Empty,
+}
+
+impl DemoState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Active => "Active",
+            Self::Error => "Error",
+            Self::Empty => "Empty",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Ready => "Synthetic analyzer is ready.",
+            Self::Active => "Showing deterministic sample values.",
+            Self::Error => "Synthetic decoder warning: one sample is out of range.",
+            Self::Empty => "No samples match the current view.",
+        }
+    }
+
+    fn color(self) -> egui::Color32 {
+        match self {
+            Self::Ready => egui::Color32::from_rgb(76, 214, 161),
+            Self::Active => egui::Color32::from_rgb(37, 211, 191),
+            Self::Error => egui::Color32::from_rgb(255, 116, 136),
+            Self::Empty => egui::Color32::from_rgb(152, 175, 190),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    time: &'static str,
+    signal: &'static str,
+    value_mv: u16,
+}
+
+const SAMPLES: [Sample; 4] = [
+    Sample {
+        time: "0.000 s",
+        signal: "Battery voltage",
+        value_mv: 12_640,
+    },
+    Sample {
+        time: "0.010 s",
+        signal: "Battery voltage",
+        value_mv: 12_655,
+    },
+    Sample {
+        time: "0.020 s",
+        signal: "Coolant temperature",
+        value_mv: 2_180,
+    },
+    Sample {
+        time: "0.030 s",
+        signal: "Coolant temperature",
+        value_mv: 2_205,
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SmokeEvidence {
+    controls: bool,
+    threshold_editor: bool,
+    sample_table: bool,
+    inspector: bool,
+}
+
+impl SmokeEvidence {
+    fn complete(self) -> bool {
+        self.controls && self.threshold_editor && self.sample_table && self.inspector
+    }
+
+    fn rendered_regions(self) -> String {
+        [
+            (self.controls, "theme and state controls"),
+            (self.threshold_editor, "threshold editor"),
+            (self.sample_table, "synthetic sample table"),
+            (self.inspector, "Inspector"),
+        ]
+        .into_iter()
+        .filter_map(|(rendered, label)| rendered.then_some(label))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+struct App {
+    theme: egui::ThemePreference,
+    state: DemoState,
+    selected_sample: Option<usize>,
+    threshold_draft: String,
+    applied_threshold_mv: u16,
+    threshold_error: Option<String>,
+    smoke_evidence: Option<Rc<Cell<SmokeEvidence>>>,
+    smoke_timed_out: Option<Rc<Cell<bool>>>,
+    smoke_ready_to_close: bool,
+    smoke_frames: usize,
+}
+
+fn parse_threshold_mv(input: &str) -> Result<u16, &'static str> {
+    let value = input
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Enter a whole number from 0 to 5000 mV.")?;
+    if value > 5_000 {
+        return Err("The threshold must be between 0 and 5000 mV.");
+    }
+    Ok(value)
+}
+
+impl App {
+    fn show(&mut self, ui: &mut egui::Ui) -> SmokeEvidence {
+        let mut evidence = SmokeEvidence::default();
+        let context = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            let toolbar = ui.horizontal_wrapped(|ui| {
+                ui.heading("CANexus Studio · Component showcase");
+                ui.separator();
+                ui.label("Theme");
+                ui.selectable_value(&mut self.theme, egui::ThemePreference::System, "System");
+                ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, "Light");
+                ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dark");
+            });
+            evidence.controls = ui.is_rect_visible(toolbar.response.rect);
+            context.set_theme(self.theme);
+
+            ui.add_space(8.0);
+            let status = egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Synthetic state");
+                    egui::ComboBox::from_id_salt("showcase-state")
+                        .selected_text(self.state.label())
+                        .show_ui(ui, |ui| {
+                            for state in [
+                                DemoState::Ready,
+                                DemoState::Active,
+                                DemoState::Error,
+                                DemoState::Empty,
+                            ] {
+                                ui.selectable_value(&mut self.state, state, state.label());
+                            }
+                        });
+                    ui.colored_label(self.state.color(), self.state.message());
+                });
+            });
+            evidence.controls &= ui.is_rect_visible(status.response.rect);
+
+            ui.add_space(8.0);
+            ui.columns(2, |columns| {
+                let property_editor =
+                    egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                        ui.heading("Property editor");
+                        ui.label("Alarm threshold (mV, 0–5000)");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.threshold_draft)
+                                    .id_salt("threshold-millivolts")
+                                    .desired_width(112.0),
+                            );
+                            if ui.button("Apply threshold").clicked() {
+                                match parse_threshold_mv(&self.threshold_draft) {
+                                    Ok(value) => {
+                                        self.applied_threshold_mv = value;
+                                        self.threshold_error = None;
+                                    }
+                                    Err(message) => self.threshold_error = Some(message.into()),
+                                }
+                            }
+                        });
+                        ui.label(format!("Applied: {} mV", self.applied_threshold_mv));
+                        if let Some(error) = &self.threshold_error {
+                            ui.colored_label(DemoState::Error.color(), error);
+                        }
+                    });
+                evidence.threshold_editor =
+                    columns[0].is_rect_visible(property_editor.response.rect);
+
+                let table = egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                    ui.heading("Synthetic samples");
+                    egui::Grid::new("showcase-samples")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Time");
+                            ui.strong("Signal");
+                            ui.strong("Value");
+                            ui.end_row();
+                            if self.state == DemoState::Empty {
+                                ui.label("—");
+                                ui.label("No matching samples");
+                                ui.label("—");
+                                ui.end_row();
+                            } else {
+                                for (index, sample) in SAMPLES.iter().enumerate() {
+                                    let response = ui.selectable_label(
+                                        self.selected_sample == Some(index),
+                                        sample.time,
+                                    );
+                                    if response.clicked() {
+                                        self.selected_sample = Some(index);
+                                    }
+                                    ui.label(sample.signal);
+                                    ui.monospace(format!("{} mV", sample.value_mv));
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+                evidence.sample_table = columns[0].is_rect_visible(table.response.rect);
+
+                let inspector =
+                    egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
+                        ui.heading("Inspector");
+                        if self.state == DemoState::Empty {
+                            ui.label("No sample is available in the empty state.");
+                        } else if let Some(sample) =
+                            self.selected_sample.and_then(|index| SAMPLES.get(index))
+                        {
+                            ui.label("Selected synthetic sample");
+                            ui.monospace(format!("Time: {}", sample.time));
+                            ui.label(format!("Signal: {}", sample.signal));
+                            ui.monospace(format!("Value: {} mV", sample.value_mv));
+                        } else {
+                            ui.label("Select a sample row to inspect its value.");
+                        }
+                        ui.separator();
+                        ui.label(format!(
+                            "Applied threshold: {} mV",
+                            self.applied_threshold_mv
+                        ));
+                    });
+                evidence.inspector = columns[1].is_rect_visible(inspector.response.rect);
+            });
+        });
+        evidence
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let evidence = self.show(ui);
+        if let Some(shared) = &self.smoke_evidence {
+            shared.set(evidence);
+            self.smoke_frames = self.smoke_frames.saturating_add(1);
+            if self.smoke_ready_to_close {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if evidence.complete() {
+                self.smoke_ready_to_close = true;
+                ui.ctx().request_repaint();
+            } else if self.smoke_frames >= SMOKE_FRAME_LIMIT {
+                if let Some(timed_out) = &self.smoke_timed_out {
+                    timed_out.set(true);
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let smoke = std::env::args().any(|arg| arg == "--smoke");
+    let smoke_evidence = Rc::new(Cell::new(SmokeEvidence::default()));
+    let smoke_timed_out = Rc::new(Cell::new(false));
+    let app_smoke_evidence = smoke.then(|| Rc::clone(&smoke_evidence));
+    let app_smoke_timed_out = smoke.then(|| Rc::clone(&smoke_timed_out));
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([760.0, 560.0]),
+        ..Default::default()
+    };
+    native_renderer::configure_renderer(&mut options);
+    eframe::run_native(
+        "CANexus Studio | Component showcase",
+        options,
+        Box::new(move |_| {
+            Ok(Box::new(App {
+                theme: egui::ThemePreference::System,
+                state: DemoState::Active,
+                selected_sample: Some(0),
+                threshold_draft: "2500".into(),
+                applied_threshold_mv: 2_500,
+                threshold_error: None,
+                smoke_evidence: app_smoke_evidence,
+                smoke_timed_out: app_smoke_timed_out,
+                smoke_ready_to_close: false,
+                smoke_frames: 0,
+            }))
+        }),
+    )?;
+
+    if smoke {
+        let evidence = smoke_evidence.get();
+        if smoke_timed_out.get() || !evidence.complete() {
+            return Err(format!(
+                "Showcase smoke did not render all regions within {SMOKE_FRAME_LIMIT} frames; rendered: {}",
+                evidence.rendered_regions()
+            )
+            .into());
+        }
+        println!("Rendered visible {}", evidence.rendered_regions());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threshold_is_numeric_and_within_the_declared_millivolt_range() {
+        assert_eq!(parse_threshold_mv("2500"), Ok(2500));
+        assert_eq!(parse_threshold_mv(" 0 "), Ok(0));
+        assert_eq!(
+            parse_threshold_mv("5001"),
+            Err("The threshold must be between 0 and 5000 mV.")
+        );
+        assert_eq!(
+            parse_threshold_mv("high"),
+            Err("Enter a whole number from 0 to 5000 mV.")
+        );
+    }
+}
