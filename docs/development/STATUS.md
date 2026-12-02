@@ -1,14 +1,14 @@
 # Implementation status
 
-**Phase:** M1 — the virtual desktop preview is integrated on `main`; production GUI and cutover remain open.
-**Active task:** DEV-024 platform and accessibility acceptance remains In Progress. DEV-025 has an open preview branch stack; DEV-009 remains Planned for full GUI end-to-end and benchmark acceptance.
-**Verified `main`:** [`fe8c033`](https://github.com/JannisRln/CANexus-Studio/commit/fe8c033ccefa22c6b46e65163f5bfc47903b79c6), merged PR #43. Workspace CI [46431830907](https://github.com/JannisRln/CANexus-Studio/actions/runs/46431830907) and desktop CI [46431830677](https://github.com/JannisRln/CANexus-Studio/actions/runs/46431830677) completed successfully on this exact commit.
-**Integrated evidence:** PR #40 adds static MSVC CRT linkage; PR #42 adds dependency-graph validation; PR #41 adds installed-preview X11 AT-SPI and Windows UI Automation checks; PR #43 adds X11 runtime package dependencies and a clean Ubuntu 24.04 Xvfb smoke; PR #45 records native acceptance evidence and manual screen-reader steps. All are merged on `main`. These checks apply to the virtual desktop preview and do not establish production cutover.
-**Open platform acceptance:** Manual Narrator and Orca workflows, Wayland accessibility, clean Windows installer/uninstaller lifecycle and DEV-022 floating/focus/monitor recovery remain open. DEV-024 is not Done.
-**Last updated:** 2026-12-01
+**Phase:** M1 — merge #46 has integrated the virtual desktop workspace preview on `main`; full production GUI cutover remains open.
+**Active task:** DEV-024 platform and accessibility acceptance remains In Progress. PR #44 is a draft targeting `main` and awaits new head CI; #47, #48 and #49 remain stacked drafts. DEV-009 remains Planned for full GUI end-to-end and benchmark acceptance.
+**Verified `main`:** [`635dfb3`](https://github.com/JannisRln/CANexus-Studio/commit/635dfb3c090e63e5a1e6f1238dc0ff8fc1e6213f), merge PR #46. Workspace CI [46685578851](https://github.com/JannisRln/CANexus-Studio/actions/runs/46685578851) and desktop CI [46685578729](https://github.com/JannisRln/CANexus-Studio/actions/runs/46685578729) completed successfully on this exact commit.
+**Integrated evidence:** PR #40 adds static MSVC CRT linkage; PR #42 adds dependency-graph validation; PR #41 adds installed-preview X11 AT-SPI and Windows UI Automation checks; PR #43 adds X11 runtime package dependencies and a clean Ubuntu 24.04 Xvfb smoke; PR #45 records native acceptance evidence and manual screen-reader steps. PR #46 adds the virtual workspace preview. These checks do not establish production cutover.
+**Open platform acceptance:** Manual Human Narrator and Orca workflows, Wayland accessibility, clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover remain open. DEV-024 is not Done.
+**Last updated:** 2026-12-02
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes
 
-The current verified baseline is `fe8c033` above. The earlier migration checkpoint `f158f3e` and its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
+The current verified baseline is `635dfb3` above. The earlier migration checkpoint `f158f3e` and its [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/45344406402) are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
 ## Rust 1.100 and legacy PR reconciliation
 
@@ -120,19 +120,19 @@ DEV-004 PR #11 CI succeeded at head `489f620b`, squash-merged as `e9090748`. DEV
 | DEV-007 Trace history | Integrated in `fd21f04` and `9b523da`, Core | Bounded page allocation and history-scoped pagination. All 12 Trace history tests passed on the local integrated Linux build. [PR #35](https://github.com/JannisRln/CANexus-Studio/pull/35) · [PR #39](https://github.com/JannisRln/CANexus-Studio/pull/39) |
 | DEV-025 preview stack | See dated working-state table below | Preview-only workspace changes are open in stacked PRs. They do not update product requirements or complete the production shell/cutover. |
 
-## Working state — 2026-12-01
+## Working state — 2026-12-02
 
-The following PRs are an open preview stack, not integrated product functionality. States reflect GitHub on this date; no draft-head CI status is implied.
+PR #46 merged into `main` as `635dfb3`; exact-commit workspace CI [46685578851](https://github.com/JannisRln/CANexus-Studio/actions/runs/46685578851) and desktop CI [46685578729](https://github.com/JannisRln/CANexus-Studio/actions/runs/46685578729) passed. This integrates the virtual workspace preview only. PR #44 now targets `main` and remains draft pending CI on its new head. PRs #47, #48 and #49 remain stacked drafts. These preview changes are not full product cutover.
 
 | PR | State | Stack relationship and scope |
 |---|---|---|
-| [#46](https://github.com/JannisRln/CANexus-Studio/pull/46) | Ready for review (open, non-draft) | Based on `main`; brings existing egui/Craft workspace groundwork onto the current preview. |
-| [#44](https://github.com/JannisRln/CANexus-Studio/pull/44) | Draft | Stacked on #46; adds a second independent Trace panel. |
+| [#46](https://github.com/JannisRln/CANexus-Studio/pull/46) | Merged into `main` | Integrates the virtual workspace preview; merge commit `635dfb3` has successful exact-commit workspace and desktop CI. |
+| [#44](https://github.com/JannisRln/CANexus-Studio/pull/44) | Draft; retargeted to `main` | Adds a second independent Trace panel; new-head CI is pending before review. |
 | [#47](https://github.com/JannisRln/CANexus-Studio/pull/47) | Draft | Stacked on #44; persists independent column visibility. |
 | [#48](https://github.com/JannisRln/CANexus-Studio/pull/48) | Draft | Stacked on #47; adds per-panel column resize, reorder and reset. |
 | [#49](https://github.com/JannisRln/CANexus-Studio/pull/49) | Draft | Stacked on #48; adds named column presets. |
 
-DEV-025 remains Planned in `BACKLOG.md` at the production level; its open preview stack does not change that task status. DEV-024 remains In Progress and DEV-009 remains Planned. Open acceptance includes manual Narrator/Orca, Wayland accessibility, Windows installer lifecycle, native floating/focus/monitor recovery and full production GUI cutover.
+DEV-025 remains Planned in `BACKLOG.md` at the production level; its open preview stack does not change that task status. DEV-024 remains In Progress and DEV-009 remains Planned. Open acceptance includes Human Narrator/Orca workflows, Wayland accessibility, Windows installer lifecycle, native floating/focus/monitor recovery and full product cutover.
 
 ## Next action
 
