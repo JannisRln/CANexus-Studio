@@ -1,11 +1,12 @@
 //! Measures paced synthetic CaptureSession-to-RAM-Trace delivery latency.
 //!
 //! This headless benchmark uses four synthetic sources and a bounded receiver
-//! and Trace history per source. It measures from immediately before input
-//! submission through shared-batch publication, receiver dequeue, and Trace
-//! append. It does not measure physical adapter timing, GUI presentation, or
-//! recording latency. Latency uses a fixed 1-us histogram through 1 ms and a
-//! bounded overflow bucket, so measurement memory does not grow with duration.
+//! and Trace history per source. It measures from a monotonic marker sampled
+//! before each event is constructed through shared-batch publication,
+//! receiver dequeue, and Trace append. It does not measure physical adapter
+//! timing, GUI presentation, or recording latency. Latency uses a fixed 1-us
+//! histogram through 1 ms and a bounded overflow bucket, so measurement memory
+//! does not grow with duration.
 
 use std::{
     env,
@@ -560,7 +561,7 @@ fn report(
             None => println!("trace_latency_p{percentile}_upper_bound_ns=unavailable"),
         }
     }
-    println!("latency_boundary=before_submit_to_trace_history_append");
+    println!("latency_boundary=before_fixture_construction_to_trace_history_append");
     println!("timing_includes=fixture_construction_checksums_validation_scheduled_submission_capture_flush_queue_dequeue_and_trace_append");
     println!("timing_excludes=gui_adapter_io_recording_and_hardware");
 
