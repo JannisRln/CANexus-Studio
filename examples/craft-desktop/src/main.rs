@@ -650,6 +650,9 @@ struct App {
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    palette_return_focus: Option<Option<egui::Id>>,
+    palette_focus_ids: Vec<egui::Id>,
+    palette_had_focus: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -713,6 +716,14 @@ fn matching_commands(query: &str) -> Vec<&'static Command> {
                 || item.keywords.to_lowercase().contains(&query)
         })
         .collect()
+}
+
+fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id]) -> bool {
+    focused.is_some_and(|id| palette_ids.contains(&id))
+}
+
+fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bool) -> bool {
+    current_focus || (had_focus && !pointer_clicked)
 }
 
 fn command_unavailable_reason(
@@ -791,6 +802,9 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_return_focus: None,
+            palette_focus_ids: Vec::new(),
+            palette_had_focus: false,
         };
         if smoke || preview_mode.is_some() {
             app.start();
@@ -915,51 +929,73 @@ impl App {
     }
 
     fn command_palette(&mut self, ctx: &egui::Context) {
-        let editable_focused = ctx.egui_wants_keyboard_input();
+        // `egui_wants_keyboard_input` includes every focused widget (buttons too).
+        // Only text editors need to keep Ctrl/Command+K for their own editing.
+        let editable_focused = ctx.text_edit_focused();
         let open_shortcut = !editable_focused
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
-        let focus_search = open_shortcut && !editable_focused;
-        if focus_search {
+        let focus_search = open_shortcut;
+        if focus_search && !self.palette_open {
+            self.palette_return_focus = Some(ctx.memory(|memory| memory.focused()));
             self.palette_open = true;
         }
         if !self.palette_open {
             return;
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.palette_open = false;
-            return;
-        }
         let entries = matching_commands(&self.palette_query);
         self.palette_selected = self.palette_selected.min(entries.len().saturating_sub(1));
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::N))
-            && !entries.is_empty()
-        {
-            self.palette_selected = (self.palette_selected + 1) % entries.len();
+        let focused = ctx.memory(|memory| memory.focused());
+        let palette_has_focus =
+            focus_search || palette_has_keyboard_focus(focused, &self.palette_focus_ids);
+        // egui gives Escape to the focus manager before this frame's widgets run.
+        // Retain Escape ownership for that one focus-surrender frame, unless a
+        // pointer click has already moved interaction outside the palette.
+        let close = palette_owns_escape(
+            palette_has_focus,
+            self.palette_had_focus,
+            ctx.input(|input| input.pointer.any_click()),
+        ) && ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let navigate_down = palette_has_focus
+            && ctx
+                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        let navigate_up = palette_has_focus
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+        let activate = palette_has_focus
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if !entries.is_empty() {
+            if navigate_down {
+                self.palette_selected = (self.palette_selected + 1) % entries.len();
+            }
+            if navigate_up {
+                self.palette_selected = self
+                    .palette_selected
+                    .checked_sub(1)
+                    .unwrap_or(entries.len() - 1);
+            }
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::P))
-            && !entries.is_empty()
-        {
-            self.palette_selected = self
-                .palette_selected
-                .checked_sub(1)
-                .unwrap_or(entries.len() - 1);
-        }
-        let activate =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let mut selected = None;
+        let mut focus_ids = Vec::new();
         egui::Window::new("Command palette")
             .id(egui::Id::unique("command-palette"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
             .show(ctx, |ui| {
-                ui.label("Search commands · Enter to run · Alt+N/P to select · Esc to close");
+                ui.label("Search commands · ↑/↓ to select · Enter to run · Esc to close");
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
                         .hint_text("Type a command")
                         .desired_width(360.0)
+                        .event_filter(egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                            ..Default::default()
+                        })
                         .id_salt("command-palette-search"),
                 );
+                focus_ids.push(search.id);
                 if focus_search {
                     search.request_focus();
                 }
@@ -976,19 +1012,46 @@ impl App {
                             egui::Button::new(text).selected(index == self.palette_selected),
                         )
                         .on_hover_text(item.keywords);
+                    focus_ids.push(response.id);
+                    if response.has_focus() {
+                        self.palette_selected = index;
+                    }
                     if response.clicked() {
                         selected = Some(item.id);
                     }
                 }
             });
+        self.palette_focus_ids = focus_ids;
+        let current_focus = ctx.memory(|memory| memory.focused());
+        self.palette_had_focus = palette_has_keyboard_focus(current_focus, &self.palette_focus_ids);
+        if close {
+            self.close_command_palette(ctx);
+            return;
+        }
         if activate {
             selected = entries.get(self.palette_selected).map(|item| item.id);
         }
         if let Some(id) = selected {
             if self.command_availability(id).is_none() {
                 self.execute_command(id);
-                self.palette_open = false;
-                self.palette_query.clear();
+                self.close_command_palette(ctx);
+            }
+        }
+    }
+
+    fn close_command_palette(&mut self, ctx: &egui::Context) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_focus_ids.clear();
+        self.palette_had_focus = false;
+        if let Some(previous_focus) = self.palette_return_focus.take() {
+            match previous_focus {
+                Some(id) => ctx.memory_mut(|memory| memory.request_focus(id)),
+                None => {
+                    if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                        ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    }
+                }
             }
         }
     }
@@ -1238,6 +1301,24 @@ mod tests {
             command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
         );
         assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn palette_keys_are_owned_only_while_a_palette_widget_is_focused() {
+        let palette_search = egui::Id::unique("palette-search-focus-test");
+        let unrelated_button = egui::Id::unique("unrelated-button-focus-test");
+        assert!(palette_has_keyboard_focus(
+            Some(palette_search),
+            &[palette_search]
+        ));
+        assert!(!palette_has_keyboard_focus(
+            Some(unrelated_button),
+            &[palette_search]
+        ));
+        assert!(!palette_has_keyboard_focus(None, &[palette_search]));
+        assert!(palette_owns_escape(false, true, false));
+        assert!(!palette_owns_escape(false, true, true));
+        assert!(!palette_owns_escape(false, false, false));
     }
 
     fn captured_fixture() -> Snapshot {
