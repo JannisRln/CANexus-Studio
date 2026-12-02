@@ -91,6 +91,12 @@ jobs:
           timeout 20 installed/usr/bin/canexus-studio --smoke
           timeout 20 target/release/examples/dock_proof --smoke
           timeout 20 target/release/examples/component_showcase --smoke
+      - name: Exercise the installed Linux app through Wayland AT-SPI
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          PATH="/usr/bin:$PATH" timeout --signal=TERM --kill-after=5 150 \
+            bash packaging/run_atspi_wayland.sh installed/usr/bin/canexus-studio
       - name: Verify installation on clean Ubuntu
         if: runner.os == 'Linux'
         timeout-minutes: 5
