@@ -24,15 +24,21 @@ cargo run --locked --manifest-path examples/craft-desktop/Cargo.toml --release
 cargo test --locked --manifest-path examples/craft-desktop/Cargo.toml
 ```
 
-To exercise the Linux/X11 app with virtual capture and keyboard input, build the preview and pass the binary to the [native workflow test](packaging/test_x11_workflow.py). That broader test includes AT-SPI actions for filters and layout. The [keyboard-only test](packaging/test_x11_keyboard.py) separately verifies starting capture, focusing and filtering by CAN ID, selecting a visible frame, reading its Inspector details, and stopping capture using Tab, Space and typed keys. AT-SPI is read-only in this test. It starts a private Xvfb display and D-Bus session and uses a temporary workspace profile.
+To exercise the Linux/X11 app, pass a built or extracted binary to the [native workflow test](packaging/test_x11_workflow.py). It covers virtual capture, filters, layout, and AT-SPI actions.
 
-Run the keyboard-only test against a built or extracted package executable:
+The [keyboard-only X11 test](packaging/test_x11_keyboard.py) verifies starting capture, focusing and filtering by CAN ID, selecting a visible frame, reading Inspector details, and stopping capture using Tab, Space, and typed keys. AT-SPI is read-only in this test. Run it against a built or extracted binary:
 
 ```sh
 /usr/bin/python3 examples/craft-desktop/packaging/test_x11_keyboard.py /path/to/canexus-studio
 ```
 
-The system Python needs PyGObject and the Atspi typelib. The session also needs `at-spi2-core`, `dbus`, `xvfb`, `xauth` and `xdotool`; the script reports missing commands or Python bindings directly. This automation verifies focus and control paths only; it is not human Orca or Narrator acceptance.
+For an opt-in headless Wayland AT-SPI check, run [`run_atspi_wayland.sh`](packaging/run_atspi_wayland.sh) with an installed or extracted binary:
+
+```sh
+examples/craft-desktop/packaging/run_atspi_wayland.sh /path/to/canexus-studio
+```
+
+The X11 keyboard test needs the system Python with PyGObject and the Atspi typelib, `at-spi2-core`, D-Bus, Xvfb, xauth, and xdotool. The Wayland harness starts private D-Bus and Weston sessions, unsets `DISPLAY`, and runs the same AT-SPI checker; it needs Weston with the headless GL backend and `timeout`. Both harnesses isolate app state. Automated checks cover UI focus and AT-SPI actions, not human Orca or Narrator acceptance.
 
 Use the repository's Rust 1.100.0 toolchain. Linux needs an X11 or Wayland desktop and a working OpenGL stack. The workflow builds native packages and runs `--smoke` on the packaged app. This mode starts virtual capture, checks Classic and FD frames, stops the session and exits. The normal app starts with capture stopped.
 
