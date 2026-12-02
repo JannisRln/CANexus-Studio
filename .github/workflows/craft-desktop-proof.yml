@@ -62,6 +62,7 @@ jobs:
           readelf -d installed/usr/bin/canexus-studio > dist/installed-imports.txt
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/dock_proof --smoke
+          xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/release/examples/component_showcase --smoke
       - name: Exercise the installed Linux app through X11 AT-SPI
         if: runner.os == 'Linux'
         timeout-minutes: 2
@@ -89,6 +90,7 @@ jobs:
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
           timeout 20 installed/usr/bin/canexus-studio --smoke
           timeout 20 target/release/examples/dock_proof --smoke
+          timeout 20 target/release/examples/component_showcase --smoke
       - name: Exercise the installed Linux app through Wayland AT-SPI
         if: runner.os == 'Linux'
         timeout-minutes: 3
@@ -121,11 +123,13 @@ jobs:
           name: CANexus-Studio-desktop-screenshot
           path: examples/craft-desktop/dist/screenshots/*.png
           if-no-files-found: error
-      - name: Smoke-test native Windows Trace and Plot docking
+      - name: Smoke-test native Windows Trace, Plot, and component showcase
         if: runner.os == 'Windows'
         timeout-minutes: 2
         shell: pwsh
-        run: ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
+        run: |
+          ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
+          ./target/x86_64-pc-windows-msvc/release/examples/component_showcase.exe --smoke
       - name: Build and install Windows package
         if: runner.os == 'Windows'
         timeout-minutes: 10
@@ -166,6 +170,15 @@ jobs:
           }
           Get-Content $stdout, $stderr
           if ($smoke.ExitCode -ne 0) { throw "Installed application exited with code $($smoke.ExitCode)" }
+      - name: Verify packaged Windows embedded fonts
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe"
+          $notices = Join-Path $env:CANEXUS_TEST_INSTALL_DIR "licenses"
+          python packaging/check_embedded_fonts.py $app --notices-root $notices --target x86_64-pc-windows-msvc | Tee-Object -FilePath dist/embedded-fonts.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the installed Windows app through UI Automation
         if: runner.os == 'Windows'
         timeout-minutes: 2
@@ -180,6 +193,12 @@ jobs:
           $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
           if (!$setup) { throw "Windows setup executable was not found" }
           & ./packaging/test_windows_installer_lifecycle.ps1 -InstallPath $env:CANEXUS_TEST_INSTALL_DIR -StagePath ./dist/windows-stage
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: CANexus-Studio-font-evidence-windows
+          path: examples/craft-desktop/dist/embedded-fonts.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
