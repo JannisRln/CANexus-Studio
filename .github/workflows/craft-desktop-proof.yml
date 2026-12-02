@@ -164,6 +164,15 @@ jobs:
           }
           Get-Content $stdout, $stderr
           if ($smoke.ExitCode -ne 0) { throw "Installed application exited with code $($smoke.ExitCode)" }
+      - name: Verify packaged Windows embedded fonts
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe"
+          $notices = Join-Path $env:CANEXUS_TEST_INSTALL_DIR "licenses"
+          python packaging/check_embedded_fonts.py $app --notices-root $notices --target x86_64-pc-windows-msvc | Tee-Object -FilePath dist/embedded-fonts.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the installed Windows app through UI Automation
         if: runner.os == 'Windows'
         timeout-minutes: 2
@@ -178,6 +187,12 @@ jobs:
           $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
           if (!$setup) { throw "Windows setup executable was not found" }
           & ./packaging/test_windows_installer_lifecycle.ps1 -InstallPath $env:CANEXUS_TEST_INSTALL_DIR -StagePath ./dist/windows-stage
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: CANexus-Studio-font-evidence-windows
+          path: examples/craft-desktop/dist/embedded-fonts.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
