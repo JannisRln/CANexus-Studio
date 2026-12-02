@@ -397,13 +397,17 @@ function Focus-TargetByTab {
     $limit = 400
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $key = '{TAB}'
+    $recentFocus = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
         $current = $focused.Current
         $focusId = [string]::Join(',', $focused.GetRuntimeId())
+        $focusName = Get-AccessibleElementName -Element $focused
+        $recentFocus.Add(('{0} | {1}' -f $current.ControlType.ProgrammaticName, $focusName))
+        if ($recentFocus.Count -gt 12) { $recentFocus.RemoveAt(0) }
         if (-not $seen.Add($focusId)) {
-            throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions."
+            throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
-        if ((Get-AccessibleElementName -Element $focused) -ceq $Name -and $current.ControlType -eq $ControlType) {
+        if ($focusName -ceq $Name -and $current.ControlType -eq $ControlType) {
             return $focused
         }
 
@@ -420,10 +424,41 @@ function Focus-TargetByTab {
             }
         } while ([DateTime]::UtcNow -lt $focusDeadline)
         if ($null -eq $focused -or $nextId -eq $previousId) {
-            throw "Keyboard Tab did not move focus while searching for '$Name' after $index transitions."
+            throw "Keyboard Tab did not move focus while searching for '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
     }
-    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes."
+    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes. Recent UIA focus: $($recentFocus -join ' -> ')"
+}
+
+function Wait-ForAcceptedEvents {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $MinimumAccepted,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $acceptedPattern = '^Accepted\s+(\d+)\s+RAM rejected'
+    $lastAccepted = 0
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+                try {
+                    if ($element.Current.Name -match $acceptedPattern) {
+                        $lastAccepted = [int] $Matches[1]
+                        if ($lastAccepted -ge $MinimumAccepted) {
+                            return $lastAccepted
+                        }
+                    }
+                }
+                catch [System.Windows.Automation.ElementNotAvailableException] {
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Capture did not reach $MinimumAccepted accepted events within $TimeoutSeconds seconds (last UIA value: $lastAccepted)."
 }
 
 function Wait-ForInspectorSelection {
@@ -582,15 +617,19 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
 
-    # Sequence zero is the first fixture; at 75 ms per frame, this leaves 123
-    # in the snapshot before Freeze view stops the visible view from advancing.
-    Start-Sleep -Seconds 11
+    # Eight accepted frames include fixture sequences 0 and 4 (CAN ID 0x123)
+    # while keeping the frozen table and keyboard focus path deterministic.
+    $accepted = Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Write-Host ("Keyboard acceptance: observed {0} accepted events; freezing the view." -f $accepted)
     [void] (Focus-TargetByTab -Process $Process -Name 'Freeze view' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'View frozen' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
 
+    # Reset focus to egui's first interested widget before moving into Trace.
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys '^a'
