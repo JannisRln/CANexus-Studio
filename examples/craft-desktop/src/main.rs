@@ -650,6 +650,7 @@ struct App {
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    palette_focus_pending: bool,
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
     palette_had_focus: bool,
@@ -732,6 +733,31 @@ fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bo
     current_focus || (had_focus && !pointer_clicked)
 }
 
+fn commands_toolbar_button(ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Id>) {
+    let response = ui
+        .button("Commands (Ctrl+K)")
+        .on_hover_text("Open the command palette");
+    let rect = response.rect;
+    let clicked = response.clicked().then(|| {
+        response.request_focus();
+        response.id
+    });
+    (rect, clicked)
+}
+
+fn request_command_palette(
+    is_open: &mut bool,
+    focus_pending: &mut bool,
+    return_focus: &mut Option<Option<egui::Id>>,
+    previous_focus: Option<egui::Id>,
+) {
+    if !*is_open {
+        *return_focus = Some(previous_focus);
+        *is_open = true;
+        *focus_pending = true;
+    }
+}
+
 fn command_unavailable_reason(
     id: CommandId,
     capture_active: bool,
@@ -808,6 +834,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_focus_pending: false,
             palette_return_focus: None,
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
@@ -940,11 +967,15 @@ impl App {
         let editable_focused = ctx.text_edit_focused();
         let open_shortcut = !editable_focused
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
-        let focus_search = open_shortcut;
-        if focus_search && !self.palette_open {
-            self.palette_return_focus = Some(ctx.memory(|memory| memory.focused()));
-            self.palette_open = true;
+        if open_shortcut {
+            request_command_palette(
+                &mut self.palette_open,
+                &mut self.palette_focus_pending,
+                &mut self.palette_return_focus,
+                ctx.memory(|memory| memory.focused()),
+            );
         }
+        let focus_search = std::mem::take(&mut self.palette_focus_pending);
         if !self.palette_open {
             return;
         }
@@ -1053,6 +1084,7 @@ impl App {
     fn close_command_palette(&mut self, ctx: &egui::Context) {
         self.palette_open = false;
         self.palette_query.clear();
+        self.palette_focus_pending = false;
         self.palette_focus_ids.clear();
         self.palette_had_focus = false;
         if let Some(previous_focus) = self.palette_return_focus.take() {
@@ -1112,6 +1144,15 @@ impl eframe::App for App {
                 stop.on_disabled_hover_text(reason);
             } else if stop.clicked() {
                 self.execute_command(CommandId::StopCapture);
+            }
+            let (_, commands_clicked) = commands_toolbar_button(ui);
+            if let Some(button_id) = commands_clicked {
+                request_command_palette(
+                    &mut self.palette_open,
+                    &mut self.palette_focus_pending,
+                    &mut self.palette_return_focus,
+                    Some(button_id),
+                );
             }
             if ui
                 .button(if self.frozen.is_some() {
@@ -1366,6 +1407,71 @@ mod tests {
         );
 
         assert_eq!(activated, Some(CommandId::RestoreLayout));
+    }
+
+    #[test]
+    fn commands_toolbar_button_focuses_and_opens_the_palette() {
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let raw_input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut button_rect = egui::Rect::NOTHING;
+        let mut button_id = None;
+        let mut palette_open = false;
+        let mut focus_pending = false;
+        let mut return_focus = None;
+
+        let _ = context.run_ui(raw_input(Vec::new()), |ui| {
+            let (rect, _) = commands_toolbar_button(ui);
+            button_rect = rect;
+        });
+        let pointer = button_rect.center();
+        let _ = context.run_ui(
+            raw_input(vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ui| {
+                commands_toolbar_button(ui);
+            },
+        );
+        let _ = context.run_ui(
+            raw_input(vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| {
+                let (_, clicked) = commands_toolbar_button(ui);
+                if let Some(id) = clicked {
+                    button_id = Some(id);
+                    request_command_palette(
+                        &mut palette_open,
+                        &mut focus_pending,
+                        &mut return_focus,
+                        Some(id),
+                    );
+                }
+            },
+        );
+        let _ = context.run_ui(raw_input(Vec::new()), |ui| {
+            commands_toolbar_button(ui);
+        });
+
+        let button_id = button_id.expect("toolbar click opens the command palette");
+        assert!(palette_open);
+        assert!(focus_pending);
+        assert_eq!(return_focus, Some(Some(button_id)));
+        assert_eq!(context.memory(|memory| memory.focused()), Some(button_id));
     }
 
     fn captured_fixture() -> Snapshot {
