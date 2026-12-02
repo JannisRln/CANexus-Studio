@@ -1330,6 +1330,15 @@ mod tests {
         SourceId,
     };
 
+    fn run_ui_frame(
+        context: &egui::Context,
+        input: egui::RawInput,
+        mut content: impl FnMut(&mut egui::Ui),
+    ) {
+        let mut output = context.run_ui(input, |ui| content(ui));
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn command_registry_filters_by_meaningful_labels_and_keywords() {
         assert_eq!(matching_commands("  virtual ").len(), 2);
@@ -1378,12 +1387,13 @@ mod tests {
         let context = egui::Context::default();
         let mut query = String::new();
         let mut activated = None;
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
             ui.add(egui::TextEdit::singleline(&mut query).id_salt("palette-frame-test-search"))
                 .request_focus();
         });
 
-        let _ = context.run_ui(
+        run_ui_frame(
+            &context,
             egui::RawInput {
                 events: vec![
                     egui::Event::Text("layout restore".into()),
@@ -1424,12 +1434,13 @@ mod tests {
         let mut focus_pending = false;
         let mut return_focus = None;
 
-        let _ = context.run_ui(raw_input(Vec::new()), |ui| {
+        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
             let (rect, _) = commands_toolbar_button(ui);
             button_rect = rect;
         });
         let pointer = button_rect.center();
-        let _ = context.run_ui(
+        run_ui_frame(
+            &context,
             raw_input(vec![
                 egui::Event::PointerMoved(pointer),
                 egui::Event::PointerButton {
@@ -1443,7 +1454,8 @@ mod tests {
                 commands_toolbar_button(ui);
             },
         );
-        let _ = context.run_ui(
+        run_ui_frame(
+            &context,
             raw_input(vec![egui::Event::PointerButton {
                 pos: pointer,
                 button: egui::PointerButton::Primary,
@@ -1463,7 +1475,7 @@ mod tests {
                 }
             },
         );
-        let _ = context.run_ui(raw_input(Vec::new()), |ui| {
+        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
             commands_toolbar_button(ui);
         });
 
