@@ -19,6 +19,72 @@ const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024;
 const MAX_DEPTH: usize = 8;
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct TraceColumns {
+    pub(crate) time: bool,
+    pub(crate) channel: bool,
+    pub(crate) id: bool,
+    pub(crate) format: bool,
+    pub(crate) data: bool,
+    pub(crate) count: bool,
+    pub(crate) cycle: bool,
+}
+
+impl Default for TraceColumns {
+    fn default() -> Self {
+        Self {
+            time: true,
+            channel: true,
+            id: true,
+            format: true,
+            data: true,
+            count: true,
+            cycle: true,
+        }
+    }
+}
+
+impl TraceColumns {
+    pub(crate) fn visible(&self, column: crate::trace_controls::Column) -> bool {
+        use crate::trace_controls::Column;
+        match column {
+            Column::Sequence => true,
+            Column::Time => self.time,
+            Column::Channel => self.channel,
+            Column::Id => self.id,
+            Column::Format => self.format,
+            Column::Data => self.data,
+            Column::Count => self.count,
+            Column::Cycle => self.cycle,
+        }
+    }
+
+    pub(crate) fn visible_mut(
+        &mut self,
+        column: crate::trace_controls::Column,
+    ) -> Option<&mut bool> {
+        use crate::trace_controls::Column;
+        match column {
+            Column::Sequence => None,
+            Column::Time => Some(&mut self.time),
+            Column::Channel => Some(&mut self.channel),
+            Column::Id => Some(&mut self.id),
+            Column::Format => Some(&mut self.format),
+            Column::Data => Some(&mut self.data),
+            Column::Count => Some(&mut self.count),
+            Column::Cycle => Some(&mut self.cycle),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedWorkspace {
+    pub(crate) layout: Layout<Panel>,
+    pub(crate) trace_columns: TraceColumns,
+    pub(crate) comparison_columns: TraceColumns,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SavedLayout {
@@ -26,6 +92,10 @@ struct SavedLayout {
     // An explicitly null root means the user closed every pane.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     root: Option<SavedNode>,
+    #[serde(default)]
+    trace_columns: TraceColumns,
+    #[serde(default)]
+    comparison_columns: TraceColumns,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -192,7 +262,7 @@ pub(crate) fn default_path() -> Option<PathBuf> {
     Some(directory.join("workspace-layout.json"))
 }
 
-pub(crate) fn load(path: &Path) -> io::Result<Option<Layout<Panel>>> {
+pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -216,10 +286,19 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<Layout<Panel>>> {
         floating: Vec::new(),
     };
     validate(&layout)?;
-    Ok(Some(layout))
+    Ok(Some(SavedWorkspace {
+        layout,
+        trace_columns: saved.trace_columns,
+        comparison_columns: saved.comparison_columns,
+    }))
 }
 
-pub(crate) fn save(path: &Path, layout: &Layout<Panel>) -> io::Result<()> {
+pub(crate) fn save(
+    path: &Path,
+    layout: &Layout<Panel>,
+    trace_columns: &TraceColumns,
+    comparison_columns: &TraceColumns,
+) -> io::Result<()> {
     validate(layout)?;
     if !layout.floating.is_empty() {
         return Err(invalid("Dock floating panes before saving the workspace"));
@@ -231,6 +310,8 @@ pub(crate) fn save(path: &Path, layout: &Layout<Panel>) -> io::Result<()> {
             .as_ref()
             .map(|node| SavedNode::from_node(node, 1))
             .transpose()?,
+        trace_columns: trace_columns.clone(),
+        comparison_columns: comparison_columns.clone(),
     };
     let directory = path
         .parent()
@@ -252,16 +333,50 @@ pub(crate) fn save(path: &Path, layout: &Layout<Panel>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::default_layout;
+
+    fn save_layout(path: &Path, layout: &Layout<Panel>) -> io::Result<()> {
+        save(
+            path,
+            layout,
+            &TraceColumns::default(),
+            &TraceColumns::default(),
+        )
+    }
+
+    fn loaded_layout(path: &Path) -> io::Result<Option<Layout<Panel>>> {
+        Ok(load(path)?.map(|saved| saved.layout))
+    }
 
     #[test]
     fn split_tabs_and_closed_panes_round_trip() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state").join("layout.json");
-        assert_eq!(load(&path).unwrap(), None);
+        assert_eq!(loaded_layout(&path).unwrap(), None);
 
         let split = crate::default_layout();
-        save(&path, &split).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(split));
+        save_layout(&path, &split).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(split));
+
+        let trace_columns = TraceColumns {
+            data: false,
+            count: false,
+            ..TraceColumns::default()
+        };
+        let comparison_columns = TraceColumns {
+            id: false,
+            ..TraceColumns::default()
+        };
+        save(
+            &path,
+            &default_layout(),
+            &trace_columns,
+            &comparison_columns,
+        )
+        .unwrap();
+        let saved = load(&path).unwrap().unwrap();
+        assert_eq!(saved.trace_columns, trace_columns);
+        assert_eq!(saved.comparison_columns, comparison_columns);
 
         for root in [
             Some(Node::Split {
@@ -290,8 +405,8 @@ mod tests {
                 root,
                 floating: vec![],
             };
-            save(&path, &layout).unwrap();
-            assert_eq!(load(&path).unwrap(), Some(layout));
+            save_layout(&path, &layout).unwrap();
+            assert_eq!(loaded_layout(&path).unwrap(), Some(layout));
         }
     }
 
@@ -305,7 +420,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load(&path).unwrap(),
+            loaded_layout(&path).unwrap(),
             Some(Layout {
                 root: Some(Node::Tabs {
                     panels: vec![Panel::Trace, Panel::Inspector],
@@ -314,6 +429,9 @@ mod tests {
                 floating: vec![],
             })
         );
+        let saved = load(&path).unwrap().unwrap();
+        assert_eq!(saved.trace_columns, TraceColumns::default());
+        assert_eq!(saved.comparison_columns, TraceColumns::default());
     }
 
     #[test]
@@ -321,7 +439,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("layout.json");
         let layout = crate::default_layout();
-        save(&path, &layout).unwrap();
+        save_layout(&path, &layout).unwrap();
         let malformed = Layout {
             root: Some(Node::Tabs {
                 panels: vec![Panel::Trace, Panel::Trace],
@@ -330,10 +448,10 @@ mod tests {
             floating: vec![],
         };
         assert_eq!(
-            save(&path, &malformed).unwrap_err().kind(),
+            save_layout(&path, &malformed).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert_eq!(load(&path).unwrap(), Some(layout));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(layout));
 
         for input in [
             r#"{"version":1}"#,
