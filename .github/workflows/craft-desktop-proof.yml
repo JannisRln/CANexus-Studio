@@ -200,6 +200,17 @@ jobs:
           $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
           if (!$setup) { throw "Windows setup executable was not found" }
           & ./packaging/test_windows_installer_lifecycle.ps1 -InstallPath $env:CANEXUS_TEST_INSTALL_DIR -StagePath ./dist/windows-stage
+      - name: Repeat Windows lifecycle from same-run installer artifact
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (!$setup) { throw "Windows setup executable was not found" }
+          & ./packaging/test_windows_installer_lifecycle.ps1 `
+            -InstallerPath $setup.FullName `
+            -PayloadReportPath ./dist/installed-payload.json `
+            -TimeoutSeconds 30
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:

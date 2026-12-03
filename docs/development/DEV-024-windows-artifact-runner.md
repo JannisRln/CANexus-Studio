@@ -1,6 +1,6 @@
 # DEV-024 Windows installer artifact check
 
-Use the existing bounded lifecycle script in artifact mode to check a published Windows x64 setup file on a clean Windows VM or disposable user profile. The script does not download artifacts or change CI. It accepts local files extracted from the same successful **Virtual desktop app** run:
+The **Virtual desktop app** workflow runs artifact mode after its existing install, UIA, keyboard, and uninstall checks, using that job's setup executable and `installed-payload.json`. This hosted repeat exercises the runner and its guards on Windows; it does not establish clean-Windows behavior. Use a separate clean Windows VM or disposable profile for the open clean-machine gate. The script does not download artifacts; for the separate check, provide local files extracted from the same successful workflow run:
 
 - `CANexus-Studio-windows-latest`: the `CANexus-Studio-*-windows-x64-setup.exe` installer.
 - `CANexus-Studio-payload-windows-latest`: `installed-payload.json`.
