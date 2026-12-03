@@ -23,6 +23,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-012 | 2026-11-30 | Confirmed | Continue with egui and eframe as the production GUI direction and Craft as the preferred workspace implementation. Retain the Slint/pbSlintDock host as the comparison baseline through the DEV-024 and DEV-025 evidence gates. | The owner confirmed ADR-012 as the production direction for the development mission. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) |
 
+| DEV-DEC-013 | 2026-12-03 | Accepted direction | Owner requires egui/Craft only. Remove Slint/pbSlintDock source, generated build integration and CI checkout from active development; use the existing desktop package in the root workspace. Retain the former host at `98e73db` in Git history. | Supersedes DEV-DEC-012's active retention clause only. Does not waive native accessibility, layout parity, performance or release acceptance gates. |
+
 ## Pending
 
 - Precise v1 release feature matrix.

@@ -10,6 +10,12 @@
 
 The `992c862` checkpoint below is a historical record; the current main integration is documented in the update above. Earlier checkpoints `c651157`, `cfb3e8f`, `1834bda`, `55519e8`, `92158b5`, `c00e11f` and `635dfb3` remain tied to their exact CI runs or artifact reviews below. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
+## DEV-025 egui-only build integration (2026-12-03)
+
+- Owner direction: no Slint/pbSlintDock in the active implementation. Branch `feat/DEV-025-egui-only-workspace` incorporates the existing `canexus-studio` desktop package into the root Cargo workspace, centralizes its pinned dependency graph, removes the retired host and switches the workspace CI to the new host. The earlier baseline is preserved at [`98e73db`](https://github.com/JannisRln/CANexus-Studio/commit/98e73db07c96dcf4e0b530bd11dfab5c86375569).
+- Exact post-merge `3739728` workspace [47129154169](https://github.com/JannisRln/CANexus-Studio/actions/runs/47129154169) and desktop [47129154135](https://github.com/JannisRln/CANexus-Studio/actions/runs/47129154135) succeeded. The later documentation-only `98e73db` workspace [47129366417](https://github.com/JannisRln/CANexus-Studio/actions/runs/47129366417) succeeded.
+- Build integration is pending branch CI; no local Cargo toolchain was available. DEV-024/025 release acceptance is not complete. The historical Slint retention statements below no longer describe the target working tree; DEV-DEC-013 supersedes the active retention clause.
+
 ## Current integration — 2026-12-03 (PR #74)
 
 - [PR #74](https://github.com/JannisRln/CANexus-Studio/pull/74) squash-merged as [`3739728`](https://github.com/JannisRln/CANexus-Studio/commit/3739728561358cfa1ebb8d0da0c1b4ca49b16fa3) on branch `test/DEV-025-command-palette-uia`. Its base `1f729a0` already integrates #54 and #70; their earlier open states below are historical.
