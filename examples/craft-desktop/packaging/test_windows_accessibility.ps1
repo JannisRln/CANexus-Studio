@@ -11,6 +11,9 @@ param(
     [switch] $KeyboardOnly,
 
     [Parameter()]
+    [switch] $CommandPaletteOnly,
+
+    [Parameter()]
     [switch] $Showcase
 )
 
@@ -23,6 +26,9 @@ if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
 $fullExecutablePath = (Resolve-Path -LiteralPath $ExecutablePath).Path
 if ([System.IO.Path]::GetExtension($fullExecutablePath) -ine '.exe') {
     throw "Expected a packaged Windows executable (.exe): $fullExecutablePath"
+}
+if ($KeyboardOnly -and $CommandPaletteOnly) {
+    throw 'The -KeyboardOnly and -CommandPaletteOnly phases cannot run together.'
 }
 
 Add-Type -AssemblyName UIAutomationClient
@@ -480,6 +486,42 @@ function Wait-ForFocusedElement {
     throw "UI Automation did not report focus inside CANexus Studio within $TimeoutSeconds seconds."
 }
 
+function Wait-ForFocusedNamedElement {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $ExpectedValue,
+        [ValidateSet('Name', 'HelpText')]
+        [string] $Property = 'Name',
+        [System.Windows.Automation.ControlType] $ControlType,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $focused = Get-OwnedFocusedElement -Process $Process
+            if ($null -ne $focused) {
+                $current = $focused.Current
+                $value = if ($Property -eq 'HelpText') {
+                    $current.HelpText
+                }
+                else {
+                    Get-AccessibleElementName -Element $focused
+                }
+                if ($current.ControlType -eq $ControlType -and $value -ceq $ExpectedValue) {
+                    return $focused
+                }
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            # UIA may invalidate a focused proxy between obtaining it and
+            # reading Current; retry until the bounded deadline.
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "UI Automation did not focus an element with $Property '$ExpectedValue' ($($ControlType.ProgrammaticName)) within $TimeoutSeconds seconds."
+}
+
 function Focus-TargetByTab {
     param(
         [System.Diagnostics.Process] $Process,
@@ -757,13 +799,86 @@ function Invoke-KeyboardOnlyAcceptance {
     return $selectedRow.Sequence
 }
 
+function Invoke-CommandPaletteOnlyAcceptance {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $paletteInstructions = 'Search commands ' + [char]0x00B7 + ' ' + [char]0x2191 + '/' + [char]0x2193 + ' to select ' + [char]0x00B7 + ' Enter to run ' + [char]0x00B7 + ' Esc to close'
+
+    # Normalize only this process's in-memory workspace, then create a visible
+    # state change for the harmless Reset workspace panels command to undo.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Reset panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Focus-TargetByTab -Process $Process -Name 'Hide Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+
+    # Reset navigation to the first toolbar control, as in the passing
+    # keyboard-only phase, before seeking the Commands button.
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Commands (Ctrl+K)' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys '^{k}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window `
+        -Name $paletteInstructions `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+
+    Send-TargetKey -Process $Process -Keys '{ESC}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window `
+        -Name $paletteInstructions `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Commands (Ctrl+K)' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+
+    # The query has one matching, harmless layout command. Enter must execute
+    # it, close the palette, and restore the default Inspector pane.
+    Send-TargetKey -Process $Process -Keys '^{k}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window `
+        -Name $paletteInstructions `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys 'Reset workspace panels'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name 'Reset workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ENTER}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window `
+        -Name $paletteInstructions `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Commands (Ctrl+K)' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name 'Hide Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds)
+}
+
 try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
     if ($Showcase) {
-        if ($KeyboardOnly) {
-            throw 'The -Showcase and -KeyboardOnly phases cannot run together.'
+        if ($KeyboardOnly -or $CommandPaletteOnly) {
+            throw 'The -Showcase and keyboard-only phases cannot run together.'
         }
         $showcaseControls = Wait-ForShowcaseControls -Process $application -TimeoutSeconds $TimeoutSeconds
         foreach ($control in $showcaseControls) {
@@ -773,7 +888,7 @@ try {
         return
     }
 
-    if ($KeyboardOnly) {
+    if ($KeyboardOnly -or $CommandPaletteOnly) {
         if (-not ('CanexusKeyboardNative' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
@@ -802,8 +917,14 @@ public static class CanexusKeyboardNative {
         $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
         $window = $canIdResult.Window
         [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
-        $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
-        Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
+        if ($KeyboardOnly) {
+            $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+            Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
+            return
+        }
+
+        Invoke-CommandPaletteOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        Write-Output 'Windows command palette keyboard UIA passed: Ctrl+K focused Type a command, Escape dismissed it and restored Commands (Ctrl+K), and querying Reset workspace panels followed by Enter restored the Inspector pane. All native keys were foreground- and PID-guarded.'
         return
     }
 

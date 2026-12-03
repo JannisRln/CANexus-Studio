@@ -2,6 +2,8 @@
 
 **Decision date** 2026-11-24 · **Direction** Accepted by the project owner · **Dependency pins and technical details** Proposed pending DEV-024
 
+**Owner clarification, 2026-12-03:** Slint/pbSlintDock must not remain in the active source/build/CI. DEV-DEC-013 supersedes the active retention clause below, preserving the earlier host in Git history at `98e73db`. The existing egui/Craft package at `examples/craft-desktop` is the active desktop member of the root workspace; the earlier `crates/canexus-gui` path is historical. This changes toolkit retention, not the native, accessibility, layout, performance or product acceptance requirements.
+
 ## Context and decision
 
 CANexus-Studio targets an open-source, feature-rich Windows/Linux engineering desktop with predictable resource use. `main` at [`f158f3e`](https://github.com/JannisRln/CANexus-Studio/commit/f158f3eaac63e09ab93232387bb7b4aa69f3c620) contains typed CAN/CAN FD, a virtual fixture source, bounded ingestion, a RAM Trace primitive and the verified single-window DEV-003 Slint/pbSlintDock spike. The Rust CLI is a bootstrap executable. The production Trace, native floating lifecycle, recorder, installed device HALs and public panel SDK still require implementation and verification.
