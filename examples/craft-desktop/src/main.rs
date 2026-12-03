@@ -225,7 +225,14 @@ impl DockContent<Panel> for Panels<'_> {
                             .id_salt(*panel)
                             .accessibility_label("Comparison Trace"),
                         |ui| {
-                            Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
+                            Self::trace(
+                                ui,
+                                self.snapshot,
+                                trace,
+                                panel,
+                                inspector_source,
+                                preset_ui,
+                            )
                         },
                     );
                 } else {
