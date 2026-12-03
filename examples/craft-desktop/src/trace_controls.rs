@@ -25,7 +25,7 @@ pub(crate) struct TraceControls {
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TracePreferences {
     pub(crate) chronological: ModePreferences,
@@ -67,15 +67,6 @@ impl Default for ModePreferences {
             cycle_ms: String::new(),
             sort: Column::Sequence,
             descending: false,
-        }
-    }
-}
-
-impl Default for TracePreferences {
-    fn default() -> Self {
-        Self {
-            chronological: ModePreferences::default(),
-            fixed: ModePreferences::default(),
         }
     }
 }
