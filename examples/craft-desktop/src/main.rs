@@ -219,9 +219,27 @@ impl DockContent<Panel> for Panels<'_> {
                     message: self.preset_message,
                     other_selected_preset,
                 };
-                ui.push_id(*panel, |ui| {
-                    Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
-                });
+                if *panel == Panel::ComparisonTrace {
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(*panel)
+                            .accessibility_label("Comparison Trace"),
+                        |ui| {
+                            Self::trace(
+                                ui,
+                                self.snapshot,
+                                trace,
+                                panel,
+                                inspector_source,
+                                preset_ui,
+                            )
+                        },
+                    );
+                } else {
+                    ui.push_id(*panel, |ui| {
+                        Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
+                    });
+                }
             }
             Panel::Inspector => {
                 let trace = if *self.inspector_source == Panel::ComparisonTrace {
@@ -262,8 +280,13 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
-            ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
+            let chronological =
+                ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
+            let fixed = ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
+            if *panel == Panel::ComparisonTrace {
+                chronological.accessible_name("Comparison Chronological");
+                fixed.accessible_name("Comparison Fixed");
+            }
             if trace.mode == TraceMode::Fixed {
                 ui.label("One row per message · counts within retained history");
             }
@@ -308,7 +331,17 @@ impl Panels<'_> {
                 ),
                 ("Channel filter", &mut controls.channel, "Value or min..max"),
             ] {
-                trace_filter_field(ui, label, value, hint);
+                if *panel == Panel::ComparisonTrace && label == "CAN ID" {
+                    trace_filter_field_with_accessible_name(
+                        ui,
+                        label,
+                        value,
+                        hint,
+                        "Comparison CAN ID",
+                    );
+                } else {
+                    trace_filter_field(ui, label, value, hint);
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -334,7 +367,7 @@ impl Panels<'_> {
                 controls.clear_filters();
             }
         });
-        ui.collapsing("Columns", |ui| {
+        let columns = ui.collapsing("Columns", |ui| {
             ui.horizontal_wrapped(|ui| {
                 let selected = if trace.selected_preset.is_empty() {
                     "Select preset"
@@ -446,6 +479,11 @@ impl Panels<'_> {
                 });
             }
         });
+        if *panel == Panel::ComparisonTrace {
+            columns
+                .header_response
+                .accessible_name("Comparison Columns");
+        }
         ui.add_space(8.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -572,6 +610,22 @@ fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: 
             .desired_width(110.0),
     )
     .labelled_by(label.id);
+}
+
+fn trace_filter_field_with_accessible_name(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    accessible_name: &str,
+) {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(110.0),
+    )
+    .accessible_name(accessible_name);
 }
 
 fn format_name(format: CanFormat) -> &'static str {
