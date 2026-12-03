@@ -1,10 +1,12 @@
 use std::ops::RangeInclusive;
 
 use canexus_core::can::CanFormat;
+use serde::{Deserialize, Serialize};
 
 use crate::trace_projection::{TraceMode, TraceRow};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Column {
     Sequence,
     Time,
