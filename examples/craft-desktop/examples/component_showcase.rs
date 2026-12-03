@@ -154,8 +154,8 @@ impl App {
                     ui.add_space(8.0);
                     let status = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong("Synthetic state");
-                            egui::ComboBox::from_id_salt("showcase-state")
+                            let state_label = ui.strong("Synthetic state");
+                            let state_control = egui::ComboBox::from_id_salt("showcase-state")
                                 .selected_text(self.state.label())
                                 .show_ui(ui, |ui| {
                                     for state in [
@@ -167,6 +167,7 @@ impl App {
                                         ui.selectable_value(&mut self.state, state, state.label());
                                     }
                                 });
+                            state_control.response.labelled_by(state_label.id);
                             ui.colored_label(self.state.color(), self.state.message());
                         });
                     });
@@ -177,13 +178,14 @@ impl App {
                         let property_editor =
                             egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
                                 ui.heading("Property editor");
-                                ui.label("Alarm threshold (mV, 0–5000)");
+                                let threshold_label = ui.label("Alarm threshold (mV, 0–5000)");
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.threshold_draft)
                                             .id_salt("threshold-millivolts")
                                             .desired_width(112.0),
-                                    );
+                                    )
+                                    .labelled_by(threshold_label.id);
                                     if ui.button("Apply threshold").clicked() {
                                         match parse_threshold_mv(&self.threshold_draft) {
                                             Ok(value) => {
