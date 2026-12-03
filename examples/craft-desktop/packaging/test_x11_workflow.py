@@ -21,6 +21,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 
+current_app = None
+
+
 def walk(node):
     yield node
     for i in range(node.get_child_count()):
@@ -29,21 +32,46 @@ def walk(node):
             yield from walk(child)
 
 
-def poll(check, label, process=None, timeout=5):
+def normalized_role(node):
+    """Use AT-SPI enum values rather than version-dependent localized role names."""
+    role = node.get_role()
+    names = {
+        Atspi.Role.PUSH_BUTTON: "button",
+        Atspi.Role.TOGGLE_BUTTON: "toggle button",
+        Atspi.Role.LABEL: "label",
+        Atspi.Role.ENTRY: "entry",
+        Atspi.Role.PAGE_TAB: "page tab",
+    }
+    return names.get(role, node.get_role_name())
+
+
+def poll(check, label, process=None, timeout=8):
+    process = process or current_app
     deadline = time.monotonic() + timeout
+    last_nodes = []
+    last_error = None
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             raise AssertionError(f"{label}; application exited with status {process.returncode}")
         try:
-            nodes = [(node.get_role_name(), node.get_name() or "", node)
-                     for node in walk(Atspi.get_desktop(0))]
+            desktop = Atspi.get_desktop(0)
+            nodes = []
+            for index in range(desktop.get_child_count()):
+                app_node = desktop.get_child_at_index(index)
+                if app_node is None:
+                    continue
+                if process is not None and app_node.get_process_id() != process.pid:
+                    continue
+                nodes.extend((normalized_role(node), node.get_name() or "", node)
+                             for node in walk(app_node))
+            last_nodes = [(role, name) for role, name, _ in nodes if name][:40]
             result = check(nodes)
             if result is not None:
                 return result
-        except GLib.Error:
-            pass
+        except GLib.Error as error:
+            last_error = str(error)
         time.sleep(0.08)
-    raise AssertionError(label)
+    raise AssertionError(f"{label}; observed {last_nodes!r}; last AT-SPI error={last_error!r}")
 
 
 def find(name, role):
@@ -217,10 +245,13 @@ def click_at_screen_position(name, role, mouse_button=1):
 
 def clipboard_text():
     """Read the real X11 clipboard without replacing its selection owner."""
-    result = subprocess.run(
-        ["xclip", "-selection", "clipboard", "-o"], capture_output=True,
-        text=True, timeout=3, check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-o"], capture_output=True,
+            text=True, timeout=3, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     return result.stdout if result.returncode == 0 else None
 
 
@@ -234,31 +265,59 @@ def wait_for_clipboard(check, description, timeout=5):
     raise AssertionError(f"Clipboard did not contain {description}")
 
 
+def enter_at_screen_position(label, value):
+    click_at_screen_position(label, "entry")
+    subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], check=True, timeout=5)
+    subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+
+
 def verify_trace_filters():
     """Exercise all new filter forms and cell actions with stopped virtual capture."""
-    click("Start")
+    def assert_ids(expected):
+        # Use the same row structure as the keyboard-only fixture. Ignore
+        # accessibility containers rather than depending on flat node offsets.
+        def visible_ids(nodes):
+            names = [(role, name) for role, name, _ in nodes]
+            result = set()
+            for index, (role, name) in enumerate(names):
+                if role != "toggle button" or not name.isdigit():
+                    continue
+                labels = []
+                for next_role, next_name in names[index + 1:]:
+                    if next_role == "toggle button" and next_name.isdigit():
+                        break
+                    if next_role == "label":
+                        labels.append(next_name)
+                    if len(labels) == 3:
+                        result.add(labels[2])
+                        break
+            return result
+        poll(lambda nodes: True if visible_ids(nodes) == expected else None,
+             f"fixed identities should be {expected}")
+
+    click_at_screen_position("Start", "button")
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
          "fewer than eight accepted events")
-    click("Stop")
+    click_at_screen_position("Stop", "button")
     find("Stopped", "label")
-    click("Fixed", "toggle button")
+    click_at_screen_position("Fixed", "toggle button")
     all_ids = {"123", "1ABCDE", "456", "0"}
-    ids(all_ids)
+    assert_ids(all_ids)
 
     for query, expected in (
         ("120/7F0", {"123"}),
         ("123,456", {"123", "456"}),
         ("!123", all_ids - {"123"}),
     ):
-        enter("CAN ID", query)
-        ids(expected)
+        enter_at_screen_position("CAN ID", query)
+        assert_ids(expected)
         find(f"Matching rows: {len(expected)}", "label")
-    enter("CAN ID", "123/")
+    enter_at_screen_position("CAN ID", "123/")
     find("Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.",
          "label")
-    click("Clear filters")
-    ids(all_ids)
+    click_at_screen_position("Clear filters", "button")
+    assert_ids(all_ids)
 
     for query, expected in (
         ("A? A?", {"1ABCDE"}),
@@ -267,23 +326,23 @@ def verify_trace_filters():
         ("=", {"456", "0"}),
         ("!=", {"123", "1ABCDE"}),
     ):
-        enter("Data filter", query)
-        ids(expected)
-    click("Clear filters")
-    enter("Channel filter", "!2")
-    ids({"123", "456"})
-    click("Clear filters")
-    enter("Channel filter", "1,2")
-    ids(all_ids)
-    click("Clear filters")
+        enter_at_screen_position("Data filter", query)
+        assert_ids(expected)
+    click_at_screen_position("Clear filters", "button")
+    enter_at_screen_position("Channel filter", "!2")
+    assert_ids({"123", "456"})
+    click_at_screen_position("Clear filters", "button")
+    enter_at_screen_position("Channel filter", "1,2")
+    assert_ids(all_ids)
+    click_at_screen_position("Clear filters", "button")
 
     # Right-click the ID header and edit its shared filter state.
     click_at_screen_position("CAN ID", "button", 3)
-    enter("Column filter expression", "120/7F0")
+    enter_at_screen_position("Column filter expression", "120/7F0")
     click_at_screen_position("Done", "button")
-    ids({"123"})
-    click("Clear filters")
-    ids(all_ids)
+    assert_ids({"123"})
+    click_at_screen_position("Clear filters", "button")
+    assert_ids(all_ids)
 
     # Real pointer input targets the ID cell, not a row index or toolbar.
     click_at_screen_position("123", "label", 3)
@@ -304,22 +363,22 @@ def verify_trace_filters():
 
     click_at_screen_position("123", "label", 3)
     click_at_screen_position("Filter to value", "button")
-    ids({"123"})
+    assert_ids({"123"})
     click_at_screen_position("123", "label", 3)
     click_at_screen_position("Clear column filter", "button")
-    ids(all_ids)
+    assert_ids(all_ids)
     click_at_screen_position("123", "label", 3)
     click_at_screen_position("Exclude value", "button")
-    ids(all_ids - {"123"})
+    assert_ids(all_ids - {"123"})
 
     # Clear one active filter without clearing another active column.
-    enter("Channel filter", "1")
-    ids({"456"})
+    enter_at_screen_position("Channel filter", "1")
+    assert_ids({"456"})
     click_at_screen_position("Active filters: 2", "button")
     click_at_screen_position("Clear CAN ID filter", "button")
-    ids({"123", "456"})
-    click("Clear filters")
-    ids(all_ids)
+    assert_ids({"123", "456"})
+    click_at_screen_position("Clear filters", "button")
+    assert_ids(all_ids)
     print("Passed native Trace ID, numeric and payload expressions, header/cell actions and independent clear")
 
 
@@ -515,20 +574,26 @@ def verify_trace_columns_restart():
 
 
 def run_on_display(binary, phase):
-    global Atspi, GLib
+    global Atspi, GLib, current_app
     import gi
 
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, GLib
 
-    subprocess.run(
-        ["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
-         "--object-path", "/org/a11y/bus", "--method",
-         "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
-        check=True, timeout=10, stdout=subprocess.DEVNULL,
-    )
+    for method, args in (
+        ("org.a11y.Bus.GetAddress", ()),
+        ("org.freedesktop.DBus.Properties.Set", ("org.a11y.Status", "IsEnabled", "<true>")),
+        ("org.freedesktop.DBus.Properties.Set", ("org.a11y.Status", "ScreenReaderEnabled", "<true>")),
+    ):
+        subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+             "--object-path", "/org/a11y/bus", "--method", method, *args],
+            check=True, timeout=10, stdout=subprocess.DEVNULL,
+        )
+    Atspi.init()
     with TemporaryFile(mode="w+b") as output:
         app = subprocess.Popen([binary], stdout=output, stderr=subprocess.STDOUT)
+        current_app = app
         try:
             windows = subprocess.check_output(
                 ["xdotool", "search", "--sync", "--onlyvisible", "--all",
@@ -538,7 +603,6 @@ def run_on_display(binary, phase):
             if len(windows) != 1:
                 raise AssertionError(f"expected one application window, got {windows}")
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
-            Atspi.init()
             if phase == "trace-columns":
                 verify_trace_columns(app)
             else:
