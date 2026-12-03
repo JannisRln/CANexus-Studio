@@ -2,13 +2,11 @@
 
 **Status:** Proposed; not an accepted product or implementation baseline. **Date:** 2026-11-08.
 
-This folder contains the original visual design and the target [egui workspace and component catalog](EGUI-WORKSPACE.md). Use the historical Slint and HTML concepts as interaction references. Product requirements live in [../requirements/](../requirements/).
+This folder contains the original visual design and the target [egui workspace and component catalog](EGUI-WORKSPACE.md). Use the HTML concept as an interaction reference. The retired Slint concept remains available in Git history. Product requirements live in [../requirements/](../requirements/).
 
 ## Contents
 
 - [EGUI-WORKSPACE.md](EGUI-WORKSPACE.md) — target native workspace, design tokens, component catalog and showcase acceptance.
-
-- [slint/](slint/README.md) — Native Fluent-based Slint theme foundation with runtime System/Light/Dark switching and reusable components (prototype; not yet compiler-validated).
 
 - [DESIGN-SYSTEM.md](DESIGN-SYSTEM.md) — UX principles, components, patterns, implementation constraints and open decisions.
 - [tokens.json](tokens.json) — machine-readable proposed theme and spacing tokens.

@@ -20,8 +20,8 @@ Download the appropriate artifact from a successful **Virtual desktop app** run 
 ## Build and test from source
 
 ```sh
-cargo run --locked --manifest-path examples/craft-desktop/Cargo.toml --release
-cargo test --locked --manifest-path examples/craft-desktop/Cargo.toml
+cargo run --locked -p canexus-studio --release
+cargo test --locked -p canexus-studio
 ```
 
 To exercise the Linux/X11 app, pass a built or extracted binary to the [native workflow test](packaging/test_x11_workflow.py). It covers virtual capture, filters, layout, and AT-SPI actions.
@@ -50,7 +50,7 @@ The X11 keyboard test needs the system Python with PyGObject and the Atspi typel
 
 Use the repository's Rust 1.100.0 toolchain. Linux needs an X11 or Wayland desktop and a working OpenGL stack. The workflow builds native packages and runs `--smoke` on the packaged app. This mode starts virtual capture, checks Classic and FD frames, stops the session and exits. The normal app starts with capture stopped.
 
-This preview uses the pinned Craft, egui and winit family from DEV-024. The crate remains isolated from the legacy GUI workspace while native Windows interaction, Wayland and accessibility acceptance for the production shell are tracked separately. The preview scope is virtual analysis and RAM-only retention.
+This preview uses the pinned Craft, egui and winit family from DEV-024. The crate is the sole active desktop member of the root workspace and uses the root Cargo.lock. Native Windows interaction, Wayland and accessibility acceptance for the production shell remain tracked separately. The preview scope is virtual analysis and RAM-only retention.
 
 ## Native docking fixture
 

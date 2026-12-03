@@ -23,12 +23,12 @@ jobs:
         run: python scripts/check_project_state.py
       - name: Test project-state dependency graph
         run: python -m unittest discover -s tests -p 'test_project_state_graph.py' -v
+      - name: Verify the egui-only workspace
+        run: python -m unittest discover -s tests -p 'test_workspace_gui.py' -v
       - name: Test Rust pre-commit hook
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -p 'test_git_hooks.py' -v
   rust:
-    env:
-      PBSLINTDOCK_ROOT: ${{ github.workspace }}/third_party/pbSlintDock
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -36,16 +36,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout pinned pbSlintDock (DEV-003)
-        uses: actions/checkout@v4
-        with:
-          repository: pbtechlab/pbSlintDock
-          ref: 059418b3704bbe0b4699e89341a4567a37904fc9
-          path: third_party/pbSlintDock
-          persist-credentials: false
       - name: Install native Linux GUI prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dri libegl1 libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev
       - name: Detect Rust workspace
         id: workspace
         shell: bash
@@ -66,10 +59,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         if: steps.workspace.outputs.present == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build
         if: steps.workspace.outputs.present == 'true'
-        run: cargo build --workspace --all-targets
+        run: cargo build --locked --workspace --all-targets
       - name: Test
         if: steps.workspace.outputs.present == 'true'
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets

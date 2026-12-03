@@ -497,6 +497,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-cli"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
+]
+
+[[package]]
 name = "canexus-core"
 version = "0.1.0"
 
