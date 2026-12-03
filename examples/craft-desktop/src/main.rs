@@ -165,6 +165,20 @@ fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPrese
     trace.selected_preset = preset.name.clone();
 }
 
+fn apply_saved_trace_preferences(
+    primary: &mut Trace,
+    comparison: &mut Trace,
+    primary_preferences: Option<trace_controls::TracePreferences>,
+    comparison_preferences: Option<trace_controls::TracePreferences>,
+) {
+    if let Some(preferences) = primary_preferences {
+        primary.controls.restore_preferences(preferences);
+    }
+    if let Some(preferences) = comparison_preferences {
+        comparison.controls.restore_preferences(preferences);
+    }
+}
+
 fn delete_selected_preset(
     presets: &mut Vec<workspace_layout::ColumnPreset>,
     selected: &mut String,
@@ -954,30 +968,43 @@ impl App {
         } else {
             workspace_layout::default_path()
         };
-        let (layout, trace_columns, comparison_columns, column_presets, layout_message) =
-            match layout_path.as_deref().map(workspace_layout::load) {
-                Some(Ok(Some(saved))) => (
-                    saved.layout,
-                    saved.trace_columns,
-                    saved.comparison_columns,
-                    saved.column_presets,
-                    None,
-                ),
-                Some(Err(error)) => (
-                    default_layout(),
-                    workspace_layout::TraceColumns::default(),
-                    workspace_layout::TraceColumns::default(),
-                    Vec::new(),
-                    Some(format!("Unable to load saved layout: {error}")),
-                ),
-                _ => (
-                    default_layout(),
-                    workspace_layout::TraceColumns::default(),
-                    workspace_layout::TraceColumns::default(),
-                    Vec::new(),
-                    None,
-                ),
-            };
+        let (
+            layout,
+            trace_columns,
+            comparison_columns,
+            column_presets,
+            trace_preferences,
+            comparison_preferences,
+            layout_message,
+        ) = match layout_path.as_deref().map(workspace_layout::load) {
+            Some(Ok(Some(saved))) => (
+                saved.layout,
+                saved.trace_columns,
+                saved.comparison_columns,
+                saved.column_presets,
+                saved.trace_preferences,
+                saved.comparison_preferences,
+                None,
+            ),
+            Some(Err(error)) => (
+                default_layout(),
+                workspace_layout::TraceColumns::default(),
+                workspace_layout::TraceColumns::default(),
+                Vec::new(),
+                None,
+                None,
+                Some(format!("Unable to load saved layout: {error}")),
+            ),
+            _ => (
+                default_layout(),
+                workspace_layout::TraceColumns::default(),
+                workspace_layout::TraceColumns::default(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
+        };
         let mut app = Self {
             layout,
             layout_path,
@@ -1011,6 +1038,12 @@ impl App {
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
         };
+        apply_saved_trace_preferences(
+            &mut app.trace,
+            &mut app.comparison_trace,
+            trace_preferences,
+            comparison_preferences,
+        );
         if smoke || preview_mode.is_some() {
             app.start();
         }
@@ -1102,8 +1135,8 @@ impl App {
                         &self.trace.columns,
                         &self.comparison_trace.columns,
                         &self.column_presets,
-                        &self.trace.controls.preferences(),
-                        &self.comparison_trace.controls.preferences(),
+                        Some(&self.trace.controls.preferences()),
+                        Some(&self.comparison_trace.controls.preferences()),
                     ) {
                         Ok(()) => "Layout saved".into(),
                         Err(error) => format!("Unable to save layout: {error}"),
@@ -1118,12 +1151,12 @@ impl App {
                         self.trace.columns = saved.trace_columns;
                         self.comparison_trace.columns = saved.comparison_columns;
                         self.column_presets = saved.column_presets;
-                        self.trace
-                            .controls
-                            .restore_preferences(saved.trace_preferences);
-                        self.comparison_trace
-                            .controls
-                            .restore_preferences(saved.comparison_preferences);
+                        apply_saved_trace_preferences(
+                            &mut self.trace,
+                            &mut self.comparison_trace,
+                            saved.trace_preferences,
+                            saved.comparison_preferences,
+                        );
                         self.trace.selected_preset.clear();
                         self.comparison_trace.selected_preset.clear();
                         self.preset_message = None;
@@ -1541,6 +1574,38 @@ mod tests {
             command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
         );
         assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn saved_trace_preferences_apply_on_startup_and_absent_legacy_keys_preserve_live_state() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace::default();
+        let mut primary_preferences = trace_controls::TracePreferences::default();
+        primary_preferences.chronological.id = "123".into();
+        primary_preferences.chronological.sort = Column::Id;
+        let mut comparison_preferences = trace_controls::TracePreferences::default();
+        comparison_preferences.fixed.data = "12 AB".into();
+        comparison_preferences.fixed.sort = Column::Data;
+
+        apply_saved_trace_preferences(
+            &mut primary,
+            &mut comparison,
+            Some(primary_preferences),
+            Some(comparison_preferences),
+        );
+        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
+        assert_eq!(
+            primary.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        assert_eq!(comparison.controls.get(TraceMode::Fixed).data, "12 AB");
+        assert_eq!(comparison.controls.get(TraceMode::Fixed).sort, Column::Data);
+
+        primary.controls.get_mut(TraceMode::Fixed).id = "456".into();
+        primary.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, None);
+        assert_eq!(primary.controls.get(TraceMode::Fixed).id, "456");
+        assert_eq!(primary.controls.get(TraceMode::Fixed).sort, Column::Count);
     }
 
     #[test]

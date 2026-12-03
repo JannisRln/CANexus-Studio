@@ -224,8 +224,8 @@ pub(crate) struct SavedWorkspace {
     pub(crate) trace_columns: TraceColumns,
     pub(crate) comparison_columns: TraceColumns,
     pub(crate) column_presets: Vec<ColumnPreset>,
-    pub(crate) trace_preferences: TracePreferences,
-    pub(crate) comparison_preferences: TracePreferences,
+    pub(crate) trace_preferences: Option<TracePreferences>,
+    pub(crate) comparison_preferences: Option<TracePreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -241,10 +241,10 @@ struct SavedLayout {
     comparison_columns: TraceColumns,
     #[serde(default)]
     column_presets: Vec<ColumnPreset>,
-    #[serde(default)]
-    trace_preferences: TracePreferences,
-    #[serde(default)]
-    comparison_preferences: TracePreferences,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trace_preferences: Option<TracePreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison_preferences: Option<TracePreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -427,8 +427,12 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     saved.trace_columns.validate()?;
     saved.comparison_columns.validate()?;
     validate_presets(&saved.column_presets)?;
-    validate_preferences(&saved.trace_preferences)?;
-    validate_preferences(&saved.comparison_preferences)?;
+    if let Some(preferences) = &saved.trace_preferences {
+        validate_preferences(preferences)?;
+    }
+    if let Some(preferences) = &saved.comparison_preferences {
+        validate_preferences(preferences)?;
+    }
     if saved.version != VERSION {
         return Err(invalid(format!(
             "Unsupported workspace layout version {}",
@@ -464,8 +468,8 @@ fn save(
         trace_columns,
         comparison_columns,
         column_presets,
-        &TracePreferences::default(),
-        &TracePreferences::default(),
+        None,
+        None,
     )
 }
 
@@ -475,15 +479,19 @@ pub(crate) fn save_with_trace_preferences(
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
     column_presets: &[ColumnPreset],
-    trace_preferences: &TracePreferences,
-    comparison_preferences: &TracePreferences,
+    trace_preferences: Option<&TracePreferences>,
+    comparison_preferences: Option<&TracePreferences>,
 ) -> io::Result<()> {
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
     validate_presets(column_presets)?;
-    validate_preferences(trace_preferences)?;
-    validate_preferences(comparison_preferences)?;
+    if let Some(preferences) = trace_preferences {
+        validate_preferences(preferences)?;
+    }
+    if let Some(preferences) = comparison_preferences {
+        validate_preferences(preferences)?;
+    }
     if !layout.floating.is_empty() {
         return Err(invalid("Dock floating panes before saving the workspace"));
     }
@@ -497,8 +505,8 @@ pub(crate) fn save_with_trace_preferences(
         trace_columns: trace_columns.clone(),
         comparison_columns: comparison_columns.clone(),
         column_presets: column_presets.to_vec(),
-        trace_preferences: trace_preferences.clone(),
-        comparison_preferences: comparison_preferences.clone(),
+        trace_preferences: trace_preferences.cloned(),
+        comparison_preferences: comparison_preferences.cloned(),
     };
     let directory = path
         .parent()
@@ -575,6 +583,9 @@ mod tests {
 
         let split = crate::default_layout();
         save_layout(&path, &split).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("\"trace_preferences\""));
+        assert!(!contents.contains("\"comparison_preferences\""));
         assert_eq!(loaded_layout(&path).unwrap(), Some(split));
 
         let mut trace_columns = TraceColumns {
@@ -658,8 +669,8 @@ mod tests {
         assert_eq!(saved.trace_columns, TraceColumns::default());
         assert_eq!(saved.comparison_columns, TraceColumns::default());
         assert!(saved.column_presets.is_empty());
-        assert_eq!(saved.trace_preferences, TracePreferences::default());
-        assert_eq!(saved.comparison_preferences, TracePreferences::default());
+        assert_eq!(saved.trace_preferences, None);
+        assert_eq!(saved.comparison_preferences, None);
     }
 
     #[test]
@@ -681,13 +692,16 @@ mod tests {
             &TraceColumns::default(),
             &TraceColumns::default(),
             &[],
-            &primary,
-            &comparison,
+            Some(&primary),
+            Some(&comparison),
         )
         .unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"trace_preferences\""));
+        assert!(contents.contains("\"comparison_preferences\""));
         let saved = load(&path).unwrap().unwrap();
-        assert_eq!(saved.trace_preferences, primary);
-        assert_eq!(saved.comparison_preferences, comparison);
+        assert_eq!(saved.trace_preferences, Some(primary));
+        assert_eq!(saved.comparison_preferences, Some(comparison));
     }
 
     #[test]
@@ -697,7 +711,7 @@ mod tests {
         save_layout(&path, &default_layout()).unwrap();
         let before = fs::read(&path).unwrap();
         let mut preferences = TracePreferences::default();
-        preferences.fixed.data = "x".repeat(257);
+        preferences.fixed.data = "x".repeat(513);
         assert_eq!(
             save_with_trace_preferences(
                 &path,
@@ -705,8 +719,8 @@ mod tests {
                 &TraceColumns::default(),
                 &TraceColumns::default(),
                 &[],
-                &preferences,
-                &TracePreferences::default(),
+                Some(&preferences),
+                Some(&TracePreferences::default()),
             )
             .unwrap_err()
             .kind(),

@@ -162,7 +162,9 @@ impl ModePreferences {
         // allow 64 byte pairs. Caps are byte based to bound serialized input as well.
         const NUMBER_EXPRESSION_MAX: usize = 64 * 20 + 63 + 1;
         const ID_EXPRESSION_MAX: usize = 64 * 10 + 63 + 1;
-        const DATA_EXPRESSION_MAX: usize = 256;
+        // A 64-byte value plus 64-byte mask may each use spaced pairs (191 bytes),
+        // separated by `/`, with room for a prefix and moderate extra whitespace.
+        const DATA_EXPRESSION_MAX: usize = 512;
         for value in [
             &self.sequence,
             &self.time_ms,
@@ -921,6 +923,18 @@ mod tests {
         restored.restore_preferences(controls.preferences());
         assert!(!restored.get(TraceMode::Chronological).follow);
         assert!(!restored.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn full_length_spaced_payload_mask_is_within_the_saved_expression_bound() {
+        let value = vec!["12"; 64].join(" ");
+        let mask = vec!["F0"; 64].join(" ");
+        let expression = format!("!{value}/{mask}");
+        assert!(parse_data(&expression).is_some());
+
+        let mut preferences = TracePreferences::default();
+        preferences.chronological.data = expression;
+        assert!(preferences.chronological.validate().is_ok());
     }
 
     #[test]
