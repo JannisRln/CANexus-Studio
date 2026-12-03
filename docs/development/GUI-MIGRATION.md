@@ -1,8 +1,10 @@
 # GUI migration execution and verification
 
-**Status:** PRs #47–#53, #55–#69, #71 and #72 are merged. PRs #54 and #70 are open and ready for review. DEV-024 remains In Progress; full product cutover remains open. Latest fully verified `main` is `60d686a`, with passing exact-main workspace [47104977147](https://github.com/JannisRln/CANexus-Studio/actions/runs/47104977147) and desktop [47104977231](https://github.com/JannisRln/CANexus-Studio/actions/runs/47104977231). See the [Dec. 3 integration checkpoint](STATUS.md#verified-main-integration--2026-12-03-main-60d686a) for merged work, exact checks and next steps.
+**Status:** PRs #54, #70 and #74 are merged. PR #74 adds hosted native Windows command-palette keyboard verification, with all six exact-head checks passing. DEV-024 remains In Progress; DEV-025 production cutover remains Planned. Latest fully verified historical checkpoint remains `60d686a`. See the [current integration record](STATUS.md#current-integration--2026-12-03-pr-74) for exact commits, CI and pending post-merge verification. Earlier PR-open statements below are historical.
 
 [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) records the direction. [Craft ecosystem assessment](CRAFT-ECOSYSTEM.md) records inspected sources, licensing and adoption gates. The [workspace design](../design/EGUI-WORKSPACE.md) defines the interaction and component showcase. The [backlog](BACKLOG.md) tracks implementation. The [implementation roles](IMPLEMENTATION-ROLES.md) define ownership and handoffs.
+
+PR #74's [exact Windows desktop job](https://github.com/JannisRln/CANexus-Studio/actions/runs/47114499615/job/144281735681) verifies Ctrl+K editor focus, Escape toolbar focus restoration and Enter restoring Inspector via Reset workspace panels. This is hosted UIA automation, not human screen-reader or production-cutover acceptance.
 
 ## Scope and current evidence
 
