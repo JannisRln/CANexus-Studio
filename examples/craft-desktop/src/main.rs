@@ -1096,12 +1096,14 @@ impl App {
             CommandId::SaveLayout => {
                 let path = self.layout_path.as_deref().expect("availability checked");
                 self.layout_message = Some(
-                    match workspace_layout::save(
+                    match workspace_layout::save_with_trace_preferences(
                         path,
                         &self.layout,
                         &self.trace.columns,
                         &self.comparison_trace.columns,
                         &self.column_presets,
+                        &self.trace.controls.preferences(),
+                        &self.comparison_trace.controls.preferences(),
                     ) {
                         Ok(()) => "Layout saved".into(),
                         Err(error) => format!("Unable to save layout: {error}"),
@@ -1116,6 +1118,12 @@ impl App {
                         self.trace.columns = saved.trace_columns;
                         self.comparison_trace.columns = saved.comparison_columns;
                         self.column_presets = saved.column_presets;
+                        self.trace
+                            .controls
+                            .restore_preferences(saved.trace_preferences);
+                        self.comparison_trace
+                            .controls
+                            .restore_preferences(saved.comparison_preferences);
                         self.trace.selected_preset.clear();
                         self.comparison_trace.selected_preset.clear();
                         self.preset_message = None;

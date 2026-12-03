@@ -24,7 +24,79 @@ pub(crate) struct TraceControls {
     fixed: ModeControls,
 }
 
+/// A bounded, personal snapshot of view controls. Follow and selection are live view state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TracePreferences {
+    pub(crate) chronological: ModePreferences,
+    pub(crate) fixed: ModePreferences,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ModePreferences {
+    pub(crate) sequence: String,
+    pub(crate) time_ms: String,
+    pub(crate) channel: String,
+    pub(crate) id: String,
+    pub(crate) format: Option<TraceFormat>,
+    pub(crate) data: String,
+    pub(crate) count: String,
+    pub(crate) cycle_ms: String,
+    pub(crate) sort: Column,
+    pub(crate) descending: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TraceFormat {
+    Classic,
+    Fd,
+}
+
+impl Default for ModePreferences {
+    fn default() -> Self {
+        Self {
+            sequence: String::new(),
+            time_ms: String::new(),
+            channel: String::new(),
+            id: String::new(),
+            format: None,
+            data: String::new(),
+            count: String::new(),
+            cycle_ms: String::new(),
+            sort: Column::Sequence,
+            descending: false,
+        }
+    }
+}
+
+impl Default for TracePreferences {
+    fn default() -> Self {
+        Self {
+            chronological: ModePreferences::default(),
+            fixed: ModePreferences::default(),
+        }
+    }
+}
+
 impl TraceControls {
+    pub(crate) fn preferences(&self) -> TracePreferences {
+        TracePreferences {
+            chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
+            fixed: ModePreferences::from(self.get(TraceMode::Fixed)),
+        }
+    }
+
+    pub(crate) fn restore_preferences(&mut self, preferences: TracePreferences) {
+        preferences
+            .chronological
+            .restore_into(self.get_mut(TraceMode::Chronological));
+        preferences
+            .fixed
+            .restore_into(self.get_mut(TraceMode::Fixed));
+    }
+
     pub(crate) fn get(&self, mode: TraceMode) -> &ModeControls {
         match mode {
             TraceMode::Chronological => &self.chronological,
@@ -37,6 +109,78 @@ impl TraceControls {
             TraceMode::Chronological => &mut self.chronological,
             TraceMode::Fixed => &mut self.fixed,
         }
+    }
+}
+
+impl From<&ModeControls> for ModePreferences {
+    fn from(controls: &ModeControls) -> Self {
+        Self {
+            sequence: controls.sequence.clone(),
+            time_ms: controls.time_ms.clone(),
+            channel: controls.channel.clone(),
+            id: controls.id.clone(),
+            format: controls.format.map(|format| match format {
+                CanFormat::Classic => TraceFormat::Classic,
+                CanFormat::Fd => TraceFormat::Fd,
+            }),
+            data: controls.data.clone(),
+            count: controls.count.clone(),
+            cycle_ms: controls.cycle_ms.clone(),
+            sort: controls.sort,
+            descending: controls.descending,
+        }
+    }
+}
+
+impl ModePreferences {
+    fn restore_into(self, controls: &mut ModeControls) {
+        let follow = controls.follow;
+        *controls = ModeControls {
+            sequence: self.sequence,
+            time_ms: self.time_ms,
+            channel: self.channel,
+            id: self.id,
+            format: self.format.map(|format| match format {
+                TraceFormat::Classic => CanFormat::Classic,
+                TraceFormat::Fd => CanFormat::Fd,
+            }),
+            data: self.data,
+            count: self.count,
+            cycle_ms: self.cycle_ms,
+            sort: self.sort,
+            descending: self.descending,
+            // Follow is transient and intentionally remains as the user currently set it.
+            follow,
+        };
+    }
+}
+
+impl ModePreferences {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        // Existing expression grammar allows 64 values per numeric list, with u64 decimal
+        // values at most 20 bytes each. ID atoms allow 0x plus eight hex digits. Payloads
+        // allow 64 byte pairs. Caps are byte based to bound serialized input as well.
+        const NUMBER_EXPRESSION_MAX: usize = 64 * 20 + 63 + 1;
+        const ID_EXPRESSION_MAX: usize = 64 * 10 + 63 + 1;
+        const DATA_EXPRESSION_MAX: usize = 256;
+        for value in [
+            &self.sequence,
+            &self.time_ms,
+            &self.channel,
+            &self.count,
+            &self.cycle_ms,
+        ] {
+            if value.len() > NUMBER_EXPRESSION_MAX {
+                return Err("Trace numeric filter is too long");
+            }
+        }
+        if self.id.len() > ID_EXPRESSION_MAX {
+            return Err("Trace ID filter is too long");
+        }
+        if self.data.len() > DATA_EXPRESSION_MAX {
+            return Err("Trace payload filter is too long");
+        }
+        Ok(())
     }
 }
 
@@ -746,6 +890,37 @@ mod tests {
         let chronological = controls.get(TraceMode::Chronological);
         assert_eq!(chronological.id, "123");
         assert!(!chronological.follow);
+    }
+
+    #[test]
+    fn preference_snapshot_keeps_each_mode_and_leaves_follow_untouched() {
+        let mut controls = TraceControls::default();
+        let chronological = controls.get_mut(TraceMode::Chronological);
+        chronological.id = "12G".into();
+        chronological.sort = Column::Id;
+        chronological.descending = true;
+        chronological.follow = false;
+        let fixed = controls.get_mut(TraceMode::Fixed);
+        fixed.data = "=12 A?".into();
+        fixed.sort = Column::Data;
+        fixed.follow = false;
+
+        let saved = controls.preferences();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(saved);
+        assert_eq!(restored.get(TraceMode::Chronological).id, "12G");
+        assert_eq!(restored.get(TraceMode::Chronological).sort, Column::Id);
+        assert!(restored.get(TraceMode::Chronological).descending);
+        assert_eq!(restored.get(TraceMode::Fixed).data, "=12 A?");
+        assert_eq!(restored.get(TraceMode::Fixed).sort, Column::Data);
+        assert!(restored.get(TraceMode::Chronological).follow);
+        assert!(restored.get(TraceMode::Fixed).follow);
+
+        restored.get_mut(TraceMode::Chronological).follow = false;
+        restored.get_mut(TraceMode::Fixed).follow = false;
+        restored.restore_preferences(controls.preferences());
+        assert!(!restored.get(TraceMode::Chronological).follow);
+        assert!(!restored.get(TraceMode::Fixed).follow);
     }
 
     #[test]
