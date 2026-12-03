@@ -40,6 +40,8 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
 $application = $null
+$clipboardStateDirectory = $null
+$originalLocalAppData = $null
 
 function Get-ApplicationWindow {
     param(
@@ -1099,29 +1101,8 @@ function Invoke-TraceClipboardOnlyAcceptance {
 
     # Keep one Trace and its default visible columns so the expected first
     # chronological row is deterministic: sequence 0, CAN ID 123, bytes 12 34.
-    $window = Get-ApplicationWindow -Process $Process
-    $resetColumns = Find-WindowElement -Window $window -Name 'Reset columns' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button)
-    if ($null -eq $resetColumns) {
-        $columns = Find-WindowElement -Window $window -Name 'Columns'
-        if ($null -eq $columns) {
-            throw 'The Trace column controls were not available to establish the clipboard fixture layout.'
-        }
-        Invoke-OwnedWindowElement -Process $Process -Element $columns -Name 'Columns'
-        $resetColumns = Wait-ForApplicationElement -Process $Process -Name 'Reset columns' `
-            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
-    }
-    Invoke-OwnedWindowElement -Process $Process -Element $resetColumns -Name 'Reset columns'
-
-    $window = Get-ApplicationWindow -Process $Process
-    $chronological = Wait-ForWindowElement -Window $window -Name 'Chronological' `
-        -TimeoutSeconds $TimeoutSeconds
-    Invoke-OwnedWindowElement -Process $Process -Element $chronological -Name 'Chronological'
-    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
-        -Name 'Cycle (ms)' -Absent -TimeoutSeconds $TimeoutSeconds)
-    $clearFilters = Wait-ForApplicationElement -Process $Process -Name 'Clear filters' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
-    Invoke-OwnedWindowElement -Process $Process -Element $clearFilters -Name 'Clear filters'
+    # This phase launches with a private empty LOCALAPPDATA root, so startup
+    # defaults are deterministic without invoking presentation controls.
 
     $start = Wait-ForApplicationElement -Process $Process -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
@@ -1167,7 +1148,22 @@ function Invoke-TraceClipboardOnlyAcceptance {
 }
 
 try {
-    $application = Start-Process -FilePath $fullExecutablePath -PassThru
+    if ($ClipboardOnly) {
+        $clipboardStateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
+            ('canexus-clipboard-' + [Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $clipboardStateDirectory)
+        $originalLocalAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $clipboardStateDirectory
+            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        }
+        finally {
+            $env:LOCALAPPDATA = $originalLocalAppData
+        }
+    }
+    else {
+        $application = Start-Process -FilePath $fullExecutablePath -PassThru
+    }
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
     if ($Showcase) {
@@ -1277,5 +1273,8 @@ finally {
             [void] $application.WaitForExit(5000)
         }
         $application.Dispose()
+    }
+    if ($null -ne $clipboardStateDirectory -and (Test-Path -LiteralPath $clipboardStateDirectory)) {
+        Remove-Item -LiteralPath $clipboardStateDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
