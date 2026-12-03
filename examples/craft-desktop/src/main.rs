@@ -338,25 +338,6 @@ impl Panels<'_> {
                 });
             }
         });
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                        if matches!(column, Column::Count | Column::Cycle)
-                            && mode != TraceMode::Fixed
-                        {
-                            continue;
-                        }
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(trace.columns.width_mut(column))
-                                .range(40.0..=500.0)
-                                .suffix(" px"),
-                        );
-                    }
-                });
-            }
-        });
         if *panel == Panel::ComparisonTrace {
             columns
                 .header_response
