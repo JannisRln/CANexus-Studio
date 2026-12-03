@@ -237,8 +237,13 @@ def click_at_screen_position(name, role, mouse_button=1):
                 return rect.x + rect.width // 2, rect.y + rect.height // 2
 
     x, y = poll(position, f"no screen position for {name!r}")
+    # --sync waits for a motion event, which never arrives when the pointer
+    # already occupies this position (e.g. consecutive filter expressions).
+    # X11 requests on this connection are ordered; click after a short settle.
+    print(f"Click {name!r} ({role}) at {x},{y}, button {mouse_button}", flush=True)
     subprocess.run(
-        ["xdotool", "mousemove", "--sync", str(x), str(y), "click", str(mouse_button)],
+        ["xdotool", "mousemove", str(x), str(y), "sleep", "0.1",
+         "click", str(mouse_button)],
         check=True, timeout=5,
     )
 
@@ -266,6 +271,7 @@ def wait_for_clipboard(check, description, timeout=5):
 
 
 def enter_at_screen_position(label, value):
+    print(f"Enter {value!r} in {label!r}", flush=True)
     click_at_screen_position(label, "entry")
     subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], check=True, timeout=5)
     subprocess.run(["xdotool", "type", value], check=True, timeout=5)
