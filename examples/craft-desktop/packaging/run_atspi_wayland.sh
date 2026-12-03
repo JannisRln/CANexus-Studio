@@ -104,7 +104,8 @@ dbus-run-session -- bash -euo pipefail -c '
 
   "$app" >"$app_log" 2>&1 &
   app_pid=$!
-  timeout --signal=TERM --kill-after=5 60 python3 "$checker"
+  timeout --signal=TERM --kill-after=5 60 python3 "$checker" \
+    --app-pid "$app_pid" --app-path "$app"
   stop_process "$app_pid"
   app_pid=
   echo "Wayland AT-SPI workflow passed"

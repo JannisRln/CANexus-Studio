@@ -133,123 +133,136 @@ impl App {
         let mut evidence = SmokeEvidence::default();
         let context = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
-            let toolbar = ui.horizontal_wrapped(|ui| {
-                ui.heading("CANexus Studio · Component showcase");
-                ui.separator();
-                ui.label("Theme");
-                ui.selectable_value(&mut self.theme, egui::ThemePreference::System, "System");
-                ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, "Light");
-                ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dark");
-            });
-            evidence.controls = ui.is_rect_visible(toolbar.response.rect);
-            context.set_theme(self.theme);
-
-            ui.add_space(8.0);
-            let status = egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Synthetic state");
-                    egui::ComboBox::from_id_salt("showcase-state")
-                        .selected_text(self.state.label())
-                        .show_ui(ui, |ui| {
-                            for state in [
-                                DemoState::Ready,
-                                DemoState::Active,
-                                DemoState::Error,
-                                DemoState::Empty,
-                            ] {
-                                ui.selectable_value(&mut self.state, state, state.label());
-                            }
-                        });
-                    ui.colored_label(self.state.color(), self.state.message());
-                });
-            });
-            evidence.controls &= ui.is_rect_visible(status.response.rect);
-
-            ui.add_space(8.0);
-            ui.columns(2, |columns| {
-                let property_editor =
-                    egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
-                        ui.heading("Property editor");
-                        ui.label("Alarm threshold (mV, 0–5000)");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.threshold_draft)
-                                    .id_salt("threshold-millivolts")
-                                    .desired_width(112.0),
-                            );
-                            if ui.button("Apply threshold").clicked() {
-                                match parse_threshold_mv(&self.threshold_draft) {
-                                    Ok(value) => {
-                                        self.applied_threshold_mv = value;
-                                        self.threshold_error = None;
-                                    }
-                                    Err(message) => self.threshold_error = Some(message.into()),
-                                }
-                            }
-                        });
-                        ui.label(format!("Applied: {} mV", self.applied_threshold_mv));
-                        if let Some(error) = &self.threshold_error {
-                            ui.colored_label(DemoState::Error.color(), error);
-                        }
-                    });
-                evidence.threshold_editor =
-                    columns[0].is_rect_visible(property_editor.response.rect);
-
-                let table = egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
-                    ui.heading("Synthetic samples");
-                    egui::Grid::new("showcase-samples")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.strong("Time");
-                            ui.strong("Signal");
-                            ui.strong("Value");
-                            ui.end_row();
-                            if self.state == DemoState::Empty {
-                                ui.label("—");
-                                ui.label("No matching samples");
-                                ui.label("—");
-                                ui.end_row();
-                            } else {
-                                for (index, sample) in SAMPLES.iter().enumerate() {
-                                    let response = ui.selectable_label(
-                                        self.selected_sample == Some(index),
-                                        sample.time,
-                                    );
-                                    if response.clicked() {
-                                        self.selected_sample = Some(index);
-                                    }
-                                    ui.label(sample.signal);
-                                    ui.monospace(format!("{} mV", sample.value_mv));
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                });
-                evidence.sample_table = columns[0].is_rect_visible(table.response.rect);
-
-                let inspector =
-                    egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
-                        ui.heading("Inspector");
-                        if self.state == DemoState::Empty {
-                            ui.label("No sample is available in the empty state.");
-                        } else if let Some(sample) =
-                            self.selected_sample.and_then(|index| SAMPLES.get(index))
-                        {
-                            ui.label("Selected synthetic sample");
-                            ui.monospace(format!("Time: {}", sample.time));
-                            ui.label(format!("Signal: {}", sample.signal));
-                            ui.monospace(format!("Value: {} mV", sample.value_mv));
-                        } else {
-                            ui.label("Select a sample row to inspect its value.");
-                        }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let toolbar = ui.horizontal_wrapped(|ui| {
+                        ui.heading("CANexus Studio · Component showcase");
                         ui.separator();
-                        ui.label(format!(
-                            "Applied threshold: {} mV",
-                            self.applied_threshold_mv
-                        ));
+                        ui.label("Theme");
+                        ui.selectable_value(
+                            &mut self.theme,
+                            egui::ThemePreference::System,
+                            "System",
+                        );
+                        ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, "Light");
+                        ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dark");
                     });
-                evidence.inspector = columns[1].is_rect_visible(inspector.response.rect);
-            });
+                    evidence.controls = ui.is_rect_visible(toolbar.response.rect);
+                    context.set_theme(self.theme);
+
+                    ui.add_space(8.0);
+                    let status = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let state_label = ui.strong("Synthetic state");
+                            let state_control = egui::ComboBox::from_id_salt("showcase-state")
+                                .selected_text(self.state.label())
+                                .show_ui(ui, |ui| {
+                                    for state in [
+                                        DemoState::Ready,
+                                        DemoState::Active,
+                                        DemoState::Error,
+                                        DemoState::Empty,
+                                    ] {
+                                        ui.selectable_value(&mut self.state, state, state.label());
+                                    }
+                                });
+                            state_control.response.labelled_by(state_label.id);
+                            ui.colored_label(self.state.color(), self.state.message());
+                        });
+                    });
+                    evidence.controls &= ui.is_rect_visible(status.response.rect);
+
+                    ui.add_space(8.0);
+                    ui.columns(2, |columns| {
+                        let property_editor =
+                            egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                                ui.heading("Property editor");
+                                let threshold_label = ui.label("Alarm threshold (mV, 0–5000)");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.threshold_draft)
+                                            .id_salt("threshold-millivolts")
+                                            .desired_width(112.0),
+                                    )
+                                    .labelled_by(threshold_label.id);
+                                    if ui.button("Apply threshold").clicked() {
+                                        match parse_threshold_mv(&self.threshold_draft) {
+                                            Ok(value) => {
+                                                self.applied_threshold_mv = value;
+                                                self.threshold_error = None;
+                                            }
+                                            Err(message) => {
+                                                self.threshold_error = Some(message.into())
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(format!("Applied: {} mV", self.applied_threshold_mv));
+                                if let Some(error) = &self.threshold_error {
+                                    ui.colored_label(DemoState::Error.color(), error);
+                                }
+                            });
+                        evidence.threshold_editor =
+                            columns[0].is_rect_visible(property_editor.response.rect);
+
+                        let table =
+                            egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                                ui.heading("Synthetic samples");
+                                egui::Grid::new("showcase-samples")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Time");
+                                        ui.strong("Signal");
+                                        ui.strong("Value");
+                                        ui.end_row();
+                                        if self.state == DemoState::Empty {
+                                            ui.label("—");
+                                            ui.label("No matching samples");
+                                            ui.label("—");
+                                            ui.end_row();
+                                        } else {
+                                            for (index, sample) in SAMPLES.iter().enumerate() {
+                                                let response = ui.selectable_label(
+                                                    self.selected_sample == Some(index),
+                                                    sample.time,
+                                                );
+                                                if response.clicked() {
+                                                    self.selected_sample = Some(index);
+                                                }
+                                                ui.label(sample.signal);
+                                                ui.monospace(format!("{} mV", sample.value_mv));
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            });
+                        evidence.sample_table = columns[0].is_rect_visible(table.response.rect);
+
+                        let inspector =
+                            egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
+                                ui.heading("Inspector");
+                                if self.state == DemoState::Empty {
+                                    ui.label("No sample is available in the empty state.");
+                                } else if let Some(sample) =
+                                    self.selected_sample.and_then(|index| SAMPLES.get(index))
+                                {
+                                    ui.label("Selected synthetic sample");
+                                    ui.monospace(format!("Time: {}", sample.time));
+                                    ui.label(format!("Signal: {}", sample.signal));
+                                    ui.monospace(format!("Value: {} mV", sample.value_mv));
+                                } else {
+                                    ui.label("Select a sample row to inspect its value.");
+                                }
+                                ui.separator();
+                                ui.label(format!(
+                                    "Applied threshold: {} mV",
+                                    self.applied_threshold_mv
+                                ));
+                            });
+                        evidence.inspector = columns[1].is_rect_visible(inspector.response.rect);
+                    });
+                });
         });
         evidence
     }
@@ -286,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_smoke_timed_out = smoke.then(|| Rc::clone(&smoke_timed_out));
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 760.0])
+            .with_inner_size([1120.0, 660.0])
             .with_min_inner_size([760.0, 560.0]),
         ..Default::default()
     };
