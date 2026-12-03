@@ -4,9 +4,9 @@
 //! and Trace history per source. It measures from a monotonic marker sampled
 //! before each event is constructed through shared-batch publication,
 //! receiver dequeue, and Trace append. It does not measure physical adapter
-//! timing, GUI presentation, or recording latency. Latency uses a fixed 1-us
-//! histogram through 1 ms and a bounded overflow bucket, so measurement memory
-//! does not grow with duration.
+//! timing, GUI presentation, or recording latency. Latency uses a fixed-size
+//! histogram with 1-us bins through 1 ms, then 10-us bins through 10 ms and a
+//! bounded overflow bucket, so measurement memory does not grow with duration.
 
 use std::{
     env,
@@ -39,8 +39,15 @@ const HISTORY_BATCHES_PER_SOURCE: usize = 256;
 const TRACE_PAGE_ROWS: usize = 64;
 const FLUSH_AFTER: Duration = Duration::from_millis(1);
 const STOP_GRACE: Duration = Duration::from_millis(500);
-const HISTOGRAM_BUCKETS: usize = 1_001;
+const FINE_HISTOGRAM_BUCKETS: usize = 1_000;
+const COARSE_HISTOGRAM_BUCKETS: usize = 900;
+const HISTOGRAM_BUCKETS: usize = FINE_HISTOGRAM_BUCKETS + COARSE_HISTOGRAM_BUCKETS + 1;
 const HISTOGRAM_OVERFLOW_BUCKET: usize = HISTOGRAM_BUCKETS - 1;
+const FINE_HISTOGRAM_WIDTH_NS: u64 = 1_000;
+const COARSE_HISTOGRAM_WIDTH_NS: u64 = 10_000;
+const FINE_HISTOGRAM_LIMIT_NS: u64 = 1_000_000;
+const HISTOGRAM_OVERFLOW_THRESHOLD_NS: u64 =
+    FINE_HISTOGRAM_LIMIT_NS + COARSE_HISTOGRAM_BUCKETS as u64 * COARSE_HISTOGRAM_WIDTH_NS;
 const MAX_CATCH_UP_STREAK: u64 = 4;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -136,6 +143,12 @@ struct LatencyHistogram {
     buckets: [u64; HISTOGRAM_BUCKETS],
     samples: u64,
     overflows: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PercentileEstimate {
+    UpperBound(u64),
+    AtLeast(u64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -511,10 +524,17 @@ fn wait_until(deadline: Instant) {
 
 impl LatencyHistogram {
     fn record(&mut self, latency_ns: u64) {
-        let microseconds = latency_ns / 1_000;
-        let bucket = usize::try_from(microseconds)
-            .unwrap_or(usize::MAX)
-            .min(HISTOGRAM_OVERFLOW_BUCKET);
+        let bucket = if latency_ns < FINE_HISTOGRAM_LIMIT_NS {
+            usize::try_from(latency_ns / FINE_HISTOGRAM_WIDTH_NS).unwrap_or(usize::MAX)
+        } else if latency_ns < HISTOGRAM_OVERFLOW_THRESHOLD_NS {
+            FINE_HISTOGRAM_BUCKETS
+                + usize::try_from(
+                    (latency_ns - FINE_HISTOGRAM_LIMIT_NS) / COARSE_HISTOGRAM_WIDTH_NS,
+                )
+                .unwrap_or(usize::MAX)
+        } else {
+            HISTOGRAM_OVERFLOW_BUCKET
+        };
         self.buckets[bucket] += 1;
         self.samples += 1;
         if bucket == HISTOGRAM_OVERFLOW_BUCKET {
@@ -530,7 +550,7 @@ impl LatencyHistogram {
         self.overflows += other.overflows;
     }
 
-    fn percentile_upper_ns(self, percentile: u64) -> Option<u64> {
+    fn percentile_estimate(self, percentile: u64) -> Option<PercentileEstimate> {
         if self.samples == 0 {
             return None;
         }
@@ -540,9 +560,15 @@ impl LatencyHistogram {
             seen = seen.saturating_add(*count);
             if seen >= rank {
                 return Some(if bucket == HISTOGRAM_OVERFLOW_BUCKET {
-                    1_000_000
+                    PercentileEstimate::AtLeast(HISTOGRAM_OVERFLOW_THRESHOLD_NS)
+                } else if bucket < FINE_HISTOGRAM_BUCKETS {
+                    PercentileEstimate::UpperBound((bucket as u64 + 1) * FINE_HISTOGRAM_WIDTH_NS)
                 } else {
-                    (bucket as u64 + 1) * 1_000
+                    let coarse_bucket = bucket - FINE_HISTOGRAM_BUCKETS;
+                    PercentileEstimate::UpperBound(
+                        FINE_HISTOGRAM_LIMIT_NS
+                            + (coarse_bucket as u64 + 1) * COARSE_HISTOGRAM_WIDTH_NS,
+                    )
                 });
             }
         }
@@ -832,15 +858,19 @@ fn report(
     println!("trace_history_max_bytes_per_source={HISTORY_BYTES_PER_SOURCE}");
     println!("shared_batch_budget_bytes={budget_bytes}");
     println!("latency_samples={}", histogram.samples);
-    println!("latency_histogram_resolution_us=1");
-    println!("latency_histogram_overflow_threshold_us=1000");
+    println!("latency_histogram_fine_resolution_ns={FINE_HISTOGRAM_WIDTH_NS}");
+    println!("latency_histogram_fine_limit_ns={FINE_HISTOGRAM_LIMIT_NS}");
+    println!("latency_histogram_coarse_resolution_ns={COARSE_HISTOGRAM_WIDTH_NS}");
+    println!("latency_histogram_overflow_threshold_ns={HISTOGRAM_OVERFLOW_THRESHOLD_NS}");
     println!("latency_histogram_overflows={}", histogram.overflows);
     for percentile in [50, 95, 99] {
-        match histogram.percentile_upper_ns(percentile) {
-            Some(upper_ns) if upper_ns == 1_000_000 => {
-                println!("trace_latency_p{percentile}_at_least_ns={upper_ns}")
+        match histogram.percentile_estimate(percentile) {
+            Some(PercentileEstimate::UpperBound(upper_ns)) => {
+                println!("trace_latency_p{percentile}_upper_bound_ns={upper_ns}")
             }
-            Some(upper_ns) => println!("trace_latency_p{percentile}_upper_bound_ns={upper_ns}"),
+            Some(PercentileEstimate::AtLeast(lower_ns)) => {
+                println!("trace_latency_p{percentile}_at_least_ns={lower_ns}")
+            }
             None => println!("trace_latency_p{percentile}_upper_bound_ns=unavailable"),
         }
     }
@@ -1021,17 +1051,48 @@ mod tests {
     }
 
     #[test]
-    fn latency_histogram_has_one_microsecond_buckets_and_bounded_overflow() {
+    fn latency_histogram_preserves_fine_bins_and_extends_to_ten_milliseconds() {
         let mut histogram = LatencyHistogram::default();
-        histogram.record(0);
-        histogram.record(999);
-        histogram.record(1_000);
-        histogram.record(1_999);
+        histogram.record(999_000);
         histogram.record(1_000_000);
+        assert_eq!(histogram.buckets[999], 1);
+        assert_eq!(histogram.buckets[FINE_HISTOGRAM_BUCKETS], 1);
 
+        let mut coarse = LatencyHistogram::default();
+        coarse.record(5_000_000);
+        coarse.record(HISTOGRAM_OVERFLOW_THRESHOLD_NS - 1);
+        assert_eq!(coarse.buckets[FINE_HISTOGRAM_BUCKETS + 400], 1);
+        assert_eq!(coarse.buckets[HISTOGRAM_OVERFLOW_BUCKET - 1], 1);
+
+        let mut overflow = LatencyHistogram::default();
+        overflow.record(HISTOGRAM_OVERFLOW_THRESHOLD_NS);
+        assert_eq!(overflow.overflows, 1);
+        assert_eq!(overflow.buckets[HISTOGRAM_OVERFLOW_BUCKET], 1);
+
+        histogram.merge(coarse);
+        histogram.merge(overflow);
         assert_eq!(histogram.samples, 5);
         assert_eq!(histogram.overflows, 1);
-        assert_eq!(histogram.percentile_upper_ns(50), Some(2_000));
-        assert_eq!(histogram.percentile_upper_ns(99), Some(1_000_000));
+        assert_eq!(
+            histogram.percentile_estimate(20),
+            Some(PercentileEstimate::UpperBound(1_000_000))
+        );
+        assert_eq!(
+            histogram.percentile_estimate(40),
+            Some(PercentileEstimate::UpperBound(1_010_000))
+        );
+        assert_eq!(
+            histogram.percentile_estimate(60),
+            Some(PercentileEstimate::UpperBound(5_010_000))
+        );
+        assert_eq!(
+            histogram.percentile_estimate(80),
+            Some(PercentileEstimate::UpperBound(10_000_000))
+        );
+        assert_eq!(
+            histogram.percentile_estimate(100),
+            Some(PercentileEstimate::AtLeast(HISTOGRAM_OVERFLOW_THRESHOLD_NS))
+        );
+        assert_eq!(LatencyHistogram::default().percentile_estimate(99), None);
     }
 }
