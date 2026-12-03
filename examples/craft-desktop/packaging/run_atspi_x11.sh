@@ -50,7 +50,7 @@ dbus-run-session -- bash -euo pipefail -c '
 
   "$app" >"$app_log" 2>&1 &
   app_pid=$!
-  python3 "$checker"
+  python3 "$checker" --app-pid "$app_pid" --app-path "$app"
   kill "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   app_pid=
