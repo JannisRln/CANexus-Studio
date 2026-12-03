@@ -1,8 +1,87 @@
 """Exercise the CANexus Studio accessibility tree through AT-SPI."""
 
+import argparse
+import os
+from functools import partial
 from time import monotonic, sleep
 
 import pyatspi
+from gi.repository import GLib
+
+
+class AppProcessExited(RuntimeError):
+    """The wrapper-owned CANexus process exited during accessibility testing."""
+
+
+class AppProcessIdentityError(RuntimeError):
+    """The wrapper-provided PID no longer identifies the CANexus executable."""
+
+
+class AppProcess:
+    """Check a wrapper-owned child PID without reaping or confusing PID reuse."""
+
+    def __init__(self, pid, executable):
+        self.pid = pid
+        self.executable = os.path.realpath(executable)
+
+    def ensure_alive(self):
+        stat_path = f"/proc/{self.pid}/stat"
+        executable_path = f"/proc/{self.pid}/exe"
+        try:
+            with open(stat_path, encoding="ascii") as stream:
+                process_stat = stream.read()
+        except FileNotFoundError as error:
+            raise AppProcessExited(f"CANexus process {self.pid} no longer exists") from error
+
+        separator = process_stat.rfind(")")
+        fields = process_stat[separator + 2:].split() if separator >= 0 else []
+        if not fields:
+            raise RuntimeError(f"Cannot read process state for CANexus PID {self.pid}")
+        state = fields[0]
+        if state in {"Z", "X"}:
+            raise AppProcessExited(
+                f"CANexus process {self.pid} exited while checking AT-SPI (state {state})"
+            )
+
+        try:
+            executable = os.path.realpath(executable_path)
+        except FileNotFoundError as error:
+            raise AppProcessExited(f"CANexus process {self.pid} no longer exists") from error
+        if executable != self.executable:
+            raise AppProcessIdentityError(
+                f"Process {self.pid} identifies {executable!r}, expected {self.executable!r}"
+            )
+
+
+def is_transient_stale_application_error(error):
+    """Match only AccessKit AT-SPI's transient stale-application GError."""
+    return (
+        isinstance(error, GLib.Error)
+        and error.domain == "atspi_error"
+        and error.code == 0
+        and error.message == "The application no longer exists"
+    )
+
+
+_RETRY_DEADLINE = object()
+
+
+def query_with_transient_retry(query, deadline, app_process):
+    """Retry fresh registry queries on the exact stale-tree GError only."""
+    while True:
+        app_process.ensure_alive()
+        try:
+            return query()
+        except GLib.Error as error:
+            if not is_transient_stale_application_error(error):
+                raise
+            # The shell owns this unreaped child PID, so it cannot be reused.
+            # A dead or replaced process is a real test failure, not a retry.
+            app_process.ensure_alive()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return _RETRY_DEADLINE
+            sleep(min(0.05, remaining))
 
 
 def flatten(node):
@@ -12,56 +91,59 @@ def flatten(node):
             yield from flatten(child)
 
 
-def observed_nodes(name, limit=20):
+def query_nodes(name, role, app_process):
+    """Walk one fresh registry snapshot and return matches plus diagnostic names."""
     matches = []
     sample = []
     for app in pyatspi.Registry.getDesktop(0):
-        if app is None or app.name != "canexus-studio":
+        if (
+            app is None
+            or app.name != "canexus-studio"
+            or app.get_process_id() != app_process.pid
+        ):
             continue
         for node in flatten(app):
             node_name = node.name or ""
             if not node_name:
                 continue
-            try:
-                role = int(node.getRole())
-                role_name = node.getRoleName()
-            except Exception as error:
-                description = f"{node_name!r} (role unavailable: {error})"
-            else:
-                description = f"{node_name!r} (role {role}: {role_name})"
-            if node_name == name:
-                matches.append(description)
-            if len(sample) < limit:
-                sample.append(description)
-    return matches or sample
+            if len(sample) < 20:
+                sample.append(node_name)
+            if node_name == name and (role is None or node.getRole() == role):
+                matches.append(node)
+    return matches, sample
 
 
-def find(name, role=None, timeout=6, *, absent=False):
+def find(name, role=None, timeout=6, *, absent=False, app_process):
     deadline = monotonic() + timeout
+    last_sample = []
+    transient_timeout = False
     while monotonic() < deadline:
-        matches = [
-            node
-            for app in pyatspi.Registry.getDesktop(0)
-            if app is not None and app.name == "canexus-studio"
-            for node in flatten(app)
-            if node.name == name and (role is None or node.getRole() == role)
-        ]
+        result = query_with_transient_retry(
+            lambda: query_nodes(name, role, app_process), deadline, app_process
+        )
+        if result is _RETRY_DEADLINE:
+            transient_timeout = True
+            break
+        matches, last_sample = result
         if absent and not matches:
             return
         if not absent and matches:
             return matches[0]
         sleep(0.05)
     expected = "disappear" if absent else "appear"
-    observed = observed_nodes(name)
-    details = "; ".join(observed) if observed else "no named nodes found in the application"
+    app_process.ensure_alive()
+    if transient_timeout:
+        details = "the accessible application tree kept being replaced during traversal"
+    else:
+        details = "; ".join(last_sample) if last_sample else "no named nodes found in the application"
     expected_role = f" with role {int(role)}" if role is not None else ""
     raise AssertionError(
         f"AT-SPI element {name!r}{expected_role} did not {expected}; observed: {details}"
     )
 
 
-def click(name, role=None):
-    actions = find(name, role).queryAction()
+def click(name, role=None, *, app_process):
+    actions = find(name, role, app_process=app_process).queryAction()
     for index in range(actions.nActions):
         if actions.getName(index) == "click":
             if actions.doAction(index):
@@ -71,21 +153,29 @@ def click(name, role=None):
 
 
 def main():
-    find("CAN ID", pyatspi.ROLE_ENTRY)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app-pid", type=int, required=True)
+    parser.add_argument("--app-path", required=True)
+    args = parser.parse_args()
+    app_process = AppProcess(args.app_pid, os.path.realpath(args.app_path))
+    find_app = partial(find, app_process=app_process)
+    click_app = partial(click, app_process=app_process)
+
+    find_app("CAN ID", pyatspi.ROLE_ENTRY)
     for theme in ("System theme", "Dark theme", "Light theme"):
-        find(theme, pyatspi.ROLE_TOGGLE_BUTTON)
-    click("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
-    click("Start", pyatspi.ROLE_PUSH_BUTTON)
-    find("Capturing", pyatspi.ROLE_LABEL)
-    click("1")
-    find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
-    click("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
-    find("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
-    find("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
-    click("Chronological", pyatspi.ROLE_TOGGLE_BUTTON)
-    find("Cycle (ms)", absent=True)
-    click("Stop", pyatspi.ROLE_PUSH_BUTTON)
-    find("Stopped", pyatspi.ROLE_LABEL)
+        find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
+    click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
+    find_app("Capturing", pyatspi.ROLE_LABEL)
+    click_app("1")
+    find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
+    find_app("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
+    find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    click_app("Chronological", pyatspi.ROLE_TOGGLE_BUTTON)
+    find_app("Cycle (ms)", absent=True)
+    click_app("Stop", pyatspi.ROLE_PUSH_BUTTON)
+    find_app("Stopped", pyatspi.ROLE_LABEL)
     print(
         "AT-SPI API check passed: named CAN ID and theme controls, Dark theme action, "
         "virtual capture, FD Inspector and both Trace modes"
