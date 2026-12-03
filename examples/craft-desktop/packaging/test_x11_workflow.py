@@ -243,12 +243,6 @@ def trace_order_from_nodes(nodes, panel):
     return [row[4] for row in trace_headers(nodes, panel)]
 
 
-def trace_order(panel):
-    nodes = [(node.get_role_name(), node.get_name() or "", node)
-             for node in walk(Atspi.get_desktop(0))]
-    return trace_order_from_nodes(nodes, panel)
-
-
 def wait_for_trace_orders(expected_primary, expected_comparison, label, timeout=5):
     """Poll both panel orders from the same fresh AT-SPI tree on each attempt."""
     deadline = time.monotonic() + timeout
@@ -337,16 +331,16 @@ def verify_trace_columns(app):
     trace_drag(time_header, channel_header)
     expected_primary = ["Sequence", "Channel", "Time (ms)", "CAN ID", "Format", "Data"]
     expected_comparison = default
-    assert trace_order("primary")[:6] == expected_primary, trace_order("primary")
-    assert trace_order("comparison")[:6] == expected_comparison, trace_order("comparison")
+    wait_for_trace_orders(expected_primary, expected_comparison,
+                          "Trace orders after primary column reorder")
 
     comparison = trace_headers([(n.get_role_name(), n.get_name() or "", n)
                                 for n in walk(Atspi.get_desktop(0))], "comparison")
     trace_drag(next(row for row in comparison if row[4] == "CAN ID"),
                next(row for row in comparison if row[4] == "Time (ms)"))
     expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
-    assert trace_order("comparison")[:6] == expected_comparison, trace_order("comparison")
-    assert trace_order("primary")[:6] == expected_primary, trace_order("primary")
+    wait_for_trace_orders(expected_primary, expected_comparison,
+                          "Trace orders after comparison column reorder")
 
     click("Start")
     find("Capturing", "label")
@@ -369,8 +363,8 @@ def verify_trace_columns(app):
          "selection did not update Inspector after column reorder", process=app)
 
     click("Reset columns", "button")
-    assert trace_order("primary")[:6] == default
-    assert trace_order("comparison")[:6] == expected_comparison
+    wait_for_trace_orders(default, expected_comparison,
+                          "Trace orders after resetting primary columns")
     assert trace_spins("primary")[0][1] == 112
     assert trace_spins("comparison")[0][1] == 130
     assert trace_spins("comparison")[5][1] == 180
@@ -382,8 +376,10 @@ def verify_trace_columns(app):
 def verify_trace_columns_restart():
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
-    assert trace_order("primary")[:6] == ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
-    assert trace_order("comparison")[:6] == ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+    default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
+    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+    wait_for_trace_orders(default, expected_comparison,
+                          "saved Trace orders after process restart")
     assert trace_spins("primary")[0][1] == 112
     assert trace_spins("comparison")[0][1] == 130
     assert trace_spins("comparison")[5][1] == 180
