@@ -969,26 +969,42 @@ mod tests {
     }
 
     #[test]
-    fn generic_non_can_events_share_the_same_capture_contract() {
-        #[derive(Debug, Eq, PartialEq)]
-        struct EthernetFixture {
-            bytes: [u8; 3],
-        }
-        let mut ingest = BoundedIngest::new(SourceId::new(7), config(1, 1, 1));
-        let (_id, rx) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+    fn generic_non_can_variable_payloads_route_to_bounded_shared_consumers() {
+        // Vec backing allocations are outside the current inline batch budget accounting.
+        let mut ingest = BoundedIngest::new(SourceId::new(7), config(2, 1, 2));
+        let (_first_id, first_rx) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+        let (_second_id, second_rx) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
         ingest.start().unwrap();
-        let base = frame_event(0);
-        ingest
-            .push(Observed {
-                id: base.id,
-                channel: base.channel,
-                timestamp: base.timestamp,
-                direction: base.direction,
-                value: EthernetFixture { bytes: [1, 2, 3] },
-            })
-            .unwrap();
+        let expected = [
+            (10, (0..3).map(|byte| byte as u8).collect::<Vec<_>>()),
+            (11, (0..96).map(|byte| (byte * 7) as u8).collect::<Vec<_>>()),
+        ];
+        for (sequence, bytes) in &expected {
+            let base = frame_event(*sequence);
+            ingest
+                .push(Observed {
+                    id: base.id,
+                    channel: base.channel,
+                    timestamp: base.timestamp,
+                    direction: base.direction,
+                    value: bytes.clone(),
+                })
+                .unwrap();
+        }
         ingest.shutdown().unwrap();
-        assert_eq!(rx.recv().unwrap().events()[0].value.bytes, [1, 2, 3]);
+
+        let first = first_rx.recv().unwrap();
+        let second = second_rx.recv().unwrap();
+        assert!(first.shares_storage_with(&second));
+        for batch in [&first, &second] {
+            assert_eq!(batch.len(), expected.len());
+            for (event, (sequence, bytes)) in batch.events().iter().zip(&expected) {
+                let expected_metadata = frame_event(*sequence);
+                assert_eq!(event.id, expected_metadata.id);
+                assert_eq!(event.timestamp, expected_metadata.timestamp);
+                assert_eq!(event.value, *bytes);
+            }
+        }
     }
 
     #[test]
