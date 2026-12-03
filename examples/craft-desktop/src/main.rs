@@ -501,24 +501,22 @@ impl Panels<'_> {
                     } else {
                         label
                     };
-                    let drag_id = egui::Id::unique(("trace-column", *panel, column));
-                    let header = ui.dnd_drag_source(
-                        drag_id,
-                        TraceColumnDrag {
-                            panel: *panel,
-                            column,
-                        },
-                        |ui| ui.add_sized([width, 24.0], egui::Button::new(label)),
+                    let header = ui.add_sized(
+                        [width, 24.0],
+                        egui::Button::new(label).sense(egui::Sense::click_and_drag()),
                     );
-                    if header.inner.clicked() || header.response.clicked() {
+                    if header.clicked() {
                         controls.descending = controls.sort == column && !controls.descending;
                         controls.sort = column;
                     }
-                    // Anchor the editor to the clickable button, not the drag-only wrapper.
-                    egui::Popup::context_menu(&header.inner)
+                    header.dnd_set_drag_payload(TraceColumnDrag {
+                        panel: *panel,
+                        column,
+                    });
+                    egui::Popup::context_menu(&header)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| column_filter_menu(ui, controls, column, filter_label));
-                    if let Some(source) = header.response.dnd_release_payload::<TraceColumnDrag>() {
+                    if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
                             trace.columns.move_column(source.column, column);
                         }
