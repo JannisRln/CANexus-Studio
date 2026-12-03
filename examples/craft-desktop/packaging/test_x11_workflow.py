@@ -542,23 +542,23 @@ def trace_panel_is_fixed(nodes, panel):
 
 
 def trace_header_position(panel, column):
-    nodes = [(node.get_role_name(), node.get_name() or "", node)
-             for node in walk(Atspi.get_desktop(0))]
-    for role, name, node in nodes:
-        if role != "button":
-            continue
-        base = name.rsplit(" ", 1)[0] if name.endswith((" ↑", " ↓")) else name
-        if base == "First retained":
-            base = "Sequence"
-        if base != column:
-            continue
-        try:
-            rect = node.get_extents(Atspi.CoordType.SCREEN)
-        except (AttributeError, GLib.Error):
-            continue
-        if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
-            return rect.x + rect.width // 2, rect.y + rect.height // 2
-    raise AssertionError(f"no {column!r} sort header in {panel} Trace")
+    def position(nodes):
+        for role, name, node in nodes:
+            if role != "button":
+                continue
+            base = name.rsplit(" ", 1)[0] if name.endswith((" ↑", " ↓")) else name
+            if base == "First retained":
+                base = "Sequence"
+            if base != column:
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
+                return rect.x + rect.width // 2, rect.y + rect.height // 2
+
+    return poll(position, f"no visible {column!r} sort header in {panel} Trace")
 
 
 def click_trace_header(panel, column, times=1):
