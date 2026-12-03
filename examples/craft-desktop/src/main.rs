@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use trace_controls::{Column, TraceControls};
+use trace_controls::{Column, ModeControls, TraceControls};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -366,6 +366,7 @@ impl Panels<'_> {
             if ui.button("Clear filters").clicked() {
                 controls.clear_filters();
             }
+            active_filter_menu(ui, controls, mode);
         });
         let columns = ui.collapsing("Columns", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -489,6 +490,7 @@ impl Panels<'_> {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
+                    let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
@@ -514,6 +516,9 @@ impl Panels<'_> {
                         controls.descending = controls.sort == column && !controls.descending;
                         controls.sort = column;
                     }
+                    response.context_menu(|ui| {
+                        column_filter_menu(ui, controls, column, filter_label);
+                    });
                     if let Some(source) = response.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
                             trace.columns.move_column(source.column, column);
@@ -622,6 +627,48 @@ impl Panels<'_> {
                     }
                 });
         });
+    }
+}
+
+fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+    let active: Vec<_> = COLUMNS
+        .iter()
+        .chain(OPTIONAL_COLUMNS.iter())
+        .filter(|&&(column, _, _)| {
+            (mode == TraceMode::Fixed || !matches!(column, Column::Count | Column::Cycle))
+                && controls.column_filter_active(column)
+        })
+        .collect();
+    ui.menu_button(format!("Active filters: {}", active.len()), |ui| {
+        if active.is_empty() {
+            ui.label("No active view filters");
+        }
+        for &&(column, label, _) in &active {
+            if ui.button(format!("Clear {label} filter")).clicked() {
+                controls.clear_column_filter(column);
+                ui.close();
+            }
+        }
+    });
+}
+
+fn column_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, column: Column, label: &str) {
+    ui.strong(format!("{label} view filter"));
+    if let Some(value) = controls.column_filter_text_mut(column) {
+        let response = ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text("Filter expression")
+                .desired_width(180.0),
+        );
+        response.accessible_name("Column filter expression");
+    } else {
+        ui.selectable_value(&mut controls.format, None, "All");
+        ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+        ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+    }
+    if ui.button("Clear column filter").clicked() {
+        controls.clear_column_filter(column);
+        ui.close();
     }
 }
 

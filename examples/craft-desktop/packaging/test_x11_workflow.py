@@ -195,6 +195,96 @@ def verify_workflow():
     print("Passed capture, Trace filters and sorting, and layout save/reset/restore")
 
 
+def click_at_screen_position(name, role, mouse_button=1):
+    """Use actual X11 pointer input at freshly queried accessibility bounds."""
+    def position(nodes):
+        for r, n, node in nodes:
+            if (r, n) != (role, name):
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except GLib.Error:
+                continue
+            if rect.width > 0 and rect.height > 0:
+                return rect.x + rect.width // 2, rect.y + rect.height // 2
+
+    x, y = poll(position, f"no screen position for {name!r}")
+    subprocess.run(
+        ["xdotool", "mousemove", "--sync", str(x), str(y), "click", str(mouse_button)],
+        check=True, timeout=5,
+    )
+
+
+def verify_trace_filters():
+    """Exercise all new filter forms and cell actions with stopped virtual capture."""
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
+         "fewer than eight accepted events")
+    click("Stop")
+    find("Stopped", "label")
+    click("Fixed", "toggle button")
+    all_ids = {"123", "1ABCDE", "456", "0"}
+    ids(all_ids)
+
+    for query, expected in (
+        ("120/7F0", {"123"}),
+        ("123,456", {"123", "456"}),
+        ("!123", all_ids - {"123"}),
+    ):
+        enter("CAN ID", query)
+        ids(expected)
+        find(f"Matching rows: {len(expected)}", "label")
+    enter("CAN ID", "123/")
+    find("Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.",
+         "label")
+    click("Clear filters")
+    ids(all_ids)
+
+    for query, expected in (
+        ("A? A?", {"1ABCDE"}),
+        ("A0 A0/F0 F0", {"1ABCDE"}),
+        ("=12 34", {"123"}),
+        ("=", {"456", "0"}),
+        ("!=", {"123", "1ABCDE"}),
+    ):
+        enter("Data filter", query)
+        ids(expected)
+    click("Clear filters")
+    enter("Channel filter", "!2")
+    ids({"123", "456"})
+    click("Clear filters")
+    enter("Channel filter", "1,2")
+    ids(all_ids)
+    click("Clear filters")
+
+    # Right-click the ID header and edit its shared filter state.
+    click_at_screen_position("CAN ID", "button", 3)
+    enter("Column filter expression", "120/7F0")
+    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    ids({"123"})
+    click("Clear filters")
+    ids(all_ids)
+
+    # Real pointer input targets the ID cell, not a row index or toolbar.
+    click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Filter to value", "button")
+    ids({"123"})
+    click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Exclude value", "button")
+    ids(all_ids - {"123"})
+
+    # Clear one active filter without clearing another active column.
+    enter("Channel filter", "1")
+    ids({"456"})
+    click_at_screen_position("Active filters: 2", "button")
+    click_at_screen_position("Clear CAN ID filter", "button")
+    ids({"123", "456"})
+    click("Clear filters")
+    ids(all_ids)
+    print("Passed native Trace ID, numeric and payload expressions, header/cell actions and independent clear")
+
+
 def verify_restart():
     find("Trace", "page tab")
     find("Show Inspector", "button")
@@ -415,7 +505,7 @@ def run_on_display(binary, phase):
                 verify_trace_columns(app)
             else:
                 {"workflow": verify_workflow, "restart": verify_restart,
-                 "corruption": verify_corruption,
+                 "trace-filters": verify_trace_filters, "corruption": verify_corruption,
                  "trace-columns-restart": verify_trace_columns_restart}[phase]()
         except Exception:
             output.seek(0)
@@ -519,14 +609,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
-                                             "trace-columns", "trace-columns-restart"),
+                                             "trace-columns", "trace-columns-restart", "trace-filters"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
+    parser.add_argument("--trace-filters", action="store_true",
+                        help="run native Trace filter expressions and cell actions")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
+        return
+
+    if args.trace_filters:
+        with TemporaryDirectory(prefix="canexus-x11-trace-filters-") as directory:
+            run_isolated(binary, "trace-filters", Path(directory))
         return
 
     if args.trace_columns:

@@ -137,6 +137,33 @@ impl ModeControls {
         }
     }
 
+    pub(crate) fn column_filter_active(&self, column: Column) -> bool {
+        let text = match column {
+            Column::Sequence => &self.sequence,
+            Column::Time => &self.time_ms,
+            Column::Channel => &self.channel,
+            Column::Id => &self.id,
+            Column::Format => return self.format.is_some(),
+            Column::Data => &self.data,
+            Column::Count => &self.count,
+            Column::Cycle => &self.cycle_ms,
+        };
+        !text.trim().is_empty()
+    }
+
+    pub(crate) fn column_filter_text_mut(&mut self, column: Column) -> Option<&mut String> {
+        Some(match column {
+            Column::Sequence => &mut self.sequence,
+            Column::Time => &mut self.time_ms,
+            Column::Channel => &mut self.channel,
+            Column::Id => &mut self.id,
+            Column::Format => return None,
+            Column::Data => &mut self.data,
+            Column::Count => &mut self.count,
+            Column::Cycle => &mut self.cycle_ms,
+        })
+    }
+
     pub(crate) fn parse_filters(&self) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
@@ -663,6 +690,33 @@ mod tests {
             ..ModeControls::default()
         };
         assert!(controls.parse_filters().is_err());
+    }
+
+    #[test]
+    fn column_filter_editor_and_clear_share_the_same_state() {
+        let mut controls = ModeControls::default();
+        for column in [
+            Column::Sequence,
+            Column::Time,
+            Column::Channel,
+            Column::Id,
+            Column::Data,
+            Column::Count,
+            Column::Cycle,
+        ] {
+            assert!(!controls.column_filter_active(column));
+            *controls.column_filter_text_mut(column).unwrap() = "1".into();
+            assert!(controls.column_filter_active(column));
+            controls.clear_column_filter(column);
+            assert!(!controls.column_filter_active(column));
+        }
+        assert!(controls.column_filter_text_mut(Column::Format).is_none());
+        controls.format = Some(CanFormat::Fd);
+        assert!(controls.column_filter_active(Column::Format));
+        controls.clear_column_filter(Column::Format);
+        assert!(!controls.column_filter_active(Column::Format));
+        controls.id = " ".into();
+        assert!(!controls.column_filter_active(Column::Id));
     }
 
     #[test]
