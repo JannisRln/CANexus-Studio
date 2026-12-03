@@ -84,40 +84,93 @@ impl ModeControls {
         self.cycle_ms.clear();
     }
 
+    /// Replace only the selected column's filter using its projected row value.
+    /// Missing cycle times have no numeric value to filter on.
+    pub(crate) fn filter_row(&mut self, column: Column, row: &TraceRow<'_>, exclude: bool) {
+        let prefix = if exclude { "!" } else { "" };
+        let event = row.event;
+        match column {
+            Column::Sequence => self.sequence = format!("{prefix}{}", row.first_sequence),
+            Column::Time => self.time_ms = format!("{prefix}{}", event.timestamp.ticks),
+            Column::Channel => {
+                self.channel = format!("{prefix}{}", u64::from(event.channel.get()) + 1);
+            }
+            Column::Id => self.id = format!("{prefix}{:X}", event.value.id().raw()),
+            Column::Format => {
+                let format = event.value.flags().format;
+                self.format = Some(if exclude {
+                    match format {
+                        CanFormat::Classic => CanFormat::Fd,
+                        CanFormat::Fd => CanFormat::Classic,
+                    }
+                } else {
+                    format
+                });
+            }
+            Column::Data => {
+                use std::fmt::Write;
+                self.data = format!("{prefix}=");
+                for byte in event.value.data() {
+                    write!(self.data, "{byte:02X}").expect("string write");
+                }
+            }
+            Column::Count => self.count = format!("{prefix}{}", row.count),
+            Column::Cycle => {
+                if let Some(cycle) = row.cycle_ticks {
+                    self.cycle_ms = format!("{prefix}{cycle}");
+                }
+            }
+        }
+        self.follow = false;
+    }
+
+    pub(crate) fn clear_column_filter(&mut self, column: Column) {
+        match column {
+            Column::Sequence => self.sequence.clear(),
+            Column::Time => self.time_ms.clear(),
+            Column::Channel => self.channel.clear(),
+            Column::Id => self.id.clear(),
+            Column::Format => self.format = None,
+            Column::Data => self.data.clear(),
+            Column::Count => self.count.clear(),
+            Column::Cycle => self.cycle_ms.clear(),
+        }
+    }
+
     pub(crate) fn parse_filters(&self) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
-            sequence: parse_range(&self.sequence, |value| value.parse::<u64>().ok())
-                .ok_or("Enter a sequence number or an inclusive range, such as 10..20.")?,
-            time_ms: parse_range(&self.time_ms, |value| value.parse::<u64>().ok())
-                .ok_or("Enter whole milliseconds or an inclusive range, such as 10..20.")?,
-            channel: parse_range(&self.channel, |value| {
+            sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
+                .ok_or("Enter a sequence number, range (10..20), list (1,2), or ! to exclude.")?,
+            time_ms: parse_number_filter(&self.time_ms, |value| value.parse::<u64>().ok())
+                .ok_or("Enter whole milliseconds, a range, a list, or ! to exclude.")?,
+            channel: parse_number_filter(&self.channel, |value| {
                 value
                     .parse::<u64>()
                     .ok()
                     .filter(|channel| (1..=u64::from(u32::MAX) + 1).contains(channel))
             })
-            .ok_or("Enter a channel number or an inclusive range, such as 1..2.")?,
+            .ok_or("Enter a channel number, range, list, or ! to exclude.")?,
             id: parse_id_filter(&self.id).ok_or(ID_FILTER_ERROR)?,
             format: self.format,
             data: parse_data(&self.data)
-                .ok_or("Enter up to 64 hexadecimal byte pairs, such as 12AB or 12 AB.")?,
-            count: parse_range(&self.count, |value| value.parse::<u64>().ok())
-                .ok_or("Enter a message count or an inclusive range, such as 2..10.")?,
-            cycle_ms: parse_range(&self.cycle_ms, |value| value.parse::<u64>().ok())
-                .ok_or("Enter whole cycle milliseconds or an inclusive range, such as 10..20.")?,
+                .ok_or(DATA_FILTER_ERROR)?,
+            count: parse_number_filter(&self.count, |value| value.parse::<u64>().ok())
+                .ok_or("Enter a message count, range, list, or ! to exclude.")?,
+            cycle_ms: parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
+                .ok_or("Enter cycle milliseconds, a range, a list, or ! to exclude.")?,
         })
     }
 }
 
 pub(crate) struct TraceFilters {
-    sequence: Option<RangeInclusive<u64>>,
-    time_ms: Option<RangeInclusive<u64>>,
-    channel: Option<RangeInclusive<u64>>,
+    sequence: Option<NumberFilter<u64>>,
+    time_ms: Option<NumberFilter<u64>>,
+    channel: Option<NumberFilter<u64>>,
     id: Option<IdFilter>,
     format: Option<CanFormat>,
-    data: Option<Vec<u8>>,
-    count: Option<RangeInclusive<u64>>,
-    cycle_ms: Option<RangeInclusive<u64>>,
+    data: Option<DataFilter>,
+    count: Option<NumberFilter<u64>>,
+    cycle_ms: Option<NumberFilter<u64>>,
 }
 
 impl TraceFilters {
@@ -125,15 +178,15 @@ impl TraceFilters {
         let event = row.event;
         self.sequence
             .as_ref()
-            .is_none_or(|range| range.contains(&row.first_sequence))
+            .is_none_or(|filter| filter.matches(row.first_sequence))
             && self
                 .time_ms
                 .as_ref()
-                .is_none_or(|range| range.contains(&event.timestamp.ticks))
+                .is_none_or(|filter| filter.matches(event.timestamp.ticks))
             && self
                 .channel
                 .as_ref()
-                .is_none_or(|range| range.contains(&(u64::from(event.channel.get()) + 1)))
+                .is_none_or(|filter| filter.matches(u64::from(event.channel.get()) + 1))
             && self
                 .id
                 .as_ref()
@@ -141,21 +194,18 @@ impl TraceFilters {
             && self
                 .format
                 .is_none_or(|format| format == event.value.flags().format)
-            && self.data.as_deref().is_none_or(|pattern| {
-                event
-                    .value
-                    .data()
-                    .windows(pattern.len())
-                    .any(|bytes| bytes == pattern)
-            })
+            && self
+                .data
+                .as_ref()
+                .is_none_or(|filter| filter.matches(event.value.data()))
             && self
                 .count
                 .as_ref()
-                .is_none_or(|range| range.contains(&row.count))
+                .is_none_or(|filter| filter.matches(row.count))
             && self
                 .cycle_ms
                 .as_ref()
-                .is_none_or(|range| row.cycle_ticks.is_some_and(|cycle| range.contains(&cycle)))
+                .is_none_or(|filter| row.cycle_ticks.is_some_and(|cycle| filter.matches(cycle)))
     }
 }
 
@@ -235,12 +285,12 @@ fn parse_hex_id(value: &str) -> Option<u32> {
         .filter(|id| *id <= 0x1fff_ffff)
 }
 
-fn parse_data(query: &str) -> Option<Option<Vec<u8>>> {
+fn parse_hex_bytes(query: &str) -> Option<Vec<(u8, u8)>> {
     let mut words = query.split_whitespace();
     let Some(first) = words.next() else {
-        return Some(None);
+        return Some(Vec::new());
     };
-    let bytes: Vec<u8> = if let Some(second) = words.next() {
+    let bytes: Vec<(u8, u8)> = if let Some(second) = words.next() {
         let mut bytes = Vec::new();
         for word in [first, second].into_iter().chain(words) {
             if bytes.len() == 64 || word.len() != 2 {
@@ -261,12 +311,137 @@ fn parse_data(query: &str) -> Option<Option<Vec<u8>>> {
             .map(|pair| parse_byte(pair))
             .collect::<Option<_>>()?
     };
-    Some(Some(bytes))
+    Some(bytes)
 }
 
-fn parse_byte(pair: &[u8]) -> Option<u8> {
-    let nibble = |byte| char::from(byte).to_digit(16).map(|digit| digit as u8);
-    Some((nibble(pair[0])? << 4) | nibble(pair[1])?)
+fn parse_byte(pair: &[u8]) -> Option<(u8, u8)> {
+    let nibble = |byte| match byte {
+        b'?' => Some((0, 0)),
+        byte => char::from(byte).to_digit(16).map(|digit| (digit as u8, 15)),
+    };
+    let (high, high_mask) = nibble(pair[0])?;
+    let (low, low_mask) = nibble(pair[1])?;
+    Some(((high << 4) | low, (high_mask << 4) | low_mask))
+}
+
+const DATA_FILTER_ERROR: &str =
+    "Enter up to 64 hex byte pairs (12 AB), wildcard nibbles (A? ??), or value/mask. Use = for exact length and ! to exclude.";
+
+#[derive(Debug, PartialEq, Eq)]
+struct DataFilter {
+    bytes: Vec<(u8, u8)>,
+    exact: bool,
+    exclude: bool,
+}
+
+impl DataFilter {
+    fn matches(&self, data: &[u8]) -> bool {
+        let matches_bytes = |window: &[u8]| {
+            window
+                .iter()
+                .zip(&self.bytes)
+                .all(|(&byte, &(value, mask))| byte & mask == value)
+        };
+        let matched = if self.exact {
+            data.len() == self.bytes.len() && matches_bytes(data)
+        } else {
+            data.windows(self.bytes.len()).any(matches_bytes)
+        };
+        matched != self.exclude
+    }
+}
+
+/// A payload expression matches contiguous bytes unless prefixed with '='.
+/// A leading '!' negates the expression. Exact empty data is written '='.
+fn parse_data(query: &str) -> Option<Option<DataFilter>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some(None);
+    }
+    let (query, exclude) = match query.strip_prefix('!') {
+        Some(query) => (query.trim(), true),
+        None => (query, false),
+    };
+    let (query, exact) = match query.strip_prefix('=') {
+        Some(query) => (query.trim(), true),
+        None => (query, false),
+    };
+    let bytes = if let Some((value, mask)) = query.split_once('/') {
+        let mut value = parse_hex_bytes(value)?;
+        let mask = parse_hex_bytes(mask)?;
+        if value.is_empty() || value.len() != mask.len() {
+            return None;
+        }
+        for ((byte, wildcard_mask), (mask, mask_bits)) in value.iter_mut().zip(mask) {
+            if *wildcard_mask != 0xff || mask_bits != 0xff {
+                return None;
+            }
+            *byte &= mask;
+            *wildcard_mask = mask;
+        }
+        value
+    } else {
+        parse_hex_bytes(query)?
+    };
+    if bytes.is_empty() && !exact {
+        return None;
+    }
+    Some(Some(DataFilter {
+        bytes,
+        exact,
+        exclude,
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NumberMatch<T> {
+    Range(RangeInclusive<T>),
+    List(Vec<T>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NumberFilter<T> {
+    matcher: NumberMatch<T>,
+    exclude: bool,
+}
+
+impl<T: Ord> NumberFilter<T> {
+    fn matches(&self, value: T) -> bool {
+        let matched = match &self.matcher {
+            NumberMatch::Range(range) => range.contains(&value),
+            NumberMatch::List(values) => values.binary_search(&value).is_ok(),
+        };
+        matched != self.exclude
+    }
+}
+
+fn parse_number_filter<T: Copy + Ord>(
+    query: &str,
+    parse_value: impl Fn(&str) -> Option<T>,
+) -> Option<Option<NumberFilter<T>>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some(None);
+    }
+    let (query, exclude) = match query.strip_prefix('!') {
+        Some(query) => (query.trim(), true),
+        None => (query, false),
+    };
+    let matcher = if query.contains(',') {
+        let mut values = Vec::new();
+        for value in query.split(',') {
+            if values.len() == MAX_ID_LIST {
+                return None;
+            }
+            values.push(parse_value(value.trim())?);
+        }
+        values.sort_unstable();
+        values.dedup();
+        NumberMatch::List(values)
+    } else {
+        NumberMatch::Range(parse_range(query, parse_value)??)
+    };
+    Some(Some(NumberFilter { matcher, exclude }))
 }
 
 fn parse_range<T: Copy + Ord>(
@@ -311,9 +486,27 @@ mod tests {
             ..ModeControls::default()
         };
         let filters = controls.parse_filters().unwrap();
-        assert_eq!(filters.sequence, Some(u64::MAX..=u64::MAX));
-        assert_eq!(filters.time_ms, Some(20..=30));
-        assert_eq!(filters.channel, Some(1..=u64::from(u32::MAX) + 1));
+        assert_eq!(
+            filters.sequence,
+            Some(NumberFilter {
+                matcher: NumberMatch::Range(u64::MAX..=u64::MAX),
+                exclude: false,
+            })
+        );
+        assert_eq!(
+            filters.time_ms,
+            Some(NumberFilter {
+                matcher: NumberMatch::Range(20..=30),
+                exclude: false,
+            })
+        );
+        assert_eq!(
+            filters.channel,
+            Some(NumberFilter {
+                matcher: NumberMatch::Range(1..=u64::from(u32::MAX) + 1),
+                exclude: false,
+            })
+        );
         assert_eq!(
             filters.id,
             Some(IdFilter {
@@ -411,15 +604,66 @@ mod tests {
     #[test]
     fn payload_filter_parses_only_complete_pairs_within_can_fd_capacity() {
         assert_eq!(parse_data(" "), Some(None));
-        assert_eq!(parse_data("12ab"), Some(Some(vec![0x12, 0xab])));
-        assert_eq!(parse_data("12\tAB"), Some(Some(vec![0x12, 0xab])));
-        assert_eq!(parse_data(&"a5".repeat(64)), Some(Some(vec![0xa5; 64])));
-        assert_eq!(parse_data(&"a5 ".repeat(64)), Some(Some(vec![0xa5; 64])));
+        for query in ["12ab", "12\tAB"] {
+            let filter = parse_data(query).unwrap().unwrap();
+            assert!(filter.matches(&[0x12, 0xab]));
+            assert!(filter.matches(&[0, 0x12, 0xab, 0]));
+            assert!(!filter.matches(&[0x12]));
+        }
+        for query in ["a5".repeat(64), "a5 ".repeat(64)] {
+            let filter = parse_data(&query).unwrap().unwrap();
+            assert!(filter.matches(&[0xa5; 64]));
+            assert!(!filter.matches(&[0xa5; 63]));
+        }
         assert_eq!(parse_data(&"a5".repeat(65)), None);
         assert_eq!(parse_data(&"a5 ".repeat(65)), None);
         for invalid in ["1", "1 2", "0x12", "12AB 34", "12 GG", "+1", "é"] {
             assert_eq!(parse_data(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn payload_masks_exact_length_and_exclusions() {
+        for query in ["A? ?? 12", "A0 00 12/F0 00 FF"] {
+            let filter = parse_data(query).unwrap().unwrap();
+            assert!(filter.matches(&[0, 0xaf, 0xff, 0x12]));
+            assert!(!filter.matches(&[0xbf, 0xff, 0x12]));
+            assert!(!filter.matches(&[0xaf, 0x12]));
+        }
+        let filter = parse_data("=12 A?").unwrap().unwrap();
+        assert!(filter.matches(&[0x12, 0xab]));
+        assert!(!filter.matches(&[0, 0x12, 0xab]));
+        assert!(parse_data("=").unwrap().unwrap().matches(&[]));
+        assert!(!parse_data("=").unwrap().unwrap().matches(&[0]));
+        assert!(parse_data("!=").unwrap().unwrap().matches(&[0]));
+        assert!(!parse_data("!=").unwrap().unwrap().matches(&[]));
+        assert!(!parse_data("!A?").unwrap().unwrap().matches(&[0xab]));
+        for invalid in ["!", "!!12", "12/", "12/FFFF", "??/FF", "12/?F", "= /"] {
+            assert_eq!(parse_data(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn numeric_lists_and_exclusions_are_bounded_and_preserve_ranges() {
+        let parse = |value: &str| value.parse::<u64>().ok();
+        let filter = parse_number_filter("! 1, 3, 3", parse).unwrap().unwrap();
+        assert!(filter.matches(2));
+        assert!(!filter.matches(1));
+        assert!(!filter.matches(3));
+        let filter = parse_number_filter("!2..4", parse).unwrap().unwrap();
+        assert!(!filter.matches(2));
+        assert!(!filter.matches(4));
+        assert!(filter.matches(5));
+        for invalid in ["!", "1,", "1,2..3", "3..1", "1,,2"] {
+            assert_eq!(parse_number_filter(invalid, parse), None, "{invalid}");
+        }
+        let oversized = vec!["1"; MAX_ID_LIST + 1].join(",");
+        assert_eq!(parse_number_filter(&oversized, parse), None);
+        let controls = ModeControls {
+            channel: "!1,0".into(),
+            ..ModeControls::default()
+        };
+        assert!(controls.parse_filters().is_err());
     }
 
     #[test]

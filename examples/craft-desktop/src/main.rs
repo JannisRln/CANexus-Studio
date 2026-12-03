@@ -322,14 +322,14 @@ impl Panels<'_> {
                 (
                     "Sequence filter",
                     &mut controls.sequence,
-                    "Value or min..max",
+                    "Value/range/list",
                 ),
                 (
                     "Time (ms) filter",
                     &mut controls.time_ms,
-                    "Value or min..max",
+                    "Value/range/list",
                 ),
-                ("Channel filter", &mut controls.channel, "Value or min..max"),
+                ("Channel filter", &mut controls.channel, "Value/range/list"),
             ] {
                 if *panel == Panel::ComparisonTrace && label == "CAN ID" {
                     trace_filter_field_with_accessible_name(
@@ -345,14 +345,14 @@ impl Panels<'_> {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            trace_filter_field(ui, "Data filter", &mut controls.data, "Hex bytes");
+            trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
             if mode == TraceMode::Fixed {
-                trace_filter_field(ui, "Count filter", &mut controls.count, "Value or min..max");
+                trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
                 trace_filter_field(
                     ui,
                     "Cycle (ms) filter",
                     &mut controls.cycle_ms,
-                    "Value or min..max",
+                    "Value/range/list",
                 );
             }
             ui.label("Frame format");
@@ -554,52 +554,97 @@ impl Panels<'_> {
                                 }
                             });
                             for &(column, _, width) in &row_columns {
-                                let cell = match column {
-                                    Column::Sequence => row.first_sequence.to_string(),
-                                    Column::Time => event.timestamp.ticks.to_string(),
-                                    Column::Channel => {
-                                        format!("CAN {}", u64::from(event.channel.get()) + 1)
-                                    }
-                                    Column::Id => format!("{:X}", event.value.id().raw()),
-                                    Column::Format => {
-                                        format_name(event.value.flags().format).to_owned()
-                                    }
-                                    Column::Data => payload(event.value.data()),
-                                    Column::Count => row.count.to_string(),
-                                    Column::Cycle => row
-                                        .cycle_ticks
-                                        .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
+                                let cell = trace_cell(row, column);
+                                let text = egui::RichText::new(&cell);
+                                let text = if matches!(
+                                    column,
+                                    Column::Sequence | Column::Time | Column::Id | Column::Data
+                                ) {
+                                    text.monospace()
+                                } else {
+                                    text
                                 };
-                                if column == Column::Sequence {
-                                    if ui
-                                        .add_sized(
-                                            [width, 25.0],
-                                            egui::Button::selectable(
-                                                selected,
-                                                egui::RichText::new(cell).monospace(),
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
+                                let response = if column == Column::Sequence {
+                                    let response = ui.add_sized(
+                                        [width, 25.0],
+                                        egui::Button::selectable(selected, text),
+                                    );
+                                    if response.clicked() {
                                         trace.selected = Some(*event);
                                         *inspector_source = *panel;
                                     }
-                                    continue;
-                                }
-                                let text = egui::RichText::new(cell);
-                                let text =
-                                    if matches!(column, Column::Time | Column::Id | Column::Data) {
-                                        text.monospace()
-                                    } else {
-                                        text
-                                    };
-                                ui.add_sized([width, 25.0], egui::Label::new(text));
+                                    response
+                                } else {
+                                    ui.add_sized(
+                                        [width, 25.0],
+                                        egui::Label::new(text).sense(egui::Sense::click()),
+                                    )
+                                };
+                                response.context_menu(|ui| {
+                                    let controls = trace.controls.get_mut(mode);
+                                    let can_filter =
+                                        column != Column::Cycle || row.cycle_ticks.is_some();
+                                    for (label, exclude) in [
+                                        ("Filter to value", false),
+                                        ("Exclude value", true),
+                                    ] {
+                                        if ui
+                                            .add_enabled(can_filter, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            controls.filter_row(column, row, exclude);
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button("Clear column filter").clicked() {
+                                        controls.clear_column_filter(column);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Copy cell").clicked() {
+                                        ui.ctx().copy_text(cell.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy displayed row (TSV)").clicked() {
+                                        ui.ctx().copy_text(trace_row_tsv(row, &row_columns));
+                                        ui.close();
+                                    }
+                                    if ui.button("Open details").clicked() {
+                                        trace.selected = Some(*event);
+                                        *inspector_source = *panel;
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
                     }
                 });
         });
     }
+}
+
+fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
+    let event = row.event;
+    match column {
+        Column::Sequence => row.first_sequence.to_string(),
+        Column::Time => event.timestamp.ticks.to_string(),
+        Column::Channel => format!("CAN {}", u64::from(event.channel.get()) + 1),
+        Column::Id => format!("{:X}", event.value.id().raw()),
+        Column::Format => format_name(event.value.flags().format).to_owned(),
+        Column::Data => payload(event.value.data()),
+        Column::Count => row.count.to_string(),
+        Column::Cycle => row
+            .cycle_ticks
+            .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
+    }
+}
+
+fn trace_row_tsv(row: &TraceRow<'_>, columns: &[(Column, &str, f32)]) -> String {
+    columns
+        .iter()
+        .map(|&(column, _, _)| trace_cell(row, column))
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 const CAN_ID_FILTER_HELP: &str =
@@ -609,7 +654,12 @@ fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: 
     let label = if label == "CAN ID" {
         ui.label(label).on_hover_text(CAN_ID_FILTER_HELP)
     } else {
-        ui.label(label)
+        let response = ui.label(label);
+        if label == "Data filter" {
+            response.on_hover_text("Hex bytes, A? ??, value/mask; = exact length, ! excludes.")
+        } else {
+            response.on_hover_text("Number, range 1..10, list 1,2; ! excludes.")
+        }
     };
     ui.add(
         egui::TextEdit::singleline(value)
@@ -1627,6 +1677,59 @@ mod tests {
         assert_eq!(
             comparison.controls.get(TraceMode::Chronological).id,
             "123,1ABCDE"
+        );
+    }
+
+    #[test]
+    fn row_filter_actions_use_displayed_values_without_changing_other_columns() {
+        let snapshot = captured_fixture();
+        let mut trace = Trace::default();
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Chronological);
+        let row = &rows[0];
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.channel = "1".into();
+        controls.filter_row(Column::Id, row, false);
+        assert_eq!(controls.id, format!("{:X}", row.event.value.id().raw()));
+        assert_eq!(controls.channel, "1");
+        assert!(!controls.follow);
+        controls.clear_column_filter(Column::Channel);
+        assert!(controls.parse_filters().unwrap().matches(row));
+        controls.filter_row(Column::Id, row, true);
+        assert!(!controls.parse_filters().unwrap().matches(row));
+        controls.clear_column_filter(Column::Id);
+        controls.filter_row(Column::Data, row, false);
+        assert!(controls.data.starts_with('='));
+        assert!(controls.parse_filters().unwrap().matches(row));
+        controls.filter_row(Column::Data, row, true);
+        assert!(!controls.parse_filters().unwrap().matches(row));
+        controls.clear_column_filter(Column::Data);
+        controls.filter_row(Column::Format, row, true);
+        assert!(!controls.parse_filters().unwrap().matches(row));
+        controls.clear_column_filter(Column::Format);
+        controls.filter_row(Column::Cycle, row, false);
+        assert!(controls.cycle_ms.is_empty());
+        assert!(controls.parse_filters().unwrap().matches(row));
+        assert!(trace.controls.get(TraceMode::Fixed).id.is_empty());
+    }
+
+    #[test]
+    fn row_copy_respects_visible_column_order_and_fixed_projection() {
+        let snapshot = captured_fixture();
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Fixed);
+        let row = &rows[0];
+        let columns = [
+            (Column::Data, "Data", 82.0),
+            (Column::Sequence, "Sequence", 112.0),
+            (Column::Count, "Count", 72.0),
+        ];
+        assert_eq!(
+            trace_row_tsv(row, &columns),
+            format!(
+                "{}\t{}\t{}",
+                payload(row.event.value.data()),
+                row.first_sequence,
+                row.count
+            )
         );
     }
 
