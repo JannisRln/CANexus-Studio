@@ -295,6 +295,10 @@ def verify_trace_filters():
         poll(lambda nodes: True if visible_ids(nodes) == expected else None,
              f"fixed identities should be {expected}")
 
+    # Keep one Trace visible so the ID and count assertions cannot read the
+    # independently filtered Comparison Trace. The Rust suite tests isolation.
+    click_at_screen_position("Hide Comparison Trace", "button")
+    find("Show Comparison Trace", "button")
     click_at_screen_position("Start", "button")
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
