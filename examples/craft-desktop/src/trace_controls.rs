@@ -97,8 +97,8 @@ impl ModeControls {
                     .filter(|channel| (1..=u64::from(u32::MAX) + 1).contains(channel))
             })
             .ok_or("Enter a channel number or an inclusive range, such as 1..2.")?,
-            id: parse_range(&self.id, parse_hex_id)
-                .ok_or("Enter a hexadecimal CAN ID or an inclusive range, such as 100..1FF.")?,
+            id: parse_id_filter(&self.id)
+                .ok_or("Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.")?,
             format: self.format,
             data: parse_data(&self.data)
                 .ok_or("Enter up to 64 hexadecimal byte pairs, such as 12AB or 12 AB.")?,
@@ -114,7 +114,7 @@ pub(crate) struct TraceFilters {
     sequence: Option<RangeInclusive<u64>>,
     time_ms: Option<RangeInclusive<u64>>,
     channel: Option<RangeInclusive<u64>>,
-    id: Option<RangeInclusive<u32>>,
+    id: Option<IdFilter>,
     format: Option<CanFormat>,
     data: Option<Vec<u8>>,
     count: Option<RangeInclusive<u64>>,
@@ -138,7 +138,7 @@ impl TraceFilters {
             && self
                 .id
                 .as_ref()
-                .is_none_or(|range| range.contains(&event.value.id().raw()))
+                .is_none_or(|filter| filter.matches(event.value.id().raw()))
             && self
                 .format
                 .is_none_or(|format| format == event.value.flags().format)
@@ -160,11 +160,75 @@ impl TraceFilters {
     }
 }
 
+const MAX_ID_LIST: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdMatch {
+    Range(RangeInclusive<u32>),
+    Mask { value: u32, mask: u32 },
+    List(Vec<u32>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IdFilter {
+    matcher: IdMatch,
+    exclude: bool,
+}
+
+impl IdFilter {
+    fn matches(&self, id: u32) -> bool {
+        let matched = match &self.matcher {
+            IdMatch::Range(range) => range.contains(&id),
+            IdMatch::Mask { value, mask } => id & mask == *value,
+            IdMatch::List(ids) => ids.binary_search(&id).is_ok(),
+        };
+        matched != self.exclude
+    }
+}
+
+/// Parses one numeric CAN ID expression, optionally negated.
+/// Mask bits set to one must match; unset bits are ignored.
+fn parse_id_filter(query: &str) -> Option<Option<IdFilter>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some(None);
+    }
+    let (query, exclude) = match query.strip_prefix('!') {
+        Some(query) => (query.trim(), true),
+        None => (query, false),
+    };
+    let matcher = if let Some((value, mask)) = query.split_once('/') {
+        let value = parse_hex_id(value.trim())?;
+        let mask = parse_hex_id(mask.trim())?;
+        IdMatch::Mask {
+            value: value & mask,
+            mask,
+        }
+    } else if query.contains(',') {
+        let mut ids = Vec::new();
+        for value in query.split(',') {
+            if ids.len() == MAX_ID_LIST {
+                return None;
+            }
+            ids.push(parse_hex_id(value.trim())?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        IdMatch::List(ids)
+    } else {
+        IdMatch::Range(parse_range(query, parse_hex_id)??)
+    };
+    Some(Some(IdFilter { matcher, exclude }))
+}
+
 fn parse_hex_id(value: &str) -> Option<u32> {
     let digits = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(digits, 16)
         .ok()
         .filter(|id| *id <= 0x1fff_ffff)
@@ -249,7 +313,13 @@ mod tests {
         assert_eq!(filters.sequence, Some(u64::MAX..=u64::MAX));
         assert_eq!(filters.time_ms, Some(20..=30));
         assert_eq!(filters.channel, Some(1..=u64::from(u32::MAX) + 1));
-        assert_eq!(filters.id, Some(0x100..=0x1ff));
+        assert_eq!(
+            filters.id,
+            Some(IdFilter {
+                matcher: IdMatch::Range(0x100..=0x1ff),
+                exclude: false,
+            })
+        );
         assert_eq!(filters.format, Some(CanFormat::Fd));
     }
 
@@ -273,6 +343,68 @@ mod tests {
             };
             assert!(controls.parse_filters().is_err());
         }
+    }
+
+    #[test]
+    fn id_masks_compare_only_selected_bits_and_support_29_bit_ids() {
+        let filter = parse_id_filter(" 0x123 / 0X7F0 ").unwrap().unwrap();
+        assert!(filter.matches(0x120));
+        assert!(filter.matches(0x12f));
+        assert!(!filter.matches(0x130));
+        // Numeric ID matching does not distinguish standard and extended IDs.
+        assert!(filter.matches(0x8123));
+        let extended = parse_id_filter("1ABCDE00/1FFFFF00").unwrap().unwrap();
+        assert!(extended.matches(0x1abc_deff));
+        assert!(!extended.matches(0x1abc_dfff));
+        let wildcard = parse_id_filter("123/0").unwrap().unwrap();
+        assert!(wildcard.matches(0x1fff_ffff));
+        let exact = parse_id_filter("1FFFFFFF/1FFFFFFF").unwrap().unwrap();
+        assert!(exact.matches(0x1fff_ffff));
+        assert!(!exact.matches(0x1fff_fffe));
+    }
+
+    #[test]
+    fn id_lists_and_negation_preserve_numeric_filter_semantics() {
+        let list = parse_id_filter("456, 0x123,456").unwrap().unwrap();
+        assert_eq!(list.matcher, IdMatch::List(vec![0x123, 0x456]));
+        assert!(list.matches(0x123));
+        assert!(list.matches(0x456));
+        assert!(!list.matches(0x124));
+        for query in ["!123", "!120..12F", "!120/7F0", "!123,456"] {
+            let filter = parse_id_filter(query).unwrap().unwrap();
+            assert!(!filter.matches(0x123), "{query}");
+            assert!(filter.matches(0x777), "{query}");
+        }
+        assert!(!parse_id_filter("!0/0").unwrap().unwrap().matches(0));
+    }
+
+    #[test]
+    fn id_filter_rejects_mixed_incomplete_and_oversized_expressions() {
+        assert_eq!(parse_id_filter(" "), Some(None));
+        for query in [
+            "!",
+            "!!123",
+            "123/",
+            "/7F0",
+            "123/7F0/1",
+            "123/20000000",
+            "20000000/0",
+            "123,",
+            ",123",
+            "123,,456",
+            "123,100..1FF",
+            "123,456/7FF",
+            "1..2/7FF",
+            "1FF..100",
+            "+123",
+            "0x",
+            "0xG",
+        ] {
+            assert_eq!(parse_id_filter(query), None, "{query}");
+        }
+        let max = vec!["123"; MAX_ID_LIST].join(",");
+        assert!(parse_id_filter(&max).is_some());
+        assert_eq!(parse_id_filter(&format!("{max},123")), None);
     }
 
     #[test]

@@ -318,7 +318,7 @@ impl Panels<'_> {
         ui.horizontal_wrapped(|ui| {
             ui.strong("View filters");
             for (label, value, hint) in [
-                ("CAN ID", &mut controls.id, "Hex or min..max"),
+                ("CAN ID", &mut controls.id, "ID/range/mask"),
                 (
                     "Sequence filter",
                     &mut controls.sequence,
@@ -1579,6 +1579,43 @@ mod tests {
                 .map(|row| row.event.id.sequence)
                 .collect::<Vec<_>>(),
             [2, 0, 3]
+        );
+    }
+
+    #[test]
+    fn id_expressions_are_independent_across_trace_panels_and_modes() {
+        let snapshot = captured_fixture();
+        let mut primary = Trace::default();
+        let mut comparison = Trace::default();
+        primary.controls.get_mut(TraceMode::Chronological).id = "120/7F0".into();
+        primary.controls.get_mut(TraceMode::Fixed).id = "!123".into();
+        comparison.controls.get_mut(TraceMode::Chronological).id = "123,1ABCDE".into();
+
+        let rows = primary.rows(&snapshot).unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|row| row.event.value.id().raw() & 0x7f0 == 0x120));
+        let rows = comparison.rows(&snapshot).unwrap();
+        assert!(rows.iter().any(|row| row.event.value.id().raw() == 0x123));
+        assert!(rows
+            .iter()
+            .any(|row| row.event.value.id().raw() == 0x1a_bcde));
+        assert!(rows
+            .iter()
+            .all(|row| matches!(row.event.value.id().raw(), 0x123 | 0x1a_bcde)));
+
+        primary.mode = TraceMode::Fixed;
+        assert!(primary
+            .rows(&snapshot)
+            .unwrap()
+            .iter()
+            .all(|row| row.event.value.id().raw() != 0x123));
+        primary.controls.get_mut(TraceMode::Fixed).clear_filters();
+        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "120/7F0");
+        assert_eq!(
+            comparison.controls.get(TraceMode::Chronological).id,
+            "123,1ABCDE"
         );
     }
 
