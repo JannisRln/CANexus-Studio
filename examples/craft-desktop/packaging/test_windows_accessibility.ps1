@@ -14,6 +14,9 @@ param(
     [switch] $CommandPaletteOnly,
 
     [Parameter()]
+    [switch] $ClipboardOnly,
+
+    [Parameter()]
     [switch] $Showcase
 )
 
@@ -29,6 +32,12 @@ if ([System.IO.Path]::GetExtension($fullExecutablePath) -ine '.exe') {
 }
 if ($KeyboardOnly -and $CommandPaletteOnly) {
     throw 'The -KeyboardOnly and -CommandPaletteOnly phases cannot run together.'
+}
+if ($ClipboardOnly -and ($KeyboardOnly -or $CommandPaletteOnly)) {
+    throw 'The -ClipboardOnly phase cannot run with another keyboard-only phase.'
+}
+if ($ClipboardOnly -and $env:GITHUB_ACTIONS -cne 'true') {
+    throw 'The -ClipboardOnly phase requires an isolated GitHub Actions runner because native Copy actions replace system clipboard contents.'
 }
 
 Add-Type -AssemblyName UIAutomationClient
@@ -411,6 +420,192 @@ function Invoke-WindowElement {
     }
 
     throw "The '$Name' control exposes no UI Automation Invoke, SelectionItem, or Toggle pattern."
+}
+
+function Initialize-ClipboardNativeInput {
+    if ('CanexusClipboardNative' -as [type]) {
+        return
+    }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CanexusClipboardNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr extraInfo;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input {
+        public uint type;
+        public MouseInput mouse;
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, Input[] inputs, int inputSize);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+
+    public static uint RightClickAt(int x, int y) {
+        if (!SetCursorPos(x, y)) return 0;
+        var inputs = new Input[2];
+        inputs[0].mouse.flags = 0x0008; // MOUSEEVENTF_RIGHTDOWN
+        inputs[1].mouse.flags = 0x0010; // MOUSEEVENTF_RIGHTUP
+        return SendInput(2, inputs, Marshal.SizeOf(typeof(Input)));
+    }
+}
+'@
+}
+
+function Assert-ClipboardWindowForeground {
+    param([System.Diagnostics.Process] $Process)
+
+    $Process.Refresh()
+    if ($Process.HasExited -or $Process.MainWindowHandle -eq [IntPtr]::Zero) {
+        throw 'CANexus Studio exited or lost its window during clipboard acceptance.'
+    }
+    $window = Get-ApplicationWindow -Process $Process
+    if ($null -eq $window -or $window.Current.ProcessId -ne $Process.Id) {
+        throw "The clipboard test window is not owned by CANexus Studio PID $($Process.Id)."
+    }
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle) {
+        throw 'Refusing clipboard-test mouse input because CANexus Studio is not the foreground window.'
+    }
+    return $window
+}
+
+function Bring-ClipboardWindowToForeground {
+    param([System.Diagnostics.Process] $Process)
+
+    $Process.Refresh()
+    if ($Process.HasExited -or $Process.MainWindowHandle -eq [IntPtr]::Zero) {
+        throw 'CANexus Studio exited or lost its window before clipboard acceptance.'
+    }
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle -and
+        -not [CanexusClipboardNative]::SetForegroundWindow($Process.MainWindowHandle)) {
+        throw 'Windows refused to foreground the CANexus Studio clipboard-test window; no mouse input was sent.'
+    }
+    $foregroundDeadline = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $foregroundDeadline -and
+        [CanexusClipboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle) {
+        Start-Sleep -Milliseconds 50
+    }
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $Process.MainWindowHandle) {
+        throw 'CANexus Studio did not become the foreground window; no mouse input was sent.'
+    }
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+}
+
+function Send-TargetRightClick {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [System.Windows.Automation.AutomationElement] $Element
+    )
+
+    $window = Assert-ClipboardWindowForeground -Process $Process
+    $current = $Element.Current
+    if ($current.ProcessId -ne $Process.Id -or $current.IsOffscreen -or
+        $current.BoundingRectangle.Width -le 0 -or $current.BoundingRectangle.Height -le 0) {
+        throw "Refusing right-click because the target is not a visible element owned by CANexus Studio PID $($Process.Id)."
+    }
+    $targetWindow = $window.Current.BoundingRectangle
+    $bounds = $current.BoundingRectangle
+    $x = [int] [Math]::Round($bounds.X + ($bounds.Width / 2))
+    $y = [int] [Math]::Round($bounds.Y + ($bounds.Height / 2))
+    if ($x -lt $targetWindow.X -or $x -ge $targetWindow.Right -or
+        $y -lt $targetWindow.Y -or $y -ge $targetWindow.Bottom) {
+        throw 'Refusing right-click because the UI Automation target bounds fall outside the CANexus Studio window.'
+    }
+    if ([CanexusClipboardNative]::RightClickAt($x, $y) -ne 2) {
+        throw 'Windows did not accept both right mouse button events for the UI Automation target.'
+    }
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+}
+
+function Invoke-OwnedWindowElement {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [System.Windows.Automation.AutomationElement] $Element,
+        [string] $Name
+    )
+
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    if ($Element.Current.ProcessId -ne $Process.Id -or -not $Element.Current.IsEnabled) {
+        throw "Refusing to invoke '$Name' because it is disabled or not owned by CANexus Studio PID $($Process.Id)."
+    }
+    Invoke-WindowElement -Element $Element -Name $Name
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+}
+
+function Find-FirstChronologicalIdCell {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window -and $window.Current.ProcessId -eq $Process.Id) {
+            $cells = @(
+                foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+                    try {
+                        $current = $element.Current
+                        $bounds = $current.BoundingRectangle
+                        if ($current.ProcessId -eq $Process.Id -and
+                            $current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
+                            $current.Name -ceq '123' -and -not $current.IsOffscreen -and
+                            $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+                            [pscustomobject]@{ Element = $element; Top = $bounds.Y; Left = $bounds.X }
+                        }
+                    }
+                    catch [System.Windows.Automation.ElementNotAvailableException] {
+                    }
+                }
+            )
+            if ($cells.Count -gt 0) {
+                return ($cells | Sort-Object Top, Left | Select-Object -First 1).Element
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Timed out after $TimeoutSeconds seconds waiting for the first visible CAN ID 123 cell in the CANexus Studio window."
+}
+
+function Wait-ForClipboardTextChange {
+    param(
+        [uint32] $PreviousSequence,
+        [string] $ExpectedText,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $sequenceChanged = $false
+    $lastReadError = $null
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $sequenceChanged = [CanexusClipboardNative]::GetClipboardSequenceNumber() -ne $PreviousSequence
+        if ($sequenceChanged) {
+            try {
+                if ((Get-Clipboard -Raw -ErrorAction Stop) -ceq $ExpectedText) {
+                    return
+                }
+            }
+            catch {
+                $lastReadError = $_.Exception.Message
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    $detail = if ($null -eq $lastReadError) { '' } else { " Last clipboard read error: $lastReadError" }
+    throw "The system clipboard did not change to the expected text within $TimeoutSeconds seconds (sequence changed: $sequenceChanged).$detail"
 }
 
 function Get-AccessibleElementName {
@@ -886,12 +1081,101 @@ function Invoke-CommandPaletteOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds)
 }
 
+function Invoke-TraceClipboardOnlyAcceptance {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    Initialize-ClipboardNativeInput
+    Bring-ClipboardWindowToForeground -Process $Process
+    [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+
+    $window = Get-ApplicationWindow -Process $Process
+    $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $hideComparison) {
+        Invoke-OwnedWindowElement -Process $Process -Element $hideComparison -Name 'Hide Comparison Trace'
+        [void] (Wait-ForApplicationElement -Process $Process -Name 'Show Comparison Trace' `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    }
+
+    # Keep one Trace and its default visible columns so the expected first
+    # chronological row is deterministic: sequence 0, CAN ID 123, bytes 12 34.
+    $window = Get-ApplicationWindow -Process $Process
+    $resetColumns = Find-WindowElement -Window $window -Name 'Reset columns' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -eq $resetColumns) {
+        $columns = Find-WindowElement -Window $window -Name 'Columns'
+        if ($null -eq $columns) {
+            throw 'The Trace column controls were not available to establish the clipboard fixture layout.'
+        }
+        Invoke-OwnedWindowElement -Process $Process -Element $columns -Name 'Columns'
+        $resetColumns = Wait-ForApplicationElement -Process $Process -Name 'Reset columns' `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    }
+    Invoke-OwnedWindowElement -Process $Process -Element $resetColumns -Name 'Reset columns'
+
+    $window = Get-ApplicationWindow -Process $Process
+    $chronological = Wait-ForWindowElement -Window $window -Name 'Chronological' `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $chronological -Name 'Chronological'
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Cycle (ms)' -Absent -TimeoutSeconds $TimeoutSeconds)
+    $clearFilters = Wait-ForApplicationElement -Process $Process -Name 'Clear filters' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $clearFilters -Name 'Clear filters'
+
+    $start = Wait-ForApplicationElement -Process $Process -Name 'Start' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $start -Name 'Start'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds)
+    $stop = Wait-ForApplicationElement -Process $Process -Name 'Stop' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $stop -Name 'Stop'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
+    $window = Assert-ClipboardWindowForeground -Process $Process
+    $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Send-TargetRightClick -Process $Process -Element $cell
+    $copyCell = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $copyCell -Name 'Copy cell'
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Absent -TimeoutSeconds $TimeoutSeconds)
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' `
+        -TimeoutSeconds $TimeoutSeconds
+
+    # Reacquire the live cell after the first popup, then verify the exact
+    # visible six-column TSV without changing or clearing any prior clipboard.
+    $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
+    $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Send-TargetRightClick -Process $Process -Element $cell
+    $copyRow = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $copyRow -Name 'Copy displayed row (TSV)'
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Absent -TimeoutSeconds $TimeoutSeconds)
+    $expectedRow = "0`t0`tCAN 1`t123`tClassic`t12 34"
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow `
+        -TimeoutSeconds $TimeoutSeconds
+}
+
 try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
     if ($Showcase) {
-        if ($KeyboardOnly -or $CommandPaletteOnly) {
+        if ($KeyboardOnly -or $CommandPaletteOnly -or $ClipboardOnly) {
             throw 'The -Showcase and keyboard-only phases cannot run together.'
         }
         $showcaseControls = Wait-ForShowcaseControls -Process $application -TimeoutSeconds $TimeoutSeconds
@@ -939,6 +1223,12 @@ public static class CanexusKeyboardNative {
 
         Invoke-CommandPaletteOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
         Write-Output 'Windows command palette keyboard UIA passed: Ctrl+K focused Type a command, Escape dismissed it and restored Commands (Ctrl+K), and querying Reset workspace panels followed by Enter restored the Inspector pane. All native keys were foreground- and PID-guarded.'
+        return
+    }
+
+    if ($ClipboardOnly) {
+        Invoke-TraceClipboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        Write-Output 'Windows Trace clipboard acceptance passed: native Copy actions placed the exact cell and visible-row TSV text on the system clipboard. The harness did not clear or seed clipboard contents.'
         return
     }
 
