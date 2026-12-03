@@ -271,12 +271,8 @@ def trace_drag(source, target):
 def verify_trace_columns(app):
     find("Trace", "page tab")
     find("Comparison Trace", "page tab")
-    columns = poll(lambda nodes: [node for role, name, node in nodes
-                                  if role == "toggle button" and name == "Columns"]
-                   if len([1 for role, name, _ in nodes if role == "toggle button" and name == "Columns"]) == 2
-                   else None, "both Trace Columns controls missing")
-    for node in columns:
-        assert node.do_action(0), "cannot open Trace Columns controls"
+    click("Columns", "toggle button")
+    click("Comparison Columns", "toggle button")
 
     default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
     assert trace_order("primary")[:6] == default, ("primary initial headers", trace_order("primary"))
@@ -349,12 +345,8 @@ def verify_trace_columns(app):
 
 
 def verify_trace_columns_restart():
-    columns = poll(lambda nodes: [node for role, name, node in nodes
-                                  if role == "toggle button" and name == "Columns"]
-                   if len([1 for role, name, _ in nodes if role == "toggle button" and name == "Columns"]) == 2
-                   else None, "both Trace Columns controls missing after restart")
-    for node in columns:
-        assert node.do_action(0), "cannot open Trace Columns controls after restart"
+    click("Columns", "toggle button")
+    click("Comparison Columns", "toggle button")
     assert trace_order("primary")[:6] == ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
     assert trace_order("comparison")[:6] == ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
     assert trace_spins("primary")[0][1] == 112
