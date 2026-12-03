@@ -43,7 +43,6 @@ Core services own time correlation, session lifecycle, event routing, backpressu
 | REQ-NET-011 | P2 | Proposed | Add Ethernet interface discovery and PCAP-based packet capture as a separate implementation milestone. |
 | REQ-NET-012 | P2 | Proposed | Enable future DoIP, SOME/IP, XCP on Ethernet and TCP/UDP packet inspection via separately scoped plugins. |
 | REQ-NET-013 | P2 | Proposed | Support mixed CAN/Ethernet time views when synchronization/provenance is sufficient. |
-
 | REQ-NET-014 | P0 | Accepted | Before stabilizing the public transport/plugin SDK, prove network-independent capture with a deterministic synthetic Ethernet source using the same headless session, capability registration, typed batch routing, bounded memory and consumer contracts as CAN, without requiring physical hardware or changing the CAN frame representation. |
 
 ## Synthetic Ethernet architecture gate (REQ-NET-014)
