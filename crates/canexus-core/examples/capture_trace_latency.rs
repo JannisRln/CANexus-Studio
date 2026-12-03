@@ -41,11 +41,94 @@ const FLUSH_AFTER: Duration = Duration::from_millis(1);
 const STOP_GRACE: Duration = Duration::from_millis(500);
 const HISTOGRAM_BUCKETS: usize = 1_001;
 const HISTOGRAM_OVERFLOW_BUCKET: usize = HISTOGRAM_BUCKETS - 1;
+const MAX_CATCH_UP_STREAK: u64 = 4;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PacingMode {
+    #[default]
+    ResetOnLateness,
+    BoundedCatchUp,
+}
+
+impl PacingMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ResetOnLateness => "reset",
+            Self::BoundedCatchUp => "catch-up",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Config {
     rate: u64,
     duration_ms: u64,
+    pacing_mode: PacingMode,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PacingStats {
+    late_deadline_events: u64,
+    max_completion_lateness_ns: u64,
+    catch_up_events: u64,
+    max_catch_up_streak: u64,
+    schedule_rebases: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PacingSchedule {
+    mode: PacingMode,
+    period_ns: u64,
+    next_deadline_ns: u64,
+    catch_up_streak: u64,
+    stats: PacingStats,
+}
+
+impl PacingSchedule {
+    fn new(period_ns: u64, mode: PacingMode) -> Self {
+        Self {
+            mode,
+            period_ns,
+            next_deadline_ns: period_ns,
+            catch_up_streak: 0,
+            stats: PacingStats::default(),
+        }
+    }
+
+    fn event_started(&mut self, deadline_ns: u64, start_ns: u64) {
+        if self.mode == PacingMode::BoundedCatchUp && start_ns > deadline_ns {
+            self.stats.catch_up_events = self.stats.catch_up_events.saturating_add(1);
+            self.catch_up_streak = self.catch_up_streak.saturating_add(1);
+            self.stats.max_catch_up_streak =
+                self.stats.max_catch_up_streak.max(self.catch_up_streak);
+        } else {
+            self.catch_up_streak = 0;
+        }
+    }
+
+    fn event_completed(&mut self, deadline_ns: u64, completed_ns: u64) -> Result<(), String> {
+        let late = completed_ns > deadline_ns;
+        if late {
+            let lateness = completed_ns - deadline_ns;
+            self.stats.late_deadline_events = self.stats.late_deadline_events.saturating_add(1);
+            self.stats.max_completion_lateness_ns =
+                self.stats.max_completion_lateness_ns.max(lateness);
+        }
+
+        let rebase = match self.mode {
+            PacingMode::ResetOnLateness => late,
+            PacingMode::BoundedCatchUp => self.catch_up_streak >= MAX_CATCH_UP_STREAK,
+        };
+        let base_ns = if rebase { completed_ns } else { deadline_ns };
+        self.next_deadline_ns = base_ns
+            .checked_add(self.period_ns)
+            .ok_or_else(|| "Pacing deadline exceeded u64 nanoseconds".to_owned())?;
+        if rebase {
+            self.stats.schedule_rebases = self.stats.schedule_rebases.saturating_add(1);
+            self.catch_up_streak = 0;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,7 +163,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS]");
+            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up]");
             eprintln!("DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum).");
             ExitCode::FAILURE
         }
@@ -159,10 +242,13 @@ fn run(config: Config) -> Result<(), String> {
             let mut accepted = 0_u64;
             let mut offered = 0_u64;
             let mut producer_rejections = 0_u64;
-            let mut pacing_deadline = started;
             let event_period_ns = 1_000_000_000_u64 / config.rate;
+            let mut pacing_schedule = PacingSchedule::new(event_period_ns, config.pacing_mode);
             for event_index in 0..requested {
-                pacing_deadline += Duration::from_nanos(event_period_ns);
+                let pacing_deadline_ns = pacing_schedule.next_deadline_ns;
+                let pacing_deadline = started
+                    .checked_add(Duration::from_nanos(pacing_deadline_ns))
+                    .ok_or_else(|| "Pacing deadline exceeds Instant range".to_owned())?;
                 wait_until(pacing_deadline);
 
                 let source_index = (event_index % SOURCE_COUNT as u64) as usize;
@@ -170,6 +256,7 @@ fn run(config: Config) -> Result<(), String> {
                 let channel = ChannelId::new(source_index as u32);
                 let source_sequence = sequence[source_index];
                 let now_ns = elapsed_ns(started)?;
+                pacing_schedule.event_started(pacing_deadline_ns, now_ns);
                 let event = make_event(source, channel, source_sequence, now_ns);
                 offered += 1;
                 match input.submit(generation, event) {
@@ -183,7 +270,7 @@ fn run(config: Config) -> Result<(), String> {
                     Err(error) => return Err(format!("Capture input failed: {error:?}")),
                 }
                 sequence[source_index] = source_sequence.saturating_add(1);
-                pacing_deadline = pacing_deadline.max(Instant::now());
+                pacing_schedule.event_completed(pacing_deadline_ns, elapsed_ns(started)?)?;
             }
             Ok((
                 offered,
@@ -191,6 +278,7 @@ fn run(config: Config) -> Result<(), String> {
                 producer_rejections,
                 accepted_checksum,
                 sequence,
+                pacing_schedule.stats,
             ))
         })();
         let submission_elapsed = started.elapsed();
@@ -209,8 +297,14 @@ fn run(config: Config) -> Result<(), String> {
                 }
             };
         }
-        let (offered, accepted, producer_rejections, accepted_checksum, sequence_counts) =
-            producer_result?;
+        let (
+            offered,
+            accepted,
+            producer_rejections,
+            accepted_checksum,
+            sequence_counts,
+            pacing_stats,
+        ) = producer_result?;
         if let Some(error) = reader_error {
             return Err(error);
         }
@@ -225,6 +319,7 @@ fn run(config: Config) -> Result<(), String> {
             &final_status,
             &summaries,
             &sequence_counts,
+            pacing_stats,
             started,
             budget_bytes,
         )
@@ -466,8 +561,8 @@ impl Default for LatencyHistogram {
 }
 
 fn parse_args(args: &[&str]) -> Result<Config, String> {
-    if args.len() > 2 {
-        return Err("Expected at most an event rate and a duration".into());
+    if args.len() > 3 {
+        return Err("Expected at most an event rate, duration and pacing mode".into());
     }
     let rate = args.first().map_or(Ok(DEFAULT_RATE), |value| {
         value
@@ -479,12 +574,23 @@ fn parse_args(args: &[&str]) -> Result<Config, String> {
             .parse::<u64>()
             .map_err(|_| "Duration must be an integer".to_owned())
     })?;
+    let pacing_mode = args
+        .get(2)
+        .map_or(Ok(PacingMode::default()), |value| match *value {
+            "reset" => Ok(PacingMode::ResetOnLateness),
+            "catch-up" => Ok(PacingMode::BoundedCatchUp),
+            _ => Err("Pacing mode must be reset or catch-up".to_owned()),
+        })?;
     if !(1..=MAX_RATE).contains(&rate)
         || !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&duration_ms)
     {
         return Err("Invalid rate or duration".into());
     }
-    Ok(Config { rate, duration_ms })
+    Ok(Config {
+        rate,
+        duration_ms,
+        pacing_mode,
+    })
 }
 
 fn requested_events(config: Config) -> Result<u64, String> {
@@ -514,6 +620,7 @@ fn report(
     final_status: &canexus_core::session::SessionStatus,
     summaries: &[ReaderSummary],
     offered_per_source: &[u64; SOURCE_COUNT],
+    pacing_stats: PacingStats,
     started: Instant,
     budget_bytes: usize,
 ) -> Result<(), String> {
@@ -638,6 +745,25 @@ fn report(
     println!("target_events_per_second={}", config.rate);
     println!("duration_ms={}", config.duration_ms);
     println!("duration_semantics=nominal_pacing_schedule_not_wall_deadline");
+    println!("pacing_mode={}", config.pacing_mode.as_str());
+    println!("pacing_period_ns={}", 1_000_000_000_u64 / config.rate);
+    println!(
+        "pacing_late_deadline_events={}",
+        pacing_stats.late_deadline_events
+    );
+    println!(
+        "pacing_max_completion_lateness_ns={}",
+        pacing_stats.max_completion_lateness_ns
+    );
+    println!("pacing_schedule_rebases={}", pacing_stats.schedule_rebases);
+    println!("pacing_catch_up_events={}", pacing_stats.catch_up_events);
+    println!(
+        "pacing_max_catch_up_streak={}",
+        pacing_stats.max_catch_up_streak
+    );
+    println!("pacing_catch_up_streak_limit={MAX_CATCH_UP_STREAK}");
+    println!("pacing_lateness_boundary=submit_completion_vs_scheduled_deadline");
+    println!("pacing_catch_up_boundary=event_start_after_deadline");
     println!("sources={SOURCE_COUNT}");
     println!("process_id={}", std::process::id());
     println!("platform_os={}", std::env::consts::OS);
@@ -737,6 +863,8 @@ fn report(
         || metadata_mismatches != 0
         || clock_anomalies != 0
         || accepted_checksum != delivered_checksum
+        || pacing_stats.max_catch_up_streak > MAX_CATCH_UP_STREAK
+        || (config.pacing_mode == PacingMode::ResetOnLateness && pacing_stats.catch_up_events != 0)
         || receiver_overflow != 0
         || stop_discarded != 0
         || budget_rejections != 0
@@ -756,27 +884,70 @@ mod tests {
             parse_args(&[]),
             Ok(Config {
                 rate: DEFAULT_RATE,
-                duration_ms: DEFAULT_DURATION_MS
+                duration_ms: DEFAULT_DURATION_MS,
+                pacing_mode: PacingMode::ResetOnLateness,
             })
         );
         assert_eq!(
             parse_args(&["40000", "500"]),
             Ok(Config {
                 rate: 40_000,
-                duration_ms: 500
+                duration_ms: 500,
+                pacing_mode: PacingMode::ResetOnLateness,
             })
         );
         assert_eq!(
             parse_args(&["50000", "1800000"]),
             Ok(Config {
                 rate: 50_000,
-                duration_ms: MAX_DURATION_MS
+                duration_ms: MAX_DURATION_MS,
+                pacing_mode: PacingMode::ResetOnLateness,
+            })
+        );
+        assert_eq!(
+            parse_args(&["50000", "1000", "catch-up"]),
+            Ok(Config {
+                rate: 50_000,
+                duration_ms: 1_000,
+                pacing_mode: PacingMode::BoundedCatchUp,
             })
         );
         assert!(parse_args(&["0"]).is_err());
         assert!(parse_args(&["50000", "99"]).is_err());
         assert!(parse_args(&["50000", "1800001"]).is_err());
         assert!(parse_args(&["1", "100", "extra"]).is_err());
+    }
+
+    #[test]
+    fn bounded_catch_up_rebases_after_four_late_starts() {
+        let mut schedule = PacingSchedule::new(10, PacingMode::BoundedCatchUp);
+        for (start, completed) in [(20, 25), (25, 25), (35, 35), (45, 45)] {
+            let deadline = schedule.next_deadline_ns;
+            schedule.event_started(deadline, start);
+            schedule.event_completed(deadline, completed).unwrap();
+        }
+        assert_eq!(schedule.stats.catch_up_events, MAX_CATCH_UP_STREAK);
+        assert_eq!(schedule.stats.max_catch_up_streak, MAX_CATCH_UP_STREAK);
+        assert_eq!(schedule.stats.schedule_rebases, 1);
+        assert_eq!(schedule.next_deadline_ns, 55);
+
+        let deadline = schedule.next_deadline_ns;
+        schedule.event_started(deadline, deadline);
+        schedule.event_completed(deadline, deadline).unwrap();
+        assert_eq!(schedule.stats.max_catch_up_streak, MAX_CATCH_UP_STREAK);
+        assert_eq!(schedule.stats.schedule_rebases, 1);
+    }
+
+    #[test]
+    fn reset_mode_rebases_after_each_late_completion() {
+        let mut schedule = PacingSchedule::new(10, PacingMode::ResetOnLateness);
+        for (deadline, start, completed, next) in [(10, 10, 14, 24), (24, 24, 28, 38)] {
+            schedule.event_started(deadline, start);
+            schedule.event_completed(deadline, completed).unwrap();
+            assert_eq!(schedule.next_deadline_ns, next);
+        }
+        assert_eq!(schedule.stats.catch_up_events, 0);
+        assert_eq!(schedule.stats.schedule_rebases, 2);
     }
 
     #[test]
@@ -837,12 +1008,14 @@ mod tests {
             requested_events(Config {
                 rate: MAX_RATE,
                 duration_ms: MAX_DURATION_MS,
+                pacing_mode: PacingMode::ResetOnLateness,
             }),
             Ok(450_000_000)
         );
         assert!(requested_events(Config {
             rate: u64::MAX,
             duration_ms: MAX_DURATION_MS,
+            pacing_mode: PacingMode::ResetOnLateness,
         })
         .is_err());
     }
