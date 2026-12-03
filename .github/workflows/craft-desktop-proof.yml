@@ -186,6 +186,12 @@ jobs:
         shell: powershell
         run: |
           & ./packaging/test_windows_accessibility.ps1 (Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe")
+      - name: Exercise the installed Windows app with keyboard input
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          & ./packaging/test_windows_accessibility.ps1 (Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe") -KeyboardOnly
       - name: Verify Windows per-user installer and uninstall lifecycle
         if: runner.os == 'Windows'
         timeout-minutes: 3
