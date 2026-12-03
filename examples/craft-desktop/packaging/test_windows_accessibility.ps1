@@ -489,22 +489,37 @@ function Wait-ForFocusedElement {
 function Wait-ForFocusedNamedElement {
     param(
         [System.Diagnostics.Process] $Process,
-        [string] $Name,
+        [string] $ExpectedValue,
+        [ValidateSet('Name', 'HelpText')]
+        [string] $Property = 'Name',
         [System.Windows.Automation.ControlType] $ControlType,
         [int] $TimeoutSeconds
     )
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $focused = Get-OwnedFocusedElement -Process $Process
-        if ($null -ne $focused -and
-            $focused.Current.ControlType -eq $ControlType -and
-            (Get-AccessibleElementName -Element $focused) -ceq $Name) {
-            return $focused
+        try {
+            $focused = Get-OwnedFocusedElement -Process $Process
+            if ($null -ne $focused) {
+                $current = $focused.Current
+                $value = if ($Property -eq 'HelpText') {
+                    $current.HelpText
+                }
+                else {
+                    Get-AccessibleElementName -Element $focused
+                }
+                if ($current.ControlType -eq $ControlType -and $value -ceq $ExpectedValue) {
+                    return $focused
+                }
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            # UIA may invalidate a focused proxy between obtaining it and
+            # reading Current; retry until the bounded deadline.
         }
         Start-Sleep -Milliseconds 50
     }
-    throw "UI Automation did not focus '$Name' ($($ControlType.ProgrammaticName)) within $TimeoutSeconds seconds."
+    throw "UI Automation did not focus an element with $Property '$ExpectedValue' ($($ControlType.ProgrammaticName)) within $TimeoutSeconds seconds."
 }
 
 function Focus-TargetByTab {
@@ -814,7 +829,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window $window `
         -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
-    [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Type a command' `
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
 
     Send-TargetKey -Process $Process -Keys '{ESC}'
@@ -822,7 +837,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window $window `
         -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
-    [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Commands (Ctrl+K)' `
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Commands (Ctrl+K)' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
@@ -835,7 +850,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window $window `
         -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
-    [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Type a command' `
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys 'Reset workspace panels'
     $window = Get-ApplicationWindow -Process $Process
@@ -846,7 +861,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window $window `
         -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
-    [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Commands (Ctrl+K)' `
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Commands (Ctrl+K)' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window -Name 'Hide Inspector' `
