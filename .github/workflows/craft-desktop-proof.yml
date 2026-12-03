@@ -256,6 +256,7 @@ jobs:
             examples/craft-desktop/dist/installed-imports.txt
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && (success() || (runner.os == 'Linux' && hashFiles('examples/craft-desktop/dist/*.deb') != '')) }}
         with:
           name: CANexus-Studio-${{ matrix.os }}
           path: |
