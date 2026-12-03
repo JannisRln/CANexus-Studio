@@ -10,6 +10,11 @@
 
 The `992c862` checkpoint below is a historical record; the current main integration is documented in the update above. Earlier checkpoints `c651157`, `cfb3e8f`, `1834bda`, `55519e8`, `92158b5`, `c00e11f` and `635dfb3` remain tied to their exact CI runs or artifact reviews below. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
+## DEV-025 Trace CAN ID expressions (2026-12-03)
+
+- Branch `feat/DEV-025-trace-can-id-mask`, stacked on the egui-only workspace branch: extends the existing view filter with bounded numeric ID masks, lists (maximum 64 entries) and optional negation of a single expression. Exact IDs and inclusive ranges retain their behavior. The same parser serves both panels and display modes; no capture or hardware acceptance behavior changes.
+- Partial coverage of REQ-TRACE-002, REQ-TRACE-008 and REQ-TRACE-027. Unit tests cover mask normalization and 29-bit boundaries, lists, negation, invalid syntax, list limits and independent panel/mode state. Local Rust verification is unavailable; branch CI must verify formatting, Clippy, build and tests before integration. No requirement or DEV task is marked Done.
+
 ## DEV-025 egui-only build integration (2026-12-03)
 
 - Owner direction: no Slint/pbSlintDock in the active implementation. Branch `feat/DEV-025-egui-only-workspace` incorporates the existing `canexus-studio` desktop package into the root Cargo workspace, centralizes its pinned dependency graph, removes the retired host and switches the workspace CI to the new host. The earlier baseline is preserved at [`98e73db`](https://github.com/JannisRln/CANexus-Studio/commit/98e73db07c96dcf4e0b530bd11dfab5c86375569).

@@ -97,8 +97,7 @@ impl ModeControls {
                     .filter(|channel| (1..=u64::from(u32::MAX) + 1).contains(channel))
             })
             .ok_or("Enter a channel number or an inclusive range, such as 1..2.")?,
-            id: parse_id_filter(&self.id)
-                .ok_or("Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.")?,
+            id: parse_id_filter(&self.id).ok_or(ID_FILTER_ERROR)?,
             format: self.format,
             data: parse_data(&self.data)
                 .ok_or("Enter up to 64 hexadecimal byte pairs, such as 12AB or 12 AB.")?,
@@ -161,6 +160,8 @@ impl TraceFilters {
 }
 
 const MAX_ID_LIST: usize = 64;
+const ID_FILTER_ERROR: &str =
+    "Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum IdMatch {
@@ -179,7 +180,7 @@ impl IdFilter {
     fn matches(&self, id: u32) -> bool {
         let matched = match &self.matcher {
             IdMatch::Range(range) => range.contains(&id),
-            IdMatch::Mask { value, mask } => id & mask == *value,
+            IdMatch::Mask { value, mask } => id & *mask == *value,
             IdMatch::List(ids) => ids.binary_search(&id).is_ok(),
         };
         matched != self.exclude

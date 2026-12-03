@@ -602,8 +602,15 @@ impl Panels<'_> {
     }
 }
 
+const CAN_ID_FILTER_HELP: &str =
+    "Hex ID, range 100..1FF, mask 120/7F0, list 123,456. Prefix ! to exclude.";
+
 fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    let label = ui.label(label);
+    let label = if label == "CAN ID" {
+        ui.label(label).on_hover_text(CAN_ID_FILTER_HELP)
+    } else {
+        ui.label(label)
+    };
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
@@ -619,7 +626,11 @@ fn trace_filter_field_with_accessible_name(
     hint: &str,
     accessible_name: &str,
 ) {
-    ui.label(label);
+    if label == "CAN ID" {
+        ui.label(label).on_hover_text(CAN_ID_FILTER_HELP);
+    } else {
+        ui.label(label);
+    }
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
