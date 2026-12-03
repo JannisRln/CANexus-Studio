@@ -647,6 +647,125 @@ struct App {
     smoke_stopped: bool,
     preview: bool,
     preview_ready: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    palette_focus_pending: bool,
+    palette_return_focus: Option<Option<egui::Id>>,
+    palette_focus_ids: Vec<egui::Id>,
+    palette_had_focus: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandId {
+    StartCapture,
+    StopCapture,
+    SaveLayout,
+    RestoreLayout,
+    ResetPanels,
+}
+
+#[derive(Clone, Copy)]
+struct Command {
+    id: CommandId,
+    label: &'static str,
+    keywords: &'static str,
+}
+
+const COMMANDS: &[Command] = &[
+    Command {
+        id: CommandId::StartCapture,
+        label: "Start virtual capture",
+        keywords: "capture start virtual CAN",
+    },
+    Command {
+        id: CommandId::StopCapture,
+        label: "Stop virtual capture",
+        keywords: "capture stop virtual CAN",
+    },
+    Command {
+        id: CommandId::SaveLayout,
+        label: "Save workspace layout",
+        keywords: "workspace layout save",
+    },
+    Command {
+        id: CommandId::RestoreLayout,
+        label: "Restore workspace layout",
+        keywords: "workspace layout restore",
+    },
+    Command {
+        id: CommandId::ResetPanels,
+        label: "Reset workspace panels",
+        keywords: "workspace panels reset default",
+    },
+];
+
+fn matching_commands(query: &str) -> Vec<&'static Command> {
+    let query = query.trim().to_lowercase();
+    COMMANDS
+        .iter()
+        .filter(|item| {
+            query.is_empty()
+                || item.label.to_lowercase().contains(&query)
+                || item.keywords.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn keyboard_activated_command(query: &str, selected: usize, activate: bool) -> Option<CommandId> {
+    activate
+        .then(|| matching_commands(query).get(selected).map(|item| item.id))
+        .flatten()
+}
+
+fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id]) -> bool {
+    focused.is_some_and(|id| palette_ids.contains(&id))
+}
+
+fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bool) -> bool {
+    current_focus || (had_focus && !pointer_clicked)
+}
+
+fn commands_toolbar_button(ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Id>) {
+    let response = ui
+        .button("Commands (Ctrl+K)")
+        .on_hover_text("Open the command palette");
+    let rect = response.rect;
+    let clicked = response.clicked().then(|| {
+        response.request_focus();
+        response.id
+    });
+    (rect, clicked)
+}
+
+fn request_command_palette(
+    is_open: &mut bool,
+    focus_pending: &mut bool,
+    return_focus: &mut Option<Option<egui::Id>>,
+    previous_focus: Option<egui::Id>,
+) {
+    if !*is_open {
+        *return_focus = Some(previous_focus);
+        *is_open = true;
+        *focus_pending = true;
+    }
+}
+
+fn command_unavailable_reason(
+    id: CommandId,
+    capture_active: bool,
+    capture_stopping: bool,
+    layout_enabled: bool,
+) -> Option<&'static str> {
+    match id {
+        CommandId::StartCapture if capture_active => Some("Capture is already running."),
+        CommandId::StopCapture if !capture_active => Some("No capture is running."),
+        CommandId::StopCapture if capture_stopping => Some("Capture is already stopping."),
+        CommandId::SaveLayout | CommandId::RestoreLayout if !layout_enabled => {
+            Some("Layout persistence is disabled in this preview mode.")
+        }
+        _ => None,
+    }
 }
 
 impl App {
@@ -705,6 +824,13 @@ impl App {
             smoke_stopped: false,
             preview: preview_mode.is_some(),
             preview_ready: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_focus_pending: false,
+            palette_return_focus: None,
+            palette_focus_ids: Vec::new(),
+            palette_had_focus: false,
         };
         if smoke || preview_mode.is_some() {
             app.start();
@@ -713,41 +839,18 @@ impl App {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
-        if let Some(path) = &self.layout_path {
-            if ui.button("Save layout").clicked() {
-                self.layout_message = Some(
-                    match workspace_layout::save(
-                        path,
-                        &self.layout,
-                        &self.trace.columns,
-                        &self.comparison_trace.columns,
-                        &self.column_presets,
-                    ) {
-                        Ok(()) => "Layout saved".into(),
-                        Err(error) => format!("Unable to save layout: {error}"),
-                    },
-                );
+        for (id, label) in [
+            (CommandId::SaveLayout, "Save layout"),
+            (CommandId::RestoreLayout, "Restore layout"),
+            (CommandId::ResetPanels, "Reset panels"),
+        ] {
+            let available = self.command_availability(id).is_none();
+            let button = ui.add_enabled(available, egui::Button::new(label));
+            if !available {
+                button.on_disabled_hover_text(self.command_availability(id).unwrap_or_default());
+            } else if button.clicked() {
+                self.execute_command(id);
             }
-            if ui.button("Restore layout").clicked() {
-                self.layout_message = Some(match workspace_layout::load(path) {
-                    Ok(Some(saved)) => {
-                        self.layout = saved.layout;
-                        self.trace.columns = saved.trace_columns;
-                        self.comparison_trace.columns = saved.comparison_columns;
-                        self.column_presets = saved.column_presets;
-                        self.trace.selected_preset.clear();
-                        self.comparison_trace.selected_preset.clear();
-                        self.preset_message = None;
-                        "Layout restored".into()
-                    }
-                    Ok(None) => "No saved layout".into(),
-                    Err(error) => format!("Unable to restore layout: {error}"),
-                });
-            }
-        }
-        if ui.button("Reset panels").clicked() {
-            self.layout = default_layout();
-            self.layout_message = None;
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -791,6 +894,203 @@ impl App {
         }
     }
 
+    fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        command_unavailable_reason(
+            id,
+            self.capture.is_some(),
+            self.capture.as_ref().is_some_and(Capture::is_stopping),
+            self.layout_path.is_some(),
+        )
+    }
+
+    fn execute_command(&mut self, id: CommandId) {
+        if self.command_availability(id).is_some() {
+            return;
+        }
+        match id {
+            CommandId::StartCapture => self.start(),
+            CommandId::StopCapture => {
+                if let Some(capture) = &mut self.capture {
+                    capture.stop();
+                }
+            }
+            CommandId::SaveLayout => {
+                let path = self.layout_path.as_deref().expect("availability checked");
+                self.layout_message = Some(
+                    match workspace_layout::save(
+                        path,
+                        &self.layout,
+                        &self.trace.columns,
+                        &self.comparison_trace.columns,
+                        &self.column_presets,
+                    ) {
+                        Ok(()) => "Layout saved".into(),
+                        Err(error) => format!("Unable to save layout: {error}"),
+                    },
+                );
+            }
+            CommandId::RestoreLayout => {
+                let path = self.layout_path.as_deref().expect("availability checked");
+                self.layout_message = Some(match workspace_layout::load(path) {
+                    Ok(Some(saved)) => {
+                        self.layout = saved.layout;
+                        self.trace.columns = saved.trace_columns;
+                        self.comparison_trace.columns = saved.comparison_columns;
+                        self.column_presets = saved.column_presets;
+                        self.trace.selected_preset.clear();
+                        self.comparison_trace.selected_preset.clear();
+                        self.preset_message = None;
+                        "Layout restored".into()
+                    }
+                    Ok(None) => "No saved layout".into(),
+                    Err(error) => format!("Unable to restore layout: {error}"),
+                });
+            }
+            CommandId::ResetPanels => {
+                self.layout = default_layout();
+                self.layout_message = None;
+            }
+        }
+    }
+
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        // `egui_wants_keyboard_input` includes every focused widget (buttons too).
+        // Only text editors need to keep Ctrl/Command+K for their own editing.
+        let editable_focused = ctx.text_edit_focused();
+        let open_shortcut = !editable_focused
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        if open_shortcut {
+            request_command_palette(
+                &mut self.palette_open,
+                &mut self.palette_focus_pending,
+                &mut self.palette_return_focus,
+                ctx.memory(|memory| memory.focused()),
+            );
+        }
+        let focus_search = std::mem::take(&mut self.palette_focus_pending);
+        if !self.palette_open {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let palette_has_focus =
+            focus_search || palette_has_keyboard_focus(focused, &self.palette_focus_ids);
+        // egui gives Escape to the focus manager before this frame's widgets run.
+        // Retain Escape ownership for that one focus-surrender frame, unless a
+        // pointer click has already moved interaction outside the palette.
+        let close = palette_owns_escape(
+            palette_has_focus,
+            self.palette_had_focus,
+            ctx.input(|input| input.pointer.any_click()),
+        ) && ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let navigate_down = palette_has_focus
+            && ctx
+                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        let navigate_up = palette_has_focus
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+        let activate = palette_has_focus
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let mut selected = None;
+        let mut entries = Vec::new();
+        let mut focus_ids = Vec::new();
+        egui::Window::new("Command palette")
+            .id(egui::Id::unique("command-palette"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+            .show(ctx, |ui| {
+                ui.label("Search commands · ↑/↓ to select · Enter to run · Esc to close");
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Type a command")
+                        .desired_width(360.0)
+                        .event_filter(egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                            ..Default::default()
+                        })
+                        .id_salt("command-palette-search"),
+                );
+                focus_ids.push(search.id);
+                if focus_search {
+                    search.request_focus();
+                }
+                let query_changed = search.changed();
+                entries = matching_commands(&self.palette_query);
+                if query_changed || entries.is_empty() {
+                    self.palette_selected = 0;
+                } else {
+                    self.palette_selected = self.palette_selected.min(entries.len() - 1);
+                    if navigate_down {
+                        self.palette_selected = (self.palette_selected + 1) % entries.len();
+                    }
+                    if navigate_up {
+                        self.palette_selected = self
+                            .palette_selected
+                            .checked_sub(1)
+                            .unwrap_or(entries.len() - 1);
+                    }
+                }
+                for (index, item) in entries.iter().enumerate() {
+                    let reason = self.command_availability(item.id);
+                    let text = if let Some(reason) = reason {
+                        format!("{} — unavailable: {reason}", item.label)
+                    } else {
+                        item.label.to_owned()
+                    };
+                    let response = ui
+                        .add_enabled(
+                            reason.is_none(),
+                            egui::Button::new(text).selected(index == self.palette_selected),
+                        )
+                        .on_hover_text(item.keywords);
+                    focus_ids.push(response.id);
+                    if response.has_focus() {
+                        self.palette_selected = index;
+                    }
+                    if response.clicked() {
+                        selected = Some(item.id);
+                    }
+                }
+            });
+        self.palette_focus_ids = focus_ids;
+        let current_focus = ctx.memory(|memory| memory.focused());
+        self.palette_had_focus = palette_has_keyboard_focus(current_focus, &self.palette_focus_ids);
+        if close {
+            self.close_command_palette(ctx);
+            return;
+        }
+        if selected.is_none() {
+            selected =
+                keyboard_activated_command(&self.palette_query, self.palette_selected, activate);
+        }
+        if let Some(id) = selected {
+            if self.command_availability(id).is_none() {
+                self.execute_command(id);
+                self.close_command_palette(ctx);
+            }
+        }
+    }
+
+    fn close_command_palette(&mut self, ctx: &egui::Context) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_focus_pending = false;
+        self.palette_focus_ids.clear();
+        self.palette_had_focus = false;
+        if let Some(previous_focus) = self.palette_return_focus.take() {
+            match previous_focus {
+                Some(id) => ctx.memory_mut(|memory| memory.request_focus(id)),
+                None => {
+                    if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                        ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    }
+                }
+            }
+        }
+    }
+
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -801,6 +1101,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.command_palette(ui.ctx());
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
@@ -822,19 +1123,28 @@ impl eframe::App for App {
             ui.heading("CANexus Studio");
             ui.separator();
             ui.label("Virtual CAN / CAN FD");
-            if ui
-                .add_enabled(self.capture.is_none(), egui::Button::new("Start"))
-                .clicked()
-            {
-                self.start();
+            let start_reason = self.command_availability(CommandId::StartCapture);
+            let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
+            if let Some(reason) = start_reason {
+                start.on_disabled_hover_text(reason);
+            } else if start.clicked() {
+                self.execute_command(CommandId::StartCapture);
             }
-            if let Some(capture) = &mut self.capture {
-                if ui
-                    .add_enabled(!capture.is_stopping(), egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    capture.stop();
-                }
+            let stop_reason = self.command_availability(CommandId::StopCapture);
+            let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop"));
+            if let Some(reason) = stop_reason {
+                stop.on_disabled_hover_text(reason);
+            } else if stop.clicked() {
+                self.execute_command(CommandId::StopCapture);
+            }
+            let (_, commands_clicked) = commands_toolbar_button(ui);
+            if let Some(button_id) = commands_clicked {
+                request_command_palette(
+                    &mut self.palette_open,
+                    &mut self.palette_focus_pending,
+                    &mut self.palette_return_focus,
+                    Some(button_id),
+                );
             }
             if ui
                 .button(if self.frozen.is_some() {
@@ -1011,6 +1321,162 @@ mod tests {
         virtual_can::{fixtures, VirtualCanAdapter},
         SourceId,
     };
+
+    fn run_ui_frame(
+        context: &egui::Context,
+        input: egui::RawInput,
+        mut content: impl FnMut(&mut egui::Ui),
+    ) {
+        let mut output = context.run_ui(input, |ui| content(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn command_registry_filters_by_meaningful_labels_and_keywords() {
+        assert_eq!(matching_commands("  virtual ").len(), 2);
+        assert_eq!(matching_commands("layout").len(), 2);
+        assert_eq!(matching_commands("nothing matches").len(), 0);
+        assert_eq!(matching_commands("").len(), COMMANDS.len());
+        let mut ids = COMMANDS.iter().map(|item| item.id).collect::<Vec<_>>();
+        ids.sort_by_key(|id| format!("{id:?}"));
+        ids.dedup();
+        assert_eq!(ids.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn command_availability_explains_inapplicable_actions() {
+        assert!(command_unavailable_reason(CommandId::StartCapture, false, false, true).is_none());
+        assert!(command_unavailable_reason(CommandId::StartCapture, true, false, true).is_some());
+        assert!(command_unavailable_reason(CommandId::StopCapture, false, false, true).is_some());
+        assert!(command_unavailable_reason(CommandId::StopCapture, true, true, true).is_some());
+        assert!(command_unavailable_reason(CommandId::SaveLayout, false, false, false).is_some());
+        assert!(
+            command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
+        );
+        assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn palette_keys_are_owned_only_while_a_palette_widget_is_focused() {
+        let palette_search = egui::Id::unique("palette-search-focus-test");
+        let unrelated_button = egui::Id::unique("unrelated-button-focus-test");
+        assert!(palette_has_keyboard_focus(
+            Some(palette_search),
+            &[palette_search]
+        ));
+        assert!(!palette_has_keyboard_focus(
+            Some(unrelated_button),
+            &[palette_search]
+        ));
+        assert!(!palette_has_keyboard_focus(None, &[palette_search]));
+        assert!(palette_owns_escape(false, true, false));
+        assert!(!palette_owns_escape(false, true, true));
+        assert!(!palette_owns_escape(false, false, false));
+    }
+
+    #[test]
+    fn palette_activation_matches_search_text_entered_in_the_same_egui_frame() {
+        let context = egui::Context::default();
+        let mut query = String::new();
+        let mut activated = None;
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut query).id_salt("palette-frame-test-search"))
+                .request_focus();
+        });
+
+        run_ui_frame(
+            &context,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("layout restore".into()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                // Consume Enter before the editor processes the frame, as the palette does.
+                let activate = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                ui.add(egui::TextEdit::singleline(&mut query).id_salt("palette-frame-test-search"));
+                activated = keyboard_activated_command(&query, 0, activate);
+            },
+        );
+
+        assert_eq!(activated, Some(CommandId::RestoreLayout));
+    }
+
+    #[test]
+    fn commands_toolbar_button_focuses_and_opens_the_palette() {
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let raw_input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut button_rect = egui::Rect::NOTHING;
+        let mut button_id = None;
+        let mut palette_open = false;
+        let mut focus_pending = false;
+        let mut return_focus = None;
+
+        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
+            let (rect, _) = commands_toolbar_button(ui);
+            button_rect = rect;
+        });
+        let pointer = button_rect.center();
+        run_ui_frame(
+            &context,
+            raw_input(vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ui| {
+                commands_toolbar_button(ui);
+            },
+        );
+        run_ui_frame(
+            &context,
+            raw_input(vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| {
+                let (_, clicked) = commands_toolbar_button(ui);
+                if let Some(id) = clicked {
+                    button_id = Some(id);
+                    request_command_palette(
+                        &mut palette_open,
+                        &mut focus_pending,
+                        &mut return_focus,
+                        Some(id),
+                    );
+                }
+            },
+        );
+        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
+            commands_toolbar_button(ui);
+        });
+
+        let button_id = button_id.expect("toolbar click opens the command palette");
+        assert!(palette_open);
+        assert!(focus_pending);
+        assert_eq!(return_focus, Some(Some(button_id)));
+        assert_eq!(context.memory(|memory| memory.focused()), Some(button_id));
+    }
 
     fn captured_fixture() -> Snapshot {
         let fixture = fixtures::mixed_classic_fd();
