@@ -886,7 +886,7 @@ try {
         return
     }
 
-    if ($KeyboardOnly) {
+    if ($KeyboardOnly -or $CommandPaletteOnly) {
         if (-not ('CanexusKeyboardNative' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
@@ -915,39 +915,12 @@ public static class CanexusKeyboardNative {
         $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
         $window = $canIdResult.Window
         [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
-        $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
-        Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
-        return
-    }
+        if ($KeyboardOnly) {
+            $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+            Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
+            return
+        }
 
-    if ($CommandPaletteOnly) {
-        if (-not ('CanexusKeyboardNative' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CanexusKeyboardNative {
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-}
-'@
-        }
-        Add-Type -AssemblyName System.Windows.Forms
-        $application.Refresh()
-        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle -and
-            -not [CanexusKeyboardNative]::SetForegroundWindow($application.MainWindowHandle)) {
-            throw 'Windows refused to foreground the CANexus Studio test window; no keyboard input was sent.'
-        }
-        $foregroundDeadline = [DateTime]::UtcNow.AddSeconds(3)
-        while ([DateTime]::UtcNow -lt $foregroundDeadline -and
-            [CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
-            Start-Sleep -Milliseconds 50
-        }
-        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
-            throw 'CANexus Studio did not become the foreground window; no keyboard input was sent.'
-        }
-        [void] (Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds)
-        [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
         Invoke-CommandPaletteOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
         Write-Output 'Windows command palette keyboard UIA passed: Ctrl+K focused Type a command, Escape dismissed it and restored Commands (Ctrl+K), and querying Reset workspace panels followed by Enter restored the Inspector pane. All native keys were foreground- and PID-guarded.'
         return
