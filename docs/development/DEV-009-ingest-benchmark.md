@@ -64,3 +64,17 @@ The release executable from histogram candidate `b112d8f0363ac0f9b1d933beb5cd8f0
 This nominal 53,000 events/s over-request was a Linux x86_64 diagnostic, not the 50,000 events/s reference profile. It requested, offered and accepted 95,400,000 events; 95,399,788 reached Trace. The 212 receiver-overflow events reconciled exactly with 212 missing sequence values; producer/session and shared-budget rejections, stop discards, sequence-order errors, aggregate/payload/metadata mismatches and clock anomalies were zero. The checksum differed across accepted and delivered streams because of the accounted loss. Submission took 1,900.146 s (50,207 offered events/s); completion took 1,900.147 s. The fixture-construction-to-Trace-append histogram reported p50 ≤577 us, p95 ≤1.050 ms and p99 ≤1.120 ms; 3,913 samples were at least 10 ms. Peak process RSS from `wait4` was 11,216 KiB. It exited 1 for known loss, without hitting the 3,000 s external timeout. These percentiles use this benchmark's software endpoint and do not measure the separate 5 ms receive-worker-to-batch-publish reference metric above. This result is diagnostic evidence, not acceptance. It is not like-for-like with the older nominal 50k/s `reset` attempt at `ef575d1` above.
 
 Full stdout, stderr and run metadata for this attempt are preserved in `/workspace/work/DEV-009-long-catch-up-b112d8f/`.
+
+## Queue-capacity-64 30-minute sample (2026-12-03)
+
+An optimized build from the open PR #67 source revision `7e8391b08b5399520d4a5038f0782af8327e5196` (executable SHA-256 `5137ddedf7019986a682e007a7371ef81379ee6441e2fe6a95c115b225768c76`) ran on Linux x86_64 with four synthetic sources and a 64-batch receiver queue:
+
+```sh
+/workspace/work/toolchain/capture-trace-target/release/examples/capture_trace_latency 53000 1800000 catch-up 64
+```
+
+The 53,000 events/s, 30-minute nominal schedule requested, offered, accepted and delivered 95,400,000 events. All visible producer/session, shared-budget, receiver-overflow, stop-discard, sequence, payload, metadata and clock-anomaly counters were zero; missing events were zero and accepted/delivered checksums matched. Trace admitted all events, retained 13,281 and evicted 95,386,719 within its configured bounds. Observed offered rate was 50,445 events/s. The benchmark reported 1,891.182 s submission and 1,891.184 s completion; the outer `wait4` measurement was 1,891.575 s and peak process RSS was 11,088 KiB.
+
+The fixture-start-through-Trace-append histogram reported p50 ≤577 µs, p95 ≤1.050 ms and p99 ≤1.120 ms. 5,950 latency observations landed in the lower-bound `≥10 ms` bucket; this histogram count is not an event-loss count. The interval includes fixture construction, submission/publication, flush, queue dequeue and Trace append. It is not the separate receive-worker-to-batch-publish target, and this single synthetic Linux run is not reference-host acceptance.
+
+For context, the earlier queue-32-default diagnostic at histogram revision `b112d8f` used the same nominal 53,000 events/s, 30-minute catch-up schedule and reported 212 receiver-overflow losses; its executable and source revision differ. These two runs are separate diagnostics, not a controlled queue-size comparison and do not establish that queue capacity caused the outcome. The 64-queue run used the open PR #67 code and does not change production defaults.
