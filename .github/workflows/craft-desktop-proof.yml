@@ -137,6 +137,13 @@ jobs:
         run: |
           ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
           ./target/x86_64-pc-windows-msvc/release/examples/component_showcase.exe --smoke
+      - name: Verify native Windows component showcase UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: powershell
+        run: |
+          & ./packaging/test_windows_accessibility.ps1 `
+            ./target/x86_64-pc-windows-msvc/release/examples/component_showcase.exe -Showcase
       - name: Build and install Windows package
         if: runner.os == 'Windows'
         timeout-minutes: 10
