@@ -1149,9 +1149,10 @@ function Invoke-TraceClipboardOnlyAcceptance {
 
 try {
     if ($ClipboardOnly) {
-        $clipboardStateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
+        $candidateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
             ('canexus-clipboard-' + [Guid]::NewGuid().ToString('N'))
-        [void] (New-Item -ItemType Directory -Path $clipboardStateDirectory)
+        [void] (New-Item -ItemType Directory -Path $candidateDirectory)
+        $clipboardStateDirectory = $candidateDirectory
         $originalLocalAppData = $env:LOCALAPPDATA
         try {
             $env:LOCALAPPDATA = $clipboardStateDirectory
