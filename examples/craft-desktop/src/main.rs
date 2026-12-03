@@ -549,8 +549,7 @@ impl Panels<'_> {
                 .show_rows(ui, 25.0, rows.len(), |ui, visible| {
                     for row in &rows[visible] {
                         let event = row.event;
-                        let row_id =
-                            ui.make_persistent_id((event.id.source, row.first_sequence));
+                        let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
                         let builder = egui::UiBuilder::new()
                             .scope_id(row_id)
                             .layout(egui::Layout::left_to_right(egui::Align::Center));
