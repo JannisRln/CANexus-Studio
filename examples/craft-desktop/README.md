@@ -4,7 +4,7 @@ This desktop preview captures virtual Classic CAN and CAN FD in RAM. Start a ses
 
 Use **Chronological** to see individual frames, or **Fixed** to keep one row per message identity. Fixed updates the payload while keeping the selected message in the Inspector. Counts and cycle times describe the retained history.
 
-Each mode remembers its filters and sort order while the preview is open. View filters accept a value or an inclusive range such as `2..10`. CAN IDs are hexadecimal, channel numbers start at 1, and time values are whole milliseconds. The Data filter matches contiguous hex bytes such as `12 AB`. Fixed mode also filters on the displayed count and cycle. **Clear filters** affects the current mode. **Follow** is available in Chronological mode.
+Each mode remembers its filters and sort order while the preview is open. View filters accept a value or an inclusive range such as `2..10`. CAN IDs are hexadecimal, channel numbers start at 1, and time values are whole milliseconds. The CAN ID field supports exact IDs (`123`), inclusive ranges (`100..1FF`), bit masks (`120/7F0`), and comma-separated lists of up to 64 IDs (`123,456`). Prefix any one expression with `!` to exclude its matches (`!123`, `!120/7F0`). Masks compare `(id & mask) == (value & mask)`; zero bits ignore the corresponding ID bit, and `0` matches all numeric IDs. Both operands must fit in 29 bits. Standard and extended IDs are compared numerically; these expressions are view filters, not hardware acceptance filters. Numeric fields also accept comma-separated lists (up to 64 values) and `!` exclusions. The Data filter matches contiguous hex bytes (`12 AB`), wildcard nibbles (`A? ?? 12`) or explicit byte masks (`A0 00 12/F0 00 FF`). Prefix `=` for exact payload length (including empty payload `=`) and `!` for exclusion (`!=12 AB`). Right-click a visible cell to filter or exclude its displayed value, clear that column's filter, copy the cell, copy the displayed row as TSV in visible-column order, or select the frame for Inspector details. Right-click a column header to edit or clear its view filter. The **Active filters** menu lists all active columns (including hidden columns) and can clear them individually. These actions change only the active view. Missing cycle values cannot be used as numeric filters. Fixed mode also filters on the displayed count and cycle. **Clear filters** affects the current mode. **Follow** is available in Chronological mode.
 
 **Save layout** remembers the split, tabs, active panes, and hidden panes. The app loads the saved layout on startup. **Restore layout** reloads it and **Reset panels** resets the current view. On Linux the file is under `$XDG_STATE_HOME/canexus-studio` or `$HOME/.local/state/canexus-studio`. On Windows it is under `%LOCALAPPDATA%\CANexus Studio`.
 
@@ -31,6 +31,14 @@ The [keyboard-only X11 test](packaging/test_x11_keyboard.py) verifies starting c
 ```sh
 /usr/bin/python3 examples/craft-desktop/packaging/test_x11_keyboard.py /path/to/canexus-studio
 ```
+
+To exercise extended Trace filter expressions, header editors, cell actions and per-column clearing with native X11 keyboard and pointer input, run:
+
+```sh
+/usr/bin/python3 examples/craft-desktop/packaging/test_x11_workflow.py /path/to/canexus-studio --trace-filters
+```
+
+This isolated fixture uses a stopped virtual capture, verifies expected ID sets, match counts and the real X11 clipboard via `xclip`, and does not modify user workspace state. It additionally requires `xclip`.
 
 For the standalone `component_showcase` example, the opt-in [Linux/X11 AT-SPI check](packaging/test_showcase_x11_atspi.py) verifies the showcase process identity, the named **Synthetic state** combo box and **Alarm threshold (mV, 0–5000)** entry, their visible labels, and Tab focus on a theme control. It does not launch the CANexus Studio analyzer or exercise capture. Run it against a built or extracted showcase binary:
 
