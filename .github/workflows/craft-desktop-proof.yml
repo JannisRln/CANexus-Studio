@@ -67,10 +67,16 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 2
         run: |
-          sudo apt-get install -y --no-install-recommends at-spi2-core dbus libglib2.0-bin python3-pyatspi
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus libglib2.0-bin python3-pyatspi xdotool
           PATH="/usr/bin:$PATH" python3 -m unittest discover -s packaging -p 'test_atspi_retry.py' -v
           PATH="/usr/bin:$PATH" xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 \
             timeout 60 bash packaging/run_atspi_x11.sh installed/usr/bin/canexus-studio
+      - name: Exercise standalone showcase labels through X11 AT-SPI
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          PATH="/usr/bin:$PATH" xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 \
+            timeout 60 dbus-run-session -- /usr/bin/python3 packaging/test_showcase_x11_atspi.py target/release/examples/component_showcase
       - name: Smoke-test native Wayland under Weston
         if: runner.os == 'Linux'
         run: |
@@ -107,7 +113,7 @@ jobs:
       - name: Capture the Linux application window
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         run: |
-          sudo apt-get install -y imagemagick xdotool
+          sudo apt-get install -y imagemagick
           mkdir -p dist/screenshots
           for mode in chronological fixed; do
             flag=--preview
@@ -131,6 +137,13 @@ jobs:
         run: |
           ./target/x86_64-pc-windows-msvc/release/examples/dock_proof.exe --smoke
           ./target/x86_64-pc-windows-msvc/release/examples/component_showcase.exe --smoke
+      - name: Verify native Windows component showcase UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: powershell
+        run: |
+          & ./packaging/test_windows_accessibility.ps1 `
+            ./target/x86_64-pc-windows-msvc/release/examples/component_showcase.exe -Showcase
       - name: Build and install Windows package
         if: runner.os == 'Windows'
         timeout-minutes: 10
@@ -200,6 +213,17 @@ jobs:
           $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
           if (!$setup) { throw "Windows setup executable was not found" }
           & ./packaging/test_windows_installer_lifecycle.ps1 -InstallPath $env:CANEXUS_TEST_INSTALL_DIR -StagePath ./dist/windows-stage
+      - name: Repeat Windows lifecycle from same-run installer artifact
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          $setup = Get-ChildItem dist -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (!$setup) { throw "Windows setup executable was not found" }
+          & ./packaging/test_windows_installer_lifecycle.ps1 `
+            -InstallerPath $setup.FullName `
+            -PayloadReportPath ./dist/installed-payload.json `
+            -TimeoutSeconds 30
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
