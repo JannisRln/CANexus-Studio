@@ -520,8 +520,9 @@ def trace_entry_value(nodes, name):
         if role != "entry" or label != name:
             continue
         try:
-            text = node.get_text()
-            return text.get_text(0, text.get_character_count())
+            text = node.get_text_iface()
+            count = Atspi.Text.get_character_count(text)
+            return Atspi.Text.get_text(text, 0, count)
         except (AttributeError, GLib.Error):
             return None
 
