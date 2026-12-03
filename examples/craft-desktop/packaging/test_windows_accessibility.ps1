@@ -790,6 +790,8 @@ function Invoke-CommandPaletteOnlyAcceptance {
         [int] $TimeoutSeconds
     )
 
+    $paletteInstructions = 'Search commands ' + [char]0x00B7 + ' ' + [char]0x2191 + '/' + [char]0x2193 + ' to select ' + [char]0x00B7 + ' Enter to run ' + [char]0x00B7 + ' Esc to close'
+
     # Normalize only this process's in-memory workspace, then create a visible
     # state change for the harmless Reset workspace panels command to undo.
     $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
@@ -810,7 +812,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys '^{k}'
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window `
-        -Name 'Search commands · ↑/↓ to select · Enter to run · Esc to close' `
+        -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Type a command' `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
@@ -818,7 +820,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys '{ESC}'
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window `
-        -Name 'Search commands · ↑/↓ to select · Enter to run · Esc to close' `
+        -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Commands (Ctrl+K)' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
@@ -831,7 +833,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys '^{k}'
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window `
-        -Name 'Search commands · ↑/↓ to select · Enter to run · Esc to close' `
+        -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Type a command' `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
@@ -842,7 +844,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys '{ENTER}'
     $window = Get-ApplicationWindow -Process $Process
     [void] (Wait-ForWindowElement -Window $window `
-        -Name 'Search commands · ↑/↓ to select · Enter to run · Esc to close' `
+        -Name $paletteInstructions `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -Name 'Commands (Ctrl+K)' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
