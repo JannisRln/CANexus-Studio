@@ -152,6 +152,21 @@ def click(name, role=None, *, app_process):
     raise AssertionError(f"No AT-SPI click action on {name!r}")
 
 
+def verify_trace_control_names(find_app):
+    """Keep primary and comparison Trace controls distinct in the accessible tree."""
+    for name, role in (
+        ("CAN ID", pyatspi.ROLE_ENTRY),
+        ("Comparison CAN ID", pyatspi.ROLE_ENTRY),
+        ("Chronological", pyatspi.ROLE_TOGGLE_BUTTON),
+        ("Fixed", pyatspi.ROLE_TOGGLE_BUTTON),
+        ("Comparison Chronological", pyatspi.ROLE_TOGGLE_BUTTON),
+        ("Comparison Fixed", pyatspi.ROLE_TOGGLE_BUTTON),
+    ):
+        find_app(name, role)
+    find_app("Columns")
+    find_app("Comparison Columns")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-pid", type=int, required=True)
@@ -161,7 +176,7 @@ def main():
     find_app = partial(find, app_process=app_process)
     click_app = partial(click, app_process=app_process)
 
-    find_app("CAN ID", pyatspi.ROLE_ENTRY)
+    verify_trace_control_names(find_app)
     for theme in ("System theme", "Dark theme", "Light theme"):
         find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
@@ -177,8 +192,8 @@ def main():
     click_app("Stop", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Stopped", pyatspi.ROLE_LABEL)
     print(
-        "AT-SPI API check passed: named CAN ID and theme controls, Dark theme action, "
-        "virtual capture, FD Inspector and both Trace modes"
+        "AT-SPI API check passed: distinct primary/comparison Trace controls, named theme "
+        "controls, Dark theme action, virtual capture, FD Inspector and both Trace modes"
     )
 
 
