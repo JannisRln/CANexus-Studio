@@ -44,6 +44,23 @@ Core services own time correlation, session lifecycle, event routing, backpressu
 | REQ-NET-012 | P2 | Proposed | Enable future DoIP, SOME/IP, XCP on Ethernet and TCP/UDP packet inspection via separately scoped plugins. |
 | REQ-NET-013 | P2 | Proposed | Support mixed CAN/Ethernet time views when synchronization/provenance is sufficient. |
 
+| REQ-NET-014 | P0 | Accepted | Before stabilizing the public transport/plugin SDK, prove network-independent capture with a deterministic synthetic Ethernet source using the same headless session, capability registration, typed batch routing, bounded memory and consumer contracts as CAN, without requiring physical hardware or changing the CAN frame representation. |
+
+## Synthetic Ethernet architecture gate (REQ-NET-014)
+
+**Decision (2026-12-03):** The synthetic Ethernet source is a mandatory architecture fixture, not a commitment to production Ethernet capture in the CAN MVP. It exposes CAN-specific assumptions early, before external SDK compatibility is promised. DEV-033 owns the proof.
+
+Acceptance criteria (Windows and Linux, deterministic and hardware-free):
+
+- Register and discover the synthetic Ethernet provider using the same host capability contract as virtual CAN. Run both sources concurrently through common start, subscribe, stop and generation-invalidation services.
+- Route variable-length Ethernet payloads, including lengths above the 64-byte CAN FD payload limit, without encoding them as CAN frames. Verify exact payload and source/sequence/timestamp provenance through bounded typed batches and a generic paginated event projection.
+- Exercise independent consumers including a Trace/query consumer and a recording-contract test sink; verify shared immutable backing without full payload copies per consumer. A test sink is not proof of durable Ethernet recording or file-format interoperability.
+- Force overload and a stalled Ethernet consumer; verify byte-based admission includes variable-length backing storage, bounded queues, observable losses and independent CAN progress. Verify memory charges release after the last lease drops and stop/drain is bounded.
+- Exercise independent clock domains, preserving uncertainty rather than inventing a synchronized timeline. Verify late results from an old session are rejected.
+- Disable the synthetic Ethernet provider; existing CAN capture and queries still work. Existing CAN performance regression fixtures must pass; report comparative throughput, latency and allocation evidence without claiming production Ethernet line rate.
+
+Real NIC/PCAP capture, Ethernet transmission, durable Ethernet recording interoperability and DoIP/SOME/IP/XCP-on-Ethernet remain separately scoped under the relevant requirements. No external ABI or Ethernet packet storage implementation is selected by this gate.
+
 ## Architecture verification
 
 1. Implement a synthetic non-CAN event source in tests and route its events through session lifecycle, logging and a generic event view without touching the CAN frame structure.
