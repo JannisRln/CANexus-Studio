@@ -485,6 +485,179 @@ def trace_spins(panel):
     return sorted(result, key=lambda row: row[0])
 
 
+def trace_panel_contains_y(panel, y):
+    return (panel == "primary" and y < 420) or (panel == "comparison" and y >= 420)
+
+
+def trace_sort_from_nodes(nodes, panel):
+    """Return the active sort column and direction for one Trace pane."""
+    active = []
+    for role, name, node in nodes:
+        if role != "button":
+            continue
+        parts = name.rsplit(" ", 1)
+        if len(parts) != 2 or parts[1] not in ("↑", "↓"):
+            continue
+        column = parts[0]
+        if column == "First retained":
+            column = "Sequence"
+        if column not in {
+            "Sequence", "Time (ms)", "Channel", "CAN ID",
+            "Format", "Data", "Count", "Cycle (ms)",
+        }:
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if trace_panel_contains_y(panel, rect.y):
+            active.append((column, parts[1]))
+    return active[0] if len(active) == 1 else None
+
+
+def trace_entry_value(nodes, name):
+    for role, label, node in nodes:
+        if role != "entry" or label != name:
+            continue
+        try:
+            text = node.get_text()
+            return text.get_text(0, text.get_character_count())
+        except (AttributeError, GLib.Error):
+            return None
+
+
+def trace_panel_is_fixed(nodes, panel):
+    fixed_label = "One row per message · counts within retained history"
+    for role, name, node in nodes:
+        if role != "label" or name != fixed_label:
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if trace_panel_contains_y(panel, rect.y):
+            return True
+    return False
+
+
+def trace_header_position(panel, column):
+    nodes = [(node.get_role_name(), node.get_name() or "", node)
+             for node in walk(Atspi.get_desktop(0))]
+    for role, name, node in nodes:
+        if role != "button":
+            continue
+        base = name.rsplit(" ", 1)[0] if name.endswith((" ↑", " ↓")) else name
+        if base == "First retained":
+            base = "Sequence"
+        if base != column:
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
+            return rect.x + rect.width // 2, rect.y + rect.height // 2
+    raise AssertionError(f"no {column!r} sort header in {panel} Trace")
+
+
+def click_trace_header(panel, column, times=1):
+    x, y = trace_header_position(panel, column)
+    for _ in range(times):
+        subprocess.run(["xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1"],
+                       check=True, timeout=5)
+
+
+def trace_preferences_match(nodes, primary_filter, comparison_filter,
+                            primary_sort, comparison_sort, primary_fixed,
+                            comparison_fixed):
+    return (
+        trace_entry_value(nodes, "CAN ID") == primary_filter
+        and trace_entry_value(nodes, "Comparison CAN ID") == comparison_filter
+        and trace_sort_from_nodes(nodes, "primary") == primary_sort
+        and trace_sort_from_nodes(nodes, "comparison") == comparison_sort
+        and trace_panel_is_fixed(nodes, "primary") is primary_fixed
+        and trace_panel_is_fixed(nodes, "comparison") is comparison_fixed
+    )
+
+
+def wait_for_trace_preferences(primary_filter, comparison_filter,
+                               primary_sort, comparison_sort,
+                               primary_fixed=True, comparison_fixed=False):
+    poll(
+        lambda nodes: True if trace_preferences_match(
+            nodes, primary_filter, comparison_filter, primary_sort,
+            comparison_sort, primary_fixed, comparison_fixed,
+        ) else None,
+        "Trace filter, sort or mode preferences did not match the saved values",
+    )
+
+
+def verify_trace_preferences(app):
+    """Save independent filters/sorts for both modes and prove explicit Restore reapplies them."""
+    find("Trace", "page tab")
+    find("Comparison Trace", "page tab")
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
+         "fewer than eight accepted events")
+    click("Stop")
+    find("Stopped", "label")
+
+    enter("CAN ID", "123")
+    enter("Comparison CAN ID", "1ABCDE")
+    click_trace_header("primary", "CAN ID")
+    click_trace_header("comparison", "Channel", times=2)
+    chronological = ("123", "1ABCDE", ("CAN ID", "↑"), ("Channel", "↓"), False, False)
+    wait_for_trace_preferences(*chronological)
+
+    click("Fixed", "toggle button")
+    click("Comparison Fixed", "toggle button")
+    enter("CAN ID", "456")
+    enter("Comparison CAN ID", "0")
+    click_trace_header("primary", "Count")
+    click_trace_header("comparison", "Data", times=2)
+    fixed = ("456", "0", ("Count", "↑"), ("Data", "↓"), True, True)
+    wait_for_trace_preferences(*fixed)
+
+    click("Save layout")
+    find("Layout saved", "label")
+    saved_layout = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
+    assert saved_layout.is_file(), f"saved layout was not created at {saved_layout}"
+
+    enter("CAN ID", "1ABCDE")
+    enter("Comparison CAN ID", "123")
+    click_trace_header("primary", "Count")
+    click_trace_header("comparison", "Data")
+    click("Restore layout")
+    wait_for_trace_preferences(*fixed)
+
+    click("Chronological", "toggle button")
+    click("Comparison Chronological", "toggle button")
+    wait_for_trace_preferences(*chronological)
+    print("Passed Trace preference save/restore across independent panels")
+
+
+def verify_trace_preferences_restart():
+    """Verify saved panel preferences load after restart without capture or selection."""
+    find("Trace", "page tab")
+    find("Comparison Trace", "page tab")
+    find("Inspector", "page tab")
+    poll(lambda nodes: True if accepted(nodes) == 0 else None,
+         "a prior capture was unexpectedly restored", timeout=8)
+    assert not any(role == "toggle button" and name.isdigit()
+                   for role, name, _ in poll(lambda nodes: nodes or None,
+                                             "application accessibility tree is empty")), \
+        "capture rows were unexpectedly restored"
+    find("Select a sequence in Trace to inspect the frame.", "label")
+    wait_for_trace_preferences(
+        "123", "1ABCDE", ("CAN ID", "↑"), ("Channel", "↓"), False, False,
+    )
+    click("Fixed", "toggle button")
+    click("Comparison Fixed", "toggle button")
+    wait_for_trace_preferences("456", "0", ("Count", "↑"), ("Data", "↓"), True, True)
+    print("Passed independent Trace filter and sort preferences for both modes across restart")
+
+
 def trace_drag(source, target):
     sx, sy, sw, sh = source[:4]
     tx, ty, tw, th = target[:4]
@@ -615,10 +788,13 @@ def run_on_display(binary, phase):
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
             if phase == "trace-columns":
                 verify_trace_columns(app)
+            elif phase == "trace-preferences":
+                verify_trace_preferences(app)
             else:
                 {"workflow": verify_workflow, "restart": verify_restart,
                  "trace-filters": verify_trace_filters, "corruption": verify_corruption,
-                 "trace-columns-restart": verify_trace_columns_restart}[phase]()
+                 "trace-columns-restart": verify_trace_columns_restart,
+                 "trace-preferences-restart": verify_trace_preferences_restart}[phase]()
         except Exception:
             output.seek(0)
             print(output.read().decode(errors="replace"), file=sys.stderr)
@@ -721,12 +897,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
-                                             "trace-columns", "trace-columns-restart", "trace-filters"),
+                                             "trace-columns", "trace-columns-restart", "trace-filters",
+                                             "trace-preferences", "trace-preferences-restart"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
     parser.add_argument("--trace-filters", action="store_true",
                         help="run native Trace filter expressions and cell actions")
+    parser.add_argument("--trace-preferences", action="store_true",
+                        help="run Trace filter, sort, and mode preference save/restore UI E2E")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
@@ -736,6 +915,13 @@ def main():
     if args.trace_filters:
         with TemporaryDirectory(prefix="canexus-x11-trace-filters-") as directory:
             run_isolated(binary, "trace-filters", Path(directory))
+        return
+
+    if args.trace_preferences:
+        with TemporaryDirectory(prefix="canexus-x11-trace-preferences-") as directory:
+            state_path = Path(directory)
+            run_isolated(binary, "trace-preferences", state_path)
+            run_isolated(binary, "trace-preferences-restart", state_path)
         return
 
     if args.trace_columns:
