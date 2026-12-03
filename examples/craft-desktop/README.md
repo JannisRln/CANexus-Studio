@@ -32,6 +32,14 @@ The [keyboard-only X11 test](packaging/test_x11_keyboard.py) verifies starting c
 /usr/bin/python3 examples/craft-desktop/packaging/test_x11_keyboard.py /path/to/canexus-studio
 ```
 
+For the standalone `component_showcase` example, the opt-in [Linux/X11 AT-SPI check](packaging/test_showcase_x11_atspi.py) verifies the showcase process identity, the named **Synthetic state** combo box and **Alarm threshold (mV, 0–5000)** entry, their visible labels, and Tab focus on a theme control. It does not launch the CANexus Studio analyzer or exercise capture. Run it against a built or extracted showcase binary:
+
+```sh
+xvfb-run -a dbus-run-session -- /usr/bin/python3 examples/craft-desktop/packaging/test_showcase_x11_atspi.py /path/to/component_showcase
+```
+
+This check needs the system Python with PyGObject and the Atspi typelib, `at-spi2-core`, D-Bus, `gdbus`, `xdotool`, Xvfb, and xauth. It enables AT-SPI before launch, uses fresh temporary app state, and terminates the showcase when finished.
+
 For an opt-in headless Wayland AT-SPI check, run [`run_atspi_wayland.sh`](packaging/run_atspi_wayland.sh) with an installed or extracted binary:
 
 ```sh

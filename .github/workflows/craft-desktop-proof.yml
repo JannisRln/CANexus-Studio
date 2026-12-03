@@ -68,6 +68,7 @@ jobs:
         timeout-minutes: 2
         run: |
           sudo apt-get install -y --no-install-recommends at-spi2-core dbus libglib2.0-bin python3-pyatspi
+          PATH="/usr/bin:$PATH" python3 -m unittest discover -s packaging -p 'test_atspi_retry.py' -v
           PATH="/usr/bin:$PATH" xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 \
             timeout 60 bash packaging/run_atspi_x11.sh installed/usr/bin/canexus-studio
       - name: Smoke-test native Wayland under Weston
@@ -185,6 +186,12 @@ jobs:
         shell: powershell
         run: |
           & ./packaging/test_windows_accessibility.ps1 (Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe")
+      - name: Exercise the installed Windows app with keyboard input
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          & ./packaging/test_windows_accessibility.ps1 (Join-Path $env:CANEXUS_TEST_INSTALL_DIR "canexus-studio.exe") -KeyboardOnly
       - name: Verify Windows per-user installer and uninstall lifecycle
         if: runner.os == 'Windows'
         timeout-minutes: 3
