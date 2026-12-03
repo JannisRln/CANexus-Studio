@@ -545,7 +545,10 @@ impl Panels<'_> {
                 .show_rows(ui, 25.0, rows.len(), |ui, visible| {
                     for row in &rows[visible] {
                         let event = row.event;
-                        ui.horizontal(|ui| {
+                        let builder = egui::UiBuilder::new()
+                            .id_salt((event.id.source, row.first_sequence))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center));
+                        ui.scope_builder(builder, |ui| {
                             let selected = trace.selected.as_ref().is_some_and(|row| {
                                 if trace.mode == TraceMode::Fixed {
                                     same_identity(row, event)
@@ -577,17 +580,16 @@ impl Panels<'_> {
                                 } else {
                                     ui.add_sized(
                                         [width, 25.0],
-                                        egui::Label::new(text).sense(egui::Sense::click()),
+                                        egui::Label::new(text).sense(egui::Sense::CLICK),
                                     )
                                 };
                                 response.context_menu(|ui| {
                                     let controls = trace.controls.get_mut(mode);
                                     let can_filter =
                                         column != Column::Cycle || row.cycle_ticks.is_some();
-                                    for (label, exclude) in [
-                                        ("Filter to value", false),
-                                        ("Exclude value", true),
-                                    ] {
+                                    for (label, exclude) in
+                                        [("Filter to value", false), ("Exclude value", true)]
+                                    {
                                         if ui
                                             .add_enabled(can_filter, egui::Button::new(label))
                                             .clicked()
@@ -609,7 +611,7 @@ impl Panels<'_> {
                                         ui.ctx().copy_text(trace_row_tsv(row, &row_columns));
                                         ui.close();
                                     }
-                                    if ui.button("Open details").clicked() {
+                                    if ui.button("Select for Inspector").clicked() {
                                         trace.selected = Some(*event);
                                         *inspector_source = *panel;
                                         ui.close();

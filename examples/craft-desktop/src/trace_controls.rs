@@ -152,8 +152,7 @@ impl ModeControls {
             .ok_or("Enter a channel number, range, list, or ! to exclude.")?,
             id: parse_id_filter(&self.id).ok_or(ID_FILTER_ERROR)?,
             format: self.format,
-            data: parse_data(&self.data)
-                .ok_or(DATA_FILTER_ERROR)?,
+            data: parse_data(&self.data).ok_or(DATA_FILTER_ERROR)?,
             count: parse_number_filter(&self.count, |value| value.parse::<u64>().ok())
                 .ok_or("Enter a message count, range, list, or ! to exclude.")?,
             cycle_ms: parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
