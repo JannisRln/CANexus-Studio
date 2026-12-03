@@ -38,7 +38,7 @@ To exercise extended Trace filter expressions, header editors, cell actions and 
 /usr/bin/python3 examples/craft-desktop/packaging/test_x11_workflow.py /path/to/canexus-studio --trace-filters
 ```
 
-This isolated fixture uses a stopped virtual capture, verifies expected ID sets and match counts, and does not modify user workspace state.
+This isolated fixture uses a stopped virtual capture, verifies expected ID sets, match counts and the real X11 clipboard via `xclip`, and does not modify user workspace state. It additionally requires `xclip`.
 
 For the standalone `component_showcase` example, the opt-in [Linux/X11 AT-SPI check](packaging/test_showcase_x11_atspi.py) verifies the showcase process identity, the named **Synthetic state** combo box and **Alarm threshold (mV, 0–5000)** entry, their visible labels, and Tab focus on a theme control. It does not launch the CANexus Studio analyzer or exercise capture. Run it against a built or extracted showcase binary:
 

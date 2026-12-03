@@ -215,6 +215,25 @@ def click_at_screen_position(name, role, mouse_button=1):
     )
 
 
+def clipboard_text():
+    """Read the real X11 clipboard without replacing its selection owner."""
+    result = subprocess.run(
+        ["xclip", "-selection", "clipboard", "-o"], capture_output=True,
+        text=True, timeout=3, check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def wait_for_clipboard(check, description, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = clipboard_text()
+        if value is not None and check(value):
+            return value
+        time.sleep(0.08)
+    raise AssertionError(f"Clipboard did not contain {description}")
+
+
 def verify_trace_filters():
     """Exercise all new filter forms and cell actions with stopped virtual capture."""
     click("Start")
@@ -268,8 +287,27 @@ def verify_trace_filters():
 
     # Real pointer input targets the ID cell, not a row index or toolbar.
     click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Copy cell", "button")
+    wait_for_clipboard(lambda value: value == "123", "the numeric CAN ID")
+
+    click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Copy displayed row (TSV)", "button")
+    def expected_row(value):
+        cells = value.split("\t")
+        return (len(cells) == 8 and cells[0].isdigit()
+                and cells[2:6] == ["CAN 1", "123", "Classic", "12 34"])
+    wait_for_clipboard(expected_row, "eight displayed cells in column order")
+
+    click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Select for Inspector", "button")
+    find("0x123", "label")
+
+    click_at_screen_position("123", "label", 3)
     click_at_screen_position("Filter to value", "button")
     ids({"123"})
+    click_at_screen_position("123", "label", 3)
+    click_at_screen_position("Clear column filter", "button")
+    ids(all_ids)
     click_at_screen_position("123", "label", 3)
     click_at_screen_position("Exclude value", "button")
     ids(all_ids - {"123"})
