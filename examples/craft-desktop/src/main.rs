@@ -31,6 +31,14 @@ enum Panel {
     Inspector,
 }
 
+fn panel_label(panel: &Panel) -> &'static str {
+    match panel {
+        Panel::Trace => "Trace",
+        Panel::ComparisonTrace => "Comparison Trace",
+        Panel::Inspector => "Inspector",
+    }
+}
+
 const SEQUENCE_WIDTH: f32 = 112.0;
 const COLUMNS: [(Column, &str, f32); 1] = [(Column::Sequence, "Sequence", SEQUENCE_WIDTH)];
 
@@ -78,6 +86,7 @@ struct Trace {
     mode: TraceMode,
     controls: TraceControls,
     columns: workspace_layout::TraceColumns,
+    selected_preset: String,
     selected: Option<Observed<CanFrame>>,
 }
 
@@ -87,6 +96,7 @@ impl Default for Trace {
             mode: TraceMode::Chronological,
             controls: TraceControls::default(),
             columns: workspace_layout::TraceColumns::default(),
+            selected_preset: String::new(),
             selected: None,
         }
     }
@@ -150,11 +160,43 @@ impl Trace {
     }
 }
 
+fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
+    trace.columns = preset.columns.clone();
+    trace.selected_preset = preset.name.clone();
+}
+
+fn delete_selected_preset(
+    presets: &mut Vec<workspace_layout::ColumnPreset>,
+    selected: &mut String,
+    other_selected: &mut String,
+) -> Option<String> {
+    let name = selected.clone();
+    if name.is_empty() || !presets.iter().any(|preset| preset.name == name) {
+        return None;
+    }
+    presets.retain(|preset| preset.name != name);
+    selected.clear();
+    if *other_selected == name {
+        other_selected.clear();
+    }
+    Some(name)
+}
+
 struct Panels<'a> {
     snapshot: &'a Snapshot,
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
+    column_presets: &'a mut Vec<workspace_layout::ColumnPreset>,
+    preset_name: &'a mut String,
+    preset_message: &'a mut Option<String>,
+}
+
+struct PresetUi<'a> {
+    presets: &'a mut Vec<workspace_layout::ColumnPreset>,
+    name: &'a mut String,
+    message: &'a mut Option<String>,
+    other_selected_preset: &'a mut String,
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -165,26 +207,30 @@ impl DockContent<Panel> for Panels<'_> {
     fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
         match panel {
             Panel::Trace | Panel::ComparisonTrace => {
-                let (primary, comparison, inspector_source) = (
-                    &mut self.primary,
-                    &mut self.comparison,
-                    &mut self.inspector_source,
-                );
-                let trace = if *panel == Panel::Trace {
-                    primary
+                let inspector_source = &mut *self.inspector_source;
+                let (trace, other_selected_preset) = if *panel == Panel::Trace {
+                    (&mut *self.primary, &mut self.comparison.selected_preset)
                 } else {
-                    comparison
+                    (&mut *self.comparison, &mut self.primary.selected_preset)
+                };
+                let preset_ui = PresetUi {
+                    presets: self.column_presets,
+                    name: self.preset_name,
+                    message: self.preset_message,
+                    other_selected_preset,
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .id_salt(*panel)
                             .accessibility_label("Comparison Trace"),
-                        |ui| Self::trace(ui, self.snapshot, trace, panel, inspector_source),
+                        |ui| {
+                            Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
+                        },
                     );
                 } else {
                     ui.push_id(*panel, |ui| {
-                        Self::trace(ui, self.snapshot, trace, panel, inspector_source)
+                        Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
                     });
                 }
             }
@@ -224,6 +270,7 @@ impl Panels<'_> {
         trace: &mut Trace,
         panel: &Panel,
         inspector_source: &mut Panel,
+        preset_ui: PresetUi<'_>,
     ) {
         ui.horizontal(|ui| {
             let chronological =
@@ -239,7 +286,15 @@ impl Panels<'_> {
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
-            Self::trace_view(ui, snapshot, mode, trace, inspector_source, panel)
+            Self::trace_view(
+                ui,
+                snapshot,
+                mode,
+                trace,
+                inspector_source,
+                panel,
+                preset_ui,
+            )
         });
     }
 
@@ -250,6 +305,7 @@ impl Panels<'_> {
         trace: &mut Trace,
         inspector_source: &mut Panel,
         panel: &Panel,
+        preset_ui: PresetUi<'_>,
     ) {
         let controls = trace.controls.get_mut(mode);
         ui.horizontal_wrapped(|ui| {
@@ -305,6 +361,84 @@ impl Panels<'_> {
             }
         });
         let columns = ui.collapsing("Columns", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let selected = if trace.selected_preset.is_empty() {
+                    "Select preset"
+                } else {
+                    &trace.selected_preset
+                };
+                egui::ComboBox::from_id_salt("trace-column-preset")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for preset in preset_ui.presets.iter() {
+                            ui.selectable_value(
+                                &mut trace.selected_preset,
+                                preset.name.clone(),
+                                &preset.name,
+                            );
+                        }
+                    });
+                let selected_preset = preset_ui
+                    .presets
+                    .iter()
+                    .find(|preset| preset.name == trace.selected_preset)
+                    .cloned();
+                if ui
+                    .add_enabled(selected_preset.is_some(), egui::Button::new("Apply preset"))
+                    .clicked()
+                {
+                    if let Some(preset) = selected_preset.as_ref() {
+                        apply_column_preset(trace, preset);
+                        *preset_ui.message = Some(format!(
+                            "Applied preset '{}' to {}.",
+                            preset.name,
+                            panel_label(panel)
+                        ));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        selected_preset.is_some(),
+                        egui::Button::new("Delete preset"),
+                    )
+                    .clicked()
+                {
+                    if let Some(name) = delete_selected_preset(
+                        preset_ui.presets,
+                        &mut trace.selected_preset,
+                        preset_ui.other_selected_preset,
+                    ) {
+                        *preset_ui.message = Some(format!(
+                            "Deleted preset '{}'. Applied layouts are unchanged. Use Save layout to persist it.",
+                            name
+                        ));
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(preset_ui.name)
+                        .hint_text("New preset name")
+                        .desired_width(150.0),
+                );
+                if ui.button("Save preset").clicked() {
+                    let name = preset_ui.name.trim().to_owned();
+                    match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
+                        Ok(()) => {
+                            trace.selected_preset = name.clone();
+                            preset_ui.name.clear();
+                            *preset_ui.message = Some(format!(
+                                "Saved preset '{}'. Use Save layout to persist it.",
+                                name
+                            ));
+                        }
+                        Err(message) => *preset_ui.message = Some(message.into()),
+                    }
+                }
+                if let Some(message) = preset_ui.message.as_deref() {
+                    ui.label(message);
+                }
+            });
             if ui.button("Reset columns").clicked() {
                 trace.reset_columns();
             } else {
@@ -545,6 +679,9 @@ struct App {
     layout: Layout<Panel>,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    column_presets: Vec<workspace_layout::ColumnPreset>,
+    preset_name: String,
+    preset_message: Option<String>,
     trace: Trace,
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
@@ -566,24 +703,27 @@ impl App {
         } else {
             workspace_layout::default_path()
         };
-        let (layout, trace_columns, comparison_columns, layout_message) =
+        let (layout, trace_columns, comparison_columns, column_presets, layout_message) =
             match layout_path.as_deref().map(workspace_layout::load) {
                 Some(Ok(Some(saved))) => (
                     saved.layout,
                     saved.trace_columns,
                     saved.comparison_columns,
+                    saved.column_presets,
                     None,
                 ),
                 Some(Err(error)) => (
                     default_layout(),
                     workspace_layout::TraceColumns::default(),
                     workspace_layout::TraceColumns::default(),
+                    Vec::new(),
                     Some(format!("Unable to load saved layout: {error}")),
                 ),
                 _ => (
                     default_layout(),
                     workspace_layout::TraceColumns::default(),
                     workspace_layout::TraceColumns::default(),
+                    Vec::new(),
                     None,
                 ),
             };
@@ -591,6 +731,9 @@ impl App {
             layout,
             layout_path,
             layout_message,
+            column_presets,
+            preset_name: String::new(),
+            preset_message: None,
             trace: Trace {
                 mode: preview_mode.unwrap_or_default(),
                 columns: trace_columns,
@@ -625,6 +768,7 @@ impl App {
                         &self.layout,
                         &self.trace.columns,
                         &self.comparison_trace.columns,
+                        &self.column_presets,
                     ) {
                         Ok(()) => "Layout saved".into(),
                         Err(error) => format!("Unable to save layout: {error}"),
@@ -637,6 +781,10 @@ impl App {
                         self.layout = saved.layout;
                         self.trace.columns = saved.trace_columns;
                         self.comparison_trace.columns = saved.comparison_columns;
+                        self.column_presets = saved.column_presets;
+                        self.trace.selected_preset.clear();
+                        self.comparison_trace.selected_preset.clear();
+                        self.preset_message = None;
                         "Layout restored".into()
                     }
                     Ok(None) => "No saved layout".into(),
@@ -782,6 +930,9 @@ impl eframe::App for App {
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: &mut self.inspector_source,
+                    column_presets: &mut self.column_presets,
+                    preset_name: &mut self.preset_name,
+                    preset_message: &mut self.preset_message,
                 },
             )
             .actions;
@@ -1015,6 +1166,97 @@ mod tests {
         assert_eq!(primary.columns, workspace_layout::TraceColumns::default());
         assert_eq!(comparison.columns.width(Column::Data), 240.0);
         assert_eq!(comparison.columns.order[1], Column::Id);
+    }
+
+    #[test]
+    fn applying_a_named_preset_changes_only_that_traces_columns() {
+        let mut presets = Vec::new();
+        let preset_columns = workspace_layout::TraceColumns {
+            data: false,
+            width_id: 180.0,
+            ..workspace_layout::TraceColumns::default()
+        };
+        workspace_layout::save_preset(&mut presets, "Compact", &preset_columns).unwrap();
+        let preset = presets[0].clone();
+
+        let mut primary = Trace::default();
+        primary.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        primary.controls.get_mut(TraceMode::Chronological).sort = Column::Id;
+        let mut comparison = Trace::default();
+        comparison.columns.channel = false;
+        let comparison_columns = comparison.columns.clone();
+
+        apply_column_preset(&mut primary, &preset);
+
+        assert_eq!(primary.columns, preset_columns);
+        assert_eq!(primary.selected_preset, "Compact");
+        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
+        assert_eq!(
+            primary.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        assert_eq!(comparison.columns, comparison_columns);
+    }
+
+    #[test]
+    fn deleting_preset_at_capacity_frees_slot_without_changing_either_trace() {
+        let mut presets = Vec::new();
+        for index in 0..16 {
+            workspace_layout::save_preset(
+                &mut presets,
+                &format!("Preset {index}"),
+                &workspace_layout::TraceColumns::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            workspace_layout::save_preset(
+                &mut presets,
+                "Over capacity",
+                &workspace_layout::TraceColumns::default(),
+            ),
+            Err("The workspace already has 16 column presets.")
+        );
+
+        let mut current = Trace {
+            selected_preset: "Preset 15".into(),
+            ..Trace::default()
+        };
+        current.columns.data = false;
+        current.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        current.controls.get_mut(TraceMode::Chronological).sort = Column::Id;
+        let current_columns = current.columns.clone();
+        let mut other = Trace {
+            selected_preset: "Preset 15".into(),
+            ..Trace::default()
+        };
+        other.columns.channel = false;
+        let other_columns = other.columns.clone();
+
+        assert_eq!(
+            delete_selected_preset(
+                &mut presets,
+                &mut current.selected_preset,
+                &mut other.selected_preset,
+            ),
+            Some("Preset 15".into())
+        );
+        assert!(current.selected_preset.is_empty());
+        assert!(other.selected_preset.is_empty());
+        assert_eq!(current.columns, current_columns);
+        assert_eq!(other.columns, other_columns);
+        assert_eq!(current.controls.get(TraceMode::Chronological).id, "123");
+        assert_eq!(
+            current.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        workspace_layout::save_preset(
+            &mut presets,
+            "Replacement",
+            &workspace_layout::TraceColumns::default(),
+        )
+        .unwrap();
+        assert_eq!(presets.len(), 16);
     }
 
     #[test]
