@@ -261,7 +261,7 @@ def verify_trace_filters():
     # Right-click the ID header and edit its shared filter state.
     click_at_screen_position("CAN ID", "button", 3)
     enter("Column filter expression", "120/7F0")
-    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    click_at_screen_position("Done", "button")
     ids({"123"})
     click("Clear filters")
     ids(all_ids)

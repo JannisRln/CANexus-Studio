@@ -502,24 +502,23 @@ impl Panels<'_> {
                         label
                     };
                     let drag_id = egui::Id::unique(("trace-column", *panel, column));
-                    let response = ui
-                        .dnd_drag_source(
-                            drag_id,
-                            TraceColumnDrag {
-                                panel: *panel,
-                                column,
-                            },
-                            |ui| ui.add_sized([width, 24.0], egui::Button::new(label)),
-                        )
-                        .response;
-                    if response.clicked() {
+                    let header = ui.dnd_drag_source(
+                        drag_id,
+                        TraceColumnDrag {
+                            panel: *panel,
+                            column,
+                        },
+                        |ui| ui.add_sized([width, 24.0], egui::Button::new(label)),
+                    );
+                    if header.inner.clicked() || header.response.clicked() {
                         controls.descending = controls.sort == column && !controls.descending;
                         controls.sort = column;
                     }
-                    response.context_menu(|ui| {
-                        column_filter_menu(ui, controls, column, filter_label);
-                    });
-                    if let Some(source) = response.dnd_release_payload::<TraceColumnDrag>() {
+                    // Anchor the editor to the clickable button, not the drag-only wrapper.
+                    egui::Popup::context_menu(&header.inner)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| column_filter_menu(ui, controls, column, filter_label));
+                    if let Some(source) = header.response.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
                             trace.columns.move_column(source.column, column);
                         }
@@ -668,6 +667,9 @@ fn column_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, column: Co
     }
     if ui.button("Clear column filter").clicked() {
         controls.clear_column_filter(column);
+        ui.close();
+    }
+    if ui.button("Done").clicked() {
         ui.close();
     }
 }

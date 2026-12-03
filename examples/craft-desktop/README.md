@@ -32,6 +32,14 @@ The [keyboard-only X11 test](packaging/test_x11_keyboard.py) verifies starting c
 /usr/bin/python3 examples/craft-desktop/packaging/test_x11_keyboard.py /path/to/canexus-studio
 ```
 
+To exercise extended Trace filter expressions, header editors, cell actions and per-column clearing with native X11 keyboard and pointer input, run:
+
+```sh
+/usr/bin/python3 examples/craft-desktop/packaging/test_x11_workflow.py /path/to/canexus-studio --trace-filters
+```
+
+This isolated fixture uses a stopped virtual capture, verifies expected ID sets and match counts, and does not modify user workspace state.
+
 For the standalone `component_showcase` example, the opt-in [Linux/X11 AT-SPI check](packaging/test_showcase_x11_atspi.py) verifies the showcase process identity, the named **Synthetic state** combo box and **Alarm threshold (mV, 0–5000)** entry, their visible labels, and Tab focus on a theme control. It does not launch the CANexus Studio analyzer or exercise capture. Run it against a built or extracted showcase binary:
 
 ```sh
