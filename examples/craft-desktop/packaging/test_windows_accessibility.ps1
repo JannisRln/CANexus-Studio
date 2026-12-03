@@ -36,10 +36,6 @@ if ($KeyboardOnly -and $CommandPaletteOnly) {
 if ($ClipboardOnly -and ($KeyboardOnly -or $CommandPaletteOnly)) {
     throw 'The -ClipboardOnly phase cannot run with another keyboard-only phase.'
 }
-if ($ClipboardOnly -and $env:GITHUB_ACTIONS -cne 'true') {
-    throw 'The -ClipboardOnly phase requires an isolated GitHub Actions runner because native Copy actions replace system clipboard contents.'
-}
-
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
