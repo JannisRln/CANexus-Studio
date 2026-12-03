@@ -34,6 +34,7 @@ const MIN_DURATION_MS: u64 = 100;
 const MAX_DURATION_MS: u64 = 30 * 60 * 1_000;
 const BATCH_EVENTS: usize = 64;
 const QUEUE_BATCHES: usize = 32;
+const MAX_QUEUE_BATCHES: usize = 1_024;
 const HISTORY_BYTES_PER_SOURCE: usize = 8 * 1024 * 1024;
 const HISTORY_BATCHES_PER_SOURCE: usize = 256;
 const TRACE_PAGE_ROWS: usize = 64;
@@ -71,6 +72,23 @@ struct Config {
     rate: u64,
     duration_ms: u64,
     pacing_mode: PacingMode,
+    queue_batches: usize,
+}
+
+fn per_source_capture_budget(
+    retained_history_budget: usize,
+    batch_bytes: usize,
+    queue_batches: usize,
+) -> Result<usize, String> {
+    let queued_and_staging_batches = queue_batches
+        .checked_add(1)
+        .ok_or_else(|| "Capture queue capacity overflow".to_owned())?;
+    let queued_and_staging_bytes = batch_bytes
+        .checked_mul(queued_and_staging_batches)
+        .ok_or_else(|| "Capture queue budget overflow".to_owned())?;
+    retained_history_budget
+        .checked_add(queued_and_staging_bytes)
+        .ok_or_else(|| "Capture budget overflow".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -176,7 +194,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up]");
+            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up] [QUEUE_BATCHES]");
             eprintln!("DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum).");
             ExitCode::FAILURE
         }
@@ -195,7 +213,7 @@ fn run(config: Config) -> Result<(), String> {
         return Err("Requested pacing window is too short to include one event".into());
     }
 
-    let ingest = IngestConfig::new(BATCH_EVENTS, QUEUE_BATCHES, 1)
+    let ingest = IngestConfig::new(BATCH_EVENTS, config.queue_batches, 1)
         .map_err(|error| format!("Invalid ingest settings: {error:?}"))?;
     let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(ingest)
         .map_err(|error| format!("Batch size overflow: {error:?}"))?;
@@ -203,9 +221,8 @@ fn run(config: Config) -> Result<(), String> {
         .checked_mul(HISTORY_BATCHES_PER_SOURCE)
         .ok_or_else(|| "Capture budget overflow".to_owned())?;
     let retained_history_budget = HISTORY_BYTES_PER_SOURCE.max(retained_batch_bytes);
-    let per_source_budget = retained_history_budget
-        .checked_add(batch_bytes.saturating_mul(QUEUE_BATCHES + 1))
-        .ok_or_else(|| "Capture budget overflow".to_owned())?;
+    let per_source_budget =
+        per_source_capture_budget(retained_history_budget, batch_bytes, config.queue_batches)?;
     let budget_bytes = per_source_budget
         .checked_mul(SOURCE_COUNT)
         .ok_or_else(|| "Capture budget overflow".to_owned())?;
@@ -231,7 +248,7 @@ fn run(config: Config) -> Result<(), String> {
     let mut subscriptions = Vec::with_capacity(SOURCE_COUNT);
     for &source in &sources {
         let subscription = session
-            .subscribe(source, QUEUE_BATCHES)
+            .subscribe(source, config.queue_batches)
             .map_err(|error| format!("Cannot subscribe to source {}: {error:?}", source.get()))?;
         subscriptions.push((
             source,
@@ -587,8 +604,10 @@ impl Default for LatencyHistogram {
 }
 
 fn parse_args(args: &[&str]) -> Result<Config, String> {
-    if args.len() > 3 {
-        return Err("Expected at most an event rate, duration and pacing mode".into());
+    if args.len() > 4 {
+        return Err(
+            "Expected rate, duration, pacing mode and optional receiver queue batch count".into(),
+        );
     }
     let rate = args.first().map_or(Ok(DEFAULT_RATE), |value| {
         value
@@ -607,15 +626,26 @@ fn parse_args(args: &[&str]) -> Result<Config, String> {
             "catch-up" => Ok(PacingMode::BoundedCatchUp),
             _ => Err("Pacing mode must be reset or catch-up".to_owned()),
         })?;
+    let queue_batches = args.get(3).map_or(Ok(QUEUE_BATCHES), |value| {
+        value
+            .parse::<usize>()
+            .map_err(|_| "Receiver queue batch count must be an integer".to_owned())
+    })?;
     if !(1..=MAX_RATE).contains(&rate)
         || !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&duration_ms)
     {
         return Err("Invalid rate or duration".into());
     }
+    if !(1..=MAX_QUEUE_BATCHES).contains(&queue_batches) {
+        return Err(format!(
+            "Receiver queue batch count must be in 1..={MAX_QUEUE_BATCHES}"
+        ));
+    }
     Ok(Config {
         rate,
         duration_ms,
         pacing_mode,
+        queue_batches,
     })
 }
 
@@ -854,7 +884,7 @@ fn report(
     );
     println!("capture_batch_events={BATCH_EVENTS}");
     println!("capture_flush_deadline_ms={}", FLUSH_AFTER.as_millis());
-    println!("receiver_queue_batches={QUEUE_BATCHES}");
+    println!("receiver_queue_batches={}", config.queue_batches);
     println!("trace_history_max_bytes_per_source={HISTORY_BYTES_PER_SOURCE}");
     println!("shared_batch_budget_bytes={budget_bytes}");
     println!("latency_samples={}", histogram.samples);
@@ -916,6 +946,7 @@ mod tests {
                 rate: DEFAULT_RATE,
                 duration_ms: DEFAULT_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
+                queue_batches: QUEUE_BATCHES,
             })
         );
         assert_eq!(
@@ -924,6 +955,7 @@ mod tests {
                 rate: 40_000,
                 duration_ms: 500,
                 pacing_mode: PacingMode::ResetOnLateness,
+                queue_batches: QUEUE_BATCHES,
             })
         );
         assert_eq!(
@@ -932,6 +964,7 @@ mod tests {
                 rate: 50_000,
                 duration_ms: MAX_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
+                queue_batches: QUEUE_BATCHES,
             })
         );
         assert_eq!(
@@ -940,12 +973,31 @@ mod tests {
                 rate: 50_000,
                 duration_ms: 1_000,
                 pacing_mode: PacingMode::BoundedCatchUp,
+                queue_batches: QUEUE_BATCHES,
             })
         );
         assert!(parse_args(&["0"]).is_err());
         assert!(parse_args(&["50000", "99"]).is_err());
         assert!(parse_args(&["50000", "1800001"]).is_err());
         assert!(parse_args(&["1", "100", "extra"]).is_err());
+        assert_eq!(
+            parse_args(&["50000", "1000", "catch-up", "64"])
+                .unwrap()
+                .queue_batches,
+            64
+        );
+        assert!(parse_args(&["50000", "1000", "catch-up", "0"]).is_err());
+        assert!(parse_args(&["50000", "1000", "catch-up", "1025"]).is_err());
+        assert!(parse_args(&["50000", "1000", "catch-up", "many"]).is_err());
+        assert!(parse_args(&["50000", "1000", "catch-up", "32", "extra"]).is_err());
+    }
+
+    #[test]
+    fn queue_capacity_budget_tracks_config_and_rejects_overflow() {
+        assert_eq!(per_source_capture_budget(1_000, 100, 32), Ok(4_300));
+        assert_eq!(per_source_capture_budget(1_000, 100, 64), Ok(7_500));
+        assert!(per_source_capture_budget(0, usize::MAX, 1).is_err());
+        assert!(per_source_capture_budget(usize::MAX, 1, 0).is_err());
     }
 
     #[test]
@@ -1039,6 +1091,7 @@ mod tests {
                 rate: MAX_RATE,
                 duration_ms: MAX_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
+                queue_batches: QUEUE_BATCHES,
             }),
             Ok(450_000_000)
         );
@@ -1046,6 +1099,7 @@ mod tests {
             rate: u64::MAX,
             duration_ms: MAX_DURATION_MS,
             pacing_mode: PacingMode::ResetOnLateness,
+            queue_batches: QUEUE_BATCHES,
         })
         .is_err());
     }
