@@ -238,10 +238,46 @@ def trace_headers(nodes, panel):
     return sorted(rows, key=lambda row: row[0])
 
 
+def trace_order_from_nodes(nodes, panel):
+    """Return one panel's header order from an already queried AT-SPI snapshot."""
+    return [row[4] for row in trace_headers(nodes, panel)]
+
+
 def trace_order(panel):
-    return [row[4] for row in trace_headers(
-        [(node.get_role_name(), node.get_name() or "", node) for node in walk(Atspi.get_desktop(0))], panel
-    )]
+    nodes = [(node.get_role_name(), node.get_name() or "", node)
+             for node in walk(Atspi.get_desktop(0))]
+    return trace_order_from_nodes(nodes, panel)
+
+
+def wait_for_trace_orders(expected_primary, expected_comparison, label, timeout=5):
+    """Poll both panel orders from the same fresh AT-SPI tree on each attempt."""
+    deadline = time.monotonic() + timeout
+    last_observed = {"primary": [], "comparison": []}
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            nodes = [(node.get_role_name(), node.get_name() or "", node)
+                     for node in walk(Atspi.get_desktop(0))]
+            last_observed = {
+                "primary": trace_order_from_nodes(nodes, "primary")[:6],
+                "comparison": trace_order_from_nodes(nodes, "comparison")[:6],
+            }
+        except GLib.Error as error:
+            last_error = str(error)
+            time.sleep(0.08)
+            continue
+        if (last_observed["primary"] == expected_primary
+                and last_observed["comparison"] == expected_comparison):
+            return last_observed
+        time.sleep(0.08)
+    details = (
+        f"{label}; expected primary={expected_primary!r}, comparison={expected_comparison!r}; "
+        f"last observed primary={last_observed['primary']!r}, "
+        f"comparison={last_observed['comparison']!r}"
+    )
+    if last_error is not None:
+        details += f"; last AT-SPI error={last_error}"
+    raise AssertionError(details)
 
 
 def trace_spins(panel):
@@ -275,8 +311,7 @@ def verify_trace_columns(app):
     click("Comparison Columns", "toggle button")
 
     default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
-    assert trace_order("primary")[:6] == default, ("primary initial headers", trace_order("primary"))
-    assert trace_order("comparison")[:6] == default, ("comparison initial headers", trace_order("comparison"))
+    wait_for_trace_orders(default, default, "initial Trace headers should match defaults")
 
     def set_width(panel, index, value):
         spins = trace_spins(panel)
