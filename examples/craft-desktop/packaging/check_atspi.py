@@ -163,8 +163,8 @@ def verify_trace_control_names(find_app):
         ("Comparison Fixed", pyatspi.ROLE_TOGGLE_BUTTON),
     ):
         find_app(name, role)
-    find_app("Columns")
-    find_app("Comparison Columns")
+    find_app("Columns", pyatspi.ROLE_TOGGLE_BUTTON)
+    find_app("Comparison Columns", pyatspi.ROLE_TOGGLE_BUTTON)
 
 
 def main():
