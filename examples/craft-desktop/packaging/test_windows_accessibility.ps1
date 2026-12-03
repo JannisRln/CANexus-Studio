@@ -752,6 +752,17 @@ function Invoke-KeyboardOnlyAcceptance {
         [int] $TimeoutSeconds
     )
 
+    # Keep keyboard traversal in the primary Trace. The separate UIA check
+    # verifies both Trace panels; this fixture tests filtered row selection.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Show Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+
     [void] (Focus-TargetByTab -Process $Process -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys ' '
@@ -775,11 +786,14 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $canIdNavigationTimeout)
     Send-TargetKey -Process $Process -Keys '^a'
-    Send-TargetKey -Process $Process -Keys '123'
+    Send-TargetKey -Process $Process -Keys '120/7F0'
     Send-TargetKey -Process $Process -Keys '{TAB}'
     [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
     $selectedRow = Focus-SequenceRowByTab -Process $Process -TimeoutSeconds $TimeoutSeconds
+    if (($selectedRow.Sequence % 4) -ne 0) {
+        throw "Mask 120/7F0 selected unexpected sequence $($selectedRow.Sequence); expected a 0x123 fixture frame."
+    }
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name '0x123' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
