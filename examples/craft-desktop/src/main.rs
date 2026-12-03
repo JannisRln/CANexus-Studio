@@ -503,7 +503,7 @@ impl Panels<'_> {
                     };
                     let header = ui.add_sized(
                         [width, 24.0],
-                        egui::Button::new(label).sense(egui::Sense::click_and_drag()),
+                        egui::Button::new(label.clone()).sense(egui::Sense::click_and_drag()),
                     );
                     if header.clicked() {
                         controls.descending = controls.sort == column && !controls.descending;
@@ -513,6 +513,20 @@ impl Panels<'_> {
                         panel: *panel,
                         column,
                     });
+                    if header.dragged() {
+                        if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
+                            // Keep the old drag ghost in a tooltip layer that
+                            // does not compete with the header's click target.
+                            egui::Area::new(header.id.with("drag-preview"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(pointer_pos)
+                                .pivot(egui::Align2::CENTER_CENTER)
+                                .interactable(false)
+                                .show(ui.ctx(), |ui| {
+                                    ui.add_sized([width, 24.0], egui::Button::new(label.clone()));
+                                });
+                        }
+                    }
                     egui::Popup::context_menu(&header)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| column_filter_menu(ui, controls, column, filter_label));
