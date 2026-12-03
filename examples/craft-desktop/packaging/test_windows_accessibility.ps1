@@ -820,8 +820,10 @@ function Invoke-CommandPaletteOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
 
-    # Reach the shortcut button with real, PID-guarded Tab input so the app's
-    # own focus manager records the same widget that UIA reports as focused.
+    # Reset navigation to the first toolbar control, as in the passing
+    # keyboard-only phase, before seeking the Commands button.
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Focus-TargetByTab -Process $Process -Name 'Commands (Ctrl+K)' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys '^{k}'
