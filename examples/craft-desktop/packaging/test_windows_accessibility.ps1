@@ -8,7 +8,10 @@ param(
     [int] $TimeoutSeconds = 15,
 
     [Parameter()]
-    [switch] $KeyboardOnly
+    [switch] $KeyboardOnly,
+
+    [Parameter()]
+    [switch] $Showcase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -155,6 +158,99 @@ function Wait-ForApplicationElement {
         Start-Sleep -Milliseconds 100
     }
     throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in CANexus Studio."
+}
+
+function Wait-ForShowcaseControls {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $thresholdName = 'Alarm threshold (mV, 0' + [char] 0x2013 + '5000)'
+    $expectedControls = @(
+        [pscustomobject]@{
+            Name = 'Synthetic state'
+            ControlType = [System.Windows.Automation.ControlType]::ComboBox
+        },
+        [pscustomobject]@{
+            Name = $thresholdName
+            ControlType = [System.Windows.Automation.ControlType]::Edit
+        }
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $lastObserved = @()
+
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -eq $window) {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        if ($window.Current.ProcessId -ne $Process.Id) {
+            throw "Showcase window PID $($window.Current.ProcessId) does not match launched process PID $($Process.Id)."
+        }
+
+        $elements = @(Get-RawWindowDescendants -Window $window)
+        $lastObserved = @(
+            foreach ($element in $elements) {
+                try {
+                    $current = $element.Current
+                    $accessibleName = Get-AccessibleElementName -Element $element
+                    if ($current.ProcessId -eq $Process.Id -and
+                        ($current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox -or
+                         $current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or
+                         $accessibleName -ceq 'Synthetic state' -or
+                         $accessibleName -ceq $thresholdName)) {
+                        '{0} | {1} | PID {2} | offscreen={3}' -f `
+                            $current.ControlType.ProgrammaticName, $accessibleName, $current.ProcessId, $current.IsOffscreen
+                    }
+                }
+                catch [System.Windows.Automation.ElementNotAvailableException] {
+                }
+            }
+        )
+
+        $verified = [System.Collections.Generic.List[string]]::new()
+        $allVerified = $true
+        foreach ($expected in $expectedControls) {
+            $matches = @(
+                foreach ($element in $elements) {
+                    try {
+                        $current = $element.Current
+                        if ($current.ProcessId -eq $Process.Id -and
+                            $current.ControlType -eq $expected.ControlType -and
+                            (Get-AccessibleElementName -Element $element) -ceq $expected.Name) {
+                            $element
+                        }
+                    }
+                    catch [System.Windows.Automation.ElementNotAvailableException] {
+                    }
+                }
+            )
+            if ($matches.Count -ne 1) {
+                $allVerified = $false
+                continue
+            }
+
+            $current = $matches[0].Current
+            $bounds = $current.BoundingRectangle
+            $isVisible = -not $current.IsOffscreen -and $bounds.Width -gt 0 -and $bounds.Height -gt 0
+            if (-not $current.IsEnabled -or -not $isVisible) {
+                $allVerified = $false
+                continue
+            }
+            $verified.Add(('{0} | {1} | PID {2} | enabled | visible {3}x{4}' -f `
+                $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, $bounds.Width, $bounds.Height))
+        }
+
+        if ($allVerified -and $verified.Count -eq $expectedControls.Count) {
+            return $verified.ToArray()
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $observed = if ($lastObserved.Count -eq 0) { '<no relevant controls in the launched process window>' } else { $lastObserved -join '; ' }
+    throw "Timed out after $TimeoutSeconds seconds verifying process-bound showcase controls for PID $($Process.Id). Observed: $observed"
 }
 
 function Get-RawWindowDescendants {
@@ -664,6 +760,18 @@ function Invoke-KeyboardOnlyAcceptance {
 try {
     $application = Start-Process -FilePath $fullExecutablePath -PassThru
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
+
+    if ($Showcase) {
+        if ($KeyboardOnly) {
+            throw 'The -Showcase and -KeyboardOnly phases cannot run together.'
+        }
+        $showcaseControls = Wait-ForShowcaseControls -Process $application -TimeoutSeconds $TimeoutSeconds
+        foreach ($control in $showcaseControls) {
+            Write-Output "Windows showcase UIA: $control"
+        }
+        Write-Output "Windows component showcase UI Automation passed for PID $($application.Id); no controls were activated or changed."
+        return
+    }
 
     if ($KeyboardOnly) {
         if (-not ('CanexusKeyboardNative' -as [type])) {
