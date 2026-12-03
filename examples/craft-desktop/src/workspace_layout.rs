@@ -47,6 +47,7 @@ enum SavedNode {
 #[serde(rename_all = "snake_case")]
 enum PanelId {
     Trace,
+    ComparisonTrace,
     Inspector,
 }
 
@@ -54,6 +55,7 @@ impl From<Panel> for PanelId {
     fn from(value: Panel) -> Self {
         match value {
             Panel::Trace => Self::Trace,
+            Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
         }
     }
@@ -63,6 +65,7 @@ impl From<PanelId> for Panel {
     fn from(value: PanelId) -> Self {
         match value {
             PanelId::Trace => Self::Trace,
+            PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
         }
     }
@@ -261,6 +264,18 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Some(split));
 
         for root in [
+            Some(Node::Split {
+                axis: SplitAxis::Horizontal,
+                size: SplitSize::Ratio(0.5),
+                first: Box::new(Node::Tabs {
+                    panels: vec![Panel::Trace],
+                    active: 0,
+                }),
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::ComparisonTrace],
+                    active: 0,
+                }),
+            }),
             Some(Node::Tabs {
                 panels: vec![Panel::Trace, Panel::Inspector],
                 active: 1,
@@ -278,6 +293,27 @@ mod tests {
             save(&path, &layout).unwrap();
             assert_eq!(load(&path).unwrap(), Some(layout));
         }
+    }
+
+    #[test]
+    fn loads_version_one_layouts_that_only_name_the_original_trace_panel() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"tabs","panels":["trace","inspector"],"active":"trace"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            Some(Layout {
+                root: Some(Node::Tabs {
+                    panels: vec![Panel::Trace, Panel::Inspector],
+                    active: 0,
+                }),
+                floating: vec![],
+            })
+        );
     }
 
     #[test]
