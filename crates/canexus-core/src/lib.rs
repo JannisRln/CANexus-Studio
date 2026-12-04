@@ -3,6 +3,9 @@
 //! Transport-specific event representations will live in dedicated modules;
 //! the core must not assume that every future transport is CAN.
 
+/// Transport-independent XCP protocol services.
+pub mod xcp;
+
 pub mod can;
 pub mod dbc;
 pub mod event;
