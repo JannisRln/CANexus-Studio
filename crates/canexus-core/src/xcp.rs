@@ -1,0 +1,471 @@
+//! Transport-independent, single-command XCP 1.x CTO session foundation.
+//!
+//! The caller owns endpoint routing, transport authorization, address mapping,
+//! transmission, deadlines and recovery. This module never performs I/O.
+//! A session is not an ECU identity or a permission to access target memory.
+
+/// Byte order advertised in CONNECT.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ByteOrder {
+    LittleEndian,
+    BigEndian,
+}
+
+impl ByteOrder {
+    fn decode_u16(self, bytes: [u8; 2]) -> u16 {
+        match self {
+            Self::LittleEndian => u16::from_le_bytes(bytes),
+            Self::BigEndian => u16::from_be_bytes(bytes),
+        }
+    }
+
+    fn encode_u32(self, value: u32) -> [u8; 4] {
+        match self {
+            Self::LittleEndian => value.to_le_bytes(),
+            Self::BigEndian => value.to_be_bytes(),
+        }
+    }
+}
+
+/// Size in bytes of an XCP addressable element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressGranularity {
+    Byte,
+    Word,
+    Dword,
+}
+
+impl AddressGranularity {
+    /// Returns the element size, also used for response alignment.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+        }
+    }
+}
+
+/// Receive framing policy selected by the transport adapter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Padding {
+    /// Packets have their exact logical XCP length.
+    Exact,
+    /// Ignore trailing link padding within the configured/negotiated limit.
+    AllowTrailing,
+}
+
+/// Negotiated capabilities; raw bit fields retain unknown feature bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionInfo {
+    pub resources: u8,
+    pub communication_mode: u8,
+    pub byte_order: ByteOrder,
+    pub granularity: AddressGranularity,
+    pub max_cto: u8,
+    pub max_dto: u16,
+    pub protocol_major: u8,
+    pub transport_major: u8,
+}
+
+/// GET_STATUS result, without interpreting ECU-specific state numbers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Status {
+    pub session_flags: u8,
+    pub protection_flags: u8,
+    pub state_number: u8,
+    pub configuration_id: u16,
+}
+
+/// The local connection state. A pending command is tracked separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Disconnected,
+    Connected(ConnectionInfo),
+    /// Correlation is no longer trustworthy. This instance cannot be reused.
+    RecoveryRequired,
+}
+
+/// Supported command identifiers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandKind {
+    Connect,
+    Disconnect,
+    GetStatus,
+    ShortUpload,
+}
+
+/// Fixed-capacity outgoing CTO. No transport header or padding is included.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Command {
+    bytes: [u8; 8],
+    len: usize,
+}
+
+impl Command {
+    /// Returns the exact logical command bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pending {
+    Connect,
+    Disconnect,
+    Status,
+    Read { bytes: usize },
+}
+
+impl Pending {
+    fn kind(self) -> CommandKind {
+        match self {
+            Self::Connect => CommandKind::Connect,
+            Self::Disconnect => CommandKind::Disconnect,
+            Self::Status => CommandKind::GetStatus,
+            Self::Read { .. } => CommandKind::ShortUpload,
+        }
+    }
+}
+
+/// Packets not belonging to the pending command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsolicitedKind {
+    Event,
+    Service,
+    Data,
+}
+
+/// A decoded response. Read data and unsolicited packets borrow input storage.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Response<'a> {
+    Connected(ConnectionInfo),
+    Disconnected,
+    Status(Status),
+    Read(&'a [u8]),
+    /// The ECU rejected the command; retain the raw error code.
+    Rejected {
+        command: CommandKind,
+        code: u8,
+    },
+    Unsolicited {
+        kind: UnsolicitedKind,
+        packet: &'a [u8],
+    },
+}
+
+/// Local validation, state or framing failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidTransportLimits,
+    Busy,
+    NotConnected,
+    AlreadyConnected,
+    RecoveryRequired,
+    EmptyPacket,
+    InvalidLength {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    UnexpectedResponse,
+    ReservedGranularity,
+    UnsupportedProtocol(u8),
+    InvalidNegotiatedLimits {
+        max_cto: u8,
+        max_dto: u16,
+    },
+    ZeroElements,
+    ReadTooLarge {
+        requested: usize,
+        maximum: usize,
+    },
+}
+
+/// One exclusively routed XCP session with at most one outstanding CTO.
+///
+/// XCP CTOs do not echo a request identifier. The caller must exclusively
+/// route packets from the same ECU/transport endpoint, in order, and must
+/// abandon the session on timeout, uncertain delivery or transport loss.
+/// Creating a new instance is only safe after the caller establishes a fresh,
+/// synchronized transport boundary that cannot deliver old responses.
+#[derive(Debug)]
+pub struct Session {
+    state: State,
+    pending: Option<Pending>,
+    transport_max_cto: u8,
+    transport_max_dto: u16,
+    padding: Padding,
+}
+
+impl Session {
+    /// Creates a disconnected session with explicit transport payload limits.
+    ///
+    /// The transport must carry an eight-byte CONNECT response and
+    /// SHORT_UPLOAD request. DTO limits are independent of CTO limits.
+    pub fn new(max_cto: u8, max_dto: u16, padding: Padding) -> Result<Self, Error> {
+        if max_cto < 8 || max_dto == 0 {
+            return Err(Error::InvalidTransportLimits);
+        }
+        Ok(Self {
+            state: State::Disconnected,
+            pending: None,
+            transport_max_cto: max_cto,
+            transport_max_dto: max_dto,
+            padding,
+        })
+    }
+
+    /// Returns the current connection state.
+    #[must_use]
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    /// Returns the command waiting for a terminal response, if any.
+    #[must_use]
+    pub fn pending_command(&self) -> Option<CommandKind> {
+        self.pending.map(Pending::kind)
+    }
+
+    /// Begins a normal-mode CONNECT.
+    pub fn connect(&mut self) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        if self.state != State::Disconnected {
+            return Err(Error::AlreadyConnected);
+        }
+        Ok(self.start(Pending::Connect, [0xff, 0, 0, 0, 0, 0, 0, 0], 2))
+    }
+
+    /// Requests the ECU session/protection status.
+    pub fn get_status(&mut self) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.connection()?;
+        Ok(self.start(Pending::Status, [0xfd, 0, 0, 0, 0, 0, 0, 0], 1))
+    }
+
+    /// Begins a single-CTO read from an explicitly mapped XCP address.
+    ///
+    /// The caller validates the target symbol, memory mapping and permissions.
+    /// The address is already in the ECU's XCP address representation; it is
+    /// not implicitly scaled or dereferenced. Count is in negotiated elements.
+    /// No block-mode reads or automatic retries are performed.
+    pub fn short_upload(
+        &mut self,
+        address: u32,
+        extension: u8,
+        elements: u8,
+    ) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        let info = self.connection()?;
+        if elements == 0 {
+            return Err(Error::ZeroElements);
+        }
+        let alignment = info.granularity.bytes();
+        let requested = usize::from(elements) * alignment;
+        let maximum = usize::from(info.max_cto) - alignment;
+        if requested > maximum {
+            return Err(Error::ReadTooLarge { requested, maximum });
+        }
+        let address = info.byte_order.encode_u32(address);
+        Ok(self.start(
+            Pending::Read { bytes: requested },
+            [
+                0xf4, elements, 0, extension, address[0], address[1], address[2], address[3],
+            ],
+            8,
+        ))
+    }
+
+    /// Begins DISCONNECT; the state changes only after a positive response.
+    pub fn disconnect(&mut self) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.connection()?;
+        Ok(self.start(Pending::Disconnect, [0xfe, 0, 0, 0, 0, 0, 0, 0], 1))
+    }
+
+    /// Permanently invalidates this instance after timeout, transport failure,
+    /// cancellation with uncertain delivery or another loss of correlation.
+    pub fn invalidate(&mut self) {
+        self.pending = None;
+        self.state = State::RecoveryRequired;
+    }
+
+    /// Handles a packet from the exclusively routed ECU.
+    ///
+    /// Malformed or unexpected command responses invalidate the instance.
+    /// Events, service packets and DTOs do not satisfy pending commands.
+    /// A session-terminated event invalidates the instance immediately.
+    pub fn receive<'a>(&mut self, packet: &'a [u8]) -> Result<Response<'a>, Error> {
+        if self.state == State::RecoveryRequired {
+            return Err(Error::RecoveryRequired);
+        }
+        let result = self.decode(packet);
+        match &result {
+            Ok(Response::Unsolicited {
+                kind: UnsolicitedKind::Event,
+                packet,
+            }) if packet[1] == 0x07 => self.invalidate(),
+            Ok(Response::Unsolicited { .. }) => {}
+            Ok(response) => {
+                self.pending = None;
+                match response {
+                    Response::Connected(info) => self.state = State::Connected(*info),
+                    Response::Disconnected => self.state = State::Disconnected,
+                    // ERR_CMD_SYNCH means command correlation is suspect.
+                    Response::Rejected { code: 0, .. } => self.invalidate(),
+                    _ => {}
+                }
+            }
+            Err(_) => self.invalidate(),
+        }
+        result
+    }
+
+    fn ensure_idle(&self) -> Result<(), Error> {
+        if self.state == State::RecoveryRequired {
+            return Err(Error::RecoveryRequired);
+        }
+        if self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    fn connection(&self) -> Result<ConnectionInfo, Error> {
+        match self.state {
+            State::Connected(info) => Ok(info),
+            State::Disconnected => Err(Error::NotConnected),
+            State::RecoveryRequired => Err(Error::RecoveryRequired),
+        }
+    }
+
+    fn start(&mut self, pending: Pending, bytes: [u8; 8], len: usize) -> Command {
+        self.pending = Some(pending);
+        Command { bytes, len }
+    }
+
+    fn decode<'a>(&self, packet: &'a [u8]) -> Result<Response<'a>, Error> {
+        let pid = *packet.first().ok_or(Error::EmptyPacket)?;
+        let (max_cto, max_dto) = match self.state {
+            State::Connected(info) => (info.max_cto, info.max_dto),
+            _ => (self.transport_max_cto, self.transport_max_dto),
+        };
+        let maximum = usize::from(max_cto);
+        match pid {
+            0..=0xfb => {
+                check_length(packet, 1, usize::from(max_dto))?;
+                return Ok(Response::Unsolicited {
+                    kind: UnsolicitedKind::Data,
+                    packet,
+                });
+            }
+            0xfc | 0xfd => {
+                check_length(packet, 2, maximum)?;
+                return Ok(Response::Unsolicited {
+                    kind: if pid == 0xfd {
+                        UnsolicitedKind::Event
+                    } else {
+                        UnsolicitedKind::Service
+                    },
+                    packet,
+                });
+            }
+            _ => {}
+        }
+        let pending = self.pending.ok_or(Error::UnexpectedResponse)?;
+        if pid == 0xfe {
+            // Some ECU errors carry additional information. Do not interpret it
+            // as a success or use it for automatic retry.
+            check_length(packet, 2, maximum)?;
+            return Ok(Response::Rejected {
+                command: pending.kind(),
+                code: packet[1],
+            });
+        }
+        match pending {
+            Pending::Connect => {
+                self.check_response_length(packet, 8, maximum)?;
+                let byte_order = if packet[2] & 1 == 0 {
+                    ByteOrder::LittleEndian
+                } else {
+                    ByteOrder::BigEndian
+                };
+                let granularity = match (packet[2] >> 1) & 3 {
+                    0 => AddressGranularity::Byte,
+                    1 => AddressGranularity::Word,
+                    2 => AddressGranularity::Dword,
+                    _ => return Err(Error::ReservedGranularity),
+                };
+                let max_cto = packet[3];
+                let max_dto = byte_order.decode_u16([packet[4], packet[5]]);
+                if max_cto < 8
+                    || max_cto > self.transport_max_cto
+                    || max_dto == 0
+                    || max_dto > self.transport_max_dto
+                {
+                    return Err(Error::InvalidNegotiatedLimits { max_cto, max_dto });
+                }
+                if packet[6] != 1 {
+                    return Err(Error::UnsupportedProtocol(packet[6]));
+                }
+                Ok(Response::Connected(ConnectionInfo {
+                    resources: packet[1],
+                    communication_mode: packet[2],
+                    byte_order,
+                    granularity,
+                    max_cto,
+                    max_dto,
+                    protocol_major: packet[6],
+                    transport_major: packet[7],
+                }))
+            }
+            Pending::Disconnect => {
+                self.check_response_length(packet, 1, maximum)?;
+                Ok(Response::Disconnected)
+            }
+            Pending::Status => {
+                self.check_response_length(packet, 6, maximum)?;
+                let info = self.connection()?;
+                Ok(Response::Status(Status {
+                    session_flags: packet[1],
+                    protection_flags: packet[2],
+                    state_number: packet[3],
+                    configuration_id: info.byte_order.decode_u16([packet[4], packet[5]]),
+                }))
+            }
+            Pending::Read { bytes } => {
+                let offset = self.connection()?.granularity.bytes();
+                let end = offset + bytes;
+                self.check_response_length(packet, end, maximum)?;
+                Ok(Response::Read(&packet[offset..end]))
+            }
+        }
+    }
+
+    fn check_response_length(
+        &self,
+        packet: &[u8],
+        expected: usize,
+        maximum: usize,
+    ) -> Result<(), Error> {
+        let maximum = match self.padding {
+            Padding::Exact => expected.min(maximum),
+            Padding::AllowTrailing => maximum,
+        };
+        check_length(packet, expected, maximum)
+    }
+}
+
+fn check_length(packet: &[u8], minimum: usize, maximum: usize) -> Result<(), Error> {
+    if packet.len() < minimum || packet.len() > maximum {
+        return Err(Error::InvalidLength {
+            actual: packet.len(),
+            minimum,
+            maximum,
+        });
+    }
+    Ok(())
+}
