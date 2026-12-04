@@ -31,6 +31,9 @@ impl SourceId {
     }
 }
 
+// Protocol services are independent of transport implementations.
+pub mod xcp;
+
 #[cfg(test)]
 mod tests {
     use super::SourceId;
