@@ -1,23 +1,41 @@
 name: Virtual desktop app
 on:
   pull_request:
+    branches: [main]
+    # Core-only PRs still compile and test the desktop through workspace CI.
+    # Full native distribution checks run after integration or via manual dispatch.
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rust-toolchain'
+      - '.cargo/**'
+      - 'LICENSE'
       - 'examples/craft-desktop/**'
-      - 'crates/canexus-core/**'
+      - 'crates/canexus-core/Cargo.toml'
+      - 'crates/canexus-core/build.rs'
+      - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   push:
     branches: [main]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rust-toolchain'
+      - '.cargo/**'
+      - 'LICENSE'
       - 'examples/craft-desktop/**'
       - 'crates/canexus-core/**'
+      - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # Superseded PR revisions are not merge candidates. Preserve every main/dispatch run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   desktop:
     strategy:
@@ -44,9 +62,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth weston libgl1-mesa-dri libegl1 libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev
+      - name: Cache desktop Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> examples/craft-desktop/target
+          # Separate from workspace debug artifacts and the Windows static CRT build.
+          key: desktop-release-static-crt-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Automatic runs have a separate workspace CI gate on the same revision.
+      # Preserve these checks when the desktop workflow is dispatched standalone.
       - run: cargo fmt --all -- --check
+        if: github.event_name == 'workflow_dispatch'
       - run: cargo clippy --locked -p canexus-studio --all-targets -- -D warnings
+        if: github.event_name == 'workflow_dispatch'
       - run: cargo test --locked -p canexus-studio
+        if: github.event_name == 'workflow_dispatch'
       - name: Build the Linux release
         if: runner.os == 'Linux'
         run: cargo build --locked -p canexus-studio --release --bins --examples
