@@ -153,9 +153,8 @@ impl Trace {
                 .iter()
                 .rev()
                 .find(|event| same_identity(event, selected))
-                .or(Some(selected))
         } else {
-            Some(selected)
+            snapshot.rows.iter().find(|event| event.id == selected.id)
         }
     }
 }
@@ -256,20 +255,21 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Inspector => {
-                let trace = if *self.inspector_source == Panel::ComparisonTrace {
-                    &self.comparison
+                let (trace, name) = if *self.inspector_source == Panel::ComparisonTrace {
+                    (&mut self.comparison, "Comparison Trace")
                 } else {
-                    &self.primary
+                    (&mut self.primary, "Trace")
                 };
-                inspector(ui, trace.inspected_frame(self.snapshot));
-                ui.label(format!(
-                    "Following {}",
-                    if *self.inspector_source == Panel::ComparisonTrace {
-                        "Comparison Trace"
-                    } else {
-                        "Trace"
-                    }
-                ));
+                let clear_selection = inspector(
+                    ui,
+                    name,
+                    trace.selected.is_some(),
+                    trace.inspected_frame(self.snapshot),
+                );
+                if clear_selection {
+                    trace.selected = None;
+                }
+                ui.label(format!("Following {}", name));
             }
         }
     }
@@ -872,10 +872,21 @@ fn payload(bytes: &[u8]) -> String {
     payload
 }
 
-fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
+fn inspector(
+    ui: &mut egui::Ui,
+    trace_name: &str,
+    has_selection: bool,
+    selected: Option<&Observed<CanFrame>>,
+) -> bool {
     let Some(event) = selected else {
-        ui.label("Select a sequence in Trace to inspect the frame.");
-        return;
+        if has_selection {
+            ui.label("The selected row is unavailable in this Trace snapshot.");
+        } else {
+            ui.label(format!(
+                "No frame selected. Select a sequence in {trace_name} to inspect it."
+            ));
+        }
+        return has_selection && ui.button("Clear selection").clicked();
     };
     ui.heading(format!("0x{:X}", event.value.id().raw()));
     ui.label(format!(
@@ -906,6 +917,7 @@ fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
     for line in event.value.data().chunks(8) {
         ui.monospace(payload(line));
     }
+    false
 }
 
 struct App {
@@ -2207,6 +2219,41 @@ mod tests {
         assert_eq!(trace.inspected_frame(&updated), Some(&overwrite));
         trace.mode = TraceMode::Chronological;
         assert_eq!(trace.inspected_frame(&updated), Some(&selected));
+        assert_eq!(trace.inspected_frame(&Snapshot::default()), None);
+    }
+
+    #[test]
+    fn inspector_selection_survives_view_filters_but_requires_a_retained_row() {
+        let snapshot = captured_fixture();
+        let selected = snapshot.rows[0];
+
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            let other_id = snapshot
+                .rows
+                .iter()
+                .find(|event| event.value.id() != selected.value.id())
+                .expect("fixture has more than one CAN ID")
+                .value
+                .id()
+                .raw();
+            let mut trace = Trace {
+                mode,
+                selected: Some(selected),
+                ..Trace::default()
+            };
+            trace.controls.get_mut(mode).id = format!("{other_id:X}");
+
+            let visible = trace.rows(&snapshot).unwrap();
+            assert!(!visible.iter().any(|row| {
+                if mode == TraceMode::Fixed {
+                    same_identity(row.event, &selected)
+                } else {
+                    row.event.id == selected.id
+                }
+            }));
+            assert!(trace.inspected_frame(&snapshot).is_some());
+            assert_eq!(trace.inspected_frame(&Snapshot::default()), None);
+        }
     }
 
     #[test]
