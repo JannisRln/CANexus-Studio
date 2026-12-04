@@ -91,7 +91,10 @@ impl ProjectPathContext {
                         || component.ends_with('.')
                         || component.chars().any(|character| {
                             character.is_control()
-                                || matches!(character, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                                || matches!(
+                                    character,
+                                    '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+                                )
                         })
                     {
                         return Err(ProjectPathError::InvalidComponent);
@@ -113,7 +116,9 @@ mod tests {
     use super::*;
 
     fn root() -> PathBuf {
-        std::env::current_dir().unwrap().join("project-path-fixture")
+        std::env::current_dir()
+            .unwrap()
+            .join("project-path-fixture")
     }
 
     fn context(directory: &str) -> ProjectPathContext {
