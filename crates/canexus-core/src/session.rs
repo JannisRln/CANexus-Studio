@@ -36,6 +36,11 @@ use crate::{
     SourceId,
 };
 
+#[cfg(feature = "publication-benchmark")]
+mod publication_latency;
+#[cfg(feature = "publication-benchmark")]
+pub use publication_latency::PublicationLatency;
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Lifetime identity for observations, results and subscriptions.
@@ -308,6 +313,21 @@ impl CaptureSession {
         Ok(())
     }
 
+    /// Snapshots benchmark-only latency from capture input entry through batch fan-out.
+    ///
+    /// The start point is before the session lock, so `poll_virtual` samples
+    /// include virtual-adapter polling. Use `submit` for preacquired events.
+    #[cfg(feature = "publication-benchmark")]
+    #[must_use]
+    pub fn publication_latency(&self) -> PublicationLatency {
+        let state = self.shared.state.lock().expect("capture state");
+        let mut total = PublicationLatency::default();
+        for producer in state.producers.values() {
+            total.merge(&producer.latency);
+        }
+        total
+    }
+
     /// Reads lifecycle and counters even when every data queue is full.
     #[must_use]
     pub fn status(&self) -> SessionStatus {
@@ -370,10 +390,17 @@ impl CaptureInput {
         generation: Generation,
         event: Observed<CanFrame>,
     ) -> Result<(), SessionError> {
+        #[cfg(feature = "publication-benchmark")]
+        let received_at = Instant::now();
         let shared = self.resolve(generation)?;
         let mut state = shared.state.lock().expect("capture state");
         state.require_running()?;
-        shared.admit(&mut state, event)
+        shared.admit(
+            &mut state,
+            event,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )
     }
 
     /// Advances the adapter's synthetic clock and admits at most one due
@@ -387,6 +414,8 @@ impl CaptureInput {
         adapter: &mut VirtualCanAdapter<'_>,
         ticks: u64,
     ) -> Result<bool, SessionError> {
+        #[cfg(feature = "publication-benchmark")]
+        let received_at = Instant::now();
         let shared = self.resolve(generation)?;
         let mut state = shared.state.lock().expect("capture state");
         state.require_running()?;
@@ -399,7 +428,12 @@ impl CaptureInput {
         let Some(event) = adapter.next_due().map_err(SessionError::VirtualCan)? else {
             return Ok(false);
         };
-        shared.admit(&mut state, event)?;
+        shared.admit(
+            &mut state,
+            event,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )?;
         Ok(true)
     }
 
@@ -566,7 +600,12 @@ impl Shared {
             .0
     }
 
-    fn admit(&self, state: &mut State, event: Observed<CanFrame>) -> Result<(), SessionError> {
+    fn admit(
+        &self,
+        state: &mut State,
+        event: Observed<CanFrame>,
+        #[cfg(feature = "publication-benchmark")] received_at: Instant,
+    ) -> Result<(), SessionError> {
         let source = event.id.source;
         let now = self.now(state);
         let producer = state
@@ -587,6 +626,8 @@ impl Shared {
             }
             return Err(SessionError::Ingest(error));
         }
+        #[cfg(feature = "publication-benchmark")]
+        producer.received_at.push(received_at);
         if producer.ingest.staged_events() == 0 {
             producer.deadline = None;
             let batch = producer.take_published();
@@ -714,6 +755,10 @@ struct Producer {
     detached_overflow_events: u64,
     detached_discarded_events: u64,
     unrouted_events: u64,
+    #[cfg(feature = "publication-benchmark")]
+    received_at: Vec<Instant>,
+    #[cfg(feature = "publication-benchmark")]
+    latency: PublicationLatency,
 }
 
 impl Producer {
@@ -738,6 +783,10 @@ impl Producer {
             detached_overflow_events: 0,
             detached_discarded_events: 0,
             unrouted_events: 0,
+            #[cfg(feature = "publication-benchmark")]
+            received_at: Vec::new(),
+            #[cfg(feature = "publication-benchmark")]
+            latency: PublicationLatency::default(),
         })
     }
 
@@ -781,6 +830,15 @@ impl Producer {
         }
         if !routed {
             self.unrouted_events = self.unrouted_events.saturating_add(batch.len() as u64);
+        }
+        #[cfg(feature = "publication-benchmark")]
+        {
+            let published_at = Instant::now();
+            debug_assert_eq!(self.received_at.len(), batch.len());
+            for received_at in self.received_at.drain(..) {
+                self.latency
+                    .record(published_at.duration_since(received_at));
+            }
         }
         lost
     }
@@ -850,6 +908,63 @@ mod tests {
         time::{ClockDomainId, TimestampResolution},
         virtual_can::fixtures,
     };
+
+    #[cfg(feature = "publication-benchmark")]
+    #[test]
+    fn benchmark_counts_full_timer_and_shutdown_publications() {
+        let source = SourceId::new(1);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(2, 1, 1).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let budget =
+            BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap());
+        let session = CaptureSession::start(config, budget, &[source]).unwrap();
+        let receiver = session.subscribe(source, 1).unwrap();
+        let script = fixtures::mixed_classic_fd();
+        let mut adapter = VirtualCanAdapter::new(
+            source,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            &script,
+        )
+        .unwrap();
+        adapter.start().unwrap();
+        let input = session.input();
+        let generation = input.generation();
+
+        for fixture in &script[..2] {
+            adapter.advance_to(fixture.at_tick).unwrap();
+            let event = adapter.next_due().unwrap().unwrap();
+            input.submit(generation, event).unwrap();
+        }
+        let wait = Duration::from_secs(3);
+        let pinned = receiver.recv_timeout(wait).unwrap();
+        assert_eq!(pinned.batch.len(), 2);
+        assert_eq!(session.publication_latency().samples(), 2);
+
+        let next = adapter.next_due().unwrap().unwrap();
+        assert_eq!(
+            input.submit(generation, next),
+            Err(SessionError::Ingest(IngestError::BatchBudgetExhausted))
+        );
+        drop(pinned);
+        input.submit(generation, next).unwrap();
+        assert_eq!(session.publication_latency().samples(), 2);
+        session.advance_clock(config.flush_after).unwrap();
+        assert_eq!(receiver.recv_timeout(wait).unwrap().batch.len(), 1);
+        assert_eq!(session.publication_latency().samples(), 3);
+
+        assert!(input.poll_virtual(generation, &mut adapter, 25).unwrap());
+        let status = session.stop();
+        assert_eq!(status.sources[0].ingest.accepted_events, 4);
+        assert_eq!(status.sources[0].budget_rejections, 1);
+        assert_eq!(status.sources[0].ingest.published_batches, 3);
+        assert_eq!(status.subscriptions[0].discarded_events, 1);
+        assert_eq!(session.publication_latency().samples(), 4);
+    }
 
     #[test]
     fn receiver_winning_the_lock_after_expiry_cannot_take_the_tail() {
