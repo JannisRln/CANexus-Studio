@@ -189,7 +189,8 @@ impl<'a> EthernetFrame<'a> {
                         available,
                     });
                 }
-                (TypeOrLength::Length(field), payload_start + usize::from(field))
+                let payload_end = payload_start + usize::from(field);
+                (TypeOrLength::Length(field), payload_end)
             }
             1501..=1535 => return Err(EthernetFrameError::ReservedTypeLength(field)),
             _ => (TypeOrLength::EtherType(field), frame_end),
