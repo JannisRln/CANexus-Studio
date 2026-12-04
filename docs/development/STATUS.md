@@ -18,6 +18,16 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 
 At this checkpoint, the exact merge's [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121412) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121262) were in progress.
 
+## DEV-007 bounded Trace scans
+
+[#92](https://github.com/JannisRln/CANexus-Studio/pull/92) merged to [`d85775c`](https://github.com/JannisRln/CANexus-Studio/commit/d85775c51e19d99f455def865fd2b0496a1f4edc). `TraceHistory::page_with_scan_limit` caps filter evaluations independently of the row limit. Continuation cursors let callers resume after empty chunks. The [coverage note](DEV-007-bounded-trace-scan.md) maps proposed REQ-TRACE-047/048 and REQ-ARCH-016 to the implementation and tests. UI scheduling and cancellation timing remain open.
+
+All six exact-head PR jobs passed in [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281668375) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281668349). The merge tree matched the locally tested Linux candidate. Rustfmt, Clippy, workspace build and all-target tests passed. Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47283536989) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47283536855) checks were pending at the checkpoint.
+
+The earlier exact-main Windows desktop run for #90 [failed](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121262) in the installed Clipboard fixture. The OS reported a different window owner under the intended click position, so the guard stopped before injecting the click. The Linux desktop job and both workspace jobs passed. The Windows job was queued for a rerun. The ongoing fixture correction is on `fix/DEV-025-windows-clipboard-viewport`. Hold feature merges until main is verified again.
+
+Active feature PRs include [#98](https://github.com/JannisRln/CANexus-Studio/pull/98) for capture-generation clock identities and [#101](https://github.com/JannisRln/CANexus-Studio/pull/101) for the opt-in publication benchmark. Both had passing Linux workspace gates and awaited PR CI. [#102](https://github.com/JannisRln/CANexus-Studio/pull/102) adds DBC scaling and waits for [#89](https://github.com/JannisRln/CANexus-Studio/pull/89). The critical desktop path remains DEV-024 → DEV-025 → DEV-008 → DEV-009.
+
 ## Integrated Core foundations (2026-12-04)
 
 | Task and requirements | Implementation on main | Verification and remaining scope |
