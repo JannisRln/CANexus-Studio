@@ -175,8 +175,8 @@ fn comments_and_unrelated_directives_do_not_create_messages() {
 #[test]
 fn ignores_frames_mentioned_inside_multiline_comments_and_similar_directives() {
     let text = concat!(
-        "CM_ BO_ 1 \"A comment mentions BO_ 291 Fake: 8 ECU\n",
-        "SG_ Ghost : 0|1@1+ (1,0) [0|1] \\\"\\\" ECU\n",
+        "CM_ BO_ 1 \"A comment mentions; BO_ 292 Fake: 8 ECU\n",
+        "SG_ Ghost : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
         "still comment\";\n",
         "BO_TX_BU_ 291 ECU;\n",
         "BO_ 291 Real: 1 ECU\n",
@@ -185,6 +185,36 @@ fn ignores_frames_mentioned_inside_multiline_comments_and_similar_directives() {
     );
     let source = parse(text).unwrap();
     assert_eq!(source.len(), 1);
+}
+
+#[test]
+fn rejects_unterminated_multiline_comment_at_its_opening_line() {
+    let error = parse("BO_ 291 M: 1 ECU\nCM_ BO_ 291 \"never closed\n").unwrap_err();
+    assert_eq!(error.line, 2);
+    assert_eq!(error.kind, DbcImportErrorKind::UnterminatedComment);
+}
+
+#[test]
+fn validates_all_value_type_ids_and_signal_references() {
+    let invalid_packed_id = concat!(
+        "BO_ 291 M: 1 ECU\n",
+        " SG_ X : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
+        "SIG_VALTYPE_ 2684354560 X : 0;\n"
+    );
+    assert_eq!(
+        parse(invalid_packed_id).unwrap_err().kind,
+        DbcImportErrorKind::InvalidMessage
+    );
+
+    let unknown_type_zero = concat!(
+        "BO_ 291 M: 1 ECU\n",
+        " SG_ X : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
+        "SIG_VALTYPE_ 291 Missing : 0;\n"
+    );
+    assert_eq!(
+        parse(unknown_type_zero).unwrap_err().kind,
+        DbcImportErrorKind::UnknownValueTypeSignal
+    );
 }
 
 #[test]

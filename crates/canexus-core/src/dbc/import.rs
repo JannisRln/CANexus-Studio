@@ -68,6 +68,10 @@ pub enum DbcImportErrorKind {
     NonIntegerSignal,
     /// A quoted field is not terminated.
     UnterminatedString,
+    /// A multiline comment declaration was not terminated by an unquoted semicolon.
+    UnterminatedComment,
+    /// A value-type declaration refers to no imported message signal.
+    UnknownValueTypeSignal,
 }
 
 #[derive(Debug)]
@@ -95,15 +99,16 @@ pub fn parse_dbc_source(
 ) -> Result<DbcSource<DbcMessage>, DbcImportError> {
     let mut messages: Vec<PendingMessage> = Vec::new();
     let mut positions = HashMap::new();
-    let mut float_signals = Vec::new();
-    let mut in_comment = false;
+    let mut value_types = Vec::new();
+    let mut comment_state = None;
 
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = line_index + 1;
         let trimmed = raw_line.trim();
-        if in_comment {
-            if comment_ends(raw_line) {
-                in_comment = false;
+        if let Some((_, state)) = comment_state.as_mut() {
+            let ended = comment_ends(raw_line, state);
+            if ended {
+                comment_state = None;
             }
             continue;
         }
@@ -114,7 +119,10 @@ pub fn parse_dbc_source(
             .iter()
             .any(|prefix| trimmed.starts_with(prefix))
         {
-            in_comment = !comment_ends(raw_line);
+            let mut state = CommentState::default();
+            if !comment_ends(raw_line, &mut state) {
+                comment_state = Some((line, state));
+            }
             continue;
         }
         if directive(trimmed, "BO_") {
@@ -170,26 +178,40 @@ pub fn parse_dbc_source(
                     line,
                     kind: DbcImportErrorKind::InvalidSignal,
                 })?;
-            if value_type != 0 {
-                let can_id = decode_dbc_id(message_id).ok_or(DbcImportError {
-                    line,
-                    kind: DbcImportErrorKind::InvalidMessage,
-                })?;
-                float_signals.push((can_id, signal_name.to_owned(), line));
-            }
+            let can_id = decode_dbc_id(message_id).ok_or(DbcImportError {
+                line,
+                kind: DbcImportErrorKind::InvalidMessage,
+            })?;
+            value_types.push((can_id, signal_name.to_owned(), value_type, line));
         }
     }
 
-    for (can_id, signal_name, line) in float_signals {
+    if let Some((line, _)) = comment_state {
+        return Err(DbcImportError {
+            line,
+            kind: DbcImportErrorKind::UnterminatedComment,
+        });
+    }
+
+    for (can_id, signal_name, value_type, line) in value_types {
         let Some(index) = positions.get(&can_id).copied() else {
-            continue;
+            return Err(DbcImportError {
+                line,
+                kind: DbcImportErrorKind::UnknownValueTypeSignal,
+            });
         };
-        if messages[index]
+        let exists = messages[index]
             .message
             .signals
             .iter()
-            .any(|signal| signal.name == signal_name)
-        {
+            .any(|signal| signal.name == signal_name);
+        if !exists {
+            return Err(DbcImportError {
+                line,
+                kind: DbcImportErrorKind::UnknownValueTypeSignal,
+            });
+        }
+        if value_type != 0 {
             return Err(DbcImportError {
                 line,
                 kind: DbcImportErrorKind::NonIntegerSignal,
@@ -363,17 +385,21 @@ fn directive(line: &str, name: &str) -> bool {
     line.split_whitespace().next() == Some(name)
 }
 
-fn comment_ends(line: &str) -> bool {
-    let mut quoted = false;
-    let mut escaped = false;
+#[derive(Default)]
+struct CommentState {
+    quoted: bool,
+    escaped: bool,
+}
+
+fn comment_ends(line: &str, state: &mut CommentState) -> bool {
     for character in line.chars() {
-        if escaped {
-            escaped = false;
-        } else if quoted && character == '\\' {
-            escaped = true;
+        if state.escaped {
+            state.escaped = false;
+        } else if state.quoted && character == '\\' {
+            state.escaped = true;
         } else if character == '"' {
-            quoted = !quoted;
-        } else if character == ';' && !quoted {
+            state.quoted = !state.quoted;
+        } else if character == ';' && !state.quoted {
             return true;
         }
     }
