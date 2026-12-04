@@ -30,9 +30,7 @@ fn normal_session_lifecycle_and_exact_wire_bytes() {
     assert_eq!(session.connect(), Err(Error::Busy));
     assert_eq!(session.state(), State::Disconnected);
 
-    let response = session
-        .receive(&[0xff, 0x15, 0x80, 8, 8, 0, 1, 1])
-        .unwrap();
+    let response = session.receive(&[0xff, 0x15, 0x80, 8, 8, 0, 1, 1]).unwrap();
     let Response::Connected(info) = response else {
         panic!("expected CONNECT response");
     };
@@ -118,7 +116,11 @@ fn endian_and_element_alignment_matrix() {
                 Ok(Response::Read(&reply[width..end]))
             );
             session.get_status().unwrap();
-            let id = if order == 0 { [0xcd, 0xab] } else { [0xab, 0xcd] };
+            let id = if order == 0 {
+                [0xcd, 0xab]
+            } else {
+                [0xab, 0xcd]
+            };
             assert_eq!(
                 session.receive(&[0xff, 0, 0, 0, id[0], id[1]]),
                 Ok(Response::Status(Status {
@@ -136,9 +138,7 @@ fn endian_and_element_alignment_matrix() {
 fn independent_cto_and_dto_limits_and_large_reads() {
     let mut session = Session::new(255, 1024, Padding::Exact).unwrap();
     session.connect().unwrap();
-    let Response::Connected(info) = session
-        .receive(&[0xff, 0x04, 1, 255, 4, 0, 1, 1])
-        .unwrap()
+    let Response::Connected(info) = session.receive(&[0xff, 0x04, 1, 255, 4, 0, 1, 1]).unwrap()
     else {
         panic!("expected negotiated capabilities");
     };
@@ -257,7 +257,10 @@ fn unsolicited_packets_do_not_complete_commands() {
     );
     assert_eq!(session.pending_command(), None);
     assert_eq!(session.state(), State::RecoveryRequired);
-    assert_eq!(session.receive(&[0xff, 0, 0, 0, 0, 0]), Err(Error::RecoveryRequired));
+    assert_eq!(
+        session.receive(&[0xff, 0, 0, 0, 0, 0]),
+        Err(Error::RecoveryRequired)
+    );
 }
 
 #[test]
@@ -316,10 +319,7 @@ fn rejects_invalid_transport_and_negotiated_parameters() {
                 max_dto: 0,
             },
         ),
-        (
-            [0xff, 1, 0, 8, 8, 0, 2, 1],
-            Error::UnsupportedProtocol(2),
-        ),
+        ([0xff, 1, 0, 8, 8, 0, 2, 1], Error::UnsupportedProtocol(2)),
     ] {
         let mut session = session(Padding::Exact);
         session.connect().unwrap();
