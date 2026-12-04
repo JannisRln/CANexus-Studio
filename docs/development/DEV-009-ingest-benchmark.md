@@ -105,3 +105,24 @@ cargo test --locked -p canexus-core --features publication-benchmark --all-targe
 | REQ-ARCH-035 (proposed), REQ-ARCH-006/009 (proposed) | Feature-gated [capture instrumentation](../../crates/canexus-core/src/session.rs) covers publication through full batches, timer flush and stop. The [example](../../crates/canexus-core/examples/capture_trace_latency.rs) reports p50/p95/p99 in 100 µs buckets and counts samples at or above 10 ms separately. | Linux feature-enabled Core tests and Clippy passed. Deterministic fixtures verify admission rejection, full and timer publication, stop-tail accounting and histogram bounds. Coverage remains partial. |
 
 A shared Linux x86_64 runner with Rust 1.100.0 and two available logical CPUs delivered all 50,000 accepted frames from the one-second nominal catch-up run. The observed offered rate was 44,924 events/s and the publication p99 bucket's upper bound was 1.1 ms. The nominal 1 event/s run delivered all three accepted frames with a publication p99 upper bound of 1.2 ms. Both runs reconciled all publication samples and delivered checksums, with zero observed capture loss and zero samples in the histogram overflow bucket. The sparse run contains only three observations. The sustained target rate, burst profile, 30-minute duration, desktop and hardware acceptance remain open.
+
+## Instrumented nominal 30-minute diagnostic (2026-12-04)
+
+An optimized Rust 1.100.0 build from [`f09f1d0`](https://github.com/JannisRln/CANexus-Studio/commit/f09f1d057bfaf4a27750559c6256817a904af37a) ran on shared Linux x86_64 (AMD EPYC 9V74, 2 logical CPUs available to the process). Other local integration checks ran during part of the diagnostic. The invocation used `54000 1800000 catch-up 64` with `publication-benchmark`. The executable SHA-256 was `7dd3fcf020b7d2260c299418b732f31293425c5df08d92d29883515b4f73f79b`.
+
+| Metric | Observed |
+|---|---|
+| Offered / accepted / delivered | 97,200,000 / 97,200,000 / 97,199,393 |
+| Actual offered rate | 48,947 events/s |
+| Elapsed time and peak process RSS | 1985.82 s and 11,316 KiB via Linux `wait4` |
+| Session rejections / receiver overflows / stop discards | 0 / 607 / 0 |
+| Missing sequences / validation mismatches / clock anomalies | 607 / 0 / 0 |
+| Accepted / delivered checksum | `0x4b564e221de448bd` / `0xf3e157ab2b7c551d` |
+| Submission through batch publication p99 | ≤ 1.100 ms over 97,200,000 samples |
+| Publication samples at or above 10 ms | 58,806 |
+| Separate fixture-to-Trace p99 | ≤ 1.760 ms |
+| Executable exit status | 1 |
+
+The run failed the zero-loss check. The 607 receiver overflows matched 607 missing sequences. The measured offered rate was below 50,000 events/s. The 58,806 publication histogram overflow samples count latency observations and have their own measurement boundary.
+
+Publication samples include the `submit` lock wait and bounded batch fan-out. The software diagnostic excludes physical input, GUI rendering, and recording. The shared-host timing and peak process RSS characterize this run. Reference-host, burst, GUI, recorder and hardware acceptance remain open.
