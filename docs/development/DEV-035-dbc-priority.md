@@ -1,6 +1,6 @@
 # DEV-035 — DBC interpretation priority foundation
 
-**Status:** Implemented and previously workspace-verified on the feature branch; re-verification of the updated branch pending. Parent DEV-011 remains Planned.
+**Status:** Integrated by [PR #86](https://github.com/JannisRln/CANexus-Studio/pull/86) at `2d659ae`. Parent DEV-011 remains Planned.
 
 ## Scope and design
 
@@ -44,8 +44,4 @@ benchmark remain open. No product requirement is marked Verified.
 
 Previous feature head `4f31875`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47272653178) passed on Windows and Ubuntu, including all six DBC integration tests. [Desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47272653197) passed on Ubuntu but failed the installed Windows Trace clipboard check. The feature branch now includes main `32564d9` (PR #82, Windows clipboard/UI Automation fixture stabilization). Head `08bf83a` subsequently passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47277876392) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47277876415) on Windows and Ubuntu. The branch now incorporates main `081cd59`, retaining the integrated statistics module and showcase keyboard test. Re-run all checks on the new head; no production DBC code changes are included in this sync.
 
-The local environment has no Rust toolchain or direct GitHub network access.
-No local Rustfmt, Clippy, build or test result is claimed. Verify the exact
-PR head through the existing Windows/Linux workspace workflow; native GUI
-checks remain a separate integration gate. Do not mark Done before integration
-and recorded evidence on main.
+Final PR head `f3a9779` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47279651853) on Windows and Linux. The six integration tests also passed locally on `387bbc5` with Rust 1.100.0. See [current integration status](STATUS.md#integrated-core-foundations-2026-12-04) for the combined main checkpoint.

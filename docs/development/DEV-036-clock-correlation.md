@@ -1,8 +1,8 @@
 # DEV-036 — Bounded clock-correlation foundation
 
-Status: **In Progress** (implementation candidate, pending CI and integration).
+Status: implementation integrated by [PR #87](https://github.com/JannisRln/CANexus-Studio/pull/87) at `387bbc5`. See [current verification](STATUS.md#integrated-core-foundations-2026-12-04).
 Owner: independent clock-correlation task; branch `feat/DEV-036-clock-correlation`.
-Base: `82d9b822bd6b7a4f0663393af5dccc5431516603`. DEV-034 and DEV-035 have separate open PRs; no GUI, ingest, session, DBC, statistics, Cargo or CI edits. DEV-004 and DEV-028 are Done.
+Base: `82d9b822bd6b7a4f0663393af5dccc5431516603`. The implementation is isolated from GUI, ingest, session, DBC, statistics, Cargo and CI. DEV-004 and DEV-028 are Done.
 
 ## Scope and requirements
 
@@ -15,7 +15,7 @@ The mapping and comparison perform constant work with no heap allocations or dep
 
 ## Verification
 
-Public API regression tests in `crates/canexus-core/tests/clock_correlation.rs` cover calibrated drift and offset, original hardware/host provenance, signed fractional rounding, two-source uncertainty and exact-point comparisons, distinct reference epochs, stale source epochs, domain/resolution mismatch, discontinuity, validity boundaries overflow, large offset-compensated deltas and 8,036 signed rational oracle cases. The initial CI formatting check failed and its exact diagnostics were applied. A separate local Python Fraction oracle (100,000 cases) confirmed the rounding formula and exposed avoidable intermediate conversion refusals; the signed/unsigned checked arithmetic removes that restriction. This was arithmetic-model verification, not Rust execution. No local Rust toolchain or Git checkout is available in this execution environment. Pinned rustfmt, Clippy, workspace build/test and platform checks must pass on the final PR head. Do not mark the task Done before integration and exact-main verification. Shared BACKLOG/STATUS reconciliation is deferred to integration to avoid conflicts with parallel PRs.
+Public API regression tests in `crates/canexus-core/tests/clock_correlation.rs` cover calibrated drift and offset, original hardware/host provenance, signed fractional rounding, two-source uncertainty and exact-point comparisons, distinct reference epochs, stale source epochs, domain/resolution mismatch, discontinuity, validity boundaries overflow, large offset-compensated deltas and 8,036 signed rational oracle cases. The initial CI formatting check failed and its exact diagnostics were applied. A separate local Python Fraction oracle (100,000 cases) confirmed the rounding formula and exposed avoidable intermediate conversion refusals; the signed/unsigned checked arithmetic removes that restriction. This was arithmetic-model verification, not Rust execution. GitHub Actions passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47277944483) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47277944487) checks for PR #87. The local Rust 1.100.0 Core and CLI all-target tests passed on the merge commit.
 
 ## Exclusions
 
