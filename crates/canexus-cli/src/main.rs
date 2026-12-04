@@ -2,6 +2,7 @@ use std::{env, ffi::OsString, mem::size_of, process::ExitCode, time::Duration};
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
+    event::{ChannelId, EventDirection, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
     session::{CaptureSession, FlushClock, SessionConfig},
     time::{ClockDomainId, TimestampResolution},
@@ -12,7 +13,7 @@ use canexus_core::{
 
 const SOURCE: SourceId = SourceId::new(1);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
@@ -41,9 +42,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
             print!("{HELP}");
             Ok(())
         }
-        [command] if command == "virtual-trace" => virtual_trace(),
-        [command, trailing @ ..]
-            if command == "virtual-trace" || command == "--help" || command == "-h" =>
+        [command, options @ ..] if command == "virtual-trace" => {
+            virtual_trace(TraceFilter::parse(options)?)
+        }
+        [command, trailing @ ..] if command == "--help" || command == "-h" =>
         {
             Err(format!("unexpected argument `{}`\n\n{HELP}", trailing[0]))
         }
@@ -51,7 +53,67 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
     }
 }
 
-fn virtual_trace() -> Result<(), String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TraceFilter {
+    channel: Option<ChannelId>,
+    format: Option<CanFormat>,
+    direction: Option<EventDirection>,
+}
+
+impl TraceFilter {
+    fn parse(options: &[String]) -> Result<Self, String> {
+        let mut filter = Self::default();
+        let mut arguments = options.iter();
+        while let Some(option) = arguments.next() {
+            let already_set = match option.as_str() {
+                "--channel" => filter.channel.is_some(),
+                "--format" => filter.format.is_some(),
+                "--direction" => filter.direction.is_some(),
+                _ => return Err(format!("unexpected argument `{option}`\n\n{HELP}")),
+            };
+            if already_set {
+                return Err(format!("duplicate option `{option}`\n\n{HELP}"));
+            }
+            let value = arguments
+                .next()
+                .ok_or_else(|| format!("missing value for `{option}`\n\n{HELP}"))?;
+            match option.as_str() {
+                "--channel" => {
+                    let channel = value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid channel `{value}`\n\n{HELP}"))?;
+                    filter.channel = Some(ChannelId::new(channel));
+                }
+                "--format" => {
+                    filter.format = Some(match value.as_str() {
+                        "classic" => CanFormat::Classic,
+                        "fd" => CanFormat::Fd,
+                        _ => return Err(format!("invalid format `{value}`\n\n{HELP}")),
+                    });
+                }
+                "--direction" => {
+                    filter.direction = Some(match value.as_str() {
+                        "rx" => EventDirection::Rx,
+                        "tx" => EventDirection::Tx,
+                        _ => return Err(format!("invalid direction `{value}`\n\n{HELP}")),
+                    });
+                }
+                _ => unreachable!("option was validated before reading its value"),
+            }
+        }
+        Ok(filter)
+    }
+
+    fn matches(self, event: &Observed<CanFrame>) -> bool {
+        self.channel.is_none_or(|value| value == event.channel)
+            && self
+                .format
+                .is_none_or(|value| value == event.value.flags().format)
+            && self.direction.is_none_or(|value| value == event.direction)
+    }
+}
+
+fn virtual_trace(filter: TraceFilter) -> Result<(), String> {
     let fixtures = fixtures::mixed_classic_fd();
     let ingest = IngestConfig::new(fixtures.len(), 2, 1)
         .map_err(|error| format!("Invalid capture limits: {error:?}"))?;
@@ -150,7 +212,7 @@ fn virtual_trace() -> Result<(), String> {
                 cursor: None,
                 limit: fixtures.len(),
             },
-            |_| true,
+            |event| filter.matches(event),
         )
         .map_err(|error| format!("Cannot query Trace history: {error:?}"))?;
     let format_name = |format| match format {
@@ -158,6 +220,7 @@ fn virtual_trace() -> Result<(), String> {
         CanFormat::Fd => "fd",
     };
     println!("seq\ttick_us\tchannel\tdirection\tid\tformat\tflags\tdlc\tdata");
+    let matched = page.rows.len();
     for event in page.rows {
         let id = event.value.id();
         let id_width = if id.is_extended() { 8 } else { 3 };
@@ -169,8 +232,8 @@ fn virtual_trace() -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(" ");
         let direction = match event.direction {
-            canexus_core::event::EventDirection::Rx => "rx",
-            canexus_core::event::EventDirection::Tx => "tx",
+            EventDirection::Rx => "rx",
+            EventDirection::Tx => "tx",
         };
         let frame_flags = event.value.flags();
         let mut flag_names = Vec::with_capacity(3);
@@ -209,5 +272,8 @@ fn virtual_trace() -> Result<(), String> {
         subscription.overflow_events + subscription.discarded_events,
         history.stats().evicted_events
     );
+    if filter != TraceFilter::default() {
+        println!("selection\tmatched={matched}");
+    }
     Ok(())
 }
