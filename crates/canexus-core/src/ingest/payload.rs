@@ -1,6 +1,13 @@
 //! Byte-accounted backing storage for variable-length typed observations.
 
-use super::{BatchBudget, BatchLease};
+use std::sync::mpsc::Receiver;
+
+use crate::{event::Observed, SourceId};
+
+use super::{
+    BatchBudget, BatchLease, BoundedIngest, ConsumerId, ConsumerSnapshot, IngestConfig, IngestError,
+    IngestState, IngestStats, OverflowPolicy, SharedBatch,
+};
 
 /// Failure to admit or allocate a variable-length payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +26,8 @@ pub enum PayloadError {
 /// immutable batch handles without cloning its bytes or its lease. The inline
 /// representation is charged separately by budgeted ingestion. Only backing
 /// buffer capacity is charged here, not allocator overhead.
+/// Use [BudgetedPayloadIngest] to enforce that both allocations use the same
+/// budget. Generic ingestion does not validate heap-owning payloads.
 #[derive(Debug)]
 pub struct BudgetedBytes {
     bytes: Vec<u8>,
@@ -69,12 +78,122 @@ impl BudgetedBytes {
     }
 }
 
+/// Failure to submit a byte-budgeted observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadAdmissionError {
+    /// The payload reservation belongs to a different budget instance.
+    BudgetMismatch,
+    /// The underlying batch producer rejected the observation.
+    Ingest(IngestError),
+}
+
+/// Checked producer for variable-length byte payloads.
+///
+/// Both inline batch capacity and payload capacity are charged to the same
+/// budget instance, not merely budgets with equal limits. The underlying
+/// generic producer is private so this admission check cannot be bypassed
+/// through this API. Generic [BoundedIngest] remains available for other types
+/// but does not check their heap allocations.
+///
+/// A mismatched lease is rejected before generic admission, releases its
+/// storage/credit, and leaves producer counters and staging unchanged. The
+/// caller must report this explicit pre-admission failure as source loss.
+pub struct BudgetedPayloadIngest {
+    inner: BoundedIngest<BudgetedBytes>,
+    budget: BatchBudget,
+}
+
+impl BudgetedPayloadIngest {
+    /// Creates a producer whose inline and payload leases share one budget.
+    pub fn with_budget(
+        source: SourceId,
+        config: IngestConfig,
+        budget: BatchBudget,
+    ) -> Result<Self, IngestError> {
+        let inner = BoundedIngest::with_budget(source, config, budget.clone())?;
+        Ok(Self { inner, budget })
+    }
+
+    /// Charge for one batch's inline storage, excluding payload backing.
+    pub fn batch_bytes(config: IngestConfig) -> Result<usize, IngestError> {
+        BoundedIngest::<BudgetedBytes>::batch_bytes(config)
+    }
+
+    /// Allocates payload backing against this producer's budget.
+    pub fn allocate_payload(&self, bytes: &[u8]) -> Result<BudgetedBytes, PayloadError> {
+        BudgetedBytes::try_from_slice(&self.budget, bytes)
+    }
+
+    /// Registers a bounded subscriber before starting.
+    pub fn subscribe(
+        &mut self,
+        policy: OverflowPolicy,
+        queue_batches: usize,
+    ) -> Result<(ConsumerId, Receiver<SharedBatch<BudgetedBytes>>), IngestError> {
+        self.inner.subscribe(policy, queue_batches)
+    }
+
+    /// Starts the one-shot producer.
+    pub fn start(&mut self) -> Result<(), IngestError> {
+        self.inner.start()
+    }
+
+    /// Rejects foreign payload leases before staging or allocating a batch.
+    pub fn push(&mut self, event: Observed<BudgetedBytes>) -> Result<(), PayloadAdmissionError> {
+        if !event.value._lease.belongs_to(&self.budget) {
+            return Err(PayloadAdmissionError::BudgetMismatch);
+        }
+        self.inner
+            .push(event)
+            .map_err(PayloadAdmissionError::Ingest)
+    }
+
+    /// Returns lifecycle state.
+    #[must_use]
+    pub const fn state(&self) -> IngestState {
+        self.inner.state()
+    }
+
+    /// Returns underlying producer counters.
+    #[must_use]
+    pub const fn stats(&self) -> IngestStats {
+        self.inner.stats()
+    }
+
+    /// Returns the number of staged observations.
+    #[must_use]
+    pub fn staged_events(&self) -> usize {
+        self.inner.staged_events()
+    }
+
+    /// Returns the configured maximum queued events per consumer.
+    #[must_use]
+    pub fn max_queued_events(&self) -> Option<usize> {
+        self.inner.max_queued_events()
+    }
+
+    /// Returns subscriber delivery status.
+    #[must_use]
+    pub fn consumer_snapshot(&self, id: ConsumerId) -> Option<ConsumerSnapshot> {
+        self.inner.consumer_snapshot(id)
+    }
+
+    /// Publishes a nonempty partial batch, if any.
+    pub fn flush(&mut self) -> Result<bool, IngestError> {
+        self.inner.flush()
+    }
+
+    /// Flushes the tail and closes the producer's senders.
+    pub fn shutdown(&mut self) -> Result<(), IngestError> {
+        self.inner.shutdown()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         event::{ChannelId, EventDirection, Observed, RawEventId},
-        ingest::{BoundedIngest, IngestConfig, IngestError, OverflowPolicy},
         time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
@@ -138,10 +257,10 @@ mod tests {
     #[test]
     fn consumers_pin_one_payload_allocation_until_final_batch_drop() {
         let config = IngestConfig::new(1, 1, 2).unwrap();
-        let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config).unwrap();
+        let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
         let budget = BatchBudget::new(inline + 1500);
         let mut ingest =
-            BoundedIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
+            BudgetedPayloadIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
         let (_, first) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
         let (_, second) = ingest.subscribe(OverflowPolicy::FailConsumer, 1).unwrap();
         ingest.start().unwrap();
@@ -169,21 +288,59 @@ mod tests {
     #[test]
     fn failed_batch_admission_releases_payload_credit() {
         let config = IngestConfig::new(1, 1, 1).unwrap();
-        let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config).unwrap();
+        let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
         let budget = BatchBudget::new(inline);
         let mut ingest =
-            BoundedIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
+            BudgetedPayloadIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
         ingest.start().unwrap();
 
         let payload = BudgetedBytes::try_from_slice(&budget, &[1]).unwrap();
         assert_eq!(
             ingest.push(observation(payload)),
-            Err(IngestError::BatchBudgetExhausted)
+            Err(PayloadAdmissionError::Ingest(
+                IngestError::BatchBudgetExhausted
+            ))
         );
         assert_eq!(ingest.stats().rejected_events, 1);
         assert_eq!(ingest.stats().accepted_events, 0);
         assert_eq!(budget.live_bytes(), 0);
         assert_eq!(ingest.staged_events(), 0);
         ingest.shutdown().unwrap();
+    }
+
+    #[test]
+    fn foreign_budget_is_rejected_even_with_equal_limits_and_existing_staging() {
+        let config = IngestConfig::new(2, 1, 1).unwrap();
+        let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
+        let budget = BatchBudget::new(inline + 1500);
+        let foreign = BatchBudget::new(budget.limit_bytes());
+        let mut ingest =
+            BudgetedPayloadIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
+        ingest.start().unwrap();
+
+        let payload = BudgetedBytes::try_from_slice(&foreign, &[0xab; 1500]).unwrap();
+        assert_eq!(
+            ingest.push(observation(payload)),
+            Err(PayloadAdmissionError::BudgetMismatch)
+        );
+        assert_eq!(foreign.live_bytes(), 0);
+        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(ingest.stats().accepted_events, 0);
+        assert_eq!(ingest.staged_events(), 0);
+
+        let valid = ingest.allocate_payload(&[1]).unwrap();
+        ingest.push(observation(valid)).unwrap();
+        assert_eq!(budget.live_bytes(), inline + 1);
+        let payload = BudgetedBytes::try_from_slice(&foreign, &[2]).unwrap();
+        assert_eq!(
+            ingest.push(observation(payload)),
+            Err(PayloadAdmissionError::BudgetMismatch)
+        );
+        assert_eq!(foreign.live_bytes(), 0);
+        assert_eq!(budget.live_bytes(), inline + 1);
+        assert_eq!(ingest.stats().accepted_events, 1);
+        assert_eq!(ingest.staged_events(), 1);
+        ingest.shutdown().unwrap();
+        assert_eq!(budget.live_bytes(), 0);
     }
 }

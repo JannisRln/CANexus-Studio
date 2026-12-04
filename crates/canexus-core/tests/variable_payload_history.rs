@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use canexus_core::{
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchBudget, BoundedIngest, BudgetedBytes, IngestConfig, OverflowPolicy},
+    ingest::{BatchBudget, BudgetedBytes, BudgetedPayloadIngest, IngestConfig, OverflowPolicy},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{EventFilter, HistoryLimits, PageRequest, TraceHistory},
     SourceId,
@@ -14,9 +14,9 @@ use canexus_core::{
 fn evicted_variable_payload_remains_charged_until_independent_consumer_releases_it() {
     let source = SourceId::new(8);
     let config = IngestConfig::new(1, 2, 2).unwrap();
-    let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config).unwrap();
+    let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
     let budget = BatchBudget::new(2 * inline + 80 + 1500);
-    let mut ingest = BoundedIngest::with_budget(source, config, budget.clone()).unwrap();
+    let mut ingest = BudgetedPayloadIngest::with_budget(source, config, budget.clone()).unwrap();
     let (_, trace) = ingest.subscribe(OverflowPolicy::DropNewest, 2).unwrap();
     let (_, sink) = ingest.subscribe(OverflowPolicy::FailConsumer, 2).unwrap();
     ingest.start().unwrap();
@@ -24,7 +24,7 @@ fn evicted_variable_payload_remains_charged_until_independent_consumer_releases_
     let short = [0x12; 80];
     let long = [0x34; 1500];
     for (sequence, data) in [(0, short.as_slice()), (1, long.as_slice())] {
-        let payload = BudgetedBytes::try_from_slice(&budget, data).unwrap();
+        let payload = ingest.allocate_payload(data).unwrap();
         ingest
             .push(Observed {
                 id: RawEventId { source, sequence },

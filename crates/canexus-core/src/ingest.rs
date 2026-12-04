@@ -21,7 +21,7 @@ mod payload;
 
 pub use budget::BatchBudget;
 use budget::BatchLease;
-pub use payload::{BudgetedBytes, PayloadError};
+pub use payload::{BudgetedBytes, BudgetedPayloadIngest, PayloadAdmissionError, PayloadError};
 
 /// Limits for a capture producer and its consumers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -298,7 +298,8 @@ impl<T> BoundedIngest<T> {
     /// Each batch reserves the configured capacity, including for a sparse flush.
     /// The budget covers inline observation storage and fixed batch metadata.
     /// Queue slots, allocator overhead and heap storage owned by generic payloads
-    /// require their own accounting.
+    /// require their own accounting. For checked byte payload admission, use
+    /// [BudgetedPayloadIngest] rather than this generic constructor.
     pub fn with_budget(
         source: SourceId,
         config: IngestConfig,
