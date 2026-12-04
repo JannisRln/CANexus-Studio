@@ -33,6 +33,59 @@ pub enum DbcRawValue {
     Signed(i64),
 }
 
+/// Validated affine conversion from a raw integer to a physical value.
+///
+/// The exact raw integer remains available alongside the approximate f64 result.
+/// Values wider than 53 significant bits may be rounded during conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DbcPhysicalConversion {
+    factor: f64,
+    offset: f64,
+}
+
+impl DbcPhysicalConversion {
+    /// Validates a finite factor and offset.
+    ///
+    /// A zero factor is valid and produces the constant value `offset`, which
+    /// is useful for signals whose physical value does not vary with the raw
+    /// encoding.
+    pub fn new(factor: f64, offset: f64) -> Result<Self, DbcDecodeError> {
+        if !factor.is_finite() || !offset.is_finite() {
+            return Err(DbcDecodeError::NonFiniteConversion);
+        }
+        Ok(Self { factor, offset })
+    }
+
+    /// Converts the raw integer using `raw * factor + offset`.
+    ///
+    /// The original integer is retained in the result. Raw integers beyond
+    /// f64's exact precision can be rounded in `physical`. A non-finite result
+    /// from arithmetic overflow is reported as an error.
+    pub fn convert(self, raw: DbcRawValue) -> Result<DbcPhysicalValue, DbcDecodeError> {
+        let raw_float = match raw {
+            DbcRawValue::Unsigned(value) => value as f64,
+            DbcRawValue::Signed(value) => value as f64,
+        };
+        let physical = raw_float.mul_add(self.factor, self.offset);
+        if !physical.is_finite() {
+            return Err(DbcDecodeError::NonFiniteResult);
+        }
+        Ok(DbcPhysicalValue { raw, physical })
+    }
+}
+
+/// Exact raw signal integer and its scaled physical value.
+///
+/// The physical value uses f64 and may round raw integers wider than 53
+/// significant bits. Keep `raw` when exact encoded-value provenance matters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DbcPhysicalValue {
+    /// Original exact integer extraction.
+    pub raw: DbcRawValue,
+    /// Affine physical value, `raw * factor + offset`.
+    pub physical: f64,
+}
+
 /// Invalid signal geometry or an incompatible observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DbcDecodeError {
@@ -49,6 +102,10 @@ pub enum DbcDecodeError {
         /// Actual number of data bytes in the observation.
         actual: u8,
     },
+    /// A factor or offset was NaN or infinite.
+    NonFiniteConversion,
+    /// The raw value and finite scaling parameters overflowed to infinity.
+    NonFiniteResult,
 }
 
 /// Validated integer signal geometry, independent of a particular DBC parser.
@@ -192,6 +249,58 @@ mod tests {
         let layout =
             DbcSignalLayout::new(8, 4, DbcByteOrder::Intel, DbcSignedness::Signed).unwrap();
         assert_eq!(layout.decode(&frame), Ok(DbcRawValue::Signed(7)));
+    }
+
+    #[test]
+    fn affine_conversion_preserves_raw_integer_and_applies_signed_factor_offset() {
+        let conversion = DbcPhysicalConversion::new(-0.5, 10.0).unwrap();
+        assert_eq!(
+            conversion.convert(DbcRawValue::Signed(-12)).unwrap(),
+            DbcPhysicalValue {
+                raw: DbcRawValue::Signed(-12),
+                physical: 16.0,
+            }
+        );
+        assert_eq!(
+            DbcPhysicalConversion::new(0.0, -3.25)
+                .unwrap()
+                .convert(DbcRawValue::Unsigned(u64::MAX))
+                .unwrap(),
+            DbcPhysicalValue {
+                raw: DbcRawValue::Unsigned(u64::MAX),
+                physical: -3.25,
+            }
+        );
+    }
+
+    #[test]
+    fn conversion_rejects_non_finite_parameters_and_arithmetic_results() {
+        for (factor, offset) in [
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (1.0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                DbcPhysicalConversion::new(factor, offset),
+                Err(DbcDecodeError::NonFiniteConversion)
+            );
+        }
+        let conversion = DbcPhysicalConversion::new(f64::MAX, 0.0).unwrap();
+        assert_eq!(
+            conversion.convert(DbcRawValue::Unsigned(u64::MAX)),
+            Err(DbcDecodeError::NonFiniteResult)
+        );
+    }
+
+    #[test]
+    fn physical_conversion_retains_exact_wide_raw_value() {
+        let raw = DbcRawValue::Unsigned(9_007_199_254_740_993);
+        let value = DbcPhysicalConversion::new(1.0, 0.0)
+            .unwrap()
+            .convert(raw)
+            .unwrap();
+        assert_eq!(value.raw, raw);
+        assert_eq!(value.physical, 9_007_199_254_740_992.0);
     }
 
     #[test]
