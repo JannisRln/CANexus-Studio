@@ -86,3 +86,22 @@ The benchmark accepts an optional fourth positional `QUEUE_BATCHES` value after 
 Two optimized 5-second `catch-up` samples at 53,000 requested events/s on the pinned Linux x86_64 environment used the same executable build and offered configuration. Each requested, offered and accepted 265,000 events. With queue capacity 32, 265,000 were delivered at 50,649 offered events/s, with zero receiver overflow, producer/shared-budget rejection, stop discard, validation error or sequence loss; the shared batch budget was 34,778,336 bytes. With queue capacity 64, 265,000 were delivered at 49,940 offered events/s with the same zero loss/error counters; the budget was 35,965,152 bytes. These short runs show the configurable path and its accounting; they do not establish that either queue size prevents loss in a longer run or prove a production rate.
 
 A paired 5-minute nominal follow-up used the same existing release executable (SHA-256 `5137ddedf7019986a682e007a7371ef81379ee6441e2fe6a95c115b225768c76`) in sequential queue-32 then queue-64 runs, each requesting 53,000 events/s with `catch-up`. Both runs requested, offered, accepted and delivered 15,900,000 events with zero receiver overflow, known missing events, producer/shared-budget rejection, stop discard, validation error or sequence-order error. Queue 32 observed 50,744 offered events/s, p99 latency upper bound 1.110 ms, and wait4 peak RSS 10,828 KiB. Queue 64 observed 50,520 offered events/s, p99 upper bound 1.120 ms, and wait4 peak RSS 10,612 KiB. These are one ordered pair on a shared Linux host, not evidence of causality, a global no-loss guarantee or an accepted performance target. Full stdout and run metadata (including UTC start, process ID and exit code) are under `/workspace/work/DEV-009-queue-5min/`.
+
+## Opt-in submission-to-publication measurement
+
+The `publication-benchmark` feature adds a second latency measurement to the same executable. It starts at entry to `CaptureInput::submit`, immediately after the synthetic fixture has prepared the observation, and ends after the capture session has offered the batch to its bounded subscriber queues. It includes session lock wait and time awaiting publication. The existing Trace histogram still ends at Trace append. These two measurements report separate distributions.
+
+Each source retains at most one batch of arrival timestamps and a fixed 101-bucket histogram. A batch that is published without successful subscriber delivery still contributes samples. The benchmark separately verifies delivery and fails if the number of publication samples differs from the accepted event count. Timestamp collection is compiled out with the default features. Benchmark instrumentation adds work under the session lock, so the results characterize an instrumented synthetic run.
+
+```sh
+cargo build --locked --release -p canexus-core --features publication-benchmark --example capture_trace_latency
+target/release/examples/capture_trace_latency 50000 1000 catch-up 64
+target/release/examples/capture_trace_latency 1 3000 reset 64
+cargo test --locked -p canexus-core --features publication-benchmark --all-targets
+```
+
+| Requirement | Implementation | Test and status |
+|---|---|---|
+| REQ-ARCH-035 (proposed), REQ-ARCH-006/009 (proposed) | Feature-gated [capture instrumentation](../../crates/canexus-core/src/session.rs) covers publication through full batches, timer flush and stop. The [example](../../crates/canexus-core/examples/capture_trace_latency.rs) reports p50/p95/p99 in 100 µs buckets and counts samples at or above 10 ms separately. | Linux feature-enabled Core tests and Clippy passed. Deterministic fixtures verify admission rejection, full and timer publication, stop-tail accounting and histogram bounds. Coverage remains partial. |
+
+A shared Linux x86_64 runner with Rust 1.100.0 and two available logical CPUs delivered all 50,000 accepted frames from the one-second nominal catch-up run. The observed offered rate was 44,924 events/s and the publication p99 bucket's upper bound was 1.1 ms. The nominal 1 event/s run delivered all three accepted frames with a publication p99 upper bound of 1.2 ms. Both runs reconciled all publication samples and delivered checksums, with zero observed capture loss and zero samples in the histogram overflow bucket. The sparse run contains only three observations. The sustained target rate, burst profile, 30-minute duration, desktop and hardware acceptance remain open.
