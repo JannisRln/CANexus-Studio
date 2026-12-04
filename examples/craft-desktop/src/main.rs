@@ -2242,6 +2242,29 @@ mod tests {
     }
 
     #[test]
+    fn comparison_jump_to_live_does_not_replace_or_stop_the_capture_session() {
+        let mut app = App::new(false, None);
+        app.start();
+        assert!(app.capture.is_some());
+        let output = Arc::clone(&app.output);
+        app.frozen = Some(Snapshot::default());
+        app.trace.mode = TraceMode::Fixed;
+
+        app.jump_to_live(Panel::ComparisonTrace);
+
+        assert!(app.frozen.is_none());
+        assert!(Arc::ptr_eq(&app.output, &output));
+        assert!(
+            app.capture
+                .as_ref()
+                .is_some_and(|capture| !capture.is_stopping())
+        );
+        assert_eq!(app.trace.mode, TraceMode::Fixed);
+        assert!(!app.trace.jump_to_live_pending);
+        assert!(app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
     fn starting_a_session_clears_both_selections_but_keeps_comparison_view_settings() {
         let snapshot = captured_fixture();
         let mut app = App::new(false, None);
