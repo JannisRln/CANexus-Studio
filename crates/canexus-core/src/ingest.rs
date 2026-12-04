@@ -17,9 +17,11 @@ use std::{
 use crate::{event::Observed, SourceId};
 
 mod budget;
+mod payload;
 
 pub use budget::BatchBudget;
 use budget::BatchLease;
+pub use payload::{BudgetedBytes, PayloadError};
 
 /// Limits for a capture producer and its consumers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
