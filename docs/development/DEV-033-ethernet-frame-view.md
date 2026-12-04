@@ -49,3 +49,16 @@ Local Rust/Cargo/rustfmt and external git clone are unavailable in this
 execution environment. The exact branch-head Windows/Linux workspace CI
 must establish Rustfmt, Clippy, build and test results. No passing Rust
 check is claimed before that evidence exists.
+
+| Requirement | Implementation | Evidence authored |
+|---|---|---|
+| REQ-NET-001 / REQ-NET-014 (partial) | `event::ethernet::EthernetFrame` | Jumbo frame and typed observation envelope integration tests |
+| Proposed REQ-NET-002/003 | Borrowed header, payload, padding and raw slices | Exact pointer identity and provenance assertions |
+| Proposed REQ-NET-006 | Type/length and VLAN projections, explicit FCS presence | Boundary, nested tag, malformed header, truncated data and CRC tests |
+
+Nine integration tests are present in `crates/canexus-core/tests/ethernet_frame.rs`.
+The two known CRC vectors were independently calculated using Python's
+`zlib.crc32`: untagged 60 MAC octets yield 0x8756b91e; double-tagged
+60 MAC octets with 802.3 padding yield 0x42a8663c. The Rust tests include
+single-bit mutations of the second vector. This is reference-vector evidence,
+not a Rust test execution result.
