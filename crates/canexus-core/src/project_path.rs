@@ -15,6 +15,8 @@ pub enum ProjectPathError {
     ProjectFileNotAbsolute,
     /// The supplied project location does not identify a file name.
     MissingProjectFileName,
+    /// The absolute project location contains parent-directory components.
+    ProjectFileHasParentComponents,
     /// The resource is rooted rather than project-relative.
     ResourceNotRelative,
     /// The literal does not identify a resource below the project directory.
@@ -29,11 +31,34 @@ pub enum ProjectPathError {
 
 /// Independent lexical context for one opened project file location.
 ///
-/// Construction does not open or validate the file and does not create any
-/// directories. A project loader owns that lifecycle separately.
+/// The caller supplies the resolved absolute location of the opened project
+/// file. Parent-directory components are rejected to keep the lexical base
+/// unambiguous. Construction does not open or validate the file, resolve
+/// symlinks/reparse points, or create directories. A project loader owns that
+/// lifecycle separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectPathContext {
     project_dir: PathBuf,
+}
+
+fn is_windows_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches([' ', '.']);
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(stem.as_str(), "CONIN$" | "CONOUT$")
+        || (stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            }))
 }
 
 impl ProjectPathContext {
@@ -41,6 +66,12 @@ impl ProjectPathContext {
     pub fn new(project_file: &Path) -> Result<Self, ProjectPathError> {
         if !project_file.is_absolute() {
             return Err(ProjectPathError::ProjectFileNotAbsolute);
+        }
+        if project_file
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err(ProjectPathError::ProjectFileHasParentComponents);
         }
         if project_file.file_name().is_none() {
             return Err(ProjectPathError::MissingProjectFileName);
@@ -89,6 +120,7 @@ impl ProjectPathContext {
                 _ => {
                     if component.ends_with(' ')
                         || component.ends_with('.')
+                        || is_windows_device_name(component)
                         || component.chars().any(|character| {
                             character.is_control()
                                 || matches!(
@@ -214,6 +246,48 @@ mod tests {
                 Err(ProjectPathError::InvalidComponent)
             );
         }
+    }
+
+    #[test]
+    fn rejects_windows_reserved_device_names_but_accepts_similar_names() {
+        let context = context("ecu");
+        for resource in [
+            "CON",
+            "con.txt",
+            "NUL.dbc",
+            "dir/AuX.log",
+            "PRN",
+            "COM1",
+            "com9.dbc",
+            "LPT1",
+            "lpt9.txt",
+            "COM¹",
+            "LPT².log",
+            "CONIN$",
+            "CONOUT$.txt",
+        ] {
+            assert_eq!(
+                context.resolve_literal(resource),
+                Err(ProjectPathError::InvalidComponent),
+                "{resource:?} should be rejected",
+            );
+        }
+        for resource in ["CONSOLE.dbc", "printer.txt", "COM0", "LPT10", "NULS"] {
+            assert!(
+                context.resolve_literal(resource).is_ok(),
+                "{resource:?} should remain valid",
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_project_file_paths_with_parent_components() {
+        let path = Path::new("/work/ecu/../other/canexus.toml");
+        assert_eq!(
+            ProjectPathContext::new(path),
+            Err(ProjectPathError::ProjectFileHasParentComponents)
+        );
+        assert!(ProjectPathContext::new(Path::new("/work/ecu/canexus.toml")).is_ok());
     }
 
     #[test]
