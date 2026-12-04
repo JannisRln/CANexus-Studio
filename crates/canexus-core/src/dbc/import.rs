@@ -115,10 +115,7 @@ pub fn parse_dbc_source(
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
-        if ["CM_ BO_", "CM_ SG_", "CM_ EV_", "CM_ BU_"]
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
-        {
+        if is_comment_declaration(trimmed) {
             let mut state = CommentState::default();
             if !comment_ends(raw_line, &mut state) {
                 comment_state = Some((line, state));
@@ -383,6 +380,18 @@ fn parse_value_type(line: &str) -> Option<(u32, &str, u8)> {
 
 fn directive(line: &str, name: &str) -> bool {
     line.split_whitespace().next() == Some(name)
+}
+
+// A bare CM_ in the NS_ symbol list is not a comment declaration.
+// Match tokens rather than literal spaces, and include global comments.
+fn is_comment_declaration(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    if fields.next() != Some("CM_") {
+        return false;
+    }
+    fields.next().is_some_and(|target| {
+        target.starts_with('"') || matches!(target, "BO_" | "SG_" | "EV_" | "BU_")
+    })
 }
 
 #[derive(Default)]
