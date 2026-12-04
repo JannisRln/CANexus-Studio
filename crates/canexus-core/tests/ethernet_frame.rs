@@ -21,7 +21,7 @@ fn frame(tags: &[(u16, u16)], field: u16, payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn ethernet_ii_preserves_jumbo_payload_and_borrowed_storage() {
-    let payload = vec![0x5a; 9000];
+    let payload = [0x5a; 9000];
     let bytes = frame(&[], 0x86dd, &payload);
     let parsed = EthernetFrame::parse(&bytes, FcsPresence::Absent).unwrap();
     assert_eq!(parsed.destination().octets(), [0xff; 6]);
@@ -132,11 +132,8 @@ fn every_short_header_prefix_is_rejected_without_panicking() {
 
 #[test]
 fn excessive_vlan_nesting_is_rejected_at_the_recognized_tpid() {
-    let bytes = frame(
-        &[(0x88a8, 1), (0x8100, 2), (0x8100, 3)],
-        0x0800,
-        &[],
-    );
+    let tags = [(0x88a8, 1), (0x8100, 2), (0x8100, 3)];
+    let bytes = frame(&tags, 0x0800, &[]);
     for input in [&bytes[..22], &bytes[..]] {
         assert_eq!(
             EthernetFrame::parse(input, FcsPresence::Absent),
@@ -190,7 +187,7 @@ fn crc_checks_known_untagged_and_tagged_padded_vectors() {
     assert_eq!(without_fcs.verify_fcs(), FcsStatus::NotCaptured);
     assert_eq!(without_fcs.payload().len(), 50);
 
-    let mut padded = vec![0; 38];
+    let mut padded = [0; 38];
     padded[..3].copy_from_slice(&[1, 2, 3]);
     let mut tagged = frame(&[(0x88a8, 0xb123), (0x8100, 0)], 3, &padded);
     tagged.extend_from_slice(&[0x3c, 0x66, 0xa8, 0x42]);
