@@ -3,6 +3,9 @@
 //! Transport-specific event representations will live in dedicated modules;
 //! the core must not assume that every future transport is CAN.
 
+/// Transport-independent XCP protocol services.
+pub mod xcp;
+
 pub mod can;
 pub mod dbc;
 pub mod event;
@@ -30,9 +33,6 @@ impl SourceId {
         self.0
     }
 }
-
-// Protocol services are independent of transport implementations.
-pub mod xcp;
 
 #[cfg(test)]
 mod tests {
