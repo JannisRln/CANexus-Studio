@@ -883,6 +883,7 @@ function Focus-TargetByTab {
     $limit = 400
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $key = '{TAB}'
+    $navigationTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $recentFocus = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
         $current = $focused.Current
@@ -894,9 +895,7 @@ function Focus-TargetByTab {
             throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
         if ($focusName -ceq $Name -and $current.ControlType -eq $ControlType) {
-            if ($Name -ceq 'CAN ID') {
-                Write-Host ("Keyboard acceptance: Tab reached CAN ID after {0} focus transitions." -f $index)
-            }
+            Write-Host ("Keyboard acceptance: Tab reached '{0}' after {1} focus transitions in {2:F1} seconds." -f $Name, $index, $navigationTimer.Elapsed.TotalSeconds)
             return $focused
         }
 
@@ -916,7 +915,7 @@ function Focus-TargetByTab {
             throw "Keyboard Tab did not move focus while searching for '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
     }
-    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes. Recent UIA focus: $($recentFocus -join ' -> ')"
+    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes (completed $index transitions in $($navigationTimer.Elapsed.TotalSeconds) seconds). Recent UIA focus: $($recentFocus -join ' -> ')"
 }
 
 function Wait-ForAcceptedEvents {
@@ -1102,7 +1101,12 @@ function Invoke-KeyboardOnlyAcceptance {
 
     # Keep keyboard traversal in the primary Trace. The separate UIA check
     # verifies both Trace panels; this fixture tests filtered row selection.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    # Hosted UIA round trips can take several seconds each. Two runs timed
+    # out at 30 s while Tab still advanced normally through the filter fields
+    # before the Sequence header. Keep the 400-transition cap, per-transition
+    # focus/ownership assertions and exact target; allow a bounded CI budget
+    # for the traversal itself, not a product responsiveness target.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 90)
     [void] (Focus-TargetByTab -Process $Process -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1130,7 +1134,7 @@ function Invoke-KeyboardOnlyAcceptance {
     # Reset focus to egui's first interested widget before moving into Trace.
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
-    $canIdNavigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    $canIdNavigationTimeout = $navigationTimeout
 
     # Verify the keyboard context-menu route on the first sortable header, then
     # restore the usual first-widget focus before the mask/Inspector proof.
