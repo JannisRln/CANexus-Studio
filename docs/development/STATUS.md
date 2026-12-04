@@ -16,7 +16,7 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 |---|---|---|
 | REQ-TRACE-008/010/011 | `column_filter_menu` displays syntax examples and per-column errors from the existing Trace parsers. | The parser regression test covers seven text-filter columns. [PR workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281160344) passed on Windows and Linux. The X11 fixture exercises guidance, invalid and valid CAN ID masks, and focus restoration. [PR desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281160162) passed its Linux job. Coverage remains partial. |
 
-Exact merge verification: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121412) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121262).
+At this checkpoint, the exact merge's [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121412) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121262) were in progress.
 
 ## Integrated Core foundations (2026-12-04)
 
