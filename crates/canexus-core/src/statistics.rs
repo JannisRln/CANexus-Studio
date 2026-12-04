@@ -1,7 +1,10 @@
-//! Toolkit-independent numeric statistics for already selected signal samples.
+//! Toolkit-independent signal and traffic statistics.
 //!
-//! The caller owns selection, units, sample quality, gap handling and time
-//! provenance. This module does not interpret timestamps or decimated data.
+//! For numeric samples, the caller owns selection, units, sample quality, gap
+//! handling and time provenance. This module does not interpret timestamps or
+//! decimated data.
+
+pub mod traffic;
 
 /// Invalid input to finite-sample statistics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
