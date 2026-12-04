@@ -88,3 +88,84 @@ fn help_and_existing_bootstrap_are_available() {
         "CANexus-Studio bootstrap (source 0)\n"
     );
 }
+
+#[test]
+fn filters_only_the_trace_projection_and_preserves_capture_counts() {
+    let output = cli(&[
+        "virtual-trace",
+        "--channel",
+        "0",
+        "--format",
+        "classic",
+        "--direction",
+        "tx",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1], "2\t10\t0\ttx\t456\tclassic\trtr\t8\t");
+    assert_eq!(
+        rows[2],
+        "summary\taccepted=4\treceived=4\tretained=4\tdropped=0\tevicted=0"
+    );
+    assert_eq!(rows[3], "selection\tmatched=1");
+}
+
+#[test]
+fn individual_filters_and_empty_results_are_supported() {
+    for (option, value, expected_sequences) in [
+        ("--channel", "1", vec![1, 3]),
+        ("--format", "fd", vec![1]),
+        ("--direction", "rx", vec![0, 1, 3]),
+        ("--channel", "4294967295", vec![]),
+    ] {
+        let output = cli(&["virtual-trace", option, value]);
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let rows: Vec<_> = stdout.lines().collect();
+        let actual: Vec<u64> = rows[1..rows.len() - 2]
+            .iter()
+            .map(|row| row.split('\t').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(actual, expected_sequences);
+        assert_eq!(
+            rows[rows.len() - 2],
+            "summary\taccepted=4\treceived=4\tretained=4\tdropped=0\tevicted=0"
+        );
+        assert_eq!(
+            rows[rows.len() - 1],
+            format!("selection\tmatched={}", actual.len())
+        );
+    }
+}
+
+#[test]
+fn invalid_filter_options_fail_before_capture() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--channel"], "missing value"),
+        (&["--channel", "-1"], "invalid channel"),
+        (&["--channel", "4294967296"], "invalid channel"),
+        (&["--format", "can"], "invalid format"),
+        (&["--direction", "both"], "invalid direction"),
+        (
+            &["--format", "fd", "--format", "classic"],
+            "duplicate option",
+        ),
+        (&["--unknown"], "unexpected argument"),
+    ];
+    for &(options, diagnostic) in cases {
+        let mut arguments = vec!["virtual-trace"];
+        arguments.extend_from_slice(options);
+        let output = cli(&arguments);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(stderr.contains("Usage:"));
+    }
+}
