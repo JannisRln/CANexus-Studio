@@ -455,6 +455,26 @@ impl<T> TraceHistory<T> {
     pub fn page_with<F>(
         &self,
         request: PageRequest,
+        matches: F,
+    ) -> Result<TracePage<'_, T>, PageError>
+    where
+        F: FnMut(&Observed<T>) -> bool,
+    {
+        self.page_with_scan_limit(request, NonZeroUsize::MAX, matches)
+    }
+
+    /// Returns a page while examining at most `scan_limit` observations.
+    ///
+    /// Both the row limit and the scan limit are enforced independently.
+    /// A sparse filter may return an empty page with a continuation cursor.
+    /// Resume with the same predicate until `next` is absent, or discard the
+    /// cursor to cancel between chunks. As with other pages, history
+    /// mutations invalidate the cursor. The caller must bound the predicate's
+    /// own work and schedule chunks outside the GUI event loop.
+    pub fn page_with_scan_limit<F>(
+        &self,
+        request: PageRequest,
+        scan_limit: NonZeroUsize,
         mut matches: F,
     ) -> Result<TracePage<'_, T>, PageError>
     where
@@ -475,7 +495,9 @@ impl<T> TraceHistory<T> {
                 (cursor.batch_index, cursor.event_index)
             }
         };
-        let mut rows = Vec::with_capacity(request.limit.min(self.stats.retained_events));
+        let mut remaining = scan_limit.get();
+        let mut rows =
+            Vec::with_capacity(request.limit.min(self.stats.retained_events).min(remaining));
         for (batch_index, batch) in self.batches.iter().enumerate().skip(first_batch) {
             let begin = if batch_index == first_batch {
                 first_event
@@ -483,27 +505,28 @@ impl<T> TraceHistory<T> {
                 0
             };
             for (event_index, event) in batch.events().iter().enumerate().skip(begin) {
+                remaining -= 1;
                 if matches(event) {
                     rows.push(event);
-                    if rows.len() == request.limit {
-                        let (next_batch, next_event) = if event_index + 1 == batch.len() {
-                            (batch_index + 1, 0)
-                        } else {
-                            (batch_index, event_index + 1)
-                        };
-                        let next = (next_batch < self.batches.len()).then_some(PageCursor {
-                            history_id: self.history_id,
-                            source: self.source,
-                            version: self.version,
-                            batch_index: next_batch,
-                            event_index: next_event,
-                        });
-                        return Ok(TracePage {
-                            rows,
-                            next,
-                            version: self.version,
-                        });
-                    }
+                }
+                if rows.len() == request.limit || remaining == 0 {
+                    let (next_batch, next_event) = if event_index + 1 == batch.len() {
+                        (batch_index + 1, 0)
+                    } else {
+                        (batch_index, event_index + 1)
+                    };
+                    let next = (next_batch < self.batches.len()).then_some(PageCursor {
+                        history_id: self.history_id,
+                        source: self.source,
+                        version: self.version,
+                        batch_index: next_batch,
+                        event_index: next_event,
+                    });
+                    return Ok(TracePage {
+                        rows,
+                        next,
+                        version: self.version,
+                    });
                 }
             }
         }
