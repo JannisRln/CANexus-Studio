@@ -1,7 +1,7 @@
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    ingest::{BatchBudget, IngestConfig, IngestError},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig, IngestError},
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -18,6 +18,9 @@ use std::{
 const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 512;
 const PERIOD: Duration = Duration::from_millis(75);
+const CAPTURE_QUEUE_BATCHES: usize = 128;
+const CAPTURE_MINIMUM_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const BASELINE_QUEUE_BATCHES: usize = 32;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -73,14 +76,28 @@ impl Drop for Capture {
 
 fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), String> {
     let config = SessionConfig {
-        ingest: IngestConfig::new(4, 32, 1).expect("fixed ingest limits"),
+        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
         flush_after: Duration::from_millis(15),
         stop_grace: Duration::from_millis(300),
         clock: FlushClock::RealTime,
     };
-    let session = CaptureSession::start(config, BatchBudget::new(2 * 1024 * 1024), &[SOURCE])
+    let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest)
+        .map_err(|error| format!("Cannot size capture queue: {error:?}"))?;
+    let target_batches = ROW_LIMIT
+        .checked_add(BASELINE_QUEUE_BATCHES)
+        .and_then(|batches| batches.checked_add(2))
+        .ok_or("Capture target batch count overflow")?;
+    let capture_target = target_batches
+        .checked_mul(batch_bytes)
+        .ok_or("Capture target memory overflow")?;
+    let capture_limit = capture_target.max(CAPTURE_MINIMUM_LIMIT_BYTES);
+    let budget = BatchBudget::with_burst_reserve(capture_target, capture_limit)
+        .ok_or("Invalid capture target and burst limit")?;
+    let session = CaptureSession::start(config, budget, &[SOURCE])
         .map_err(|error| format!("Cannot start capture: {error:?}"))?;
-    let receiver = session.subscribe(SOURCE, 32).expect("fixed subscriber");
+    let receiver = session
+        .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
+        .expect("fixed subscriber");
     let limits = HistoryLimits::new(
         ROW_LIMIT * std::mem::size_of::<Observed<CanFrame>>(),
         ROW_LIMIT,
