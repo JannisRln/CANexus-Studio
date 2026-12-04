@@ -232,7 +232,9 @@ impl<'a> EthernetFrame<'a> {
     /// The iterator is bounded, borrows the original bytes and allocates nothing.
     pub fn vlan_tags(&self) -> impl ExactSizeIterator<Item = VlanTag> + 'a {
         self.bytes[TYPE_OFFSET..self.payload_start - 2]
-            .chunks_exact(VLAN_TAG_LEN)
+            .as_chunks::<VLAN_TAG_LEN>()
+            .0
+            .iter()
             .map(|tag| VlanTag {
                 tpid: read_u16(tag, 0),
                 tci: read_u16(tag, 2),
