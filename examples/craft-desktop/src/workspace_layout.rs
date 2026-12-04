@@ -13,11 +13,12 @@ use craft_ui::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::trace_controls::Column;
+use crate::trace_controls::{Column, TracePreferences};
 use crate::Panel;
 
 const VERSION: u32 = 1;
-const MAX_BYTES: u64 = 16 * 1024;
+// Also bounds the additional per-pane, per-mode filter expressions.
+const MAX_BYTES: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -223,6 +224,8 @@ pub(crate) struct SavedWorkspace {
     pub(crate) trace_columns: TraceColumns,
     pub(crate) comparison_columns: TraceColumns,
     pub(crate) column_presets: Vec<ColumnPreset>,
+    pub(crate) trace_preferences: Option<TracePreferences>,
+    pub(crate) comparison_preferences: Option<TracePreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -238,6 +241,10 @@ struct SavedLayout {
     comparison_columns: TraceColumns,
     #[serde(default)]
     column_presets: Vec<ColumnPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trace_preferences: Option<TracePreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison_preferences: Option<TracePreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -420,6 +427,12 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     saved.trace_columns.validate()?;
     saved.comparison_columns.validate()?;
     validate_presets(&saved.column_presets)?;
+    if let Some(preferences) = &saved.trace_preferences {
+        validate_preferences(preferences)?;
+    }
+    if let Some(preferences) = &saved.comparison_preferences {
+        validate_preferences(preferences)?;
+    }
     if saved.version != VERSION {
         return Err(invalid(format!(
             "Unsupported workspace layout version {}",
@@ -436,20 +449,49 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         trace_columns: saved.trace_columns,
         comparison_columns: saved.comparison_columns,
         column_presets: saved.column_presets,
+        trace_preferences: saved.trace_preferences,
+        comparison_preferences: saved.comparison_preferences,
     }))
 }
 
-pub(crate) fn save(
+#[cfg(test)]
+fn save(
     path: &Path,
     layout: &Layout<Panel>,
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
     column_presets: &[ColumnPreset],
 ) -> io::Result<()> {
+    save_with_trace_preferences(
+        path,
+        layout,
+        trace_columns,
+        comparison_columns,
+        column_presets,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn save_with_trace_preferences(
+    path: &Path,
+    layout: &Layout<Panel>,
+    trace_columns: &TraceColumns,
+    comparison_columns: &TraceColumns,
+    column_presets: &[ColumnPreset],
+    trace_preferences: Option<&TracePreferences>,
+    comparison_preferences: Option<&TracePreferences>,
+) -> io::Result<()> {
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
     validate_presets(column_presets)?;
+    if let Some(preferences) = trace_preferences {
+        validate_preferences(preferences)?;
+    }
+    if let Some(preferences) = comparison_preferences {
+        validate_preferences(preferences)?;
+    }
     if !layout.floating.is_empty() {
         return Err(invalid("Dock floating panes before saving the workspace"));
     }
@@ -463,6 +505,8 @@ pub(crate) fn save(
         trace_columns: trace_columns.clone(),
         comparison_columns: comparison_columns.clone(),
         column_presets: column_presets.to_vec(),
+        trace_preferences: trace_preferences.cloned(),
+        comparison_preferences: comparison_preferences.cloned(),
     };
     let directory = path
         .parent()
@@ -470,15 +514,25 @@ pub(crate) fn save(
         .ok_or_else(|| invalid("Workspace layout needs a parent directory"))?;
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer_pretty(&mut temporary, &saved).map_err(|error| {
+    let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| {
         io::Error::new(
             error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
             error,
         )
     })?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("Workspace layout file is too large"));
+    }
+    use std::io::Write;
+    temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+fn validate_preferences(preferences: &TracePreferences) -> io::Result<()> {
+    preferences.chronological.validate().map_err(invalid)?;
+    preferences.fixed.validate().map_err(invalid)
 }
 
 fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
@@ -529,6 +583,9 @@ mod tests {
 
         let split = crate::default_layout();
         save_layout(&path, &split).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("\"trace_preferences\""));
+        assert!(!contents.contains("\"comparison_preferences\""));
         assert_eq!(loaded_layout(&path).unwrap(), Some(split));
 
         let mut trace_columns = TraceColumns {
@@ -612,6 +669,64 @@ mod tests {
         assert_eq!(saved.trace_columns, TraceColumns::default());
         assert_eq!(saved.comparison_columns, TraceColumns::default());
         assert!(saved.column_presets.is_empty());
+        assert_eq!(saved.trace_preferences, None);
+        assert_eq!(saved.comparison_preferences, None);
+    }
+
+    #[test]
+    fn saves_independent_preferences_and_retains_an_edited_invalid_expression() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        let mut primary = TracePreferences::default();
+        primary.chronological.id = "12G".into(); // Keep an invalid in-progress edit verbatim.
+        primary.chronological.sort = Column::Id;
+        primary.chronological.descending = true;
+        primary.fixed.data = "=12 A?".into();
+        primary.fixed.sort = Column::Data;
+        let mut comparison = TracePreferences::default();
+        comparison.chronological.sequence = "10..20".into();
+        comparison.fixed.sort = Column::Count;
+        save_with_trace_preferences(
+            &path,
+            &default_layout(),
+            &TraceColumns::default(),
+            &TraceColumns::default(),
+            &[],
+            Some(&primary),
+            Some(&comparison),
+        )
+        .unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"trace_preferences\""));
+        assert!(contents.contains("\"comparison_preferences\""));
+        let saved = load(&path).unwrap().unwrap();
+        assert_eq!(saved.trace_preferences, Some(primary));
+        assert_eq!(saved.comparison_preferences, Some(comparison));
+    }
+
+    #[test]
+    fn rejects_oversized_filter_without_replacing_saved_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        save_layout(&path, &default_layout()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut preferences = TracePreferences::default();
+        preferences.fixed.data = "x".repeat(513);
+        assert_eq!(
+            save_with_trace_preferences(
+                &path,
+                &default_layout(),
+                &TraceColumns::default(),
+                &TraceColumns::default(),
+                &[],
+                Some(&preferences),
+                Some(&TracePreferences::default()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
