@@ -317,7 +317,7 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24):
 
 
 def verify_keyboard_column_filter(assert_ids, all_ids):
-    """Open a focused column menu with Shift+F10, type a filter, then restore focus with Escape."""
+    """Check column help and validation in a keyboard-opened filter popover."""
     tab_to_accessible("Active filters: 0", "CAN ID")
     subprocess.run(["xdotool", "key", "shift+F10"], check=True, timeout=5)
     poll(
@@ -325,6 +325,19 @@ def verify_keyboard_column_filter(assert_ids, all_ids):
         in focused_accessibles(nodes) else None,
         "Shift+F10 did not open the column filter editor with keyboard focus",
     )
+    find("Hex examples: 123, 100..1FF, 120/7F0, !123", "label")
+    subprocess.run(["xdotool", "type", "123/"], check=True, timeout=5)
+    id_error = (
+        "Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), "
+        "or prefix ! to exclude."
+    )
+    poll(
+        lambda nodes: True if sum(
+            role == "label" and name == id_error for role, name, _ in nodes
+        ) >= 2 else None,
+        "invalid CAN ID should show inline guidance as well as the table error",
+    )
+    subprocess.run(["xdotool", "key", "ctrl+a"], check=True, timeout=5)
     subprocess.run(["xdotool", "type", "120/7F0"], check=True, timeout=5)
     assert_ids({"123"})
     subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
@@ -335,7 +348,7 @@ def verify_keyboard_column_filter(assert_ids, all_ids):
     assert_ids({"123"})
     click("Clear filters")
     assert_ids(all_ids)
-    print("Passed Tab, Shift+F10, editor typing, filter apply and Escape focus restore")
+    print("Passed column syntax help, inline validation, keyboard filter apply and Escape focus restore")
 
 
 def verify_trace_filters():
