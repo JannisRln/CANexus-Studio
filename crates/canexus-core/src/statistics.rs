@@ -1,7 +1,10 @@
-//! Toolkit-independent numeric statistics for already selected signal samples.
+//! Toolkit-independent signal and traffic statistics.
 //!
-//! The caller owns selection, units, sample quality, gap handling and time
-//! provenance. This module does not interpret timestamps or decimated data.
+//! For numeric samples, the caller owns selection, units, sample quality, gap
+//! handling and time provenance. This module does not interpret timestamps or
+//! decimated data.
+
+pub mod traffic;
 
 /// Invalid input to finite-sample statistics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,9 +37,11 @@ pub struct SampleStatistics {
 /// Rejects an empty selection or the first NaN/infinity rather than silently
 /// discarding values. The caller must handle missing/invalid sample metadata
 /// before calling this function. The mean is calculated in two passes using
-/// magnitude scaling and compensated summation to reduce overflow and
-/// cancellation. Like other floating-point reductions it is approximate;
-/// extremely small terms relative to the scale may underflow.
+/// compensated summation, with power-of-two scaling based on the selection
+/// length only when necessary to prevent overflow. Unlike scaling by the
+/// largest sample, this preserves small residuals across a wide dynamic range.
+/// Like other floating-point reductions it is approximate; scaling may still
+/// underflow values near the subnormal limit.
 ///
 /// Runs in O(n) time and O(1) additional space, with no heap allocation.
 pub fn summarize(samples: &[f64]) -> Result<SampleStatistics, StatisticsError> {
@@ -55,10 +60,19 @@ pub fn summarize(samples: &[f64]) -> Result<SampleStatistics, StatisticsError> {
     let mean = if scale == 0.0 {
         0.0
     } else {
+        let count = samples.len() as f64;
+        // Bound the sum of absolute terms by MAX / 2, leaving headroom
+        // for rounding and compensation. Power-of-two division is exact
+        // for normal results and does not depend on the sample magnitude.
+        let divisor = if scale > (f64::MAX / 2.0) / count {
+            2.0 * samples.len().next_power_of_two() as f64
+        } else {
+            1.0
+        };
         let mut sum: f64 = 0.0;
         let mut correction = 0.0;
         for &sample in samples {
-            let term = sample / scale;
+            let term = sample / divisor;
             let next = sum + term;
             // Neumaier compensation also handles a term larger than the sum.
             correction += if sum.abs() >= term.abs() {
@@ -68,9 +82,9 @@ pub fn summarize(samples: &[f64]) -> Result<SampleStatistics, StatisticsError> {
             };
             sum = next;
         }
-        let normalized = ((sum + correction) / samples.len() as f64).clamp(-1.0, 1.0);
+        // Undo the scaling together with division by the sample count.
         // Rounding must not move the mean outside the observed interval.
-        (normalized * scale).clamp(minimum, maximum)
+        ((sum + correction) / (count / divisor)).clamp(minimum, maximum)
     };
 
     let difference = samples[samples.len() - 1] - first;
@@ -153,5 +167,20 @@ mod tests {
     fn compensated_mean_retains_small_residual_after_cancellation() {
         let stats = summarize(&[1e16, 1.0, -1e16]).unwrap();
         assert!((stats.mean - 1.0 / 3.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn wide_dynamic_range_preserves_representable_residual() {
+        let max = f64::MAX;
+        let small = 1e-100;
+        for values in [[max, -max, small], [small, max, -max], [-max, small, max]] {
+            let stats = summarize(&values).unwrap();
+            assert!((stats.mean / (small / 3.0) - 1.0).abs() < 1e-15);
+        }
+
+        // Even a same-sign prefix whose unscaled sum would overflow must
+        // preserve the small residual after subsequent cancellation.
+        let stats = summarize(&[max, max, -max, -max, small]).unwrap();
+        assert!((stats.mean / (small / 5.0) - 1.0).abs() < 1e-15);
     }
 }
