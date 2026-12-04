@@ -282,12 +282,22 @@ mod tests {
 
     #[test]
     fn rejects_project_file_paths_with_parent_components() {
-        let path = Path::new("/work/ecu/../other/canexus.toml");
+        let base = if cfg!(windows) {
+            Path::new(r"C:\work")
+        } else {
+            Path::new("/work")
+        };
+        let ambiguous = base
+            .join("ecu")
+            .join("..")
+            .join("other")
+            .join("canexus.toml");
+        assert!(ambiguous.is_absolute());
         assert_eq!(
-            ProjectPathContext::new(path),
+            ProjectPathContext::new(&ambiguous),
             Err(ProjectPathError::ProjectFileHasParentComponents)
         );
-        assert!(ProjectPathContext::new(Path::new("/work/ecu/canexus.toml")).is_ok());
+        assert!(ProjectPathContext::new(&base.join("ecu").join("canexus.toml")).is_ok());
     }
 
     #[test]
