@@ -15,7 +15,6 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-009 | M1 | P0 | Planned | DEV-008 | End-to-end smoke test and repeatable benchmark harness |
 | DEV-010 | M2 | P1 | Planned | DEV-009, DEV-029 | First hardware adapter behind HAL, documented platform support |
 | DEV-011 | M2 | P1 | Planned | DEV-009 | DBC import and signal decoding with fixtures |
-| DEV-035 | M2 | P1 | In Progress | DEV-004 | Headless DBC interpretation priority foundation: source-qualified, channel-scoped matching with standard/extended ID distinction, independent enable and reorder, duplicate rejection and immutable raw observations. Does not implement DBC parsing or decoding. |
 | DEV-012 | M2 | P1 | Planned | DEV-010, DEV-017 | Authorized manual transmission through shared scheduler |
 | DEV-013 | M2 | P1 | Planned | DEV-009 | Recording format decision and failure-tested recorder prototype |
 | DEV-014 | Later | P2 | Planned | DEV-011, DEV-012 | CAN Signal Generator, not v1 |
@@ -38,5 +37,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-031 | M2 | P1 | Planned | DEV-030 | Indexed offline pages and virtual replay with seek, pause and speed. Verify stale-index rebuild, cancellation, bounded memory and stable position at segment boundaries. |
 | DEV-032 | M2 | P1 | Planned | DEV-008, DEV-010, DEV-011, DEV-031 | Integrate Signal Explorer, linked Plot/Inspector, differences, channel statistics and persisted layout. Verify the complete live-to-offline workflow on Windows and Linux against the analysis baseline. |
 | DEV-033 | M2 | P0 | Planned | DEV-017, DEV-023, DEV-028 | REQ-NET-014: deterministic synthetic Ethernet provider alongside virtual CAN; verify common capability/session contracts, typed variable-length payloads, generic queries and recording-contract sink, byte-budget/loss isolation, independent clocks and CAN regressions on Windows/Linux. Mandatory before public transport/plugin SDK stabilization; no physical Ethernet scope. |
+| DEV-034 | M2 | P1 | In Progress | DEV-002 | Independent finite-sample numeric statistics foundation for REQ-PLOT-005: minimum, maximum, arithmetic mean and endpoint difference, explicit numeric errors and deterministic tests. No measurement schema or GUI integration. |
+| DEV-035 | M2 | P1 | In Progress | DEV-004 | Headless DBC interpretation priority foundation: source-qualified, channel-scoped matching with standard/extended ID distinction, independent enable and reorder, duplicate rejection and immutable raw observations. Does not implement DBC parsing or decoding. |
 
 Start with the earliest Ready task whose dependencies are satisfied. Update this backlog and STATUS.md after every delivery. M0/M1 are an initial vertical slice, not the entire v1 feature matrix. Optional AI/MCP backlog items DEV-018..021 are proposed planning placeholders; they are not Ready until the corresponding requirements, security and schema decisions are accepted. Do not silently remove existing product requirements.
