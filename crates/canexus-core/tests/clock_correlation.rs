@@ -68,12 +68,7 @@ fn fractional_nanoseconds_round_outward_on_both_sides_of_anchor() {
     c.anchor_ns = 0;
     c.uncertainty_ns = 0;
     let mapping = ClockCorrelation::new(c.clone()).unwrap();
-    for (tick, expected) in [
-        (98, (-1, 0)),
-        (100, (0, 0)),
-        (102, (0, 1)),
-        (103, (1, 1)),
-    ] {
+    for (tick, expected) in [(98, (-1, 0)), (100, (0, 0)), (102, (0, 1)), (103, (1, 1))] {
         let raw = timestamp(tick, &c, TimestampOrigin::Synthetic);
         assert_eq!(mapping.map(c.source, raw).unwrap().bounds_ns(), expected);
     }
@@ -96,16 +91,10 @@ fn compares_two_sources_without_claiming_order_inside_uncertainty() {
         )
         .unwrap();
     let touching = second
-        .map(
-            host.source,
-            timestamp(100, &host, TimestampOrigin::Host),
-        )
+        .map(host.source, timestamp(100, &host, TimestampOrigin::Host))
         .unwrap();
     let later = second
-        .map(
-            host.source,
-            timestamp(101, &host, TimestampOrigin::Host),
-        )
+        .map(host.source, timestamp(101, &host, TimestampOrigin::Host))
         .unwrap();
 
     assert_eq!(a.compare(touching), TemporalRelation::Indeterminate);
