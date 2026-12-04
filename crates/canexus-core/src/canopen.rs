@@ -150,9 +150,7 @@ pub fn decode(frame: &CanFrame) -> Result<Option<Message>, DecodeError> {
             let target = if data[1] == 0 {
                 NmtTarget::All
             } else {
-                NmtTarget::Node(
-                    NodeId::new(data[1]).ok_or(DecodeError::InvalidTarget(data[1]))?,
-                )
+                NmtTarget::Node(NodeId::new(data[1]).ok_or(DecodeError::InvalidTarget(data[1]))?)
             };
             Message::Nmt(target, command)
         }

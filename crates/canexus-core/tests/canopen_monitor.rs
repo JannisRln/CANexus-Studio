@@ -7,7 +7,10 @@ use canexus_core::{
         NodeId, ObserveError, Presence, PresenceError,
     },
     event::{ChannelId, EventDirection, Observed, RawEventId},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    session::{CaptureSession, FlushClock, SessionConfig},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    virtual_can::{VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
 use std::time::Duration;
@@ -186,11 +189,20 @@ fn network_discovery_state_and_provenance_are_independent() {
         monitor.nodes().map(|(id, _)| id.get()).collect::<Vec<_>>(),
         [1, 2]
     );
-    assert_eq!(monitor.last_command(node(2)).unwrap().value, NmtCommand::Start);
+    assert_eq!(
+        monitor.last_command(node(2)).unwrap().value,
+        NmtCommand::Start
+    );
     // A request alone never establishes an observed operational state.
     monitor.observe(&event(5, 0, &[2, 2]), ms(5)).unwrap();
-    assert_eq!(monitor.last_command(node(2)).unwrap().value, NmtCommand::Stop);
-    assert_eq!(monitor.last_command(node(1)).unwrap().value, NmtCommand::Start);
+    assert_eq!(
+        monitor.last_command(node(2)).unwrap().value,
+        NmtCommand::Stop
+    );
+    assert_eq!(
+        monitor.last_command(node(1)).unwrap().value,
+        NmtCommand::Start
+    );
     monitor.observe(&event(6, 0, &[129, 0]), ms(6)).unwrap();
     assert_eq!(
         monitor.last_command(node(2)).unwrap().value,
@@ -210,7 +222,10 @@ fn network_discovery_state_and_provenance_are_independent() {
 #[test]
 fn presence_timeout_boundary_and_recovery() {
     let mut monitor = monitor();
-    assert_eq!(monitor.presence(node(1), ms(0), ms(10)), Ok(Presence::Unknown));
+    assert_eq!(
+        monitor.presence(node(1), ms(0), ms(10)),
+        Ok(Presence::Unknown)
+    );
     monitor.observe(&event(1, 0x701, &[0]), ms(10)).unwrap();
     assert_eq!(
         monitor.presence(node(1), ms(19), ms(10)),
@@ -220,9 +235,7 @@ fn presence_timeout_boundary_and_recovery() {
         monitor.presence(node(1), ms(20), ms(10)),
         Ok(Presence::TimedOut { age: ms(10) })
     );
-    monitor
-        .observe(&event(2, 0x81, &[0; 8]), ms(21))
-        .unwrap();
+    monitor.observe(&event(2, 0x81, &[0; 8]), ms(21)).unwrap();
     assert_eq!(
         monitor.presence(node(1), ms(21), ms(10)),
         Ok(Presence::TimedOut { age: ms(11) })
@@ -301,4 +314,92 @@ fn all_127_nodes_fit_and_monitor_instances_are_isolated() {
         second.node(node(1)).unwrap().heartbeat.unwrap().value,
         Heartbeat::Stopped
     );
+}
+
+#[test]
+fn virtual_capture_fans_out_to_monitor_and_unmodified_raw_consumer() {
+    let source = SourceId::new(1);
+    let channel = ChannelId::new(2);
+    let frames = [
+        frame(0x701, &[0]),
+        frame(0x702, &[127]),
+        frame(0, &[1, 0]),
+        frame(0x701, &[5]),
+        frame(0x81, &[0x10, 0x23, 1, 2, 3, 4, 5, 6]),
+        frame(0x181, &[0xaa, 0xbb]),
+        frame(0x702, &[5]),
+        frame(0x701, &[4]),
+    ];
+    let fixtures: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| VirtualCanFixture {
+            at_tick: index as u64,
+            channel,
+            direction: EventDirection::Rx,
+            frame: *frame,
+        })
+        .collect();
+    let mut adapter = VirtualCanAdapter::new(
+        source,
+        ClockDomainId::new(9),
+        TimestampResolution::new(1_000_000, 1).unwrap(),
+        &fixtures,
+    )
+    .unwrap();
+    adapter.start().unwrap();
+
+    let config = SessionConfig {
+        ingest: IngestConfig::new(4, 8, 3).unwrap(),
+        flush_after: ms(40),
+        stop_grace: ms(30),
+        clock: FlushClock::Manual,
+    };
+    let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+    let budget = BatchBudget::new(batch_bytes * 4);
+    let session = CaptureSession::start(config, budget.clone(), &[source]).unwrap();
+    let monitor_sub = session.subscribe(source, 2).unwrap();
+    let raw_sub = session.subscribe(source, 2).unwrap();
+    let input = session.input();
+    let mut monitor = NetworkMonitor::new(source, channel);
+
+    for block in 0..2 {
+        for tick in (block * 4)..(block * 4 + 4) {
+            assert!(input
+                .poll_virtual(input.generation(), &mut adapter, tick as u64)
+                .unwrap());
+        }
+        let decoded = monitor_sub.recv_timeout(Duration::from_secs(3)).unwrap();
+        let raw = raw_sub.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(decoded.batch.shares_storage_with(&raw.batch));
+        for (index, observation) in decoded.batch.events().iter().enumerate() {
+            let expected = frames[block * 4 + index];
+            assert_eq!(observation.value, expected);
+            let at = Duration::from_nanos(observation.timestamp.elapsed_ns().unwrap());
+            monitor.observe(observation, at).unwrap();
+            assert_eq!(*observation, raw.batch.events()[index]);
+        }
+    }
+
+    assert_eq!(monitor.nodes().count(), 2);
+    assert_eq!(
+        monitor.node(node(1)).unwrap().heartbeat.unwrap().value,
+        Heartbeat::Stopped
+    );
+    let emergency = monitor.node(node(1)).unwrap().emergency.unwrap();
+    assert_eq!(emergency.value.code, 0x2310);
+    assert_eq!(emergency.event.sequence, 4);
+    assert_eq!(emergency.timestamp.origin, TimestampOrigin::Synthetic);
+    assert_eq!(
+        monitor.node(node(2)).unwrap().heartbeat.unwrap().value,
+        Heartbeat::Operational
+    );
+    assert_eq!(
+        monitor.presence(node(2), ms(16), ms(10)),
+        Ok(Presence::TimedOut { age: ms(10) })
+    );
+    let stopped = session.stop();
+    assert!(!stopped.incomplete_delivery);
+    assert_eq!(stopped.sources[0].ingest.accepted_events, 8);
+    assert_eq!(budget.live_bytes(), 0);
 }
