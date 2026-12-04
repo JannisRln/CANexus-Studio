@@ -143,10 +143,7 @@ impl<T> DbcCatalog<T> {
     /// Creates a catalog in the supplied highest-to-lowest priority order.
     ///
     /// Duplicate resource identities are rejected, even when disabled.
-    pub fn new(
-        channel: DbcChannel,
-        sources: Vec<DbcSource<T>>,
-    ) -> Result<Self, DbcCatalogError> {
+    pub fn new(channel: DbcChannel, sources: Vec<DbcSource<T>>) -> Result<Self, DbcCatalogError> {
         let mut identities = HashSet::with_capacity(sources.len());
         for source in &sources {
             if !identities.insert(source.id) {
@@ -169,11 +166,7 @@ impl<T> DbcCatalog<T> {
     }
 
     /// Changes participation without changing priority or resource identity.
-    pub fn set_enabled(
-        &mut self,
-        id: DbcSourceId,
-        enabled: bool,
-    ) -> Result<(), DbcCatalogError> {
+    pub fn set_enabled(&mut self, id: DbcSourceId, enabled: bool) -> Result<(), DbcCatalogError> {
         let index = self.source_index(id)?;
         self.sources[index].enabled = enabled;
         Ok(())
@@ -183,11 +176,7 @@ impl<T> DbcCatalog<T> {
     ///
     /// Other resources keep their relative order; an invalid move leaves the
     /// catalog unchanged. The final index includes disabled resources.
-    pub fn move_source(
-        &mut self,
-        id: DbcSourceId,
-        priority: usize,
-    ) -> Result<(), DbcCatalogError> {
+    pub fn move_source(&mut self, id: DbcSourceId, priority: usize) -> Result<(), DbcCatalogError> {
         let old_index = self.source_index(id)?;
         if priority >= self.sources.len() {
             return Err(DbcCatalogError::InvalidPriority(priority));
