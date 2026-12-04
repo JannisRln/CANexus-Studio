@@ -7,6 +7,7 @@ pub mod can;
 pub mod dbc;
 pub mod event;
 pub mod ingest;
+pub mod project_path;
 pub mod session;
 pub mod statistics;
 pub mod time;

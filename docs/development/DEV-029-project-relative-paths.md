@@ -1,0 +1,7 @@
+# DEV-029 literal project-relative resource paths
+
+- Branch `feat/DEV-029-project-relative-paths`; base `387bbc54d0e39f591a56df2c809bcdbaf8d5b537`. Owns `crates/canexus-core/src/project_path.rs` and its module export. No project schema, GUI, storage, HAL, shared status or dependencies changed.
+- Implements the project-file-relative lexical resolution portion of REQ-PROJ-001/002/003 and proposed REQ-PATH-001/003/004/007/011. Preserves the confirmed single-file ECU project direction. All these requirement statuses remain unchanged.
+- Conservative internal prototype syntax: literal slash-separated paths only; normalize dot and parent components within the project, reject root escape, Windows drive/stream syntax, ambiguous separators and unresolved expressions. No implicit lookup in other worktrees or current directory; no filesystem writes or Git dependency.
+- Lexical containment is **not** filesystem authorization. Symlink/reparse-point checks, race-safe access, resource type/existence diagnostics, approved external fields, variable expansion, project schema and real loader integration remain open. No policy is frozen by this prototype.
+- Six unit tests cover separate checkout contexts, file-directory resolution, normalization, escape rejection, platform ambiguities and unsupported expressions. Local Rust and independent review unavailable; exact-head Actions results pending. DEV-029 remains Planned pending its schema decision and complete integration.
