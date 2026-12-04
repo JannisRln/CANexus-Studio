@@ -15,8 +15,9 @@ without modifying this queue.
 
 The owner explicitly starts the worker, routes only the desired recording
 stream, reports known upstream loss before stopping, then fences routing and
-calls finish. Admission uses a bounded nonblocking channel; the writer holds
-at most one additional in-flight batch. No writer I/O is performed under a
+requests asynchronous drain or calls bounded finish. Admission uses a preallocated bounded queue and a short state lock; the writer
+holds at most one additional in-flight batch. On failure queued references are
+released immediately outside the lock even if the writer remains blocked. No writer I/O is performed under a
 status lock or on the submitting thread. Overflow, oversized batches, known
 upstream loss, writer failure, panic and stop timeout all prevent a complete
 outcome. The first fault remains sticky. Write acknowledgment is not a
@@ -40,9 +41,10 @@ must not be treated as successful even if late I/O succeeds.
 | REQ-ARCH-031, REQ-TX-015 (Proposed) | Drain, timeout, sticky outcome, distinct write/finalize failure and counters. | Partial: no integrated runtime shutdown or actual file bytes. |
 | REQ-LOG-001 (Accepted) | Writer abstraction leaves format choice open; no proprietary intermediary is introduced. | Not implemented: standard selection and independent-reader proof remain required. |
 
-The tests exercise ordered drain, queue saturation with independent Trace,
-budget release, write/finalize failure, timeout, upstream loss, invalid limits,
-oversized batch and worker panic. They use a deterministic memory writer and
+Nine tests exercise ordered and empty drain, queue saturation with independent
+Trace, immediate release of queued budget, write/finalize failure, timeouts
+during write and finalization, upstream loss, invalid limits, oversized batch
+and worker panic. They use a deterministic memory writer and
 synchronization channels rather than real disk. Local Cargo/rustfmt were
 unavailable in the authoring environment; PR-head Windows/Linux workspace CI
 must verify formatting, Clippy, build and tests before merge. No tests are

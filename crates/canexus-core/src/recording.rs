@@ -5,12 +5,10 @@
 //! lock or runs on the submission thread.
 
 use std::{
+    collections::VecDeque,
     io,
     panic::{self, AssertUnwindSafe},
-    sync::{
-        mpsc::{self, Receiver, SyncSender, TrySendError},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
@@ -115,9 +113,31 @@ pub enum SubmitError {
     Failed(RecordingFailure),
 }
 
-struct Shared {
-    status: Mutex<RecordingStatus>,
+struct State<T> {
+    status: RecordingStatus,
+    queue: VecDeque<SharedBatch<T>>,
+}
+
+impl<T> State<T> {
+    // Release queued backing independently of any stalled in-flight writer.
+    // The returned queue is dropped by the caller outside the status lock.
+    fn fail(&mut self, failure: RecordingFailure) -> VecDeque<SharedBatch<T>> {
+        self.status.fail(failure);
+        std::mem::take(&mut self.queue)
+    }
+}
+
+struct Shared<T> {
+    state: Mutex<State<T>>,
     changed: Condvar,
+}
+
+impl<T> Shared<T> {
+    fn fail(&self, failure: RecordingFailure) {
+        let discarded = self.state.lock().expect("recorder state").fail(failure);
+        self.changed.notify_all();
+        drop(discarded);
+    }
 }
 
 /// Owns the sole submission endpoint for one recording.
@@ -130,9 +150,10 @@ struct Shared {
 /// A stalled OS write cannot be forcibly cancelled by a Rust thread. A stop
 /// timeout is sticky and explicitly reports incomplete output; the detached
 /// worker retains its in-flight backing until the writer actually returns.
+/// Queued batches are released immediately on failure.
 pub struct Recorder<T> {
-    sender: Option<SyncSender<SharedBatch<T>>>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<T>>,
+    queue_batches: usize,
     max_events_per_batch: usize,
 }
 
@@ -158,15 +179,21 @@ impl<T: Send + Sync + 'static> Recorder<T> {
                 "invalid recording queue limits",
             ));
         }
-        let (sender, receiver) = mpsc::sync_channel(queue_batches);
+        let mut queue = VecDeque::new();
+        queue
+            .try_reserve_exact(queue_batches)
+            .map_err(io::Error::other)?;
         let shared = Arc::new(Shared {
-            status: Mutex::new(RecordingStatus {
-                phase: RecordingPhase::Recording,
-                accepted_events: 0,
-                written_events: 0,
-                rejected_events: 0,
-                upstream_lost_events: 0,
-                worker_exited: false,
+            state: Mutex::new(State {
+                status: RecordingStatus {
+                    phase: RecordingPhase::Recording,
+                    accepted_events: 0,
+                    written_events: 0,
+                    rejected_events: 0,
+                    upstream_lost_events: 0,
+                    worker_exited: false,
+                },
+                queue,
             }),
             changed: Condvar::new(),
         });
@@ -175,57 +202,54 @@ impl<T: Send + Sync + 'static> Recorder<T> {
             .name("canexus-recorder".into())
             .spawn(move || {
                 let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                    run_writer(writer, receiver, &worker_shared)
+                    run_writer(writer, &worker_shared)
                 }));
-                let mut status = worker_shared.status.lock().expect("recorder status");
-                match outcome {
-                    Ok(Ok(())) if status.phase == RecordingPhase::Draining => {
-                        status.phase = RecordingPhase::Complete;
-                    }
-                    Ok(Ok(())) => {}
-                    Ok(Err(failure)) => status.fail(failure),
-                    Err(_) => status.fail(RecordingFailure::WorkerFailed),
+                if outcome.is_err() {
+                    worker_shared.fail(RecordingFailure::WorkerFailed);
                 }
-                status.worker_exited = true;
+                let mut state = worker_shared.state.lock().expect("recorder state");
+                if state.status.phase == RecordingPhase::Draining {
+                    state.status.phase = RecordingPhase::Complete;
+                }
+                state.status.worker_exited = true;
                 worker_shared.changed.notify_all();
             })?;
         drop(worker);
         Ok(Self {
-            sender: Some(sender),
             shared,
+            queue_batches,
             max_events_per_batch,
         })
     }
 
     /// Attempts admission without waiting for space or performing writer I/O.
     ///
-    /// The short status critical section is shared with the writer, never
+    /// The short state critical section is shared with the writer, never
     /// with a disk operation. An overflow permanently fences this recording.
+    /// On failure queued references are released outside the state lock.
     pub fn try_submit(&mut self, batch: SharedBatch<T>) -> Result<(), SubmitError> {
         let count = batch.len() as u64;
-        let mut status = self.shared.status.lock().expect("recorder status");
-        if status.phase != RecordingPhase::Recording {
-            drop(status);
+        let mut state = self.shared.state.lock().expect("recorder state");
+        if state.status.phase != RecordingPhase::Recording {
+            drop(state);
             return Err(SubmitError::Closed);
         }
-        let (failure, rejected) = if batch.len() > self.max_events_per_batch {
-            (RecordingFailure::BatchTooLarge, batch)
+        let failure = if batch.len() > self.max_events_per_batch {
+            RecordingFailure::BatchTooLarge
+        } else if state.queue.len() == self.queue_batches {
+            RecordingFailure::QueueFull
         } else {
-            let sender = self.sender.as_ref().expect("recording sender");
-            match sender.try_send(batch) {
-                Ok(()) => {
-                    status.accepted_events = status.accepted_events.saturating_add(count);
-                    return Ok(());
-                }
-                Err(TrySendError::Full(batch)) => (RecordingFailure::QueueFull, batch),
-                Err(TrySendError::Disconnected(batch)) => (RecordingFailure::WorkerFailed, batch),
-            }
+            state.queue.push_back(batch);
+            state.status.accepted_events = state.status.accepted_events.saturating_add(count);
+            self.shared.changed.notify_one();
+            return Ok(());
         };
-        status.rejected_events = status.rejected_events.saturating_add(count);
-        status.fail(failure);
-        drop(status);
-        drop(self.sender.take());
-        drop(rejected);
+        state.status.rejected_events = state.status.rejected_events.saturating_add(count);
+        let discarded = state.fail(failure);
+        drop(state);
+        self.shared.changed.notify_all();
+        drop(discarded);
+        drop(batch);
         Err(SubmitError::Failed(failure))
     }
 
@@ -235,15 +259,17 @@ impl<T: Send + Sync + 'static> Recorder<T> {
     /// The routing owner must report upstream loss before requesting finish.
     /// Returns false if input was already fenced.
     pub fn report_upstream_loss(&mut self, count: u64) -> bool {
-        let mut status = self.shared.status.lock().expect("recorder status");
-        if status.phase != RecordingPhase::Recording {
+        let mut state = self.shared.state.lock().expect("recorder state");
+        if state.status.phase != RecordingPhase::Recording {
             return false;
         }
         if count != 0 {
-            status.upstream_lost_events = status.upstream_lost_events.saturating_add(count);
-            status.fail(RecordingFailure::UpstreamLoss);
-            drop(status);
-            drop(self.sender.take());
+            state.status.upstream_lost_events =
+                state.status.upstream_lost_events.saturating_add(count);
+            let discarded = state.fail(RecordingFailure::UpstreamLoss);
+            drop(state);
+            self.shared.changed.notify_all();
+            drop(discarded);
         }
         true
     }
@@ -251,7 +277,18 @@ impl<T: Send + Sync + 'static> Recorder<T> {
     /// Returns health even while the writer is blocked in I/O.
     #[must_use]
     pub fn status(&self) -> RecordingStatus {
-        *self.shared.status.lock().expect("recorder status")
+        self.shared.state.lock().expect("recorder state").status
+    }
+
+    /// Fences input and requests asynchronous drain without waiting for I/O.
+    ///
+    /// The caller must fence upstream routing and report known losses first.
+    pub fn request_finish(&mut self) {
+        let mut state = self.shared.state.lock().expect("recorder state");
+        if state.status.phase == RecordingPhase::Recording {
+            state.status.phase = RecordingPhase::Draining;
+            self.shared.changed.notify_all();
+        }
     }
 
     /// Fences input and waits up to the supplied interval for worker exit.
@@ -259,60 +296,59 @@ impl<T: Send + Sync + 'static> Recorder<T> {
     /// Repeat calls can observe eventual exit but cannot promote a timed-out
     /// recording to complete. The caller must fence upstream routing first.
     pub fn finish(&mut self, timeout: Duration) -> RecordingStatus {
-        let mut status = self.shared.status.lock().expect("recorder status");
-        if status.phase == RecordingPhase::Recording {
-            status.phase = RecordingPhase::Draining;
-        }
-        drop(self.sender.take());
-        let (mut status, _) = self
+        self.request_finish();
+        let state = self.shared.state.lock().expect("recorder state");
+        let (mut state, _) = self
             .shared
             .changed
-            .wait_timeout_while(status, timeout, |status| !status.worker_exited)
-            .expect("recorder status");
-        if !status.worker_exited {
-            status.fail(RecordingFailure::StopTimeout);
-        }
-        *status
+            .wait_timeout_while(state, timeout, |state| !state.status.worker_exited)
+            .expect("recorder state");
+        let discarded = if state.status.worker_exited {
+            VecDeque::new()
+        } else {
+            state.fail(RecordingFailure::StopTimeout)
+        };
+        let status = state.status;
+        drop(state);
+        self.shared.changed.notify_all();
+        drop(discarded);
+        status
     }
 }
 
 impl<T> Drop for Recorder<T> {
     fn drop(&mut self) {
-        let mut status = self.shared.status.lock().expect("recorder status");
-        status.fail(RecordingFailure::Abandoned);
-        drop(self.sender.take());
+        self.shared.fail(RecordingFailure::Abandoned);
     }
 }
 
-fn run_writer<T>(
-    mut writer: impl RecordingWriter<T>,
-    receiver: Receiver<SharedBatch<T>>,
-    shared: &Shared,
-) -> Result<(), RecordingFailure> {
-    while let Ok(batch) = receiver.recv() {
-        if shared
-            .status
-            .lock()
-            .expect("recorder status")
-            .is_incomplete()
-        {
-            return Ok(());
+fn run_writer<T>(mut writer: impl RecordingWriter<T>, shared: &Shared<T>) {
+    loop {
+        let mut state = shared.state.lock().expect("recorder state");
+        state = shared
+            .changed
+            .wait_while(state, |state| {
+                state.status.phase == RecordingPhase::Recording && state.queue.is_empty()
+            })
+            .expect("recorder state");
+        if state.status.is_incomplete() {
+            return;
         }
+        let Some(batch) = state.queue.pop_front() else {
+            // Only a healthy, drained recording reaches finalization.
+            drop(state);
+            if let Err(error) = writer.finalize() {
+                shared.fail(RecordingFailure::Finalize(error.kind()));
+            }
+            return;
+        };
+        drop(state);
         if let Err(error) = writer.write_batch(&batch) {
-            let failure = RecordingFailure::Write(error.kind());
-            shared.status.lock().expect("recorder status").fail(failure);
-            return Err(failure);
+            shared.fail(RecordingFailure::Write(error.kind()));
+            return;
         }
-        let mut status = shared.status.lock().expect("recorder status");
-        status.written_events = status.written_events.saturating_add(batch.len() as u64);
+        let mut state = shared.state.lock().expect("recorder state");
+        state.status.written_events =
+            state.status.written_events.saturating_add(batch.len() as u64);
     }
-    if shared.status.lock().expect("recorder status").phase != RecordingPhase::Draining {
-        return Ok(());
-    }
-    if let Err(error) = writer.finalize() {
-        let failure = RecordingFailure::Finalize(error.kind());
-        shared.status.lock().expect("recorder status").fail(failure);
-        return Err(failure);
-    }
-    Ok(())
 }

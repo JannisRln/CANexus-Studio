@@ -65,6 +65,7 @@ struct Output {
 struct Writer {
     output: Arc<Mutex<Output>>,
     gate: Option<(Sender<()>, Receiver<()>)>,
+    finalize_gate: Option<(Sender<()>, Receiver<()>)>,
     write_error: bool,
     finalize_error: bool,
     panic_on_write: bool,
@@ -89,6 +90,10 @@ impl RecordingWriter<CanFrame> for Writer {
     }
 
     fn finalize(&mut self) -> io::Result<()> {
+        if let Some((entered, release)) = self.finalize_gate.take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(WAIT).unwrap();
+        }
         if self.finalize_error {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -173,7 +178,8 @@ fn recorder_overflow_does_not_stop_capture_or_trace() {
     assert_eq!(fault.accepted_events, 2);
     assert_eq!(fault.rejected_events, 1);
     assert_eq!(fault.written_events, 0);
-    assert_eq!(budget.live_bytes(), charge * 2);
+    // Only the in-flight write may pin backing after failure.
+    assert_eq!(budget.live_bytes(), charge);
     ingest.push(event(3)).unwrap();
     assert_eq!(trace.recv_timeout(WAIT).unwrap().events(), &[event(3)]);
     drop(routing.recv_timeout(WAIT).unwrap());
@@ -272,6 +278,7 @@ fn invalid_limits_and_oversized_batches_are_rejected() {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput
         ));
     }
+    assert!(Recorder::<CanFrame>::start(Writer::default(), usize::MAX - 1, 1).is_err());
     let mut recorder = Recorder::start(Writer::default(), 1, 1).unwrap();
     assert_eq!(
         recorder.try_submit(batch(2)),
@@ -301,4 +308,45 @@ fn writer_panic_is_not_reported_complete() {
         RecordingPhase::Incomplete(RecordingFailure::WorkerFailed)
     );
     assert_eq!(done.written_events, 0);
+}
+
+#[test]
+fn timeout_during_finalization_cannot_be_promoted_by_late_io_success() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = Writer {
+        finalize_gate: Some((entered_tx, release_rx)),
+        ..Writer::default()
+    };
+    let output = Arc::clone(&writer.output);
+    let mut recorder = Recorder::start(writer, 1, 1).unwrap();
+    recorder.try_submit(batch(1)).unwrap();
+    recorder.request_finish();
+    entered_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(recorder.status().phase, RecordingPhase::Draining);
+    let timeout = recorder.finish(Duration::ZERO);
+    assert_eq!(
+        timeout.phase,
+        RecordingPhase::Incomplete(RecordingFailure::StopTimeout)
+    );
+    assert!(!timeout.worker_exited);
+    assert_eq!(timeout.written_events, 1);
+    release_tx.send(()).unwrap();
+    let done = recorder.finish(WAIT);
+    assert!(done.worker_exited);
+    assert_eq!(done.phase, timeout.phase);
+    assert_eq!(output.lock().unwrap().finalized, 1);
+}
+
+#[test]
+fn empty_recording_finalizes_without_accepting_late_batches() {
+    let writer = Writer::default();
+    let output = Arc::clone(&writer.output);
+    let mut recorder = Recorder::start(writer, 1, 1).unwrap();
+    recorder.request_finish();
+    assert_eq!(recorder.try_submit(batch(1)), Err(SubmitError::Closed));
+    let done = recorder.finish(WAIT);
+    assert_eq!(done.phase, RecordingPhase::Complete);
+    assert_eq!(done.written_events, 0);
+    assert_eq!(output.lock().unwrap().finalized, 1);
 }
