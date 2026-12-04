@@ -2,6 +2,8 @@
 //!
 //! Raw clock ticks are never assumed to be globally synchronized or UTC.
 
+pub mod correlation;
+
 /// Distinguishes independent clock counters within a capture.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ClockDomainId(u64);
