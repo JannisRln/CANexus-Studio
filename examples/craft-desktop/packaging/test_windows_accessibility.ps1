@@ -443,17 +443,33 @@ public static class CanexusClipboardNative {
         public uint type;
         public MouseInput mouse;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point {
+        public int x;
+        public int y;
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int inputSize);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 
-    public static uint RightClickAt(int x, int y) {
-        if (!SetCursorPos(x, y)) return 0;
+    public static bool MoveCursorTo(int x, int y) {
+        return SetCursorPos(x, y);
+    }
+    public static uint WindowProcessIdAt(int x, int y) {
+        uint processId;
+        var window = WindowFromPoint(new Point { x = x, y = y });
+        if (window == IntPtr.Zero) return 0;
+        GetWindowThreadProcessId(window, out processId);
+        return processId;
+    }
+    public static uint RightClick() {
         var inputs = new Input[2];
         inputs[0].mouse.flags = 0x0008; // MOUSEEVENTF_RIGHTDOWN
         inputs[1].mouse.flags = 0x0010; // MOUSEEVENTF_RIGHTUP
@@ -522,7 +538,27 @@ function Send-TargetRightClick {
         $y -lt $targetWindow.Y -or $y -ge $targetWindow.Bottom) {
         throw 'Refusing right-click because the UI Automation target bounds fall outside the CANexus Studio window.'
     }
-    if ([CanexusClipboardNative]::RightClickAt($x, $y) -ne 2) {
+    if (-not [CanexusClipboardNative]::MoveCursorTo($x, $y)) {
+        throw 'Windows could not move the cursor to the UI Automation target.'
+    }
+    $pointerDeadline = [DateTime]::UtcNow.AddSeconds(1)
+    $pointerProcessId = [uint32] 0
+    while ([DateTime]::UtcNow -lt $pointerDeadline) {
+        $pointerProcessId = [CanexusClipboardNative]::WindowProcessIdAt($x, $y)
+        if ($pointerProcessId -eq $Process.Id) { break }
+        Start-Sleep -Milliseconds 25
+    }
+    if ($pointerProcessId -ne $Process.Id) {
+        throw "The pointer target at ($x, $y) belongs to PID $pointerProcessId instead of CANexus Studio PID $($Process.Id)."
+    }
+    # Give the GUI thread a frame to observe pointer entry before the button
+    # events; validate both foreground and hit owner again before injecting.
+    Start-Sleep -Milliseconds 100
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
+        throw 'The target window changed while the pointer was settling; no right-click was sent.'
+    }
+    if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
     [void] (Assert-ClipboardWindowForeground -Process $Process)
@@ -1119,10 +1155,12 @@ function Invoke-TraceClipboardOnlyAcceptance {
     $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
     $window = Assert-ClipboardWindowForeground -Process $Process
     $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening first cell-copy menu.'
     Send-TargetRightClick -Process $Process -Element $cell
     $copyCell = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: first cell-copy menu appeared.'
     Invoke-OwnedWindowElement -Process $Process -Element $copyCell -Name 'Copy cell'
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
@@ -1134,10 +1172,12 @@ function Invoke-TraceClipboardOnlyAcceptance {
     # visible six-column TSV without changing or clearing any prior clipboard.
     $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
     $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening second displayed-row menu.'
     Send-TargetRightClick -Process $Process -Element $cell
     $copyRow = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: second displayed-row menu appeared.'
     Invoke-OwnedWindowElement -Process $Process -Element $copyRow -Name 'Copy displayed row (TSV)'
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
