@@ -45,8 +45,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
         [command, options @ ..] if command == "virtual-trace" => {
             virtual_trace(TraceFilter::parse(options)?)
         }
-        [command, trailing @ ..] if command == "--help" || command == "-h" =>
-        {
+        [command, trailing @ ..] if command == "--help" || command == "-h" => {
             Err(format!("unexpected argument `{}`\n\n{HELP}", trailing[0]))
         }
         [command, ..] => Err(format!("unknown command `{command}`\n\n{HELP}")),
