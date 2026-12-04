@@ -10,6 +10,15 @@
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
 
+## Orchestration checkpoint — 2026-12-04
+
+- `main` advanced to [`a22fa79`](https://github.com/JannisRln/CANexus-Studio/commit/a22fa790567eaaf80944d3aab187a8317df33534) via documentation PR #88. Local project-state validation, dependency-graph tests, formatting and locked workspace all-target tests passed. [Exact-main workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281515320) was running when checked. The preceding runtime revision `387bbc5` passed both hosted workflows, including [Windows/Linux desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47280457687).
+- [#90](https://github.com/JannisRln/CANexus-Studio/pull/90), `47333a2`, recovers #85 on top of #81. Independent review, local formatting, locked Clippy, workspace build/test and Python fixture syntax passed. Merge after exact-head desktop and workspace CI pass and main is rechecked.
+- [#94](https://github.com/JannisRln/CANexus-Studio/pull/94), `4a3c5cc`, is stacked on #90. It adds an unavailable-selection message and clear action for the Inspector with focused coverage in both Trace modes. Local desktop binary tests passed. Retarget after #90, run full checks and review. A live-scroll action remains open. The layout recovery test is saved separately on `test/DEV-025-layout-recovery` at `16d5e1c`. Its focused and package tests passed.
+- [#93](https://github.com/JannisRln/CANexus-Studio/pull/93), `a68af92`, is the independent DEV-024 viewport feasibility probe. Example build, two transition tests and independent review passed. The root window launched under Xvfb. Native float/redock interaction remains unverified. DEV-024 and DEV-022 acceptance gates are still open.
+- [#89](https://github.com/JannisRln/CANexus-Studio/pull/89), `8a0f91b`, is an independently developed DEV-011 integer decoder foundation. Local formatting and locked Core/CLI all-target tests passed. Independent review found no issues. Desktop CI was pending. Full DEV-011 remains Planned behind DEV-009. Separately arrived drafts [#91](https://github.com/JannisRln/CANexus-Studio/pull/91) and [#92](https://github.com/JannisRln/CANexus-Studio/pull/92) reserve project-relative paths and Trace scan-budget changes respectively. Verify their current heads, tests and scope before integration.
+- The agent usage limit interrupted parallel implementation. Resume by collecting CI for the open PRs, checking main, integrating eligible work and rechecking the merged head. The critical desktop path remains DEV-024 → DEV-025 → DEV-008 → DEV-009, with separate native and human platform gates.
+
 ## Integrated Core foundations (2026-12-04)
 
 | Task and requirements | Implementation on main | Verification and remaining scope |
