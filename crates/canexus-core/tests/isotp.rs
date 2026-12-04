@@ -392,3 +392,77 @@ fn every_pci_octet_and_legal_wire_length_can_be_inspected_without_panicking() {
         }
     }
 }
+
+#[test]
+fn extended_length_message_reassembles_across_multiple_sequence_wraps() {
+    let expected: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+    let mut buffer = [0; 4096];
+    let mut receiver = Receiver::new(id(), Addressing::Normal, &mut buffer);
+    let first = classic(&[0x10, 0, 0, 0, 0x10, 0, expected[0], expected[1]]);
+    assert_eq!(
+        receiver.push(&first),
+        Ok(Outcome::InProgress {
+            progress: Progress {
+                received: 2,
+                total: 4096,
+            },
+            interrupted: false,
+        })
+    );
+    let mut completed = false;
+    for (index, chunk) in expected[2..].chunks(7).enumerate() {
+        let mut bytes = [0; 8];
+        bytes[0] = 0x20 | ((index + 1) as u8 & 0x0f);
+        bytes[1..=chunk.len()].copy_from_slice(chunk);
+        let input = classic(&bytes[..=chunk.len()]);
+        let received = 2 + index * 7 + chunk.len();
+        match receiver.push(&input).unwrap() {
+            Outcome::InProgress {
+                progress,
+                interrupted,
+            } => {
+                assert!(!interrupted);
+                assert_eq!(
+                    progress,
+                    Progress {
+                        received,
+                        total: 4096,
+                    }
+                );
+                assert!(received < expected.len());
+            }
+            Outcome::Complete { data, interrupted } => {
+                assert!(!interrupted);
+                assert_eq!(received, expected.len());
+                assert_eq!(data, expected.as_slice());
+                completed = true;
+            }
+            outcome => panic!("unexpected outcome: {outcome:?}"),
+        }
+    }
+    assert!(completed);
+    assert_eq!(receiver.progress(), None);
+}
+
+#[test]
+fn fd_consecutive_frames_cannot_exceed_first_frame_wire_length() {
+    let mut buffer = [0; 20];
+    let mut receiver = Receiver::new(id(), Addressing::Normal, &mut buffer);
+    let first = fd(&[0x10, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert!(receiver.push(&first).is_ok());
+    let mut oversized = [0; 16];
+    oversized[0] = 0x21;
+    assert_eq!(
+        receiver.push(&fd(&oversized)),
+        Err(ReceiveError::InvalidConsecutiveLength)
+    );
+    assert_eq!(receiver.progress(), None);
+    assert!(receiver.push(&first).is_ok());
+    assert_eq!(
+        receiver.push(&fd(&[0x21, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0])),
+        Ok(Outcome::Complete {
+            data: &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            interrupted: false,
+        })
+    );
+}

@@ -57,9 +57,15 @@ pub enum Pci<'a> {
     /// Exact application payload, excluding trailing padding.
     Single(&'a [u8]),
     /// Complete message length and initial application bytes.
-    First { total_len: u32, data: &'a [u8] },
+    First {
+        total_len: u32,
+        data: &'a [u8],
+    },
     /// Four-bit sequence number and remaining wire bytes, possibly padded.
-    Consecutive { sequence: u8, data: &'a [u8] },
+    Consecutive {
+        sequence: u8,
+        data: &'a [u8],
+    },
     FlowControl(FlowControl),
 }
 

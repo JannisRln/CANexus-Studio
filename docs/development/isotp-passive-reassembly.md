@@ -38,7 +38,8 @@ No claim of ISO 15765-2 compliance or hardware validation is made.
 
 ## Verification
 
-Ten integration tests are provided. Local Rust/Cargo/Rustfmt are unavailable
+Twelve integration tests are provided, including a complete 4096-byte transfer
+and rejection of a consecutive CAN FD frame exceeding the first wire length. Local Rust/Cargo/Rustfmt are unavailable
 in the implementing environment; GitHub Actions on the exact PR head must
 verify formatting, Clippy, build and tests on Windows and Linux. The receiver
 does not send frames or access hardware. Active timing and padding-policy
