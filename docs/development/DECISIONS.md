@@ -25,6 +25,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-013 | 2026-12-03 | Accepted direction | Owner requires egui/Craft only. Remove Slint/pbSlintDock source, generated build integration and CI checkout from active development; use the existing desktop package in the root workspace. Retain the former host at `98e73db` in Git history. | Supersedes DEV-DEC-012's active retention clause only. Does not waive native accessibility, layout parity, performance or release acceptance gates. |
 
+| DEV-DEC-014 | 2026-12-04 | Accepted | Use a soft target for shared capture batch bytes and an explicit admission ceiling with finite burst headroom. Keep the queue and Trace retention limits independently bounded. | The owner requested a soft memory budget so a brief consumer stall can use spare RAM. See [ADR-011](../requirements/22-adr-011-high-performance-core-architecture.md#capture-batch-target-and-burst-reserve). |
+
 ## Pending
 
 - Precise v1 release feature matrix.
