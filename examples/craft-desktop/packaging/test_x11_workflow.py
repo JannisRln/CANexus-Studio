@@ -713,6 +713,46 @@ def verify_trace_preferences(app):
     wait_for_trace_preferences(*chronological)
     print("Passed Trace preference save/restore across independent panels")
 
+    # Exercise the new live-navigation action without modifying the saved
+    # fixture. Both panels begin in Fixed, with independent persisted filters.
+    click("Fixed", "toggle button")
+    click("Comparison Fixed", "toggle button")
+    wait_for_trace_preferences(*fixed)
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
+         "fewer than eight accepted events before freeze")
+    click("Freeze view")
+    find("Resume view", "button")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 64 else None),
+         "capture did not continue while frozen", timeout=12)
+
+    # Real Space key activates the named comparison panel button.
+    target = find("Comparison Jump to Live", "button")
+    assert target.grab_focus(), "cannot focus Comparison Jump to Live"
+    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    find("Freeze view", "button")
+    find("Capturing", "label")
+    wait_for_trace_preferences("456", "1ABCDE", ("Count", "↑"),
+                               ("Sequence", "↑"), True, False)
+
+    def comparison_near_live(nodes):
+        for role, name, node in nodes:
+            if role != "toggle button" or not name.isdigit() or int(name) < 48:
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            if trace_panel_contains_y("comparison", rect.y):
+                return True
+        return None
+
+    poll(comparison_near_live, "comparison Trace did not jump near the live end")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed keyboard Jump to Live, capture isolation and independent Trace preferences")
+
 
 def verify_trace_preferences_restart():
     """Verify saved panel preferences load after restart without capture or selection."""
