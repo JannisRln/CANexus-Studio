@@ -191,6 +191,20 @@ pub(crate) struct ModeControls {
     pub(crate) follow: bool,
 }
 
+const SEQUENCE_FILTER_ERROR: &str =
+    "Enter a sequence number, range (10..20), list (1,2), or ! to exclude.";
+const TIME_FILTER_ERROR: &str = "Enter whole milliseconds, a range, a list, or ! to exclude.";
+const CHANNEL_FILTER_ERROR: &str = "Enter a channel number, range, list, or ! to exclude.";
+const COUNT_FILTER_ERROR: &str = "Enter a message count, range, list, or ! to exclude.";
+const CYCLE_FILTER_ERROR: &str = "Enter cycle milliseconds, a range, a list, or ! to exclude.";
+
+fn parse_channel_number(value: &str) -> Option<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|channel| (1..=u64::from(u32::MAX) + 1).contains(channel))
+}
+
 impl Default for ModeControls {
     fn default() -> Self {
         Self {
@@ -301,26 +315,51 @@ impl ModeControls {
         })
     }
 
+    /// Return the existing parser error for one column without changing its filter state.
+    pub(crate) fn column_filter_error(&self, column: Column) -> Option<&'static str> {
+        match column {
+            Column::Sequence => {
+                parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
+                    .is_none()
+                    .then_some(SEQUENCE_FILTER_ERROR)
+            }
+            Column::Time => parse_number_filter(&self.time_ms, |value| value.parse::<u64>().ok())
+                .is_none()
+                .then_some(TIME_FILTER_ERROR),
+            Column::Channel => parse_number_filter(&self.channel, parse_channel_number)
+                .is_none()
+                .then_some(CHANNEL_FILTER_ERROR),
+            Column::Id => parse_id_filter(&self.id)
+                .is_none()
+                .then_some(ID_FILTER_ERROR),
+            Column::Format => None,
+            Column::Data => parse_data(&self.data)
+                .is_none()
+                .then_some(DATA_FILTER_ERROR),
+            Column::Count => parse_number_filter(&self.count, |value| value.parse::<u64>().ok())
+                .is_none()
+                .then_some(COUNT_FILTER_ERROR),
+            Column::Cycle => parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
+                .is_none()
+                .then_some(CYCLE_FILTER_ERROR),
+        }
+    }
+
     pub(crate) fn parse_filters(&self) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
-                .ok_or("Enter a sequence number, range (10..20), list (1,2), or ! to exclude.")?,
+                .ok_or(SEQUENCE_FILTER_ERROR)?,
             time_ms: parse_number_filter(&self.time_ms, |value| value.parse::<u64>().ok())
-                .ok_or("Enter whole milliseconds, a range, a list, or ! to exclude.")?,
-            channel: parse_number_filter(&self.channel, |value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|channel| (1..=u64::from(u32::MAX) + 1).contains(channel))
-            })
-            .ok_or("Enter a channel number, range, list, or ! to exclude.")?,
+                .ok_or(TIME_FILTER_ERROR)?,
+            channel: parse_number_filter(&self.channel, parse_channel_number)
+                .ok_or(CHANNEL_FILTER_ERROR)?,
             id: parse_id_filter(&self.id).ok_or(ID_FILTER_ERROR)?,
             format: self.format,
             data: parse_data(&self.data).ok_or(DATA_FILTER_ERROR)?,
             count: parse_number_filter(&self.count, |value| value.parse::<u64>().ok())
-                .ok_or("Enter a message count, range, list, or ! to exclude.")?,
+                .ok_or(COUNT_FILTER_ERROR)?,
             cycle_ms: parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
-                .ok_or("Enter cycle milliseconds, a range, a list, or ! to exclude.")?,
+                .ok_or(CYCLE_FILTER_ERROR)?,
         })
     }
 }
@@ -854,6 +893,30 @@ mod tests {
         assert!(!controls.column_filter_active(Column::Format));
         controls.id = " ".into();
         assert!(!controls.column_filter_active(Column::Id));
+    }
+
+    #[test]
+    fn column_filter_error_matches_the_existing_parser_for_each_column() {
+        let mut controls = ModeControls::default();
+        for (column, invalid) in [
+            (Column::Sequence, "nope"),
+            (Column::Time, "nope"),
+            (Column::Channel, "0"),
+            (Column::Id, "123/"),
+            (Column::Data, "GG"),
+            (Column::Count, "nope"),
+            (Column::Cycle, "nope"),
+        ] {
+            *controls.column_filter_text_mut(column).unwrap() = invalid.into();
+            assert_eq!(
+                controls.column_filter_error(column),
+                controls.parse_filters().err(),
+                "{column:?} should expose the same error as the parser",
+            );
+            controls.clear_column_filter(column);
+            assert_eq!(controls.column_filter_error(column), None);
+        }
+        assert_eq!(controls.column_filter_error(Column::Format), None);
     }
 
     #[test]
