@@ -18,6 +18,8 @@ VERSION ""
 NS_ :
     NS_DESC_
     CM_
+    SIG_VALTYPE_
+    SIGTYPE_VALTYPE_
 BS_:
 BU_: ECU
 
@@ -250,4 +252,24 @@ fn unterminated_global_comment_reports_its_opening_line() {
     let error = parse("NS_ :\n    CM_\nCM_\t\"unterminated\nBO_ 292 Ghost: 8 ECU\n").unwrap_err();
     assert_eq!(error.line, 3);
     assert_eq!(error.kind, DbcImportErrorKind::UnterminatedComment);
+}
+
+#[test]
+fn namespace_symbols_are_not_value_type_declarations() {
+    let text = concat!(
+        "NS_ :\n",
+        "    SIG_VALTYPE_\n",
+        "    SIGTYPE_VALTYPE_\n",
+        "BS_:\n",
+        "BU_: ECU\n",
+        "BO_ 291 M: 1 ECU\n",
+        " SG_ X : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
+        "SIG_VALTYPE_ 291 X : 0;\n"
+    );
+    assert_eq!(parse(text).unwrap().len(), 1);
+
+    let malformed = "NS_ :\n    SIG_VALTYPE_\nBS_:\nSIG_VALTYPE_\n";
+    let error = parse(malformed).unwrap_err();
+    assert_eq!(error.line, 4);
+    assert_eq!(error.kind, DbcImportErrorKind::InvalidSignal);
 }

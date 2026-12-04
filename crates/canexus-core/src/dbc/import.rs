@@ -101,6 +101,7 @@ pub fn parse_dbc_source(
     let mut positions = HashMap::new();
     let mut value_types = Vec::new();
     let mut comment_state = None;
+    let mut in_namespace_symbols = false;
 
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = line_index + 1;
@@ -114,6 +115,22 @@ pub fn parse_dbc_source(
         }
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
+        }
+        // NS_ lists bare directive names, not actual declarations.
+        if trimmed
+            .strip_prefix("NS_")
+            .is_some_and(|suffix| suffix.trim() == ":")
+        {
+            in_namespace_symbols = true;
+            continue;
+        }
+        if in_namespace_symbols {
+            if trimmed == "SIG_VALTYPE_" {
+                continue;
+            }
+            if trimmed.contains(':') || trimmed.split_whitespace().nth(1).is_some() {
+                in_namespace_symbols = false;
+            }
         }
         if is_comment_declaration(trimmed) {
             let mut state = CommentState::default();

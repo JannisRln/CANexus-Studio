@@ -14,3 +14,10 @@ with tab or repeated-space separators without treating the bare `CM_` namespace
 symbol as a declaration. Two regression tests cover fabricated message/signal
 lines and an unterminated global comment. The PR now targets `main` after #102;
 require fresh exact-head Windows/Linux checks before integration.
+
+Integration re-review: a bare `SIG_VALTYPE_` in the `NS_` symbol list is not
+an actual value-type declaration. The parser now distinguishes this header
+context from malformed declarations outside it. The virtual capture fixture
+includes the namespace symbol; a new regression covers the real integer
+value-type declaration and rejects the bare directive after `BS_`. Fresh CI
+is required; no new local test execution is claimed.
