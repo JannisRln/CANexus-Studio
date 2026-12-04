@@ -596,12 +596,8 @@ function Send-TargetRightClick {
         throw "The pointer target at ($x, $y) belongs to PID $pointerProcessId instead of CANexus Studio PID $($Process.Id)."
     }
     # Give the GUI thread a frame to observe pointer entry before the button
-    # events; validate both foreground and hit owner again before injecting.
+    # events; validate both foreground and hit owner after diagnostics and before injecting.
     Start-Sleep -Milliseconds 100
-    [void] (Assert-ClipboardWindowForeground -Process $Process)
-    if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
-        throw 'The target window changed while the pointer was settling; no right-click was sent.'
-    }
     $pointHit = '<UIA hit-test unavailable>'
     try {
         $point = [System.Windows.Point]::new([double] $x, [double] $y)
@@ -621,6 +617,10 @@ function Send-TargetRightClick {
     Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); center=({7},{8}); UIA point hit={9}" -f `
         $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
         $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
+        throw 'The target window changed while the pointer was settling; no right-click was sent.'
+    }
     if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
@@ -652,7 +652,8 @@ function Find-FirstChronologicalIdCell {
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -ne $window -and $window.Current.ProcessId -eq $Process.Id) {
-            $sequenceHeader = Find-WindowElement -Window $window -Name 'Sequence ↑' `
+            $sequenceHeaderName = 'Sequence ' + [char] 0x2191
+            $sequenceHeader = Find-WindowElement -Window $window -Name $sequenceHeaderName `
                 -ControlType ([System.Windows.Automation.ControlType]::Button)
             if ($null -eq $sequenceHeader) {
                 Start-Sleep -Milliseconds 100
@@ -1215,7 +1216,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
     # chronological row is deterministic: Follow stays Off, the scroll viewport
     # remains at the top, and sequence 0 is CAN ID 123 with bytes 12 34.
     # This phase launches with a private empty LOCALAPPDATA root, so startup
-    # defaults are deterministic without invoking presentation controls.
+    # defaults are deterministic; Follow is explicitly disabled above.
 
     $start = Wait-ForApplicationElement -Process $Process -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
