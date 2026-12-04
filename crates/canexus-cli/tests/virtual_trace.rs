@@ -152,7 +152,10 @@ fn invalid_filter_options_fail_before_capture() {
         (&["--channel", "4294967296"], "invalid channel"),
         (&["--format", "can"], "invalid format"),
         (&["--direction", "both"], "invalid direction"),
-        (&["--format", "fd", "--format", "classic"], "duplicate option"),
+        (
+            &["--format", "fd", "--format", "classic"],
+            "duplicate option",
+        ),
         (&["--unknown"], "unexpected argument"),
     ];
     for &(options, diagnostic) in cases {
