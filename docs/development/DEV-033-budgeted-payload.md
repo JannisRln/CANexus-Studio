@@ -2,7 +2,8 @@
 
 Status: In Progress, isolated prerequisite only. Base: `33c078c10926b0872ea9f04aec79029b8efbb72f`.
 Branch: `feat/DEV-033-budgeted-payload`. Ownership: `ingest.rs` export,
-new `ingest/payload.rs` and this evidence document. No changes to session,
+new `ingest/payload.rs`, `crates/canexus-core/tests/variable_payload_history.rs`
+and this evidence document. No changes to session,
 CAN frame, public SDK, Trace history, GUI, requirements or central backlog.
 
 ## Contract
@@ -21,6 +22,7 @@ No extra dependency or CAN hot-path change is introduced.
 | Exact payload, zero length, budget denial and drop release | Unit tests authored; CI pending |
 | Two subscribers retain the same variable-length backing after producer shutdown | Unit test authored; CI pending |
 | Failed batch admission releases the moved payload reservation | Unit test authored; CI pending |
+| Generic Trace pages and eviction preserve payload and charge while a separate consumer pins storage | Integration test authored; CI pending |
 
 Managed bytes exclude allocator overhead. Allocation failure and unexpected
 allocator-provided excess capacity are rejected; transient allocator behavior
