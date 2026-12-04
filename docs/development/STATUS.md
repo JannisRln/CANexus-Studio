@@ -10,6 +10,11 @@
 
 The `992c862` checkpoint below is a historical record; the current main integration is documented in the update above. Earlier checkpoints `c651157`, `cfb3e8f`, `1834bda`, `55519e8`, `92158b5`, `c00e11f` and `635dfb3` remain tied to their exact CI runs or artifact reviews below. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
+## DEV-034 basic sample statistics (2026-12-04)
+
+- In Progress; owner: independent Core implementation session; branch `feat/plot-basic-sample-statistics`, base `82d9b82`.
+- Scope: isolated numeric foundation for accepted REQ-PLOT-005, with DEV-002 satisfied. Own `crates/canexus-core/src/statistics.rs` and its module declaration only; no GUI, capture, shared measurement schema or protocol changes. DEV-032 integration and REQ-PLOT-007 quality/gap policies remain open. No tests run yet.
+
 ## DEV-025 Trace filter and cell-action completion (2026-12-03)
 
 - PR #77 passed all six checks and merged as `4023eca`; post-merge workspace [47142229028](https://github.com/JannisRln/CANexus-Studio/actions/runs/47142229028) and desktop [47142229401](https://github.com/JannisRln/CANexus-Studio/actions/runs/47142229401) are pending. Slint is no longer an active workspace member. PR #78 was retargeted to main; its initial head `50979ce` passed desktop [47134859463](https://github.com/JannisRln/CANexus-Studio/actions/runs/47134859463) on Windows/Linux.
