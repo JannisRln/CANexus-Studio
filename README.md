@@ -24,6 +24,14 @@ cargo run -p canexus-cli -- virtual-trace
 
 The command captures the bundled Classic CAN and CAN FD fixture in RAM and prints tab-separated frames followed by capture, delivery and retention counts. The fixture runs without a display or a physical adapter. Run `canexus-cli --help` for command usage.
 
+## Headless virtual signal decoding
+
+```sh
+cargo run --locked -p canexus-cli -- virtual-signals crates/canexus-cli/tests/fixtures/virtual_signals.dbc 0
+```
+
+The command imports up to 1 MiB of UTF-8 DBC definitions and decodes matching plain integer signals from the bundled virtual fixture on the requested channel. The TSV output includes the capture event identity, CAN ID, message and signal names, exact raw integer, scaled physical value and unit.
+
 ## Product direction
 
 A standalone Windows/Linux desktop application combining CAN/CAN FD monitoring, analysis, diagnostics, calibration, and automation. The target combines a headless Rust Core, egui desktop UI and Craft components behind a workspace adapter, with typed extension contracts. The [GUI migration ADR](docs/requirements/26-adr-012-egui-craft-ui.md) records the direction and the historical prototype baseline in Git history.

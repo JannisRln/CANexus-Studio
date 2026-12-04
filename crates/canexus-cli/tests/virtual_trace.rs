@@ -62,7 +62,14 @@ fn virtual_signals_reports_read_and_import_errors_before_capture() {
     std::fs::write(&path, "BO_ invalid\n").unwrap();
     let path_text = path.to_str().unwrap();
     let invalid = cli(&["virtual-signals", path_text, "0"]);
+    std::fs::write(&path, [0xff]).unwrap();
+    let invalid_utf8 = cli(&["virtual-signals", path_text, "0"]);
     let _ = std::fs::remove_file(path);
+    assert!(!invalid_utf8.status.success());
+    assert!(invalid_utf8.stdout.is_empty());
+    assert!(String::from_utf8(invalid_utf8.stderr)
+        .unwrap()
+        .contains("input is not valid UTF-8"));
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8(invalid.stderr)

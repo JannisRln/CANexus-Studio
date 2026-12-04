@@ -337,7 +337,7 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
         .page_with(
             PageRequest {
                 cursor: None,
-                limit: 4,
+                limit: history.stats().retained_events,
             },
             |_| true,
         )
@@ -392,6 +392,13 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
 }
 
 fn read_dbc(path: &str) -> Result<String, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read DBC file `{path}`: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read DBC file `{path}`: expected a regular file"
+        ));
+    }
     let file =
         File::open(path).map_err(|error| format!("cannot read DBC file `{path}`: {error}"))?;
     let mut bytes = Vec::new();
