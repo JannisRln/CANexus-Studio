@@ -294,7 +294,7 @@ fn foreign_and_rejected_events_do_not_change_state() {
 fn all_127_nodes_fit_and_monitor_instances_are_isolated() {
     let mut first = monitor();
     let mut second = NetworkMonitor::new(SourceId::new(1), ChannelId::new(3));
-    for raw in 1..=127 {
+    for raw in 1_u8..=127 {
         let mut observation = event(u64::from(raw), 0x700 + u16::from(raw), &[5]);
         first.observe(&observation, ms(u64::from(raw))).unwrap();
         assert_eq!(second.observe(&observation, ms(u64::from(raw))), Ok(None));
@@ -372,6 +372,8 @@ fn virtual_capture_fans_out_to_monitor_and_unmodified_raw_consumer() {
         let decoded = monitor_sub.recv_timeout(Duration::from_secs(3)).unwrap();
         let raw = raw_sub.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(decoded.batch.shares_storage_with(&raw.batch));
+        assert_eq!(decoded.batch.events().len(), 4);
+        assert_eq!(raw.batch.events().len(), 4);
         for (index, observation) in decoded.batch.events().iter().enumerate() {
             let expected = frames[block * 4 + index];
             assert_eq!(observation.value, expected);
@@ -402,4 +404,54 @@ fn virtual_capture_fans_out_to_monitor_and_unmodified_raw_consumer() {
     assert!(!stopped.incomplete_delivery);
     assert_eq!(stopped.sources[0].ingest.accepted_events, 8);
     assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn loss_invalidates_presence_until_each_node_reports_again() {
+    let mut monitor = monitor();
+    monitor.observe(&event(1, 0x701, &[5]), ms(1)).unwrap();
+    monitor.observe(&event(2, 0x702, &[5]), ms(2)).unwrap();
+    monitor.note_loss_through(5);
+    for id in [1, 2] {
+        assert_eq!(
+            monitor.presence(node(id), ms(2), ms(10)),
+            Ok(Presence::Uncertain)
+        );
+    }
+    assert_eq!(
+        monitor.presence(node(3), ms(2), ms(10)),
+        Ok(Presence::Unknown)
+    );
+
+    // A delayed pre-gap observation cannot restore freshness.
+    monitor.observe(&event(3, 0x701, &[4]), ms(3)).unwrap();
+    assert_eq!(
+        monitor.presence(node(1), ms(3), ms(10)),
+        Ok(Presence::Uncertain)
+    );
+    monitor.observe(&event(6, 0x701, &[5]), ms(6)).unwrap();
+    // A late notification for an earlier loss does not invalidate this report.
+    monitor.note_loss_through(4);
+    assert_eq!(
+        monitor.presence(node(1), ms(6), ms(10)),
+        Ok(Presence::Fresh { age: ms(0) })
+    );
+    assert_eq!(
+        monitor.presence(node(2), ms(6), ms(10)),
+        Ok(Presence::Uncertain)
+    );
+    monitor.note_loss_through(7);
+    assert_eq!(
+        monitor.presence(node(1), ms(6), ms(10)),
+        Ok(Presence::Uncertain)
+    );
+    monitor.observe(&event(8, 0x702, &[0]), ms(8)).unwrap();
+    assert_eq!(
+        monitor.presence(node(2), ms(8), ms(10)),
+        Ok(Presence::Fresh { age: ms(0) })
+    );
+    assert_eq!(
+        monitor.presence(node(1), ms(8), ms(10)),
+        Ok(Presence::Uncertain)
+    );
 }

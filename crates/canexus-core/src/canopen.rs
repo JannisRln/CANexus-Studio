@@ -19,10 +19,9 @@ impl NodeId {
     /// Validates a node identifier; zero is reserved for broadcast commands.
     #[must_use]
     pub const fn new(raw: u8) -> Option<Self> {
-        if raw >= 1 && raw <= 127 {
-            Some(Self(raw))
-        } else {
-            None
+        match raw {
+            1..=127 => Some(Self(raw)),
+            _ => None,
         }
     }
 
@@ -235,6 +234,8 @@ pub enum ObserveError {
 pub enum Presence {
     /// No heartbeat or boot-up has been observed.
     Unknown,
+    /// A reported observation gap may hide a newer heartbeat.
+    Uncertain,
     /// The latest error-control report is younger than the timeout.
     Fresh {
         /// Elapsed observation time since the report.
@@ -268,6 +269,7 @@ pub struct NetworkMonitor {
     commands: [Option<Evidence<NmtCommand>>; 127],
     broadcast: Option<Evidence<NmtCommand>>,
     latest: Option<(u64, Duration)>,
+    loss_through: Option<u64>,
 }
 
 impl NetworkMonitor {
@@ -281,6 +283,7 @@ impl NetworkMonitor {
             commands: [None; 127],
             broadcast: None,
             latest: None,
+            loss_through: None,
         }
     }
 
@@ -339,10 +342,11 @@ impl NetworkMonitor {
 
     /// Lists discovered nodes in ascending identifier order, without allocation.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &NodeSnapshot)> {
-        self.nodes.iter().enumerate().filter_map(|(index, state)| {
-            (state.heartbeat.is_some() || state.emergency.is_some())
-                .then_some((NodeId((index + 1) as u8), state))
-        })
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| state.heartbeat.is_some() || state.emergency.is_some())
+            .map(|(index, state)| (NodeId((index + 1) as u8), state))
     }
 
     /// Returns the newest request applicable to a node, whether discovered or
@@ -355,6 +359,16 @@ impl NetworkMonitor {
             (_, Some(all)) => Some(all),
             (direct, None) => direct,
         }
+    }
+
+    /// Records a known source-local observation gap through an inclusive sequence.
+    ///
+    /// The caller reports losses for this monitor's source and session. A later
+    /// heartbeat strictly beyond the gap restores presence evidence for its node.
+    /// Older notifications do not erase newer evidence; command and emergency
+    /// reports remain available as historical observations.
+    pub fn note_loss_through(&mut self, sequence: u64) {
+        self.loss_through = Some(self.loss_through.map_or(sequence, |old| old.max(sequence)));
     }
 
     /// Evaluates presence without mutating state. Timeout starts at the latest
@@ -376,6 +390,12 @@ impl NetworkMonitor {
         let Some(report) = self.nodes[node.index()].heartbeat else {
             return Ok(Presence::Unknown);
         };
+        if self
+            .loss_through
+            .is_some_and(|sequence| report.event.sequence <= sequence)
+        {
+            return Ok(Presence::Uncertain);
+        }
         let age = now
             .checked_sub(report.observed_at)
             .ok_or(PresenceError::TimeRegression)?;
