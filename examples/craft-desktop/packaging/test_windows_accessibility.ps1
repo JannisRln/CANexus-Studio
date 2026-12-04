@@ -190,12 +190,13 @@ function Disable-TraceFollow {
         throw 'The chronological Follow control does not expose a UI Automation Toggle pattern.'
     }
     $pattern = [System.Windows.Automation.TogglePattern] $pattern
-    if ($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
-        throw 'The fresh clipboard profile expected chronological Follow to start enabled.'
+    if ($pattern.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+        $pattern.Toggle()
+    }
+    elseif ($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off) {
+        throw 'The chronological Follow control has an unsupported UI Automation toggle state.'
     }
 
-    [void] (Assert-ClipboardWindowForeground -Process $Process)
-    $pattern.Toggle()
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
@@ -206,8 +207,7 @@ function Disable-TraceFollow {
                 $pattern = $null
                 if ($follow.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern) -and
                     ([System.Windows.Automation.TogglePattern] $pattern).Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
-                    [void] (Assert-ClipboardWindowForeground -Process $Process)
-                    Write-Host 'Windows clipboard proof: verified chronological Follow is Off before capture.'
+                    Write-Host 'Windows UIA: verified chronological Follow is Off before capture.'
                     return
                 }
             }
@@ -877,9 +877,7 @@ function Wait-ForAcceptedEvents {
     param(
         [System.Diagnostics.Process] $Process,
         [int] $MinimumAccepted,
-        [int] $TimeoutSeconds,
-        [ValidateRange(1, 1000)]
-        [int] $PollMilliseconds = 100
+        [int] $TimeoutSeconds
     )
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -901,7 +899,7 @@ function Wait-ForAcceptedEvents {
                 }
             }
         }
-        Start-Sleep -Milliseconds $PollMilliseconds
+        Start-Sleep -Milliseconds 100
     }
     throw "Capture did not reach $MinimumAccepted accepted events within $TimeoutSeconds seconds (last UIA value: $lastAccepted)."
 }
@@ -1201,6 +1199,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
     [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
     $window = Get-ApplicationWindow -Process $Process
     $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button)
@@ -1210,7 +1209,9 @@ function Invoke-TraceClipboardOnlyAcceptance {
             -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     }
 
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
     Disable-TraceFollow -Process $Process -TimeoutSeconds $TimeoutSeconds
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
 
     # Keep one Trace and its default visible columns so the expected first
     # chronological row is deterministic: Follow stays Off, the scroll viewport
@@ -1356,23 +1357,34 @@ public static class CanexusKeyboardNative {
     $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
 
+    $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $hideComparison) {
+        Invoke-WindowElement -Element $hideComparison -Name 'Hide Comparison Trace'
+    }
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $application) `
+        -Name 'Show Comparison Trace' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Windows UIA: verified Comparison Trace is hidden before capture.'
+    Disable-TraceFollow -Process $application -TimeoutSeconds $TimeoutSeconds
+    $window = Get-ApplicationWindow -Process $application
+
     $start = Wait-ForWindowElement -Window $window -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $start -Name 'Start'
     [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
 
-    $accepted = Wait-ForAcceptedEvents -Process $application -MinimumAccepted 3 `
-        -TimeoutSeconds $TimeoutSeconds -PollMilliseconds 10
-    Write-Host ("Windows UI Automation: observed {0} accepted events; freezing the view before FD row selection." -f $accepted)
+    $accepted = Wait-ForAcceptedEvents -Process $application -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Write-Host ("Windows UI Automation: observed {0} accepted events; freezing the top-pinned view before FD row selection." -f $accepted)
     $freeze = Wait-ForApplicationElement -Process $application -Name 'Freeze view' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $freeze -Name 'Freeze view'
     [void] (Wait-ForApplicationElement -Process $application -Name 'View frozen' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
 
-    # Reacquire from the frozen, current window and require a selectable row
-    # control. Both Trace panes render sequence 1 from the same snapshot.
+    # Reacquire from the frozen, current window and require the primary Trace's
+    # selectable row control; Comparison Trace was hidden before capture.
     $window = Get-ApplicationWindow -Process $application
     $fdRow = Wait-ForWindowElement -Window $window -Name '1' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
