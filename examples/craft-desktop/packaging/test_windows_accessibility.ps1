@@ -38,6 +38,7 @@ if ($ClipboardOnly -and ($KeyboardOnly -or $CommandPaletteOnly)) {
 }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
 $application = $null
 $clipboardStateDirectory = $null
@@ -171,6 +172,49 @@ function Wait-ForApplicationElement {
         Start-Sleep -Milliseconds 100
     }
     throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in CANexus Studio."
+}
+
+function Disable-TraceFollow {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $follow = Wait-ForApplicationElement -Process $Process -Name 'Follow' `
+        -ControlType ([System.Windows.Automation.ControlType]::CheckBox) -TimeoutSeconds $TimeoutSeconds
+    if ($follow.Current.ProcessId -ne $Process.Id -or -not $follow.Current.IsEnabled) {
+        throw "The chronological Follow control is disabled or not owned by CANexus Studio PID $($Process.Id)."
+    }
+    $pattern = $null
+    if (-not $follow.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern)) {
+        throw 'The chronological Follow control does not expose a UI Automation Toggle pattern.'
+    }
+    $pattern = [System.Windows.Automation.TogglePattern] $pattern
+    if ($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+        throw 'The fresh clipboard profile expected chronological Follow to start enabled.'
+    }
+
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    $pattern.Toggle()
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            $follow = Find-WindowElement -Window $window -Name 'Follow' `
+                -ControlType ([System.Windows.Automation.ControlType]::CheckBox)
+            if ($null -ne $follow -and $follow.Current.ProcessId -eq $Process.Id) {
+                $pattern = $null
+                if ($follow.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern) -and
+                    ([System.Windows.Automation.TogglePattern] $pattern).Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
+                    [void] (Assert-ClipboardWindowForeground -Process $Process)
+                    Write-Host 'Windows clipboard proof: verified chronological Follow is Off before capture.'
+                    return
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Chronological Follow did not become Off within $TimeoutSeconds seconds."
 }
 
 function Wait-ForShowcaseControls {
@@ -558,6 +602,25 @@ function Send-TargetRightClick {
     if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
         throw 'The target window changed while the pointer was settling; no right-click was sent.'
     }
+    $pointHit = '<UIA hit-test unavailable>'
+    try {
+        $point = [System.Windows.Point]::new([double] $x, [double] $y)
+        $hitElement = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+        if ($null -ne $hitElement) {
+            $hit = $hitElement.Current
+            $hitBounds = $hit.BoundingRectangle
+            $pointHit = "{0} '{1}' PID {2} offscreen={3} bounds=({4:N0},{5:N0},{6:N0},{7:N0})" -f `
+                $hit.ControlType.ProgrammaticName, $hit.Name, $hit.ProcessId, $hit.IsOffscreen, `
+                $hitBounds.X, $hitBounds.Y, $hitBounds.Width, $hitBounds.Height
+        }
+    }
+    catch {
+        $pointHit = "<UIA hit-test failed: $($_.Exception.Message)>"
+    }
+    $targetBounds = $current.BoundingRectangle
+    Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); center=({7},{8}); UIA point hit={9}" -f `
+        $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
+        $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
     if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
@@ -589,6 +652,13 @@ function Find-FirstChronologicalIdCell {
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -ne $window -and $window.Current.ProcessId -eq $Process.Id) {
+            $sequenceHeader = Find-WindowElement -Window $window -Name 'Sequence ↑' `
+                -ControlType ([System.Windows.Automation.ControlType]::Button)
+            if ($null -eq $sequenceHeader) {
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+            $headerBottom = $sequenceHeader.Current.BoundingRectangle.Bottom
             $cells = @(
                 foreach ($element in (Get-RawWindowDescendants -Window $window)) {
                     try {
@@ -597,7 +667,8 @@ function Find-FirstChronologicalIdCell {
                         if ($current.ProcessId -eq $Process.Id -and
                             $current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
                             $current.Name -ceq '123' -and -not $current.IsOffscreen -and
-                            $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+                            $bounds.Width -gt 0 -and $bounds.Height -gt 0 -and
+                            $bounds.Y -ge $headerBottom) {
                             [pscustomobject]@{ Element = $element; Top = $bounds.Y; Left = $bounds.X }
                         }
                     }
@@ -618,6 +689,7 @@ function Wait-ForClipboardTextChange {
     param(
         [uint32] $PreviousSequence,
         [string] $ExpectedText,
+        [string] $Phase,
         [int] $TimeoutSeconds
     )
 
@@ -639,7 +711,7 @@ function Wait-ForClipboardTextChange {
         Start-Sleep -Milliseconds 100
     }
     $detail = if ($null -eq $lastReadError) { '' } else { " Last clipboard read error: $lastReadError" }
-    throw "The system clipboard did not change to the expected text within $TimeoutSeconds seconds (sequence changed: $sequenceChanged).$detail"
+    throw "The system clipboard did not change to the expected text during '$Phase' within $TimeoutSeconds seconds (sequence changed: $sequenceChanged).$detail"
 }
 
 function Get-AccessibleElementName {
@@ -1137,8 +1209,11 @@ function Invoke-TraceClipboardOnlyAcceptance {
             -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     }
 
+    Disable-TraceFollow -Process $Process -TimeoutSeconds $TimeoutSeconds
+
     # Keep one Trace and its default visible columns so the expected first
-    # chronological row is deterministic: sequence 0, CAN ID 123, bytes 12 34.
+    # chronological row is deterministic: Follow stays Off, the scroll viewport
+    # remains at the top, and sequence 0 is CAN ID 123 with bytes 12 34.
     # This phase launches with a private empty LOCALAPPDATA root, so startup
     # defaults are deterministic without invoking presentation controls.
 
@@ -1167,7 +1242,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -Absent -TimeoutSeconds $TimeoutSeconds)
-    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' `
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' -Phase 'first cell copy' `
         -TimeoutSeconds $TimeoutSeconds
 
     # Reacquire the live cell after the first popup, then verify the exact
@@ -1185,7 +1260,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -Absent -TimeoutSeconds $TimeoutSeconds)
     $expectedRow = "0`t0`tCAN 1`t123`tClassic`t12 34"
-    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow `
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow -Phase 'displayed row copy' `
         -TimeoutSeconds $TimeoutSeconds
 }
 
