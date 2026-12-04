@@ -786,4 +786,28 @@ mod tests {
         fs::write(&path, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
         assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn preserves_corrupt_and_future_layout_bytes_until_clean_layout_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+
+        for input in [
+            br#"{"version":1,"root":{"kind":"tabs","panels":["trace"],"active":"inspector"}}"#
+                .as_slice(),
+            br#"{"version":2,"root":null}"#.as_slice(),
+        ] {
+            fs::write(&path, input).unwrap();
+            let original = fs::read(&path).unwrap();
+
+            assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&path).unwrap(), original);
+
+            // The existing Save Layout path can recover the same destination
+            // with a valid, current-version workspace after a failed restore.
+            save_layout(&path, &default_layout()).unwrap();
+            let recovered = load(&path).unwrap().unwrap();
+            assert_eq!(recovered.layout, default_layout());
+        }
+    }
 }
