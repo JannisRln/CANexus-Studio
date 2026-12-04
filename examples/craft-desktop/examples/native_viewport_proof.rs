@@ -77,10 +77,8 @@ impl eframe::App for App {
         ui.heading("CANexus native viewport proof");
         ui.label("Standalone probe; not production docking or saved-layout behavior.");
 
-        if self.lifecycle.floating {
-            if self.close_requested.swap(false, Ordering::AcqRel) {
-                self.lifecycle.apply(LifecycleAction::ViewportClosed);
-            }
+        if self.lifecycle.floating && self.close_requested.swap(false, Ordering::AcqRel) {
+            self.lifecycle.apply(LifecycleAction::ViewportClosed);
         }
 
         if self.lifecycle.floating {
