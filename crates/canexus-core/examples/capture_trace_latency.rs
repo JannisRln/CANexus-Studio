@@ -338,6 +338,8 @@ fn run(config: Config) -> Result<(), String> {
         if let Some(error) = reader_error {
             return Err(error);
         }
+        #[cfg(feature = "publication-benchmark")]
+        report_publication_latency(&session, accepted)?;
         report(
             config,
             requested,
@@ -354,6 +356,31 @@ fn run(config: Config) -> Result<(), String> {
             budget_bytes,
         )
     })
+}
+
+#[cfg(feature = "publication-benchmark")]
+fn report_publication_latency(session: &CaptureSession, accepted: u64) -> Result<(), String> {
+    let metric = session.publication_latency();
+    println!("publication_latency_boundary=submit_entry_to_session_batch_fanout_complete");
+    println!("publication_latency_samples={}", metric.samples());
+    println!("publication_latency_bucket_width_us=100");
+    println!("publication_latency_overflow_threshold_us=10000");
+    println!("publication_latency_overflows={}", metric.overflows());
+    for percentile in [50, 95, 99] {
+        match metric.percentile_bounds_us(percentile) {
+            Some((_, Some(upper))) => {
+                println!("publication_latency_p{percentile}_upper_bound_us={upper}")
+            }
+            Some((lower, None)) => {
+                println!("publication_latency_p{percentile}_at_least_us={lower}")
+            }
+            None => println!("publication_latency_p{percentile}_upper_bound_us=unavailable"),
+        }
+    }
+    if metric.samples() != accepted {
+        return Err("Publication latency sample count did not match accepted events".into());
+    }
+    Ok(())
 }
 
 fn receive_source(
