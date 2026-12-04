@@ -264,8 +264,7 @@ fn bounds_match_signed_euclidean_reference_for_small_rational_rates() {
                     let scaled =
                         (i128::from(tick) - i128::from(c.anchor_tick)) * i128::from(numerator);
                     let divisor = i128::from(denominator);
-                    let lower =
-                        c.anchor_ns + scaled.div_euclid(divisor) - i128::from(uncertainty);
+                    let lower = c.anchor_ns + scaled.div_euclid(divisor) - i128::from(uncertainty);
                     let upper =
                         c.anchor_ns - (-scaled).div_euclid(divisor) + i128::from(uncertainty);
                     let raw = timestamp(tick, &c, TimestampOrigin::Synthetic);
