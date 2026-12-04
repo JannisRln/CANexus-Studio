@@ -979,7 +979,7 @@ function Invoke-KeyboardOnlyAcceptance {
 
     # Verify the keyboard context-menu route on the CAN ID header, then restore
     # the usual first-widget focus before continuing the mask/Inspector proof.
-    [void] (Focus-TargetByTab -Process $Process -Name 'Trace column ID' `
+    [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $canIdNavigationTimeout)
     Send-TargetKey -Process $Process -Keys '+{F10}'
@@ -988,7 +988,7 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys '{ESC}'
     [void] (Wait-ForFocusedNamedElement -Process $Process `
-        -ExpectedValue 'Trace column ID' `
+        -ExpectedValue 'CAN ID' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
