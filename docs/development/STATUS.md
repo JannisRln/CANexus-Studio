@@ -13,7 +13,7 @@ The `992c862` checkpoint below is a historical record; the current main integrat
 ## DEV-034 basic sample statistics (2026-12-04)
 
 - In Progress; owner: independent Core implementation session; branch `feat/plot-basic-sample-statistics`, base `82d9b82`.
-- Scope: isolated numeric foundation for accepted REQ-PLOT-005, with DEV-002 satisfied. Own `crates/canexus-core/src/statistics.rs` and its module declaration only; no GUI, capture, shared measurement schema or protocol changes. DEV-032 integration and REQ-PLOT-007 quality/gap policies remain open. No tests run yet.
+- Scope: isolated numeric foundation for accepted REQ-PLOT-005, with DEV-002 satisfied. Own `crates/canexus-core/src/statistics.rs` and its module declaration only; no GUI, capture, shared measurement schema or protocol changes. DEV-032 integration and REQ-PLOT-007 quality/gap policies remain open. Implementation on the task branch adds a two-pass, allocation-free numeric reducer and five unit tests (known vector, order, invalid inputs, zero/subnormal values, extreme finite values, cancellation). Local Rust toolchain and git network access are unavailable. Rustfmt, Clippy, build and test results require exact-head CI; nothing is marked Done. Difference is last minus first in selection order, with overflow reported separately; the finite-sample-only prototype does not decide the product's gap/quality policy.
 
 ## DEV-025 Trace filter and cell-action completion (2026-12-03)
 
