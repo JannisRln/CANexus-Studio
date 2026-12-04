@@ -70,6 +70,12 @@ pub(super) struct BatchLease {
     bytes: usize,
 }
 
+impl BatchLease {
+    pub(super) fn belongs_to(&self, budget: &BatchBudget) -> bool {
+        Arc::ptr_eq(&self.budget.0, &budget.0)
+    }
+}
+
 impl Drop for BatchLease {
     fn drop(&mut self) {
         self.budget.0.live.fetch_sub(self.bytes, Relaxed);

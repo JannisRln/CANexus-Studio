@@ -21,3 +21,5 @@ context from malformed declarations outside it. The virtual capture fixture
 includes the namespace symbol; a new regression covers the real integer
 value-type declaration and rejects the bare directive after `BS_`. Fresh CI
 is required; no new local test execution is claimed.
+
+Integration checkpoint (2026-12-04): [#105](https://github.com/JannisRln/CANexus-Studio/pull/105) merged as [`3a7540c`](https://github.com/JannisRln/CANexus-Studio/commit/3a7540c57e3c2239ca6eb9d26e6ba4df16601fa1) after [exact-head workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47306942545) passed on Windows and Linux. The merge tree matches the tested head `9b90e64`; exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47307754162) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47307754156) also passed. The comment-parser review thread is resolved. No full DEV-011 acceptance or additional local test execution is claimed.
