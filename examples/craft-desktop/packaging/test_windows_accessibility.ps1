@@ -1085,6 +1085,24 @@ function Invoke-KeyboardOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
     $canIdNavigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+
+    # Verify the keyboard context-menu route on the first sortable header, then
+    # restore the usual first-widget focus before the mask/Inspector proof.
+    $sequenceHeaderName = 'Sequence ' + [char] 0x2191
+    [void] (Focus-TargetByTab -Process $Process -Name $sequenceHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $canIdNavigationTimeout)
+    Send-TargetKey -Process $Process -Keys '+{F10}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process `
+        -ExpectedValue 'Column filter expression' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ESC}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process `
+        -ExpectedValue $sequenceHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+
     [void] (Focus-TargetByTab -Process $Process -Name 'CAN ID' `
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $canIdNavigationTimeout)
     Send-TargetKey -Process $Process -Keys '^a'
