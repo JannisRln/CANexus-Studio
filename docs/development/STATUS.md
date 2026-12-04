@@ -2,13 +2,21 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main`:** [`387bbc5`](https://github.com/JannisRln/CANexus-Studio/commit/387bbc54d0e39f591a56df2c809bcdbaf8d5b537) includes the Trace keyboard filter menu (#81), sample statistics (#84), DBC priority (#86) and clock correlation (#87). The then-current Windows clipboard and command-palette fixtures are present. GitHub lists #85 as merged into the keyboard-filter feature branch at `217113d` after #81 merged into main. The filter-help changes need separate integration.
-**Latest verified `main`:** [`081cd59`](https://github.com/JannisRln/CANexus-Studio/commit/081cd595fb586f173bffc603150f3351697a3421) passed Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47279323928) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47279323916). On `387bbc5`, the locked Core and CLI all-target test suites passed locally with Rust 1.100.0. Exact-main [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47280457647) passed on Windows and Linux. [Desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47280457687) was in progress when checked.
+**Integrated `main`:** [`33c078c`](https://github.com/JannisRln/CANexus-Studio/commit/33c078c10926b0872ea9f04aec79029b8efbb72f) restores per-column Trace filter help and inline validation via [#90](https://github.com/JannisRln/CANexus-Studio/pull/90). The branch includes the changes from #85 that landed after #81 had already merged.
+**Verified baselines:** [`a22fa79`](https://github.com/JannisRln/CANexus-Studio/commit/a22fa790567eaaf80944d3aab187a8317df33534) passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281515320) on both platforms. [`387bbc5`](https://github.com/JannisRln/CANexus-Studio/commit/387bbc54d0e39f591a56df2c809bcdbaf8d5b537) also passed the [desktop workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/47280457687) on both platforms.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-04
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
+
+## DEV-025 Trace filter help and validation
+
+| Requirements | Implementation | Verification and scope |
+|---|---|---|
+| REQ-TRACE-008/010/011 | `column_filter_menu` displays syntax examples and per-column errors from the existing Trace parsers. | The parser regression test covers seven text-filter columns. [PR workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281160344) passed on Windows and Linux. The X11 fixture exercises guidance, invalid and valid CAN ID masks, and focus restoration. [PR desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47281160162) passed its Linux job. Coverage remains partial. |
+
+Exact merge verification: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121412) and [desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47282121262).
 
 ## Integrated Core foundations (2026-12-04)
 
