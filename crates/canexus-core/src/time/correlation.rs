@@ -99,24 +99,23 @@ impl ClockCorrelation {
             return Err(CorrelationError::OutsideValidity);
         }
 
-        // Two u64 factors fit in u128. Division precedes conversion to i128.
+        // Two u64 factors fit in u128. Keep the full unsigned delta so
+        // that a signed anchor can offset even a delta larger than i128::MAX.
         let magnitude =
             u128::from(timestamp.ticks.abs_diff(c.anchor_tick)) * u128::from(c.rate.numerator_ns());
         let denominator = u128::from(c.rate.denominator());
-        let floor =
-            i128::try_from(magnitude / denominator).map_err(|_| CorrelationError::Overflow)?;
-        let ceil = i128::try_from(magnitude.div_ceil(denominator))
-            .map_err(|_| CorrelationError::Overflow)?;
+        let floor = magnitude / denominator;
+        let ceil = magnitude.div_ceil(denominator);
 
         let (lower, upper) = if timestamp.ticks < c.anchor_tick {
             (
-                c.anchor_ns.checked_sub(ceil),
-                c.anchor_ns.checked_sub(floor),
+                c.anchor_ns.checked_sub_unsigned(ceil),
+                c.anchor_ns.checked_sub_unsigned(floor),
             )
         } else {
             (
-                c.anchor_ns.checked_add(floor),
-                c.anchor_ns.checked_add(ceil),
+                c.anchor_ns.checked_add_unsigned(floor),
+                c.anchor_ns.checked_add_unsigned(ceil),
             )
         };
         let uncertainty = i128::from(c.uncertainty_ns);

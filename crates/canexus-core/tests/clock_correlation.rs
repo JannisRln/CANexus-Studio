@@ -218,3 +218,63 @@ fn reports_overflow_of_scaled_delta_and_uncertainty_bounds() {
         Err(CorrelationError::Overflow)
     );
 }
+
+#[test]
+fn accepts_full_unsigned_delta_when_offset_makes_bounds_representable() {
+    let mut c = calibration();
+    c.anchor_tick = 0;
+    c.anchor_ns = i128::MIN;
+    c.valid_ticks = 0..=u64::MAX;
+    c.rate = resolution(u64::MAX, 1);
+    c.uncertainty_ns = 0;
+    let map = ClockCorrelation::new(c.clone()).unwrap();
+    let expected = i128::MAX - 2 * i128::from(u64::MAX);
+    assert_eq!(
+        map.map(c.source, timestamp(u64::MAX, &c, TimestampOrigin::Host))
+            .unwrap()
+            .bounds_ns(),
+        (expected, expected)
+    );
+
+    c.anchor_tick = u64::MAX;
+    c.anchor_ns = i128::MAX;
+    let map = ClockCorrelation::new(c.clone()).unwrap();
+    let expected = i128::MIN + 2 * i128::from(u64::MAX);
+    assert_eq!(
+        map.map(c.source, timestamp(0, &c, TimestampOrigin::Host))
+            .unwrap()
+            .bounds_ns(),
+        (expected, expected)
+    );
+}
+
+#[test]
+fn bounds_match_signed_euclidean_reference_for_small_rational_rates() {
+    let mut c = calibration();
+    c.anchor_tick = 20;
+    c.anchor_ns = -30;
+    c.valid_ticks = 0..=40;
+    for numerator in 1..=7 {
+        for denominator in 1..=7 {
+            c.rate = resolution(numerator, denominator);
+            for uncertainty in 0..=3 {
+                c.uncertainty_ns = uncertainty;
+                let mapping = ClockCorrelation::new(c.clone()).unwrap();
+                for tick in c.valid_ticks.clone() {
+                    let scaled =
+                        (i128::from(tick) - i128::from(c.anchor_tick)) * i128::from(numerator);
+                    let divisor = i128::from(denominator);
+                    let lower =
+                        c.anchor_ns + scaled.div_euclid(divisor) - i128::from(uncertainty);
+                    let upper =
+                        c.anchor_ns - (-scaled).div_euclid(divisor) + i128::from(uncertainty);
+                    let raw = timestamp(tick, &c, TimestampOrigin::Synthetic);
+                    assert_eq!(
+                        mapping.map(c.source, raw).unwrap().bounds_ns(),
+                        (lower, upper)
+                    );
+                }
+            }
+        }
+    }
+}
