@@ -5,6 +5,7 @@
 //! copying payloads, allocating, or modifying the captured observation.
 //! Import, resource revision management and signal decoding are separate.
 
+pub mod import;
 pub mod signal;
 
 use std::collections::{HashMap, HashSet};
