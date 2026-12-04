@@ -77,8 +77,10 @@ impl eframe::App for App {
         ui.heading("CANexus native viewport proof");
         ui.label("Standalone probe; not production docking or saved-layout behavior.");
 
-        if self.lifecycle.floating && self.close_requested.swap(false, Ordering::AcqRel) {
+        let close_requested = self.close_requested.swap(false, Ordering::AcqRel);
+        if self.lifecycle.floating && close_requested {
             self.lifecycle.apply(LifecycleAction::ViewportClosed);
+            self.embedded.store(false, Ordering::Release);
         }
 
         if self.lifecycle.floating {
@@ -92,6 +94,8 @@ impl eframe::App for App {
             if ui.button("Redock panel here").clicked() {
                 self.lifecycle.apply(LifecycleAction::Redock);
                 self.embedded.store(false, Ordering::Release);
+                ctx.request_repaint();
+                return;
             }
 
             let panel = Arc::clone(&self.panel);
@@ -103,12 +107,14 @@ impl eframe::App for App {
                     .with_title("CANexus Trace panel proof")
                     .with_inner_size([420.0, 260.0]),
                 move |viewport_ui, class| {
-                    embedded.store(
-                        class == egui::ViewportClass::EmbeddedWindow,
-                        Ordering::Release,
-                    );
+                    let is_embedded = class == egui::ViewportClass::EmbeddedWindow;
+                    if embedded.swap(is_embedded, Ordering::AcqRel) != is_embedded {
+                        viewport_ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
                     if viewport_ui.input(|input| input.viewport().close_requested()) {
                         close_requested.store(true, Ordering::Release);
+                        viewport_ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        return;
                     }
                     viewport_ui.label(match class {
                         egui::ViewportClass::Deferred => {
@@ -121,6 +127,7 @@ impl eframe::App for App {
                     });
                     if App::panel_contents(viewport_ui, &panel, true) {
                         close_requested.store(true, Ordering::Release);
+                        viewport_ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                     }
                 },
             );
@@ -129,6 +136,7 @@ impl eframe::App for App {
             if ui.button("Float Trace panel").clicked() {
                 self.lifecycle.apply(LifecycleAction::Float);
                 self.embedded.store(false, Ordering::Release);
+                ctx.request_repaint();
             }
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 let _ = App::panel_contents(ui, &self.panel, false);
