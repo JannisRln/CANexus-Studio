@@ -1169,7 +1169,21 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
 
-    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; resetting widget focus before Tab navigation to Stop." -f $selectedRow.Sequence)
+    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; verifying Jump to Live." -f $selectedRow.Sequence)
+    $beforeJump = Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Jump to Live' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted ($beforeJump + 2) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Keyboard acceptance: Jump to Live resumed the view without stopping capture.'
+
     # In pinned egui, Escape clears widget focus and the following Tab with no
     # focus selects the first interested widget. Send both under one guard so
     # keyboard ownership cannot change between these navigation keys.
