@@ -218,9 +218,7 @@ impl<T: Send + Sync + 'static> Recorder<T> {
                     return Ok(());
                 }
                 Err(TrySendError::Full(batch)) => (RecordingFailure::QueueFull, batch),
-                Err(TrySendError::Disconnected(batch)) => {
-                    (RecordingFailure::WorkerFailed, batch)
-                }
+                Err(TrySendError::Disconnected(batch)) => (RecordingFailure::WorkerFailed, batch),
             }
         };
         status.rejected_events = status.rejected_events.saturating_add(count);
@@ -292,7 +290,12 @@ fn run_writer<T>(
     shared: &Shared,
 ) -> Result<(), RecordingFailure> {
     while let Ok(batch) = receiver.recv() {
-        if shared.status.lock().expect("recorder status").is_incomplete() {
+        if shared
+            .status
+            .lock()
+            .expect("recorder status")
+            .is_incomplete()
+        {
             return Ok(());
         }
         if let Err(error) = writer.write_batch(&batch) {
