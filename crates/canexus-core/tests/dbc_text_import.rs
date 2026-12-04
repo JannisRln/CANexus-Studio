@@ -230,7 +230,11 @@ fn malformed_geometry_with_empty_or_unicode_byte_order_is_rejected_without_panic
 
 #[test]
 fn global_and_whitespace_separated_multiline_comments_cannot_create_definitions() {
-    for opener in ["CM_ \"global", "CM_\tBO_ 291 \"message", "CM_  SG_ 291 X \"signal"] {
+    for opener in [
+        "CM_ \"global",
+        "CM_\tBO_ 291 \"message",
+        "CM_  SG_ 291 X \"signal",
+    ] {
         let text = format!(
             "NS_ :\n    CM_\n{opener}\nBO_ 292 Ghost: 8 ECU\n\
              SG_ Ghost : 0|1@1+ (1,0) [0|1] \"\" ECU\n\
@@ -243,8 +247,7 @@ fn global_and_whitespace_separated_multiline_comments_cannot_create_definitions(
 
 #[test]
 fn unterminated_global_comment_reports_its_opening_line() {
-    let error = parse("NS_ :\n    CM_\nCM_\t\"unterminated\nBO_ 292 Ghost: 8 ECU\n")
-        .unwrap_err();
+    let error = parse("NS_ :\n    CM_\nCM_\t\"unterminated\nBO_ 292 Ghost: 8 ECU\n").unwrap_err();
     assert_eq!(error.line, 3);
     assert_eq!(error.kind, DbcImportErrorKind::UnterminatedComment);
 }
