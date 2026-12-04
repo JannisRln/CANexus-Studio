@@ -33,7 +33,9 @@ Appropriate tests, documented errors/limitations, relevant platform builds where
 
 ## CI
 
-Run project-state validation on Windows and Linux now. Rust fmt, Clippy, build and test are conditional on Cargo.toml until the workspace is created. Native GUI and hardware verification need separate evidence.
+Run project-state validation and locked workspace formatting, Clippy, build and all-target tests on Windows and Linux. Native GUI and hardware verification need separate evidence.
+
+See [CI feedback and distribution policy](CI.md) for PR versus main coverage, cache behavior, and when to dispatch native desktop checks before merging.
 
 To render the current open-task dependency graph as Mermaid while validating project state, run:
 

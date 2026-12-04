@@ -41,4 +41,16 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-035 | M2 | P1 | In Progress | DEV-004 | Headless DBC interpretation priority foundation: source-qualified, channel-scoped matching with standard/extended ID distinction, independent enable and reorder, duplicate rejection and immutable raw observations. Does not implement DBC parsing or decoding. |
 | DEV-036 | M2 | P1 | In Progress | DEV-004, DEV-028 | Isolated clock-correlation foundation for REQ-TIME-001: validated epoch and calibration, bounded uncertainty and validity, preserved raw timestamps and deterministic tests. |
 
+## Integration evidence checkpoint — 2026-12-04
+
+Verified main at `d48d23d`: [#111](https://github.com/JannisRln/CANexus-Studio/pull/111) and [#112](https://github.com/JannisRln/CANexus-Studio/pull/112) are integrated; both current Windows/Linux workflows succeeded. See [integration status](STATUS.md#integration-checkpoint-2026-12-04) and [requirement traceability](ARCHITECTURE-COVERAGE.md#december-4-integrated-evidence). Lifecycle values and prerequisites above remain unchanged: early isolated work is not full task acceptance.
+
+- DEV-024/025/022: native viewport probe and Clipboard fixture integrated, but manual accessibility, native float/redock, production cutover and related acceptance remain open.
+- DEV-009: headless filter and publication benchmark increments integrated; full end-to-end desktop/reference benchmark acceptance remains open.
+- DEV-011/035: priority, integer extraction and physical scaling on main; text import [#105](https://github.com/JannisRln/CANexus-Studio/pull/105) remains draft and requires integration verification; full DBC workflow remains open.
+- DEV-029/032/036: lexical project paths, bounded channel counts and session-scoped calibration foundations on main; full loader, live/offline workflow and clock validation remain open.
+- DEV-013: recorder worker [#106](https://github.com/JannisRln/CANexus-Studio/pull/106) remains draft and owner-held; format selection and DEV-030 acceptance remain open.
+- DEV-033: [#99](https://github.com/JannisRln/CANexus-Studio/pull/99) and [#109](https://github.com/JannisRln/CANexus-Studio/pull/109) are partial independent increments, not the synthetic Ethernet/capability/session gate. DEV-017 remains a prerequisite.
+- ISO-TP, CANopen and XCP increments [#107](https://github.com/JannisRln/CANexus-Studio/pull/107), [#108](https://github.com/JannisRln/CANexus-Studio/pull/108) and [#110](https://github.com/JannisRln/CANexus-Studio/pull/110) are not integrated and do not close any product requirement. DEV-015 remains post-v1.
+
 Start with the earliest Ready task whose dependencies are satisfied. Update this backlog and STATUS.md after every delivery. M0/M1 are an initial vertical slice, not the entire v1 feature matrix. Optional AI/MCP backlog items DEV-018..021 are proposed planning placeholders; they are not Ready until the corresponding requirements, security and schema decisions are accepted. Do not silently remove existing product requirements.
