@@ -743,6 +743,7 @@ fn column_filter_menu(
 ) {
     ui.strong(format!("{label} view filter"));
     if let Some(value) = controls.column_filter_text_mut(column) {
+        ui.label(egui::RichText::new(column_filter_help(column)).small());
         let response = ui
             .add(
                 egui::TextEdit::singleline(value)
@@ -752,6 +753,10 @@ fn column_filter_menu(
             .accessible_name("Column filter expression");
         if focus_editor {
             response.request_focus();
+        }
+        if let Some(error) = controls.column_filter_error(column) {
+            let error_color = ui.visuals().error_fg_color;
+            ui.label(egui::RichText::new(error).small().color(error_color));
         }
     } else {
         let all = ui.selectable_value(&mut controls.format, None, "All");
@@ -767,6 +772,19 @@ fn column_filter_menu(
     }
     if ui.button("Done").clicked() {
         ui.close();
+    }
+}
+
+fn column_filter_help(column: Column) -> &'static str {
+    match column {
+        Column::Sequence => "Examples: 10, 12..20, !15",
+        Column::Time => "Whole milliseconds, e.g. 10, 12..20, !15",
+        Column::Channel => "Examples: 1, 2..4, !3",
+        Column::Id => "Hex examples: 123, 100..1FF, 120/7F0, !123",
+        Column::Format => "Choose a frame format.",
+        Column::Data => "Byte examples: 12 AB, A? ??, 12/FF, =12, !12",
+        Column::Count => "Examples: 2, 4..8, !1",
+        Column::Cycle => "Milliseconds, e.g. 2, 4..8, !1",
     }
 }
 
