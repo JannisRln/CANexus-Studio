@@ -3,7 +3,8 @@ on:
   pull_request:
     branches: [main]
     # Core-only PRs still compile and test the desktop through workspace CI.
-    # Full native distribution checks run after integration or via manual dispatch.
+    # Full native distribution checks run after integration, via manual dispatch,
+    # or through an explicit per-PR native validation note.
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -14,6 +15,7 @@ on:
       - 'examples/craft-desktop/**'
       - 'crates/canexus-core/Cargo.toml'
       - 'crates/canexus-core/build.rs'
+      - 'docs/development/native-validation/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   push:
