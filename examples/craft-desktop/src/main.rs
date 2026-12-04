@@ -88,6 +88,7 @@ struct Trace {
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    jump_to_live_pending: bool,
 }
 
 impl Default for Trace {
@@ -98,11 +99,21 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            jump_to_live_pending: false,
         }
     }
 }
 
 impl Trace {
+    fn jump_to_live(&mut self) {
+        self.mode = TraceMode::Chronological;
+        let controls = self.controls.get_mut(self.mode);
+        controls.sort = Column::Sequence;
+        controls.descending = false;
+        controls.follow = true;
+        self.jump_to_live_pending = true;
+    }
+
     fn reset_columns(&mut self) {
         self.columns = workspace_layout::TraceColumns::default();
     }
@@ -153,9 +164,8 @@ impl Trace {
                 .iter()
                 .rev()
                 .find(|event| same_identity(event, selected))
-                .or(Some(selected))
         } else {
-            Some(selected)
+            snapshot.rows.iter().find(|event| event.id == selected.id)
         }
     }
 }
@@ -204,6 +214,7 @@ struct Panels<'a> {
     column_presets: &'a mut Vec<workspace_layout::ColumnPreset>,
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
+    jump_to_live: &'a mut Option<Panel>,
 }
 
 struct PresetUi<'a> {
@@ -246,30 +257,40 @@ impl DockContent<Panel> for Panels<'_> {
                                 panel,
                                 inspector_source,
                                 preset_ui,
+                                self.jump_to_live,
                             )
                         },
                     );
                 } else {
                     ui.push_id(*panel, |ui| {
-                        Self::trace(ui, self.snapshot, trace, panel, inspector_source, preset_ui)
+                        Self::trace(
+                            ui,
+                            self.snapshot,
+                            trace,
+                            panel,
+                            inspector_source,
+                            preset_ui,
+                            self.jump_to_live,
+                        )
                     });
                 }
             }
             Panel::Inspector => {
-                let trace = if *self.inspector_source == Panel::ComparisonTrace {
-                    &self.comparison
+                let (trace, name) = if *self.inspector_source == Panel::ComparisonTrace {
+                    (&mut self.comparison, "Comparison Trace")
                 } else {
-                    &self.primary
+                    (&mut self.primary, "Trace")
                 };
-                inspector(ui, trace.inspected_frame(self.snapshot));
-                ui.label(format!(
-                    "Following {}",
-                    if *self.inspector_source == Panel::ComparisonTrace {
-                        "Comparison Trace"
-                    } else {
-                        "Trace"
-                    }
-                ));
+                let clear_selection = inspector(
+                    ui,
+                    name,
+                    trace.selected.is_some(),
+                    trace.inspected_frame(self.snapshot),
+                );
+                if clear_selection {
+                    trace.selected = None;
+                }
+                ui.label(format!("Following {}", name));
             }
         }
     }
@@ -292,6 +313,7 @@ impl Panels<'_> {
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
+        jump_to_live: &mut Option<Panel>,
     ) {
         ui.horizontal(|ui| {
             let chronological =
@@ -300,6 +322,16 @@ impl Panels<'_> {
             if *panel == Panel::ComparisonTrace {
                 chronological.accessible_name("Comparison Chronological");
                 fixed.accessible_name("Comparison Fixed");
+            }
+            let jump = ui.button("Jump to Live").on_hover_text(
+                "Resume the display and follow the latest matching frame; filters are retained.",
+            );
+            let clicked = jump.clicked();
+            if *panel == Panel::ComparisonTrace {
+                jump.accessible_name("Comparison Jump to Live");
+            }
+            if clicked {
+                *jump_to_live = Some(*panel);
             }
             if trace.mode == TraceMode::Fixed {
                 ui.label("One row per message · counts within retained history");
@@ -626,88 +658,91 @@ impl Panels<'_> {
                 && controls.sort == Column::Sequence
                 && !controls.descending;
             let row_columns = visible_columns(mode, &trace.columns);
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(follow)
-                .show_rows(ui, 25.0, rows.len(), |ui, visible| {
-                    for row in &rows[visible] {
-                        let event = row.event;
-                        let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
-                        let builder = egui::UiBuilder::new()
-                            .scope_id(row_id)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center));
-                        ui.scope_builder(builder, |ui| {
-                            let selected = trace.selected.as_ref().is_some_and(|row| {
-                                if trace.mode == TraceMode::Fixed {
-                                    same_identity(row, event)
-                                } else {
-                                    row.id == event.id
-                                }
-                            });
-                            for &(column, _, width) in &row_columns {
-                                let cell = trace_cell(row, column);
-                                let text = egui::RichText::new(&cell);
-                                let text = if matches!(
-                                    column,
-                                    Column::Sequence | Column::Time | Column::Id | Column::Data
-                                ) {
-                                    text.monospace()
-                                } else {
-                                    text
-                                };
-                                let response = if column == Column::Sequence {
-                                    let response = ui.add_sized(
-                                        [width, 25.0],
-                                        egui::Button::selectable(selected, text),
-                                    );
-                                    if response.clicked() {
-                                        trace.selected = Some(*event);
-                                        *inspector_source = *panel;
-                                    }
-                                    response
-                                } else {
-                                    ui.add_sized(
-                                        [width, 25.0],
-                                        egui::Label::new(text).sense(egui::Sense::CLICK),
-                                    )
-                                };
-                                response.context_menu(|ui| {
-                                    let controls = trace.controls.get_mut(mode);
-                                    let can_filter =
-                                        column != Column::Cycle || row.cycle_ticks.is_some();
-                                    for (label, exclude) in
-                                        [("Filter to value", false), ("Exclude value", true)]
-                                    {
-                                        if ui
-                                            .add_enabled(can_filter, egui::Button::new(label))
-                                            .clicked()
-                                        {
-                                            controls.filter_row(column, row, exclude);
-                                            ui.close();
-                                        }
-                                    }
-                                    if ui.button("Clear column filter").clicked() {
-                                        controls.clear_column_filter(column);
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Copy cell").clicked() {
-                                        ui.ctx().copy_text(cell.clone());
-                                        ui.close();
-                                    }
-                                    if ui.button("Copy displayed row (TSV)").clicked() {
-                                        ui.ctx().copy_text(trace_row_tsv(row, &row_columns));
-                                        ui.close();
-                                    }
-                                    if ui.button("Select for Inspector").clicked() {
-                                        trace.selected = Some(*event);
-                                        *inspector_source = *panel;
-                                        ui.close();
-                                    }
-                                });
+            let mut scroll = egui::ScrollArea::vertical().stick_to_bottom(follow);
+            if std::mem::take(&mut trace.jump_to_live_pending) && follow {
+                let height = 25.0 + ui.spacing().item_spacing.y;
+                scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
+            }
+            scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
+                for row in &rows[visible] {
+                    let event = row.event;
+                    let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
+                    let builder = egui::UiBuilder::new()
+                        .scope_id(row_id)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center));
+                    ui.scope_builder(builder, |ui| {
+                        let selected = trace.selected.as_ref().is_some_and(|row| {
+                            if trace.mode == TraceMode::Fixed {
+                                same_identity(row, event)
+                            } else {
+                                row.id == event.id
                             }
                         });
-                    }
-                });
+                        for &(column, _, width) in &row_columns {
+                            let cell = trace_cell(row, column);
+                            let text = egui::RichText::new(&cell);
+                            let text = if matches!(
+                                column,
+                                Column::Sequence | Column::Time | Column::Id | Column::Data
+                            ) {
+                                text.monospace()
+                            } else {
+                                text
+                            };
+                            let response = if column == Column::Sequence {
+                                let response = ui.add_sized(
+                                    [width, 25.0],
+                                    egui::Button::selectable(selected, text),
+                                );
+                                if response.clicked() {
+                                    trace.selected = Some(*event);
+                                    *inspector_source = *panel;
+                                }
+                                response
+                            } else {
+                                ui.add_sized(
+                                    [width, 25.0],
+                                    egui::Label::new(text).sense(egui::Sense::CLICK),
+                                )
+                            };
+                            response.context_menu(|ui| {
+                                let controls = trace.controls.get_mut(mode);
+                                let can_filter =
+                                    column != Column::Cycle || row.cycle_ticks.is_some();
+                                for (label, exclude) in
+                                    [("Filter to value", false), ("Exclude value", true)]
+                                {
+                                    if ui
+                                        .add_enabled(can_filter, egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        controls.filter_row(column, row, exclude);
+                                        ui.close();
+                                    }
+                                }
+                                if ui.button("Clear column filter").clicked() {
+                                    controls.clear_column_filter(column);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Copy cell").clicked() {
+                                    ui.ctx().copy_text(cell.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Copy displayed row (TSV)").clicked() {
+                                    ui.ctx().copy_text(trace_row_tsv(row, &row_columns));
+                                    ui.close();
+                                }
+                                if ui.button("Select for Inspector").clicked() {
+                                    trace.selected = Some(*event);
+                                    *inspector_source = *panel;
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                }
+            });
         });
     }
 }
@@ -872,10 +907,21 @@ fn payload(bytes: &[u8]) -> String {
     payload
 }
 
-fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
+fn inspector(
+    ui: &mut egui::Ui,
+    trace_name: &str,
+    has_selection: bool,
+    selected: Option<&Observed<CanFrame>>,
+) -> bool {
     let Some(event) = selected else {
-        ui.label("Select a sequence in Trace to inspect the frame.");
-        return;
+        if has_selection {
+            ui.label("The selected row is unavailable in this Trace snapshot.");
+        } else {
+            ui.label(format!(
+                "No frame selected. Select a sequence in {trace_name} to inspect it."
+            ));
+        }
+        return has_selection && ui.button("Clear selection").clicked();
     };
     ui.heading(format!("0x{:X}", event.value.id().raw()));
     ui.label(format!(
@@ -906,6 +952,7 @@ fn inspector(ui: &mut egui::Ui, selected: Option<&Observed<CanFrame>>) {
     for line in event.value.data().chunks(8) {
         ui.monospace(payload(line));
     }
+    false
 }
 
 struct App {
@@ -1398,9 +1445,21 @@ impl App {
         }
     }
 
+    fn jump_to_live(&mut self, panel: Panel) {
+        let trace = match panel {
+            Panel::Trace => &mut self.trace,
+            Panel::ComparisonTrace => &mut self.comparison_trace,
+            Panel::Inspector => return,
+        };
+        trace.jump_to_live();
+        self.frozen = None;
+    }
+
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
+        self.trace.jump_to_live_pending = false;
+        self.comparison_trace.jump_to_live_pending = false;
         self.inspector_source = Panel::Trace;
         self.frozen = None;
     }
@@ -1490,6 +1549,7 @@ impl eframe::App for App {
         }
         ui.separator();
         let style = DockStyle::from_ui(ui);
+        let mut jump_to_live = None;
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
             .show_content(
                 ui,
@@ -1503,11 +1563,16 @@ impl eframe::App for App {
                     column_presets: &mut self.column_presets,
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
+                    jump_to_live: &mut jump_to_live,
                 },
             )
             .actions;
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
+        }
+        if let Some(panel) = jump_to_live {
+            self.jump_to_live(panel);
+            ui.ctx().request_repaint();
         }
         if self.capture.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -2145,6 +2210,60 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_live_resumes_display_without_changing_other_trace_preferences() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.frozen = Some(snapshot.clone());
+        app.trace.mode = TraceMode::Fixed;
+        app.trace.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
+        let chronological = app.trace.controls.get_mut(TraceMode::Chronological);
+        chronological.id = "123".into();
+        chronological.sort = Column::Id;
+        chronological.descending = true;
+        chronological.follow = false;
+        app.comparison_trace.mode = TraceMode::Fixed;
+        app.comparison_trace.selected = Some(snapshot.rows[0]);
+
+        app.jump_to_live(Panel::Trace);
+
+        assert!(app.frozen.is_none());
+        assert!(app.capture.is_none());
+        assert_eq!(app.trace.mode, TraceMode::Chronological);
+        let chronological = app.trace.controls.get(TraceMode::Chronological);
+        assert_eq!(chronological.id, "123");
+        assert_eq!(chronological.sort, Column::Sequence);
+        assert!(!chronological.descending);
+        assert!(chronological.follow);
+        assert!(app.trace.jump_to_live_pending);
+        assert_eq!(app.trace.controls.get(TraceMode::Fixed).sort, Column::Count);
+        assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
+        assert_eq!(app.comparison_trace.selected, Some(snapshot.rows[0]));
+        assert!(!app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
+    fn comparison_jump_to_live_does_not_replace_or_stop_the_capture_session() {
+        let mut app = App::new(false, None);
+        app.start();
+        assert!(app.capture.is_some());
+        let output = Arc::clone(&app.output);
+        app.frozen = Some(Snapshot::default());
+        app.trace.mode = TraceMode::Fixed;
+
+        app.jump_to_live(Panel::ComparisonTrace);
+
+        assert!(app.frozen.is_none());
+        assert!(Arc::ptr_eq(&app.output, &output));
+        assert!(app
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.is_stopping()));
+        assert_eq!(app.trace.mode, TraceMode::Fixed);
+        assert!(!app.trace.jump_to_live_pending);
+        assert!(app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
     fn starting_a_session_clears_both_selections_but_keeps_comparison_view_settings() {
         let snapshot = captured_fixture();
         let mut app = App::new(false, None);
@@ -2207,6 +2326,41 @@ mod tests {
         assert_eq!(trace.inspected_frame(&updated), Some(&overwrite));
         trace.mode = TraceMode::Chronological;
         assert_eq!(trace.inspected_frame(&updated), Some(&selected));
+        assert_eq!(trace.inspected_frame(&Snapshot::default()), None);
+    }
+
+    #[test]
+    fn inspector_selection_survives_view_filters_but_requires_a_retained_row() {
+        let snapshot = captured_fixture();
+        let selected = snapshot.rows[0];
+
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            let other_id = snapshot
+                .rows
+                .iter()
+                .find(|event| event.value.id() != selected.value.id())
+                .expect("fixture has more than one CAN ID")
+                .value
+                .id()
+                .raw();
+            let mut trace = Trace {
+                mode,
+                selected: Some(selected),
+                ..Trace::default()
+            };
+            trace.controls.get_mut(mode).id = format!("{other_id:X}");
+
+            let visible = trace.rows(&snapshot).unwrap();
+            assert!(!visible.iter().any(|row| {
+                if mode == TraceMode::Fixed {
+                    same_identity(row.event, &selected)
+                } else {
+                    row.event.id == selected.id
+                }
+            }));
+            assert!(trace.inspected_frame(&snapshot).is_some());
+            assert_eq!(trace.inspected_frame(&Snapshot::default()), None);
+        }
     }
 
     #[test]

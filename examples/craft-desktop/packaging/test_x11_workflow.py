@@ -14,6 +14,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -712,6 +713,46 @@ def verify_trace_preferences(app):
     wait_for_trace_preferences(*chronological)
     print("Passed Trace preference save/restore across independent panels")
 
+    # Exercise the new live-navigation action without modifying the saved
+    # fixture. Both panels begin in Fixed, with independent persisted filters.
+    click("Fixed", "toggle button")
+    click("Comparison Fixed", "toggle button")
+    wait_for_trace_preferences(*fixed)
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
+         "fewer than eight accepted events before freeze")
+    click("Freeze view")
+    find("Resume view", "button")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 64 else None),
+         "capture did not continue while frozen", timeout=12)
+
+    # Real Space key activates the named comparison panel button.
+    target = find("Comparison Jump to Live", "button")
+    assert target.grab_focus(), "cannot focus Comparison Jump to Live"
+    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    find("Freeze view", "button")
+    find("Capturing", "label")
+    wait_for_trace_preferences("456", "1ABCDE", ("Count", "↑"),
+                               ("Sequence", "↑"), True, False)
+
+    def comparison_near_live(nodes):
+        for role, name, node in nodes:
+            if role != "toggle button" or not name.isdigit() or int(name) < 48:
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            if trace_panel_contains_y("comparison", rect.y):
+                return True
+        return None
+
+    poll(comparison_near_live, "comparison Trace did not jump near the live end")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed keyboard Jump to Live, capture isolation and independent Trace preferences")
+
 
 def verify_trace_preferences_restart():
     """Verify saved panel preferences load after restart without capture or selection."""
@@ -724,7 +765,7 @@ def verify_trace_preferences_restart():
                    for role, name, _ in poll(lambda nodes: nodes or None,
                                              "application accessibility tree is empty")), \
         "capture rows were unexpectedly restored"
-    find("Select a sequence in Trace to inspect the frame.", "label")
+    find("No frame selected. Select a sequence in Trace to inspect it.", "label")
     wait_for_trace_preferences(
         "123", "1ABCDE", ("CAN ID", "↑"), ("Channel", "↓"), False, False,
     )
@@ -896,8 +937,9 @@ def run_isolated(binary, phase, state_path):
         WINIT_X11_SCALE_FACTOR="1",
     )
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
-    if Path("/usr/bin/xvfb-run").exists():
-        isolated = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
+    xvfb_run = shutil.which("xvfb-run")
+    if xvfb_run:
+        isolated = [xvfb_run, "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
     else:
         sysroot = Path("/workspace/work/toolchain/apt/sysroot")
         tool_dir = Path("/workspace/work/dual-trace-native/x11-tools/usr")

@@ -496,19 +496,25 @@ public static class CanexusClipboardNative {
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    private static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetPhysicalCursorPos(out Point point);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPhysicalPoint(Point point);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int inputSize);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 
     public static bool MoveCursorTo(int x, int y) {
-        return SetCursorPos(x, y);
+        return SetPhysicalCursorPos(x, y);
+    }
+    public static bool CursorIsAt(int x, int y) {
+        Point actual;
+        return GetPhysicalCursorPos(out actual) && actual.x == x && actual.y == y;
     }
     public static uint WindowProcessIdAt(int x, int y) {
         uint processId;
-        var window = WindowFromPoint(new Point { x = x, y = y });
+        var window = WindowFromPhysicalPoint(new Point { x = x, y = y });
         if (window == IntPtr.Zero) return 0;
         GetWindowThreadProcessId(window, out processId);
         return processId;
@@ -584,6 +590,9 @@ function Send-TargetRightClick {
         throw 'Refusing right-click because no part of the target lies inside the CANexus Studio window.'
     }
 
+    # UIA bounds and FromPoint use physical screen coordinates. Use physical
+    # Win32 hit testing and cursor APIs as well; the PowerShell host may have
+    # different DPI awareness from CANexus Studio.
     # Accessibility bounds can include a clipped portion of a row or a screen
     # region covered by another window. Pick a point only after both native and
     # UIA hit tests agree that it belongs to this exact cell in CANexus Studio.
@@ -591,12 +600,14 @@ function Send-TargetRightClick {
     $x = 0
     $y = 0
     $pointHit = '<no point passed native and UIA hit tests>'
+    $nativeHits = @()
     $pointVerified = $false
     foreach ($vertical in $candidateFractions) {
         foreach ($horizontal in $candidateFractions) {
             $candidateX = [int] [Math]::Floor($left + (($right - $left) * $horizontal))
             $candidateY = [int] [Math]::Floor($top + (($bottom - $top) * $vertical))
             $nativeProcessId = [CanexusClipboardNative]::WindowProcessIdAt($candidateX, $candidateY)
+            $nativeHits += "($candidateX,$candidateY) PID $nativeProcessId"
             if ($nativeProcessId -ne $Process.Id) {
                 continue
             }
@@ -628,7 +639,7 @@ function Send-TargetRightClick {
         if ($pointVerified) { break }
     }
     if (-not $pointVerified) {
-        throw "Refusing right-click because no point inside '$($current.Name)' was confirmed in CANexus Studio PID $($Process.Id); last UIA hit: $pointHit."
+        throw "Refusing right-click because no physical point inside '$($current.Name)' was confirmed in CANexus Studio PID $($Process.Id); native hits: $($nativeHits -join '; '); last UIA hit: $pointHit."
     }
     if (-not [CanexusClipboardNative]::MoveCursorTo($x, $y)) {
         throw 'Windows could not move the cursor to the UI Automation target.'
@@ -637,8 +648,9 @@ function Send-TargetRightClick {
     # before injection. A failed check sends no mouse button events.
     Start-Sleep -Milliseconds 100
     [void] (Assert-ClipboardWindowForeground -Process $Process)
-    if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
-        throw 'The target window changed while the pointer was settling; no right-click was sent.'
+    if (-not [CanexusClipboardNative]::CursorIsAt($x, $y) -or
+        [CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
+        throw 'The physical cursor or target window changed while the pointer was settling; no right-click was sent.'
     }
     $settledPoint = [System.Windows.Point]::new([double] $x, [double] $y)
     $settledElement = [System.Windows.Automation.AutomationElement]::FromPoint($settledPoint)
@@ -650,6 +662,11 @@ function Send-TargetRightClick {
     Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); confirmed point=({7},{8}); UIA point hit={9}" -f `
         $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
         $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    if (-not [CanexusClipboardNative]::CursorIsAt($x, $y) -or
+        [CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
+        throw 'The physical cursor or target window changed before input; no right-click was sent.'
+    }
     if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
@@ -866,6 +883,7 @@ function Focus-TargetByTab {
     $limit = 400
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $key = '{TAB}'
+    $navigationTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $recentFocus = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $limit -and [DateTime]::UtcNow -lt $deadline; $index++) {
         $current = $focused.Current
@@ -877,9 +895,7 @@ function Focus-TargetByTab {
             throw "Keyboard Tab traversal repeated focus before finding '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
         if ($focusName -ceq $Name -and $current.ControlType -eq $ControlType) {
-            if ($Name -ceq 'CAN ID') {
-                Write-Host ("Keyboard acceptance: Tab reached CAN ID after {0} focus transitions." -f $index)
-            }
+            Write-Host ("Keyboard acceptance: Tab reached '{0}' after {1} focus transitions in {2:F1} seconds." -f $Name, $index, $navigationTimer.Elapsed.TotalSeconds)
             return $focused
         }
 
@@ -899,7 +915,7 @@ function Focus-TargetByTab {
             throw "Keyboard Tab did not move focus while searching for '$Name' after $index transitions. Recent UIA focus: $($recentFocus -join ' -> ')"
         }
     }
-    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes. Recent UIA focus: $($recentFocus -join ' -> ')"
+    throw "Keyboard Tab did not reach '$Name' within $TimeoutSeconds seconds or $limit focus changes (completed $index transitions in $($navigationTimer.Elapsed.TotalSeconds) seconds). Recent UIA focus: $($recentFocus -join ' -> ')"
 }
 
 function Wait-ForAcceptedEvents {
@@ -1085,7 +1101,12 @@ function Invoke-KeyboardOnlyAcceptance {
 
     # Keep keyboard traversal in the primary Trace. The separate UIA check
     # verifies both Trace panels; this fixture tests filtered row selection.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    # Hosted UIA round trips can take several seconds each. Two runs timed
+    # out at 30 s while Tab still advanced normally through the filter fields
+    # before the Sequence header. Keep the 400-transition cap, per-transition
+    # focus/ownership assertions and exact target; allow a bounded CI budget
+    # for the traversal itself, not a product responsiveness target.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 90)
     [void] (Focus-TargetByTab -Process $Process -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1113,7 +1134,7 @@ function Invoke-KeyboardOnlyAcceptance {
     # Reset focus to egui's first interested widget before moving into Trace.
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
-    $canIdNavigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    $canIdNavigationTimeout = $navigationTimeout
 
     # Verify the keyboard context-menu route on the first sortable header, then
     # restore the usual first-widget focus before the mask/Inspector proof.
@@ -1148,7 +1169,21 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForInspectorSelection -Process $Process -Sequence $selectedRow.Sequence -TimeoutSeconds $TimeoutSeconds)
 
-    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; resetting widget focus before Tab navigation to Stop." -f $selectedRow.Sequence)
+    Write-Host ("Keyboard acceptance: Inspector verified selected sequence {0} / 0x123; verifying Jump to Live." -f $selectedRow.Sequence)
+    $beforeJump = Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Jump to Live' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted ($beforeJump + 2) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Keyboard acceptance: Jump to Live resumed the view without stopping capture.'
+
     # In pinned egui, Escape clears widget focus and the following Tab with no
     # focus selects the first interested widget. Send both under one guard so
     # keyboard ownership cannot change between these navigation keys.

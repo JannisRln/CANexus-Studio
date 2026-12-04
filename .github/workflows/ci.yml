@@ -7,6 +7,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # Superseded PR revisions are not merge candidates. Preserve every main/dispatch run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   project-state:
     runs-on: ${{ matrix.os }}
@@ -54,6 +58,12 @@ jobs:
         with:
           toolchain: '1.100.0'
           components: rustfmt, clippy
+      - name: Cache Rust dependencies
+        if: steps.workspace.outputs.present == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: workspace-debug-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatting
         if: steps.workspace.outputs.present == 'true'
         run: cargo fmt --all -- --check

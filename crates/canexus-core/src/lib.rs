@@ -3,10 +3,14 @@
 //! Transport-specific event representations will live in dedicated modules;
 //! the core must not assume that every future transport is CAN.
 
+/// Transport-independent XCP protocol services.
+pub mod xcp;
+
 pub mod can;
 pub mod dbc;
 pub mod event;
 pub mod ingest;
+pub mod project_path;
 pub mod session;
 pub mod statistics;
 pub mod time;
@@ -32,6 +36,9 @@ impl SourceId {
         self.0
     }
 }
+
+/// Passive CANopen CC protocol analysis.
+pub mod canopen;
 
 #[cfg(test)]
 mod tests {
