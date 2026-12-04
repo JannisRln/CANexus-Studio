@@ -724,7 +724,7 @@ def verify_trace_preferences_restart():
                    for role, name, _ in poll(lambda nodes: nodes or None,
                                              "application accessibility tree is empty")), \
         "capture rows were unexpectedly restored"
-    find("Select a sequence in Trace to inspect the frame.", "label")
+    find("No frame selected. Select a sequence in Trace to inspect it.", "label")
     wait_for_trace_preferences(
         "123", "1ABCDE", ("CAN ID", "↑"), ("Channel", "↓"), False, False,
     )
