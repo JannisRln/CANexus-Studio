@@ -17,6 +17,8 @@ pub mod time;
 pub mod trace_history;
 pub mod virtual_can;
 
+pub mod recording;
+
 /// Identifies a logical data source within a running application.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SourceId(u64);
