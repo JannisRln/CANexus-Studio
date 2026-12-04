@@ -576,51 +576,74 @@ function Send-TargetRightClick {
     }
     $targetWindow = $window.Current.BoundingRectangle
     $bounds = $current.BoundingRectangle
-    $x = [int] [Math]::Round($bounds.X + ($bounds.Width / 2))
-    $y = [int] [Math]::Round($bounds.Y + ($bounds.Height / 2))
-    if ($x -lt $targetWindow.X -or $x -ge $targetWindow.Right -or
-        $y -lt $targetWindow.Y -or $y -ge $targetWindow.Bottom) {
-        throw 'Refusing right-click because the UI Automation target bounds fall outside the CANexus Studio window.'
+    $left = [Math]::Max($bounds.X, $targetWindow.X)
+    $top = [Math]::Max($bounds.Y, $targetWindow.Y)
+    $right = [Math]::Min($bounds.Right, $targetWindow.Right)
+    $bottom = [Math]::Min($bounds.Bottom, $targetWindow.Bottom)
+    if ($right -le $left -or $bottom -le $top) {
+        throw 'Refusing right-click because no part of the target lies inside the CANexus Studio window.'
+    }
+
+    # Accessibility bounds can include a clipped portion of a row or a screen
+    # region covered by another window. Pick a point only after both native and
+    # UIA hit tests agree that it belongs to this exact cell in CANexus Studio.
+    $candidateFractions = @(0.5, 0.25, 0.75)
+    $x = 0
+    $y = 0
+    $pointHit = '<no point passed native and UIA hit tests>'
+    $pointVerified = $false
+    foreach ($vertical in $candidateFractions) {
+        foreach ($horizontal in $candidateFractions) {
+            $candidateX = [int] [Math]::Floor($left + (($right - $left) * $horizontal))
+            $candidateY = [int] [Math]::Floor($top + (($bottom - $top) * $vertical))
+            $nativeProcessId = [CanexusClipboardNative]::WindowProcessIdAt($candidateX, $candidateY)
+            if ($nativeProcessId -ne $Process.Id) {
+                continue
+            }
+            try {
+                $point = [System.Windows.Point]::new([double] $candidateX, [double] $candidateY)
+                $hitElement = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+                if ($null -eq $hitElement) {
+                    continue
+                }
+                $hit = $hitElement.Current
+                $hitBounds = $hit.BoundingRectangle
+                $pointHit = "{0} '{1}' PID {2} offscreen={3} bounds=({4:N0},{5:N0},{6:N0},{7:N0})" -f `
+                    $hit.ControlType.ProgrammaticName, $hit.Name, $hit.ProcessId, $hit.IsOffscreen, `
+                    $hitBounds.X, $hitBounds.Y, $hitBounds.Width, $hitBounds.Height
+                if ($hit.ProcessId -eq $Process.Id -and -not $hit.IsOffscreen -and
+                    $hit.ControlType -eq $current.ControlType -and $hit.Name -ceq $current.Name -and
+                    $candidateX -ge $hitBounds.X -and $candidateX -lt $hitBounds.Right -and
+                    $candidateY -ge $hitBounds.Y -and $candidateY -lt $hitBounds.Bottom) {
+                    $x = $candidateX
+                    $y = $candidateY
+                    $pointVerified = $true
+                    break
+                }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {
+                $pointHit = '<UIA target became unavailable during hit test>'
+            }
+        }
+        if ($pointVerified) { break }
+    }
+    if (-not $pointVerified) {
+        throw "Refusing right-click because no point inside '$($current.Name)' was confirmed in CANexus Studio PID $($Process.Id); last UIA hit: $pointHit."
     }
     if (-not [CanexusClipboardNative]::MoveCursorTo($x, $y)) {
         throw 'Windows could not move the cursor to the UI Automation target.'
     }
-    $pointerDeadline = [DateTime]::UtcNow.AddSeconds(1)
-    $pointerProcessId = [uint32] 0
-    while ([DateTime]::UtcNow -lt $pointerDeadline) {
-        $pointerProcessId = [CanexusClipboardNative]::WindowProcessIdAt($x, $y)
-        if ($pointerProcessId -eq $Process.Id) { break }
-        Start-Sleep -Milliseconds 25
-    }
-    if ($pointerProcessId -ne $Process.Id) {
-        throw "The pointer target at ($x, $y) belongs to PID $pointerProcessId instead of CANexus Studio PID $($Process.Id)."
-    }
-    # Give the GUI thread a frame to observe pointer entry before the button
-    # events; validate both foreground and hit owner after diagnostics and before injecting.
+    # Allow pointer entry to settle, then repeat both ownership checks immediately
+    # before injection. A failed check sends no mouse button events.
     Start-Sleep -Milliseconds 100
-    $pointHit = '<UIA hit-test unavailable>'
-    try {
-        $point = [System.Windows.Point]::new([double] $x, [double] $y)
-        $hitElement = [System.Windows.Automation.AutomationElement]::FromPoint($point)
-        if ($null -ne $hitElement) {
-            $hit = $hitElement.Current
-            $hitBounds = $hit.BoundingRectangle
-            $pointHit = "{0} '{1}' PID {2} offscreen={3} bounds=({4:N0},{5:N0},{6:N0},{7:N0})" -f `
-                $hit.ControlType.ProgrammaticName, $hit.Name, $hit.ProcessId, $hit.IsOffscreen, `
-                $hitBounds.X, $hitBounds.Y, $hitBounds.Width, $hitBounds.Height
-        }
-    }
-    catch {
-        $pointHit = "<UIA hit-test failed: $($_.Exception.Message)>"
-    }
-    $targetBounds = $current.BoundingRectangle
-    Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); center=({7},{8}); UIA point hit={9}" -f `
-        $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
-        $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
     [void] (Assert-ClipboardWindowForeground -Process $Process)
     if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
         throw 'The target window changed while the pointer was settling; no right-click was sent.'
     }
+    $targetBounds = $current.BoundingRectangle
+    Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); confirmed point=({7},{8}); UIA point hit={9}" -f `
+        $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
+        $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
     if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
