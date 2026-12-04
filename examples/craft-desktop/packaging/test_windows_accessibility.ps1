@@ -38,6 +38,7 @@ if ($ClipboardOnly -and ($KeyboardOnly -or $CommandPaletteOnly)) {
 }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
 $application = $null
 $clipboardStateDirectory = $null
@@ -171,6 +172,49 @@ function Wait-ForApplicationElement {
         Start-Sleep -Milliseconds 100
     }
     throw "Timed out after $TimeoutSeconds seconds waiting for '$Name' in CANexus Studio."
+}
+
+function Disable-TraceFollow {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    $follow = Wait-ForApplicationElement -Process $Process -Name 'Follow' `
+        -ControlType ([System.Windows.Automation.ControlType]::CheckBox) -TimeoutSeconds $TimeoutSeconds
+    if ($follow.Current.ProcessId -ne $Process.Id -or -not $follow.Current.IsEnabled) {
+        throw "The chronological Follow control is disabled or not owned by CANexus Studio PID $($Process.Id)."
+    }
+    $pattern = $null
+    if (-not $follow.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern)) {
+        throw 'The chronological Follow control does not expose a UI Automation Toggle pattern.'
+    }
+    $pattern = [System.Windows.Automation.TogglePattern] $pattern
+    if ($pattern.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+        $pattern.Toggle()
+    }
+    elseif ($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off) {
+        throw 'The chronological Follow control has an unsupported UI Automation toggle state.'
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            $follow = Find-WindowElement -Window $window -Name 'Follow' `
+                -ControlType ([System.Windows.Automation.ControlType]::CheckBox)
+            if ($null -ne $follow -and $follow.Current.ProcessId -eq $Process.Id) {
+                $pattern = $null
+                if ($follow.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern) -and
+                    ([System.Windows.Automation.TogglePattern] $pattern).Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
+                    Write-Host 'Windows UIA: verified chronological Follow is Off before capture.'
+                    return
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Chronological Follow did not become Off within $TimeoutSeconds seconds."
 }
 
 function Wait-ForShowcaseControls {
@@ -443,17 +487,33 @@ public static class CanexusClipboardNative {
         public uint type;
         public MouseInput mouse;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point {
+        public int x;
+        public int y;
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int inputSize);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 
-    public static uint RightClickAt(int x, int y) {
-        if (!SetCursorPos(x, y)) return 0;
+    public static bool MoveCursorTo(int x, int y) {
+        return SetCursorPos(x, y);
+    }
+    public static uint WindowProcessIdAt(int x, int y) {
+        uint processId;
+        var window = WindowFromPoint(new Point { x = x, y = y });
+        if (window == IntPtr.Zero) return 0;
+        GetWindowThreadProcessId(window, out processId);
+        return processId;
+    }
+    public static uint RightClick() {
         var inputs = new Input[2];
         inputs[0].mouse.flags = 0x0008; // MOUSEEVENTF_RIGHTDOWN
         inputs[1].mouse.flags = 0x0010; // MOUSEEVENTF_RIGHTUP
@@ -522,7 +582,46 @@ function Send-TargetRightClick {
         $y -lt $targetWindow.Y -or $y -ge $targetWindow.Bottom) {
         throw 'Refusing right-click because the UI Automation target bounds fall outside the CANexus Studio window.'
     }
-    if ([CanexusClipboardNative]::RightClickAt($x, $y) -ne 2) {
+    if (-not [CanexusClipboardNative]::MoveCursorTo($x, $y)) {
+        throw 'Windows could not move the cursor to the UI Automation target.'
+    }
+    $pointerDeadline = [DateTime]::UtcNow.AddSeconds(1)
+    $pointerProcessId = [uint32] 0
+    while ([DateTime]::UtcNow -lt $pointerDeadline) {
+        $pointerProcessId = [CanexusClipboardNative]::WindowProcessIdAt($x, $y)
+        if ($pointerProcessId -eq $Process.Id) { break }
+        Start-Sleep -Milliseconds 25
+    }
+    if ($pointerProcessId -ne $Process.Id) {
+        throw "The pointer target at ($x, $y) belongs to PID $pointerProcessId instead of CANexus Studio PID $($Process.Id)."
+    }
+    # Give the GUI thread a frame to observe pointer entry before the button
+    # events; validate both foreground and hit owner after diagnostics and before injecting.
+    Start-Sleep -Milliseconds 100
+    $pointHit = '<UIA hit-test unavailable>'
+    try {
+        $point = [System.Windows.Point]::new([double] $x, [double] $y)
+        $hitElement = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+        if ($null -ne $hitElement) {
+            $hit = $hitElement.Current
+            $hitBounds = $hit.BoundingRectangle
+            $pointHit = "{0} '{1}' PID {2} offscreen={3} bounds=({4:N0},{5:N0},{6:N0},{7:N0})" -f `
+                $hit.ControlType.ProgrammaticName, $hit.Name, $hit.ProcessId, $hit.IsOffscreen, `
+                $hitBounds.X, $hitBounds.Y, $hitBounds.Width, $hitBounds.Height
+        }
+    }
+    catch {
+        $pointHit = "<UIA hit-test failed: $($_.Exception.Message)>"
+    }
+    $targetBounds = $current.BoundingRectangle
+    Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); center=({7},{8}); UIA point hit={9}" -f `
+        $current.ControlType.ProgrammaticName, $current.Name, $current.ProcessId, `
+        $targetBounds.X, $targetBounds.Y, $targetBounds.Width, $targetBounds.Height, $x, $y, $pointHit)
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
+        throw 'The target window changed while the pointer was settling; no right-click was sent.'
+    }
+    if ([CanexusClipboardNative]::RightClick() -ne 2) {
         throw 'Windows did not accept both right mouse button events for the UI Automation target.'
     }
     [void] (Assert-ClipboardWindowForeground -Process $Process)
@@ -553,6 +652,14 @@ function Find-FirstChronologicalIdCell {
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -ne $window -and $window.Current.ProcessId -eq $Process.Id) {
+            $sequenceHeaderName = 'Sequence ' + [char] 0x2191
+            $sequenceHeader = Find-WindowElement -Window $window -Name $sequenceHeaderName `
+                -ControlType ([System.Windows.Automation.ControlType]::Button)
+            if ($null -eq $sequenceHeader) {
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+            $headerBottom = $sequenceHeader.Current.BoundingRectangle.Bottom
             $cells = @(
                 foreach ($element in (Get-RawWindowDescendants -Window $window)) {
                     try {
@@ -561,7 +668,8 @@ function Find-FirstChronologicalIdCell {
                         if ($current.ProcessId -eq $Process.Id -and
                             $current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
                             $current.Name -ceq '123' -and -not $current.IsOffscreen -and
-                            $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+                            $bounds.Width -gt 0 -and $bounds.Height -gt 0 -and
+                            $bounds.Y -ge $headerBottom) {
                             [pscustomobject]@{ Element = $element; Top = $bounds.Y; Left = $bounds.X }
                         }
                     }
@@ -582,6 +690,7 @@ function Wait-ForClipboardTextChange {
     param(
         [uint32] $PreviousSequence,
         [string] $ExpectedText,
+        [string] $Phase,
         [int] $TimeoutSeconds
     )
 
@@ -603,7 +712,7 @@ function Wait-ForClipboardTextChange {
         Start-Sleep -Milliseconds 100
     }
     $detail = if ($null -eq $lastReadError) { '' } else { " Last clipboard read error: $lastReadError" }
-    throw "The system clipboard did not change to the expected text within $TimeoutSeconds seconds (sequence changed: $sequenceChanged).$detail"
+    throw "The system clipboard did not change to the expected text during '$Phase' within $TimeoutSeconds seconds (sequence changed: $sequenceChanged).$detail"
 }
 
 function Get-AccessibleElementName {
@@ -1090,6 +1199,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
     [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
     $window = Get-ApplicationWindow -Process $Process
     $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button)
@@ -1099,10 +1209,15 @@ function Invoke-TraceClipboardOnlyAcceptance {
             -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     }
 
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    Disable-TraceFollow -Process $Process -TimeoutSeconds $TimeoutSeconds
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+
     # Keep one Trace and its default visible columns so the expected first
-    # chronological row is deterministic: sequence 0, CAN ID 123, bytes 12 34.
+    # chronological row is deterministic: Follow stays Off, the scroll viewport
+    # remains at the top, and sequence 0 is CAN ID 123 with bytes 12 34.
     # This phase launches with a private empty LOCALAPPDATA root, so startup
-    # defaults are deterministic without invoking presentation controls.
+    # defaults are deterministic; Follow is explicitly disabled above.
 
     $start = Wait-ForApplicationElement -Process $Process -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
@@ -1119,31 +1234,35 @@ function Invoke-TraceClipboardOnlyAcceptance {
     $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
     $window = Assert-ClipboardWindowForeground -Process $Process
     $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening first cell-copy menu.'
     Send-TargetRightClick -Process $Process -Element $cell
     $copyCell = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: first cell-copy menu appeared.'
     Invoke-OwnedWindowElement -Process $Process -Element $copyCell -Name 'Copy cell'
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -Absent -TimeoutSeconds $TimeoutSeconds)
-    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' `
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' -Phase 'first cell copy' `
         -TimeoutSeconds $TimeoutSeconds
 
     # Reacquire the live cell after the first popup, then verify the exact
     # visible six-column TSV without changing or clearing any prior clipboard.
     $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
     $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening second displayed-row menu.'
     Send-TargetRightClick -Process $Process -Element $cell
     $copyRow = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: second displayed-row menu appeared.'
     Invoke-OwnedWindowElement -Process $Process -Element $copyRow -Name 'Copy displayed row (TSV)'
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -Absent -TimeoutSeconds $TimeoutSeconds)
     $expectedRow = "0`t0`tCAN 1`t123`tClassic`t12 34"
-    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow `
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow -Phase 'displayed row copy' `
         -TimeoutSeconds $TimeoutSeconds
 }
 
@@ -1238,13 +1357,37 @@ public static class CanexusKeyboardNative {
     $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
 
+    $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $hideComparison) {
+        Invoke-WindowElement -Element $hideComparison -Name 'Hide Comparison Trace'
+    }
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $application) `
+        -Name 'Show Comparison Trace' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Windows UIA: verified Comparison Trace is hidden before capture.'
+    Disable-TraceFollow -Process $application -TimeoutSeconds $TimeoutSeconds
+    $window = Get-ApplicationWindow -Process $application
+
     $start = Wait-ForWindowElement -Window $window -Name 'Start' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $start -Name 'Start'
     [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
 
-    $fdRow = Wait-ForWindowElement -Window $window -Name '1' -TimeoutSeconds $TimeoutSeconds
+    $accepted = Wait-ForAcceptedEvents -Process $application -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Write-Host ("Windows UI Automation: observed {0} accepted events; freezing the top-pinned view before FD row selection." -f $accepted)
+    $freeze = Wait-ForApplicationElement -Process $application -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $freeze -Name 'Freeze view'
+    [void] (Wait-ForApplicationElement -Process $application -Name 'View frozen' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    # Reacquire from the frozen, current window and require the primary Trace's
+    # selectable row control; Comparison Trace was hidden before capture.
+    $window = Get-ApplicationWindow -Process $application
+    $fdRow = Wait-ForWindowElement -Window $window -Name '1' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $fdRow -Name 'Sequence 1'
     $fdDetails = 'DLC 15 {0} 64 payload bytes' -f [char] 0x00b7
     [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)

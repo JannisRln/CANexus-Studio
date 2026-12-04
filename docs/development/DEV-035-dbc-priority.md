@@ -1,6 +1,6 @@
 # DEV-035 — DBC interpretation priority foundation
 
-**Status:** Implemented on feature branch; verification pending. Parent DEV-011 remains Planned.
+**Status:** Implemented and previously workspace-verified on the feature branch; re-verification of the updated branch pending. Parent DEV-011 remains Planned.
 
 ## Scope and design
 
@@ -41,6 +41,8 @@ fixture, parser/decoder, GUI filters, per-project persistence and performance
 benchmark remain open. No product requirement is marked Verified.
 
 ## Verification
+
+Previous feature head `4f31875`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47272653178) passed on Windows and Ubuntu, including all six DBC integration tests. [Desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47272653197) passed on Ubuntu but failed the installed Windows Trace clipboard check. The feature branch now includes main `32564d9` (PR #82, Windows clipboard/UI Automation fixture stabilization). Re-run all checks on the updated head; no production DBC code changes are included in this sync.
 
 The local environment has no Rust toolchain or direct GitHub network access.
 No local Rustfmt, Clippy, build or test result is claimed. Verify the exact
