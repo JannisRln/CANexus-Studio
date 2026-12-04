@@ -5,8 +5,8 @@ use std::sync::mpsc::Receiver;
 use crate::{event::Observed, SourceId};
 
 use super::{
-    BatchBudget, BatchLease, BoundedIngest, ConsumerId, ConsumerSnapshot, IngestConfig, IngestError,
-    IngestState, IngestStats, OverflowPolicy, SharedBatch,
+    BatchBudget, BatchLease, BoundedIngest, ConsumerId, ConsumerSnapshot, IngestConfig,
+    IngestError, IngestState, IngestStats, OverflowPolicy, SharedBatch,
 };
 
 /// Failure to admit or allocate a variable-length payload.
@@ -32,7 +32,7 @@ pub enum PayloadError {
 pub struct BudgetedBytes {
     bytes: Vec<u8>,
     // Fields drop in declaration order: release backing storage before credit.
-    _lease: BatchLease,
+    lease: BatchLease,
 }
 
 impl BudgetedBytes {
@@ -55,7 +55,7 @@ impl BudgetedBytes {
         storage.extend_from_slice(bytes);
         Ok(Self {
             bytes: storage,
-            _lease: lease,
+            lease,
         })
     }
 
@@ -140,7 +140,7 @@ impl BudgetedPayloadIngest {
 
     /// Rejects foreign payload leases before staging or allocating a batch.
     pub fn push(&mut self, event: Observed<BudgetedBytes>) -> Result<(), PayloadAdmissionError> {
-        if !event.value._lease.belongs_to(&self.budget) {
+        if !event.value.lease.belongs_to(&self.budget) {
             return Err(PayloadAdmissionError::BudgetMismatch);
         }
         self.inner
