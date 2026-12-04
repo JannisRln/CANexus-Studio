@@ -12,7 +12,10 @@ use canexus_core::{
         CaptureBatch, CaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase,
         Subscription,
     },
-    time::{ClockDomainId, TimestampResolution},
+    time::{
+        correlation::{ClockCalibration, ClockCorrelation, ClockEpoch, CorrelationError},
+        ClockDomainId, TimestampResolution,
+    },
     virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
@@ -295,6 +298,67 @@ fn reconnect_rejects_old_results_and_keeps_old_deadlines_generation_local() {
     assert_eq!(delivery.generation, new_input.generation());
     assert_eq!(new.stop().sources[0].ingest.published_batches, 1);
     assert_eq!(old.status(), *old_done);
+}
+
+#[test]
+fn calibrated_clock_epoch_is_scoped_to_the_capture_generation() {
+    let config = config(2);
+    let script = fixtures::mixed_classic_fd();
+    let make_capture = || {
+        let session = CaptureSession::start(config, budget(config, 1), &[FIRST]).unwrap();
+        let receiver = session.subscribe(FIRST, 1).unwrap();
+        let input = session.input();
+        let mut adapter = adapter(FIRST, &script[..1]);
+        assert!(input
+            .poll_virtual(input.generation(), &mut adapter, 0)
+            .unwrap());
+        session.advance_clock(FLUSH).unwrap();
+        (session, receiver, input)
+    };
+
+    let (first_session, first_receiver, first_input) = make_capture();
+    let first_delivery = receive(&first_receiver);
+    let first_timestamp = first_delivery.batch.events()[0].timestamp;
+    let domain = first_timestamp.domain;
+    let first_epoch = first_input.generation().clock_epoch(domain);
+    let reference = ClockEpoch {
+        domain: ClockDomainId::new(99),
+        generation: 1,
+    };
+    let correlation = ClockCorrelation::new(ClockCalibration {
+        source: first_epoch,
+        source_resolution: first_timestamp.resolution,
+        reference,
+        anchor_tick: first_timestamp.ticks,
+        anchor_ns: 10_000,
+        rate: first_timestamp.resolution,
+        valid_ticks: first_timestamp.ticks..=first_timestamp.ticks,
+        uncertainty_ns: 2,
+    })
+    .unwrap();
+    assert_eq!(
+        correlation
+            .map(first_epoch, first_timestamp)
+            .unwrap()
+            .bounds_ns(),
+        (9_998, 10_002)
+    );
+
+    let (second_session, second_receiver, second_input) = make_capture();
+    let second_delivery = receive(&second_receiver);
+    let second_timestamp = second_delivery.batch.events()[0].timestamp;
+    let second_epoch = second_input
+        .generation()
+        .clock_epoch(second_timestamp.domain);
+    assert_eq!(first_timestamp.ticks, second_timestamp.ticks);
+    assert_ne!(first_epoch, second_epoch);
+    assert_eq!(
+        correlation.map(second_epoch, second_timestamp),
+        Err(CorrelationError::SourceMismatch)
+    );
+
+    first_session.stop();
+    second_session.stop();
 }
 
 #[test]
