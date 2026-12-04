@@ -1,6 +1,6 @@
 //! Black-box tests for bounded trace retention, query and loss provenance.
 
-use std::mem::size_of;
+use std::{mem::size_of, num::NonZeroUsize};
 
 use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
@@ -590,4 +590,117 @@ fn large_stream_stays_within_retained_byte_and_batch_budgets() {
     assert_eq!(page.rows.len(), 16);
     assert!(page.next.is_some());
     assert_eq!(page.rows[0].id.sequence, 9_888);
+}
+
+#[test]
+fn bounded_scan_resumes_sparse_queries_across_batches() {
+    let mut history = TraceHistory::new(SourceId::new(7), limits(8, 3, 8));
+    history.append(batch_of((0..2).map(can_event))).unwrap();
+    history.append(batch_of((2..5).map(can_event))).unwrap();
+    history.append(batch_of((5..8).map(can_event))).unwrap();
+
+    let mut cursor = None;
+    let mut visited = Vec::new();
+    let mut found = Vec::new();
+    for (expected, has_next) in [(3, true), (3, true), (2, false)] {
+        let before = visited.len();
+        let page = history
+            .page_with_scan_limit(
+                PageRequest { cursor, limit: 8 },
+                NonZeroUsize::new(3).unwrap(),
+                |event| {
+                    visited.push(event.id.sequence);
+                    event.id.sequence == 6
+                },
+            )
+            .unwrap();
+        assert_eq!(visited.len() - before, expected);
+        assert!(page.rows.capacity() <= 3);
+        assert_eq!(page.next.is_some(), has_next);
+        found.extend(sequences(&page.rows));
+        cursor = page.next;
+    }
+    assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(found, [6]);
+}
+
+#[test]
+fn bounded_scan_respects_row_limit_and_rejects_stale_cursor() {
+    let mut history = TraceHistory::new(SourceId::new(7), limits(8, 3, 2));
+    history.append(batch_of((0..4).map(can_event))).unwrap();
+    let scan_limit = NonZeroUsize::new(3).unwrap();
+    let mut examined = 0;
+    let page = history
+        .page_with_scan_limit(
+            PageRequest {
+                cursor: None,
+                limit: 1,
+            },
+            scan_limit,
+            |_| {
+                examined += 1;
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(examined, 1);
+    assert_eq!(sequences(&page.rows), [0]);
+    let cursor = page.next.unwrap();
+    let page = history
+        .page_with_scan_limit(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 2,
+            },
+            scan_limit,
+            |event| event.id.sequence == 3,
+        )
+        .unwrap();
+    assert_eq!(sequences(&page.rows), [3]);
+    assert_eq!(page.next, None);
+
+    history.append(batch_of([can_event(4)])).unwrap();
+    assert!(matches!(
+        history.page_with_scan_limit(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 1,
+            },
+            scan_limit,
+            |_| panic!("stale query must not inspect observations"),
+        ),
+        Err(PageError::StaleCursor)
+    ));
+}
+
+#[test]
+fn bounded_scan_validates_limits_and_empty_history_without_evaluating_filter() {
+    let history = TraceHistory::<CanFrame>::new(SourceId::new(7), limits(8, 2, 2));
+    let scan_limit = NonZeroUsize::new(1).unwrap();
+    for limit in [0, 3] {
+        assert!(matches!(
+            history.page_with_scan_limit(
+                PageRequest {
+                    cursor: None,
+                    limit,
+                },
+                scan_limit,
+                |_| panic!("invalid query must not inspect observations"),
+            ),
+            Err(PageError::PageLimitExceeded)
+        ));
+    }
+    let page = history
+        .page_with_scan_limit(
+            PageRequest {
+                cursor: None,
+                limit: 2,
+            },
+            scan_limit,
+            |_| panic!("empty history must not inspect observations"),
+        )
+        .unwrap();
+    assert!(page.rows.is_empty());
+    assert_eq!(page.rows.capacity(), 0);
+    assert_eq!(page.next, None);
 }
