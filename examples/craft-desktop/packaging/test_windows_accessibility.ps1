@@ -612,7 +612,7 @@ function Send-TargetRightClick {
                     $hit.ControlType.ProgrammaticName, $hit.Name, $hit.ProcessId, $hit.IsOffscreen, `
                     $hitBounds.X, $hitBounds.Y, $hitBounds.Width, $hitBounds.Height
                 if ($hit.ProcessId -eq $Process.Id -and -not $hit.IsOffscreen -and
-                    $hit.ControlType -eq $current.ControlType -and $hit.Name -ceq $current.Name -and
+                    [System.Windows.Automation.Automation]::Compare($Element, $hitElement) -and
                     $candidateX -ge $hitBounds.X -and $candidateX -lt $hitBounds.Right -and
                     $candidateY -ge $hitBounds.Y -and $candidateY -lt $hitBounds.Bottom) {
                     $x = $candidateX
@@ -639,6 +639,12 @@ function Send-TargetRightClick {
     [void] (Assert-ClipboardWindowForeground -Process $Process)
     if ([CanexusClipboardNative]::WindowProcessIdAt($x, $y) -ne $Process.Id) {
         throw 'The target window changed while the pointer was settling; no right-click was sent.'
+    }
+    $settledPoint = [System.Windows.Point]::new([double] $x, [double] $y)
+    $settledElement = [System.Windows.Automation.AutomationElement]::FromPoint($settledPoint)
+    if ($null -eq $settledElement -or
+        -not [System.Windows.Automation.Automation]::Compare($Element, $settledElement)) {
+        throw 'The target cell changed while the pointer was settling; no right-click was sent.'
     }
     $targetBounds = $current.BoundingRectangle
     Write-Host ("Windows clipboard pointer: target {0} '{1}' PID {2} bounds=({3:N0},{4:N0},{5:N0},{6:N0}); confirmed point=({7},{8}); UIA point hit={9}" -f `
