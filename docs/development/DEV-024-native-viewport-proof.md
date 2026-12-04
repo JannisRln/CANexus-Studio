@@ -37,6 +37,12 @@ cargo run --locked -p canexus-studio --example native_viewport_proof
 
 Record a result per platform/backend rather than inferring Windows, X11 or Wayland behavior from a build. No native interaction was performed as part of this source change; the manual procedure remains outstanding.
 
+## Local X11 evidence
+
+On Linux x86_64 with Rust 1.100.0, an isolated 1440 × 900 Xvfb display and a private D-Bus session ran the built example. AT-SPI activated the root controls and X11 window discovery confirmed the independently titled child. Two float and root-redock cycles retained the observation count. A subsequent `WM_DELETE_WINDOW` message to the child restored the inline panel with the same count and kept the original root window open. The forced embedded fallback reported `EmbeddedWindow`, stayed inside the root window and retained the count after redock.
+
+This verifies the local X11 probe scope. Child-window accessibility, Windows and Wayland interaction, mixed-DPI/multi-monitor behavior and production docking acceptance remain open.
+
 ## Scope boundary
 
 The panel model uses `Arc<Mutex<_>>` because deferred viewport callbacks require `Send + Sync`; it remains independently owned by the root application. A child close request and the child **Redock panel** action both transition the root presentation back inline. The example detects `ViewportClass::EmbeddedWindow` and labels the fallback explicitly. It does not persist geometry/layout, restore missing monitors, validate DPI transitions, implement Craft docking, or establish accessibility, focus, measurement-lifetime, or product release behavior. Those remain separate DEV-022/024/025 evidence gates.
