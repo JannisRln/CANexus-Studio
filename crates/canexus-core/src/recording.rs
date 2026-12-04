@@ -201,9 +201,8 @@ impl<T: Send + Sync + 'static> Recorder<T> {
         let worker = thread::Builder::new()
             .name("canexus-recorder".into())
             .spawn(move || {
-                let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                    run_writer(writer, &worker_shared)
-                }));
+                let outcome =
+                    panic::catch_unwind(AssertUnwindSafe(|| run_writer(writer, &worker_shared)));
                 if outcome.is_err() {
                     worker_shared.fail(RecordingFailure::WorkerFailed);
                 }
@@ -348,7 +347,9 @@ fn run_writer<T>(mut writer: impl RecordingWriter<T>, shared: &Shared<T>) {
             return;
         }
         let mut state = shared.state.lock().expect("recorder state");
-        state.status.written_events =
-            state.status.written_events.saturating_add(batch.len() as u64);
+        state.status.written_events = state
+            .status
+            .written_events
+            .saturating_add(batch.len() as u64);
     }
 }
