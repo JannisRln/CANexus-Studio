@@ -804,7 +804,9 @@ function Wait-ForAcceptedEvents {
     param(
         [System.Diagnostics.Process] $Process,
         [int] $MinimumAccepted,
-        [int] $TimeoutSeconds
+        [int] $TimeoutSeconds,
+        [ValidateRange(1, 1000)]
+        [int] $PollMilliseconds = 100
     )
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -826,7 +828,7 @@ function Wait-ForAcceptedEvents {
                 }
             }
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds $PollMilliseconds
     }
     throw "Capture did not reach $MinimumAccepted accepted events within $TimeoutSeconds seconds (last UIA value: $lastAccepted)."
 }
@@ -1284,7 +1286,20 @@ public static class CanexusKeyboardNative {
     Invoke-WindowElement -Element $start -Name 'Start'
     [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
 
-    $fdRow = Wait-ForWindowElement -Window $window -Name '1' -TimeoutSeconds $TimeoutSeconds
+    $accepted = Wait-ForAcceptedEvents -Process $application -MinimumAccepted 3 `
+        -TimeoutSeconds $TimeoutSeconds -PollMilliseconds 10
+    Write-Host ("Windows UI Automation: observed {0} accepted events; freezing the view before FD row selection." -f $accepted)
+    $freeze = Wait-ForApplicationElement -Process $application -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $freeze -Name 'Freeze view'
+    [void] (Wait-ForApplicationElement -Process $application -Name 'View frozen' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    # Reacquire from the frozen, current window and require a selectable row
+    # control. Both Trace panes render sequence 1 from the same snapshot.
+    $window = Get-ApplicationWindow -Process $application
+    $fdRow = Wait-ForWindowElement -Window $window -Name '1' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $fdRow -Name 'Sequence 1'
     $fdDetails = 'DLC 15 {0} 64 payload bytes' -f [char] 0x00b7
     [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
