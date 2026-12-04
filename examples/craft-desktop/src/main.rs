@@ -2254,11 +2254,10 @@ mod tests {
 
         assert!(app.frozen.is_none());
         assert!(Arc::ptr_eq(&app.output, &output));
-        assert!(
-            app.capture
-                .as_ref()
-                .is_some_and(|capture| !capture.is_stopping())
-        );
+        assert!(app
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.is_stopping()));
         assert_eq!(app.trace.mode, TraceMode::Fixed);
         assert!(!app.trace.jump_to_live_pending);
         assert!(app.comparison_trace.jump_to_live_pending);
