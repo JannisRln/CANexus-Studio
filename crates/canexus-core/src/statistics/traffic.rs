@@ -52,7 +52,9 @@ impl FrameCounts {
                 .fd_frames
                 .checked_add(u64::from(flags.format == CanFormat::Fd))?,
             remote_frames: self.remote_frames.checked_add(u64::from(flags.remote))?,
-            payload_bytes: self.payload_bytes.checked_add(u64::from(frame.data_len()))?,
+            payload_bytes: self
+                .payload_bytes
+                .checked_add(u64::from(frame.data_len()))?,
         })
     }
 }
@@ -186,7 +188,9 @@ mod tests {
     use crate::{
         can::{CanFrameFlags, CanId},
         event::RawEventId,
-        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
     };
 
     fn channel(source: u64, channel: u32) -> TrafficChannel {
@@ -315,7 +319,10 @@ mod tests {
             second.channels()[0].rx.frames_per_second(second.elapsed()),
             Some(0.0)
         );
-        assert_eq!(first.channels()[0].rx.frames_per_second(Duration::ZERO), None);
+        assert_eq!(
+            first.channels()[0].rx.frames_per_second(Duration::ZERO),
+            None
+        );
     }
 
     #[test]
@@ -329,7 +336,10 @@ mod tests {
         };
         window.channels[0].rx = previous;
         let event = observation(a, EventDirection::Rx, CanFrameFlags::FD, 1, &[1]);
-        assert_eq!(window.observe(&event), Err(TrafficError::CounterOverflow(a)));
+        assert_eq!(
+            window.observe(&event),
+            Err(TrafficError::CounterOverflow(a))
+        );
         assert_eq!(window.channels[0].rx, previous);
         assert_eq!(window.channels[0].tx, FrameCounts::default());
     }
