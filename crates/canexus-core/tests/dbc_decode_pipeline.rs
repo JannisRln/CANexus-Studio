@@ -5,7 +5,10 @@ use std::time::Duration;
 use canexus_core::{
     can::CanFrame,
     dbc::{
-        signal::{DbcByteOrder, DbcRawValue, DbcSignalLayout, DbcSignedness},
+        signal::{
+            DbcByteOrder, DbcPhysicalConversion, DbcPhysicalValue, DbcRawValue, DbcSignalLayout,
+            DbcSignedness,
+        },
         DbcCatalog, DbcChannel, DbcSource, DbcSourceId,
     },
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
@@ -51,6 +54,7 @@ fn captured_frame_is_decoded_using_the_selected_read_only_interpretation() {
     let intel = DbcSignalLayout::new(0, 16, DbcByteOrder::Intel, DbcSignedness::Unsigned).unwrap();
     let motorola =
         DbcSignalLayout::new(7, 16, DbcByteOrder::Motorola, DbcSignedness::Unsigned).unwrap();
+    let scaled = DbcPhysicalConversion::new(0.1, -40.0).unwrap();
     let first = DbcSourceId::new(1);
     let second = DbcSourceId::new(2);
     let can_id = fixture.frame.id();
@@ -60,8 +64,16 @@ fn captured_frame_is_decoded_using_the_selected_read_only_interpretation() {
             channel: fixture.channel,
         },
         vec![
-            DbcSource::new(first, true, [(can_id, intel)]).unwrap(),
-            DbcSource::new(second, true, [(can_id, motorola)]).unwrap(),
+            DbcSource::new(first, true, [(can_id, (intel, scaled))]).unwrap(),
+            DbcSource::new(
+                second,
+                true,
+                [(
+                    can_id,
+                    (motorola, DbcPhysicalConversion::new(1.0, 0.0).unwrap()),
+                )],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -69,16 +81,21 @@ fn captured_frame_is_decoded_using_the_selected_read_only_interpretation() {
     let default = catalog.default_interpretation(observed).unwrap();
     assert_eq!(default.event, original.id);
     assert_eq!(default.dbc_source, first);
+    let raw = default.definition.0.decode(&observed.value).unwrap();
+    assert_eq!(raw, DbcRawValue::Unsigned(0x3412));
     assert_eq!(
-        default.definition.decode(&observed.value),
-        Ok(DbcRawValue::Unsigned(0x3412))
+        default.definition.1.convert(raw),
+        Ok(DbcPhysicalValue {
+            raw,
+            physical: 1293.0
+        })
     );
     let alternatives: Vec<_> = catalog
         .interpretations(observed)
         .map(|interpretation| {
             (
                 interpretation.dbc_source,
-                interpretation.definition.decode(&observed.value).unwrap(),
+                interpretation.definition.0.decode(&observed.value).unwrap(),
             )
         })
         .collect();
@@ -94,7 +111,7 @@ fn captured_frame_is_decoded_using_the_selected_read_only_interpretation() {
     let default = catalog.default_interpretation(observed).unwrap();
     assert_eq!(default.dbc_source, second);
     assert_eq!(
-        default.definition.decode(&observed.value),
+        default.definition.0.decode(&observed.value),
         Ok(DbcRawValue::Unsigned(0x1234))
     );
     assert_eq!(*observed, original);
