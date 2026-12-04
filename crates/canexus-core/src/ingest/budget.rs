@@ -13,20 +13,38 @@ pub struct BatchBudget(Arc<Usage>);
 
 #[derive(Debug)]
 struct Usage {
+    target: usize,
     limit: usize,
     live: AtomicUsize,
     peak: AtomicUsize,
 }
 
 impl BatchBudget {
-    /// Creates a budget for staged and published batch storage.
+    /// Creates a budget whose byte target and admission limit are the same.
     #[must_use]
     pub fn new(limit_bytes: usize) -> Self {
-        Self(Arc::new(Usage {
-            limit: limit_bytes,
-            live: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        }))
+        Self::with_burst_reserve(limit_bytes, limit_bytes)
+            .expect("equal target and limit are valid")
+    }
+
+    /// Creates a budget that can temporarily exceed its target up to the admission limit.
+    /// Returns `None` if the byte target exceeds the limit.
+    #[must_use]
+    pub fn with_burst_reserve(target_bytes: usize, limit_bytes: usize) -> Option<Self> {
+        (target_bytes <= limit_bytes).then(|| {
+            Self(Arc::new(Usage {
+                target: target_bytes,
+                limit: limit_bytes,
+                live: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }))
+        })
+    }
+
+    /// Soft target for shared batch bytes. Admission continues up to the limit.
+    #[must_use]
+    pub fn target_bytes(&self) -> usize {
+        self.0.target
     }
 
     /// Maximum charge across all producers sharing this budget.
@@ -86,6 +104,22 @@ impl Drop for BatchLease {
 mod tests {
     use super::*;
     use std::{sync::Barrier, thread};
+
+    #[test]
+    fn reserve_can_cross_the_target_but_not_the_limit() {
+        assert!(BatchBudget::with_burst_reserve(65, 64).is_none());
+        let budget = BatchBudget::with_burst_reserve(32, 64).unwrap();
+        assert_eq!(budget.target_bytes(), 32);
+        assert_eq!(budget.limit_bytes(), 64);
+        let steady = budget.reserve(32).unwrap();
+        let burst = budget.reserve(32).unwrap();
+        assert!(budget.reserve(1).is_none());
+        drop(burst);
+        assert_eq!(budget.live_bytes(), 32);
+        assert_eq!(budget.peak_bytes(), 64);
+        drop(steady);
+        assert_eq!(budget.live_bytes(), 0);
+    }
 
     #[test]
     fn concurrent_reservations_cannot_overcommit() {
