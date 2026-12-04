@@ -519,6 +519,7 @@ impl Panels<'_> {
                         [width, 24.0],
                         egui::Button::new(label.clone()).sense(egui::Sense::click_and_drag()),
                     );
+                    header.clone().on_hover_text("Shift+F10 to open column filter");
                     if header.clicked() {
                         controls.descending = controls.sort == column && !controls.descending;
                         controls.sort = column;
@@ -541,9 +542,64 @@ impl Panels<'_> {
                                 });
                         }
                     }
-                    egui::Popup::context_menu(&header)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| column_filter_menu(ui, controls, column, filter_label));
+                    let popup_id = header.id.with("popup");
+                    let keyboard_open_id = header.id.with("keyboard-filter-open");
+                    let focus_editor_id = header.id.with("keyboard-filter-focus-editor");
+                    let keyboard_open = ui.ctx().data(|data| {
+                        data.get_temp::<bool>(keyboard_open_id).unwrap_or(false)
+                    });
+                    let focused = ui.ctx().memory(|memory| memory.focused()) == Some(header.id);
+                    let shortcut_pressed = focused
+                        && ui.ctx().input(|input| {
+                            input.events.iter().any(|event| matches!(event,
+                                egui::Event::Key { key: egui::Key::F10, pressed: true, modifiers, .. }
+                                    if modifiers.shift
+                            ) || matches!(event,
+                                egui::Event::Key { key: egui::Key::Menu, pressed: true, .. }
+                            ))
+                        });
+                    if shortcut_pressed {
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(keyboard_open_id, true);
+                            data.insert_temp(focus_editor_id, true);
+                        });
+                    }
+                    let keyboard_open = keyboard_open || shortcut_pressed;
+                    if keyboard_open {
+                        let popup = egui::Popup::menu(&header)
+                            .open_memory(if shortcut_pressed {
+                                Some(egui::SetOpenCommand::Bool(true))
+                            } else {
+                                None
+                            })
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                        popup.show(|ui| {
+                            let focus_editor = ui.ctx().data_mut(|data| {
+                                data.get_temp::<bool>(focus_editor_id).unwrap_or(false)
+                            });
+                            column_filter_menu(
+                                ui,
+                                controls,
+                                column,
+                                filter_label,
+                                focus_editor,
+                            );
+                            if focus_editor {
+                                ui.ctx().data_mut(|data| data.remove::<bool>(focus_editor_id));
+                            }
+                        });
+                        if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                            let restore_focus = ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
+                            ui.ctx().data_mut(|data| data.remove::<bool>(keyboard_open_id));
+                            if restore_focus {
+                                header.request_focus();
+                            }
+                        }
+                    } else {
+                        egui::Popup::context_menu(&header)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| column_filter_menu(ui, controls, column, filter_label, false));
+                    }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
                             trace.columns.move_column(source.column, column);
@@ -678,7 +734,13 @@ fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: Trac
     });
 }
 
-fn column_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, column: Column, label: &str) {
+fn column_filter_menu(
+    ui: &mut egui::Ui,
+    controls: &mut ModeControls,
+    column: Column,
+    label: &str,
+    focus_editor: bool,
+) {
     ui.strong(format!("{label} view filter"));
     if let Some(value) = controls.column_filter_text_mut(column) {
         let response = ui.add(
@@ -687,8 +749,14 @@ fn column_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, column: Co
                 .desired_width(180.0),
         );
         response.accessible_name("Column filter expression");
+        if focus_editor {
+            response.request_focus();
+        }
     } else {
-        ui.selectable_value(&mut controls.format, None, "All");
+        let all = ui.selectable_value(&mut controls.format, None, "All");
+        if focus_editor {
+            all.request_focus();
+        }
         ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
         ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
     }
