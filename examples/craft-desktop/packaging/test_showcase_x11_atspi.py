@@ -65,6 +65,61 @@ def wait_for(description, predicate, timeout=10):
     raise AssertionError(f"timed out waiting for {description}")
 
 
+def key(window, *keys):
+    for key_name in keys:
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "--window", window, key_name],
+            check=True,
+            timeout=5,
+        )
+        time.sleep(0.12)
+
+
+def select_empty_state_by_keyboard(window, pid):
+    focused = None
+    for _ in range(16):
+        nodes = desktop_nodes()
+        focused = next(
+            (
+                (attr(node, "get_role_name"), attr(node, "get_name"))
+                for node in pid_nodes(nodes, pid)
+                if node.get_state_set().contains(Atspi.StateType.FOCUSED)
+            ),
+            None,
+        )
+        if focused == ("combo box", "Synthetic state"):
+            break
+        key(window, "Tab")
+    else:
+        raise AssertionError(
+            f"Tab navigation did not focus the Synthetic state combo box; last focus was {focused}"
+        )
+
+    # The combo options are ordered Ready, Active, Error, Empty. Opening the
+    # focused combo leaves focus on the combo; four Down presses enter the
+    # first option and advance to Empty without a click.
+    key(window, "Return", "Down", "Down", "Down", "Down", "Return")
+    time.sleep(0.5)
+    wait_for(
+        "keyboard-selected Empty state rendered through AT-SPI",
+        lambda nodes: (
+            nodes
+            if all(
+                any(
+                    attr(node, "get_role_name") == "label"
+                    and attr(node, "get_name") == expected
+                    for node in pid_nodes(nodes, pid)
+                )
+                for expected in (
+                    "No matching samples",
+                    "No sample is available in the empty state.",
+                )
+            )
+            else None
+        ),
+    )
+
+
 def check(binary):
     for command in ("gdbus", "xdotool"):
         if shutil.which(command) is None:
@@ -165,6 +220,11 @@ def check(binary):
                                          ("toggle button", "Light"), ("toggle button", "Dark")}), None),
                 )
                 print(f"Tab focus reached {focus[0]} {focus[1]!r}.")
+                select_empty_state_by_keyboard(window, app.pid)
+                print(
+                    "Keyboard navigation selected Synthetic state > Empty; AT-SPI exposed "
+                    "the empty table and Inspector messages."
+                )
             finally:
                 if app.poll() is None:
                     app.terminate()
