@@ -1,7 +1,13 @@
-use std::{env, ffi::OsString, mem::size_of, process::ExitCode, time::Duration};
+use std::{
+    env, ffi::OsString, fs::File, io::Read, mem::size_of, process::ExitCode, time::Duration,
+};
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
+    dbc::{
+        import::{parse_dbc_source, DbcImportError},
+        DbcCatalog, DbcChannel, DbcSourceId,
+    },
     event::{ChannelId, EventDirection, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
     session::{CaptureSession, FlushClock, SessionConfig},
@@ -12,8 +18,10 @@ use canexus_core::{
 };
 
 const SOURCE: SourceId = SourceId::new(1);
+const DBC_SOURCE: DbcSourceId = DbcSourceId::new(1);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli --help           Show this help\n";
+const MAX_DBC_BYTES: u64 = 1_048_576;
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
@@ -45,6 +53,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
         [command, options @ ..] if command == "virtual-trace" => {
             virtual_trace(TraceFilter::parse(options)?)
         }
+        [command, path, channel] if command == "virtual-signals" => {
+            let channel = channel
+                .parse::<u32>()
+                .map_err(|_| format!("invalid channel `{channel}`\n\n{HELP}"))?;
+            virtual_signals(path, ChannelId::new(channel))
+        }
+        [command, ..] if command == "virtual-signals" => Err(format!(
+            "virtual-signals requires a DBC file and channel\n\n{HELP}"
+        )),
         [command, trailing @ ..] if command == "--help" || command == "-h" => {
             Err(format!("unexpected argument `{}`\n\n{HELP}", trailing[0]))
         }
@@ -113,6 +130,17 @@ impl TraceFilter {
 }
 
 fn virtual_trace(filter: TraceFilter) -> Result<(), String> {
+    let (history, status) = capture_virtual()?;
+    print_virtual_trace(&history, &status, filter)
+}
+
+fn capture_virtual() -> Result<
+    (
+        TraceHistory<CanFrame>,
+        std::sync::Arc<canexus_core::session::SessionStatus>,
+    ),
+    String,
+> {
     let fixtures = fixtures::mixed_classic_fd();
     let ingest = IngestConfig::new(fixtures.len(), 2, 1)
         .map_err(|error| format!("Invalid capture limits: {error:?}"))?;
@@ -205,6 +233,23 @@ fn virtual_trace(filter: TraceFilter) -> Result<(), String> {
         return Err("Capture, delivery, and retained Trace counts do not match".into());
     }
 
+    Ok((history, status))
+}
+
+fn print_virtual_trace(
+    history: &TraceHistory<CanFrame>,
+    status: &canexus_core::session::SessionStatus,
+    filter: TraceFilter,
+) -> Result<(), String> {
+    let fixtures = fixtures::mixed_classic_fd();
+    let source = status
+        .sources
+        .first()
+        .ok_or_else(|| "Capture source status is unavailable".to_string())?;
+    let subscription = status
+        .subscriptions
+        .first()
+        .ok_or_else(|| "Capture receiver status is unavailable".to_string())?;
     let page = history
         .page_with(
             PageRequest {
@@ -275,4 +320,126 @@ fn virtual_trace(filter: TraceFilter) -> Result<(), String> {
         println!("selection\tmatched={matched}");
     }
     Ok(())
+}
+
+fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
+    let dbc = read_dbc(path)?;
+    let channel_catalog = DbcChannel {
+        source: SOURCE,
+        channel,
+    };
+    let source = parse_dbc_source(DBC_SOURCE, true, &dbc)
+        .map_err(|error| format!("DBC import failed: {}", format_dbc_error(error)))?;
+    let catalog = DbcCatalog::new(channel_catalog, vec![source])
+        .map_err(|error| format!("DBC catalog failed: {error:?}"))?;
+    let (history, _) = capture_virtual()?;
+    let page = history
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: history.stats().retained_events,
+            },
+            |_| true,
+        )
+        .map_err(|error| format!("Cannot query Trace history: {error:?}"))?;
+
+    let mut rows = Vec::new();
+    for event in page
+        .rows
+        .into_iter()
+        .filter(|event| event.channel == channel)
+    {
+        for interpretation in catalog.interpretations(event) {
+            for signal in &interpretation.definition.signals {
+                let raw = signal.layout.decode(&event.value).map_err(|error| {
+                    format!(
+                        "signal decode failed for event {}:{} message `{}` signal `{}`: {error:?}",
+                        event.id.source.get(),
+                        event.id.sequence,
+                        interpretation.definition.name,
+                        signal.name
+                    )
+                })?;
+                let physical = signal.conversion.convert(raw).map_err(|error| {
+                    format!(
+                        "signal decode failed for event {}:{} message `{}` signal `{}`: {error:?}",
+                        event.id.source.get(),
+                        event.id.sequence,
+                        interpretation.definition.name,
+                        signal.name
+                    )
+                })?;
+                rows.push(format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    event.id.source.get(),
+                    event.id.sequence,
+                    event.channel.get(),
+                    format_can_id(interpretation.can_id),
+                    escape_tsv(&interpretation.definition.name),
+                    escape_tsv(&signal.name),
+                    format_raw(physical.raw),
+                    physical.physical,
+                    escape_tsv(&signal.unit)
+                ));
+            }
+        }
+    }
+    println!("event_source\tevent_seq\tchannel\tframe_id\tmessage\tsignal\traw\tphysical\tunit");
+    for row in rows {
+        println!("{row}");
+    }
+    Ok(())
+}
+
+fn read_dbc(path: &str) -> Result<String, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read DBC file `{path}`: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read DBC file `{path}`: expected a regular file"
+        ));
+    }
+    let file =
+        File::open(path).map_err(|error| format!("cannot read DBC file `{path}`: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DBC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read DBC file `{path}`: {error}"))?;
+    if bytes.len() as u64 > MAX_DBC_BYTES {
+        return Err(format!(
+            "cannot read DBC file `{path}`: exceeds the 1 MiB input limit"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("cannot read DBC file `{path}`: input is not valid UTF-8"))
+}
+
+fn format_dbc_error(error: DbcImportError) -> String {
+    format!("line {}: {:?}", error.line, error.kind)
+}
+
+fn format_raw(value: canexus_core::dbc::signal::DbcRawValue) -> String {
+    match value {
+        canexus_core::dbc::signal::DbcRawValue::Unsigned(value) => value.to_string(),
+        canexus_core::dbc::signal::DbcRawValue::Signed(value) => value.to_string(),
+    }
+}
+
+fn format_can_id(id: canexus_core::can::CanId) -> String {
+    let width = if id.is_extended() { 8 } else { 3 };
+    format!("{:0width$X}", id.raw())
+}
+
+fn escape_tsv(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }

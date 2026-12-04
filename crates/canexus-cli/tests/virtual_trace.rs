@@ -9,6 +9,102 @@ fn cli(arguments: &[&str]) -> std::process::Output {
         .expect("CLI process starts")
 }
 
+fn dbc_path() -> String {
+    format!(
+        "{}/tests/fixtures/virtual_signals.dbc",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+#[test]
+fn virtual_signals_imports_dbc_and_prints_raw_and_scaled_values() {
+    let path = dbc_path();
+    let output = cli(&["virtual-signals", &path, "0"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(
+        rows[0],
+        "event_source\tevent_seq\tchannel\tframe_id\tmessage\tsignal\traw\tphysical\tunit"
+    );
+    assert_eq!(rows[1], "1\t0\t0\t123\tEngine\tSpeed\t13330\t1293\tkm/h");
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn virtual_signals_returns_header_for_channels_without_matching_definitions() {
+    let path = dbc_path();
+    for channel in ["1", "4294967295"] {
+        let output = cli(&["virtual-signals", &path, channel]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 1);
+    }
+}
+
+#[test]
+fn virtual_signals_reports_read_and_import_errors_before_capture() {
+    let missing = cli(&["virtual-signals", "/definitely/missing/canexus.dbc", "0"]);
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8(missing.stderr)
+        .unwrap()
+        .contains("cannot read DBC file"));
+
+    let path = std::env::temp_dir().join(format!("canexus-invalid-{}.dbc", std::process::id()));
+    std::fs::write(&path, "BO_ invalid\n").unwrap();
+    let path_text = path.to_str().unwrap();
+    let invalid = cli(&["virtual-signals", path_text, "0"]);
+    std::fs::write(&path, [0xff]).unwrap();
+    let invalid_utf8 = cli(&["virtual-signals", path_text, "0"]);
+    let _ = std::fs::remove_file(path);
+    assert!(!invalid_utf8.status.success());
+    assert!(invalid_utf8.stdout.is_empty());
+    assert!(String::from_utf8(invalid_utf8.stderr)
+        .unwrap()
+        .contains("input is not valid UTF-8"));
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8(invalid.stderr)
+        .unwrap()
+        .contains("DBC import failed"));
+}
+
+#[test]
+fn virtual_signals_distinguishes_decode_errors_and_enforces_input_limit() {
+    let decode_path =
+        std::env::temp_dir().join(format!("canexus-decode-{}.dbc", std::process::id()));
+    std::fs::write(
+        &decode_path,
+        "BO_ 291 Engine: 8 ECU\n SG_ TooLong : 0|24@1+ (1,0) [0|1] \"\" ECU\n",
+    )
+    .unwrap();
+    let decode_output = cli(&["virtual-signals", decode_path.to_str().unwrap(), "0"]);
+    let _ = std::fs::remove_file(decode_path);
+    assert!(!decode_output.status.success());
+    assert!(decode_output.stdout.is_empty());
+    assert!(String::from_utf8(decode_output.stderr)
+        .unwrap()
+        .contains("signal decode failed"));
+
+    let large_path = std::env::temp_dir().join(format!("canexus-large-{}.dbc", std::process::id()));
+    std::fs::write(&large_path, vec![b' '; 1_048_577]).unwrap();
+    let large_output = cli(&["virtual-signals", large_path.to_str().unwrap(), "0"]);
+    let _ = std::fs::remove_file(large_path);
+    assert!(!large_output.status.success());
+    assert!(large_output.stdout.is_empty());
+    assert!(String::from_utf8(large_output.stderr)
+        .unwrap()
+        .contains("1 MiB input limit"));
+}
+
 #[test]
 fn virtual_trace_prints_classic_and_fd_frames_with_clean_delivery() {
     let output = cli(&["virtual-trace"]);
