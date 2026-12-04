@@ -12,8 +12,8 @@ The `992c862` checkpoint below is a historical record; the current main integrat
 
 ## DEV-035 DBC interpretation priority (2026-12-04)
 
-- Ownership: Core DBC foundation on `feat/DEV-035-dbc-interpretation-priority`; this branch owns `crates/canexus-core/src/dbc.rs`, its public API integration tests and a dedicated evidence note. The only shared Rust edit is the new module export. Independent of DEV-011 parser/decoder delivery, DEV-025 GUI work and DEV-034 statistics.
-- Status: In Progress. REQ-DBC-006/007 selection semantics only; REQ-DBC-008 identity is proposed and receives partial runtime provenance groundwork. No parser, decoded signal calculation, project schema, GUI, or product requirement verification is claimed.
+- Ownership: Core DBC foundation on `feat/DEV-035-dbc-interpretation-priority`; this branch owns `crates/canexus-core/src/dbc.rs`, its public API integration tests and a dedicated evidence note. The only shared Rust edit is the new module export. Independent of DEV-011 parser/decoder delivery, DEV-025 GUI work and parallel statistics work.
+- Status: implementation submitted; CI pending. See [DEV-035 evidence](DEV-035-dbc-priority.md). REQ-DBC-006/007 selection semantics only; REQ-DBC-008 identity is proposed and receives partial runtime provenance groundwork. No parser, decoded signal calculation, project schema, GUI, or product requirement verification is claimed.
 - Local Rust toolchain is unavailable in this session; exact-head Actions results are required before integration. Shared backlog/status must be reconciled with current main when merging.
 
 ## DEV-025 Trace filter and cell-action completion (2026-12-03)
