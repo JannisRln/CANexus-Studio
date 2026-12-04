@@ -1,4 +1,4 @@
-//! Bounded read-only import of the integer subset of DBC text.
+//! Read-only import of the integer subset of DBC text.
 //!
 //! The parser consumes caller-owned UTF-8 text and performs no filesystem access.
 //! It accepts `BO_`, `SG_` and `SIG_VALTYPE_` declarations. Other DBC directives
