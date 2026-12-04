@@ -8,3 +8,9 @@ The importer accepts caller-owned UTF-8 text and produces a read-only source for
 | REQ-DBC-002/008 (proposed), REQ-DBC-006/007 (accepted) | Imported geometry and conversion use the existing typed CAN model. The ordered catalog selects a source before decoding. | The virtual capture fixture selects an imported definition and computes a physical value from a delivered CAN frame. The raw integer and CAN observation are preserved. The local fixture and Core Clippy passed. Coverage remains partial. |
 
 Callers that load files own path resolution, input size and encoding policy. The importer supports plain integer decoding and preserves units. Multiplexing, floating-point signal types, value tables, encoding, GUI integration and project-file loading remain open.
+
+Review follow-up: recognize global multiline `CM_` comments and targeted comments
+with tab or repeated-space separators without treating the bare `CM_` namespace
+symbol as a declaration. Two regression tests cover fabricated message/signal
+lines and an unterminated global comment. The PR now targets `main` after #102;
+require fresh exact-head Windows/Linux checks before integration.
