@@ -277,6 +277,67 @@ def enter_at_screen_position(label, value):
     subprocess.run(["xdotool", "type", value], check=True, timeout=5)
 
 
+def focused_accessibles(nodes):
+    result = []
+    for role, name, node in nodes:
+        try:
+            if node.get_state_set().contains(Atspi.StateType.FOCUSED):
+                result.append((role, name))
+        except (AttributeError, GLib.Error):
+            continue
+    return result
+
+
+def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24):
+    anchor = find(anchor_name, "button")
+    assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
+    poll(lambda nodes: True if ("button", anchor_name) in focused_accessibles(nodes) else None,
+         f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
+    find(target_name, role)
+    last_focus = []
+    for step in range(1, max_tabs + 1):
+        subprocess.run(["xdotool", "key", "Tab"], check=True, timeout=5)
+
+        def reached_target(nodes):
+            nonlocal last_focus
+            last_focus = focused_accessibles(nodes)
+            return True if (role, target_name) in last_focus else None
+
+        try:
+            poll(reached_target, f"Tab did not focus {target_name!r}", timeout=0.4)
+            print(f"Reached {target_name!r} with {step} Tab key(s)", flush=True)
+            return
+        except AssertionError:
+            if current_app is not None and current_app.poll() is not None:
+                raise
+    raise AssertionError(
+        f"Tab did not reach {target_name!r} after {max_tabs} keys; "
+        f"last focused controls were {last_focus!r}"
+    )
+
+
+def verify_keyboard_column_filter(assert_ids, all_ids):
+    """Open a focused column menu with Shift+F10, type a filter, then restore focus with Escape."""
+    tab_to_accessible("Active filters: 0", "CAN ID")
+    subprocess.run(["xdotool", "key", "shift+F10"], check=True, timeout=5)
+    poll(
+        lambda nodes: True if ("entry", "Column filter expression")
+        in focused_accessibles(nodes) else None,
+        "Shift+F10 did not open the column filter editor with keyboard focus",
+    )
+    subprocess.run(["xdotool", "type", "120/7F0"], check=True, timeout=5)
+    assert_ids({"123"})
+    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    poll(
+        lambda nodes: True if ("button", "CAN ID") in focused_accessibles(nodes) else None,
+        "Escape did not return keyboard focus to the CAN ID header",
+    )
+    assert_ids({"123"})
+    click("Clear filters")
+    assert_ids(all_ids)
+    print("Passed Tab, Shift+F10, editor typing, filter apply and Escape focus restore")
+
+
 def verify_trace_filters():
     """Exercise all new filter forms and cell actions with stopped virtual capture."""
     def assert_ids(expected):
@@ -389,6 +450,7 @@ def verify_trace_filters():
     assert_ids({"123", "456"})
     click_at_screen_position("Clear filters", "button")
     assert_ids(all_ids)
+    verify_keyboard_column_filter(assert_ids, all_ids)
     print("Passed native Trace ID, numeric and payload expressions, header/cell actions and independent clear")
 
 
