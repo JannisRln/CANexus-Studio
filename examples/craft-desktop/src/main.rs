@@ -743,12 +743,13 @@ fn column_filter_menu(
 ) {
     ui.strong(format!("{label} view filter"));
     if let Some(value) = controls.column_filter_text_mut(column) {
-        let response = ui.add(
-            egui::TextEdit::singleline(value)
-                .hint_text("Filter expression")
-                .desired_width(180.0),
-        );
-        response.accessible_name("Column filter expression");
+        let response = ui
+            .add(
+                egui::TextEdit::singleline(value)
+                    .hint_text("Filter expression")
+                    .desired_width(180.0),
+            )
+            .accessible_name("Column filter expression");
         if focus_editor {
             response.request_focus();
         }
