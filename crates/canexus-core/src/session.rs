@@ -31,6 +31,7 @@ use crate::{
         BatchBudget, BatchLoss, BoundedIngest, ConsumerStats, IngestConfig, IngestError,
         IngestStats, LossReason, OverflowPolicy, SharedBatch,
     },
+    time::{correlation::ClockEpoch, ClockDomainId},
     virtual_can::{VirtualCanAdapter, VirtualCanError},
     SourceId,
 };
@@ -40,6 +41,25 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// Lifetime identity for observations, results and subscriptions.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Generation(u64);
+
+impl Generation {
+    /// Creates a clock epoch for a counter that remained uninterrupted for
+    /// this entire capture session.
+    ///
+    /// Use this identity when applying calibrated correlation to a captured
+    /// timestamp. If a device clock resets or reconnects during the session,
+    /// the caller must track that lifecycle and use a separate epoch identity.
+    /// Keep session-derived epochs in a namespace separate from epochs assigned
+    /// by other systems. Session generations are process-local and are neither
+    /// globally unique nor suitable for persistence across process restarts.
+    #[must_use]
+    pub const fn clock_epoch(self, domain: ClockDomainId) -> ClockEpoch {
+        ClockEpoch {
+            domain,
+            generation: self.0,
+        }
+    }
+}
 
 /// Chooses the monotonic clock used for flush deadlines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

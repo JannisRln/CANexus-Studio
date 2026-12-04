@@ -10,6 +10,10 @@ use std::ops::RangeInclusive;
 ///
 /// The caller must allocate a fresh generation after a reset, reconnect or
 /// change of clock identity, and must not reuse identities across captures.
+/// Generation values are scoped to the identity provider. Callers combining
+/// independently assigned epochs with capture-session generations must keep
+/// those namespaces separate. Process-local identities must not be persisted
+/// or compared across process restarts.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ClockEpoch {
     /// Domain of the clock counter.
