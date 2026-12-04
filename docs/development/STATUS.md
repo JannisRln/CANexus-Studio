@@ -10,6 +10,12 @@
 
 The `992c862` checkpoint below is a historical record; the current main integration is documented in the update above. Earlier checkpoints `c651157`, `cfb3e8f`, `1834bda`, `55519e8`, `92158b5`, `c00e11f` and `635dfb3` remain tied to their exact CI runs or artifact reviews below. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) is the forward GUI direction. Older DEV-008/022 ownership and Slint host notes below are historical.
 
+## DEV-035 DBC interpretation priority (2026-12-04)
+
+- Ownership: Core DBC foundation on `feat/DEV-035-dbc-interpretation-priority`; this branch owns `crates/canexus-core/src/dbc.rs`, its public API integration tests and a dedicated evidence note. The only shared Rust edit is the new module export. Independent of DEV-011 parser/decoder delivery, DEV-025 GUI work and DEV-034 statistics.
+- Status: In Progress. REQ-DBC-006/007 selection semantics only; REQ-DBC-008 identity is proposed and receives partial runtime provenance groundwork. No parser, decoded signal calculation, project schema, GUI, or product requirement verification is claimed.
+- Local Rust toolchain is unavailable in this session; exact-head Actions results are required before integration. Shared backlog/status must be reconciled with current main when merging.
+
 ## DEV-025 Trace filter and cell-action completion (2026-12-03)
 
 - PR #77 passed all six checks and merged as `4023eca`; post-merge workspace [47142229028](https://github.com/JannisRln/CANexus-Studio/actions/runs/47142229028) and desktop [47142229401](https://github.com/JannisRln/CANexus-Studio/actions/runs/47142229401) are pending. Slint is no longer an active workspace member. PR #78 was retargeted to main; its initial head `50979ce` passed desktop [47134859463](https://github.com/JannisRln/CANexus-Studio/actions/runs/47134859463) on Windows/Linux.
