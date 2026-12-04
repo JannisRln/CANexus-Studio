@@ -2,6 +2,8 @@
 //!
 //! The generic payload permits CAN now and other transport event kinds later.
 
+pub mod ethernet;
+
 use crate::{time::EventTimestamp, SourceId};
 
 /// A logical channel within a data source.
