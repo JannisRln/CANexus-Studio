@@ -137,11 +137,9 @@ fn channel_and_capture_source_prevent_cross_network_fallback() {
             *independent.default_interpretation(&raw).unwrap().definition,
             "independent"
         );
-        assert!(
-            independent
-                .default_interpretation(&observation(CHANNEL, standard()))
-                .is_none()
-        );
+        assert!(independent
+            .default_interpretation(&observation(CHANNEL, standard()))
+            .is_none());
     }
 }
 
@@ -209,7 +207,11 @@ fn invalid_edits_do_not_mutate_catalog_and_empty_is_valid() {
     );
     catalog.move_source(FIRST, 0).unwrap();
     assert_eq!(
-        catalog.sources().iter().map(DbcSource::id).collect::<Vec<_>>(),
+        catalog
+            .sources()
+            .iter()
+            .map(DbcSource::id)
+            .collect::<Vec<_>>(),
         [FIRST, SECOND, THIRD]
     );
     assert!(catalog.sources().iter().all(DbcSource::is_enabled));
