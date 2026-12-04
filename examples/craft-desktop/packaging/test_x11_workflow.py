@@ -14,6 +14,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -896,8 +897,9 @@ def run_isolated(binary, phase, state_path):
         WINIT_X11_SCALE_FACTOR="1",
     )
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
-    if Path("/usr/bin/xvfb-run").exists():
-        isolated = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
+    xvfb_run = shutil.which("xvfb-run")
+    if xvfb_run:
+        isolated = [xvfb_run, "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
     else:
         sysroot = Path("/workspace/work/toolchain/apt/sysroot")
         tool_dir = Path("/workspace/work/dual-trace-native/x11-tools/usr")
