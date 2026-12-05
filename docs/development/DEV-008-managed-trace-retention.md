@@ -29,3 +29,12 @@ The one-million-event test retains real CAN observations and verifies accounting
     cargo test -p canexus-core --release --test trace_history managed_history_retains_one_hundred_million_frames -- --ignored --exact
 
 These fixtures verify capacity and query correctness, not a measured real-time GUI throughput, RSS target or physical bus benchmark. Native Windows/Linux acceptance and exact-head Rust checks are required before integration. No lifecycle/Verified statuses are advanced. Reconcile BACKLOG, STATUS and coverage on integration to avoid lost parallel work.
+
+On Linux, automatic sizing uses the lower of `/proc/meminfo` `MemAvailable` and
+the remaining `memory.max - memory.current` across the process cgroup and its
+reachable ancestors. Discovery supports the common cgroup v2 mount layout in
+`/proc/self/mountinfo`; escaped mount paths, unusual bind-mount layouts, and
+other cgroup versions may leave cgroup telemetry unavailable, in which case
+host `MemAvailable` (or the 1 GiB fallback if all telemetry is unavailable) is
+used. Set `CANEXUS_RAM_MIB` to select an explicit profile. Known headroom below
+16 MiB produces a startup error instead of selecting the fixed fallback.

@@ -37,15 +37,26 @@ pub fn configured_manager() -> Result<ResourceManager, String> {
                 .map_err(|_| "CANEXUS_RAM_MIB must be a positive integer".to_owned())?;
             manual_profile(mib)?
         }
-        Err(std::env::VarError::NotPresent) => available_ram_bytes()
-            .and_then(MemoryProfile::automatic)
-            .filter(|profile| profile.total_bytes() >= MIN_RAM_MIB * MIB)
-            .unwrap_or(manual_profile(DEFAULT_RAM_MIB)?),
+        Err(std::env::VarError::NotPresent) => automatic_profile(available_ram_bytes())?,
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err("CANEXUS_RAM_MIB is not valid Unicode".to_owned());
         }
     };
     Ok(ResourceManager::new(profile))
+}
+
+fn automatic_profile(headroom: Option<usize>) -> Result<MemoryProfile, String> {
+    match headroom {
+        Some(bytes) if bytes < MIN_RAM_MIB * MIB => {
+            return Err(format!(
+                    "Only {} MiB of managed RAM headroom is available; at least {MIN_RAM_MIB} MiB is required (set CANEXUS_RAM_MIB to override)",
+                    bytes / MIB
+                ));
+        }
+        Some(bytes) => MemoryProfile::automatic(bytes)
+            .ok_or_else(|| "Could not create an automatic managed RAM profile".to_owned()),
+        None => manual_profile(DEFAULT_RAM_MIB),
+    }
 }
 
 fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
@@ -59,12 +70,85 @@ fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
 
 #[cfg(target_os = "linux")]
 fn available_ram_bytes() -> Option<usize> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let host = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| meminfo_available_bytes(&meminfo));
+    match (host, current_cgroup_headroom()) {
+        (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
+        (Some(host), None) => Some(host),
+        (None, Some(cgroup)) => Some(cgroup),
+        (None, None) => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn meminfo_available_bytes(meminfo: &str) -> Option<usize> {
     let kib = meminfo.lines().find_map(|line| {
         let value = line.strip_prefix("MemAvailable:")?;
         value.split_whitespace().next()?.parse::<usize>().ok()
     })?;
     kib.checked_mul(1024)
+}
+
+#[cfg(target_os = "linux")]
+fn current_cgroup_headroom() -> Option<usize> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let relative = cgroup.lines().find_map(|line| {
+        let (controllers, path) = line.split_once(':')?.1.split_once(':')?;
+        (controllers.is_empty() && path.starts_with('/')).then_some(path)
+    })?;
+    let (root, mount) = mountinfo.lines().find_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        if !after.starts_with("cgroup2 ") {
+            return None;
+        }
+        let fields: Vec<_> = before.split_whitespace().collect();
+        Some((fields.get(3)?.to_string(), fields.get(4)?.to_string()))
+    })?;
+    let root = std::path::Path::new(&root);
+    let mount = std::path::Path::new(&mount);
+    let relative_path = std::path::Path::new(relative);
+    let suffix = relative_path.strip_prefix(root).ok()?;
+    // Components from procfs are untrusted input. Never allow traversal out of
+    // the discovered cgroup mount.
+    if suffix
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    cgroup_headroom_at(&mount.join(suffix), mount)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_headroom_at(current: &std::path::Path, mount: &std::path::Path) -> Option<usize> {
+    let mut path = current.to_path_buf();
+    let mut minimum = None;
+    loop {
+        if let (Ok(limit), Ok(usage)) = (
+            std::fs::read_to_string(path.join("memory.max")),
+            std::fs::read_to_string(path.join("memory.current")),
+        ) {
+            if let (Some(limit), Some(usage)) = (
+                (limit.trim() != "max")
+                    .then(|| limit.trim().parse::<usize>().ok())
+                    .flatten(),
+                usage.trim().parse::<usize>().ok(),
+            ) {
+                let headroom = limit.saturating_sub(usage);
+                minimum = Some(minimum.map_or(headroom, |value: usize| value.min(headroom)));
+            }
+        }
+        if path == mount {
+            break;
+        }
+        path = path.parent()?;
+        if !path.starts_with(mount) {
+            return None;
+        }
+    }
+    minimum
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -365,7 +449,72 @@ fn project_pages(
 mod tests {
     use super::*;
     use canexus_core::can::CanFormat;
-    use std::time::Instant;
+    use std::{fs, time::Instant};
+
+    #[cfg(target_os = "linux")]
+    fn write_cgroup(path: &std::path::Path, limit: &str, usage: &str) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("memory.max"), limit).unwrap();
+        fs::write(path.join("memory.current"), usage).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_uses_finite_current_and_tightest_parent() {
+        let root = std::env::temp_dir().join(format!("canexus-cgroup-{}", std::process::id()));
+        let mount = root.join("mount");
+        write_cgroup(&mount, "1000", "100");
+        write_cgroup(&mount.join("parent"), "500", "200");
+        write_cgroup(&mount.join("parent/child"), "400", "250");
+        assert_eq!(
+            cgroup_headroom_at(&mount.join("parent/child"), &mount),
+            Some(250)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_max_and_missing_or_invalid_files_are_ignored() {
+        let root = std::env::temp_dir().join(format!("canexus-cgroup-max-{}", std::process::id()));
+        let mount = root.join("mount");
+        write_cgroup(&mount, "max", "0");
+        write_cgroup(&mount.join("child"), "not-a-limit", "not-usage");
+        assert_eq!(cgroup_headroom_at(&mount.join("child"), &mount), None);
+        write_cgroup(&mount.join("child"), "max", "0");
+        assert_eq!(cgroup_headroom_at(&mount.join("child"), &mount), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn known_exhausted_limit_is_zero_headroom() {
+        let root = std::env::temp_dir().join(format!("canexus-cgroup-zero-{}", std::process::id()));
+        let mount = root.join("mount");
+        write_cgroup(&mount, "100", "100");
+        assert_eq!(cgroup_headroom_at(&mount, &mount), Some(0));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn meminfo_parser_uses_available_and_valid_units() {
+        assert_eq!(
+            meminfo_available_bytes("MemTotal: 42 kB\nMemAvailable: 8 kB\n"),
+            Some(8192)
+        );
+        assert_eq!(meminfo_available_bytes("MemAvailable: invalid kB"), None);
+    }
+
+    #[test]
+    fn automatic_profile_falls_back_only_without_telemetry() {
+        assert_eq!(
+            automatic_profile(None).unwrap().total_bytes(),
+            DEFAULT_RAM_MIB * MIB
+        );
+        let error = automatic_profile(Some(MIN_RAM_MIB * MIB - 1)).unwrap_err();
+        assert!(error.contains("at least 16 MiB"));
+    }
 
     #[test]
     fn running_worker_publishes_classic_and_fd_then_drains() {
