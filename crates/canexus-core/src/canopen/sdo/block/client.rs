@@ -525,6 +525,9 @@ impl<'a> Transfer<'a> {
             if self.ordinal > 0 && observation.value.data().first() == Some(&0x80) {
                 if let Ok(Some((_, _, Control::Abort(object, code)))) = decode_control(&observation.value) {
                     if object == self.object {
+                        if self.last_response_sequence.is_some_and(|seq| observation.id.sequence <= seq) {
+                            return Err(TransportError::StaleResponse.into());
+                        }
                         return self.fail(TransportError::Abort(Evidence::new(observation, now, code)).into());
                     }
                 }

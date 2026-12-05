@@ -659,3 +659,207 @@ fn simulator_resource_limits_and_duplicate_objects_are_checked() {
         Some(virtual_node::Error::InvalidLength(OBJECT))
     );
 }
+
+
+fn block_config(raw: u8, generation: u64) -> sdo::block::client::Config {
+    sdo::block::client::Config {
+        transport: config(raw, generation),
+        block_size: sdo::block::BlockSize::new(4).unwrap(),
+        crc: true,
+        require_crc: true,
+        max_retries: 3,
+    }
+}
+
+fn block_server(raw: u8, initial: &[u8], crc: bool) -> Node {
+    let mut server = simulator(raw, initial);
+    server.enable_block(virtual_node::BlockOptions {
+        block_size: sdo::block::BlockSize::new(4).unwrap(),
+        crc,
+        max_retries: 3,
+    }).unwrap();
+    server
+}
+
+fn exchange_block(
+    transfer: &mut sdo::block::client::Transfer<'_>,
+    server: &mut Node,
+    auth: Authorization,
+    tick: &mut u64,
+    drop_client_segment: bool,
+    drop_server_segment: bool,
+) -> Result<client::Completion, sdo::block::client::Error> {
+    let mut drop_client = drop_client_segment;
+    let mut drop_server = drop_server_segment;
+    for _ in 0..20_000 {
+        *tick += 1;
+        let now = ms(*tick);
+        match transfer.poll(now, auth)? {
+            Poll::Complete(done) => return Ok(done),
+            Poll::Frame(outgoing) => {
+                transfer.confirm(outgoing.token, true, now, auth)?;
+                if drop_client && outgoing.frame.data()[0] == 2 {
+                    drop_client = false;
+                    continue;
+                }
+                if let Some(reply) = server.receive(&outgoing.frame, now).unwrap() {
+                    transfer.on_rx(auth.endpoint.generation, &observed(*tick, reply), now, auth)?;
+                }
+            }
+            Poll::Pending => {
+                if let Some(reply) = server.poll_block(now).unwrap() {
+                    if drop_server && reply.data()[0] == 2 {
+                        drop_server = false;
+                        continue;
+                    }
+                    transfer.on_rx(auth.endpoint.generation, &observed(*tick, reply), now, auth)?;
+                }
+            }
+        }
+    }
+    panic!("block exchange did not terminate within its test bound");
+}
+
+#[test]
+fn virtual_block_upload_download_edges_and_four_kibibytes() {
+    use sdo::block::client::Transfer as BlockTransfer;
+    let mut server = block_server(1, &[1], true);
+    let mut tick = 0;
+    for (index, len) in [0, 1, 7, 8, 28, 29, 889, 890, 4096].into_iter().enumerate() {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let write = block_config(1, index as u64 * 2 + 1);
+        let mut transfer = BlockTransfer::new(write, OBJECT, Request::Download(&data), auth(write.transport), ms(tick)).unwrap();
+        let done = exchange_block(&mut transfer, &mut server, auth(write.transport), &mut tick, false, false).unwrap();
+        assert_eq!(done.size, Some(len));
+        assert_eq!(server.value(OBJECT), Some(data.as_slice()));
+        let read = block_config(1, write.transport.endpoint.generation + 1);
+        let mut transfer = BlockTransfer::new(read, OBJECT, Request::Upload, auth(read.transport), ms(tick)).unwrap();
+        let done = exchange_block(&mut transfer, &mut server, auth(read.transport), &mut tick, false, false).unwrap();
+        assert_eq!(done.size, Some(len));
+        assert_eq!(transfer.uploaded(), Some((done, data.as_slice())));
+    }
+}
+
+#[test]
+fn virtual_block_retransmission_in_both_directions() {
+    use sdo::block::client::Transfer as BlockTransfer;
+    let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+    let mut server = block_server(1, &[1], true);
+    let mut tick = 0;
+    let write = block_config(1, 1);
+    let mut transfer = BlockTransfer::new(write, OBJECT, Request::Download(&data), auth(write.transport), ms(tick)).unwrap();
+    exchange_block(&mut transfer, &mut server, auth(write.transport), &mut tick, true, false).unwrap();
+    assert_eq!(transfer.retries(), 1);
+    assert_eq!(server.value(OBJECT), Some(data.as_slice()));
+    let read = block_config(1, 2);
+    let mut transfer = BlockTransfer::new(read, OBJECT, Request::Upload, auth(read.transport), ms(tick)).unwrap();
+    exchange_block(&mut transfer, &mut server, auth(read.transport), &mut tick, false, true).unwrap();
+    assert_eq!(transfer.retries(), 1);
+    assert_eq!(transfer.uploaded().unwrap().1, data);
+}
+
+#[test]
+fn block_crc_negotiation_and_authorization_fail_closed() {
+    use sdo::block::client::{Error as BlockClientError, Transfer as BlockTransfer};
+    let c = block_config(1, 1);
+    let permit = auth(c.transport);
+    let denied = Authorization { permission: Permission::ReadOnly, ..permit };
+    assert_eq!(BlockTransfer::new(c, OBJECT, Request::Download(&[1]), denied, ms(0)).err(), Some(BlockClientError::Transport(Error::Unauthorized)));
+    let mut server = block_server(1, &[1], false);
+    let mut transfer = BlockTransfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    assert_eq!(exchange_block(&mut transfer, &mut server, permit, &mut 0, false, false), Err(BlockClientError::CrcNegotiation));
+    assert!(transfer.uploaded().is_none());
+
+    let mut server = block_server(1, &[1], false);
+    let optional = sdo::block::client::Config { require_crc: false, ..c };
+    let mut transfer = BlockTransfer::new(optional, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    exchange_block(&mut transfer, &mut server, permit, &mut 0, false, false).unwrap();
+    assert_eq!(transfer.uploaded().unwrap().1, &[1]);
+
+    let mut transfer = BlockTransfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let Poll::Frame(request) = transfer.poll(ms(0), permit).unwrap() else { panic!("missing proposal") };
+    let revoked = Authorization { permission: Permission::Denied, ..permit };
+    assert_eq!(transfer.confirm(request.token, true, ms(1), revoked), Err(BlockClientError::Transport(Error::Unauthorized)));
+    assert!(transfer.uploaded().is_none());
+}
+
+#[test]
+fn block_download_crc_failure_never_commits_and_lost_final_ack_is_uncertain() {
+    use sdo::block::{client::{Error as BlockClientError, Transfer as BlockTransfer}, Control, End};
+    let c = block_config(1, 1);
+    let permit = auth(c.transport);
+    for corrupt in [false, true] {
+        let mut server = block_server(1, &[9], true);
+        let mut transfer = BlockTransfer::new(c, OBJECT, Request::Download(&[1, 2, 3]), permit, ms(0)).unwrap();
+        for tick in 1..=3 {
+            let Poll::Frame(request) = transfer.poll(ms(tick), permit).unwrap() else { panic!("missing proposal") };
+            transfer.confirm(request.token, true, ms(tick), permit).unwrap();
+            let outgoing = if tick == 3 && corrupt {
+                Control::End(End { unused: 4, crc: 0 }).encode(node(1), sdo::Side::Client).unwrap()
+            } else {
+                request.frame
+            };
+            let reply = server.receive(&outgoing, ms(tick)).unwrap().unwrap();
+            if tick < 3 {
+                transfer.on_rx(1, &observed(tick, reply), ms(tick), permit).unwrap();
+                assert_eq!(server.value(OBJECT), Some(&[9][..]));
+            } else if corrupt {
+                assert!(matches!(transfer.on_rx(1, &observed(tick, reply), ms(tick), permit), Err(BlockClientError::Transport(Error::Abort(_)))));
+                assert_eq!(server.value(OBJECT), Some(&[9][..]));
+            } else {
+                assert_eq!(server.value(OBJECT), Some(&[1, 2, 3][..]));
+                assert_eq!(transfer.poll(ms(tick + 10), permit), Err(BlockClientError::Transport(Error::ResponseTimeout)));
+            }
+        }
+    }
+}
+
+#[test]
+fn block_upload_is_invisible_until_final_ack_confirmation() {
+    use sdo::block::{client::{Error as BlockClientError, Status as BlockStatus, Transfer as BlockTransfer}, Control, End, Segment};
+    let c = block_config(1, 7);
+    let permit = auth(c.transport);
+    let mut transfer = BlockTransfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let Poll::Frame(request) = transfer.poll(ms(0), permit).unwrap() else { panic!("missing initiation") };
+    let response = Control::UploadResponse { object: OBJECT, size: Some(3), crc: true }.encode(node(1), sdo::Side::Server).unwrap();
+    assert_eq!(transfer.on_rx(7, &observed(1, response), ms(0), permit), Ok(Update::Ignored));
+    transfer.confirm(request.token, true, ms(0), permit).unwrap();
+    assert_eq!(transfer.on_rx(6, &observed(1, response), ms(1), permit), Ok(Update::Ignored));
+    transfer.on_rx(7, &observed(1, response), ms(1), permit).unwrap();
+    let Poll::Frame(start) = transfer.poll(ms(2), permit).unwrap() else { panic!("missing start") };
+    transfer.confirm(start.token, true, ms(2), permit).unwrap();
+    let segment = Segment { sequence: 1, last: true, bytes: [1, 2, 3, 0, 0, 0, 0] }.encode(node(1), sdo::Side::Server).unwrap();
+    transfer.on_rx(7, &observed(2, segment), ms(3), permit).unwrap();
+    let Poll::Frame(ack) = transfer.poll(ms(4), permit).unwrap() else { panic!("missing ACK") };
+    transfer.confirm(ack.token, true, ms(4), permit).unwrap();
+    let end = Control::End(End { unused: 4, crc: sdo::block::crc16(&[1, 2, 3]) }).encode(node(1), sdo::Side::Server).unwrap();
+    transfer.on_rx(7, &observed(3, end), ms(5), permit).unwrap();
+    assert_eq!(transfer.uploaded(), None);
+    let Poll::Frame(end_ack) = transfer.poll(ms(6), permit).unwrap() else { panic!("missing end ACK") };
+    assert_eq!(end_ack.frame.data()[0], 0xa1);
+    assert_eq!(transfer.status(), BlockStatus::WaitingConfirmation);
+    assert_eq!(transfer.uploaded(), None);
+    assert_eq!(transfer.confirm(end_ack.token, false, ms(7), permit), Err(BlockClientError::Transport(Error::TransmissionFailed)));
+    assert_eq!(transfer.uploaded(), None);
+}
+
+#[test]
+fn block_server_reservation_and_disconnect_discard_uncommitted_transfer() {
+    use sdo::block::{BlockSize, Control, Segment};
+    let mut server = block_server(1, &[9], true);
+    let options = virtual_node::BlockOptions { block_size: BlockSize::new(4).unwrap(), crc: true, max_retries: 1 };
+    assert_eq!(server.enable_block(options), Err(virtual_node::Error::InvalidConfig));
+    let init = Control::DownloadRequest { object: OBJECT, size: Some(8), crc: true }.encode(node(1), sdo::Side::Client).unwrap();
+    server.receive(&init, ms(1)).unwrap().unwrap();
+    let segment = Segment { sequence: 1, last: false, bytes: [1; 7] }.encode(node(1), sdo::Side::Client).unwrap();
+    assert!(server.receive(&segment, ms(2)).unwrap().is_none());
+    server.disconnect();
+    assert!(server.poll_block(ms(3)).unwrap().is_none());
+    assert_eq!(server.value(OBJECT), Some(&[9][..]));
+    server.reconnect(ms(4)).unwrap();
+    server.poll_heartbeat(ms(4)).unwrap().unwrap();
+    let c = block_config(1, 2);
+    let mut transfer = sdo::block::client::Transfer::new(c, OBJECT, Request::Upload, auth(c.transport), ms(4)).unwrap();
+    exchange_block(&mut transfer, &mut server, auth(c.transport), &mut 4, false, false).unwrap();
+    assert_eq!(transfer.uploaded().unwrap().1, &[9]);
+}
