@@ -1,41 +1,189 @@
-//! Read-only import of the integer subset of DBC text.
+//! Read-only import of DBC text: integer and float signals, multiplexing,
+//! value tables and per-message diagnostics.
 //!
 //! The parser consumes caller-owned UTF-8 text and performs no filesystem access.
-//! It accepts `BO_`, `SG_` and `SIG_VALTYPE_` declarations. Other DBC directives
-//! are ignored because they do not change the supported integer layout.
+//! It accepts `BO_`, `SG_`, `SIG_VALTYPE_`, `VAL_`, `VAL_TABLE_` and
+//! `SG_MUL_VAL_` declarations. Other directives are ignored because they do not
+//! change the supported signal layout.
+//!
+//! Syntax errors, duplicate message IDs, duplicate signal names within a
+//! message and exceeded resource limits abort the import with a typed
+//! [`DbcImportError`]. Semantic problems (overlapping bits, signals beyond the
+//! DLC, unknown references, conflicting definitions) are collected as
+//! [`DbcDiagnostic`] values bound to one message, so other messages remain
+//! usable. A signal with an error-severity diagnostic is excluded from the
+//! imported message rather than decoded ambiguously.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{
     can::CanId,
     dbc::{
-        signal::{DbcByteOrder, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness},
+        signal::{
+            DbcByteOrder, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness, DbcValueType,
+        },
         DbcSource, DbcSourceId,
     },
 };
 
-/// One imported signal with exact integer geometry and physical scaling.
+/// Maximum accepted DBC text size in bytes.
+pub const MAX_DBC_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of messages in one resource.
+pub const MAX_MESSAGES: usize = 16_384;
+/// Maximum number of signals in one message (one per bit of a 64-byte frame).
+pub const MAX_SIGNALS_PER_MESSAGE: usize = 512;
+/// Maximum number of named value tables in one resource.
+pub const MAX_VALUE_TABLES: usize = 4_096;
+/// Maximum number of entries in one value table.
+pub const MAX_VALUE_ENTRIES: usize = 4_096;
+/// Maximum length of a value-table label in bytes.
+pub const MAX_LABEL_BYTES: usize = 256;
+/// Maximum number of `SG_MUL_VAL_` ranges for one signal.
+pub const MAX_MULTIPLEX_RANGES: usize = 256;
+/// Maximum number of retained diagnostics; further ones set `diagnostics_truncated`.
+pub const MAX_DIAGNOSTICS: usize = 1_024;
+const MAX_STATEMENT_BYTES: usize = 1024 * 1024;
+
+/// One raw-value label from `VAL_` or `VAL_TABLE_`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcValueEntry {
+    /// Raw integer the label describes.
+    pub raw: i64,
+    /// Text label with DBC string escapes resolved.
+    pub label: String,
+}
+
+/// Activation rule of a multiplexed signal.
+///
+/// The signal is active when its multiplexor signal is active and the
+/// multiplexor's raw value lies in one of the inclusive `ranges`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcMultiplexCondition {
+    /// Index of the multiplexor within [`DbcMessage::signals`].
+    pub multiplexor: usize,
+    /// Inclusive raw-value ranges selecting this signal.
+    pub ranges: Vec<(u64, u64)>,
+}
+
+/// One imported signal with exact geometry, scaling, multiplexing and labels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DbcSignal {
     /// Signal name as declared in the DBC file.
     pub name: String,
-    /// Bit layout used to extract the raw integer.
+    /// Bit layout, including integer or float storage type.
     pub layout: DbcSignalLayout,
-    /// Conversion from the raw integer to the physical value.
+    /// Conversion from the raw value to the physical value.
     pub conversion: DbcPhysicalConversion,
     /// Unit string from the DBC declaration.
     pub unit: String,
+    /// Declared minimum physical value; informational, not enforced.
+    pub minimum: f64,
+    /// Declared maximum physical value; informational, not enforced.
+    pub maximum: f64,
+    /// Whether other signals are selected by this signal's value (`M`, `mNNM`).
+    pub is_multiplexor: bool,
+    /// Activation rule; `None` for signals that are always active.
+    pub multiplex: Option<DbcMultiplexCondition>,
+    /// Value labels sorted by raw value, without duplicates.
+    pub value_table: Vec<DbcValueEntry>,
 }
 
-/// One DBC message and its supported plain integer signals.
+/// One DBC message and its supported signals.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DbcMessage {
     /// Message name as declared in the DBC file.
     pub name: String,
     /// Declared payload length in bytes.
     pub length: u8,
-    /// Signals in source-file order.
+    /// Signals in source-file order, excluding those rejected by diagnostics.
     pub signals: Vec<DbcSignal>,
+}
+
+/// A named `VAL_TABLE_` definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcNamedValueTable {
+    /// Table name.
+    pub name: String,
+    /// Entries sorted by raw value, without duplicates.
+    pub entries: Vec<DbcValueEntry>,
+}
+
+/// Severity of a [`DbcDiagnostic`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DbcSeverity {
+    /// The definition is kept but ambiguous or redundant.
+    Warning,
+    /// The offending signal or directive was excluded from the import.
+    Error,
+}
+
+/// What a [`DbcDiagnostic`] reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DbcDiagnosticKind {
+    /// Signal geometry exceeds the message's declared payload length.
+    SignalOutOfMessage,
+    /// Two signals that can be active together share payload bits.
+    OverlappingSignals,
+    /// A float value type does not match the signal width (32 or 64 bits).
+    InvalidFloatLength,
+    /// A signal received more than one `SIG_VALTYPE_`.
+    ConflictingValueType,
+    /// A value-type declaration names no imported message or signal.
+    UnknownValueTypeSignal,
+    /// A `VAL_` declaration names no imported message or signal.
+    UnknownValueTableSignal,
+    /// A `SG_MUL_VAL_` declaration names no imported message or signal.
+    UnknownMultiplexSignal,
+    /// A `SG_MUL_VAL_` multiplexor names no usable signal.
+    UnknownMultiplexor,
+    /// The named multiplexor is not an integer multiplexor signal.
+    InvalidMultiplexor,
+    /// A multiplexed signal has no multiplexor to select it.
+    MultiplexedWithoutMultiplexor,
+    /// A message declares more than one plain `M` multiplexor.
+    MultipleMultiplexors,
+    /// Multiplexor references form a cycle.
+    MultiplexCycle,
+    /// `SG_MUL_VAL_` names a signal that is not multiplexed; it is ignored.
+    ExtendedMultiplexOnPlainSignal,
+    /// More than one `SG_MUL_VAL_` defines the same signal; the first wins.
+    DuplicateExtendedMultiplex,
+    /// A value table lists the same raw value more than once; the first wins.
+    DuplicateValueEntry,
+    /// A signal received more than one `VAL_`; the first wins.
+    DuplicateSignalValueTable,
+    /// A `VAL_TABLE_` name was defined more than once; the first wins.
+    DuplicateValueTable,
+}
+
+/// A non-fatal finding bound to one message (REQ-DBC-004).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcDiagnostic {
+    /// One-based line of the declaration that caused the finding.
+    pub line: usize,
+    /// Message the finding belongs to, or the unresolved referenced ID.
+    pub message: Option<CanId>,
+    /// Primary signal, or table name for table diagnostics.
+    pub signal: Option<String>,
+    /// Second signal involved, e.g. the other side of an overlap.
+    pub related_signal: Option<String>,
+    /// How serious the finding is.
+    pub severity: DbcSeverity,
+    /// Finding category.
+    pub kind: DbcDiagnosticKind,
+}
+
+/// Result of [`import_dbc`].
+#[derive(Debug)]
+pub struct DbcImport {
+    /// Indexed messages for the priority catalog.
+    pub source: DbcSource<DbcMessage>,
+    /// Named `VAL_TABLE_` tables in declaration order.
+    pub value_tables: Vec<DbcNamedValueTable>,
+    /// Findings in discovery order, at most [`MAX_DIAGNOSTICS`].
+    pub diagnostics: Vec<DbcDiagnostic>,
+    /// Whether additional findings were dropped after reaching the limit.
+    pub diagnostics_truncated: bool,
 }
 
 /// DBC import error with one-based source line.
@@ -62,9 +210,9 @@ pub enum DbcImportErrorKind {
     DuplicateSignal,
     /// Signal geometry exceeds the message's declared payload length.
     SignalOutOfMessage,
-    /// Multiplexed signals require a separate decoder.
+    /// Retained for source compatibility; multiplexing is now supported.
     MultiplexedSignal,
-    /// The declaration explicitly identifies a floating-point signal.
+    /// Retained for source compatibility; float signals are now supported.
     NonIntegerSignal,
     /// A quoted field is not terminated.
     UnterminatedString,
@@ -72,35 +220,143 @@ pub enum DbcImportErrorKind {
     UnterminatedComment,
     /// A value-type declaration refers to no imported message signal.
     UnknownValueTypeSignal,
+    /// A `VAL_` or `VAL_TABLE_` declaration is malformed.
+    InvalidValueTable,
+    /// A `SG_MUL_VAL_` declaration is malformed.
+    InvalidMultiplex,
+    /// A `VAL_`, `VAL_TABLE_` or `SG_MUL_VAL_` statement lacks its semicolon.
+    UnterminatedStatement,
+    /// A documented resource limit was exceeded.
+    LimitExceeded,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Marker {
+    Plain,
+    Multiplexor,
+    Multiplexed { switch: u64, multiplexor: bool },
+}
+
+#[derive(Debug)]
+struct ExtendedMux {
+    multiplexor: String,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct PendingSignal {
+    signal: DbcSignal,
+    line: usize,
+    marker: Marker,
+    value_type: Option<u8>,
+    extended: Option<ExtendedMux>,
+    has_table: bool,
 }
 
 #[derive(Debug)]
 struct PendingMessage {
     id: CanId,
-    message: DbcMessage,
-    names: HashSet<String>,
+    name: String,
+    length: u8,
+    signals: Vec<PendingSignal>,
+    names: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    items: Vec<DbcDiagnostic>,
+    truncated: bool,
+}
+
+impl Diagnostics {
+    fn push(
+        &mut self,
+        line: usize,
+        message: Option<CanId>,
+        signal: Option<&str>,
+        related: Option<&str>,
+        severity: DbcSeverity,
+        kind: DbcDiagnosticKind,
+    ) {
+        if self.items.len() >= MAX_DIAGNOSTICS {
+            self.truncated = true;
+            return;
+        }
+        self.items.push(DbcDiagnostic {
+            line,
+            message,
+            signal: signal.map(str::to_owned),
+            related_signal: related.map(str::to_owned),
+            severity,
+            kind,
+        });
+    }
+}
+
+struct OpenStatement {
+    line: usize,
+    text: String,
+    state: CommentState,
 }
 
 /// Parses a DBC text resource into an indexed, read-only message catalog.
 ///
-/// Supported declarations are `BO_`, `SG_`, and `SIG_VALTYPE_`. Signal
-/// geometry must describe a 1–64 bit integer that fits both the 64-byte CAN FD
-/// limit and the message's declared DLC. Only DBC integer byte orders, signed
-/// and unsigned values, finite factor/offset scaling and a quoted unit are
-/// imported. Multiplexing and explicit float encodings return typed errors.
-///
-/// Full-line `//` comments and unrelated directives are ignored. No message
-/// content is read from a path and no expression, variable or external resource
-/// is expanded.
+/// This is the compatibility entry point: it returns only the message source
+/// and fails for a signal beyond its message's DLC or an unknown
+/// `SIG_VALTYPE_` target, as before. Other diagnostics are discarded; use
+/// [`import_dbc`] to inspect them and the named value tables.
 pub fn parse_dbc_source(
     id: DbcSourceId,
     enabled: bool,
     text: &str,
 ) -> Result<DbcSource<DbcMessage>, DbcImportError> {
+    let import = import_dbc(id, enabled, text)?;
+    if let Some(found) = import
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.kind,
+                DbcDiagnosticKind::SignalOutOfMessage | DbcDiagnosticKind::UnknownValueTypeSignal
+            )
+        })
+        .min_by_key(|d| d.line)
+    {
+        return Err(DbcImportError {
+            line: found.line,
+            kind: if found.kind == DbcDiagnosticKind::SignalOutOfMessage {
+                DbcImportErrorKind::SignalOutOfMessage
+            } else {
+                DbcImportErrorKind::UnknownValueTypeSignal
+            },
+        });
+    }
+    Ok(import.source)
+}
+
+/// Imports a DBC text resource with diagnostics and value tables.
+///
+/// Signals may be integer or `SIG_VALTYPE_` float32/float64, with Intel or
+/// Motorola byte order, finite factor/offset scaling and a quoted unit.
+/// Multiplexing supports `M`, `mNN`, and extended multiplexing through `mNNM`
+/// and `SG_MUL_VAL_` ranges with nested multiplexors. Full-line `//` comments
+/// and unrelated directives are ignored. No path, expression or variable is
+/// expanded.
+pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImport, DbcImportError> {
+    if text.len() > MAX_DBC_TEXT_BYTES {
+        return Err(DbcImportError {
+            line: 1,
+            kind: DbcImportErrorKind::LimitExceeded,
+        });
+    }
     let mut messages: Vec<PendingMessage> = Vec::new();
-    let mut positions = HashMap::new();
+    let mut positions: HashMap<CanId, usize> = HashMap::new();
     let mut value_types = Vec::new();
+    let mut value_lists = Vec::new();
+    let mut multiplex_lists = Vec::new();
+    let mut tables: Vec<(usize, DbcNamedValueTable)> = Vec::new();
     let mut comment_state = None;
+    let mut open: Option<OpenStatement> = None;
     let mut in_namespace_symbols = false;
 
     for (line_index, raw_line) in text.lines().enumerate() {
@@ -116,6 +372,36 @@ pub fn parse_dbc_source(
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
+        if let Some(statement) = open.as_mut() {
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            if STATEMENT_KEYWORDS.contains(&first) {
+                return Err(DbcImportError {
+                    line: statement.line,
+                    kind: DbcImportErrorKind::UnterminatedStatement,
+                });
+            }
+            statement.text.push('\n');
+            statement.text.push_str(raw_line);
+            if statement.text.len() > MAX_STATEMENT_BYTES {
+                return Err(DbcImportError {
+                    line: statement.line,
+                    kind: DbcImportErrorKind::LimitExceeded,
+                });
+            }
+            if comment_ends(raw_line, &mut statement.state) {
+                let Some(done) = open.take() else {
+                    continue;
+                };
+                handle_statement(
+                    done.line,
+                    &done.text,
+                    &mut value_lists,
+                    &mut multiplex_lists,
+                    &mut tables,
+                )?;
+            }
+            continue;
+        }
         // NS_ lists bare directive names, not actual declarations.
         if trimmed
             .strip_prefix("NS_")
@@ -125,17 +411,37 @@ pub fn parse_dbc_source(
             continue;
         }
         if in_namespace_symbols {
-            if trimmed == "SIG_VALTYPE_" {
+            if !trimmed.contains(':') && trimmed.split_whitespace().nth(1).is_none() {
                 continue;
             }
-            if trimmed.contains(':') || trimmed.split_whitespace().nth(1).is_some() {
-                in_namespace_symbols = false;
-            }
+            in_namespace_symbols = false;
         }
         if is_comment_declaration(trimmed) {
             let mut state = CommentState::default();
             if !comment_ends(raw_line, &mut state) {
                 comment_state = Some((line, state));
+            }
+            continue;
+        }
+        if directive(trimmed, "VAL_")
+            || directive(trimmed, "VAL_TABLE_")
+            || directive(trimmed, "SG_MUL_VAL_")
+        {
+            let mut state = CommentState::default();
+            if comment_ends(raw_line, &mut state) {
+                handle_statement(
+                    line,
+                    raw_line,
+                    &mut value_lists,
+                    &mut multiplex_lists,
+                    &mut tables,
+                )?;
+            } else {
+                open = Some(OpenStatement {
+                    line,
+                    text: raw_line.to_owned(),
+                    state,
+                });
             }
             continue;
         }
@@ -150,15 +456,19 @@ pub fn parse_dbc_source(
                     kind: DbcImportErrorKind::DuplicateMessage,
                 });
             }
+            if messages.len() >= MAX_MESSAGES {
+                return Err(DbcImportError {
+                    line,
+                    kind: DbcImportErrorKind::LimitExceeded,
+                });
+            }
             positions.insert(can_id, messages.len());
             messages.push(PendingMessage {
                 id: can_id,
-                message: DbcMessage {
-                    name: name.to_owned(),
-                    length,
-                    signals: Vec::new(),
-                },
-                names: HashSet::new(),
+                name: name.to_owned(),
+                length,
+                signals: Vec::new(),
+                names: HashMap::new(),
             });
             continue;
         }
@@ -169,21 +479,31 @@ pub fn parse_dbc_source(
                     kind: DbcImportErrorKind::MissingMessage,
                 });
             };
-            let (signal, multiplexed) = parse_signal(trimmed, current.message.length)
-                .map_err(|kind| DbcImportError { line, kind })?;
-            if multiplexed {
-                return Err(DbcImportError {
-                    line,
-                    kind: DbcImportErrorKind::MultiplexedSignal,
-                });
-            }
-            if !current.names.insert(signal.name.clone()) {
+            let (signal, marker) =
+                parse_signal(trimmed).map_err(|kind| DbcImportError { line, kind })?;
+            if current.names.contains_key(&signal.name) {
                 return Err(DbcImportError {
                     line,
                     kind: DbcImportErrorKind::DuplicateSignal,
                 });
             }
-            current.message.signals.push(signal);
+            if current.signals.len() >= MAX_SIGNALS_PER_MESSAGE {
+                return Err(DbcImportError {
+                    line,
+                    kind: DbcImportErrorKind::LimitExceeded,
+                });
+            }
+            current
+                .names
+                .insert(signal.name.clone(), current.signals.len());
+            current.signals.push(PendingSignal {
+                signal,
+                line,
+                marker,
+                value_type: None,
+                extended: None,
+                has_table: false,
+            });
             continue;
         }
         if directive(trimmed, "SIG_VALTYPE_") {
@@ -206,41 +526,634 @@ pub fn parse_dbc_source(
             kind: DbcImportErrorKind::UnterminatedComment,
         });
     }
+    if let Some(statement) = open {
+        return Err(DbcImportError {
+            line: statement.line,
+            kind: DbcImportErrorKind::UnterminatedStatement,
+        });
+    }
 
+    let mut diagnostics = Diagnostics::default();
     for (can_id, signal_name, value_type, line) in value_types {
-        let Some(index) = positions.get(&can_id).copied() else {
-            return Err(DbcImportError {
+        let Some(signal) = lookup_signal(&mut messages, &positions, can_id, &signal_name) else {
+            diagnostics.push(
                 line,
-                kind: DbcImportErrorKind::UnknownValueTypeSignal,
-            });
+                Some(can_id),
+                Some(&signal_name),
+                None,
+                DbcSeverity::Error,
+                DbcDiagnosticKind::UnknownValueTypeSignal,
+            );
+            continue;
         };
-        let exists = messages[index]
-            .message
-            .signals
-            .iter()
-            .any(|signal| signal.name == signal_name);
-        if !exists {
-            return Err(DbcImportError {
+        if signal.value_type.is_some() {
+            diagnostics.push(
                 line,
-                kind: DbcImportErrorKind::UnknownValueTypeSignal,
-            });
+                Some(can_id),
+                Some(&signal_name),
+                None,
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::ConflictingValueType,
+            );
+        } else {
+            signal.value_type = Some(value_type);
         }
-        if value_type != 0 {
-            return Err(DbcImportError {
+    }
+    for (can_id, signal_name, entries, line) in value_lists {
+        let Some(signal) = lookup_signal(&mut messages, &positions, can_id, &signal_name) else {
+            diagnostics.push(
                 line,
-                kind: DbcImportErrorKind::NonIntegerSignal,
+                Some(can_id),
+                Some(&signal_name),
+                None,
+                DbcSeverity::Error,
+                DbcDiagnosticKind::UnknownValueTableSignal,
+            );
+            continue;
+        };
+        if signal.has_table {
+            diagnostics.push(
+                line,
+                Some(can_id),
+                Some(&signal_name),
+                None,
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::DuplicateSignalValueTable,
+            );
+            continue;
+        }
+        signal.has_table = true;
+        let (table, duplicates) = normalize_entries(entries);
+        signal.signal.value_table = table;
+        for _ in 0..duplicates {
+            diagnostics.push(
+                line,
+                Some(can_id),
+                Some(&signal_name),
+                None,
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::DuplicateValueEntry,
+            );
+        }
+    }
+    for (can_id, signal_name, multiplexor, ranges, line) in multiplex_lists {
+        let Some(signal) = lookup_signal(&mut messages, &positions, can_id, &signal_name) else {
+            diagnostics.push(
+                line,
+                Some(can_id),
+                Some(&signal_name),
+                Some(&multiplexor),
+                DbcSeverity::Error,
+                DbcDiagnosticKind::UnknownMultiplexSignal,
+            );
+            continue;
+        };
+        if signal.extended.is_some() {
+            diagnostics.push(
+                line,
+                Some(can_id),
+                Some(&signal_name),
+                Some(&multiplexor),
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::DuplicateExtendedMultiplex,
+            );
+        } else {
+            signal.extended = Some(ExtendedMux {
+                multiplexor,
+                ranges,
             });
         }
     }
 
-    let definitions = messages
-        .into_iter()
-        .map(|pending| (pending.id, pending.message))
-        .collect::<Vec<_>>();
-    DbcSource::new(id, enabled, definitions).map_err(|_| DbcImportError {
+    let mut value_tables = Vec::with_capacity(tables.len());
+    let mut table_names = HashSet::new();
+    for (line, table) in tables {
+        let (entries, duplicates) = normalize_entries(
+            table
+                .entries
+                .iter()
+                .map(|entry| (entry.raw, entry.label.clone()))
+                .collect(),
+        );
+        for _ in 0..duplicates {
+            diagnostics.push(
+                line,
+                None,
+                Some(&table.name),
+                None,
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::DuplicateValueEntry,
+            );
+        }
+        if !table_names.insert(table.name.clone()) {
+            diagnostics.push(
+                line,
+                None,
+                Some(&table.name),
+                None,
+                DbcSeverity::Warning,
+                DbcDiagnosticKind::DuplicateValueTable,
+            );
+            continue;
+        }
+        value_tables.push(DbcNamedValueTable {
+            name: table.name,
+            entries,
+        });
+    }
+
+    let mut definitions = Vec::with_capacity(messages.len());
+    for pending in messages {
+        let id = pending.id;
+        let message = finish_message(pending, &mut diagnostics);
+        definitions.push((id, message));
+    }
+    let source = DbcSource::new(id, enabled, definitions).map_err(|_| DbcImportError {
         line: 1,
         kind: DbcImportErrorKind::DuplicateMessage,
+    })?;
+    Ok(DbcImport {
+        source,
+        value_tables,
+        diagnostics: diagnostics.items,
+        diagnostics_truncated: diagnostics.truncated,
     })
+}
+
+const STATEMENT_KEYWORDS: [&str; 14] = [
+    "BO_",
+    "SG_",
+    "VAL_",
+    "VAL_TABLE_",
+    "SG_MUL_VAL_",
+    "SIG_VALTYPE_",
+    "CM_",
+    "BA_",
+    "BA_DEF_",
+    "BU_",
+    "BS_",
+    "VERSION",
+    "NS_",
+    "BO_TX_BU_",
+];
+
+type ValueList = Vec<(CanId, String, Vec<(i64, String)>, usize)>;
+type MultiplexList = Vec<(CanId, String, String, Vec<(u64, u64)>, usize)>;
+
+fn lookup_signal<'a>(
+    messages: &'a mut [PendingMessage],
+    positions: &HashMap<CanId, usize>,
+    id: CanId,
+    name: &str,
+) -> Option<&'a mut PendingSignal> {
+    let message = &mut messages[*positions.get(&id)?];
+    let index = *message.names.get(name)?;
+    message.signals.get_mut(index)
+}
+
+fn normalize_entries(entries: Vec<(i64, String)>) -> (Vec<DbcValueEntry>, usize) {
+    let mut seen = HashSet::new();
+    let mut duplicates = 0;
+    let mut table = Vec::with_capacity(entries.len());
+    for (raw, label) in entries {
+        if seen.insert(raw) {
+            table.push(DbcValueEntry { raw, label });
+        } else {
+            duplicates += 1;
+        }
+    }
+    table.sort_by_key(|entry| entry.raw);
+    (table, duplicates)
+}
+
+fn handle_statement(
+    line: usize,
+    text: &str,
+    values: &mut ValueList,
+    multiplex: &mut MultiplexList,
+    tables: &mut Vec<(usize, DbcNamedValueTable)>,
+) -> Result<(), DbcImportError> {
+    let error = |kind| DbcImportError { line, kind };
+    let end = statement_end_index(text).ok_or(error(DbcImportErrorKind::UnterminatedStatement))?;
+    if !text[end + 1..].trim().is_empty() {
+        return Err(error(DbcImportErrorKind::InvalidValueTable));
+    }
+    let tokens = tokenize(&text[..end]).map_err(error)?;
+    match tokens.first().map(String::as_str) {
+        Some("VAL_") => {
+            let Some(packed) = tokens.get(1).and_then(|t| t.parse::<u32>().ok()) else {
+                // Environment-variable value descriptions are not signal labels.
+                return Ok(());
+            };
+            let can_id = decode_dbc_id(packed).ok_or(error(DbcImportErrorKind::InvalidMessage))?;
+            let signal = tokens
+                .get(2)
+                .ok_or(error(DbcImportErrorKind::InvalidValueTable))?;
+            let entries = parse_value_entries(&tokens[3..]).map_err(error)?;
+            values.push((can_id, signal.clone(), entries, line));
+        }
+        Some("VAL_TABLE_") => {
+            let name = tokens
+                .get(1)
+                .ok_or(error(DbcImportErrorKind::InvalidValueTable))?;
+            if tables.len() >= MAX_VALUE_TABLES {
+                return Err(error(DbcImportErrorKind::LimitExceeded));
+            }
+            let entries = parse_value_entries(&tokens[2..]).map_err(error)?;
+            tables.push((
+                line,
+                DbcNamedValueTable {
+                    name: name.clone(),
+                    entries: entries
+                        .into_iter()
+                        .map(|(raw, label)| DbcValueEntry { raw, label })
+                        .collect(),
+                },
+            ));
+        }
+        Some("SG_MUL_VAL_") => {
+            let packed = tokens
+                .get(1)
+                .and_then(|t| t.parse::<u32>().ok())
+                .ok_or(error(DbcImportErrorKind::InvalidMultiplex))?;
+            let can_id = decode_dbc_id(packed).ok_or(error(DbcImportErrorKind::InvalidMessage))?;
+            let (Some(signal), Some(multiplexor)) = (tokens.get(2), tokens.get(3)) else {
+                return Err(error(DbcImportErrorKind::InvalidMultiplex));
+            };
+            let ranges = parse_ranges(&tokens[4..]).map_err(error)?;
+            multiplex.push((can_id, signal.clone(), multiplexor.clone(), ranges, line));
+        }
+        _ => return Err(error(DbcImportErrorKind::InvalidValueTable)),
+    }
+    Ok(())
+}
+
+fn parse_value_entries(tokens: &[String]) -> Result<Vec<(i64, String)>, DbcImportErrorKind> {
+    if !tokens.len().is_multiple_of(2) {
+        return Err(DbcImportErrorKind::InvalidValueTable);
+    }
+    if tokens.len() / 2 > MAX_VALUE_ENTRIES {
+        return Err(DbcImportErrorKind::LimitExceeded);
+    }
+    let mut entries = Vec::with_capacity(tokens.len() / 2);
+    for pair in tokens.chunks(2) {
+        let raw = pair[0]
+            .parse::<i64>()
+            .map_err(|_| DbcImportErrorKind::InvalidValueTable)?;
+        let label = unquote(&pair[1]).ok_or(DbcImportErrorKind::InvalidValueTable)?;
+        if label.len() > MAX_LABEL_BYTES {
+            return Err(DbcImportErrorKind::LimitExceeded);
+        }
+        entries.push((raw, label));
+    }
+    Ok(entries)
+}
+
+fn unquote(token: &str) -> Option<String> {
+    let inner = token.strip_prefix('"')?.strip_suffix('"')?;
+    let mut label = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for character in inner.chars() {
+        if escaped {
+            label.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else {
+            label.push(character);
+        }
+    }
+    if escaped {
+        return None;
+    }
+    Some(label)
+}
+
+fn parse_ranges(tokens: &[String]) -> Result<Vec<(u64, u64)>, DbcImportErrorKind> {
+    let joined: String = tokens.concat();
+    let mut ranges = Vec::new();
+    for part in joined.split(',') {
+        let (low, high) = part
+            .split_once('-')
+            .ok_or(DbcImportErrorKind::InvalidMultiplex)?;
+        let low = low
+            .parse::<u64>()
+            .map_err(|_| DbcImportErrorKind::InvalidMultiplex)?;
+        let high = high
+            .parse::<u64>()
+            .map_err(|_| DbcImportErrorKind::InvalidMultiplex)?;
+        if low > high {
+            return Err(DbcImportErrorKind::InvalidMultiplex);
+        }
+        if ranges.len() >= MAX_MULTIPLEX_RANGES {
+            return Err(DbcImportErrorKind::LimitExceeded);
+        }
+        ranges.push((low, high));
+    }
+    Ok(ranges)
+}
+
+fn statement_end_index(text: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = !quoted;
+        } else if character == ';' && !quoted {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn ranges_disjoint(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().all(|x| b.iter().all(|y| x.1 < y.0 || y.1 < x.0))
+}
+
+struct Link {
+    parent: usize,
+    ranges: Vec<(u64, u64)>,
+}
+
+/// Applies value types, resolves multiplexing and checks bit overlap.
+fn finish_message(pending: PendingMessage, diagnostics: &mut Diagnostics) -> DbcMessage {
+    let PendingMessage {
+        id,
+        name,
+        length,
+        mut signals,
+        ..
+    } = pending;
+    let count = signals.len();
+    let mut dropped = vec![false; count];
+
+    for (index, entry) in signals.iter_mut().enumerate() {
+        let value_type = match entry.value_type {
+            Some(1) => DbcValueType::Float32,
+            Some(2) => DbcValueType::Float64,
+            _ => DbcValueType::Integer,
+        };
+        let problem = if entry.signal.layout.required_bytes() > length {
+            Some(DbcDiagnosticKind::SignalOutOfMessage)
+        } else {
+            match entry.signal.layout.with_value_type(value_type) {
+                Ok(layout) => {
+                    entry.signal.layout = layout;
+                    None
+                }
+                Err(_) => Some(DbcDiagnosticKind::InvalidFloatLength),
+            }
+        };
+        if let Some(kind) = problem {
+            diagnostics.push(
+                entry.line,
+                Some(id),
+                Some(&entry.signal.name),
+                None,
+                DbcSeverity::Error,
+                kind,
+            );
+            dropped[index] = true;
+        }
+    }
+
+    // Resolve each multiplexed signal to its multiplexor.
+    let mut base: Option<usize> = None;
+    for index in 0..count {
+        if dropped[index] || !matches!(signals[index].marker, Marker::Multiplexor) {
+            continue;
+        }
+        if base.is_none() {
+            base = Some(index);
+        } else {
+            diagnostics.push(
+                signals[index].line,
+                Some(id),
+                Some(&signals[index].signal.name),
+                base.map(|b| signals[b].signal.name.as_str()),
+                DbcSeverity::Error,
+                DbcDiagnosticKind::MultipleMultiplexors,
+            );
+            dropped[index] = true;
+        }
+    }
+    let by_name: HashMap<&str, usize> = signals
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !dropped[*index])
+        .map(|(index, entry)| (entry.signal.name.as_str(), index))
+        .collect();
+    let usable = |index: usize| {
+        let entry = &signals[index];
+        !dropped[index]
+            && entry.signal.layout.value_type() == DbcValueType::Integer
+            && matches!(
+                entry.marker,
+                Marker::Multiplexor
+                    | Marker::Multiplexed {
+                        multiplexor: true,
+                        ..
+                    }
+            )
+    };
+    let mut links: Vec<Option<Link>> = (0..count).map(|_| None).collect();
+    let mut failed = vec![false; count];
+    for index in 0..count {
+        if dropped[index] {
+            continue;
+        }
+        let entry = &signals[index];
+        let Marker::Multiplexed { switch, .. } = entry.marker else {
+            if let Some(ext) = &entry.extended {
+                diagnostics.push(
+                    entry.line,
+                    Some(id),
+                    Some(&entry.signal.name),
+                    Some(&ext.multiplexor),
+                    DbcSeverity::Warning,
+                    DbcDiagnosticKind::ExtendedMultiplexOnPlainSignal,
+                );
+            }
+            continue;
+        };
+        let resolved = if let Some(ext) = &entry.extended {
+            match by_name.get(ext.multiplexor.as_str()) {
+                None => Err(DbcDiagnosticKind::UnknownMultiplexor),
+                Some(&parent) if parent == index => Err(DbcDiagnosticKind::MultiplexCycle),
+                Some(&parent) if !usable(parent) => Err(DbcDiagnosticKind::InvalidMultiplexor),
+                Some(&parent) => Ok(Link {
+                    parent,
+                    ranges: ext.ranges.clone(),
+                }),
+            }
+        } else {
+            match base {
+                Some(parent) if usable(parent) => Ok(Link {
+                    parent,
+                    ranges: vec![(switch, switch)],
+                }),
+                Some(_) => Err(DbcDiagnosticKind::InvalidMultiplexor),
+                None => Err(DbcDiagnosticKind::MultiplexedWithoutMultiplexor),
+            }
+        };
+        match resolved {
+            Ok(link) => links[index] = Some(link),
+            Err(kind) => {
+                diagnostics.push(
+                    entry.line,
+                    Some(id),
+                    Some(&entry.signal.name),
+                    entry.extended.as_ref().map(|e| e.multiplexor.as_str()),
+                    DbcSeverity::Error,
+                    kind,
+                );
+                failed[index] = true;
+            }
+        }
+    }
+    // A chain must end at an always-active signal within `count` steps.
+    let mut cyclic = Vec::new();
+    for index in 0..count {
+        if dropped[index] || failed[index] {
+            continue;
+        }
+        let mut current = index;
+        let mut steps = 0;
+        let outcome = loop {
+            let Some(link) = &links[current] else {
+                break None;
+            };
+            current = link.parent;
+            if dropped[current] || failed[current] {
+                break Some(DbcDiagnosticKind::MultiplexedWithoutMultiplexor);
+            }
+            steps += 1;
+            if steps > count {
+                break Some(DbcDiagnosticKind::MultiplexCycle);
+            }
+        };
+        if let Some(kind) = outcome {
+            diagnostics.push(
+                signals[index].line,
+                Some(id),
+                Some(&signals[index].signal.name),
+                None,
+                DbcSeverity::Error,
+                kind,
+            );
+            // Defer removal so every member of a cycle is reported once.
+            cyclic.push(index);
+        }
+    }
+    for index in cyclic {
+        links[index] = None;
+        dropped[index] = true;
+    }
+    for index in 0..count {
+        if failed[index] {
+            dropped[index] = true;
+        }
+    }
+    // Dropping a cycle member could leave dependants pointing at removed
+    // signals; remove them as well so indices stay valid.
+    loop {
+        let mut changed = false;
+        for index in 0..count {
+            if !dropped[index] {
+                if let Some(link) = &links[index] {
+                    if dropped[link.parent] {
+                        dropped[index] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut remap = vec![usize::MAX; count];
+    let mut kept = 0;
+    for (index, slot) in remap.iter_mut().enumerate() {
+        if !dropped[index] {
+            *slot = kept;
+            kept += 1;
+        }
+    }
+    let mut result = Vec::with_capacity(kept);
+    for (index, entry) in signals.into_iter().enumerate() {
+        if dropped[index] {
+            continue;
+        }
+        let mut signal = entry.signal;
+        signal.is_multiplexor = matches!(
+            entry.marker,
+            Marker::Multiplexor
+                | Marker::Multiplexed {
+                    multiplexor: true,
+                    ..
+                }
+        );
+        signal.multiplex = links[index].take().map(|link| DbcMultiplexCondition {
+            multiplexor: remap[link.parent],
+            ranges: link.ranges,
+        });
+        result.push((signal, entry.line));
+    }
+
+    report_overlaps(id, &result, diagnostics);
+    DbcMessage {
+        name,
+        length,
+        signals: result.into_iter().map(|(signal, _)| signal).collect(),
+    }
+}
+
+fn report_overlaps(id: CanId, signals: &[(DbcSignal, usize)], diagnostics: &mut Diagnostics) {
+    let maps: Vec<[u64; 8]> = signals
+        .iter()
+        .map(|(signal, _)| signal.layout.occupied_bits())
+        .collect();
+    let hops = |start: usize| {
+        let mut chain = Vec::new();
+        let mut current = start;
+        while let Some(condition) = &signals[current].0.multiplex {
+            chain.push((condition.multiplexor, &condition.ranges));
+            current = condition.multiplexor;
+            if chain.len() > signals.len() {
+                break;
+            }
+        }
+        chain
+    };
+    let chains: Vec<_> = (0..signals.len()).map(hops).collect();
+    for a in 0..signals.len() {
+        for b in a + 1..signals.len() {
+            if maps[a].iter().zip(&maps[b]).all(|(x, y)| x & y == 0) {
+                continue;
+            }
+            let exclusive = chains[a].iter().any(|(pa, ra)| {
+                chains[b]
+                    .iter()
+                    .any(|(pb, rb)| pa == pb && ranges_disjoint(ra, rb))
+            });
+            if !exclusive {
+                diagnostics.push(
+                    signals[b].1,
+                    Some(id),
+                    Some(&signals[a].0.name),
+                    Some(&signals[b].0.name),
+                    DbcSeverity::Warning,
+                    DbcDiagnosticKind::OverlappingSignals,
+                );
+            }
+        }
+    }
 }
 
 fn parse_message_header(line: &str) -> Option<(CanId, &str, u8)> {
@@ -273,7 +1186,25 @@ fn decode_dbc_id(encoded_id: u32) -> Option<CanId> {
     }
 }
 
-fn parse_signal(line: &str, message_length: u8) -> Result<(DbcSignal, bool), DbcImportErrorKind> {
+fn parse_marker(token: &str) -> Option<Marker> {
+    if token == "M" {
+        return Some(Marker::Multiplexor);
+    }
+    let rest = token.strip_prefix('m')?;
+    let (digits, multiplexor) = match rest.strip_suffix('M') {
+        Some(digits) => (digits, true),
+        None => (rest, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(Marker::Multiplexed {
+        switch: digits.parse().ok()?,
+        multiplexor,
+    })
+}
+
+fn parse_signal(line: &str) -> Result<(DbcSignal, Marker), DbcImportErrorKind> {
     let fields = tokenize(line)?;
     if fields.first().map(String::as_str) != Some("SG_") {
         return Err(DbcImportErrorKind::InvalidSignal);
@@ -284,20 +1215,27 @@ fn parse_signal(line: &str, message_length: u8) -> Result<(DbcSignal, bool), Dbc
     }
 
     let mut geometry_index = 2;
-    let marker = fields
+    let first = fields
         .get(geometry_index)
         .ok_or(DbcImportErrorKind::InvalidSignal)?;
-    let multiplexed = marker != ":" && !marker.starts_with(':');
-    if multiplexed && marker != "M" && !marker.starts_with('m') {
-        return Err(DbcImportErrorKind::InvalidSignal);
-    }
-    if multiplexed {
+    let mut colon_consumed = false;
+    let marker = if first == ":" || first.starts_with(':') {
+        Marker::Plain
+    } else {
+        let (token, has_colon) = match first.strip_suffix(':') {
+            Some(token) => (token, true),
+            None => (first.as_str(), false),
+        };
+        colon_consumed = has_colon;
         geometry_index += 1;
-    }
+        parse_marker(token).ok_or(DbcImportErrorKind::InvalidSignal)?
+    };
     let geometry_token = fields
         .get(geometry_index)
         .ok_or(DbcImportErrorKind::InvalidSignal)?;
-    let geometry = if geometry_token == ":" {
+    let geometry = if colon_consumed {
+        geometry_token.as_str()
+    } else if geometry_token == ":" {
         geometry_index += 1;
         fields
             .get(geometry_index)
@@ -314,18 +1252,18 @@ fn parse_signal(line: &str, message_length: u8) -> Result<(DbcSignal, bool), Dbc
         parse_geometry(geometry).ok_or(DbcImportErrorKind::InvalidSignal)?;
     let scale = fields.get(geometry_index + 1).map(String::as_str);
     let (factor, offset) = parse_scale(scale).ok_or(DbcImportErrorKind::InvalidSignal)?;
+    let (minimum, maximum) = fields
+        .get(geometry_index + 2)
+        .and_then(|value| parse_range(value))
+        .unwrap_or((0.0, 0.0));
     let unit_index = geometry_index + 3;
     let unit = fields
         .get(unit_index)
         .filter(|value| value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
         .ok_or(DbcImportErrorKind::InvalidSignal)?;
 
-    // A token between the signal name and ':' denotes a multiplexor marker.
     let layout = DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness)
         .map_err(|_| DbcImportErrorKind::InvalidSignal)?;
-    if layout.required_bytes() > message_length {
-        return Err(DbcImportErrorKind::SignalOutOfMessage);
-    }
     let conversion = DbcPhysicalConversion::new(factor, offset)
         .map_err(|_| DbcImportErrorKind::InvalidSignal)?;
 
@@ -335,9 +1273,22 @@ fn parse_signal(line: &str, message_length: u8) -> Result<(DbcSignal, bool), Dbc
             layout,
             conversion,
             unit: unit[1..unit.len() - 1].to_owned(),
+            minimum,
+            maximum,
+            is_multiplexor: false,
+            multiplex: None,
+            value_table: Vec::new(),
         },
-        multiplexed,
+        marker,
     ))
+}
+
+fn parse_range(value: &str) -> Option<(f64, f64)> {
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?;
+    let (minimum, maximum) = inner.split_once('|')?;
+    let minimum = minimum.parse::<f64>().ok()?;
+    let maximum = maximum.parse::<f64>().ok()?;
+    (minimum.is_finite() && maximum.is_finite()).then_some((minimum, maximum))
 }
 
 fn parse_geometry(value: &str) -> Option<(u16, u8, DbcByteOrder, DbcSignedness)> {
@@ -392,7 +1343,8 @@ fn parse_value_type(line: &str) -> Option<(u32, &str, u8)> {
             .parse::<u8>()
             .ok()?
     };
-    Some((message_id, signal_name, value_type))
+    // 0 = integer, 1 = float32, 2 = float64.
+    (value_type <= 2).then_some((message_id, signal_name, value_type))
 }
 
 fn directive(line: &str, name: &str) -> bool {
