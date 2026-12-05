@@ -2,7 +2,11 @@ use canexus_core::xcp::identity::elf_build_id;
 use canexus_core::xcp::symbols::{
     Catalog, CatalogError, Limits, Location, LookupError, SymbolKind, TableKind,
 };
-use canexus_core::xcp::ByteOrder;
+use canexus_core::xcp::virtual_ecu::{
+    Config, Delivery, MemoryRegion, ReadAccess, VirtualEcu, VirtualLink,
+};
+use canexus_core::xcp::{AddressGranularity, ByteOrder, Response};
+use std::time::Duration;
 
 const SHOFF: usize = 128;
 const STRINGS: usize = 1024;
@@ -477,6 +481,46 @@ fn rebuilt_addresses_resolve_by_name_without_metadata_changes() {
             address: 0x2020,
             size: 4,
         }
+    );
+}
+
+#[test]
+fn resolved_elf_object_can_be_read_through_explicit_virtual_mapping_without_a2l() {
+    let elf = static_fixture(false, false, 2);
+    let catalog = Catalog::parse(&elf.bytes, Limits::default()).unwrap();
+    let symbol = catalog.resolve(b"motor_speed").unwrap();
+    let Location::StaticObject { address, size } = symbol.location else {
+        panic!("expected an addressable ELF object");
+    };
+    // This fixture explicitly maps ELF byte addresses into extension 0.
+    // Production targets require their own validated address mapping.
+    let address = u32::try_from(address).unwrap();
+    let count = u8::try_from(size).unwrap();
+    let bytes = 1234u32.to_le_bytes();
+    let regions = [MemoryRegion {
+        extension: 0,
+        base: address,
+        data: &bytes,
+        access: ReadAccess::Allowed,
+    }];
+    let ecu = VirtualEcu::new(
+        Config {
+            byte_order: catalog.byte_order(),
+            granularity: AddressGranularity::Byte,
+            max_cto: 8,
+            max_dto: 8,
+            calibration_locked: false,
+        },
+        &regions,
+    )
+    .unwrap();
+    let mut link = VirtualLink::new(ecu);
+    let immediate = Delivery::ReplyAfter(Duration::ZERO);
+    let timeout = Duration::from_millis(10);
+    link.connect(immediate, timeout).unwrap();
+    assert_eq!(
+        link.short_upload(address, 0, count, immediate, timeout),
+        Ok(Response::Read(&bytes))
     );
 }
 
