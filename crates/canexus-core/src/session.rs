@@ -548,7 +548,10 @@ impl EthernetCaptureInput {
             Ok(value) => value,
             Err(error) => {
                 producer.payload_rejections = producer.payload_rejections.saturating_add(1);
-                producer.last_payload_rejection = Some(PayloadRejection { id: event.id, error });
+                producer.last_payload_rejection = Some(PayloadRejection {
+                    id: event.id,
+                    error,
+                });
                 if error == PayloadError::BudgetExhausted {
                     producer.budget_rejections = producer.budget_rejections.saturating_add(1);
                 }
@@ -599,7 +602,10 @@ impl<T> TypedSubscription<T> {
 
     /// Takes one delivery, waiting at most the supplied duration. An empty
     /// queue is disconnected after detach or when the session fences input.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<TypedCaptureBatch<T>, RecvTimeoutError> {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<TypedCaptureBatch<T>, RecvTimeoutError> {
         let began = Instant::now();
         let mut state = self.shared.state.lock().expect("capture state");
         loop {
