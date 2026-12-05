@@ -275,7 +275,10 @@ impl RollingRecorder {
     /// No segment is opened until a selected observation is received.
     pub fn start(config: RollingConfig) -> io::Result<Self> {
         let headers = PcapNgWriter::new(io::sink(), &config.interfaces)?.bytes_written;
-        if config.rollover.max_bytes.is_some_and(|limit| limit < headers)
+        if config
+            .rollover
+            .max_bytes
+            .is_some_and(|limit| limit < headers)
             || config.rollover.max_duration == Some(Duration::ZERO)
             || config.queue_batches == 0
             || config.max_events_per_batch == 0
