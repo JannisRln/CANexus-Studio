@@ -189,7 +189,7 @@ fn property_number(section: &Section, key: &str, fallback: u64) -> Result<u64, E
 
 fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section>, Error> {
     let mut sections = BTreeMap::new();
-    let mut current: Option<&mut Section> = None;
+    let mut current: Option<String> = None;
     let mut properties = 0;
     for (index, original) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = index + 1;
@@ -205,19 +205,22 @@ fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section
             if sections.len() >= limits.sections {
                 return Err(error(line, Problem::Limit));
             }
-            match sections.entry(name.trim().to_ascii_lowercase()) {
+            let name = name.trim().to_ascii_lowercase();
+            match sections.entry(name.clone()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    current = Some(slot.insert(Section {
+                    slot.insert(Section {
                         line,
                         properties: BTreeMap::new(),
-                    }));
+                    });
+                    current = Some(name);
                 }
                 std::collections::btree_map::Entry::Occupied(_) => {
                     return Err(error(line, Problem::Duplicate));
                 }
             }
         } else {
-            let section = current.as_deref_mut().ok_or_else(|| error(line, Problem::Syntax))?;
+            let section = current.as_ref().and_then(|name| sections.get_mut(name))
+                .ok_or_else(|| error(line, Problem::Syntax))?;
             let (key, value) = text.split_once('=').ok_or_else(|| error(line, Problem::Syntax))?;
             let key = key.trim();
             if key.is_empty() {
