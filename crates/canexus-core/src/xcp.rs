@@ -4,6 +4,9 @@
 //! transmission, deadlines and recovery. This module never performs I/O.
 //! A session is not an ECU identity or a permission to access target memory.
 
+/// Build identity comparison independent of artifact and metadata file formats.
+pub mod identity;
+
 /// Read-only virtual ECU and deterministic link fixtures.
 pub mod virtual_ecu;
 
@@ -96,6 +99,8 @@ pub enum CommandKind {
     Connect,
     Disconnect,
     GetStatus,
+    GetId,
+    IdentityUpload,
     ShortUpload,
 }
 
@@ -119,6 +124,8 @@ enum Pending {
     Connect,
     Disconnect,
     Status,
+    GetId { kind: u8 },
+    IdentityUpload { bytes: usize },
     Read { bytes: usize },
 }
 
@@ -128,6 +135,8 @@ impl Pending {
             Self::Connect => CommandKind::Connect,
             Self::Disconnect => CommandKind::Disconnect,
             Self::Status => CommandKind::GetStatus,
+            Self::GetId { .. } => CommandKind::GetId,
+            Self::IdentityUpload { .. } => CommandKind::IdentityUpload,
             Self::Read { .. } => CommandKind::ShortUpload,
         }
     }
@@ -141,12 +150,32 @@ pub enum UnsolicitedKind {
     Data,
 }
 
+/// Maximum accepted GET_ID payload, independent of ECU-advertised length.
+pub const MAX_IDENTITY_BYTES: usize = 4096;
+
+/// Identification transfer advertised by GET_ID.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Identification<'a> {
+    /// All identity bytes are present in this response.
+    Inline(&'a [u8]),
+    /// Read exactly this many bytes using identity-specific UPLOAD commands.
+    Deferred { bytes: usize },
+}
+
 /// A decoded response. Read data and unsolicited packets borrow input storage.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Response<'a> {
     Connected(ConnectionInfo),
     Disconnected,
     Status(Status),
+    Identification {
+        kind: u8,
+        data: Identification<'a>,
+    },
+    IdentityChunk {
+        data: &'a [u8],
+        remaining: usize,
+    },
     Read(&'a [u8]),
     /// The ECU rejected the command; retain the raw error code.
     Rejected {
@@ -181,6 +210,10 @@ pub enum Error {
         max_dto: u16,
     },
     ZeroElements,
+    UnsupportedIdentityKind(u8),
+    UnsupportedIdentityMode(u8),
+    InvalidIdentityLength(u32),
+    NoIdentityTransfer,
     ReadTooLarge {
         requested: usize,
         maximum: usize,
@@ -198,6 +231,7 @@ pub enum Error {
 pub struct Session {
     state: State,
     pending: Option<Pending>,
+    identity_remaining: usize,
     transport_max_cto: u8,
     transport_max_dto: u16,
     padding: Padding,
@@ -215,6 +249,7 @@ impl Session {
         Ok(Self {
             state: State::Disconnected,
             pending: None,
+            identity_remaining: 0,
             transport_max_cto: max_cto,
             transport_max_dto: max_dto,
             padding,
@@ -247,6 +282,42 @@ impl Session {
         self.ensure_idle()?;
         self.connection()?;
         Ok(self.start(Pending::Status, [0xfd, 0, 0, 0, 0, 0, 0, 0], 1))
+    }
+
+    /// Requests descriptive ID 0 or a configured vendor-specific ID (128..=255).
+    /// A2L-specific ID types and other reserved types are not supported.
+    pub fn get_id(&mut self, kind: u8) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.connection()?;
+        if kind != 0 && kind < 128 {
+            return Err(Error::UnsupportedIdentityKind(kind));
+        }
+        Ok(self.start(Pending::GetId { kind }, [0xfa, kind, 0, 0, 0, 0, 0, 0], 2))
+    }
+
+    /// Bytes still available from the active GET_ID transfer.
+    #[must_use]
+    pub const fn identity_remaining(&self) -> usize {
+        self.identity_remaining
+    }
+
+    /// Reads the next bounded identity chunk, never an arbitrary MTA location.
+    /// The count is chosen from the negotiated CTO and remaining identity bytes.
+    pub fn upload_identity_chunk(&mut self) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        let info = self.connection()?;
+        if self.identity_remaining == 0 {
+            return Err(Error::NoIdentityTransfer);
+        }
+        let width = info.granularity.bytes();
+        let elements = (self.identity_remaining / width)
+            .min((usize::from(info.max_cto) - width) / width);
+        let bytes = elements * width;
+        Ok(self.start(
+            Pending::IdentityUpload { bytes },
+            [0xf5, elements as u8, 0, 0, 0, 0, 0, 0],
+            2,
+        ))
     }
 
     /// Begins a single-CTO read from an explicitly mapped XCP address.
@@ -293,6 +364,7 @@ impl Session {
     /// cancellation with uncertain delivery or another loss of correlation.
     pub fn invalidate(&mut self) {
         self.pending = None;
+        self.identity_remaining = 0;
         self.state = State::RecoveryRequired;
     }
 
@@ -317,6 +389,16 @@ impl Session {
                 match response {
                     Response::Connected(info) => self.state = State::Connected(*info),
                     Response::Disconnected => self.state = State::Disconnected,
+                    Response::Identification {
+                        data: Identification::Deferred { bytes },
+                        ..
+                    } => self.identity_remaining = *bytes,
+                    Response::IdentityChunk { remaining, .. } => {
+                        self.identity_remaining = *remaining;
+                    }
+                    Response::Rejected { code, .. } if *code != 0 => {
+                        self.identity_remaining = 0;
+                    }
                     // ERR_CMD_SYNCH means command correlation is suspect.
                     Response::Rejected { code: 0, .. } => self.invalidate(),
                     _ => {}
@@ -346,6 +428,9 @@ impl Session {
     }
 
     fn start(&mut self, pending: Pending, bytes: [u8; 8], len: usize) -> Command {
+        if !matches!(pending, Pending::IdentityUpload { .. }) {
+            self.identity_remaining = 0;
+        }
         self.pending = Some(pending);
         Command { bytes, len }
     }
@@ -438,6 +523,44 @@ impl Session {
                     state_number: packet[3],
                     configuration_id: info.byte_order.decode_u16([packet[4], packet[5]]),
                 }))
+            }
+            Pending::GetId { kind } => {
+                check_length(packet, 8, maximum)?;
+                let info = self.connection()?;
+                let raw = [packet[4], packet[5], packet[6], packet[7]];
+                let length = match info.byte_order {
+                    ByteOrder::LittleEndian => u32::from_le_bytes(raw),
+                    ByteOrder::BigEndian => u32::from_be_bytes(raw),
+                };
+                if length > MAX_IDENTITY_BYTES as u32 {
+                    return Err(Error::InvalidIdentityLength(length));
+                }
+                let bytes = length as usize;
+                let data = match packet[1] {
+                    0 => {
+                        self.check_response_length(packet, 8, maximum)?;
+                        if !bytes.is_multiple_of(info.granularity.bytes()) {
+                            return Err(Error::InvalidIdentityLength(length));
+                        }
+                        Identification::Deferred { bytes }
+                    }
+                    1 => {
+                        let end = 8 + bytes;
+                        self.check_response_length(packet, end, maximum)?;
+                        Identification::Inline(&packet[8..end])
+                    }
+                    mode => return Err(Error::UnsupportedIdentityMode(mode)),
+                };
+                Ok(Response::Identification { kind, data })
+            }
+            Pending::IdentityUpload { bytes } => {
+                let offset = self.connection()?.granularity.bytes();
+                let end = offset + bytes;
+                self.check_response_length(packet, end, maximum)?;
+                Ok(Response::IdentityChunk {
+                    data: &packet[offset..end],
+                    remaining: self.identity_remaining - bytes,
+                })
             }
             Pending::Read { bytes } => {
                 let offset = self.connection()?.granularity.bytes();
