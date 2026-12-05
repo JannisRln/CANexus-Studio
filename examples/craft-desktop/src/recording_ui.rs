@@ -1,0 +1,417 @@
+//! Toolbar, status and replay controls for recording and offline replay.
+//!
+//! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
+//! Trace snapshot source while an offline recording is open.
+
+use std::{path::PathBuf, sync::Arc};
+
+use canexus_core::{
+    ingest::BatchBudget,
+    recording::replay::{ReplayState, Speed},
+};
+use eframe::egui;
+
+use crate::{
+    capture::{PageRequests, Snapshot},
+    offline_source::{OfflineSession, OpenError, OpenJob, PlayerStatus},
+    recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
+};
+
+/// Speed menu entries: label and milli-units (`None` is unbounded "Max").
+const SPEEDS: [(&str, Option<u32>); 9] = [
+    ("0.1x", Some(100)),
+    ("0.25x", Some(250)),
+    ("0.5x", Some(500)),
+    ("1x", Some(1_000)),
+    ("2x", Some(2_000)),
+    ("10x", Some(10_000)),
+    ("50x", Some(50_000)),
+    ("100x", Some(100_000)),
+    ("Max", None),
+];
+
+/// What the app must do after a UI tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewChange {
+    /// An offline source was opened or closed: reset Trace paging state.
+    SourceSwitched,
+    /// The replay position jumped: Trace page anchors refer to a cleared window.
+    Seeked,
+}
+
+/// Recording and offline replay state owned by the app.
+pub struct RecordingUi {
+    tap: Arc<RecordingTap>,
+    controller: RecordingController,
+    open_path: String,
+    open_job: Option<OpenJob>,
+    open_message: Option<String>,
+    offline: Option<OfflineSession>,
+    seek_drag: Option<f32>,
+}
+
+impl RecordingUi {
+    /// Creates the UI state with a fresh tap.
+    #[must_use]
+    pub fn new() -> Self {
+        let tap = RecordingTap::new();
+        Self {
+            controller: RecordingController::new(Arc::clone(&tap)),
+            tap,
+            open_path: String::new(),
+            open_job: None,
+            open_message: None,
+            offline: None,
+            seek_drag: None,
+        }
+    }
+
+    /// Tap the capture worker feeds.
+    #[must_use]
+    pub fn tap(&self) -> Arc<RecordingTap> {
+        Arc::clone(&self.tap)
+    }
+
+    /// Snapshot of the open offline recording; `None` selects the live Trace.
+    #[must_use]
+    pub fn offline_snapshot(&self) -> Option<Snapshot> {
+        self.offline.as_ref().map(OfflineSession::snapshot)
+    }
+
+    /// Page-request slot of the open offline recording.
+    #[must_use]
+    pub fn offline_pages(&self) -> Option<&Arc<std::sync::Mutex<PageRequests>>> {
+        self.offline.as_ref().map(OfflineSession::pages)
+    }
+
+    /// True while an offline source is open or being indexed (repaint hint).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.offline.is_some() || self.open_job.is_some() || self.controller.is_busy()
+    }
+
+    /// Polls background work. Call once per UI frame.
+    ///
+    /// `capture_alive` is true until the capture thread has exited, including
+    /// its final drain; the recorder is finalized only after that, so the last
+    /// delivered batches are never lost.
+    pub fn tick(&mut self, capture_alive: bool) -> Option<ViewChange> {
+        if !capture_alive && self.controller.is_recording() {
+            self.controller.stop();
+        }
+        self.controller.poll();
+        let mut change = None;
+        let finished = self.open_job.as_ref().and_then(OpenJob::take_result);
+        match finished {
+            Some(Ok(opened)) => {
+                self.open_job = None;
+                match OfflineSession::start(opened) {
+                    Ok(session) => {
+                        self.offline = Some(session);
+                        self.open_message = None;
+                        self.seek_drag = None;
+                        change = Some(ViewChange::SourceSwitched);
+                    }
+                    Err(error) => self.open_message = Some(error),
+                }
+            }
+            Some(Err(OpenError::Cancelled)) => {
+                self.open_job = None;
+                self.open_message = Some("Opening cancelled".into());
+            }
+            Some(Err(error)) => {
+                self.open_job = None;
+                self.open_message = Some(error.to_string());
+            }
+            None => {}
+        }
+        change
+    }
+
+    /// Row with the output directory, "Record…" toggle and "Open recording…".
+    pub fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        capture_running: bool,
+        recorder_budget: Option<BatchBudget>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Record to");
+            ui.add_enabled(
+                !self.controller.is_busy(),
+                egui::TextEdit::singleline(&mut self.controller.directory_text)
+                    .desired_width(220.0)
+                    .hint_text("output directory"),
+            )
+            .on_hover_text(
+                "A new recording-* subdirectory is created here for each run. \
+                 The default is the OS temp directory; choose a location outside project repositories.",
+            );
+            if self.controller.is_recording() {
+                if ui.button("Stop recording").clicked() {
+                    self.controller.stop();
+                }
+            } else {
+                let reason = if self.controller.is_busy() {
+                    Some("Recording is finalizing.")
+                } else if !capture_running {
+                    Some("Start a capture to record it.")
+                } else if recorder_budget.is_none() {
+                    Some("Managed RAM profile unavailable.")
+                } else {
+                    None
+                };
+                let response = ui.add_enabled(reason.is_none(), egui::Button::new("Record…"));
+                if let Some(reason) = reason {
+                    response.on_disabled_hover_text(reason);
+                } else if response.clicked() {
+                    if let Some(budget) = recorder_budget {
+                        self.controller.start(budget);
+                    }
+                }
+            }
+            ui.separator();
+            ui.label("Recording");
+            ui.add_enabled(
+                self.open_job.is_none(),
+                egui::TextEdit::singleline(&mut self.open_path)
+                    .desired_width(260.0)
+                    .hint_text("segment directory or .pcapng file"),
+            );
+            if let Some(job) = &self.open_job {
+                let (done, total) = job.progress();
+                let percent = if total == 0 {
+                    0.0
+                } else {
+                    done as f32 / total as f32
+                };
+                ui.add(
+                    egui::ProgressBar::new(percent.clamp(0.0, 1.0))
+                        .desired_width(120.0)
+                        .text(format!(
+                            "Indexing {:.1}/{:.1} MiB",
+                            done as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0
+                        )),
+                );
+                if ui.button("Cancel").clicked() {
+                    job.cancel();
+                }
+            } else if ui
+                .add_enabled(
+                    !self.open_path.trim().is_empty(),
+                    egui::Button::new("Open recording…"),
+                )
+                .clicked()
+            {
+                self.begin_open();
+            }
+        });
+        if let Some(message) = &self.open_message {
+            ui.label(message);
+        }
+    }
+
+    fn begin_open(&mut self) {
+        self.open_message = None;
+        match OpenJob::start(PathBuf::from(self.open_path.trim())) {
+            Ok(job) => self.open_job = Some(job),
+            Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
+        }
+    }
+
+    /// Status text for recording and offline playback (one wrapped row).
+    pub fn status(&self, ui: &mut egui::Ui) {
+        let view = self.controller.view();
+        if view.phase != RecordingPhaseView::Idle {
+            ui.label(recording_status_text(&view));
+        }
+        if let Some(error) = &view.error {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Recording: {error}"));
+        }
+    }
+
+    /// Replay toolbar and completeness warnings; returns a change on Close.
+    pub fn replay_bar(&mut self, ui: &mut egui::Ui) -> Option<ViewChange> {
+        let session = self.offline.as_ref()?;
+        let status = session.status();
+        let mut close = false;
+        let mut seek = None;
+        let mut seeked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Offline: {}", session.label()));
+            let playing = status.state == ReplayState::Playing;
+            let finished = status.state == ReplayState::Finished;
+            if finished {
+                if ui.button("Replay").clicked() {
+                    session.play();
+                }
+            } else if playing {
+                if ui.button("Pause").clicked() {
+                    session.pause();
+                }
+            } else if ui.button("Play").clicked() {
+                session.play();
+            }
+            let mut selected = SPEEDS
+                .iter()
+                .position(|(_, milli)| speed_milli(status.speed) == *milli)
+                .unwrap_or(3);
+            let before = selected;
+            egui::ComboBox::from_id_salt("offline-speed")
+                .selected_text(SPEEDS[selected].0)
+                .show_ui(ui, |ui| {
+                    for (index, (label, _)) in SPEEDS.iter().enumerate() {
+                        ui.selectable_value(&mut selected, index, *label);
+                    }
+                });
+            if selected != before {
+                let speed = SPEEDS[selected]
+                    .1
+                    .and_then(Speed::new)
+                    .unwrap_or(Speed::Unbounded);
+                session.set_speed(speed);
+            }
+            let mut position = self
+                .seek_drag
+                .unwrap_or(fraction(status.position_ns, status.duration_ns));
+            let slider = ui.add(
+                egui::Slider::new(&mut position, 0.0..=1.0)
+                    .show_value(false)
+                    .smart_aim(false),
+            );
+            if slider.dragged() {
+                self.seek_drag = Some(position);
+            } else if slider.drag_stopped() || (slider.changed() && self.seek_drag.is_none()) {
+                self.seek_drag = None;
+                seek = Some((f64::from(position) * status.duration_ns as f64) as u64);
+            }
+            ui.label(position_text(&status, self.seek_drag));
+            ui.label(format!(
+                "{} of {} frames emitted",
+                status.emitted, status.total_frames
+            ));
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if let Some(relative) = seek {
+            session.seek(relative);
+            seeked = true;
+        }
+        let colour = ui.visuals().warn_fg_color;
+        for warning in session.warnings() {
+            ui.colored_label(colour, format!("Incomplete recording: {warning}"));
+        }
+        if status.truncated {
+            ui.colored_label(
+                colour,
+                "Playback reached a truncated end: remaining frames are unavailable.",
+            );
+        }
+        if status.skipped_invalid != 0 {
+            ui.colored_label(
+                colour,
+                format!("{} invalid packet(s) skipped", status.skipped_invalid),
+            );
+        }
+        if close {
+            self.offline = None;
+            self.seek_drag = None;
+            return Some(ViewChange::SourceSwitched);
+        }
+        seeked.then_some(ViewChange::Seeked)
+    }
+}
+
+impl Default for RecordingUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn speed_milli(speed: Speed) -> Option<u32> {
+    match speed {
+        Speed::Milli(milli) => Some(milli),
+        Speed::Unbounded => None,
+    }
+}
+
+fn fraction(position: u64, duration: u64) -> f32 {
+    if duration == 0 {
+        0.0
+    } else {
+        (position as f64 / duration as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
+    let position = drag.map_or(status.position_ns, |fraction| {
+        (f64::from(fraction) * status.duration_ns as f64) as u64
+    });
+    format!(
+        "{:.3} s / {:.3} s{}",
+        position as f64 / 1e9,
+        status.duration_ns as f64 / 1e9,
+        match status.state {
+            ReplayState::Finished => " (end)",
+            ReplayState::Failed => " (failed)",
+            ReplayState::Cancelled => " (cancelled)",
+            _ => "",
+        }
+    )
+}
+
+/// One-line recording status: state, frames, bytes, segments and loss.
+#[must_use]
+pub fn recording_status_text(view: &RecordingView) -> String {
+    let state = match view.phase {
+        RecordingPhaseView::Idle => "Not recording",
+        RecordingPhaseView::Starting => "Recording starting",
+        RecordingPhaseView::Recording => "Recording",
+        RecordingPhaseView::Finalizing => "Recording finalizing",
+        RecordingPhaseView::Complete => "Recording complete",
+        RecordingPhaseView::Failed => "Recording FAILED",
+    };
+    let counters = view.counters;
+    let place = view
+        .directory
+        .as_ref()
+        .map_or(String::new(), |path| format!("   → {}", path.display()));
+    format!(
+        "{state}: {} frames, {:.1} KiB, {} segment(s), {} lost{place}",
+        counters.frames,
+        counters.bytes as f64 / 1024.0,
+        counters.segments,
+        counters.lost,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::manual_profile;
+    use canexus_core::ingest::ResourceManager;
+
+    #[test]
+    fn recorder_is_finalized_only_after_the_capture_thread_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = RecordingUi::new();
+        ui.tap.set_epoch(1_700_000_000_000_000_000);
+        ui.controller.directory_text = dir.path().display().to_string();
+        let budget = ResourceManager::new(manual_profile(16).unwrap()).recorder_budget();
+        ui.controller.start(budget);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ui.controller.is_recording() {
+            ui.tick(true);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Capture is stopping but its thread is alive: keep recording.
+        ui.tick(true);
+        assert!(ui.controller.is_recording());
+        ui.tick(false);
+        assert!(!ui.controller.is_recording());
+        assert_eq!(ui.controller.view().phase, RecordingPhaseView::Finalizing);
+    }
+}

@@ -2,6 +2,11 @@ mod capture;
 mod diagnostics;
 mod diagnostics_panel;
 mod native_renderer;
+mod offline_source;
+mod recording_controller;
+#[cfg(test)]
+mod recording_fixtures;
+mod recording_ui;
 mod trace_controls;
 mod trace_projection;
 mod workspace_layout;
@@ -1037,6 +1042,7 @@ struct App {
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
+    recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
@@ -1230,6 +1236,7 @@ impl App {
             },
             inspector_source: Panel::Trace,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
@@ -1323,6 +1330,7 @@ impl App {
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
+            self.recording.tap(),
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1544,6 +1552,17 @@ impl App {
         self.frozen = None;
     }
 
+    fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
+        match change {
+            recording_ui::ViewChange::SourceSwitched => self.reset_session_view(),
+            // A seek clears the replay window: old page anchors would be empty.
+            recording_ui::ViewChange::Seeked => {
+                self.trace.page_anchor = SequenceAnchor::Latest;
+                self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+            }
+        }
+    }
+
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -1562,8 +1581,16 @@ impl eframe::App for App {
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
-        let mut snapshot = self.output.lock().expect("trace snapshot").clone();
-        if self.capture.is_none() {
+        let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
+        if let Some(change) = self.recording.tick(self.capture.is_some()) {
+            self.apply_view_change(change);
+        }
+        // An open offline recording replaces the live snapshot as the Trace source.
+        let offline = self.recording.offline_snapshot();
+        let mut snapshot = offline
+            .clone()
+            .unwrap_or_else(|| self.output.lock().expect("trace snapshot").clone());
+        if self.capture.is_none() && offline.is_none() {
             let anchors = *self.page_requests.lock().expect("Trace page requests");
             match snapshot.refresh_archive_pages(anchors) {
                 Ok(true) => *self.output.lock().expect("trace snapshot") = snapshot.clone(),
@@ -1628,6 +1655,15 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
+        let recorder_budget = self
+            .resource_manager
+            .as_ref()
+            .ok()
+            .map(ResourceManager::recorder_budget);
+        self.recording.toolbar(ui, capture_running, recorder_budget);
+        if let Some(change) = self.recording.replay_bar(ui) {
+            self.apply_view_change(change);
+        }
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
@@ -1662,6 +1698,7 @@ impl eframe::App for App {
             if self.frozen.is_some() {
                 ui.label("View frozen");
             }
+            self.recording.status(ui);
         });
         if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
             ui.label(error);
@@ -1700,13 +1737,17 @@ impl eframe::App for App {
         }
         let anchors = [self.trace.page_anchor, self.comparison_trace.page_anchor];
         {
-            let mut requests = self.page_requests.lock().expect("Trace page requests");
+            let slot = self
+                .recording
+                .offline_pages()
+                .unwrap_or(&self.page_requests);
+            let mut requests = slot.lock().expect("Trace page requests");
             if *requests != anchors {
                 *requests = anchors;
                 ui.ctx().request_repaint();
             }
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.recording.is_active() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         if preview_frame && self.capture.is_none() {
@@ -2353,6 +2394,19 @@ mod tests {
         );
         assert_eq!(primary.selected, Some(snapshot.rows[0]));
         assert_eq!(comparison.selected, Some(snapshot.rows[1]));
+    }
+
+    #[test]
+    fn replay_seek_resets_page_anchors_but_keeps_selection() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.trace.page_anchor = SequenceAnchor::Before(7);
+        app.comparison_trace.page_anchor = SequenceAnchor::AtOrAfter(3);
+        app.trace.selected = Some(snapshot.rows[0]);
+        app.apply_view_change(recording_ui::ViewChange::Seeked);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected, Some(snapshot.rows[0]));
     }
 
     #[test]

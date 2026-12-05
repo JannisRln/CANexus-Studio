@@ -1,0 +1,1089 @@
+//! Offline PCAPNG source: background indexing, replay-driven Trace window.
+//!
+//! Design (REQ-LOG-001/005, REQ-TRACE-046/047/048, REQ-ARCH-013):
+//!
+//! * Opening builds the sparse index on a background thread. The job is
+//!   cancellable and publishes byte progress. Nothing reads files on the UI thread.
+//! * Playback runs on a dedicated worker. The worker samples a monotonic
+//!   wall clock about every 16 ms and calls the sans-IO `ReplayEngine` with at
+//!   most [`POLL_BATCH`] frames per poll, so the work per iteration is bounded
+//!   regardless of speed (including "Max").
+//! * Emitted frames fill a bounded window of the most recent
+//!   [`WINDOW_FRAMES`] frames. The Trace panels page that window with the
+//!   same `Snapshot` type, row projection and filters as live capture, in pages of
+//!   at most [`ROW_LIMIT`] rows. Seeking clears the window and
+//!   restarts it at the target time, so the whole file is reachable through
+//!   the seek slider while memory stays constant.
+//! * Replay is virtual: frames only feed analysis views and are never transmitted.
+
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{self, BufReader, Read},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use canexus_core::{
+    can::CanFrame,
+    event::Observed,
+    recording::{
+        reader::{
+            build_index, CancelToken, FileSource, IndexConfig, IndexError, PcapNgReader, ReadError,
+            ReaderLimits, RecordedFrame,
+        },
+        replay::{FrameSource, ReplayEngine, ReplayError, ReplayState, Speed},
+        segments::{
+            SegmentIssue, SegmentReader, SegmentSet, SetError, SetIndex, MAX_SET_INDEX_ENTRIES,
+        },
+    },
+    trace_history::SequenceAnchor,
+};
+
+use crate::capture::{PageRequests, Snapshot, ROW_LIMIT};
+
+/// Frames the replay engine may emit per poll.
+pub const POLL_BATCH: usize = 512;
+/// Most recent frames retained for paging (bounded memory).
+pub const WINDOW_FRAMES: usize = 8 * 1024;
+/// Minimum interval between published snapshots.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(30);
+/// Wake-up cadence while playing or waiting for the next frame.
+const TICK: Duration = Duration::from_millis(16);
+/// Idle cadence while paused (page requests are still honoured).
+const IDLE_TICK: Duration = Duration::from_millis(50);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// File or segment-set source behind one `FrameSource`.
+pub enum RecordingSource {
+    /// One `.pcapng` file.
+    File(FileSource<BufReader<File>>),
+    /// A rolled segment directory.
+    Set(SegmentReader),
+}
+
+impl FrameSource for RecordingSource {
+    fn next_frame(&mut self) -> Result<Option<RecordedFrame>, ReadError> {
+        match self {
+            Self::File(source) => source.next_frame(),
+            Self::Set(source) => source.next_frame(),
+        }
+    }
+
+    fn seek_to_time(&mut self, timeline_ns: u64) -> Result<(), ReadError> {
+        match self {
+            Self::File(source) => source.seek_to_time(timeline_ns),
+            Self::Set(source) => source.seek_to_time(timeline_ns),
+        }
+    }
+
+    fn bounds(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::File(source) => source.bounds(),
+            Self::Set(source) => source.bounds(),
+        }
+    }
+}
+
+/// Result of a successful open: a source plus explicit completeness warnings.
+pub struct OpenedRecording {
+    /// Ready-to-replay source.
+    pub source: RecordingSource,
+    /// Frames found while indexing.
+    pub frames: u64,
+    /// Display name (file or directory name).
+    pub label: String,
+    /// Incomplete, truncated or inconsistent recording conditions.
+    pub warnings: Vec<String>,
+}
+
+/// Why an open did not produce a source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpenError {
+    /// The user cancelled indexing.
+    Cancelled,
+    /// Explicit failure text.
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Opening cancelled"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Byte progress shared between the index job and the UI.
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Progress {
+    /// Bytes indexed so far and the total to index.
+    #[must_use]
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// `Read` adapter counting bytes for progress.
+struct Counting<R> {
+    inner: R,
+    progress: Arc<Progress>,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.progress
+            .done
+            .fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+fn describe_issue(issue: &SegmentIssue) -> String {
+    match issue {
+        SegmentIssue::MissingMarker => {
+            "No completion marker: the recording did not finish (or was interrupted)".into()
+        }
+        SegmentIssue::InvalidMarker => "The completion marker is unreadable".into(),
+        SegmentIssue::MissingSegments { first, last } => {
+            format!("Missing segment(s) {first} to {last}: frames in that range are not available")
+        }
+        SegmentIssue::PendingSegment { number } => {
+            format!("Segment {number} was never sealed (.partial) and is not replayed")
+        }
+        SegmentIssue::SegmentCountMismatch { expected, found } => {
+            format!("Marker declares {expected} segments but {found} were found")
+        }
+        SegmentIssue::ByteCountMismatch { expected, found } => {
+            format!("Marker declares {expected} bytes but segments hold {found}")
+        }
+        SegmentIssue::FrameCountMismatch { expected, found } => {
+            format!("Marker declares {expected} frames but {found} were readable")
+        }
+        SegmentIssue::UnsupportedEntry { name } => {
+            format!("Ignored unsupported directory entry {name}")
+        }
+        SegmentIssue::TruncatedSegment { number } => {
+            format!("Segment {number} is truncated; frames after the cut are unavailable")
+        }
+    }
+}
+
+fn set_error(error: &SetError) -> OpenError {
+    match error {
+        SetError::Cancelled => OpenError::Cancelled,
+        SetError::Io(kind) => OpenError::Failed(format!("Cannot read recording: {kind}")),
+        SetError::Segment { number, error } => {
+            OpenError::Failed(format!("Segment {number} is unreadable: {error}"))
+        }
+        other => OpenError::Failed(format!("Cannot index recording: {other:?}")),
+    }
+}
+
+fn read_error(error: &IndexError) -> OpenError {
+    match error {
+        IndexError::Cancelled => OpenError::Cancelled,
+        IndexError::Read(error) => {
+            OpenError::Failed(format!("Not a readable PCAPNG file: {error}"))
+        }
+        other => OpenError::Failed(format!("Cannot index recording: {other:?}")),
+    }
+}
+
+fn io_error(path: &Path, error: &io::Error) -> OpenError {
+    OpenError::Failed(format!("Cannot open {}: {error}", path.display()))
+}
+
+/// Opens a `.pcapng` file or segment directory and builds its index.
+///
+/// Blocking; run it on a worker thread (see [`OpenJob`]). Incomplete
+/// recordings still open: their problems are returned as warnings.
+pub fn open_recording(
+    path: &Path,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+) -> Result<OpenedRecording, OpenError> {
+    let metadata = fs::metadata(path).map_err(|error| io_error(path, &error))?;
+    let label = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    );
+    let limits = ReaderLimits::default();
+    if metadata.is_dir() {
+        open_set(path, label, cancel, progress, limits)
+    } else {
+        open_file(path, label, cancel, progress, limits)
+    }
+}
+
+fn open_file(
+    path: &Path,
+    label: String,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+    limits: ReaderLimits,
+) -> Result<OpenedRecording, OpenError> {
+    let file = File::open(path).map_err(|error| io_error(path, &error))?;
+    let len = file
+        .metadata()
+        .map_err(|error| io_error(path, &error))?
+        .len();
+    progress.total.store(len, Ordering::Relaxed);
+    let counted = Counting {
+        inner: file,
+        progress: Arc::clone(progress),
+    };
+    let mut reader = PcapNgReader::with_limits(BufReader::new(counted), limits);
+    let index = build_index(&mut reader, IndexConfig::default(), len, cancel)
+        .map_err(|error| read_error(&error))?;
+    drop(reader);
+    let mut warnings = Vec::new();
+    if index.truncated {
+        warnings.push(
+            "File ends inside a block (truncated recording): frames after the cut are unavailable"
+                .into(),
+        );
+    }
+    if index.invalid_packets != 0 {
+        warnings.push(format!(
+            "{} invalid packet(s) skipped",
+            index.invalid_packets
+        ));
+    }
+    let frames = index.frames;
+    let reader = PcapNgReader::with_limits(
+        BufReader::new(File::open(path).map_err(|error| io_error(path, &error))?),
+        limits,
+    );
+    // The job's cancel token is deliberately not given to the source: dropping
+    // the finished job cancels it. Replay cancellation uses the engine's own token.
+    let source = FileSource::new(reader, index);
+    Ok(OpenedRecording {
+        source: RecordingSource::File(source),
+        frames,
+        label,
+        warnings,
+    })
+}
+
+fn open_set(
+    path: &Path,
+    label: String,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+    limits: ReaderLimits,
+) -> Result<OpenedRecording, OpenError> {
+    let set = SegmentSet::open(path).map_err(|error| set_error(&error))?;
+    let total: u64 = set.segments().iter().map(|segment| segment.len).sum();
+    progress.total.store(total, Ordering::Relaxed);
+    let index = build_set_index(&set, limits, cancel, progress)?;
+    let mut warnings: Vec<String> = set.issues().iter().map(describe_issue).collect();
+    warnings.extend(set.verify_frames(&index).iter().map(describe_issue));
+    warnings.extend(
+        index
+            .truncated
+            .iter()
+            .map(|&number| describe_issue(&SegmentIssue::TruncatedSegment { number })),
+    );
+    for pending in set.pending() {
+        let issue = SegmentIssue::PendingSegment {
+            number: pending.number,
+        };
+        let text = describe_issue(&issue);
+        if !warnings.contains(&text) {
+            warnings.push(text);
+        }
+    }
+    let frames = index.frames;
+    let reader = SegmentReader::new(&set, index, limits).map_err(|error| set_error(&error))?;
+    Ok(OpenedRecording {
+        source: RecordingSource::Set(reader),
+        frames,
+        label,
+        warnings,
+    })
+}
+
+/// Builds a [`SetIndex`] segment by segment so byte progress can be shown.
+fn build_set_index(
+    set: &SegmentSet,
+    limits: ReaderLimits,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+) -> Result<SetIndex, OpenError> {
+    let (mut files, mut frames, mut bounds) = (Vec::new(), 0_u64, None::<(u64, u64)>);
+    let (mut truncated, mut ordered, mut entries, mut previous_last) =
+        (Vec::new(), true, 0_usize, 0_u64);
+    for segment in set.segments() {
+        let file = File::open(&segment.path).map_err(|error| io_error(&segment.path, &error))?;
+        let len = file
+            .metadata()
+            .map_err(|error| io_error(&segment.path, &error))?
+            .len();
+        let counted = Counting {
+            inner: file,
+            progress: Arc::clone(progress),
+        };
+        let mut reader = PcapNgReader::with_limits(BufReader::new(counted), limits);
+        let index =
+            build_index(&mut reader, IndexConfig::default(), len, cancel).map_err(|error| {
+                match error {
+                    IndexError::Read(error) => OpenError::Failed(format!(
+                        "Segment {} is unreadable: {error}",
+                        segment.number
+                    )),
+                    other => read_error(&other),
+                }
+            })?;
+        if index.truncated {
+            truncated.push(segment.number);
+        }
+        entries = entries
+            .saturating_add(index.entries.len())
+            .saturating_add(index.tables.len());
+        if entries > MAX_SET_INDEX_ENTRIES {
+            return Err(OpenError::Failed("Recording index is too large".into()));
+        }
+        ordered &= index.ordered;
+        if let Some((first, last)) = index.bounds {
+            ordered &= first >= previous_last;
+            previous_last = last;
+        }
+        frames += index.frames;
+        bounds = match (bounds, index.bounds) {
+            (None, b) | (b, None) => b,
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+        };
+        files.push(index);
+    }
+    Ok(SetIndex {
+        files,
+        frames,
+        bounds,
+        truncated,
+        ordered,
+    })
+}
+
+/// Cancellable background open.
+pub struct OpenJob {
+    cancel: CancelToken,
+    progress: Arc<Progress>,
+    result: Arc<Mutex<Option<Result<OpenedRecording, OpenError>>>>,
+}
+
+impl OpenJob {
+    /// Starts indexing `path` on a worker thread.
+    pub fn start(path: PathBuf) -> io::Result<Self> {
+        let cancel = CancelToken::new();
+        let progress = Arc::new(Progress::default());
+        let result = Arc::new(Mutex::new(None));
+        let (worker_cancel, worker_progress, slot) =
+            (cancel.clone(), Arc::clone(&progress), Arc::clone(&result));
+        thread::Builder::new()
+            .name("recording-index".into())
+            .spawn(move || {
+                let outcome = open_recording(&path, &worker_cancel, &worker_progress);
+                *lock(&slot) = Some(outcome);
+            })?;
+        Ok(Self {
+            cancel,
+            progress,
+            result,
+        })
+    }
+
+    /// Requests cancellation; the result then becomes `OpenError::Cancelled`.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Bytes indexed and total bytes.
+    #[must_use]
+    pub fn progress(&self) -> (u64, u64) {
+        self.progress.get()
+    }
+
+    /// Takes the result once finished.
+    pub fn take_result(&self) -> Option<Result<OpenedRecording, OpenError>> {
+        lock(&self.result).take()
+    }
+}
+
+impl Drop for OpenJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Playback state shown by the replay toolbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerStatus {
+    /// Engine state.
+    pub state: ReplayState,
+    /// Current speed.
+    pub speed: Speed,
+    /// Position relative to the first frame.
+    pub position_ns: u64,
+    /// Length of the recording on its own timeline.
+    pub duration_ns: u64,
+    /// Frames emitted since open.
+    pub emitted: u64,
+    /// Frames in the recording according to the index.
+    pub total_frames: u64,
+    /// Playback reached a truncated tail.
+    pub truncated: bool,
+    /// Recoverable invalid packets skipped.
+    pub skipped_invalid: u64,
+}
+
+/// Deterministic replay controller: engine plus bounded Trace window.
+///
+/// All time is supplied by the caller; it performs no sleeping or thread
+/// management and is therefore testable without a UI.
+pub struct OfflinePlayer<S: FrameSource> {
+    engine: ReplayEngine<S>,
+    window: VecDeque<Observed<CanFrame>>,
+    scratch: Vec<RecordedFrame>,
+    first_ns: u64,
+    duration_ns: u64,
+    total_frames: u64,
+    dirty: bool,
+    error: Option<String>,
+}
+
+impl<S: FrameSource> OfflinePlayer<S> {
+    /// Creates a paused player at the start of the recording.
+    pub fn new(source: S, total_frames: u64, batch: usize) -> Result<Self, String> {
+        let (first_ns, duration_ns) = source
+            .bounds()
+            .map_or((0, 0), |(first, last)| (first, last.saturating_sub(first)));
+        let engine = ReplayEngine::new(source, batch)
+            .map_err(|error| format!("Cannot start replay: {error:?}"))?;
+        Ok(Self {
+            engine,
+            window: VecDeque::new(),
+            scratch: Vec::new(),
+            first_ns,
+            duration_ns,
+            total_frames,
+            dirty: true,
+            error: None,
+        })
+    }
+
+    /// Token that cancels reads and seeks of the underlying engine.
+    #[must_use]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.engine.cancel_token()
+    }
+
+    fn fail(&mut self, error: &ReplayError) {
+        self.error = Some(match error {
+            ReplayError::Source(error) => format!("Replay stopped: {error}"),
+            other => format!("Replay error: {other:?}"),
+        });
+        self.dirty = true;
+    }
+
+    /// Starts or resumes playback; a finished replay restarts from the beginning.
+    pub fn play(&mut self, now: Duration) {
+        if self.engine.state() == ReplayState::Finished {
+            self.seek(now, 0);
+        }
+        if let Err(error) = self.engine.play(now) {
+            self.fail(&error);
+        }
+        self.dirty = true;
+    }
+
+    /// Pauses at `now`.
+    pub fn pause(&mut self, now: Duration) {
+        self.engine.pause(now);
+        self.dirty = true;
+    }
+
+    /// Changes the playback speed without moving the position.
+    pub fn set_speed(&mut self, now: Duration, speed: Speed) {
+        if let Err(error) = self.engine.set_speed(now, speed) {
+            self.fail(&error);
+        }
+        self.dirty = true;
+    }
+
+    /// Seeks to `relative_ns` after the first frame and clears the Trace window.
+    pub fn seek(&mut self, now: Duration, relative_ns: u64) {
+        let target = self
+            .first_ns
+            .saturating_add(relative_ns.min(self.duration_ns));
+        self.window.clear();
+        if let Err(error) = self.engine.seek(now, target) {
+            self.fail(&error);
+        }
+        self.dirty = true;
+    }
+
+    /// Emits the frames due at `now` into the window (bounded work).
+    ///
+    /// Returns how long to wait until the next frame is due, if known.
+    pub fn poll(&mut self, now: Duration) -> Option<Duration> {
+        self.scratch.clear();
+        let next = match self.engine.poll(now, &mut self.scratch) {
+            Ok(status) => status.next_due_in,
+            Err(error) => {
+                self.fail(&error);
+                None
+            }
+        };
+        if !self.scratch.is_empty() {
+            self.dirty = true;
+            for frame in self.scratch.drain(..) {
+                if self.window.len() == WINDOW_FRAMES {
+                    self.window.pop_front();
+                }
+                self.window.push_back(frame.observed);
+            }
+        }
+        next
+    }
+
+    /// Playback status at `now`.
+    #[must_use]
+    pub fn status(&self, now: Duration) -> PlayerStatus {
+        PlayerStatus {
+            state: self.engine.state(),
+            speed: self.engine.speed(),
+            position_ns: self
+                .engine
+                .position(now)
+                .saturating_sub(self.first_ns)
+                .min(self.duration_ns),
+            duration_ns: self.duration_ns,
+            emitted: self.engine.emitted(),
+            total_frames: self.total_frames,
+            truncated: self.engine.truncated(),
+            skipped_invalid: self.engine.skipped_invalid(),
+        }
+    }
+
+    /// Frames currently retained for paging.
+    #[cfg(test)]
+    #[must_use]
+    pub fn window_len(&self) -> usize {
+        self.window.len()
+    }
+
+    /// True when the window or status changed since the last snapshot.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Index range `[start, end)` of the page selected by `anchor`.
+    fn page_range(&self, anchor: SequenceAnchor) -> (usize, usize) {
+        let len = self.window.len();
+        let first_at_or_after = |sequence: u64| {
+            self.window
+                .iter()
+                .position(|event| event.id.sequence >= sequence)
+                .unwrap_or(len)
+        };
+        match anchor {
+            SequenceAnchor::Latest => (len.saturating_sub(ROW_LIMIT), len),
+            SequenceAnchor::AtOrAfter(sequence) => {
+                let start = first_at_or_after(sequence);
+                (start, (start + ROW_LIMIT).min(len))
+            }
+            SequenceAnchor::Before(sequence) => {
+                let end = first_at_or_after(sequence);
+                (end.saturating_sub(ROW_LIMIT), end)
+            }
+        }
+    }
+
+    fn page(&self, anchor: SequenceAnchor) -> Arc<[Observed<CanFrame>]> {
+        let (start, end) = self.page_range(anchor);
+        self.window.range(start..end).copied().collect()
+    }
+
+    /// Builds the display snapshot for the requested pages and clears the
+    /// dirty flag. The `Snapshot` is the live Trace's own type.
+    pub fn snapshot(&mut self, anchors: PageRequests) -> Snapshot {
+        self.dirty = false;
+        let rows = self.page(anchors[0]);
+        let comparison_rows = if anchors[0] == anchors[1] {
+            Arc::clone(&rows)
+        } else {
+            self.page(anchors[1])
+        };
+        Snapshot {
+            rows,
+            comparison_rows,
+            anchors,
+            retained: self.window.len(),
+            oldest: self.window.front().map(|event| event.id.sequence),
+            newest: self.window.back().map(|event| event.id.sequence),
+            accepted: self.engine.emitted(),
+            error: self.error.clone(),
+            ..Snapshot::default()
+        }
+    }
+}
+
+enum Command {
+    Play,
+    Pause,
+    Speed(Speed),
+    Seek(u64),
+    Close,
+}
+
+/// A running offline replay worker.
+pub struct OfflineSession {
+    commands: mpsc::Sender<Command>,
+    cancel: CancelToken,
+    output: Arc<Mutex<Snapshot>>,
+    pages: Arc<Mutex<PageRequests>>,
+    status: Arc<Mutex<PlayerStatus>>,
+    label: String,
+    warnings: Vec<String>,
+}
+
+impl OfflineSession {
+    /// Starts the replay worker for an opened recording (initially paused).
+    pub fn start(opened: OpenedRecording) -> Result<Self, String> {
+        let OpenedRecording {
+            source,
+            frames,
+            label,
+            warnings,
+        } = opened;
+        let mut player = OfflinePlayer::new(source, frames, POLL_BATCH)?;
+        let cancel = player.cancel_token();
+        let output = Arc::new(Mutex::new(Snapshot::default()));
+        let pages = Arc::new(Mutex::new(PageRequests::default()));
+        let status = Arc::new(Mutex::new(player.status(Duration::ZERO)));
+        let (commands, receiver) = mpsc::channel();
+        let (worker_output, worker_pages, worker_status) =
+            (Arc::clone(&output), Arc::clone(&pages), Arc::clone(&status));
+        thread::Builder::new()
+            .name("offline-replay".into())
+            .spawn(move || {
+                run_worker(
+                    &mut player,
+                    &receiver,
+                    &worker_output,
+                    &worker_pages,
+                    &worker_status,
+                );
+            })
+            .map_err(|error| format!("Cannot start replay worker: {error}"))?;
+        Ok(Self {
+            commands,
+            cancel,
+            output,
+            pages,
+            status,
+            label,
+            warnings,
+        })
+    }
+
+    /// Display name of the recording.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Completeness warnings from opening.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Latest published Trace snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        lock(&self.output).clone()
+    }
+
+    /// Page requests written by the Trace panels.
+    #[must_use]
+    pub fn pages(&self) -> &Arc<Mutex<PageRequests>> {
+        &self.pages
+    }
+
+    /// Latest playback status.
+    #[must_use]
+    pub fn status(&self) -> PlayerStatus {
+        *lock(&self.status)
+    }
+
+    /// Starts or resumes playback.
+    pub fn play(&self) {
+        let _ = self.commands.send(Command::Play);
+    }
+
+    /// Pauses playback.
+    pub fn pause(&self) {
+        let _ = self.commands.send(Command::Pause);
+    }
+
+    /// Changes speed.
+    pub fn set_speed(&self, speed: Speed) {
+        let _ = self.commands.send(Command::Speed(speed));
+    }
+
+    /// Seeks `relative_ns` after the first frame.
+    pub fn seek(&self, relative_ns: u64) {
+        let _ = self.commands.send(Command::Seek(relative_ns));
+    }
+}
+
+impl Drop for OfflineSession {
+    /// Cancels outstanding reads and detaches the worker without waiting.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let _ = self.commands.send(Command::Close);
+    }
+}
+
+fn run_worker<S: FrameSource>(
+    player: &mut OfflinePlayer<S>,
+    commands: &mpsc::Receiver<Command>,
+    output: &Mutex<Snapshot>,
+    pages: &Mutex<PageRequests>,
+    status: &Mutex<PlayerStatus>,
+) {
+    let origin = Instant::now();
+    let mut last_publish = None::<Instant>;
+    let mut last_anchors = None::<PageRequests>;
+    let mut wait = IDLE_TICK;
+    loop {
+        match commands.recv_timeout(wait) {
+            Ok(Command::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(command) => {
+                let now = origin.elapsed();
+                apply(player, command, now);
+                while let Ok(command) = commands.try_recv() {
+                    if matches!(command, Command::Close) {
+                        return;
+                    }
+                    apply(player, command, now);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = origin.elapsed();
+        let next_due = player.poll(now);
+        let current = player.status(now);
+        *lock(status) = current;
+        let anchors = *lock(pages);
+        let publish_due = last_publish.is_none_or(|at| at.elapsed() >= PUBLISH_INTERVAL);
+        if publish_due && (player.is_dirty() || last_anchors != Some(anchors)) {
+            *lock(output) = player.snapshot(anchors);
+            last_anchors = Some(anchors);
+            last_publish = Some(Instant::now());
+        }
+        wait = match (current.state, next_due) {
+            (ReplayState::Playing, Some(due)) if due.is_zero() => Duration::from_millis(1),
+            (ReplayState::Playing, Some(due)) => due.min(TICK),
+            (ReplayState::Playing, None) => TICK,
+            _ => IDLE_TICK,
+        };
+        if player.is_dirty() {
+            wait = wait.min(PUBLISH_INTERVAL);
+        }
+    }
+}
+
+fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: Duration) {
+    match command {
+        Command::Play => player.play(now),
+        Command::Pause => player.pause(now),
+        Command::Speed(speed) => player.set_speed(now, speed),
+        Command::Seek(relative_ns) => player.seek(now, relative_ns),
+        Command::Close => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording_fixtures::{first_segment, frame, record, STEP_NS};
+    use std::time::Instant;
+
+    fn open(path: &Path) -> Result<OpenedRecording, OpenError> {
+        open_recording(path, &CancelToken::new(), &Arc::new(Progress::default()))
+    }
+
+    fn player(opened: OpenedRecording) -> OfflinePlayer<RecordingSource> {
+        OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap()
+    }
+
+    /// Plays at maximum speed until the engine finishes; bounded loop.
+    fn drain(player: &mut OfflinePlayer<RecordingSource>) {
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        for _ in 0..10_000 {
+            player.poll(Duration::ZERO);
+            if player.status(Duration::ZERO).state == ReplayState::Finished {
+                return;
+            }
+        }
+        panic!("replay did not finish");
+    }
+
+    #[test]
+    fn rolled_set_reopens_with_identical_frames_order_and_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 100, 2048);
+        assert!(fs::read_dir(&set).unwrap().count() > 3, "several segments");
+        let opened = open(&set).unwrap();
+        assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+        assert_eq!(opened.frames, 100);
+        let mut player = player(opened);
+        drain(&mut player);
+        let rows = player.snapshot(PageRequests::default()).rows;
+        let expected: Vec<_> = (0..100).map(frame).collect();
+        assert_eq!(&rows[..], &expected[..]);
+        let status = player.status(Duration::ZERO);
+        assert_eq!(status.emitted, 100);
+        assert!(!status.truncated);
+    }
+
+    #[test]
+    fn single_file_opens_and_reports_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 20, 1 << 20);
+        let file = first_segment(&set);
+        let progress = Arc::new(Progress::default());
+        let opened = open_recording(&file, &CancelToken::new(), &progress).unwrap();
+        let (done, total) = progress.get();
+        assert_eq!(done, total);
+        assert!(total > 0);
+        assert_eq!(opened.frames, 20);
+        assert!(opened.warnings.is_empty());
+        let mut player = player(opened);
+        drain(&mut player);
+        assert_eq!(player.window_len(), 20);
+    }
+
+    #[test]
+    fn missing_marker_and_segments_are_reported_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 100, 2048);
+        fs::remove_file(set.join("recording.complete")).unwrap();
+        let warnings = open(&set).unwrap().warnings;
+        assert!(warnings.iter().any(|w| w.contains("completion marker")));
+        let mut segments: Vec<_> = fs::read_dir(&set)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "pcapng"))
+            .collect();
+        segments.sort();
+        fs::remove_file(&segments[1]).unwrap();
+        let opened = open(&set).unwrap();
+        assert!(opened
+            .warnings
+            .iter()
+            .any(|w| w.contains("Missing segment")));
+        assert!(opened.frames > 0 && opened.frames < 100);
+    }
+
+    #[test]
+    fn truncated_file_shows_partial_data_and_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 40, 1 << 20);
+        let file = first_segment(&set);
+        let bytes = fs::read(&file).unwrap();
+        let cut = dir.path().join("cut.pcapng");
+        fs::write(&cut, &bytes[..bytes.len() - 25]).unwrap();
+        let opened = open(&cut).unwrap();
+        assert!(opened.warnings.iter().any(|w| w.contains("truncated")));
+        assert!(opened.frames > 0 && opened.frames < 40);
+        let shown = opened.frames;
+        let mut player = player(opened);
+        drain(&mut player);
+        assert_eq!(player.window_len() as u64, shown);
+        assert!(player.status(Duration::ZERO).truncated);
+    }
+
+    #[test]
+    fn bad_input_fails_explicitly_and_cancel_is_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            open(&dir.path().join("absent")),
+            Err(OpenError::Failed(_))
+        ));
+        let junk = dir.path().join("junk.pcapng");
+        fs::write(&junk, b"definitely not a capture file").unwrap();
+        assert!(matches!(open(&junk), Err(OpenError::Failed(_))));
+        let set = record(dir.path(), 20, 2048);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            open_recording(&set, &cancel, &Arc::new(Progress::default())).err(),
+            Some(OpenError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn paging_and_window_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = (WINDOW_FRAMES + 1808) as u64;
+        let set = record(dir.path(), count, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        drain(&mut player);
+        assert_eq!(player.window_len(), WINDOW_FRAMES);
+        let latest = player.snapshot(PageRequests::default());
+        assert_eq!(latest.rows.len(), ROW_LIMIT);
+        assert_eq!(latest.retained, WINDOW_FRAMES);
+        assert_eq!(latest.newest, Some(count - 1));
+        assert_eq!(latest.oldest, Some(count - WINDOW_FRAMES as u64));
+        let first = latest.rows[0].id.sequence;
+        let older = player.snapshot([SequenceAnchor::Before(first); 2]);
+        assert_eq!(older.rows.len(), ROW_LIMIT);
+        assert_eq!(older.rows.last().unwrap().id.sequence, first - 1);
+        let oldest = latest.oldest.unwrap();
+        let start = player.snapshot([SequenceAnchor::AtOrAfter(oldest); 2]);
+        assert_eq!(start.rows.len(), ROW_LIMIT);
+        assert_eq!(start.rows[0].id.sequence, oldest);
+        let before_oldest = player.snapshot([SequenceAnchor::Before(oldest); 2]);
+        assert!(before_oldest.rows.is_empty());
+        let mixed = player.snapshot([SequenceAnchor::Latest, SequenceAnchor::Before(first)]);
+        assert!(!Arc::ptr_eq(&mixed.rows, &mixed.comparison_rows));
+        assert!(!player.is_dirty());
+    }
+
+    #[test]
+    fn replay_controller_state_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 100, 4096);
+        let mut player = player(open(&set).unwrap());
+        let ms = Duration::from_millis;
+        assert_eq!(player.status(ms(0)).state, ReplayState::Paused);
+        assert_eq!(player.status(ms(0)).duration_ns, 99 * STEP_NS);
+        // Paused: nothing is emitted even as time passes.
+        player.poll(ms(50));
+        assert_eq!(player.window_len(), 0);
+        player.play(ms(100));
+        assert_eq!(player.status(ms(100)).state, ReplayState::Playing);
+        player.poll(ms(105));
+        assert_eq!(player.window_len(), 6, "frames 0..=5 are due at +5 ms");
+        // Pause freezes position and emission.
+        player.pause(ms(105));
+        let frozen = player.status(ms(105)).position_ns;
+        player.poll(ms(500));
+        assert_eq!(player.window_len(), 6);
+        assert_eq!(player.status(ms(900)).position_ns, frozen);
+        assert_eq!(player.status(ms(900)).state, ReplayState::Paused);
+        // Speed changes rate, not position.
+        player.set_speed(ms(900), Speed::new(10_000).unwrap());
+        assert_eq!(player.status(ms(900)).position_ns, frozen);
+        player.play(ms(900));
+        player.poll(ms(902));
+        assert_eq!(
+            player.window_len(),
+            6 + 20,
+            "10x: 2 ms covers 20 ms of data"
+        );
+        // Seek clears the window, keeps the intent and resumes at the target.
+        player.seek(ms(902), 60 * STEP_NS);
+        assert_eq!(player.window_len(), 0);
+        assert_eq!(player.status(ms(902)).state, ReplayState::Playing);
+        player.poll(ms(902));
+        assert_eq!(
+            player.snapshot(PageRequests::default()).rows[0].id.sequence,
+            60
+        );
+        // Seek beyond the end finishes; Play restarts from the beginning.
+        player.seek(ms(910), u64::MAX);
+        player.poll(ms(911));
+        assert_eq!(player.status(ms(911)).state, ReplayState::Finished);
+        player.play(ms(912));
+        player.poll(ms(912));
+        assert_eq!(player.status(ms(912)).state, ReplayState::Playing);
+        assert_eq!(
+            player.snapshot(PageRequests::default()).rows[0].id.sequence,
+            0
+        );
+    }
+
+    #[test]
+    fn job_to_session_path_plays_after_the_job_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 30, 2048);
+        for path in [set.clone(), first_segment(&set)] {
+            let job = OpenJob::start(path).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let opened = loop {
+                if let Some(result) = job.take_result() {
+                    break result.unwrap();
+                }
+                assert!(Instant::now() < deadline, "index job timed out");
+                thread::sleep(Duration::from_millis(5));
+            };
+            // The UI drops the job (which cancels its token) before replaying.
+            drop(job);
+            let expected = opened.frames as usize;
+            let session = OfflineSession::start(opened).unwrap();
+            session.set_speed(Speed::Unbounded);
+            session.play();
+            while session.snapshot().rows.len() != expected {
+                assert!(Instant::now() < deadline, "no frames emitted");
+                assert_ne!(session.status().state, ReplayState::Failed);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(session.snapshot().error.is_none());
+        }
+    }
+
+    #[test]
+    fn worker_session_plays_seeks_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let opened = open(&set).unwrap();
+        let session = OfflineSession::start(opened).unwrap();
+        assert_eq!(session.status().state, ReplayState::Paused);
+        let wait_until = |what: &str, check: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !check() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        session.set_speed(Speed::Unbounded);
+        session.play();
+        wait_until("finished", &|| {
+            session.status().state == ReplayState::Finished
+        });
+        wait_until("rows", &|| session.snapshot().rows.len() == 200);
+        let rows = session.snapshot().rows;
+        assert_eq!(rows[0], frame(0));
+        assert_eq!(rows[199].timestamp.ticks, 199);
+        session.seek(100 * STEP_NS);
+        session.pause();
+        wait_until("seek clears", &|| session.snapshot().rows.is_empty());
+        assert_eq!(session.status().position_ns, 100 * STEP_NS);
+        drop(session);
+    }
+}
