@@ -32,6 +32,18 @@ cargo run --locked -p canexus-cli -- virtual-signals crates/canexus-cli/tests/fi
 
 The command imports up to 1 MiB of UTF-8 DBC definitions and decodes matching plain integer signals from the bundled virtual fixture on the requested channel. The TSV output includes the capture event identity, CAN ID, message and signal names, exact raw integer, scaled physical value and unit.
 
+## Headless virtual recording
+
+```sh
+cargo run --locked -p canexus-cli -- virtual-record example.pcapng
+```
+
+This opt-in command records the bundled Classic CAN and CAN FD fixture to a
+new PCAPNG file. It reports the written frame count after the recorder
+finalizes the file. The fixture clock starts at the Unix epoch. Use a new
+output path to preserve any existing file. If writing or finalization fails,
+the command returns an error and may leave an incomplete file at that path.
+
 ## Product direction
 
 A standalone Windows/Linux desktop application combining CAN/CAN FD monitoring, analysis, diagnostics, calibration, and automation. The target combines a headless Rust Core, egui desktop UI and Craft components behind a workspace adapter, with typed extension contracts. The [GUI migration ADR](docs/requirements/26-adr-012-egui-craft-ui.md) records the direction and the historical prototype baseline in Git history.
