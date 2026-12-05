@@ -1,4 +1,4 @@
-# ELF-only XCP build identity
+# ELF-first XCP build identity
 
 **Ownership:** `feat/xcp-elf-identity`.
 **Base:** `e740863967b30b76220fe25ecb7e73ec3ad4a922` with
@@ -8,10 +8,11 @@
 
 ## Owner decision (2026-12-05)
 
-The application uses ELF/DWARF and optional Git-friendly text metadata only;
-A2L import, export, generation and A2L-only sessions are explicitly excluded.
+The application prioritizes ELF/DWARF and optional Git-friendly text metadata.
+A2L import/export and standalone A2L sessions are optional interoperability
+goals, not prerequisites. No implicit A2L generation on build or load.
 [ADR-007](../requirements/19-adr-007-elf-dwarf-symbol-calibration.md) revision
-1.3 supersedes the older A2L-compatible clauses. Stable requirement IDs
+1.4 supersedes the earlier same-day ELF-only decision. Stable requirement IDs
 remain, including REQ-XCP-002 and REQ-XCP-007. The existing TOML examples
 are illustrative, not a final schema decision; JSON is not ruled out.
 The metadata contains semantic definitions, transport/event configuration and
@@ -22,7 +23,7 @@ Do not generate runtime caches or address lists in ECU worktrees.
 ## Implemented subset
 
 - GET_ID (0xFA) type 0 or user-defined 128..255. A2L/reserved types are
-  rejected before transmission. Mode 1 inline data and mode 0 deferred
+  not implemented in this identity subset and are rejected before transmission. Mode 1 inline data and mode 0 deferred
   transfer via single-CTO UPLOAD (0xF5). Length is in bytes, upload count
   is in negotiated addressable elements. Reject unsupported modes,
   misaligned deferred lengths and more than 4096 identity bytes. Other
@@ -70,4 +71,5 @@ integration.
 
 Next: reusable ELF/DWARF symbol and type catalog with artifact-scoped
 logical IDs and explicit metadata overlay, then production XCP transport
-routing and guarded scalar reads/writes. Do not introduce A2L dependencies.
+routing and guarded scalar reads/writes. Keep any future A2L parser optional
+and independent of the primary ELF workflow.
