@@ -23,9 +23,14 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 | #142 `0d04cb0` | DEV-031 increment: bounded PCAPNG reader, segment-set validation, sparse index, sans-IO replay engine | Review (4 Medium) fixed before merge; exact-head CI passed incl. PCAPNG third-party reader. |
 | #143 `94ced28` | DEV-039: desktop Diagnostics panel (forms + raw, authorization toggles, virtual ECU over ISO-TP, bounded history with transport frames) | Review (Low only) fixed; exact-head CI passed incl. Windows/Linux desktop; manual Xvfb run read the VIN as an ISO-TP multi-frame response. |
 
+| #144 `4247f7b` | DEV-011: DBC float signals, simple/extended multiplexing, `VAL_`/`VAL_TABLE_`, Classic/FD encoding, per-message diagnostics; CLI per-signal results | Review (3 Medium incl. hostile-input O(R²) import) fixed; exact-head CI passed. |
+| #145 `23624fa` | DEV-037: UDS SecurityAccess via caller-supplied provider, RoutineControl, opt-in P2/P2* application; secret redaction and best-effort wipe; desktop result display | Review (2 Medium secret handling) fixed; exact-head CI incl. desktop passed. |
+| #146 `3937107` | Role agent profiles and status | `main` `3937107`: local fmt, Clippy and 500 workspace tests passed (0 failed); exact-main workspace CI passed. |
+| #147 `10ecd14` | DEV-032: desktop PCAPNG recording (bounded recorder tap) and offline replay (worker-driven `ReplayEngine`, bounded window) | Review (1 High: final-drain loss on stop; 3 Medium) and a manual-run bug (replay cancelled by the indexing job's token) fixed; manual Xvfb record → open → play emitted all frames; exact-head CI incl. desktop passed. |
+| #148 `a4e7514` | DEV-040: ASC reader/writer, CSV export, `canexus-cli convert` | Review (1 Medium: silently skipped malformed timestamps) fixed; exact-head CI passed. |
+
 - Held: #136 (authorized SDO client) — Medium finding: no SDO abort proposal on client protocol errors (DEV-038).
-- Open PRs: #144 DBC float/multiplexing/value tables/encoding (in review), #145 UDS SecurityAccess/RoutineControl/timing (review fixed).
-- Active: desktop recording and offline replay (`feat/DEV-032-desktop-record-replay`).
+- Active: DBC Signal Explorer and Plot (`feat/DEV-032-signal-explorer-plot`), headless TX scheduler (`feat/DEV-012-tx-scheduler`, conservative authorization; defaults remain an open decision).
 - Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
 
 ## Ordered branch integration
