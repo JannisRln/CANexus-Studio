@@ -64,13 +64,30 @@ pub struct Segment {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Control {
     /// Client initiates block download.
-    DownloadRequest { object: Object, size: Option<u32>, crc: bool },
+    DownloadRequest {
+        object: Object,
+        size: Option<u32>,
+        crc: bool,
+    },
     /// Server accepts block download.
-    DownloadResponse { object: Object, block_size: BlockSize, crc: bool },
+    DownloadResponse {
+        object: Object,
+        block_size: BlockSize,
+        crc: bool,
+    },
     /// Client initiates block upload, optionally requesting a mode switch.
-    UploadRequest { object: Object, block_size: BlockSize, crc: bool, threshold: u8 },
+    UploadRequest {
+        object: Object,
+        block_size: BlockSize,
+        crc: bool,
+        threshold: u8,
+    },
     /// Server accepts block upload.
-    UploadResponse { object: Object, size: Option<u32>, crc: bool },
+    UploadResponse {
+        object: Object,
+        size: Option<u32>,
+        crc: bool,
+    },
     /// Client starts upload data phase.
     UploadStart,
     /// Receiver acknowledges a sub-block.
@@ -121,7 +138,11 @@ pub fn crc16(data: &[u8]) -> u16 {
     for byte in data {
         crc ^= u16::from(*byte) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -168,18 +189,36 @@ impl Control {
         let data = match (side, self) {
             (Side::Client, Self::DownloadRequest { object, size, crc })
             | (Side::Server, Self::UploadResponse { object, size, crc }) => {
-                let mut data = addressed(0xc0 | (u8::from(crc) << 2) | (u8::from(size.is_some()) << 1), object);
+                let mut data = addressed(
+                    0xc0 | (u8::from(crc) << 2) | (u8::from(size.is_some()) << 1),
+                    object,
+                );
                 if let Some(size) = size {
                     data[4..].copy_from_slice(&size.to_le_bytes());
                 }
                 data
             }
-            (Side::Server, Self::DownloadResponse { object, block_size, crc }) => {
+            (
+                Side::Server,
+                Self::DownloadResponse {
+                    object,
+                    block_size,
+                    crc,
+                },
+            ) => {
                 let mut data = addressed(0xa0 | (u8::from(crc) << 2), object);
                 data[4] = block_size.get();
                 data
             }
-            (Side::Client, Self::UploadRequest { object, block_size, crc, threshold }) => {
+            (
+                Side::Client,
+                Self::UploadRequest {
+                    object,
+                    block_size,
+                    crc,
+                    threshold,
+                },
+            ) => {
                 let mut data = addressed(0xa0 | (u8::from(crc) << 2), object);
                 data[4] = block_size.get();
                 data[5] = threshold;
@@ -241,11 +280,20 @@ pub fn decode_control(frame: &CanFrame) -> Result<Option<(NodeId, Side, Control)
             match side {
                 Side::Client => {
                     zero(command, &bytes[6..])?;
-                    Control::UploadRequest { object, block_size, crc, threshold: bytes[5] }
+                    Control::UploadRequest {
+                        object,
+                        block_size,
+                        crc,
+                        threshold: bytes[5],
+                    }
                 }
                 Side::Server => {
                     zero(command, &bytes[5..])?;
-                    Control::DownloadResponse { object, block_size, crc }
+                    Control::DownloadResponse {
+                        object,
+                        block_size,
+                        crc,
+                    }
                 }
             }
         }
@@ -258,7 +306,10 @@ pub fn decode_control(frame: &CanFrame) -> Result<Option<(NodeId, Side, Control)
             if bytes[1] > 127 {
                 return Err(Error::Sequence(bytes[1]));
             }
-            Control::Ack(Ack { sequence: bytes[1], next_size: block_size(bytes[2])? })
+            Control::Ack(Ack {
+                sequence: bytes[1],
+                next_size: block_size(bytes[2])?,
+            })
         }
         0xa1 => {
             zero(command, &bytes[1..])?;
@@ -299,11 +350,17 @@ pub fn decode_segment(frame: &CanFrame) -> Result<Option<(NodeId, Side, Segment)
     if sequence == 0 {
         return Err(Error::Sequence(sequence));
     }
-    Ok(Some((node, side, Segment {
-        sequence,
-        last: data[0] & 0x80 != 0,
-        bytes: [data[1], data[2], data[3], data[4], data[5], data[6], data[7]],
-    })))
+    Ok(Some((
+        node,
+        side,
+        Segment {
+            sequence,
+            last: data[0] & 0x80 != 0,
+            bytes: [
+                data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+            ],
+        },
+    )))
 }
 
 /// Sender state within a negotiated block data transfer.
@@ -386,7 +443,11 @@ impl Sender {
         let mut bytes = [0; 7];
         bytes[..count].copy_from_slice(&remaining[..count]);
         self.pending = Some((sequence, count, last));
-        Ok(Some(Segment { sequence, last, bytes }))
+        Ok(Some(Segment {
+            sequence,
+            last,
+            bytes,
+        }))
     }
 
     /// Confirms a successfully transmitted segment. Wrong confirmations do not
@@ -438,8 +499,15 @@ impl Sender {
         if !self.end_ready {
             return None;
         }
-        let unused = if self.total == 0 { 7 } else { (7 - self.total % 7) % 7 };
-        Some(End { unused: unused as u8, crc: self.checksum })
+        let unused = if self.total == 0 {
+            7
+        } else {
+            (7 - self.total % 7) % 7
+        };
+        Some(End {
+            unused: unused as u8,
+            crc: self.checksum,
+        })
     }
 }
 
@@ -491,7 +559,9 @@ impl Receiver {
         }
         let reserve = capacity.checked_add(7).ok_or(Error::Capacity)?;
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(reserve).map_err(|_| Error::Allocation)?;
+        buffer
+            .try_reserve_exact(reserve)
+            .map_err(|_| Error::Allocation)?;
         Ok(Self {
             capacity,
             buffer,
@@ -515,11 +585,11 @@ impl Receiver {
         crc: bool,
         max_retries: u32,
     ) -> Result<(), Error> {
+        self.reset();
         let declared = declared.map(|size| size as usize);
         if declared.is_some_and(|size| size > self.capacity) {
             return Err(Error::Capacity);
         }
-        self.buffer.clear();
         self.size = size;
         self.declared = declared;
         self.crc = crc;
@@ -549,7 +619,11 @@ impl Receiver {
         let contiguous = !self.gap && segment.sequence == self.accepted + 1;
         if contiguous {
             let max = self.declared.unwrap_or(self.capacity);
-            let limit = if segment.last { max.saturating_add(7) } else { max };
+            let limit = if segment.last {
+                max.saturating_add(7)
+            } else {
+                max
+            };
             if self.buffer.len().saturating_add(7) > limit {
                 return Err(Error::Capacity);
             }
@@ -582,7 +656,10 @@ impl Receiver {
             }
             self.retries += 1;
         }
-        let ack = Ack { sequence: self.accepted, next_size };
+        let ack = Ack {
+            sequence: self.accepted,
+            next_size,
+        };
         self.phase = ReceivePhase::AckPending(ack);
         Ok(ack)
     }
@@ -595,7 +672,11 @@ impl Receiver {
         self.size = ack.next_size;
         self.accepted = 0;
         self.gap = false;
-        self.phase = if self.last { ReceivePhase::End } else { ReceivePhase::Data };
+        self.phase = if self.last {
+            ReceivePhase::End
+        } else {
+            ReceivePhase::Data
+        };
         Ok(())
     }
 
@@ -622,14 +703,21 @@ impl Receiver {
         if end.unused > 7 {
             return Err(Error::Padding(end.unused));
         }
-        let len = self.buffer.len().checked_sub(usize::from(end.unused)).ok_or(Error::Size)?;
+        let len = self
+            .buffer
+            .len()
+            .checked_sub(usize::from(end.unused))
+            .ok_or(Error::Size)?;
         if len > self.capacity || self.declared.is_some_and(|declared| declared != len) {
             return Err(Error::Size);
         }
         if self.crc {
             let expected = crc16(&self.buffer[..len]);
             if expected != end.crc {
-                return Err(Error::Crc { expected, actual: end.crc });
+                return Err(Error::Crc {
+                    expected,
+                    actual: end.crc,
+                });
             }
         } else if end.crc != 0 {
             return Err(Error::UnexpectedCrc);
