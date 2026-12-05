@@ -519,15 +519,25 @@ fn validation_reports_invalid_values_limits_and_object_lists() {
     let text = format!("{text}\n[OptionalObjects]\nSupportedObjects=2\n1=0x2000\n3=0x9999\n");
     let description = parse(&text, Format::Eds, Some(node(3)));
     let diagnostics = description.validate();
-    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::OutOfRange
-        && d.address == Some(Address::new(0x2000, 0))));
-    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::Unsupported
-        && d.address == Some(Address::new(0x2002, 0))));
-    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::InvalidList));
-    let text = EDS.replace("LowLimit=-8388608", "LowLimit=10")
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.error.problem == Problem::OutOfRange
+            && d.address == Some(Address::new(0x2000, 0))));
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.error.problem == Problem::Unsupported
+            && d.address == Some(Address::new(0x2002, 0))));
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.error.problem == Problem::InvalidList));
+    let text = EDS
+        .replace("LowLimit=-8388608", "LowLimit=10")
         .replace("HighLimit=8388607", "HighLimit=1");
     let description = parse(&text, Format::Eds, Some(node(3)));
-    assert!(description.validate().iter().any(|d| d.error.problem == Problem::InvertedLimits));
+    assert!(description
+        .validate()
+        .iter()
+        .any(|d| d.error.problem == Problem::InvertedLimits));
     let text = EDS.replace("DefaultValue=0xFFFFFE", "DefaultValue=99999999");
     assert!(parse(&text, Format::Eds, Some(node(3)))
         .validate()

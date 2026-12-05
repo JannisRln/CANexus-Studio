@@ -474,7 +474,9 @@ fn compact_overrides(
         if key == "nrofentries" {
             continue;
         }
-        let sub = key.parse::<u8>().map_err(|_| error(property.line, Problem::InvalidList))?;
+        let sub = key
+            .parse::<u8>()
+            .map_err(|_| error(property.line, Problem::InvalidList))?;
         if sub == 0 || sub > count || entries.insert(sub, property).is_some() {
             return Err(error(property.line, Problem::InvalidList));
         }
@@ -523,10 +525,9 @@ fn expand_compact(
     for sub in 1..=count {
         let mut object = base.clone();
         object.address.subindex = sub;
-        object.name = names.get(&sub).map_or_else(
-            || format!("{}_{sub:x}", base.name),
-            |p| p.value.clone(),
-        );
+        object.name = names
+            .get(&sub)
+            .map_or_else(|| format!("{}_{sub:x}", base.name), |p| p.value.clone());
         if let Some(value) = values.get(&sub) {
             object.parameter = Some((*value).clone());
         }
@@ -639,17 +640,29 @@ impl Description {
                 let object_type = property_number(section, "ObjectType", 7)?;
                 let compact = compact_count(section)?;
                 match object_type {
-                    7 if compact == 0 => {
-                        insert(&mut objects, leaf(Address::new(index, 0), section)?, limits, &mut expanded_bytes)?
-                    }
-                    8 if compact > 0 => {
-                        expand_compact(index, section, &sections, &mut objects, limits, compact, &mut expanded_bytes)?
-                    }
+                    7 if compact == 0 => insert(
+                        &mut objects,
+                        leaf(Address::new(index, 0), section)?,
+                        limits,
+                        &mut expanded_bytes,
+                    )?,
+                    8 if compact > 0 => expand_compact(
+                        index,
+                        section,
+                        &sections,
+                        &mut objects,
+                        limits,
+                        compact,
+                        &mut expanded_bytes,
+                    )?,
                     8 | 9 if compact == 0 => {}
                     // DOMAIN metadata is preserved without inventing a scalar.
-                    2 if compact == 0 => {
-                        insert(&mut objects, leaf(Address::new(index, 0), section)?, limits, &mut expanded_bytes)?
-                    }
+                    2 if compact == 0 => insert(
+                        &mut objects,
+                        leaf(Address::new(index, 0), section)?,
+                        limits,
+                        &mut expanded_bytes,
+                    )?,
                     _ => return Err(error(section.line, Problem::Unsupported)),
                 }
             } else if let Some(address) = sub_name(name) {
@@ -663,7 +676,12 @@ impl Description {
                 {
                     return Err(error(section.line, Problem::InvalidObject));
                 }
-                insert(&mut objects, leaf(address, section)?, limits, &mut expanded_bytes)?;
+                insert(
+                    &mut objects,
+                    leaf(address, section)?,
+                    limits,
+                    &mut expanded_bytes,
+                )?;
             }
         }
         for (name, section) in &sections {
@@ -813,7 +831,9 @@ impl Description {
                     });
                 }
             }
-            let count = section.get("SupportedObjects").and_then(|p| unsigned(p).ok());
+            let count = section
+                .get("SupportedObjects")
+                .and_then(|p| unsigned(p).ok());
             if count != Some(positions.len() as u64)
                 || positions.iter().copied().ne(1..=positions.len())
             {
@@ -854,7 +874,8 @@ impl Description {
         let node = self.node.ok_or_else(|| error(0, Problem::Missing))?;
         let map_index = number.mapping_index(kind);
         let comm = Address::new(map_index - 0x200, 1);
-        let compact = self.section("DeviceInfo")
+        let compact = self
+            .section("DeviceInfo")
             .map(|s| property_number(s, "CompactPDO", 0))
             .transpose()?
             .unwrap_or(0);
