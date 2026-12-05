@@ -14,8 +14,8 @@ use canexus_core::{
     },
     ingest::{
         BatchBudget, BoundedIngest, BudgetedBytes, BudgetedPayloadIngest, ConsumerState,
-        IngestConfig, IngestError, IngestState, OverflowPolicy, PayloadAdmissionError,
-        PayloadError, SharedBatch,
+        IngestConfig, IngestError, IngestState, OverflowPolicy, PayloadAdmissionError, PayloadError,
+        SharedBatch,
     },
     recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
