@@ -14,8 +14,8 @@ use canexus_core::{
     },
     ingest::{
         BatchBudget, BoundedIngest, BudgetedBytes, BudgetedPayloadIngest, ConsumerState,
-        IngestConfig, IngestError, IngestState, OverflowPolicy, PayloadAdmissionError, PayloadError,
-        SharedBatch,
+        IngestConfig, IngestError, IngestState, OverflowPolicy, PayloadAdmissionError,
+        PayloadError, SharedBatch,
     },
     recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -141,7 +141,10 @@ fn shared_capture_reaches_paginated_trace_and_independent_sink() {
         let parsed = EthernetFrame::parse(event.value.as_slice(), FcsPresence::Absent).unwrap();
         assert_eq!(parsed.type_or_length(), TypeOrLength::EtherType(0x0800));
         assert_eq!(parsed.raw_bytes(), expected);
-        assert_eq!(parsed.raw_bytes().as_ptr(), reference.value.as_slice().as_ptr());
+        assert_eq!(
+            parsed.raw_bytes().as_ptr(),
+            reference.value.as_slice().as_ptr()
+        );
         cursor = page.next;
     }
     assert!(cursor.is_none());
