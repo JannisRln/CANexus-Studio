@@ -677,7 +677,8 @@ impl<T> TraceHistory<T> {
                 _ => None,
             };
             let end_batch = before.map_or(self.batches.len(), |sequence| {
-                self.batches.partition_point(|batch| batch.events()[0].id.sequence < sequence)
+                self.batches
+                    .partition_point(|batch| batch.events()[0].id.sequence < sequence)
             });
             for (index, batch) in self.batches.iter().take(end_batch).enumerate().rev() {
                 let events = batch.events();

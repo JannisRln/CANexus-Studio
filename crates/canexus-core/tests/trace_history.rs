@@ -819,9 +819,15 @@ fn byte_derived_retention_accounts_for_sparse_batches() {
 #[test]
 fn sequence_pages_skip_gaps_and_track_live_tail_without_stale_cursors() {
     let mut history = TraceHistory::new(SourceId::new(7), limits(8, 4, 3));
-    history.append(batch_of([can_event(1), can_event(3)])).unwrap();
-    history.append(batch_of([can_event(10), can_event(15)])).unwrap();
-    history.append(batch_of([can_event(20), can_event(25)])).unwrap();
+    history
+        .append(batch_of([can_event(1), can_event(3)]))
+        .unwrap();
+    history
+        .append(batch_of([can_event(10), can_event(15)]))
+        .unwrap();
+    history
+        .append(batch_of([can_event(20), can_event(25)]))
+        .unwrap();
     for (anchor, expected) in [
         (SequenceAnchor::Latest, vec![15, 20, 25]),
         (SequenceAnchor::Before(20), vec![3, 10, 15]),
@@ -831,11 +837,26 @@ fn sequence_pages_skip_gaps_and_track_live_tail_without_stale_cursors() {
         (SequenceAnchor::AtOrAfter(15), vec![15, 20, 25]),
         (SequenceAnchor::AtOrAfter(26), vec![]),
     ] {
-        assert_eq!(sequences(&history.sequence_page(anchor, 3).unwrap()), expected);
+        assert_eq!(
+            sequences(&history.sequence_page(anchor, 3).unwrap()),
+            expected
+        );
     }
-    assert_eq!(history.sequence_page(SequenceAnchor::Latest, 4).unwrap_err(), PageError::PageLimitExceeded);
+    assert_eq!(
+        history
+            .sequence_page(SequenceAnchor::Latest, 4)
+            .unwrap_err(),
+        PageError::PageLimitExceeded
+    );
     history.trim_to(2 * event_size(), 4).unwrap();
-    assert_eq!(sequences(&history.sequence_page(SequenceAnchor::AtOrAfter(1), 3).unwrap()), [20, 25]);
+    assert_eq!(
+        sequences(
+            &history
+                .sequence_page(SequenceAnchor::AtOrAfter(1), 3)
+                .unwrap()
+        ),
+        [20, 25]
+    );
 }
 
 fn exercise_managed_history(event_count: usize) {
@@ -845,12 +866,10 @@ fn exercise_managed_history(event_count: usize) {
     let batches = event_count.div_ceil(config.batch_events());
     let retention = batches.checked_mul(charge).unwrap();
     let headroom = 10 * charge;
-    let profile =
-        MemoryProfile::new(retention + 3 * headroom, headroom, headroom).unwrap();
+    let profile = MemoryProfile::new(retention + 3 * headroom, headroom, headroom).unwrap();
     let manager = ResourceManager::new(profile);
     let budget = manager.capture_budget();
-    let limits =
-        HistoryLimits::from_ingest_budget::<CanFrame>(retention, config, 2048).unwrap();
+    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(retention, config, 2048).unwrap();
     let mut history = TraceHistory::new(source, limits);
     let mut ingest = BoundedIngest::with_budget(source, config, budget.clone()).unwrap();
     let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 8).unwrap();

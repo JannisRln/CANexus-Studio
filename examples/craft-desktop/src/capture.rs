@@ -1,7 +1,9 @@
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    ingest::{BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager},
+    ingest::{
+        BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
+    },
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
@@ -225,12 +227,9 @@ fn run(
     let receiver = session
         .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
         .expect("fixed subscriber");
-    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(
-        retention_bytes,
-        config.ingest,
-        ROW_LIMIT,
-    )
-    .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
+    let limits =
+        HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
+            .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
     let mut history = TraceHistory::new(SOURCE, limits);
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();

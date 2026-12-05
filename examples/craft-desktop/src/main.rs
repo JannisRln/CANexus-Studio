@@ -287,7 +287,11 @@ impl DockContent<Panel> for Panels<'_> {
             }
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
-                    (&mut self.comparison, "Comparison Trace", self.comparison_snapshot)
+                    (
+                        &mut self.comparison,
+                        "Comparison Trace",
+                        self.comparison_snapshot,
+                    )
                 } else {
                     (&mut self.primary, "Trace", self.snapshot)
                 };
@@ -329,7 +333,10 @@ impl Panels<'_> {
         ui.horizontal_wrapped(|ui| {
             let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
             if ui
-                .add_enabled(!frozen && !pending && older.is_some(), egui::Button::new("Older page"))
+                .add_enabled(
+                    !frozen && !pending && older.is_some(),
+                    egui::Button::new("Older page"),
+                )
                 .clicked()
             {
                 trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
@@ -339,7 +346,10 @@ impl Panels<'_> {
                 .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
                 .and_then(|last| last.checked_add(1));
             if ui
-                .add_enabled(!frozen && !pending && newer.is_some(), egui::Button::new("Newer page"))
+                .add_enabled(
+                    !frozen && !pending && newer.is_some(),
+                    egui::Button::new("Newer page"),
+                )
                 .clicked()
             {
                 trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
@@ -348,7 +358,10 @@ impl Panels<'_> {
             if pending {
                 ui.label("Loading Trace page");
             } else if let (Some(first), Some(last)) = (first, last) {
-                ui.label(format!("Page {first}–{last} · {} retained", snapshot.retained));
+                ui.label(format!(
+                    "Page {first}–{last} · {} retained",
+                    snapshot.retained
+                ));
             } else if snapshot.retained != 0 {
                 ui.label("Requested range unavailable; Jump to Live");
             }
