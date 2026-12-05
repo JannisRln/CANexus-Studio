@@ -122,7 +122,9 @@ fn problem(text: &str) -> Error {
         .unwrap()
 }
 
-fn mapping(description: &Description) -> Result<Option<canexus_core::canopen::pdo::Mapping>, Error> {
+fn mapping(
+    description: &Description,
+) -> Result<Option<canexus_core::canopen::pdo::Mapping>, Error> {
     description.compile_pdo(
         SourceId::new(1),
         ChannelId::new(2),
@@ -141,16 +143,27 @@ fn explicit_objects_and_unsupported_types_are_retained() {
     assert_eq!(position.name, "Position");
     assert_eq!(position.access, Access::ReadWrite);
     assert_eq!(position.pdo, PdoAccess::Transmit);
-    assert_eq!(position.entry().unwrap().data_type, DataType::Signed(Width::Bits24));
-    assert_eq!(description.value(position.address).unwrap(), Some(Value::Signed(-2)));
     assert_eq!(
-        position.evaluate(position.low_limit.as_ref().unwrap(), description.node()).unwrap(),
+        position.entry().unwrap().data_type,
+        DataType::Signed(Width::Bits24)
+    );
+    assert_eq!(
+        description.value(position.address).unwrap(),
+        Some(Value::Signed(-2))
+    );
+    assert_eq!(
+        position
+            .evaluate(position.low_limit.as_ref().unwrap(), description.node())
+            .unwrap(),
         Value::Signed(-8_388_608)
     );
     let label = description.object(Address::new(0x2002, 0)).unwrap();
     assert!(label.entry().is_none());
     assert_eq!(label.default.as_ref().unwrap().value, "Example sensor");
-    assert_eq!(description.value(label.address).unwrap_err().problem, Problem::Unsupported);
+    assert_eq!(
+        description.value(label.address).unwrap_err().problem,
+        Problem::Unsupported
+    );
     let info = description.section("DEVICEINFO").unwrap();
     assert_eq!(info.get("vendorname").unwrap().value, "Example");
 }
@@ -184,7 +197,10 @@ fn eds_defaults_compile_and_decode_real_frame() {
         )
         .unwrap(),
     };
-    let decoded = mapping.decode(&observation, Duration::ZERO).unwrap().unwrap();
+    let decoded = mapping
+        .decode(&observation, Duration::ZERO)
+        .unwrap()
+        .unwrap();
     let values: Vec<_> = decoded.samples().map(|sample| sample.value).collect();
     assert_eq!(values, [Value::Signed(-2), Value::Boolean(true)]);
     assert_eq!(decoded.evidence.event, observation.id);
@@ -226,9 +242,15 @@ fn invalid_configured_value_never_falls_back_to_default() {
     let dcf = parse(&text, Format::Dcf, Some(node(1)));
     assert_eq!(mapping(&dcf).err().unwrap().problem, Problem::InvalidValue);
     let absent_node = parse(EDS, Format::Eds, None);
-    assert_eq!(mapping(&absent_node).err().unwrap().problem, Problem::Missing);
     assert_eq!(
-        absent_node.value(Address::new(0x1800, 1)).unwrap_err().problem,
+        mapping(&absent_node).err().unwrap().problem,
+        Problem::Missing
+    );
+    assert_eq!(
+        absent_node
+            .value(Address::new(0x1800, 1))
+            .unwrap_err()
+            .problem,
         Problem::InvalidValue
     );
 }
@@ -239,7 +261,10 @@ fn disabled_unmapped_and_invalid_pdos_are_distinct() {
     assert!(mapping(&parse(&disabled, Format::Eds, Some(node(3))))
         .unwrap()
         .is_none());
-    let empty = EDS.replace("DefaultValue=2\n\n[1A00sub1]", "DefaultValue=0\n\n[1A00sub1]");
+    let empty = EDS.replace(
+        "DefaultValue=2\n\n[1A00sub1]",
+        "DefaultValue=0\n\n[1A00sub1]",
+    );
     assert!(mapping(&parse(&empty, Format::Eds, Some(node(3))))
         .unwrap()
         .is_none());
@@ -279,8 +304,14 @@ fn compact_arrays_expand_count_names_and_configured_values() {
     assert_eq!(count.access, Access::ReadOnly);
     assert_eq!(count.pdo, PdoAccess::None);
     assert_eq!(dcf.value(count.address).unwrap(), Some(Value::Unsigned(3)));
-    assert_eq!(dcf.object(Address::new(0x3000, 1)).unwrap().name, "Inputs_1");
-    assert_eq!(dcf.object(Address::new(0x3000, 2)).unwrap().name, "Second input");
+    assert_eq!(
+        dcf.object(Address::new(0x3000, 1)).unwrap().name,
+        "Inputs_1"
+    );
+    assert_eq!(
+        dcf.object(Address::new(0x3000, 2)).unwrap().name,
+        "Second input"
+    );
     assert_eq!(
         eds.value(Address::new(0x3000, 3)).unwrap(),
         Some(Value::Unsigned(8))
@@ -294,11 +325,15 @@ fn compact_arrays_expand_count_names_and_configured_values() {
 #[test]
 fn duplicate_sections_keys_and_semantic_addresses_are_rejected() {
     assert_eq!(problem("[2000]\n[2000]\n").problem, Problem::Duplicate);
-    assert_eq!(problem("[Info]\nName=a\nNAME=b\n"), Error {
-        line: 3,
-        problem: Problem::Duplicate,
-    });
-    let duplicate = format!("{EDS}\n[1a00sub02]\nParameterName=Duplicate\nDataType=7\nAccessType=rw\n");
+    assert_eq!(
+        problem("[Info]\nName=a\nNAME=b\n"),
+        Error {
+            line: 3,
+            problem: Problem::Duplicate,
+        }
+    );
+    let duplicate =
+        format!("{EDS}\n[1a00sub02]\nParameterName=Duplicate\nDataType=7\nAccessType=rw\n");
     assert_eq!(problem(&duplicate).problem, Problem::Duplicate);
     assert_eq!(problem("key=value\n").problem, Problem::Syntax);
     assert_eq!(problem("[bad\n").problem, Problem::Syntax);
@@ -320,53 +355,92 @@ fn invalid_object_structure_does_not_create_phantom_entries() {
         problem(&EDS.replace("PDOMapping=1", "PDOMapping=2")).problem,
         Problem::InvalidValue
     );
-    let ambiguous = format!("{COMPACT}\n[3000sub1]\nParameterName=Duplicate\nDataType=6\nAccessType=rw\n");
+    let ambiguous =
+        format!("{COMPACT}\n[3000sub1]\nParameterName=Duplicate\nDataType=6\nAccessType=rw\n");
     assert_eq!(problem(&ambiguous).problem, Problem::InvalidObject);
 }
 
 #[test]
 fn parser_and_reader_enforce_all_resource_limits() {
     for limits in [
-        Limits { bytes: EDS.len() - 1, ..Limits::default() },
-        Limits { sections: 1, ..Limits::default() },
-        Limits { properties: 1, ..Limits::default() },
-        Limits { objects: 2, ..Limits::default() },
+        Limits {
+            bytes: EDS.len() - 1,
+            ..Limits::default()
+        },
+        Limits {
+            sections: 1,
+            ..Limits::default()
+        },
+        Limits {
+            properties: 1,
+            ..Limits::default()
+        },
+        Limits {
+            objects: 2,
+            ..Limits::default()
+        },
     ] {
         assert_eq!(
             Description::parse(EDS.as_bytes(), Format::Eds, None, limits)
-                .err().unwrap().problem,
+                .err()
+                .unwrap()
+                .problem,
             Problem::Limit
         );
     }
-    let limits = Limits { objects: 3, ..Limits::default() };
+    let limits = Limits {
+        objects: 3,
+        ..Limits::default()
+    };
     assert_eq!(
         Description::parse(COMPACT.as_bytes(), Format::Eds, None, limits)
-            .err().unwrap().problem,
+            .err()
+            .unwrap()
+            .problem,
         Problem::Limit
     );
-    let limits = Limits { bytes: 8, ..Limits::default() };
+    let limits = Limits {
+        bytes: 8,
+        ..Limits::default()
+    };
     assert!(matches!(
         Description::read(EDS.as_bytes(), Format::Eds, None, limits),
-        Err(ReadError::Parse(Error { problem: Problem::Limit, .. }))
+        Err(ReadError::Parse(Error {
+            problem: Problem::Limit,
+            ..
+        }))
     ));
 }
 
 #[test]
 fn encoding_bom_crlf_comments_and_unknown_properties() {
     let text = format!("\u{feff};comment\r\n{}", EDS.replace('\n', "\r\n"));
-    let description = Description::read(text.as_bytes(), Format::Eds, Some(node(3)), Limits::default()).unwrap();
+    let description = Description::read(
+        text.as_bytes(),
+        Format::Eds,
+        Some(node(3)),
+        Limits::default(),
+    )
+    .unwrap();
     assert_eq!(description.objects().count(), 8);
     for bytes in [&[0xff][..], b"[x]\0\n"] {
         assert_eq!(
             Description::parse(bytes, Format::Eds, None, Limits::default())
-                .err().unwrap().problem,
+                .err()
+                .unwrap()
+                .problem,
             Problem::Encoding
         );
     }
     let extra = format!("{EDS}\n[VendorCustom]\nFile=C:/never-opened.bin\n");
     let description = parse(&extra, Format::Eds, None);
     assert_eq!(
-        description.section("vendorcustom").unwrap().get("file").unwrap().value,
+        description
+            .section("vendorcustom")
+            .unwrap()
+            .get("file")
+            .unwrap()
+            .value,
         "C:/never-opened.bin"
     );
 }
@@ -376,7 +450,10 @@ fn scalar_expressions_check_ranges_and_node_offsets() {
     let text = EDS.replace("DefaultValue=0xFFFFFE", "DefaultValue=8388608");
     let description = parse(&text, Format::Eds, Some(node(1)));
     assert_eq!(
-        description.value(Address::new(0x2000, 0)).unwrap_err().problem,
+        description
+            .value(Address::new(0x2000, 0))
+            .unwrap_err()
+            .problem,
         Problem::InvalidValue
     );
     let text = EDS.replace("$NODEID+0x180", "$nodeid + 0x100 + 0200");
@@ -388,7 +465,10 @@ fn scalar_expressions_check_ranges_and_node_offsets() {
     let text = EDS.replace("$NODEID+0x180", "$NODEID+0xffffffff");
     let description = parse(&text, Format::Eds, Some(node(1)));
     assert_eq!(
-        description.value(Address::new(0x1800, 1)).unwrap_err().problem,
+        description
+            .value(Address::new(0x1800, 1))
+            .unwrap_err()
+            .problem,
         Problem::InvalidValue
     );
 }
@@ -411,4 +491,46 @@ fn project_resource_resolution_is_relative_and_independent() {
         resolve_resource(&a, "../device.eds"),
         Err(ProjectPathError::EscapesProject)
     );
+}
+
+#[test]
+fn compact_expansion_cannot_amplify_text_past_budget() {
+    let limits = Limits {
+        expanded_bytes: 12,
+        ..Limits::default()
+    };
+    assert_eq!(
+        Description::parse(COMPACT.as_bytes(), Format::Eds, None, limits)
+            .err()
+            .unwrap()
+            .problem,
+        Problem::Limit
+    );
+    let invalid = COMPACT.replace("3=0x1234", "4=0x1234");
+    assert_eq!(problem(&invalid).problem, Problem::InvalidList);
+    let invalid = COMPACT.replace("NrOfEntries=1", "NrOfEntries=2");
+    assert_eq!(problem(&invalid).problem, Problem::InvalidList);
+}
+
+#[test]
+fn validation_reports_invalid_values_limits_and_object_lists() {
+    let text = EDS.replace("LowLimit=-8388608", "LowLimit=0");
+    let text = text.replace("HighLimit=8388607", "HighLimit=1");
+    let text = format!("{text}\n[OptionalObjects]\nSupportedObjects=2\n1=0x2000\n3=0x9999\n");
+    let description = parse(&text, Format::Eds, Some(node(3)));
+    let diagnostics = description.validate();
+    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::OutOfRange
+        && d.address == Some(Address::new(0x2000, 0))));
+    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::Unsupported
+        && d.address == Some(Address::new(0x2002, 0))));
+    assert!(diagnostics.iter().any(|d| d.error.problem == Problem::InvalidList));
+    let text = EDS.replace("LowLimit=-8388608", "LowLimit=10")
+        .replace("HighLimit=8388607", "HighLimit=1");
+    let description = parse(&text, Format::Eds, Some(node(3)));
+    assert!(description.validate().iter().any(|d| d.error.problem == Problem::InvertedLimits));
+    let text = EDS.replace("DefaultValue=0xFFFFFE", "DefaultValue=99999999");
+    assert!(parse(&text, Format::Eds, Some(node(3)))
+        .validate()
+        .iter()
+        .any(|d| d.error.problem == Problem::InvalidValue));
 }

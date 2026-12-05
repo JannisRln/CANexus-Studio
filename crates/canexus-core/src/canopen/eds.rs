@@ -15,11 +15,7 @@ use crate::{
     project_path::{ProjectPathContext, ProjectPathError},
     SourceId,
 };
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
 /// Resource kind is explicit; a DCF's configured values override defaults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +37,8 @@ pub struct Limits {
     pub properties: usize,
     /// Maximum expanded scalar or unsupported leaf objects.
     pub objects: usize,
+    /// Maximum total UTF-8 bytes retained in expanded object metadata.
+    pub expanded_bytes: usize,
 }
 
 impl Default for Limits {
@@ -50,6 +48,7 @@ impl Default for Limits {
             sections: 32_768,
             properties: 262_144,
             objects: 32_768,
+            expanded_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -73,6 +72,12 @@ pub enum Problem {
     InvalidObject,
     /// Selected profile cannot expand this representation.
     Unsupported,
+    /// Object value lies outside the declared limits.
+    OutOfRange,
+    /// Lower limit exceeds upper limit.
+    InvertedLimits,
+    /// Inconsistent object list or compact override count.
+    InvalidList,
     /// Commissioned node does not match the caller's node.
     NodeMismatch,
     /// A PDO value is not available in the selected description.
@@ -141,7 +146,9 @@ impl Section {
 
     /// All properties in normalized key order.
     pub fn properties(&self) -> impl Iterator<Item = (&str, &Property)> {
-        self.properties.iter().map(|(key, value)| (key.as_str(), value))
+        self.properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
     }
 }
 
@@ -180,11 +187,17 @@ fn unsigned(property: &Property) -> Result<u64, Error> {
 }
 
 fn required<'a>(section: &'a Section, key: &str) -> Result<&'a Property, Error> {
-    section.get(key).ok_or_else(|| error(section.line, Problem::Missing))
+    section
+        .get(key)
+        .ok_or_else(|| error(section.line, Problem::Missing))
 }
 
 fn property_number(section: &Section, key: &str, fallback: u64) -> Result<u64, Error> {
-    section.get(key).map(unsigned).transpose().map(|v| v.unwrap_or(fallback))
+    section
+        .get(key)
+        .map(unsigned)
+        .transpose()
+        .map(|v| v.unwrap_or(fallback))
 }
 
 fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section>, Error> {
@@ -198,7 +211,9 @@ fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section
             continue;
         }
         if let Some(name) = text.strip_prefix('[') {
-            let name = name.strip_suffix(']').ok_or_else(|| error(line, Problem::Syntax))?;
+            let name = name
+                .strip_suffix(']')
+                .ok_or_else(|| error(line, Problem::Syntax))?;
             if name.trim().is_empty() || name.contains(['[', ']']) {
                 return Err(error(line, Problem::Syntax));
             }
@@ -219,9 +234,13 @@ fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section
                 }
             }
         } else {
-            let section = current.as_ref().and_then(|name| sections.get_mut(name))
+            let section = current
+                .as_ref()
+                .and_then(|name| sections.get_mut(name))
                 .ok_or_else(|| error(line, Problem::Syntax))?;
-            let (key, value) = text.split_once('=').ok_or_else(|| error(line, Problem::Syntax))?;
+            let (key, value) = text
+                .split_once('=')
+                .ok_or_else(|| error(line, Problem::Syntax))?;
             let key = key.trim();
             if key.is_empty() {
                 return Err(error(line, Problem::Syntax));
@@ -234,7 +253,11 @@ fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section
                 value: value.trim().to_owned(),
                 line,
             };
-            if section.properties.insert(key.to_ascii_lowercase(), property).is_some() {
+            if section
+                .properties
+                .insert(key.to_ascii_lowercase(), property)
+                .is_some()
+            {
                 return Err(error(line, Problem::Duplicate));
             }
         }
@@ -255,7 +278,10 @@ fn sub_name(name: &str) -> Option<Address> {
     if sub.is_empty() || sub.len() > 2 || !sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    Some(Address::new(index_name(index)?, u8::from_str_radix(sub, 16).ok()?))
+    Some(Address::new(
+        index_name(index)?,
+        u8::from_str_radix(sub, 16).ok()?,
+    ))
 }
 
 fn access(property: &Property) -> Result<(Access, PdoAccess), Error> {
@@ -368,14 +394,19 @@ impl Object {
 
     /// Evaluates the selected value, preserving absence versus invalid data.
     pub fn value(&self, format: Format, node: Option<NodeId>) -> Result<Option<Value>, Error> {
-        self.effective(format).map(|p| self.evaluate(p, node)).transpose()
+        self.effective(format)
+            .map(|p| self.evaluate(p, node))
+            .transpose()
     }
 }
 
 fn leaf(address: Address, section: &Section) -> Result<Object, Error> {
-    let type_property = required(section, "DataType")?;
-    let type_code = u16::try_from(unsigned(type_property)?)
-        .map_err(|_| error(type_property.line, Problem::InvalidValue))?;
+    let type_code = match section.get("DataType") {
+        Some(property) => u16::try_from(unsigned(property)?)
+            .map_err(|_| error(property.line, Problem::InvalidValue))?,
+        None if property_number(section, "ObjectType", 7)? == 2 => 0x0f,
+        None => return Err(error(section.line, Problem::Missing)),
+    };
     let (access, eligibility) = access(required(section, "AccessType")?)?;
     let pdo = match property_number(section, "PDOMapping", 0)? {
         0 => PdoAccess::None,
@@ -400,11 +431,26 @@ fn insert(
     objects: &mut BTreeMap<Address, Object>,
     object: Object,
     limits: Limits,
+    expanded_bytes: &mut usize,
 ) -> Result<(), Error> {
     let line = object.line;
-    if objects.len() >= limits.objects {
+    let bytes = [
+        object.default.as_ref(),
+        object.parameter.as_ref(),
+        object.low_limit.as_ref(),
+        object.high_limit.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(object.name.len(), |sum, property| {
+        sum.saturating_add(property.value.len())
+    });
+    if objects.len() >= limits.objects
+        || bytes > limits.expanded_bytes.saturating_sub(*expanded_bytes)
+    {
         return Err(error(line, Problem::Limit));
     }
+    *expanded_bytes += bytes;
     if objects.insert(object.address, object).is_some() {
         return Err(error(line, Problem::Duplicate));
     }
@@ -416,6 +462,29 @@ fn compact_count(section: &Section) -> Result<u8, Error> {
     u8::try_from(count).map_err(|_| error(section.line, Problem::InvalidValue))
 }
 
+fn compact_overrides(
+    section: Option<&Section>,
+    count: u8,
+) -> Result<BTreeMap<u8, &Property>, Error> {
+    let mut entries = BTreeMap::new();
+    let Some(section) = section else {
+        return Ok(entries);
+    };
+    for (key, property) in section.properties() {
+        if key == "nrofentries" {
+            continue;
+        }
+        let sub = key.parse::<u8>().map_err(|_| error(property.line, Problem::InvalidList))?;
+        if sub == 0 || sub > count || entries.insert(sub, property).is_some() {
+            return Err(error(property.line, Problem::InvalidList));
+        }
+    }
+    if property_number(section, "NrOfEntries", entries.len() as u64)? != entries.len() as u64 {
+        return Err(error(section.line, Problem::InvalidList));
+    }
+    Ok(entries)
+}
+
 fn expand_compact(
     index: u16,
     section: &Section,
@@ -423,10 +492,11 @@ fn expand_compact(
     objects: &mut BTreeMap<Address, Object>,
     limits: Limits,
     count: u8,
+    expanded_bytes: &mut usize,
 ) -> Result<(), Error> {
     let base = leaf(Address::new(index, 1), section)?;
-    let names = sections.get(&format!("{index:04x}name"));
-    let values = sections.get(&format!("{index:04x}value"));
+    let names = compact_overrides(sections.get(&format!("{index:04x}name")), count)?;
+    let values = compact_overrides(sections.get(&format!("{index:04x}value")), count)?;
     let count_value = Property {
         value: count.to_string(),
         line: section.line,
@@ -435,10 +505,9 @@ fn expand_compact(
         objects,
         Object {
             address: Address::new(index, 0),
-            name: section.get("CompactSub0Name").map_or_else(
-                || "Number of entries".to_owned(),
-                |p| p.value.clone(),
-            ),
+            name: section
+                .get("CompactSub0Name")
+                .map_or_else(|| "Number of entries".to_owned(), |p| p.value.clone()),
             line: section.line,
             type_code: 5,
             access: Access::ReadOnly,
@@ -449,21 +518,46 @@ fn expand_compact(
             high_limit: None,
         },
         limits,
+        expanded_bytes,
     )?;
     for sub in 1..=count {
-        let key = sub.to_string();
         let mut object = base.clone();
         object.address.subindex = sub;
-        object.name = names.and_then(|s| s.get(&key)).map_or_else(
-            || format!("{}_{}", base.name, sub),
+        object.name = names.get(&sub).map_or_else(
+            || format!("{}_{sub:x}", base.name),
             |p| p.value.clone(),
         );
-        if let Some(value) = values.and_then(|s| s.get(&key)) {
-            object.parameter = Some(value.clone());
+        if let Some(value) = values.get(&sub) {
+            object.parameter = Some((*value).clone());
         }
-        insert(objects, object, limits)?;
+        insert(objects, object, limits, expanded_bytes)?;
     }
     Ok(())
+}
+
+/// A semantic validation diagnostic. Unsupported data types are reported,
+/// not interpreted as valid scalar values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Diagnostic {
+    /// Object address when applicable.
+    pub address: Option<Address>,
+    /// Located problem.
+    pub error: Error,
+}
+
+fn compare_values(left: Value, right: Value) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(&b)),
+        (Value::Signed(a), Value::Signed(b)) => Some(a.cmp(&b)),
+        (Value::Unsigned(a), Value::Unsigned(b)) => Some(a.cmp(&b)),
+        (Value::Real32Bits(a), Value::Real32Bits(b)) => {
+            f32::from_bits(a).partial_cmp(&f32::from_bits(b))
+        }
+        (Value::Real64Bits(a), Value::Real64Bits(b)) => {
+            f64::from_bits(a).partial_cmp(&f64::from_bits(b))
+        }
+        _ => None,
+    }
 }
 
 /// Imported device description; unknown sections and unsupported leaf types
@@ -487,8 +581,13 @@ impl Description {
         limits: Limits,
     ) -> Result<Self, ReadError> {
         let mut bytes = Vec::new();
-        let limit = u64::try_from(limits.bytes).unwrap_or(u64::MAX).saturating_add(1);
-        reader.take(limit).read_to_end(&mut bytes).map_err(ReadError::Io)?;
+        let limit = u64::try_from(limits.bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        reader
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(ReadError::Io)?;
         Self::parse(&bytes, format, node, limits).map_err(ReadError::Parse)
     }
 
@@ -511,7 +610,8 @@ impl Description {
         }
         let sections = parse_sections(text, limits)?;
         let commissioned = if format == Format::Dcf {
-            sections.get("devicecomissioning")
+            sections
+                .get("devicecomissioning")
                 .or_else(|| sections.get("devicecommissioning"))
                 .and_then(|s| s.get("NodeID"))
                 .map(|p| {
@@ -530,6 +630,7 @@ impl Description {
         }
         let node = selected_node.or(commissioned);
         let mut objects = BTreeMap::new();
+        let mut expanded_bytes = 0;
         for (name, section) in &sections {
             if let Some(index) = index_name(name) {
                 if index == 0 {
@@ -538,26 +639,23 @@ impl Description {
                 let object_type = property_number(section, "ObjectType", 7)?;
                 let compact = compact_count(section)?;
                 match object_type {
-                    7 if compact == 0 => insert(
-                        &mut objects,
-                        leaf(Address::new(index, 0), section)?,
-                        limits,
-                    )?,
-                    8 if compact > 0 => expand_compact(
-                        index, section, &sections, &mut objects, limits, compact,
-                    )?,
+                    7 if compact == 0 => {
+                        insert(&mut objects, leaf(Address::new(index, 0), section)?, limits, &mut expanded_bytes)?
+                    }
+                    8 if compact > 0 => {
+                        expand_compact(index, section, &sections, &mut objects, limits, compact, &mut expanded_bytes)?
+                    }
                     8 | 9 if compact == 0 => {}
                     // DOMAIN metadata is preserved without inventing a scalar.
-                    2 if compact == 0 => insert(
-                        &mut objects,
-                        leaf(Address::new(index, 0), section)?,
-                        limits,
-                    )?,
+                    2 if compact == 0 => {
+                        insert(&mut objects, leaf(Address::new(index, 0), section)?, limits, &mut expanded_bytes)?
+                    }
                     _ => return Err(error(section.line, Problem::Unsupported)),
                 }
             } else if let Some(address) = sub_name(name) {
                 let parent_name = format!("{:04x}", address.index);
-                let parent = sections.get(&parent_name)
+                let parent = sections
+                    .get(&parent_name)
                     .ok_or_else(|| error(section.line, Problem::InvalidObject))?;
                 if !matches!(property_number(parent, "ObjectType", 7)?, 8 | 9)
                     || compact_count(parent)? != 0
@@ -565,7 +663,7 @@ impl Description {
                 {
                     return Err(error(section.line, Problem::InvalidObject));
                 }
-                insert(&mut objects, leaf(address, section)?, limits)?;
+                insert(&mut objects, leaf(address, section)?, limits, &mut expanded_bytes)?;
             }
         }
         for (name, section) in &sections {
@@ -573,10 +671,15 @@ impl Description {
                 if matches!(property_number(section, "ObjectType", 7)?, 8 | 9)
                     && compact_count(section)? == 0
                 {
-                    let count = objects.range(Address::new(index, 0)..=Address::new(index, 255)).count();
+                    let count = objects
+                        .range(Address::new(index, 0)..=Address::new(index, 255))
+                        .count();
                     if count == 0
                         || !objects.contains_key(&Address::new(index, 0))
-                        || section.get("SubNumber").map(unsigned).transpose()?
+                        || section
+                            .get("SubNumber")
+                            .map(unsigned)
+                            .transpose()?
                             .is_some_and(|declared| declared != count as u64)
                     {
                         return Err(error(section.line, Problem::InvalidObject));
@@ -633,12 +736,99 @@ impl Description {
 
     /// Resolves the selected value for one object.
     pub fn value(&self, address: Address) -> Result<Option<Value>, Error> {
-        self.object(address).map(|o| o.value(self.format, self.node))
-            .transpose().map(Option::flatten)
+        self.object(address)
+            .map(|o| o.value(self.format, self.node))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Validates all supported scalar defaults, configured values and limits,
+    /// plus explicitly supplied object lists. Unsupported leaf types remain
+    /// visible and produce diagnostics instead of being silently dropped.
+    ///
+    /// This is a semantic check of the selected profile, not full CiA
+    /// conformance. Missing lists are permitted; a node is required to
+    /// evaluate a node-dependent expression.
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        use std::cmp::Ordering::{Greater, Less};
+        let mut diagnostics = Vec::new();
+        for object in self.objects() {
+            let mut report = |error| {
+                diagnostics.push(Diagnostic {
+                    address: Some(object.address),
+                    error,
+                });
+            };
+            if object.entry().is_none() {
+                report(error(object.line, Problem::Unsupported));
+                continue;
+            }
+            let mut evaluate = |property: Option<&Property>| {
+                property.and_then(|property| match object.evaluate(property, self.node) {
+                    Ok(value) => Some((property.line, value)),
+                    Err(error) => {
+                        report(error);
+                        None
+                    }
+                })
+            };
+            let low = evaluate(object.low_limit.as_ref());
+            let high = evaluate(object.high_limit.as_ref());
+            let default = evaluate(object.default.as_ref());
+            let parameter = evaluate(object.parameter.as_ref());
+            if let (Some((_, low)), Some((line, high))) = (low, high) {
+                if compare_values(low, high) == Some(Greater) {
+                    report(error(line, Problem::InvertedLimits));
+                    continue;
+                }
+            }
+            for (line, value) in [default, parameter].into_iter().flatten() {
+                if low.is_some_and(|(_, low)| compare_values(value, low) == Some(Less))
+                    || high.is_some_and(|(_, high)| compare_values(value, high) == Some(Greater))
+                {
+                    report(error(line, Problem::OutOfRange));
+                }
+            }
+        }
+        let mut listed = std::collections::BTreeSet::new();
+        for name in ["mandatoryobjects", "optionalobjects", "manufacturerobjects"] {
+            let Some(section) = self.section(name) else {
+                continue;
+            };
+            let mut positions = std::collections::BTreeSet::new();
+            for (key, property) in section.properties() {
+                if key == "supportedobjects" {
+                    continue;
+                }
+                let index = unsigned(property).ok().and_then(|v| u16::try_from(v).ok());
+                let position = key.parse::<usize>().ok();
+                let valid = position.is_some_and(|v| v != 0 && positions.insert(v))
+                    && index.is_some_and(|v| {
+                        listed.insert(v) && self.sections.contains_key(&format!("{v:04x}"))
+                    });
+                if !valid {
+                    diagnostics.push(Diagnostic {
+                        address: index.map(|index| Address::new(index, 0)),
+                        error: error(property.line, Problem::InvalidList),
+                    });
+                }
+            }
+            let count = section.get("SupportedObjects").and_then(|p| unsigned(p).ok());
+            if count != Some(positions.len() as u64)
+                || positions.iter().copied().ne(1..=positions.len())
+            {
+                diagnostics.push(Diagnostic {
+                    address: None,
+                    error: error(section.line, Problem::InvalidList),
+                });
+            }
+        }
+        diagnostics
     }
 
     fn pdo_unsigned(&self, address: Address, expected_type: u16) -> Result<u64, Error> {
-        let object = self.object(address)
+        let object = self
+            .object(address)
             .ok_or_else(|| error(0, Problem::MissingPdoValue(address)))?;
         if object.type_code != expected_type {
             return Err(error(object.line, Problem::InvalidPdoValue(address)));
@@ -664,6 +854,13 @@ impl Description {
         let node = self.node.ok_or_else(|| error(0, Problem::Missing))?;
         let map_index = number.mapping_index(kind);
         let comm = Address::new(map_index - 0x200, 1);
+        let compact = self.section("DeviceInfo")
+            .map(|s| property_number(s, "CompactPDO", 0))
+            .transpose()?
+            .unwrap_or(0);
+        if compact != 0 && self.object(comm).is_none() {
+            return Err(error(0, Problem::Unsupported));
+        }
         let cob_id = self.pdo_unsigned(comm, 7)? as u32;
         if cob_id & 0x8000_0000 != 0 {
             return Ok(None);
@@ -675,7 +872,13 @@ impl Description {
             CanId::standard(raw_id as u16)
         } else {
             None
-        }.ok_or_else(|| error(self.object(comm).map_or(0, |o| o.line), Problem::InvalidPdoValue(comm)))?;
+        }
+        .ok_or_else(|| {
+            error(
+                self.object(comm).map_or(0, |o| o.line),
+                Problem::InvalidPdoValue(comm),
+            )
+        })?;
         let count_address = Address::new(map_index, 0);
         let count = self.pdo_unsigned(count_address, 5)?;
         if count == 0 {
@@ -689,7 +892,8 @@ impl Description {
         }
         let mut words = [0; 8];
         for sub in 1..=count as u8 {
-            words[usize::from(sub - 1)] = self.pdo_unsigned(Address::new(map_index, sub), 7)? as u32;
+            words[usize::from(sub - 1)] =
+                self.pdo_unsigned(Address::new(map_index, sub), 7)? as u32;
         }
         let route = Route {
             source,
@@ -702,9 +906,11 @@ impl Description {
         };
         Mapping::compile(route, revision, &self.dictionary, &words[..count as usize])
             .map(Some)
-            .map_err(|problem| error(
-                self.object(count_address).map_or(0, |o| o.line),
-                Problem::Mapping(problem),
-            ))
+            .map_err(|problem| {
+                error(
+                    self.object(count_address).map_or(0, |o| o.line),
+                    Problem::Mapping(problem),
+                )
+            })
     }
 }
