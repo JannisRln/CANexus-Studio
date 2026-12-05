@@ -46,17 +46,17 @@ pub fn configured_manager() -> Result<ResourceManager, String> {
 }
 
 fn automatic_profile(headroom: Option<usize>) -> Result<MemoryProfile, String> {
-    match headroom {
-        Some(bytes) if bytes < MIN_RAM_MIB * MIB => {
-            return Err(format!(
-                    "Only {} MiB of managed RAM headroom is available; at least {MIN_RAM_MIB} MiB is required (set CANEXUS_RAM_MIB to override)",
-                    bytes / MIB
-                ));
-        }
-        Some(bytes) => MemoryProfile::automatic(bytes)
-            .ok_or_else(|| "Could not create an automatic managed RAM profile".to_owned()),
-        None => manual_profile(DEFAULT_RAM_MIB),
-    }
+    let Some(bytes) = headroom else {
+        return manual_profile(DEFAULT_RAM_MIB);
+    };
+    MemoryProfile::automatic(bytes)
+        .filter(|profile| profile.total_bytes() >= MIN_RAM_MIB * MIB)
+        .ok_or_else(|| {
+            format!(
+                "Available headroom ({} MiB) is too small for the minimum {MIN_RAM_MIB} MiB managed RAM profile",
+                bytes / MIB
+            )
+        })
 }
 
 fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
@@ -103,11 +103,11 @@ fn current_cgroup_headroom() -> Option<usize> {
         if !after.starts_with("cgroup2 ") {
             return None;
         }
-        let fields: Vec<_> = before.split_whitespace().collect();
-        Some((fields.get(3)?.to_string(), fields.get(4)?.to_string()))
+        let mut fields = before.split_whitespace();
+        Some((fields.nth(3)?, fields.next()?))
     })?;
-    let root = std::path::Path::new(&root);
-    let mount = std::path::Path::new(&mount);
+    let root = std::path::Path::new(root);
+    let mount = std::path::Path::new(mount);
     let relative_path = std::path::Path::new(relative);
     let suffix = relative_path.strip_prefix(root).ok()?;
     // Components from procfs are untrusted input. Never allow traversal out of
@@ -123,19 +123,16 @@ fn current_cgroup_headroom() -> Option<usize> {
 
 #[cfg(target_os = "linux")]
 fn cgroup_headroom_at(current: &std::path::Path, mount: &std::path::Path) -> Option<usize> {
-    let mut path = current.to_path_buf();
+    let mut path = current;
     let mut minimum = None;
     loop {
         if let (Ok(limit), Ok(usage)) = (
             std::fs::read_to_string(path.join("memory.max")),
             std::fs::read_to_string(path.join("memory.current")),
         ) {
-            if let (Some(limit), Some(usage)) = (
-                (limit.trim() != "max")
-                    .then(|| limit.trim().parse::<usize>().ok())
-                    .flatten(),
-                usage.trim().parse::<usize>().ok(),
-            ) {
+            if let (Ok(limit), Ok(usage)) =
+                (limit.trim().parse::<usize>(), usage.trim().parse::<usize>())
+            {
                 let headroom = limit.saturating_sub(usage);
                 minimum = Some(minimum.map_or(headroom, |value: usize| value.min(headroom)));
             }
@@ -512,8 +509,15 @@ mod tests {
             automatic_profile(None).unwrap().total_bytes(),
             DEFAULT_RAM_MIB * MIB
         );
-        let error = automatic_profile(Some(MIN_RAM_MIB * MIB - 1)).unwrap_err();
-        assert!(error.contains("at least 16 MiB"));
+        let minimum_headroom = 2 * MIN_RAM_MIB * MIB;
+        let error = automatic_profile(Some(minimum_headroom - 1)).unwrap_err();
+        assert!(error.contains("minimum 16 MiB"));
+        assert_eq!(
+            automatic_profile(Some(minimum_headroom))
+                .unwrap()
+                .total_bytes(),
+            MIN_RAM_MIB * MIB
+        );
     }
 
     #[test]

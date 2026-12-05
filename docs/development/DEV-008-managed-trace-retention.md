@@ -13,7 +13,16 @@ Depends on the DEV-023 managed RAM Core PR #126. Based on its corrected head plu
 
 Set the machine-local environment variable CANEXUS_RAM_MIB before launching. The integer must be at least 16 MiB and fit the address space. Example: 4096 for 4 GiB or 65536 for 64 GiB on a 64-bit build. Invalid values prevent capture rather than silently increasing the budget. The status shows the managed live/total budget.
 
-On Linux the automatic profile uses half of the host-reported MemAvailable estimate when usable; otherwise it falls back to 1 GiB. Windows presently uses a conservative 1 GiB default unless manually overridden. OS pressure monitoring, a Windows automatic estimate, persistent GUI profile controls and live profile changes remain open. No multi-GiB memory is preallocated; the budget is an application-managed accounting ceiling, not a limit on total process RSS. History deque metadata, GUI projections and other uninstrumented overhead are separate; the production manager still needs these allocations wired. The virtual preview remains a single source and session; its small ingest batches are not the production throughput profile.
+Linux sets the automatic profile to half the available headroom. It takes
+the lower usable estimate from host `MemAvailable` and the remaining
+`memory.max - memory.current` for the process cgroup and its reachable
+ancestors. Discovery supports the common cgroup v2 mount layout from
+`/proc/self/mountinfo`. Cgroup v1 and unavailable or unsupported mount paths
+fall back to the host estimate when present. Known headroom below 32 MiB
+cannot support the minimum 16 MiB automatic profile, so capture reports an
+error. If neither source is available, the fallback is 1 GiB.
+
+Windows presently uses a conservative 1 GiB default unless manually overridden. OS pressure monitoring, a Windows automatic estimate, persistent GUI profile controls and live profile changes remain open. No multi-GiB memory is preallocated; the budget is an application-managed accounting ceiling, not a limit on total process RSS. History deque metadata, GUI projections and other uninstrumented overhead are separate; the production manager still needs these allocations wired. The virtual preview remains a single source and session; its small ingest batches are not the production throughput profile.
 
 ## Authored evidence and traceability
 
@@ -29,12 +38,3 @@ The one-million-event test retains real CAN observations and verifies accounting
     cargo test -p canexus-core --release --test trace_history managed_history_retains_one_hundred_million_frames -- --ignored --exact
 
 These fixtures verify capacity and query correctness, not a measured real-time GUI throughput, RSS target or physical bus benchmark. Native Windows/Linux acceptance and exact-head Rust checks are required before integration. No lifecycle/Verified statuses are advanced. Reconcile BACKLOG, STATUS and coverage on integration to avoid lost parallel work.
-
-On Linux, automatic sizing uses the lower of `/proc/meminfo` `MemAvailable` and
-the remaining `memory.max - memory.current` across the process cgroup and its
-reachable ancestors. Discovery supports the common cgroup v2 mount layout in
-`/proc/self/mountinfo`; escaped mount paths, unusual bind-mount layouts, and
-other cgroup versions may leave cgroup telemetry unavailable, in which case
-host `MemAvailable` (or the 1 GiB fallback if all telemetry is unavailable) is
-used. Set `CANEXUS_RAM_MIB` to select an explicit profile. Known headroom below
-16 MiB produces a startup error instead of selecting the fixed fallback.
