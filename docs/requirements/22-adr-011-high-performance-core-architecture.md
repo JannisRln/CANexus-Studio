@@ -201,6 +201,18 @@ This is **not** a whole-process memory limit; binaries, runtime, debug indexes, 
 
 The working-set budget for shared capture batch storage is a soft target. Admission may use a bounded reserve above that target until the capture allocation ceiling is reached. The ceiling still includes staging and every retained shared batch, including references held outside subscriber queues. Queue capacities and Trace retention limits continue to apply independently. Report the target, ceiling and observed peak separately. Additional memory for a burst comes from the same shared batch budget; it does not introduce another copy or queue. This policy applies to capture batch allocation. Recorder queues, Trace retention and overall process-memory acceptance keep their own budgets.
 
+### Managed RAM admission and retention policy
+
+Owner-confirmed direction (2026-12-05): the production application must not impose fixed low frame-count limits. A machine-local profile defines a managed RAM ceiling, separate protected capture and recorder reserves, and a common capacity available on demand. Profiles may exceed 64 GiB on 64-bit hosts. The initial automatic policy uses half of host-reported available RAM and reserves one sixteenth of that budget per critical class; this policy is adjustable and must not be confused with a process-memory guarantee. Explicit manual profiles remain supported. No large pool is allocated in advance.
+
+Charge each actual backing allocation once, including immutable batches shared across Trace, recording and decoding. Additional caches and writer buffers acquire lifetime reservations against the same application-owned manager. Unused common capacity is available to any class; critical reserves are protected against other classes. Admission and credit return must not perform I/O, allocation of bookkeeping per event, or wait for eviction. A failed reservation returns any partial charge. Allocation failures and overload remain explicit. No claim is made that accounting alone prevents OS allocation failure.
+
+Run pressure management outside capture: trim expendable indexes and caches, then evict complete oldest Trace batches with distinct retention provenance. Keep sufficient headroom for staging, queued deliveries and sparse batches; capture-class reserve cannot protect capture against indefinitely pinned capture-class allocations. Account actual live backing bytes after eviction, cancel stale queries and bound consumer pins. Preserve independent queue and metadata limits; derive production retention limits from bytes and measured allocation overhead, not a fixed preview frame count. GUI pagination stays bounded independently of total retained history.
+
+RAM-only capture remains the default. Neither pressure nor eviction implicitly enables SSD writes; temporary Trace spill and durable logging are separate opt-in policies.
+
+Acceptance beyond the Core admission primitive: wire all sessions to one manager; exercise competing consumers and recorder reservations; prove no lost input from avoidable retention exhaustion; measure allocated capacity, RSS, queue peaks and pressure recovery; run 1, 10 and 100 million event scenarios on suitable Windows/Linux reference hosts; verify bounded GUI pages and query responsiveness. Report unavailable hardware or workload evidence explicitly.
+
 ## 8. Measurement integration (ADR-008 boundary)
 
 ADR-008 remains an unsaved design draft. This ADR specifies its architectural dependency but does not pretend remaining measurement decisions are accepted.
