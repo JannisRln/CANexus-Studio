@@ -65,7 +65,7 @@ All new IDs are **Proposed**. Priorities and release placement must be reviewed 
 | REQ-AI-012 | P1 | Proposed | Expose available protocol diagnostics (ISO-TP/UDS, XCP, CANopen) with typed request/response, negative responses, timing and unsupported-feature reporting. |
 | REQ-AI-013 | P1 | Proposed | Let agents inspect recording/replay/virtual-CAN data and run bounded, deterministic diagnostics or regression queries without physical hardware. |
 | REQ-AI-014 | P1 | Proposed | Return evidence references for debug findings: raw-event/source sequence or bounded query cursor, clock domain/quality, decoding resource version and any data gaps. |
-| REQ-AI-015 | P1 | Proposed | Create a project configuration from an empty project or an existing ECU checkout by discovering and proposing available DBC/A2L/EDS/diagnostic/script resources. |
+| REQ-AI-015 | P1 | Proposed | Create a project configuration from an empty project or an existing ECU checkout by discovering and proposing available DBC/ELF-DWARF/EDS/diagnostic/script resources. |
 | REQ-AI-016 | P1 | Proposed | Validate and update existing project configurations through schema-aware operations with preview/diff, explicit resource resolution and non-destructive failure handling. |
 | REQ-AI-017 | P0 | Proposed | AI project creation/editing must preserve the single configuration file within an ECU repository; never reorganize, duplicate or modify ECU source/resources without separately authorized action. |
 | REQ-AI-018 | P1 | Proposed | Project operations preserve relative paths, per-worktree resource isolation, machine-local hardware mapping and deterministic, Git-diff-friendly serialization. |
@@ -146,7 +146,7 @@ The MCP server is **off by default**. Local stdio avoids an always-on listening 
 - [ ] **Permission parity:** The same unauthorized physical TX, UDS active request, calibration write or flash action fails through MCP, CLI and GUI/shared dispatcher (where supported).
 - [ ] **Approval resistance:** A malicious instruction inside CAN payload/DBC/UDS description/trace text cannot invoke privileged tools, grant permissions or approve a write.
 - [ ] **Missing capability:** Without a UDS/XCP/dashboard plugin, the agent receives an actionable unavailable-capability error rather than a fabricated success.
-- [ ] **Project authoring:** Create a project in an ECU checkout containing pre-existing DBC/A2L files; only the single intended CANexus project configuration is created, paths are relative and opening a second worktree resolves separate resources.
+- [ ] **Project authoring:** Create a project in an ECU checkout containing pre-existing DBC and ELF build artifacts; only the single intended CANexus project configuration is created, paths are relative and opening a second worktree resolves separate resources.
 - [ ] **Project edit safety:** Invalid/missing resource, stale generation and concurrent configuration modification are rejected with diagnostics and leave the previous valid file intact.
 - [ ] **Dashboard authoring:** From a virtual signal catalog, create a two-plot/three-numeric dashboard, preview and save; reopen with identical stable IDs, signal bindings, correct layout and explicitly selected local/shared storage.
 - [ ] **Dashboard resilience:** A disabled third-party widget yields a recoverable placeholder; regenerating/upserting the dashboard does not duplicate widgets or terminate recording.
