@@ -608,11 +608,7 @@ impl<'a> Transaction<'a> {
     /// NRC 0x78 restarts P2* within the configured pending and overall
     /// bounds. All other valid NRCs are terminal negative results, including
     /// unknown OEM values; no automatic retry is attempted.
-    pub fn on_response<'r>(
-        &mut self,
-        bytes: &'r [u8],
-        now: Duration,
-    ) -> Result<Event<'r>, Error> {
+    pub fn on_response<'r>(&mut self, bytes: &'r [u8], now: Duration) -> Result<Event<'r>, Error> {
         self.tick(now)?;
         if !self.waiting() {
             return Ok(Event::Ignored);

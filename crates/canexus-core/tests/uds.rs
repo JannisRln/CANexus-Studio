@@ -101,7 +101,11 @@ fn invalid_requests_leave_buffer_unchanged() {
         );
     }
     assert_eq!(
-        Service::WriteDid { did: 1, record: &[] }.encode(&mut buf),
+        Service::WriteDid {
+            did: 1,
+            record: &[]
+        }
+        .encode(&mut buf),
         Err(RequestError::EmptyRecord)
     );
     assert_eq!(
@@ -155,7 +159,9 @@ fn session_timing_and_did_response_preserve_raw_data() {
 #[test]
 fn dtc_count_and_list_are_typed_and_bounded() {
     let mut buf = [0; 8];
-    let req = Service::ReadDtcCount { status_mask: 0xff }.encode(&mut buf).unwrap();
+    let req = Service::ReadDtcCount { status_mask: 0xff }
+        .encode(&mut buf)
+        .unwrap();
     let mut tx = started(req, limits());
     let bytes = [0x59, 1, 0xaa, 1, 0, 2];
     assert_eq!(
@@ -169,21 +175,36 @@ fn dtc_count_and_list_are_typed_and_bounded() {
             },
         }))
     );
-    let req = Service::ReadDtcList { status_mask: 0xff }.encode(&mut buf).unwrap();
+    let req = Service::ReadDtcList { status_mask: 0xff }
+        .encode(&mut buf)
+        .unwrap();
     let mut tx = started(req, limits());
     let bytes = [0x59, 2, 0xaa, 1, 2, 3, 8, 0xab, 0xcd, 0xef, 1];
     let Event::Complete(Response::Positive {
         detail: Positive::DtcList(list),
         raw,
-    }) = tx.on_response(&bytes, ms(1)).unwrap() else {
+    }) = tx.on_response(&bytes, ms(1)).unwrap()
+    else {
         panic!("expected DTC list");
     };
     assert_eq!(raw, &bytes);
     assert_eq!(list.status_availability_mask, 0xaa);
     let mut records = list.records();
     assert_eq!(records.len(), 2);
-    assert_eq!(records.next(), Some(DtcRecord { code: 0x010203, status: 8 }));
-    assert_eq!(records.next(), Some(DtcRecord { code: 0xabcdef, status: 1 }));
+    assert_eq!(
+        records.next(),
+        Some(DtcRecord {
+            code: 0x010203,
+            status: 8
+        })
+    );
+    assert_eq!(
+        records.next(),
+        Some(DtcRecord {
+            code: 0xabcdef,
+            status: 1
+        })
+    );
     assert_eq!(records.next(), None);
     let mut tx = started(req, limits());
     assert_eq!(
@@ -198,7 +219,10 @@ fn p2_starts_only_after_full_request_confirmation() {
     assert_eq!(tx.confirm_sent(ms(1)), Err(Error::NoPendingRequest));
     assert_eq!(tx.poll(ms(2)), Ok(Poll::Request(raw().bytes())));
     assert_eq!(tx.poll(ms(3)), Ok(Poll::Pending));
-    assert_eq!(tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(4)), Ok(Event::Ignored));
+    assert_eq!(
+        tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(4)),
+        Ok(Event::Ignored)
+    );
     tx.confirm_sent(ms(21)).unwrap();
     assert_eq!(tx.confirm_sent(ms(22)), Err(Error::NoPendingRequest));
     assert_eq!(tx.status(), Status::WaitingP2);
@@ -211,9 +235,15 @@ fn p2_starts_only_after_full_request_confirmation() {
 fn response_pending_restarts_p2_star_but_is_bounded() {
     let mut tx = started(raw(), limits());
     let pending = [0x7f, 0x22, 0x78];
-    assert_eq!(tx.on_response(&pending, ms(49)), Ok(Event::Pending { count: 1 }));
+    assert_eq!(
+        tx.on_response(&pending, ms(49)),
+        Ok(Event::Pending { count: 1 })
+    );
     assert_eq!(tx.status(), Status::WaitingP2Star);
-    assert_eq!(tx.on_response(&pending, ms(248)), Ok(Event::Pending { count: 2 }));
+    assert_eq!(
+        tx.on_response(&pending, ms(248)),
+        Ok(Event::Pending { count: 2 })
+    );
     assert_eq!(tx.pending_count(), 2);
     assert_eq!(tx.on_response(&pending, ms(249)), Err(Error::PendingLimit));
     let mut tx = started(raw(), limits());
@@ -258,7 +288,10 @@ fn final_negative_codes_are_not_transport_errors_or_retries() {
 fn unrelated_sid_and_negative_response_do_not_extend_deadlines() {
     let mut tx = started(raw(), limits());
     assert_eq!(tx.on_response(&[0x50, 1], ms(20)), Ok(Event::Ignored));
-    assert_eq!(tx.on_response(&[0x7f, 0x10, 0x78], ms(30)), Ok(Event::Ignored));
+    assert_eq!(
+        tx.on_response(&[0x7f, 0x10, 0x78], ms(30)),
+        Ok(Event::Ignored)
+    );
     assert_eq!(tx.response_started(&[0x6e, 0xf1], ms(49)), Ok(false));
     assert_eq!(tx.tick(ms(50)), Err(Error::P2Timeout));
 }
@@ -274,7 +307,10 @@ fn malformed_matching_responses_and_wrong_echo_fail_closed() {
         (&[0x62, 0xf1, 0x91, 1][..], ResponseError::EchoMismatch),
     ] {
         let mut tx = started(raw(), limits());
-        assert_eq!(tx.on_response(bytes, ms(1)), Err(Error::InvalidResponse(error)));
+        assert_eq!(
+            tx.on_response(bytes, ms(1)),
+            Err(Error::InvalidResponse(error))
+        );
         assert_eq!(tx.status(), Status::Failed(Error::InvalidResponse(error)));
     }
 }
@@ -286,16 +322,28 @@ fn response_start_separates_p2_from_transport_completion() {
     assert_eq!(tx.status(), Status::Receiving);
     assert_eq!(tx.tick(ms(148)), Ok(()));
     let bytes = [0x62, 0xf1, 0x90, 1, 2, 3];
-    assert!(matches!(tx.on_response(&bytes, ms(148)), Ok(Event::Complete(_))));
+    assert!(matches!(
+        tx.on_response(&bytes, ms(148)),
+        Ok(Event::Complete(_))
+    ));
     let mut tx = started(raw(), limits());
     tx.response_started(&[0x62], ms(49)).unwrap();
-    assert_eq!(tx.on_response(&bytes, ms(149)), Err(Error::ResponseTransferTimeout));
+    assert_eq!(
+        tx.on_response(&bytes, ms(149)),
+        Err(Error::ResponseTransferTimeout)
+    );
     let mut tx = started(raw(), limits());
     tx.response_started(&[0x62], ms(1)).unwrap();
-    assert_eq!(tx.response_started(&[0x62], ms(2)), Err(Error::UnexpectedResponseStart));
+    assert_eq!(
+        tx.response_started(&[0x62], ms(2)),
+        Err(Error::UnexpectedResponseStart)
+    );
     let mut tx = started(raw(), limits());
     tx.response_started(&[0x62], ms(1)).unwrap();
-    assert_eq!(tx.on_response(&[0x50, 1], ms(2)), Err(Error::InvalidResponse(ResponseError::EchoMismatch)));
+    assert_eq!(
+        tx.on_response(&[0x50, 1], ms(2)),
+        Err(Error::InvalidResponse(ResponseError::EchoMismatch))
+    );
 }
 
 #[test]
@@ -303,22 +351,57 @@ fn send_overall_and_size_limits_are_enforced() {
     let mut tx = Transaction::new(raw(), limits(), ms(0)).unwrap();
     tx.poll(ms(0)).unwrap();
     assert_eq!(tx.confirm_sent(ms(20)), Err(Error::SendTimeout));
-    let bounds = Limits { overall_timeout: ms(100), ..limits() };
+    let bounds = Limits {
+        overall_timeout: ms(100),
+        ..limits()
+    };
     let mut tx = started(raw(), bounds);
     tx.on_response(&[0x7f, 0x22, 0x78], ms(49)).unwrap();
     assert_eq!(tx.tick(ms(100)), Err(Error::OverallTimeout));
     assert!(matches!(
-        Transaction::new(raw(), Limits { max_request_bytes: 2, ..limits() }, ms(0)),
+        Transaction::new(
+            raw(),
+            Limits {
+                max_request_bytes: 2,
+                ..limits()
+            },
+            ms(0)
+        ),
         Err(Error::RequestTooLarge)
     ));
-    let mut tx = started(raw(), Limits { max_response_bytes: 3, ..limits() });
-    assert_eq!(tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(1)), Err(Error::ResponseTooLarge));
+    let mut tx = started(
+        raw(),
+        Limits {
+            max_response_bytes: 3,
+            ..limits()
+        },
+    );
+    assert_eq!(
+        tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(1)),
+        Err(Error::ResponseTooLarge)
+    );
     assert!(matches!(
-        Transaction::new(raw(), Limits { p2: Duration::ZERO, ..limits() }, ms(0)),
+        Transaction::new(
+            raw(),
+            Limits {
+                p2: Duration::ZERO,
+                ..limits()
+            },
+            ms(0)
+        ),
         Err(Error::InvalidLimits)
     ));
-    let mut tx = started(raw(), Limits { max_pending: 0, ..limits() });
-    assert_eq!(tx.on_response(&[0x7f, 0x22, 0x78], ms(1)), Err(Error::PendingLimit));
+    let mut tx = started(
+        raw(),
+        Limits {
+            max_pending: 0,
+            ..limits()
+        },
+    );
+    assert_eq!(
+        tx.on_response(&[0x7f, 0x22, 0x78], ms(1)),
+        Err(Error::PendingLimit)
+    );
 }
 
 #[test]
@@ -330,7 +413,10 @@ fn cancellation_gap_transport_failure_and_clock_regression_are_terminal() {
     assert_eq!(tx.status(), Status::Failed(Error::Cancelled));
     let mut tx = started(raw(), limits());
     tx.abort_gap();
-    assert_eq!(tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(1)), Err(Error::CaptureGap));
+    assert_eq!(
+        tx.on_response(&[0x62, 0xf1, 0x90, 1], ms(1)),
+        Err(Error::CaptureGap)
+    );
     let mut tx = started(raw(), limits());
     tx.transport_failed();
     assert_eq!(tx.tick(ms(1)), Err(Error::TransportFailure));
@@ -347,7 +433,11 @@ fn raw_high_sid_and_long_response_are_supported_without_copying() {
     bytes[..2].copy_from_slice(&[0xc3, 1]);
     tx.response_started(&bytes[..2], ms(49)).unwrap();
     let event = tx.on_response(&bytes, ms(100)).unwrap();
-    let Event::Complete(Response::Positive { raw, detail: Positive::Raw(data) }) = event else {
+    let Event::Complete(Response::Positive {
+        raw,
+        detail: Positive::Raw(data),
+    }) = event
+    else {
         panic!("expected raw response");
     };
     assert_eq!(raw.as_ptr(), bytes.as_ptr());
