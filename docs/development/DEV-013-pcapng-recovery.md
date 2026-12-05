@@ -2,7 +2,7 @@
 
 Branch: `feat/DEV-013-pcapng-recovery`. Builds on integrated #125 and #133 PCAPNG writers, with no modification
 of the rolling writer's version-one marker/file naming contract. No modifications
-to the writer, session, ingest, CLI, GUI or shared planning. The typed capture session refactor #134 is now integrated; live ordered
+to the writer, session, ingest, GUI or shared planning. The headless CLI exposes the recovery operations. The typed capture session refactor #134 is now integrated; live ordered
 detach/drain remains a separate follow-up.
 
 ## File inspection and salvage
@@ -55,6 +55,23 @@ Filtered counts are marker metadata only and are not independently verifiable.
 No authentication/checksums are implied. No auto-repair or run completion is
 performed. The inspection is linear in bytes and files, with fixed memory.
 
+## Headless usage
+
+```sh
+canexus-cli recording-inspect capture.pcapng.partial
+canexus-cli recording-inspect-run ./stopped-recording
+canexus-cli recording-recover capture.pcapng.partial recovered.pcapng
+```
+
+Inspection emits tab-separated status and counters. File inspection returns
+success for structurally clean native input, not a proof of finalization;
+run inspection returns success only for Committed. Incomplete or inconsistent
+input produces counters and a nonzero exit code. Recovery returns success
+only after the salvage path is published and reports the original scan end,
+not a completed recording. Stop any active recording first. Cancellation is
+available through the Core API; terminating the CLI may leave a pending
+recovery artifact but cannot overwrite the source or existing output.
+
 ## Evidence and open acceptance
 
 | Requirement | Evidence authored | Scope |
@@ -65,7 +82,9 @@ performed. The inspection is linear in bytes and files, with fixed memory.
 
 Ten default integration tests (including the actual rolling writer and
 completion marker), three unit tests for I/O fault and mid-scan cancellation,
-one independent TShark test and an ignored child-process fixture. The existing recording-format workflow also checks the
+one independent TShark test and an ignored child-process fixture. Three
+CLI process tests exercise the real virtual-record command, inspect/recover,
+marker reconciliation and bad syntax. The existing recording-format workflow also checks the
 salvaged output with TShark. No local Rust/TShark toolchain; exact-head CI
 must establish Windows/Linux build/test and third-party readability.
 

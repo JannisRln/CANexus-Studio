@@ -1,6 +1,5 @@
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -152,7 +151,7 @@ fn every_truncated_byte_boundary_returns_only_whole_native_blocks() {
         fs::write(&path, &full[..cut]).unwrap();
         let report = inspect_file(&path, &NOT_CANCELLED).unwrap();
         let valid = boundaries.iter().filter(|(end, _)| *end <= cut);
-        let last = valid.clone().last().map_or(0, |(end, _)| *end);
+        let last = valid.clone().next_back().map_or(0, |(end, _)| *end);
         let packets = valid.clone().filter(|(_, kind)| *kind == 6).count();
         let interfaces = valid.filter(|(_, kind)| *kind == 1).count();
         assert_eq!(report.valid_bytes, last as u64, "cut {cut}");
@@ -160,7 +159,11 @@ fn every_truncated_byte_boundary_returns_only_whole_native_blocks() {
         assert_eq!(report.interfaces, interfaces as u32, "cut {cut}");
         assert_eq!(
             report.end,
-            if last == cut { ScanEnd::EndOfFile } else { ScanEnd::Truncated },
+            if last == cut {
+                ScanEnd::EndOfFile
+            } else {
+                ScanEnd::Truncated
+            },
             "cut {cut}"
         );
         assert_eq!(report.readable(), interfaces != 0);
@@ -186,11 +189,15 @@ fn recovery_copies_exact_prefix_without_mutating_source_or_existing_destination(
     assert!(inspect_file(&output, &NOT_CANCELLED).unwrap().clean_eof());
     assert!(!temp.0.join("recovered.pcapng.recovering").exists());
     assert_eq!(
-        recover_file(&input, &output, &NOT_CANCELLED).unwrap_err().kind(),
+        recover_file(&input, &output, &NOT_CANCELLED)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(
-        recover_file(&input, &input, &NOT_CANCELLED).unwrap_err().kind(),
+        recover_file(&input, &input, &NOT_CANCELLED)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(&output).unwrap(), full[..prefix]);
@@ -200,14 +207,18 @@ fn recovery_copies_exact_prefix_without_mutating_source_or_existing_destination(
     let pending = temp.0.join("blocked.pcapng.recovering");
     fs::write(&pending, b"preserve").unwrap();
     assert_eq!(
-        recover_file(&input, &blocked, &NOT_CANCELLED).unwrap_err().kind(),
+        recover_file(&input, &blocked, &NOT_CANCELLED)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(pending).unwrap(), b"preserve");
     assert!(!blocked.exists());
     let reserved = segment_path(&temp.0, 1, false);
     assert_eq!(
-        recover_file(&input, &reserved, &NOT_CANCELLED).unwrap_err().kind(),
+        recover_file(&input, &reserved, &NOT_CANCELLED)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
     assert!(!reserved.exists());
@@ -227,9 +238,17 @@ fn malformed_blocks_are_not_resynchronized_or_counted() {
         (second_packet + 24, &[16, 0, 0, 0], ScanEnd::InvalidBlock),
         (second_packet + 28 + 5, &[0x80], ScanEnd::InvalidBlock),
         (second_packet + 28 + 6, &[1], ScanEnd::InvalidBlock),
-        (second_packet + 28 + 72 + 2, &[0xff, 0xff], ScanEnd::InvalidBlock),
+        (
+            second_packet + 28 + 72 + 2,
+            &[0xff, 0xff],
+            ScanEnd::InvalidBlock,
+        ),
         (second_packet, &[0x77, 0, 0, 0], ScanEnd::Unsupported),
-        (second_packet + 4, &[0xfc, 0xff, 0xff, 0xff], ScanEnd::Unsupported),
+        (
+            second_packet + 4,
+            &[0xfc, 0xff, 0xff, 0xff],
+            ScanEnd::Unsupported,
+        ),
     ];
     for (offset, replacement, expected) in cases {
         let mut bytes = full.clone();
@@ -257,7 +276,9 @@ fn unreadable_or_cancelled_input_never_publishes_final_destination() {
     fs::write(&bad, b"not a capture").unwrap();
     let output = temp.0.join("bad-recovery.pcapng");
     assert_eq!(
-        recover_file(&bad, &output, &NOT_CANCELLED).unwrap_err().kind(),
+        recover_file(&bad, &output, &NOT_CANCELLED)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidData
     );
     assert!(!output.exists());
@@ -271,7 +292,9 @@ fn unreadable_or_cancelled_input_never_publishes_final_destination() {
         io::ErrorKind::Interrupted
     );
     assert_eq!(
-        recover_file(&source, &output, &cancelled).unwrap_err().kind(),
+        recover_file(&source, &output, &cancelled)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::Interrupted
     );
     assert_eq!(
@@ -306,18 +329,27 @@ fn committed_inventory_requires_exact_marker_counts_and_contiguous_segment_names
     marker(&dir, 2, 8, 3, bytes);
     let committed = inspect_run(&dir, &NOT_CANCELLED).unwrap();
     assert_eq!(committed.state, RunState::Committed);
-    assert_eq!(committed.marker, Some(CompletionCounts {
-        segments: 2,
-        recorded: 8,
-        filtered: 3,
-        bytes,
-    }));
+    assert_eq!(
+        committed.marker,
+        Some(CompletionCounts {
+            segments: 2,
+            recorded: 8,
+            filtered: 3,
+            bytes,
+        })
+    );
     assert_eq!(committed.sealed_valid_bytes, bytes);
 
     marker(&dir, 2, 9, 3, bytes);
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Inconsistent);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Inconsistent
+    );
     marker(&dir, 2, 8, 3, bytes + 1);
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Inconsistent);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Inconsistent
+    );
     marker(&dir, 2, 8, 3, bytes);
     fs::rename(segment_path(&dir, 2, false), segment_path(&dir, 3, false)).unwrap();
     let gap = inspect_run(&dir, &NOT_CANCELLED).unwrap();
@@ -358,7 +390,10 @@ fn run_inspection_preserves_damaged_and_pending_artifacts_without_double_countin
     assert_eq!(fs::read(sealed).unwrap(), full[..cut]);
     assert_eq!(fs::read(pending).unwrap(), full[..cut]);
     fs::remove_file(dir.join("recording.complete")).unwrap();
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Incomplete);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Incomplete
+    );
 }
 
 #[test]
@@ -366,9 +401,15 @@ fn empty_run_and_marker_corruption_are_distinguished() {
     let temp = TempDir::new();
     let dir = temp.0.join("empty");
     fs::create_dir(&dir).unwrap();
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Incomplete);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Incomplete
+    );
     marker(&dir, 0, 0, 12, 0);
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Committed);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Committed
+    );
     let final_marker = dir.join("recording.complete");
     let pending_marker = dir.join("recording.complete.partial");
     fs::hard_link(&final_marker, &pending_marker).unwrap();
@@ -377,7 +418,10 @@ fn empty_run_and_marker_corruption_are_distinguished() {
     assert!(duplicate.pending_marker);
     fs::remove_file(&pending_marker).unwrap();
     fs::write(&pending_marker, b"bad").unwrap();
-    assert_eq!(inspect_run(&dir, &NOT_CANCELLED).unwrap().state, RunState::Inconsistent);
+    assert_eq!(
+        inspect_run(&dir, &NOT_CANCELLED).unwrap().state,
+        RunState::Inconsistent
+    );
     fs::remove_file(pending_marker).unwrap();
     for contents in [
         b"canexus-recording-v2\nsegments=0\nrecorded=0\nfiltered=0\nbytes=0\n".as_slice(),
@@ -463,7 +507,12 @@ fn killed_writer_is_incomplete_and_its_flushed_prefix_remains_recoverable() {
     fs::create_dir(&run).unwrap();
     let mut child = ChildGuard(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "interrupted_writer_child_fixture", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "interrupted_writer_child_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
             .env(CHILD_DIR, &temp.0)
             .stdin(Stdio::null())
             .spawn()
@@ -471,8 +520,14 @@ fn killed_writer_is_incomplete_and_its_flushed_prefix_remains_recoverable() {
     );
     let started = Instant::now();
     while !temp.0.join("ready").exists() {
-        assert!(child.0.try_wait().unwrap().is_none(), "child exited before writing");
-        assert!(started.elapsed() < WAIT, "child did not publish its ready file");
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "child exited before writing"
+        );
+        assert!(
+            started.elapsed() < WAIT,
+            "child did not publish its ready file"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     child.0.kill().unwrap();
@@ -511,10 +566,23 @@ fn third_party_reader_opens_salvaged_prefix() {
     let output = Command::new("tshark")
         .arg("-r")
         .arg(recovered)
-        .args(["-T", "fields", "-e", "frame.time_epoch", "-e", "frame.interface_id", "-e", "frame.cap_len"])
+        .args([
+            "-T",
+            "fields",
+            "-e",
+            "frame.time_epoch",
+            "-e",
+            "frame.interface_id",
+            "-e",
+            "frame.cap_len",
+        ])
         .output()
         .expect("install TShark");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         text.lines().collect::<Vec<_>>(),

@@ -87,9 +87,9 @@ pub fn recover_file(
 ) -> io::Result<ScanReport> {
     check_cancel(cancel)?;
     let source = open_regular(source)?;
-    let name = destination
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing destination filename"))?;
+    let name = destination.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing destination filename")
+    })?;
     if name.to_str().is_some_and(|name| {
         segment_name(name).is_some()
             || matches!(name, "recording.complete" | "recording.complete.partial")
@@ -107,7 +107,10 @@ pub fn recover_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let file = OpenOptions::new().write(true).create_new(true).open(&pending)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)?;
     let mut output = BufWriter::with_capacity(IO_BYTES, file);
     let report = scan(
         BufReader::with_capacity(IO_BYTES, source),
@@ -134,14 +137,20 @@ fn open_regular(path: &Path) -> io::Result<File> {
     // Reject links and special files. Caller-owned offline paths are required;
     // this check is not a security sandbox against concurrent replacement.
     if !fs::symlink_metadata(path)?.file_type().is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected regular file",
+        ));
     }
     File::open(path)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "recording scan cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "recording scan cancelled",
+        ));
     }
     Ok(())
 }
@@ -210,7 +219,8 @@ fn scan(
             0x0a0d_0d0a if report.valid_bytes == 0 => validate_section(body),
             1 if report.valid_bytes != 0
                 && report.packets == 0
-                && report.interfaces < MAX_INTERFACES => {
+                && report.interfaces < MAX_INTERFACES =>
+            {
                 if valid_interface(body) {
                     report.interfaces += 1;
                     Ok(())
@@ -240,7 +250,8 @@ fn scan(
 }
 
 fn checked_add(left: u64, right: u64) -> io::Result<u64> {
-    left.checked_add(right).ok_or_else(|| io::Error::other("recording counter overflow"))
+    left.checked_add(right)
+        .ok_or_else(|| io::Error::other("recording counter overflow"))
 }
 
 fn le16(bytes: &[u8]) -> u16 {
@@ -282,18 +293,18 @@ fn end_options(input: &[u8]) -> bool {
 }
 
 fn valid_interface(body: &[u8]) -> bool {
-    if body.len() < 8
-        || le16(body) != 227
-        || le16(&body[2..]) != 0
-        || le32(&body[4..]) != 72
-    {
+    if body.len() < 8 || le16(body) != 227 || le16(&body[2..]) != 0 || le32(&body[4..]) != 72 {
         return false;
     }
     let mut options = &body[8..];
-    let Some(name) = option(&mut options, 2).and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+    let Some(name) = option(&mut options, 2).and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
         return false;
     };
-    let Some((source, channel)) = name.strip_prefix("source-").and_then(|name| name.split_once("/channel-")) else {
+    let Some((source, channel)) = name
+        .strip_prefix("source-")
+        .and_then(|name| name.split_once("/channel-"))
+    else {
         return false;
     };
     source.parse::<u64>().is_ok()
@@ -318,17 +329,16 @@ fn valid_packet(body: &[u8], interfaces: u32) -> bool {
     let remote = id & 0x4000_0000 != 0;
     let len = usize::from(packet[4]);
     let flags = packet[5];
-    if id & 0x2000_0000 != 0
-        || (!extended && id & 0x1fff_f800 != 0)
-        || packet[6..8] != [0; 2]
-    {
+    if id & 0x2000_0000 != 0 || (!extended && id & 0x1fff_f800 != 0) || packet[6..8] != [0; 2] {
         return false;
     }
     if size == 16 {
         if len > 8 || flags != 0 {
             return false;
         }
-    } else if remote || flags & !7 != 0 || flags & 4 == 0
+    } else if remote
+        || flags & !7 != 0
+        || flags & 4 == 0
         || !matches!(len, 0..=8 | 12 | 16 | 20 | 24 | 32 | 48 | 64)
     {
         return false;
@@ -342,7 +352,8 @@ fn valid_packet(body: &[u8], interfaces: u32) -> bool {
     if !matches!(direction, Some([1 | 2, 0, 0, 0])) {
         return false;
     }
-    let Some(comment) = option(&mut options, 1).and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+    let Some(comment) = option(&mut options, 1).and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
         return false;
     };
     valid_comment(comment) && end_options(options)
@@ -354,20 +365,32 @@ fn valid_comment(comment: &str) -> bool {
         return false;
     }
     for key in ["sequence=", "ticks=", "domain="] {
-        if fields.next().and_then(|value| value.strip_prefix(key))
-            .and_then(|value| value.parse::<u64>().ok()).is_none() {
+        if fields
+            .next()
+            .and_then(|value| value.strip_prefix(key))
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none()
+        {
             return false;
         }
     }
-    let Some((numerator, denominator)) = fields.next()
+    let Some((numerator, denominator)) = fields
+        .next()
         .and_then(|value| value.strip_prefix("tick_ns="))
-        .and_then(|value| value.split_once('/')) else {
+        .and_then(|value| value.split_once('/'))
+    else {
         return false;
     };
     numerator.parse::<u64>().is_ok_and(|value| value != 0)
         && denominator.parse::<u64>().is_ok_and(|value| value != 0)
-        && matches!(fields.next(), Some("origin=Hardware" | "origin=Host" | "origin=Synthetic"))
-        && matches!(fields.next(), Some("quality=Uncorrelated" | "quality=Estimated" | "quality=Synchronized"))
+        && matches!(
+            fields.next(),
+            Some("origin=Hardware" | "origin=Host" | "origin=Synthetic")
+        )
+        && matches!(
+            fields.next(),
+            Some("quality=Uncorrelated" | "quality=Estimated" | "quality=Synchronized")
+        )
         && fields.next().is_none()
 }
 
@@ -439,7 +462,10 @@ pub struct RunReport {
 pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunReport> {
     check_cancel(cancel)?;
     if !fs::symlink_metadata(directory)?.file_type().is_dir() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected recording directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected recording directory",
+        ));
     }
     let mut report = RunReport {
         state: RunState::Incomplete,
@@ -503,7 +529,9 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
         }
     }
     check_cancel(cancel)?;
-    report.missing_sealed_segments = report.highest_sealed_index.saturating_sub(report.sealed_segments);
+    report.missing_sealed_segments = report
+        .highest_sealed_index
+        .saturating_sub(report.sealed_segments);
     if marker_present {
         let matches = report.marker.is_some_and(|marker| {
             marker.segments == report.sealed_segments
@@ -578,8 +606,8 @@ mod tests {
     use std::io::Cursor;
 
     const SECTION: [u8; 28] = [
-        0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, 0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 28, 0, 0, 0,
+        0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, 0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 28, 0, 0, 0,
     ];
 
     struct ReadFault {
@@ -624,12 +652,7 @@ mod tests {
 
     #[test]
     fn salvage_write_failure_is_not_reported_as_success() {
-        let error = scan(
-            Cursor::new(SECTION),
-            WriteFault,
-            &AtomicBool::new(false),
-        )
-        .unwrap_err();
+        let error = scan(Cursor::new(SECTION), WriteFault, &AtomicBool::new(false)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     }
 
