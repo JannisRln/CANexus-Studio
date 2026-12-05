@@ -31,6 +31,12 @@ The native X11 and Wayland AT-SPI checks verify live peak and its preservation
 through stop. This is partial evidence for REQ-TRACE-024/050 and REQ-ARCH-007/009.
 
 
+## Continued integration
+
+| PR and merge | Partial requirements and tests | Exact-main checks |
+| --- | --- | --- |
+| [#121](https://github.com/JannisRln/CANexus-Studio/pull/121) · `3204467` | REQ-XCP-001/005/007/008 and REQ-XCP-ELF-001/002/007. Read-only virtual XCP ECU and exclusive simulated link. Tests cover negotiated byte order and granularity, permissions, range checks, lost request/reply, timeout and explicit recovery. [Implementation and evidence](xcp-virtual-ecu.md) | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913701), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913680) |
+
 ## Ordered branch integration
 
 The reviewed merge candidates passed locked Windows and Linux CI. For #99, #107, #108 and #106 the resulting tree matched the native- and workspace-tested PR tree. For #116 and #117 it matched the locally tested combined tree. Local checks covered Rustfmt, Clippy, workspace build, all-target tests and the opt-in publication benchmark tests.
