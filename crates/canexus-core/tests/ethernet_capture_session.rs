@@ -6,7 +6,10 @@ use canexus_core::{
         ethernet::{EthernetFrame, EthernetFrameError, FcsPresence, TypeOrLength},
         ChannelId, EventDirection, Observed, RawEventId,
     },
-    ingest::{BatchBudget, BoundedIngest, BudgetedBytes, IngestConfig, IngestError, PayloadError},
+    ingest::{
+        BatchBudget, BoundedIngest, BudgetedBytes, IngestConfig, IngestError, MemoryProfile,
+        PayloadError, ResourceManager,
+    },
     session::{
         CaptureSession, EthernetCaptureSession, FlushClock, PayloadRejection, SessionConfig,
         SessionError, SessionPhase,
@@ -286,4 +289,56 @@ fn stalled_ethernet_consumer_and_independent_can_session_share_budget() {
     assert_eq!(stalled.status().unwrap().discarded_events, 1);
     assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
     assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn explicitly_protected_can_reserve_survives_synthetic_ethernet_exhaustion() {
+    let config = config(1);
+    let bytes = frame::<128>();
+    let eth_inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+    let can_inline = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+    let common = eth_inline + bytes.len();
+    let manager =
+        ResourceManager::new(MemoryProfile::new(common + can_inline, can_inline, 0).unwrap());
+    // The test explicitly treats synthetic capture as flexible work, not
+    // as a competing claimant on the protected capture-class reserve.
+    let ethernet =
+        EthernetCaptureSession::start(config, manager.flexible_budget(), &[ETH]).unwrap();
+    let stalled = ethernet.subscribe(ETH, 1).unwrap();
+    let eth_input = ethernet.input();
+    eth_input
+        .submit(eth_input.generation(), observation(0, &bytes))
+        .unwrap();
+    assert_eq!(manager.usage().shared.live_bytes, common);
+    assert_eq!(
+        eth_input.submit(eth_input.generation(), observation(1, &bytes)),
+        Err(SessionError::Payload(PayloadError::BudgetExhausted))
+    );
+
+    let can = CaptureSession::start(config, manager.capture_budget(), &[CAN]).unwrap();
+    let can_rx = can.subscribe(CAN, 1).unwrap();
+    let input = can.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut adapter = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &script,
+    )
+    .unwrap();
+    adapter.start().unwrap();
+    for _ in 0..3 {
+        assert!(input
+            .poll_virtual(input.generation(), &mut adapter, 25)
+            .unwrap());
+        let pinned = can_rx.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(manager.usage().capture_reserve.live_bytes, can_inline);
+        assert_eq!(manager.usage().live_bytes(), common + can_inline);
+        drop(pinned);
+        assert_eq!(manager.usage().live_bytes(), common);
+    }
+    assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
+    assert_eq!(ethernet.stop().sources[0].payload_rejections, 1);
+    assert_eq!(stalled.status().unwrap().discarded_events, 1);
+    assert_eq!(manager.usage().live_bytes(), 0);
 }
