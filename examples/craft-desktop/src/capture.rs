@@ -446,7 +446,9 @@ fn project_pages(
 mod tests {
     use super::*;
     use canexus_core::can::CanFormat;
-    use std::{fs, time::Instant};
+    #[cfg(target_os = "linux")]
+    use std::fs;
+    use std::time::Instant;
 
     #[cfg(target_os = "linux")]
     fn write_cgroup(path: &std::path::Path, limit: &str, usage: &str) {
@@ -460,13 +462,14 @@ mod tests {
     fn cgroup_headroom_uses_finite_current_and_tightest_parent() {
         let root = std::env::temp_dir().join(format!("canexus-cgroup-{}", std::process::id()));
         let mount = root.join("mount");
-        write_cgroup(&mount, "1000", "100");
-        write_cgroup(&mount.join("parent"), "500", "200");
-        write_cgroup(&mount.join("parent/child"), "400", "250");
-        assert_eq!(
-            cgroup_headroom_at(&mount.join("parent/child"), &mount),
-            Some(250)
-        );
+        let parent = mount.join("parent");
+        let child = parent.join("child");
+        write_cgroup(&mount, "1000", "350");
+        write_cgroup(&parent, "550", "300");
+        write_cgroup(&child, "500", "150");
+        assert_eq!(cgroup_headroom_at(&child, &mount), Some(250));
+        write_cgroup(&child, "200", "150");
+        assert_eq!(cgroup_headroom_at(&child, &mount), Some(50));
         let _ = fs::remove_dir_all(root);
     }
 
