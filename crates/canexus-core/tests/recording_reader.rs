@@ -756,3 +756,275 @@ fn truncated_middle_segment_is_reported_and_reading_continues() {
     assert_eq!(reader.truncated_segments(), &[1]);
     assert_eq!(set.verify_frames(&index).map(|_| ()), Some(()));
 }
+
+// ---- Review follow-ups ----
+
+fn be_idb(options: &[u8]) -> Vec<u8> {
+    let mut idb = Vec::new();
+    idb.extend_from_slice(&227_u16.to_be_bytes());
+    idb.extend_from_slice(&[0, 0]);
+    idb.extend_from_slice(&72_u32.to_be_bytes());
+    idb.extend_from_slice(options);
+    block(1, &idb, true)
+}
+
+fn be_shb() -> Vec<u8> {
+    let mut shb = Vec::new();
+    shb.extend_from_slice(&0x1a2b_3c4d_u32.to_be_bytes());
+    shb.extend_from_slice(&1_u16.to_be_bytes());
+    shb.extend_from_slice(&0_u16.to_be_bytes());
+    shb.extend_from_slice(&u64::MAX.to_be_bytes());
+    block(0x0a0d_0d0a, &shb, true)
+}
+
+fn tsresol_option(len: u16, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&9_u16.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out.extend_from_slice(&[0; 4]);
+    out
+}
+
+fn capture_with(options: &[u8], ticks: u64) -> Vec<u8> {
+    let mut bytes = be_shb();
+    bytes.extend_from_slice(&be_idb(options));
+    bytes.extend_from_slice(&epb(0, ticks, &classic_packet(0x10, &[1])));
+    bytes
+}
+
+#[test]
+fn timestamp_resolution_base2_and_exponent_limits() {
+    // 2^-10 s per tick: 2048 ticks = 2 s.
+    let bytes = capture_with(&tsresol_option(1, &[0x8a]), 2048);
+    assert_eq!(read_all(bytes)[0].timeline_ns, 2_000_000_000);
+    // Decimal 10^-12 s (ps): 3_000_000_000_000 ticks = 3 s.
+    let bytes = capture_with(&tsresol_option(1, &[12]), 3_000_000_000_000);
+    assert_eq!(read_all(bytes)[0].timeline_ns, 3_000_000_000);
+    // Exponents beyond the supported range are a recoverable packet error.
+    for value in [31_u8, 0x80 | 65] {
+        let bytes = capture_with(&tsresol_option(1, &[value]), 1);
+        let mut reader = PcapNgReader::new(Cursor::new(bytes));
+        let error = reader.next_frame().unwrap_err();
+        assert!(!error.is_fatal(), "{value}");
+        assert!(matches!(error.kind, ReadErrorKind::InvalidPacket(_)));
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn malformed_options_and_lengths_are_fatal_block_errors() {
+    // if_tsresol with a two byte value.
+    let bytes = capture_with(&tsresol_option(2, &[9, 9]), 1);
+    let (_, error) = error_of(bytes, ReaderLimits::default());
+    assert!(matches!(error.kind, ReadErrorKind::InvalidBlock(_)));
+    // Option claims more bytes than the block holds.
+    let mut overrun = Vec::new();
+    overrun.extend_from_slice(&9_u16.to_be_bytes());
+    overrun.extend_from_slice(&200_u16.to_be_bytes());
+    overrun.extend_from_slice(&[9, 0, 0, 0]);
+    let (_, error) = error_of(capture_with(&overrun, 1), ReaderLimits::default());
+    assert!(matches!(error.kind, ReadErrorKind::InvalidBlock(_)));
+
+    // EPB captured length larger than the block.
+    let mut bytes = be_shb();
+    bytes.extend_from_slice(&be_idb(&[]));
+    let at = bytes.len() as u64;
+    let mut body = Vec::new();
+    for field in [0_u32, 0, 1, 4096, 4096] {
+        body.extend_from_slice(&field.to_be_bytes());
+    }
+    body.extend_from_slice(&[0; 16]);
+    bytes.extend_from_slice(&block(6, &body, true));
+    let (_, error) = error_of(bytes, ReaderLimits::default());
+    assert_eq!(error.offset, at);
+    assert!(matches!(error.kind, ReadErrorKind::InvalidBlock(_)));
+
+    // EPB option list overruns the block.
+    let mut bytes = be_shb();
+    bytes.extend_from_slice(&be_idb(&[]));
+    let mut body = Vec::new();
+    for field in [0_u32, 0, 1, 16, 16] {
+        body.extend_from_slice(&field.to_be_bytes());
+    }
+    body.extend_from_slice(&classic_packet(1, &[]));
+    body.extend_from_slice(&1_u16.to_be_bytes());
+    body.extend_from_slice(&900_u16.to_be_bytes());
+    body.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&block(6, &body, true));
+    let (_, error) = error_of(bytes, ReaderLimits::default());
+    assert!(matches!(error.kind, ReadErrorKind::InvalidBlock(_)));
+}
+
+#[test]
+fn cancellation_interrupts_skipping_of_unknown_blocks() {
+    let mut bytes = be_shb();
+    bytes.extend_from_slice(&be_idb(&[]));
+    for _ in 0..2000 {
+        bytes.extend_from_slice(&block(0x4000_0bad, &[0; 4], true));
+    }
+    let token = CancelToken::new();
+    token.cancel();
+    let mut reader = PcapNgReader::new(Cursor::new(bytes.clone()));
+    reader.set_cancel(token.clone());
+    assert_eq!(
+        reader.next_frame().unwrap_err().kind,
+        ReadErrorKind::Cancelled
+    );
+    let mut reader = PcapNgReader::new(Cursor::new(bytes));
+    assert_eq!(
+        build_index(&mut reader, IndexConfig::default(), 0, &token).unwrap_err(),
+        IndexError::Cancelled
+    );
+}
+
+#[test]
+fn unordered_file_seek_scans_from_start() {
+    let order_ms = [100_u64, 200, 300, 50, 60, 70, 400];
+    let mut bytes = be_shb();
+    bytes.extend_from_slice(&be_idb(&[]));
+    for ms in order_ms {
+        bytes.extend_from_slice(&epb(0, ms * 1000, &classic_packet(0x10, &[1])));
+    }
+    let len = bytes.len() as u64;
+    let config = IndexConfig {
+        stride: 1,
+        ..IndexConfig::default()
+    };
+    let mut reader = PcapNgReader::new(Cursor::new(bytes.clone()));
+    let index = build_index(&mut reader, config, len, &CancelToken::new()).unwrap();
+    assert!(!index.ordered);
+    let mut source = FileSource::new(PcapNgReader::new(Cursor::new(bytes)), index);
+    for (target_ms, want_ms) in [(250, 300), (60, 100), (401, 0), (0, 100), (350, 400)] {
+        source.seek_to_time(target_ms * 1_000_000).unwrap();
+        let got = source
+            .next_frame()
+            .unwrap()
+            .map(|f| f.timeline_ns / 1_000_000);
+        assert_eq!(got.unwrap_or(0), want_ms, "target {target_ms}");
+    }
+}
+
+#[test]
+fn oversized_or_irregular_marker_is_invalid() {
+    let temp = TempDir::new();
+    let directory = record_segments(&temp.0, 20);
+    let marker = directory.join("recording.complete");
+    assert!(SegmentSet::open(&directory).unwrap().is_complete());
+    fs::write(&marker, vec![b'a'; 1 << 20]).unwrap();
+    let set = SegmentSet::open(&directory).unwrap();
+    assert!(set.issues().contains(&SegmentIssue::InvalidMarker));
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    let set = SegmentSet::open(&directory).unwrap();
+    assert!(set.issues().contains(&SegmentIssue::InvalidMarker));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_and_non_utf8_entries_are_reported() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let temp = TempDir::new();
+    let directory = record_segments(&temp.0, 20);
+    let set = SegmentSet::open(&directory).unwrap();
+    let target = set.segments()[0].path.clone();
+    let link = format!("segment-{:020}.pcapng", 99);
+    std::os::unix::fs::symlink(&target, directory.join(&link)).unwrap();
+    fs::write(
+        directory.join(OsStr::from_bytes(b"segment-\xff\xfe.pcapng")),
+        b"",
+    )
+    .unwrap();
+    let set = SegmentSet::open(&directory).unwrap();
+    let names: Vec<_> = set
+        .issues()
+        .iter()
+        .filter_map(|issue| match issue {
+            SegmentIssue::UnsupportedEntry { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&link));
+    assert!(!set.is_complete());
+}
+
+fn write_be_segments(directory: &Path, groups: &[&[u64]]) {
+    for (i, group) in groups.iter().enumerate() {
+        let mut bytes = big_endian_header();
+        for ms in *group {
+            bytes.extend_from_slice(&epb(0, ms * 1000, &classic_packet(0x10, &[1])));
+        }
+        fs::write(
+            directory.join(format!("segment-{:020}.pcapng", i + 1)),
+            bytes,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn fallback_sequence_is_set_global_and_stable_across_seek() {
+    let temp = TempDir::new();
+    write_be_segments(&temp.0, &[&[1, 2, 3], &[4, 5], &[6, 7, 8]]);
+    let set = SegmentSet::open(&temp.0).unwrap();
+    let config = IndexConfig {
+        stride: 2,
+        ..IndexConfig::default()
+    };
+    let index = set
+        .build_index(config, ReaderLimits::default(), &CancelToken::new())
+        .unwrap();
+    let mut reader = SegmentReader::new(&set, index, ReaderLimits::default()).unwrap();
+    let mut all = Vec::new();
+    while let Some(f) = reader.next_frame().unwrap() {
+        all.push((f.timeline_ns / 1_000_000, f.observed.id.sequence));
+    }
+    assert_eq!(
+        all.iter().map(|f| f.1).collect::<Vec<_>>(),
+        (0..8).collect::<Vec<_>>()
+    );
+    for (target, want) in [(5_u64, (5, 4)), (7, (7, 6)), (3, (3, 2)), (4, (4, 3))] {
+        reader.seek_to_time(target * 1_000_000).unwrap();
+        let f = reader.next_frame().unwrap().unwrap();
+        assert_eq!((f.timeline_ns / 1_000_000, f.observed.id.sequence), want);
+    }
+}
+
+#[test]
+fn fatal_error_mid_set_does_not_skip_to_next_segment() {
+    let temp = TempDir::new();
+    write_be_segments(&temp.0, &[&[1, 2, 3], &[4, 5, 6], &[7, 8, 9]]);
+    let set = SegmentSet::open(&temp.0).unwrap();
+    let index = set
+        .build_index(
+            IndexConfig::default(),
+            ReaderLimits::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    // Same-length corruption after indexing: break the trailing length of
+    // the second frame of segment 2.
+    let path = &set.segments()[1].path;
+    let mut bytes = fs::read(path).unwrap();
+    let header = big_endian_header().len();
+    let frame_len = epb(0, 0, &classic_packet(0x10, &[1])).len();
+    let end = header + 2 * frame_len;
+    bytes[end - 1] ^= 0x40;
+    fs::write(path, bytes).unwrap();
+    let mut reader = SegmentReader::new(&set, index, ReaderLimits::default()).unwrap();
+    let mut got = Vec::new();
+    let error = loop {
+        match reader.next_frame() {
+            Ok(Some(f)) => got.push(f.timeline_ns / 1_000_000),
+            Ok(None) => panic!("error expected"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error.kind, ReadErrorKind::LengthMismatch { .. }));
+    assert_eq!(got, vec![1, 2, 3, 4]);
+    assert!(reader.next_frame().unwrap().is_none());
+    assert!(reader.next_frame().unwrap().is_none());
+    assert_eq!(reader.current_segment(), None);
+}

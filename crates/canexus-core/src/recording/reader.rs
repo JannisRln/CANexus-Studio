@@ -226,6 +226,7 @@ pub struct PcapNgReader<R> {
     interfaces: Vec<InterfaceInfo>,
     body: Vec<u8>,
     ordinal: u64,
+    cancel: Option<CancelToken>,
     failed: bool,
     stats: ReaderStats,
     table_version: u64,
@@ -266,10 +267,24 @@ impl<R: Read> PcapNgReader<R> {
             interfaces: Vec::new(),
             body: Vec::new(),
             ordinal: 0,
+            cancel: None,
             failed: false,
             stats: ReaderStats::default(),
             table_version: 0,
         }
+    }
+
+    /// Installs a token checked before every block, so skipping a long run
+    /// of unknown blocks is also cancellable. Cancellation is a fatal
+    /// [`ReadErrorKind::Cancelled`].
+    pub fn set_cancel(&mut self, token: CancelToken) {
+        self.cancel = Some(token);
+    }
+
+    /// Sets the ordinal assigned to the next frame (used as the fallback
+    /// event sequence for files without CANexus comments).
+    pub fn set_ordinal(&mut self, ordinal: u64) {
+        self.ordinal = ordinal;
     }
 
     /// Current byte offset of the next block.
@@ -491,6 +506,10 @@ impl<R: Read> PcapNgReader<R> {
             if self.failed {
                 return Ok(None);
             }
+            if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                let offset = self.offset;
+                return Err(self.fail(offset, ReadErrorKind::Cancelled));
+            }
             let Some((kind, start)) = self.read_block()? else {
                 return Ok(None);
             };
@@ -613,8 +632,14 @@ impl<R: Read> PcapNgReader<R> {
 
 impl<R: Read + Seek> PcapNgReader<R> {
     /// Repositions at a block boundary previously reported as a frame offset,
-    /// restoring the interface table that was valid there.
-    pub fn restore(&mut self, snapshot: &TableSnapshot, offset: u64) -> Result<(), ReadError> {
+    /// restoring the interface table that was valid there and the frame
+    /// ordinal (an [`IndexEntry::ordinal`], plus any caller base).
+    pub fn restore(
+        &mut self,
+        snapshot: &TableSnapshot,
+        offset: u64,
+        ordinal: u64,
+    ) -> Result<(), ReadError> {
         self.inner
             .seek(SeekFrom::Start(offset))
             .map_err(|e| ReadError {
@@ -622,6 +647,7 @@ impl<R: Read + Seek> PcapNgReader<R> {
                 kind: ReadErrorKind::Io(e.kind()),
             })?;
         self.offset = offset;
+        self.ordinal = ordinal;
         self.little_endian = snapshot.little_endian;
         self.interfaces = snapshot.interfaces.to_vec();
         self.table_version += 1;
@@ -790,7 +816,10 @@ pub struct IndexConfig {
     pub stride: u64,
     /// Maximum retained entries per file (at least 2).
     pub max_entries: usize,
-    /// Maximum distinct interface-table snapshots per file.
+    /// Maximum distinct interface-table snapshots per file (default 16).
+    /// A snapshot is taken when an indexed frame follows a section or
+    /// interface block; a file exceeding the limit fails with
+    /// [`IndexError::TooManyTables`] instead of using unbounded memory.
     pub max_tables: usize,
 }
 
@@ -888,10 +917,11 @@ pub fn build_index<R: Read>(
         file_len,
         stride: config.stride,
     };
+    reader.set_cancel(cancel.clone());
     let mut table_version = None;
     let mut last = 0_u64;
     loop {
-        if index.frames.is_multiple_of(256) && cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(IndexError::Cancelled);
         }
         let frame = match reader.next_frame() {
@@ -900,6 +930,9 @@ pub fn build_index<R: Read>(
             Err(error) if error.is_truncated() => {
                 index.truncated = true;
                 break;
+            }
+            Err(error) if error.kind == ReadErrorKind::Cancelled => {
+                return Err(IndexError::Cancelled);
             }
             Err(error) if !error.is_fatal() => {
                 index.invalid_packets += 1;
@@ -964,6 +997,11 @@ impl<R: Read + Seek> FileSource<R> {
         }
     }
 
+    /// Installs a token that cancels seeks and reads.
+    pub fn set_cancel(&mut self, token: CancelToken) {
+        self.reader.set_cancel(token);
+    }
+
     /// The index in use.
     #[must_use]
     pub const fn index(&self) -> &FileIndex {
@@ -987,7 +1025,13 @@ impl<R: Read + Seek> FrameSource for FileSource<R> {
 
     fn seek_to_time(&mut self, timeline_ns: u64) -> Result<(), ReadError> {
         self.stash = None;
-        let Some(entry) = self.index.locate(timeline_ns).copied() else {
+        // Unordered timelines cannot be bisected: scan from the first frame.
+        let entry = if self.index.ordered {
+            self.index.locate(timeline_ns)
+        } else {
+            self.index.entries.first()
+        };
+        let Some(entry) = entry.copied() else {
             // Empty index: nothing to position.
             return Ok(());
         };
@@ -1000,7 +1044,7 @@ impl<R: Read + Seek> FrameSource for FileSource<R> {
                 kind: ReadErrorKind::InvalidSeek,
             })?
             .clone();
-        self.reader.restore(&table, entry.offset)?;
+        self.reader.restore(&table, entry.offset, entry.ordinal)?;
         loop {
             match self.reader.next_frame() {
                 Ok(Some(frame)) if frame.timeline_ns < timeline_ns => {}

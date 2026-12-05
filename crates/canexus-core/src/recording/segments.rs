@@ -24,6 +24,10 @@ use super::{
 };
 
 const MARKER_NAME: &str = "recording.complete";
+const MAX_MARKER_BYTES: u64 = 4096;
+const MAX_REPORTED_ENTRIES: usize = 64;
+/// Largest total number of index entries across a set.
+pub const MAX_SET_INDEX_ENTRIES: usize = 1 << 20;
 const MARKER_VERSION: &str = "canexus-recording-v1";
 /// Largest number of segment files accepted from one directory.
 pub const MAX_SEGMENTS: usize = 100_000;
@@ -70,6 +74,12 @@ pub enum SegmentIssue {
         /// Frames present in the indexed segments.
         found: u64,
     },
+    /// A directory entry named like a segment or marker was ignored because
+    /// it is a symlink, not a regular file, or not valid UTF-8 (lossy name).
+    UnsupportedEntry {
+        /// Entry name (lossy for non-UTF-8).
+        name: String,
+    },
     /// A segment ends in a truncated block.
     TruncatedSegment {
         /// Segment number.
@@ -95,6 +105,8 @@ pub enum SetError {
     Index(IndexError),
     /// Cancelled.
     Cancelled,
+    /// The set-level index would exceed [`MAX_SET_INDEX_ENTRIES`].
+    IndexTooLarge,
     /// The index does not describe the current segment files; rebuild it.
     StaleIndex,
 }
@@ -140,6 +152,20 @@ fn parse_segment_name(name: &str) -> Option<(u64, bool)> {
     (number != 0).then_some((number, pending))
 }
 
+/// Reads at most [`MAX_MARKER_BYTES`]; larger or non-UTF-8 content is invalid.
+fn read_marker(path: &Path) -> Result<String, io::ErrorKind> {
+    use io::Read;
+    let file = File::open(path).map_err(|e| e.kind())?;
+    let mut text = Vec::new();
+    file.take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| e.kind())?;
+    if text.len() as u64 > MAX_MARKER_BYTES {
+        return Err(io::ErrorKind::InvalidData);
+    }
+    String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData)
+}
+
 fn parse_marker(text: &str) -> Option<Marker> {
     let mut lines = text.lines();
     if lines.next()? != MARKER_VERSION {
@@ -174,19 +200,32 @@ impl SegmentSet {
         let mut sealed = Vec::new();
         let mut pending = Vec::new();
         let mut marker_text = None;
+        let mut skipped = Vec::new();
         for entry in fs::read_dir(directory).map_err(io_err)? {
             let entry = entry.map_err(io_err)?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                let lossy = os_name.to_string_lossy();
+                if lossy.starts_with("segment-") || lossy.starts_with(MARKER_NAME) {
+                    skipped.push(lossy.into_owned());
+                }
+                continue;
+            };
+            // `DirEntry::metadata` does not follow symlinks.
+            let metadata = entry.metadata().map_err(io_err)?;
             if name == MARKER_NAME {
-                marker_text = Some(fs::read_to_string(entry.path()).map_err(io_err));
+                marker_text = Some(if metadata.is_file() {
+                    read_marker(&entry.path())
+                } else {
+                    Err(io::ErrorKind::InvalidInput)
+                });
                 continue;
             }
             let Some((number, is_pending)) = parse_segment_name(name) else {
                 continue;
             };
-            let metadata = entry.metadata().map_err(io_err)?;
             if !metadata.is_file() {
+                skipped.push(name.to_owned());
                 continue;
             }
             let file = SegmentFile {
@@ -224,6 +263,9 @@ impl SegmentSet {
                 parsed
             }
         };
+        for name in skipped.into_iter().take(MAX_REPORTED_ENTRIES) {
+            issues.push(SegmentIssue::UnsupportedEntry { name });
+        }
         let mut expected = 1_u64;
         for file in &sealed {
             if file.number > expected {
@@ -328,6 +370,7 @@ impl SegmentSet {
         let mut files = Vec::with_capacity(self.sealed.len());
         let (mut frames, mut bounds) = (0_u64, None::<(u64, u64)>);
         let mut truncated = Vec::new();
+        let (mut ordered, mut entries_total, mut previous_last) = (true, 0_usize, 0_u64);
         for segment in &self.sealed {
             let file = File::open(&segment.path).map_err(|e| SetError::Io(e.kind()))?;
             let len = file.metadata().map_err(|e| SetError::Io(e.kind()))?.len();
@@ -343,6 +386,17 @@ impl SegmentSet {
             if index.truncated {
                 truncated.push(segment.number);
             }
+            entries_total = entries_total
+                .saturating_add(index.entries.len())
+                .saturating_add(index.tables.len());
+            if entries_total > MAX_SET_INDEX_ENTRIES {
+                return Err(SetError::IndexTooLarge);
+            }
+            ordered &= index.ordered;
+            if let Some((first, last)) = index.bounds {
+                ordered &= first >= previous_last;
+                previous_last = last;
+            }
             frames += index.frames;
             bounds = match (bounds, index.bounds) {
                 (None, b) | (b, None) => b,
@@ -355,6 +409,7 @@ impl SegmentSet {
             frames,
             bounds,
             truncated,
+            ordered,
         })
     }
 }
@@ -370,6 +425,9 @@ pub struct SetIndex {
     pub bounds: Option<(u64, u64)>,
     /// Numbers of segments that ended in a truncated block.
     pub truncated: Vec<u64>,
+    /// True when every segment is ordered and segments do not overlap in
+    /// time; otherwise seeks scan from the start.
+    pub ordered: bool,
 }
 
 /// Reads a segment series as one continuous, seekable frame stream.
@@ -381,6 +439,9 @@ pub struct SegmentReader {
     next_segment: usize,
     stash: Option<RecordedFrame>,
     truncated_segments: Vec<u64>,
+    bases: Vec<u64>,
+    cancel: Option<CancelToken>,
+    failed: bool,
 }
 
 impl SegmentReader {
@@ -390,7 +451,16 @@ impl SegmentReader {
         if set.is_stale(&index) {
             return Err(SetError::StaleIndex);
         }
+        let mut bases = Vec::with_capacity(index.files.len());
+        let mut total = 0_u64;
+        for file in &index.files {
+            bases.push(total);
+            total = total.saturating_add(file.frames);
+        }
         Ok(Self {
+            bases,
+            cancel: None,
+            failed: false,
             segments: set.sealed.clone(),
             index,
             limits,
@@ -399,6 +469,11 @@ impl SegmentReader {
             stash: None,
             truncated_segments: Vec::new(),
         })
+    }
+
+    /// Installs a token that cancels reads and seeks.
+    pub fn set_cancel(&mut self, token: CancelToken) {
+        self.cancel = Some(token);
     }
 
     /// Segments found truncated while reading (also in the index).
@@ -424,10 +499,30 @@ impl SegmentReader {
             offset: 0,
             kind: ReadErrorKind::Io(e.kind()),
         })?;
-        Ok(PcapNgReader::with_limits(BufReader::new(file), self.limits))
+        let mut reader = PcapNgReader::with_limits(BufReader::new(file), self.limits);
+        // Set-global ordinal: fallback sequences continue across segments.
+        reader.set_ordinal(self.bases[position]);
+        if let Some(token) = &self.cancel {
+            reader.set_cancel(token.clone());
+        }
+        Ok(reader)
     }
 
     fn advance(&mut self) -> Result<Option<RecordedFrame>, ReadError> {
+        if self.failed {
+            return Ok(None);
+        }
+        let result = self.advance_inner();
+        if matches!(&result, Err(error) if error.is_fatal() && !error.is_truncated()) {
+            // A fatal error ends the series; never continue with the next
+            // segment and silently skip data.
+            self.failed = true;
+            self.current = None;
+        }
+        result
+    }
+
+    fn advance_inner(&mut self) -> Result<Option<RecordedFrame>, ReadError> {
         loop {
             if self.current.is_none() {
                 if self.next_segment >= self.segments.len() {
@@ -469,34 +564,45 @@ impl FrameSource for SegmentReader {
     fn seek_to_time(&mut self, timeline_ns: u64) -> Result<(), ReadError> {
         self.stash = None;
         self.current = None;
+        self.failed = false;
         self.truncated_segments.clear();
         // Last segment starting strictly before the target (or the first).
         let after = self
             .index
             .files
             .partition_point(|file| file.bounds.is_none_or(|(first, _)| first < timeline_ns));
-        let start = after.saturating_sub(1);
+        let start = if self.index.ordered {
+            after.saturating_sub(1)
+        } else {
+            0
+        };
         // Skip leading empty segments for an in-segment entry lookup.
         let Some(file) = self.index.files.get(start) else {
             self.next_segment = self.segments.len();
             return Ok(());
         };
-        let Some(entry) = file.locate(timeline_ns).copied() else {
-            self.next_segment = start;
-            return Ok(());
+        let entry = if self.index.ordered {
+            file.locate(timeline_ns)
+        } else {
+            file.entries.first()
         };
-        let table = file
-            .tables
-            .get(entry.table as usize)
-            .cloned()
-            .ok_or(ReadError {
-                offset: entry.offset,
-                kind: ReadErrorKind::InvalidSeek,
-            })?;
-        let mut reader = self.open_segment(start)?;
-        reader.restore(&table, entry.offset)?;
-        self.current = Some((start, reader));
-        self.next_segment = start + 1;
+        if let Some(entry) = entry.copied() {
+            let table = file
+                .tables
+                .get(entry.table as usize)
+                .cloned()
+                .ok_or(ReadError {
+                    offset: entry.offset,
+                    kind: ReadErrorKind::InvalidSeek,
+                })?;
+            let mut reader = self.open_segment(start)?;
+            reader.restore(&table, entry.offset, self.bases[start] + entry.ordinal)?;
+            self.current = Some((start, reader));
+            self.next_segment = start + 1;
+        } else {
+            // Entry-less (empty) segment: scan from the next segment on.
+            self.next_segment = start;
+        }
         loop {
             match self.advance() {
                 Ok(Some(frame)) if frame.timeline_ns < timeline_ns => {}
