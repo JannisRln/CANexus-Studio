@@ -34,7 +34,7 @@ See [Multi-network Extensibility](09-network-extensibility.md) for future Ethern
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-XCP-001 | P1 | Proposed | XCP on CAN with an independent transport abstraction. |
-| REQ-XCP-002 | P1 | Proposed | Load referenced ELF/DWARF and optional versionable symbol/semantic metadata to expose measurement and calibration objects; Support optional A2L import for interoperability; no A2L file is required for the ELF workflow (ADR-007). |
+| REQ-XCP-002 | P1 | Proposed | Load referenced ELF/DWARF and optional versionable symbol/semantic metadata to expose measurement and calibration objects; support optional A2L import for interoperability; no A2L file is required for the ELF workflow (ADR-007). |
 | REQ-XCP-003 | P1 | Proposed | DAQ measurement and synchronized visualization with other CAN signals. |
 | REQ-XCP-004 | P1 | Proposed | Calibration read/write workflows with visible state, validation and operator safeguards. |
 | REQ-XCP-005 | P2 | Proposed | XCP on Ethernet via an additional transport plugin. |
