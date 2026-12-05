@@ -33,3 +33,6 @@ session; answers once with NRC 0x78); DTCs 0x012345, 0x030000, 0xC10028.
 
 Virtual ECU only; no real adapter, no security access, no flashing. The panel is not yet
 exercised by a screenshot or UI-level test.
+
+Compatibility: layouts saved with the Diagnostics panel fall back to the default layout in older
+binaries (the layout version stays 1).

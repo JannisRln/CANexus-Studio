@@ -143,7 +143,10 @@ impl DiagnosticsPanel {
             match result {
                 Ok(number) => {
                     self.selected = Some(number);
-                    self.error = None;
+                    self.error = match self.controller.history().back().map(|e| &e.outcome) {
+                        Some(Outcome::Blocked(message)) => Some(message.clone()),
+                        _ => None,
+                    };
                 }
                 Err(error) => self.error = Some(error.to_string()),
             }
@@ -188,13 +191,17 @@ impl DiagnosticsPanel {
             Service::ReadDid => {
                 ui.horizontal(|ui| {
                     ui.label("DID (hex)");
-                    ui.text_edit_singleline(&mut self.form.did);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.did).char_limit(DID_TEXT_LIMIT),
+                    );
                 });
             }
             Service::WriteDid => {
                 ui.horizontal(|ui| {
                     ui.label("DID (hex)");
-                    ui.text_edit_singleline(&mut self.form.did);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.did).char_limit(DID_TEXT_LIMIT),
+                    );
                     ui.label("Data (hex)");
                     ui.text_edit_singleline(&mut self.form.data);
                 });
@@ -268,6 +275,10 @@ impl DiagnosticsPanel {
             .selected
             .and_then(|n| self.controller.history().iter().find(|e| e.number == n))
         else {
+            if self.selected.is_some() {
+                ui.separator();
+                ui.label("The selected entry is no longer in the history.");
+            }
             return;
         };
         ui.separator();

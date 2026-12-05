@@ -30,6 +30,10 @@ pub const HISTORY_LIMIT: usize = 256;
 pub const FRAMES_PER_ENTRY_LIMIT: usize = 256;
 /// Maximum raw/hex input length in bytes.
 pub const INPUT_BYTES_LIMIT: usize = 4095;
+/// Maximum DIDs in one form request (fits the 4095-byte message limit).
+pub const MAX_FORM_DIDS: usize = 2047;
+/// Maximum characters accepted by the DID text field.
+pub const DID_TEXT_LIMIT: usize = 12_000;
 /// Upper bound of ISO-TP loop iterations for one message transfer.
 const TRANSFER_STEP_LIMIT: usize = 10_000;
 /// Virtual bus time consumed by each CAN frame.
@@ -383,7 +387,7 @@ fn describe_error(error: &UdsError) -> String {
 fn blocked_message(request: &Request) -> String {
     match request {
         Request::Raw { sid, .. } => format!(
-            "Blocked: unmodelled raw service 0x{sid:02X} needs \"Allow raw services\". Nothing was sent."
+            "Blocked: unmodelled raw service 0x{sid:02X} needs \"Allow unmodelled raw services\". Nothing was sent."
         ),
         other => format!(
             "Blocked: {} (SID 0x{:02X}) is state-changing. Enable \"Allow state-changing requests\" to send it. Nothing was sent.",
@@ -501,6 +505,9 @@ impl FormState {
                 let mut dids = Vec::new();
                 for token in self.did.split(|c: char| c.is_whitespace() || c == ',') {
                     if !token.is_empty() {
+                        if dids.len() >= MAX_FORM_DIDS {
+                            return input_error(format!("at most {MAX_FORM_DIDS} DIDs"));
+                        }
                         dids.push(parse_hex_number(token, 4, "DID")? as u16);
                     }
                 }
@@ -1059,6 +1066,47 @@ mod tests {
         diag.set_allow_raw(true);
         diag.submit_raw("85 01").unwrap();
         assert!(!matches!(diag.history()[1].outcome, Outcome::Blocked(_)));
+    }
+
+    #[test]
+    fn request_from_bytes_maps_known_layouts_and_falls_back_to_raw() {
+        assert_eq!(
+            request_from_bytes(&[0x10, 0x83]).unwrap(),
+            Request::SessionControl {
+                session: SessionType::Extended,
+                suppress_positive_response: true
+            }
+        );
+        assert_eq!(
+            request_from_bytes(&[0x11, 0x81]).unwrap(),
+            Request::EcuReset {
+                reset: ResetType::Hard,
+                suppress_positive_response: true
+            }
+        );
+        assert_eq!(
+            request_from_bytes(&[0x3e, 0x80]).unwrap(),
+            Request::TesterPresent {
+                suppress_positive_response: true
+            }
+        );
+        assert!(matches!(
+            request_from_bytes(&[0x22, 0xf1, 0x90, 0xf1]).unwrap(),
+            Request::Raw { sid: 0x22, .. }
+        ));
+        assert!(matches!(
+            request_from_bytes(&[0x2e, 0x01, 0x00]).unwrap(),
+            Request::Raw { sid: 0x2e, .. }
+        ));
+    }
+
+    #[test]
+    fn too_many_form_dids_are_rejected() {
+        let form = FormState {
+            did: "F190 ".repeat(MAX_FORM_DIDS + 1),
+            ..FormState::default()
+        };
+        assert!(form.build().is_err());
     }
 
     #[test]
