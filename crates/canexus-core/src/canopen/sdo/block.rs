@@ -739,3 +739,6 @@ impl Receiver {
         self.retries
     }
 }
+
+/// Authorized, confirmation-driven block upload and download client.
+pub mod client;

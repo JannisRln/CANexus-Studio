@@ -52,7 +52,7 @@ pub struct Authorization {
 }
 
 impl Authorization {
-    fn allows(self, endpoint: Endpoint, direction: Direction) -> bool {
+    pub(super) fn allows(self, endpoint: Endpoint, direction: Direction) -> bool {
         self.endpoint == endpoint
             && matches!(
                 self.state,
@@ -90,7 +90,7 @@ pub enum Request<'a> {
 }
 
 impl Request<'_> {
-    fn direction(self) -> Direction {
+    pub(super) fn direction(self) -> Direction {
         match self {
             Self::Upload => Direction::Upload,
             Self::Download(_) => Direction::Download,
