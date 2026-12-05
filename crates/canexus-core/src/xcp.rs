@@ -310,8 +310,8 @@ impl Session {
             return Err(Error::NoIdentityTransfer);
         }
         let width = info.granularity.bytes();
-        let elements = (self.identity_remaining / width)
-            .min((usize::from(info.max_cto) - width) / width);
+        let elements =
+            (self.identity_remaining / width).min((usize::from(info.max_cto) - width) / width);
         let bytes = elements * width;
         Ok(self.start(
             Pending::IdentityUpload { bytes },
