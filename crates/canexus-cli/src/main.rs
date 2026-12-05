@@ -9,7 +9,11 @@ use canexus_core::{
         DbcCatalog, DbcChannel, DbcSourceId,
     },
     event::{ChannelId, EventDirection, Observed},
-    ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig, SharedBatch},
+    recording::{
+        pcapng::{PcapNgClock, PcapNgInterface, PcapNgWriter},
+        Recorder, RecordingPhase,
+    },
     session::{CaptureSession, FlushClock, SessionConfig},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -21,7 +25,9 @@ const SOURCE: SourceId = SourceId::new(1);
 const DBC_SOURCE: DbcSourceId = DbcSourceId::new(1);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli --help           Show this help\n";
+type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
+type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
@@ -59,6 +65,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
                 .map_err(|_| format!("invalid channel `{channel}`\n\n{HELP}"))?;
             virtual_signals(path, ChannelId::new(channel))
         }
+        [command, path] if command == "virtual-record" => virtual_record(path),
+        [command, ..] if command == "virtual-record" => Err(format!(
+            "virtual-record requires a PCAPNG output path\n\n{HELP}"
+        )),
         [command, ..] if command == "virtual-signals" => Err(format!(
             "virtual-signals requires a DBC file and channel\n\n{HELP}"
         )),
@@ -134,13 +144,28 @@ fn virtual_trace(filter: TraceFilter) -> Result<(), String> {
     print_virtual_trace(&history, &status, filter)
 }
 
-fn capture_virtual() -> Result<
-    (
-        TraceHistory<CanFrame>,
-        std::sync::Arc<canexus_core::session::SessionStatus>,
-    ),
-    String,
-> {
+fn capture_virtual() -> Result<CaptureResult, String> {
+    let (batch, status) = capture_virtual_batch()?;
+    let fixtures = fixtures::mixed_classic_fd();
+    let mut history = TraceHistory::new(
+        SOURCE,
+        HistoryLimits::new(
+            size_of::<canexus_core::event::Observed<CanFrame>>() * fixtures.len(),
+            1,
+            fixtures.len(),
+        )
+        .map_err(|error| format!("Invalid Trace limits: {error:?}"))?,
+    );
+    history
+        .append(batch)
+        .map_err(|error| format!("Cannot retain capture batch: {error:?}"))?;
+    if history.stats().retained_events != fixtures.len() {
+        return Err("Capture, delivery, and retained Trace counts do not match".into());
+    }
+    Ok((history, status))
+}
+
+fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), String> {
     let fixtures = fixtures::mixed_classic_fd();
     let ingest = IngestConfig::new(fixtures.len(), 2, 1)
         .map_err(|error| format!("Invalid capture limits: {error:?}"))?;
@@ -195,19 +220,6 @@ fn capture_virtual() -> Result<
     let delivery = receiver
         .recv_timeout(CAPTURE_TIMEOUT)
         .map_err(|error| format!("Capture delivery failed: {error}"))?;
-    let mut history = TraceHistory::new(
-        SOURCE,
-        HistoryLimits::new(
-            size_of::<canexus_core::event::Observed<CanFrame>>() * fixtures.len(),
-            1,
-            fixtures.len(),
-        )
-        .map_err(|error| format!("Invalid Trace limits: {error:?}"))?,
-    );
-    history
-        .append(delivery.batch)
-        .map_err(|error| format!("Cannot retain capture batch: {error:?}"))?;
-
     let status = session.stop();
     if status.incomplete_delivery {
         return Err("Capture ended with incomplete receiver delivery".into());
@@ -228,12 +240,62 @@ fn capture_virtual() -> Result<
         .ok_or_else(|| "Capture source status is unavailable".to_string())?;
     if source.ingest.accepted_events as usize != fixtures.len()
         || subscription.received_events as usize != fixtures.len()
-        || history.stats().retained_events != fixtures.len()
     {
-        return Err("Capture, delivery, and retained Trace counts do not match".into());
+        return Err("Capture and delivery counts do not match".into());
     }
 
-    Ok((history, status))
+    Ok((delivery.batch, status))
+}
+
+fn virtual_record(path: &str) -> Result<(), String> {
+    let (batch, _) = capture_virtual_batch()?;
+    let interfaces = recording_interfaces(&batch)?;
+    let writer = PcapNgWriter::create_new(std::path::Path::new(path), &interfaces)
+        .map_err(|error| format!("cannot create recording `{path}`: {error}"))?;
+    let mut recorder = Recorder::start(writer, 1, batch.len()).map_err(|error| {
+        format!("recording `{path}` incomplete: cannot start recorder: {error}")
+    })?;
+    let expected = batch.len() as u64;
+    recorder
+        .try_submit(batch)
+        .map_err(|error| format!("recording `{path}` incomplete during submission: {error:?}"))?;
+    let status = recorder.finish(CAPTURE_TIMEOUT);
+    if status.phase != RecordingPhase::Complete || status.written_events != expected {
+        return Err(format!(
+            "recording `{path}` incomplete: phase={:?}, written={} of {expected}",
+            status.phase, status.written_events
+        ));
+    }
+    println!("complete\tpath={path}\twritten={}", status.written_events);
+    Ok(())
+}
+
+fn recording_interfaces(batch: &SharedBatch<CanFrame>) -> Result<Vec<PcapNgInterface>, String> {
+    let first = batch
+        .events()
+        .first()
+        .ok_or("virtual capture batch is empty")?;
+    let clock = PcapNgClock {
+        domain: first.timestamp.domain,
+        resolution: first.timestamp.resolution,
+        anchor_ticks: 0,
+        anchor_unix_ns: 0,
+    };
+    let mut channels = batch
+        .events()
+        .iter()
+        .map(|event| event.channel)
+        .collect::<Vec<_>>();
+    channels.sort_unstable_by_key(|channel| channel.get());
+    channels.dedup_by_key(|channel| channel.get());
+    Ok(channels
+        .into_iter()
+        .map(|channel| PcapNgInterface {
+            source: SOURCE,
+            channel,
+            clock,
+        })
+        .collect())
 }
 
 fn print_virtual_trace(
