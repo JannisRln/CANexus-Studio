@@ -5,7 +5,7 @@ Status: implementation in progress on `feat/canopen-passive-sdo-transfer`, follo
 ## Scope
 
 - CANopen CC default SDO connection (client 0x600 + node ID, server 0x580 + node ID), explicitly configured per source/channel/server/epoch.
-- Expedited uploads/downloads with all indicated lengths and unknown-size wire bytes; normal segmented uploads/downloads with both toggle directions, indicated/unknown length and final acknowledgement. Abort codes are preserved raw.
+- Expedited uploads/downloads with all indicated lengths and unknown-size wire bytes; normal segmented uploads/downloads with both toggle directions, indicated/unknown length and final acknowledgement. Abort codes are preserved raw, with descriptions for common standardized values; unknown values remain explicit. Short intermediate segments and empty final segments preserve the indicated meaningful byte count.
 - Fixed per-monitor payload ceiling, reserved at creation and reused; no allocation during observation. Caller determines total monitor count and memory budget. Payload remains available until a new request or invalidation.
 - Monotonic caller time and source sequence; inactivity timeout inclusive. Loss, unexpected protocol frames, unsupported block mode and timeout invalidate the correlation epoch. A new monitor requires a verified new connection/capture epoch; no guessing after loss, no stale acknowledgement success. The caller must supply loss notifications in order. The protocol has no transaction ID; even a matching observed response cannot prove that a write persisted or was authorized.
 - No active SDO requests, physical bus writes, Object Dictionary type inference, remapped COB-IDs, block transfers, CANopen FD, GUI or automatic capture subscription integration. Reserved command bits are checked; padding beyond valid payload is not interpreted.
@@ -22,4 +22,4 @@ Protocol references: [CiA SDO overview](https://www.can-cia.org/can-knowledge/sd
 
 ## Verification
 
-Nine integration tests authored. Exact-head locked Windows/Linux workspace formatting, Clippy, build and all-target tests required; local Cargo, Rustfmt and Git shell connectivity unavailable. Core-only PR follows CI.md; no desktop-visible integration is changed. Native workflow still required after integration on main. Requirement statuses remain unchanged.
+Eleven integration tests authored. Initial Linux Rustfmt reported formatting differences, corrected from the exact CI diagnostics. Exact-head locked Windows/Linux workspace formatting, Clippy, build and all-target tests required; local Cargo, Rustfmt and Git shell connectivity unavailable. Core-only PR follows CI.md; no desktop-visible integration is changed. Native workflow still required after integration on main. Requirement statuses remain unchanged.

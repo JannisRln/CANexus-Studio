@@ -169,13 +169,12 @@ pub fn decode(frame: &CanFrame) -> Result<Option<Frame>, DecodeError> {
         (_, 0x00..=0x1f) => {
             let last = command & 1 != 0;
             let unused = (command >> 1) & 7;
-            if !last && unused != 0 {
-                return Err(DecodeError::InvalidCommand(command));
-            }
             Message::Segment {
                 toggle: command & 0x10 != 0,
                 last,
-                bytes: [data[1], data[2], data[3], data[4], data[5], data[6], data[7]],
+                bytes: [
+                    data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ],
                 size: 7 - unused,
             }
         }
@@ -238,6 +237,47 @@ pub struct Completion {
     pub direction: Direction,
     /// Meaningful size; unknown only for expedited transfers without size.
     pub size: Option<usize>,
+}
+
+/// Human-readable descriptions of common standardized SDO abort codes.
+///
+/// Unknown and manufacturer-specific codes are deliberately not interpreted.
+#[must_use]
+pub const fn abort_description(code: u32) -> Option<&'static str> {
+    match code {
+        0x0503_0000 => Some("Toggle bit did not alternate"),
+        0x0504_0000 => Some("SDO protocol timeout"),
+        0x0504_0001 => Some("Invalid command specifier"),
+        0x0504_0002 => Some("Invalid block size"),
+        0x0504_0003 => Some("Invalid block sequence"),
+        0x0504_0004 => Some("Block CRC error"),
+        0x0504_0005 => Some("Out of memory"),
+        0x0601_0000 => Some("Unsupported access"),
+        0x0601_0001 => Some("Read of write-only object"),
+        0x0601_0002 => Some("Write of read-only object"),
+        0x0602_0000 => Some("Object does not exist"),
+        0x0604_0041 => Some("Object cannot be mapped to PDO"),
+        0x0604_0042 => Some("PDO mapping exceeds length"),
+        0x0604_0043 => Some("Parameter incompatibility"),
+        0x0604_0047 => Some("Internal device incompatibility"),
+        0x0606_0000 => Some("Hardware access error"),
+        0x0607_0010 => Some("Data type or length mismatch"),
+        0x0607_0012 => Some("Data length too high"),
+        0x0607_0013 => Some("Data length too low"),
+        0x0609_0011 => Some("Subindex does not exist"),
+        0x0609_0030 => Some("Invalid parameter value"),
+        0x0609_0031 => Some("Parameter value too high"),
+        0x0609_0032 => Some("Parameter value too low"),
+        0x0609_0036 => Some("Maximum less than minimum"),
+        0x060a_0023 => Some("SDO connection unavailable"),
+        0x0800_0000 => Some("General error"),
+        0x0800_0020 => Some("Data cannot be transferred or stored"),
+        0x0800_0021 => Some("Transfer prevented by local control"),
+        0x0800_0022 => Some("Transfer prevented by device state"),
+        0x0800_0023 => Some("Object Dictionary unavailable"),
+        0x0800_0024 => Some("No data available"),
+        _ => None,
+    }
 }
 
 /// A matching abort, distinct from a successful transfer.
@@ -540,7 +580,11 @@ impl Monitor {
                 }
                 Phase::DownloadData { toggle: false }
             }
-            (Phase::UploadRequest { toggle }, Side::Client, Message::UploadSegmentRequest(actual)) => {
+            (
+                Phase::UploadRequest { toggle },
+                Side::Client,
+                Message::UploadSegmentRequest(actual),
+            ) => {
                 Self::check_toggle(toggle, actual)?;
                 Phase::UploadData { toggle }
             }
