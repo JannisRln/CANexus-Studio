@@ -15,7 +15,7 @@ use std::{
 use crate::{
     can::{CanFormat, CanFrame, CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchBudget, BatchLoss, SharedBatch},
+    ingest::{BatchBudget, BatchLoss, BoundedIngest, IngestConfig, SharedBatch},
     SourceId,
 };
 
@@ -46,6 +46,28 @@ impl HistoryLimits {
             max_batches: NonZeroUsize::new(max_batches).ok_or(HistoryError::InvalidLimit)?,
             max_page_rows: NonZeroUsize::new(max_page_rows).ok_or(HistoryError::InvalidLimit)?,
         })
+    }
+
+    /// Derives retention slots and inline capacity from the charged size of a
+    /// configured ingest batch. Sparse batches consume the same slot budget
+    /// as full batches, so a small flush cannot bypass the backing-byte limit.
+    ///
+    /// The caller reserves capture staging/queue headroom separately and must
+    /// use a shared BatchBudget for actual backing allocations. History deque
+    /// metadata, heap payloads and pinned consumers need separate accounting.
+    pub fn from_ingest_budget<T>(
+        retention_bytes: usize,
+        config: IngestConfig,
+        max_page_rows: usize,
+    ) -> Result<Self, HistoryError> {
+        let batch_bytes =
+            BoundedIngest::<T>::batch_bytes(config).map_err(|_| HistoryError::BatchTooLarge)?;
+        let slots = retention_bytes / batch_bytes;
+        let event_bytes = slots
+            .checked_mul(config.batch_events())
+            .and_then(|events| events.checked_mul(size_of::<Observed<T>>()))
+            .ok_or(HistoryError::BatchTooLarge)?;
+        Self::new(event_bytes, slots, max_page_rows)
     }
 
     /// Maximum retained inline event bytes, excluding metadata and external owners.
@@ -604,6 +626,54 @@ impl<T> TraceHistory<T> {
             next: None,
             version: self.version,
         })
+    }
+
+    /// Returns at most one chronological page by source-local sequence.
+    ///
+    /// With no start, returns the latest retained rows. A start is inclusive;
+    /// gaps are skipped and a start below retention begins at the oldest
+    /// available observation. A start beyond the tail returns an empty page.
+    /// Binary search locates the first batch; only page-sized references are
+    /// allocated. This query does not scan or sort the whole retained history.
+    pub fn sequence_page(
+        &self,
+        start: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<&Observed<T>>, PageError> {
+        if limit == 0 || limit > self.limits.max_page_rows() {
+            return Err(PageError::PageLimitExceeded);
+        }
+        let capacity = limit.min(self.stats.retained_events);
+        if let Some(start) = start {
+            let first_batch = self.batches.partition_point(|batch| {
+                batch.events().last().expect("nonempty batch").id.sequence < start
+            });
+            let mut rows = Vec::with_capacity(capacity);
+            for (index, batch) in self.batches.iter().enumerate().skip(first_batch) {
+                let events = batch.events();
+                let first_event = if index == first_batch {
+                    events.partition_point(|event| event.id.sequence < start)
+                } else {
+                    0
+                };
+                rows.extend(events[first_event..].iter().take(limit - rows.len()));
+                if rows.len() == limit {
+                    break;
+                }
+            }
+            Ok(rows)
+        } else {
+            let mut rows = Vec::with_capacity(capacity);
+            rows.extend(
+                self.batches
+                    .iter()
+                    .rev()
+                    .flat_map(|batch| batch.events().iter().rev())
+                    .take(limit),
+            );
+            rows.reverse();
+            Ok(rows)
+        }
     }
 
     /// Counts matching retained events without materializing results.
