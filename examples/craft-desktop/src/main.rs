@@ -8,7 +8,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame},
     event::Observed,
 };
-use capture::{Capture, Snapshot, ROW_LIMIT};
+use capture::{Capture, CapturePressure, Snapshot, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -1540,6 +1540,9 @@ impl eframe::App for App {
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
             ));
+            if let Some(pressure) = snapshot.pressure {
+                capture_pressure_status(ui, pressure);
+            }
             if self.frozen.is_some() {
                 ui.label("View frozen");
             }
@@ -1607,6 +1610,17 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
+    ui.label(format!(
+        "Receiver queue peak {}/{} batches · shared batch backing peak {:.1} KiB, soft target {:.1} KiB, hard ceiling {:.1} KiB",
+        pressure.queue_peak_batches,
+        pressure.queue_capacity_batches,
+        pressure.shared_batch_peak_bytes as f64 / 1024.0,
+        pressure.shared_batch_target_bytes as f64 / 1024.0,
+        pressure.shared_batch_limit_bytes as f64 / 1024.0,
+    ));
 }
 
 fn panel_permissions(_: &Panel) -> Permissions {
