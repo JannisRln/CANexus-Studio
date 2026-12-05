@@ -268,6 +268,7 @@ enum PanelId {
     Trace,
     ComparisonTrace,
     Inspector,
+    Diagnostics,
 }
 
 impl From<Panel> for PanelId {
@@ -276,6 +277,7 @@ impl From<Panel> for PanelId {
             Panel::Trace => Self::Trace,
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
+            Panel::Diagnostics => Self::Diagnostics,
         }
     }
 }
@@ -286,6 +288,7 @@ impl From<PanelId> for Panel {
             PanelId::Trace => Self::Trace,
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
+            PanelId::Diagnostics => Self::Diagnostics,
         }
     }
 }
@@ -671,6 +674,29 @@ mod tests {
         assert!(saved.column_presets.is_empty());
         assert_eq!(saved.trace_preferences, None);
         assert_eq!(saved.comparison_preferences, None);
+    }
+
+    #[test]
+    fn layout_without_diagnostics_restores_and_diagnostics_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // A version 1 layout saved before the Diagnostics panel existed.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"tabs","panels":["trace","comparison_trace","inspector"],"active":"inspector"}}"#,
+        )
+        .unwrap();
+        let layout = loaded_layout(&path).unwrap().unwrap();
+        assert!(!layout.contains(&Panel::Diagnostics));
+        assert!(layout.contains(&Panel::Inspector));
+
+        let with_diagnostics = crate::default_layout();
+        assert!(with_diagnostics.contains(&Panel::Diagnostics));
+        save_layout(&path, &with_diagnostics).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"diagnostics\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(with_diagnostics));
     }
 
     #[test]
