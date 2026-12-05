@@ -34,7 +34,7 @@ See [Multi-network Extensibility](09-network-extensibility.md) for future Ethern
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-XCP-001 | P1 | Proposed | XCP on CAN with an independent transport abstraction. |
-| REQ-XCP-002 | P1 | Proposed | Parse referenced A2L files and expose measurement and calibration objects. |
+| REQ-XCP-002 | P1 | Proposed | Load referenced ELF/DWARF and optional versionable symbol/semantic metadata to expose measurement and calibration objects; A2L import is out of scope (superseded 2026-12-05, ADR-007). |
 | REQ-XCP-003 | P1 | Proposed | DAQ measurement and synchronized visualization with other CAN signals. |
 | REQ-XCP-004 | P1 | Proposed | Calibration read/write workflows with visible state, validation and operator safeguards. |
 | REQ-XCP-005 | P2 | Proposed | XCP on Ethernet via an additional transport plugin. |
@@ -51,7 +51,7 @@ See [Multi-network Extensibility](09-network-extensibility.md) for future Ethern
 
 ## Open decisions
 
-Precise supported UDS service list, addressing modes and diagnostic database formats; A2L coverage and calibration safety; CANopen devices/profiles and CANopen FD; write-access defaults for all active operations.
+Precise supported UDS service list, addressing modes and diagnostic database formats; ELF/DWARF coverage, metadata schema and calibration safety; CANopen devices/profiles and CANopen FD; write-access defaults for all active operations.
 
 ## v0.6 DBC requirements
 
@@ -69,7 +69,7 @@ Acceptance: load two DBCs defining CAN 0x123 differently; first wins as default 
 ## v0.7 protocol feature extensions
 
 - **UDS:** structured service browser with raw mode, long-term ODX/PDX/CDD/vendor descriptions, extensible flashing framework and stateful virtual UDS ECU.
-- **XCP:** automated calibration workflows; multiple A2Ls and ECU sessions with explicit identity/version compatibility results.
+- **XCP:** automated calibration workflows; multiple ELF artifacts and ECU sessions with explicit identity/version compatibility results.
 - **CANopen:** graphical node discovery and network-management workspace.
 
 These product features are Accepted; their details and milestone allocations are defined in [Diagnostics/Flashing/Simulation](13-diagnostics-flashing-simulation.md) and [XCP/CANopen](14-xcp-canopen.md). The existing base protocol requirements remain applicable. No unvalidated claim of complete support for arbitrary vendor file versions or ECU flashing recovery is made.
