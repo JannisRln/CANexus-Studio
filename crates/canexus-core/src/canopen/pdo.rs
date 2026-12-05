@@ -234,9 +234,10 @@ pub struct Decoded<'a> {
 impl Decoded<'_> {
     /// Iterates real values in mapping order, skipping dummy fields.
     pub fn samples(&self) -> impl Iterator<Item = Sample> + '_ {
-        self.fields.iter().enumerate().filter_map(|(index, field)| {
-            sample(self.payload, (index + 1) as u8, field)
-        })
+        self.fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| sample(self.payload, (index + 1) as u8, field))
     }
 }
 
@@ -318,7 +319,9 @@ impl Mapping {
             return Err(MappingError::TooManyEntries);
         }
         let mut fields = Vec::new();
-        fields.try_reserve_exact(words.len()).map_err(|_| MappingError::AllocationFailed)?;
+        fields
+            .try_reserve_exact(words.len())
+            .map_err(|_| MappingError::AllocationFailed)?;
         let mut bits = 0;
         for (index, word) in words.iter().enumerate() {
             let descriptor = Descriptor::from_word(*word);
@@ -438,7 +441,10 @@ impl Mapping {
         for (index, field) in self.fields().enumerate() {
             // Complete scalar integers and IEEE-754 values accept every bit
             // pattern. Only full-byte BOOLEAN has invalid encodings.
-            if field.entry.is_some_and(|entry| entry.data_type == DataType::Boolean) {
+            if field
+                .entry
+                .is_some_and(|entry| entry.data_type == DataType::Boolean)
+            {
                 let raw = extract(payload, field);
                 if raw > 1 {
                     return Err(DecodeError::Value {
@@ -462,7 +468,11 @@ impl Mapping {
     /// Dummy bits and unused high bits are zero-filled. This is pure payload
     /// encoding; actual PDO transmission requires the owning TX service.
     pub fn encode(&self, values: &[Value]) -> Result<Encoded, EncodeError> {
-        let expected = self.fields.iter().filter(|field| field.entry.is_some()).count();
+        let expected = self
+            .fields
+            .iter()
+            .filter(|field| field.entry.is_some())
+            .count();
         if values.len() != expected {
             return Err(EncodeError::Count {
                 expected,
@@ -479,10 +489,13 @@ impl Mapping {
                 expected,
                 actual: index,
             })?;
-            let encoded = entry.data_type.encode(value).map_err(|error| EncodeError::Value {
-                slot: (index + 1) as u8,
-                error,
-            })?;
+            let encoded = entry
+                .data_type
+                .encode(value)
+                .map_err(|error| EncodeError::Value {
+                    slot: (index + 1) as u8,
+                    error,
+                })?;
             let mut bytes = [0; 8];
             bytes[..encoded.bytes().len()].copy_from_slice(encoded.bytes());
             payload |= u64::from_le_bytes(bytes) << field.bit_offset;

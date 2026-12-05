@@ -933,9 +933,8 @@ impl Description {
             .transpose()?
             .unwrap_or(8);
         let granularity = if granularity == 0 { 1 } else { granularity };
-        let granularity = u8::try_from(granularity).map_err(|_| {
-            error(0, Problem::Mapping(MappingError::InvalidGranularity))
-        })?;
+        let granularity = u8::try_from(granularity)
+            .map_err(|_| error(0, Problem::Mapping(MappingError::InvalidGranularity)))?;
         Mapping::compile_with_granularity(
             route,
             revision,
@@ -943,12 +942,12 @@ impl Description {
             &words[..count as usize],
             granularity,
         )
-            .map(Some)
-            .map_err(|problem| {
-                error(
-                    self.object(count_address).map_or(0, |o| o.line),
-                    Problem::Mapping(problem),
-                )
-            })
+        .map(Some)
+        .map_err(|problem| {
+            error(
+                self.object(count_address).map_or(0, |o| o.line),
+                Problem::Mapping(problem),
+            )
+        })
     }
 }
