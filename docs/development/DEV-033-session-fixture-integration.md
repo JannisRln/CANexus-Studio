@@ -2,8 +2,8 @@
 
 Status: In Progress. Branch: `feat/DEV-033-session-fixture-integration`.
 Parents: #134 `4d1be35` and #124 `045fcca`, both workspace and native
-Windows/Linux CI successful. Integrate both parent PRs before this
-follow-up; do not duplicate or squash their changes separately.
+Windows/Linux CI successful. Both parent PRs are now integrated on main. The follow-up tree is refreshed
+against `7c5940d`, preserving all unrelated main changes.
 Scope: extract a shared borrowed fixture scheduler from #124 and route it
 through #134's generation-scoped Ethernet input, retaining the original
 checked-producer proof driver as a compatibility test harness.

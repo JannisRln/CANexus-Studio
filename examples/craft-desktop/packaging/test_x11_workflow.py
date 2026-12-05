@@ -129,7 +129,7 @@ def verify_workflow():
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
     click("Fixed", "toggle button")
-    find("One row per message · counts within retained history", "label")
+    find("One row per message · counts within current page", "label")
     poll(lambda nodes: True if {i for i, _, _ in fixed_rows(nodes)} == {"123", "1ABCDE", "456", "0"} else None,
          "unexpected fixed identity grouping")
     click("Freeze view")
@@ -604,7 +604,7 @@ def trace_entry_value(nodes, name):
 
 
 def trace_panel_is_fixed(nodes, panel):
-    fixed_label = "One row per message · counts within retained history"
+    fixed_label = "One row per message · counts within current page"
     for role, name, node in nodes:
         if role != "label" or name != fixed_label:
             continue
