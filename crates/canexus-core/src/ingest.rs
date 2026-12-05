@@ -19,7 +19,9 @@ use crate::{event::Observed, SourceId};
 mod budget;
 mod payload;
 
-pub use budget::BatchBudget;
+pub use budget::{
+    BatchBudget, MemoryProfile, MemoryReservation, PoolUsage, ResourceManager, ResourceUsage,
+};
 use budget::BatchLease;
 pub use payload::{BudgetedBytes, BudgetedPayloadIngest, PayloadAdmissionError, PayloadError};
 
