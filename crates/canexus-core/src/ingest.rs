@@ -19,8 +19,10 @@ use crate::{event::Observed, SourceId};
 mod budget;
 mod payload;
 
-pub use budget::BatchBudget;
 use budget::BatchLease;
+pub use budget::{
+    BatchBudget, MemoryProfile, MemoryReservation, PoolUsage, ResourceManager, ResourceUsage,
+};
 pub use payload::{BudgetedBytes, BudgetedPayloadIngest, PayloadAdmissionError, PayloadError};
 
 /// Limits for a capture producer and its consumers.
