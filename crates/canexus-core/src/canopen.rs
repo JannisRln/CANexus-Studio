@@ -412,5 +412,7 @@ impl NetworkMonitor {
 
 /// Immutable scalar Object Dictionary metadata and wire values.
 pub mod dictionary;
+/// Read-only CANopen EDS/DCF resource import.
+pub mod eds;
 /// Compiled passive PDO mapping.
 pub mod pdo;

@@ -7,7 +7,7 @@ use canexus_core::{
             Access, Address, DataType, Dictionary, DictionaryError, Entry, PdoAccess, Value,
             ValueError, Width,
         },
-        pdo::{DecodeError, Descriptor, Kind, Mapping, MappingError, Number, Route},
+        pdo::{DecodeError, Descriptor, EncodeError, Kind, Mapping, MappingError, Number, Route},
         NodeId,
     },
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -609,5 +609,139 @@ fn full_width_pdo_retains_every_bit() {
     assert_eq!(
         decoded.samples().next().unwrap().value,
         Value::Unsigned(u64::MAX)
+    );
+}
+
+#[test]
+fn bit_granular_mappings_cross_byte_boundaries_and_round_trip() {
+    let route = route(Kind::Transmit);
+    let mapping = Mapping::compile_with_granularity(
+        route,
+        12,
+        &dictionary(),
+        &[
+            word(STATUS, 1),
+            word(SPEED, 24),
+            word(STATUS, 1),
+            word(COUNTER, 32),
+        ],
+        1,
+    )
+    .unwrap();
+    assert_eq!(mapping.payload_bits(), 58);
+    assert_eq!(mapping.payload_len(), 8);
+    let positions: Vec<_> = mapping.fields().map(|field| field.bit_offset).collect();
+    assert_eq!(positions, [0, 1, 25, 26]);
+    let values = [
+        Value::Boolean(true),
+        Value::Signed(-2),
+        Value::Boolean(false),
+        Value::Unsigned(0x1234_5678),
+    ];
+    let raw = 1_u64 | (0xff_fffe_u64 << 1) | (0x1234_5678_u64 << 26);
+    assert_eq!(mapping.encode(&values).unwrap().bytes(), raw.to_le_bytes());
+    let raw = observed(route, frame(route.id, &raw.to_le_bytes()));
+    let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(
+        decoded.samples().map(|s| s.value).collect::<Vec<_>>(),
+        values
+    );
+    assert_eq!(decoded.evidence.event, raw.id);
+}
+
+#[test]
+fn sixty_four_boolean_slots_and_dummy_padding_are_bounded() {
+    let route = route(Kind::Receive);
+    let mapping =
+        Mapping::compile_with_granularity(route, 3, &dictionary(), &[word(STATUS, 1); 64], 1)
+            .unwrap();
+    let values: Vec<_> = (0..64).map(|i| Value::Boolean(i % 2 == 0)).collect();
+    assert_eq!(mapping.encode(&values).unwrap().bytes(), &[0x55; 8]);
+    let raw = observed(route, frame(route.id, &[0x55; 8]));
+    let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(decoded.samples().count(), 64);
+    assert_eq!(decoded.samples().last().unwrap().slot, 64);
+    assert_eq!(
+        decoded.samples().map(|s| s.value).collect::<Vec<_>>(),
+        values
+    );
+    let dummy = Address::new(1, 0);
+    let mapping = Mapping::compile_with_granularity(
+        route,
+        0,
+        &dictionary(),
+        &[word(dummy, 1), word(STATUS, 1)],
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        mapping.encode(&[Value::Boolean(true)]).unwrap().bytes(),
+        &[2]
+    );
+    let raw = observed(route, frame(route.id, &[0xff]));
+    let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(decoded.samples().next().unwrap().slot, 2);
+    assert_eq!(
+        decoded.samples().next().unwrap().value,
+        Value::Boolean(true)
+    );
+}
+
+#[test]
+fn granular_mapping_rejects_bad_widths_and_atomic_encoding_errors() {
+    let route = route(Kind::Transmit);
+    let dictionary = dictionary();
+    let compile = |words: &[u32], granularity| {
+        Mapping::compile_with_granularity(route, 0, &dictionary, words, granularity).err()
+    };
+    assert_eq!(
+        compile(&[word(STATUS, 1)], 0),
+        Some(MappingError::InvalidGranularity)
+    );
+    assert_eq!(
+        compile(&[word(STATUS, 1)], 65),
+        Some(MappingError::InvalidGranularity)
+    );
+    assert_eq!(
+        compile(&[word(STATUS, 1)], 8),
+        Some(MappingError::InvalidBitLength(1))
+    );
+    assert_eq!(
+        compile(&[word(STATUS, 2)], 1),
+        Some(MappingError::SizeMismatch(STATUS))
+    );
+    assert_eq!(
+        compile(&[word(SPEED, 23)], 1),
+        Some(MappingError::SizeMismatch(SPEED))
+    );
+    assert_eq!(
+        compile(&[word(STATUS, 1); 65], 1),
+        Some(MappingError::TooManyEntries)
+    );
+    assert_eq!(
+        compile(&[word(COUNTER, 32), word(COUNTER, 32), word(STATUS, 1)], 1),
+        Some(MappingError::PayloadTooLarge(3))
+    );
+    let mapping = Mapping::compile_with_granularity(
+        route,
+        0,
+        &dictionary,
+        &[word(STATUS, 1), word(SPEED, 24)],
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        mapping.encode(&[Value::Boolean(true)]),
+        Err(EncodeError::Count {
+            expected: 2,
+            actual: 1
+        })
+    );
+    assert_eq!(
+        mapping.encode(&[Value::Boolean(true), Value::Signed(8_388_608)]),
+        Err(EncodeError::Value {
+            slot: 2,
+            error: ValueError::OutOfRange
+        })
     );
 }

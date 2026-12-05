@@ -130,8 +130,10 @@ impl Descriptor {
 pub struct Field {
     /// Original mapping descriptor.
     pub descriptor: Descriptor,
-    /// Start byte within the payload.
+    /// Containing start byte within the payload.
     pub offset: u8,
+    /// Exact least-significant-bit-first position within the payload.
+    pub bit_offset: u8,
     /// Metadata for a real entry; None for a supported dummy.
     pub entry: Option<Entry>,
 }
@@ -141,9 +143,13 @@ pub struct Field {
 pub enum MappingError {
     /// No active mapping entries.
     Empty,
-    /// Byte-aligned CAN CC cannot accommodate more than eight entries.
+    /// More entries than the configured granularity permits in 64 bits.
     TooManyEntries,
-    /// Zero, over-64-bit or non-byte-aligned mapping.
+    /// Granularity must be between one and 64 bits.
+    InvalidGranularity,
+    /// Mapping storage reservation failed.
+    AllocationFailed,
+    /// Zero, over-64-bit or incompatible with configured granularity.
     InvalidBitLength(u8),
     /// Total mapped length exceeds eight bytes.
     PayloadTooLarge(u8),
@@ -151,7 +157,7 @@ pub enum MappingError {
     UnknownObject(Address),
     /// Object is not eligible for this PDO direction.
     NotMappable(Address),
-    /// Declared field length does not equal the complete scalar width.
+    /// Declared field length does not equal the complete scalar width or one-bit BOOLEAN.
     SizeMismatch(Address),
     /// Dummy mapping is not supported for this direction/type/subindex.
     UnsupportedDummy(Address),
@@ -187,23 +193,85 @@ pub struct Sample {
     pub value: Value,
 }
 
+fn extract(payload: u64, field: &Field) -> u64 {
+    let mask = u64::MAX >> (64 - u32::from(field.descriptor.bits));
+    (payload >> field.bit_offset) & mask
+}
+
+fn sample(payload: u64, slot: u8, field: &Field) -> Option<Sample> {
+    let entry = field.entry?;
+    let raw = extract(payload, field);
+    let value = match entry.data_type {
+        DataType::Boolean => Value::Boolean(raw != 0),
+        DataType::Signed(width) => {
+            let shift = 64 - width.bits();
+            Value::Signed(((raw << shift) as i64) >> shift)
+        }
+        DataType::Unsigned(_) => Value::Unsigned(raw),
+        DataType::Real32 => Value::Real32Bits(raw as u32),
+        DataType::Real64 => Value::Real64Bits(raw),
+    };
+    Some(Sample { slot, entry, value })
+}
+
 /// A complete decoded PDO, with original capture provenance.
 ///
 /// This is a frame observation, not confirmation of a consumer's applied state.
-pub struct Decoded {
+/// The small view borrows the compiled fields and owns the eight-byte payload.
+/// Every scalar is validated before publication; iteration materializes only
+/// requested samples without allocating or initializing a 64-sample array.
+pub struct Decoded<'a> {
     /// Configured route.
     pub route: Route,
     /// Caller-supplied mapping revision.
     pub revision: u64,
     /// Original frame identity, direction, timestamp and caller timeline.
     pub evidence: Evidence<()>,
-    samples: [Option<Sample>; 8],
+    payload: u64,
+    fields: &'a [Field],
 }
 
-impl Decoded {
+impl Decoded<'_> {
     /// Iterates real values in mapping order, skipping dummy fields.
-    pub fn samples(&self) -> impl Iterator<Item = &Sample> {
-        self.samples.iter().flatten()
+    pub fn samples(&self) -> impl Iterator<Item = Sample> + '_ {
+        self.fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| sample(self.payload, (index + 1) as u8, field))
+    }
+}
+
+/// Pure encoding failure. No frame has been sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeError {
+    /// Exactly one value per real mapping field is required.
+    Count {
+        /// Expected real value count.
+        expected: usize,
+        /// Actual supplied count.
+        actual: usize,
+    },
+    /// A value does not fit its mapping slot.
+    Value {
+        /// One-based mapping slot, including dummy slots.
+        slot: u8,
+        /// Scalar error.
+        error: ValueError,
+    },
+}
+
+/// Encoded fixed-capacity PDO payload, not a transmission request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Encoded {
+    bytes: [u8; 8],
+    len: u8,
+}
+
+impl Encoded {
+    /// Exact Classic CAN payload bytes, with zero dummy and tail padding.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
     }
 }
 
@@ -211,38 +279,60 @@ impl Decoded {
 pub struct Mapping {
     route: Route,
     revision: u64,
-    len: u8,
-    fields: [Option<Field>; 8],
+    bits: u8,
+    fields: Vec<Field>,
 }
 
 impl Mapping {
-    /// Compiles byte-aligned complete scalar mappings from OD mapping words.
+    /// Compiles complete byte-aligned scalar mappings (granularity eight).
     ///
-    /// Use only active entries (the count at mapping subindex zero). Dummy
-    /// types 0x0001 through 0x0007, subindex zero, are supported for RPDOs.
-    /// Bit-level/partial-object mapping and other dummy types are not inferred.
+    /// Use only active entries (the count at mapping subindex zero).
     pub fn compile(
         route: Route,
         revision: u64,
         dictionary: &Dictionary,
         words: &[u32],
     ) -> Result<Self, MappingError> {
+        Self::compile_with_granularity(route, revision, dictionary, words, 8)
+    }
+
+    /// Compiles explicit mappings with the device's declared bit granularity.
+    ///
+    /// Full scalar widths and one-bit BOOLEAN are supported, including
+    /// non-byte-aligned starts. Shortened integer/float mappings are rejected.
+    /// RPDO dummy types 0x0001 through 0x0007, subindex zero, consume bits
+    /// without producing a value. The total must fit a Classic CAN payload.
+    pub fn compile_with_granularity(
+        route: Route,
+        revision: u64,
+        dictionary: &Dictionary,
+        words: &[u32],
+        granularity: u8,
+    ) -> Result<Self, MappingError> {
+        if !(1..=64).contains(&granularity) {
+            return Err(MappingError::InvalidGranularity);
+        }
         if words.is_empty() {
             return Err(MappingError::Empty);
         }
-        if words.len() > 8 {
+        if words.len() > usize::from(64 / granularity) {
             return Err(MappingError::TooManyEntries);
         }
-        let mut fields = [None; 8];
-        let mut len = 0;
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(words.len())
+            .map_err(|_| MappingError::AllocationFailed)?;
+        let mut bits = 0;
         for (index, word) in words.iter().enumerate() {
             let descriptor = Descriptor::from_word(*word);
             let slot = (index + 1) as u8;
-            if descriptor.bits == 0 || descriptor.bits > 64 || !descriptor.bits.is_multiple_of(8) {
+            if descriptor.bits == 0
+                || descriptor.bits > 64
+                || !descriptor.bits.is_multiple_of(granularity)
+            {
                 return Err(MappingError::InvalidBitLength(slot));
             }
-            let bytes = descriptor.bits / 8;
-            if len + bytes > 8 {
+            if bits + descriptor.bits > 64 {
                 return Err(MappingError::PayloadTooLarge(slot));
             }
             let address = descriptor.address;
@@ -269,20 +359,23 @@ impl Mapping {
                 }
                 (Some(entry), entry.data_type)
             };
-            if bytes != data_type.bytes() {
+            let full = descriptor.bits == data_type.bytes() * 8;
+            let bit_boolean = data_type == DataType::Boolean && descriptor.bits == 1;
+            if !full && !bit_boolean {
                 return Err(MappingError::SizeMismatch(address));
             }
-            fields[index] = Some(Field {
+            fields.push(Field {
                 descriptor,
-                offset: len,
+                offset: bits / 8,
+                bit_offset: bits,
                 entry,
             });
-            len += bytes;
+            bits += descriptor.bits;
         }
         Ok(Self {
             route,
             revision,
-            len,
+            bits,
             fields,
         })
     }
@@ -299,15 +392,21 @@ impl Mapping {
         self.revision
     }
 
-    /// Exact expected payload size.
+    /// Exact mapped bit count, excluding tail padding.
+    #[must_use]
+    pub const fn payload_bits(&self) -> u8 {
+        self.bits
+    }
+
+    /// Exact expected Classic CAN payload size, rounded up to whole bytes.
     #[must_use]
     pub const fn payload_len(&self) -> u8 {
-        self.len
+        self.bits.div_ceil(8)
     }
 
     /// Iterates all configured fields including dummy fields, in wire order.
     pub fn fields(&self) -> impl Iterator<Item = &Field> {
-        self.fields.iter().flatten()
+        self.fields.iter()
     }
 
     /// Decodes a matching Classic CAN data frame without allocation.
@@ -319,7 +418,7 @@ impl Mapping {
         &self,
         observation: &Observed<CanFrame>,
         at: Duration,
-    ) -> Result<Option<Decoded>, DecodeError> {
+    ) -> Result<Option<Decoded<'_>>, DecodeError> {
         let frame = &observation.value;
         if !self.route.enabled
             || observation.id.source != self.route.source
@@ -330,31 +429,80 @@ impl Mapping {
         {
             return Ok(None);
         }
-        if frame.data_len() != self.len {
+        if frame.data_len() != self.payload_len() {
             return Err(DecodeError::Length {
-                expected: self.len,
+                expected: self.payload_len(),
                 actual: frame.data_len(),
             });
         }
-        let mut samples = [None; 8];
+        let mut bytes = [0; 8];
+        bytes[..usize::from(frame.data_len())].copy_from_slice(frame.data());
+        let payload = u64::from_le_bytes(bytes);
         for (index, field) in self.fields().enumerate() {
-            let Some(entry) = field.entry else {
-                continue;
-            };
-            let slot = (index + 1) as u8;
-            let start = usize::from(field.offset);
-            let end = start + usize::from(entry.data_type.bytes());
-            let value = entry
-                .data_type
-                .decode(&frame.data()[start..end])
-                .map_err(|error| DecodeError::Value { slot, error })?;
-            samples[index] = Some(Sample { slot, entry, value });
+            // Complete scalar integers and IEEE-754 values accept every bit
+            // pattern. Only full-byte BOOLEAN has invalid encodings.
+            if field
+                .entry
+                .is_some_and(|entry| entry.data_type == DataType::Boolean)
+            {
+                let raw = extract(payload, field);
+                if raw > 1 {
+                    return Err(DecodeError::Value {
+                        slot: (index + 1) as u8,
+                        error: ValueError::InvalidBoolean(raw as u8),
+                    });
+                }
+            }
         }
         Ok(Some(Decoded {
             route: self.route,
             revision: self.revision,
             evidence: Evidence::new(observation, at, ()),
-            samples,
+            payload,
+            fields: &self.fields,
         }))
+    }
+
+    /// Encodes exactly one value for every real slot, in mapping order.
+    ///
+    /// Dummy bits and unused high bits are zero-filled. This is pure payload
+    /// encoding; actual PDO transmission requires the owning TX service.
+    pub fn encode(&self, values: &[Value]) -> Result<Encoded, EncodeError> {
+        let expected = self
+            .fields
+            .iter()
+            .filter(|field| field.entry.is_some())
+            .count();
+        if values.len() != expected {
+            return Err(EncodeError::Count {
+                expected,
+                actual: values.len(),
+            });
+        }
+        let mut payload = 0_u64;
+        let mut values = values.iter().copied();
+        for (index, field) in self.fields().enumerate() {
+            let Some(entry) = field.entry else {
+                continue;
+            };
+            let value = values.next().ok_or(EncodeError::Count {
+                expected,
+                actual: index,
+            })?;
+            let encoded = entry
+                .data_type
+                .encode(value)
+                .map_err(|error| EncodeError::Value {
+                    slot: (index + 1) as u8,
+                    error,
+                })?;
+            let mut bytes = [0; 8];
+            bytes[..encoded.bytes().len()].copy_from_slice(encoded.bytes());
+            payload |= u64::from_le_bytes(bytes) << field.bit_offset;
+        }
+        Ok(Encoded {
+            bytes: payload.to_le_bytes(),
+            len: self.payload_len(),
+        })
     }
 }
