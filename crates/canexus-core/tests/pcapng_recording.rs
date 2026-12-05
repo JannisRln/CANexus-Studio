@@ -214,8 +214,7 @@ fn virtual_session_records_real_file_and_preserves_independent_trace() {
     let trace = session.subscribe(SOURCE, 2).unwrap();
     let routing = session.subscribe(SOURCE, 2).unwrap();
     let script = fixtures::mixed_classic_fd();
-    let mut adapter =
-        VirtualCanAdapter::new(SOURCE, DOMAIN, clock().resolution, &script).unwrap();
+    let mut adapter = VirtualCanAdapter::new(SOURCE, DOMAIN, clock().resolution, &script).unwrap();
     adapter.start().unwrap();
     let input = session.input();
 
@@ -354,7 +353,9 @@ fn invalid_configuration_does_not_create_or_overwrite_files() {
     assert!(PcapNgWriter::create_new(&path, &vec![interface; 4097]).is_err());
     assert!(!path.exists());
     fs::write(&path, b"existing").unwrap();
-    let error = PcapNgWriter::create_new(&path, &interfaces()).err().unwrap();
+    let error = PcapNgWriter::create_new(&path, &interfaces())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&path).unwrap(), b"existing");
 }
@@ -416,7 +417,9 @@ fn clock_mapping_handles_fractional_negative_offsets_and_overflow() {
     );
     assert_eq!(mapping.unix_ns(stamp).unwrap(), 937);
     assert_eq!(
-        mapping.unix_ns(EventTimestamp { ticks: 11, ..stamp }).unwrap(),
+        mapping
+            .unix_ns(EventTimestamp { ticks: 11, ..stamp })
+            .unwrap(),
         1062
     );
     assert!(mapping

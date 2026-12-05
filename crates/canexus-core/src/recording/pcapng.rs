@@ -139,7 +139,9 @@ impl<W: Write> PcapNgWriter<W> {
             finalized: false,
         };
         writer.begin_block(0x0a0d_0d0a);
-        writer.block.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        writer
+            .block
+            .extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
         writer.block.extend_from_slice(&1_u16.to_le_bytes());
         writer.block.extend_from_slice(&0_u16.to_le_bytes());
         writer.block.extend_from_slice(&u64::MAX.to_le_bytes());
