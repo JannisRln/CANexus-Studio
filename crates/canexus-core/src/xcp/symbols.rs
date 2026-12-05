@@ -4,7 +4,7 @@
 //! including local symbols in separate compilation units. An ELF address
 //! candidate is not an authorized XCP address.
 
-use super::identity::{Class, ElfHeader, ElfIdentityError, parse_elf};
+use super::identity::{parse_elf, Class, ElfHeader, ElfIdentityError};
 use super::ByteOrder;
 
 const SHT_SYMTAB: u32 = 2;
@@ -95,7 +95,10 @@ impl From<u8> for SymbolKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Location {
     /// Defined sized object inside an allocated, non-TLS section of ET_EXEC.
-    StaticObject { address: u64, size: u64 },
+    StaticObject {
+        address: u64,
+        size: u64,
+    },
     Undefined,
     RelocationRequired,
     SpecialSection,
