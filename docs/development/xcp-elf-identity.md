@@ -23,7 +23,8 @@ Do not generate runtime caches or address lists in ECU worktrees.
 ## Implemented subset
 
 - GET_ID (0xFA) type 0 or user-defined 128..255. A2L/reserved types are
-  not implemented in this identity subset and are rejected before transmission. Mode 1 inline data and mode 0 deferred
+  not implemented in this identity subset and are rejected before transmission.
+  Mode 1 inline data and mode 0 deferred
   transfer via single-CTO UPLOAD (0xF5). Length is in bytes, upload count
   is in negotiated addressable elements. Reject unsupported modes,
   misaligned deferred lengths and more than 4096 identity bytes. Other
@@ -36,6 +37,17 @@ Do not generate runtime caches or address lists in ECU worktrees.
   counts; no allocations or dependency additions. Missing IDs are reported
   separately from malformed ELF, conflicting notes and unsupported extended
   numbering. This is not a general ELF/DWARF symbol/type parser.
+- ELF symbol catalog (`xcp::symbols::Catalog`) uses the same checked
+  ELF header reader. Prefer static symbols; fall back to dynamic symbols
+  if no static table exists. Preserve raw names, kinds, bindings, visibility,
+  values, sizes and artifact-local entry IDs. Exact-name lookup is binary
+  search, and duplicate matches are reported, never selected by order.
+  Named static objects in allocated, non-TLS executable sections are
+  address candidates only after size, section and target-width validation.
+  Undefined, special, TLS, relocation-dependent and other unsupported
+  locations remain distinguishable. Configurable entry/name budgets and
+  checked allocations bound index construction. No DWARF data types,
+  relocation application, XCP memory mapping or write permission is inferred.
 - Explicit `BuildIdContract` selects a vendor-specific GET_ID type whose
   value is the ELF GNU build ID encoded as hexadecimal ASCII. The type
   number is configured by the ECU integration, not standardized by CANexus.
@@ -56,12 +68,19 @@ regarding multi-command identification uploads. No conformance claim.
 | Requirement | Implementation | Evidence / remaining work |
 |---|---|---|
 | REQ-XCP-002 (Proposed), REQ-ELF-001 (Proposed) | GNU build-ID extraction from ELF | Four-format program/section note fixtures, malformed/missing/conflicting ID tests; general DWARF catalog and metadata loader remain open. |
+| REQ-ELF-002/003/005, REQ-SYM-002 (Proposed) | Bounded ELF symbol-table catalog with exact-name resolution and duplicate diagnostics | ELF32/64 and endian fixtures, real Linux artifact, rebuild-address change; hierarchical DWARF catalog, aliases and type comparison remain open. |
+| REQ-XCP-ELF-002 (Proposed) | Static ELF object address candidate and simulated read | A2L-free fixture with explicitly mapped XCP address; production mapping, type resolution and authorization remain open. |
 | REQ-XCP-007 (Accepted), REQ-XCP-008/009 (Proposed) | Configured GET_ID contract and compatibility comparison | Two virtual endpoint results, matching/mismatched/unknown cases; production endpoint/artifact association and UI remain open. |
 | REQ-XCP-ELF-001/007 (Proposed) | Bounded identity transfer and invalidation | Golden wire fixtures, padding, length, ECU rejection, recovery; production binding lifecycle still open. |
 | REQ-XCP-ELF-008 (Proposed) | Explicit Match/Mismatch/Unknown result | No write commands or UI acknowledgement yet; no special development mode. |
 
 The integration suite `tests/xcp_identity.rs` adds independent ELF and
 wire fixtures as well as a simulated ELF-to-ECU compatibility flow.
+The suite `tests/xcp_elf_symbols.rs` adds symbol-table fixtures for both ELF
+classes and byte orders, ambiguous and unsuitable symbols, dynamic fallback,
+stripped artifacts, malformed bounds, name/index limits, target-width overflow,
+address-only rebuild changes and a complete simulated read of an ELF object
+without A2L. Linux also indexes the actual test executable.
 Existing virtual ECU negative-command tests are adjusted for newly
 supported GET_ID/UPLOAD. Local Rust tooling is unavailable; the current
 Core-only PR requires exact-head workspace CI on both Windows and Linux.
@@ -69,7 +88,7 @@ No native desktop change, no requirement implementation/verification
 status promoted. Shared development status will be reconciled after
 integration.
 
-Next: reusable ELF/DWARF symbol and type catalog with artifact-scoped
-logical IDs and explicit metadata overlay, then production XCP transport
+Next: DWARF type/location resolution and hierarchy, stable qualified selectors,
+artifact-scoped bindings and explicit metadata overlay, then production XCP transport
 routing and guarded scalar reads/writes. Keep any future A2L parser optional
 and independent of the primary ELF workflow.
