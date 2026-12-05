@@ -5,7 +5,10 @@ use std::{mem::size_of, num::NonZeroUsize};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchLoss, BoundedIngest, IngestConfig, LossReason, OverflowPolicy, SharedBatch},
+    ingest::{
+        BatchLoss, BoundedIngest, IngestConfig, LossReason, MemoryProfile, OverflowPolicy,
+        ResourceManager, SharedBatch,
+    },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{
         CanIdMask, CanTraceFilter, EventFilter, HistoryError, HistoryLimits, PageError,
@@ -703,4 +706,84 @@ fn bounded_scan_validates_limits_and_empty_history_without_evaluating_filter() {
     assert!(page.rows.is_empty());
     assert_eq!(page.rows.capacity(), 0);
     assert_eq!(page.next, None);
+}
+
+#[test]
+fn pressure_trim_releases_only_unpinned_batches_and_preserves_order() {
+    let source = SourceId::new(7);
+    let config = IngestConfig::new(2, 1, 1).unwrap();
+    let bytes = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let manager = ResourceManager::new(MemoryProfile::new(4 * bytes, bytes, bytes).unwrap());
+    let capture = manager.capture_budget();
+    let cache = manager.flexible_budget().try_reserve_bytes(bytes).unwrap();
+    let mut ingest = BoundedIngest::with_budget(source, config, capture.clone()).unwrap();
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+    ingest.start().unwrap();
+    let mut history = TraceHistory::new(source, limits(8, 4, 2));
+    for sequence in 0..4 {
+        ingest.push(can_event(sequence)).unwrap();
+        if sequence % 2 == 1 {
+            let batch = receiver.try_recv().unwrap();
+            history.append(batch).unwrap();
+        }
+    }
+    let writer = manager.recorder_budget().try_reserve_bytes(bytes).unwrap();
+    assert_eq!(manager.usage().live_bytes(), 4 * bytes);
+    let cursor = history
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: 2,
+            },
+            |_| true,
+        )
+        .unwrap()
+        .next
+        .unwrap();
+    let version = history.version();
+    assert_eq!(
+        history.trim_to(8 * event_size(), 4).unwrap().evicted_events,
+        0
+    );
+    assert_eq!(history.version(), version);
+    let removed = history.trim_to(2 * event_size(), 4).unwrap();
+    assert_eq!(removed.evicted_events, 2);
+    assert_eq!(capture.live_bytes(), bytes);
+    assert_eq!(history.oldest().unwrap().sequence, 2);
+    assert_eq!(history.stats().reported_input_drops, 0);
+    assert!(matches!(
+        history.page_with(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 2,
+            },
+            |_| true,
+        ),
+        Err(PageError::StaleCursor)
+    ));
+
+    ingest.push(can_event(4)).unwrap();
+    ingest.push(can_event(5)).unwrap();
+    let batch = receiver.try_recv().unwrap();
+    let pinned = batch.clone();
+    history.append(batch).unwrap();
+    assert_eq!(capture.live_bytes(), 2 * bytes);
+    assert_eq!(history.trim_to(0, 0).unwrap().evicted_events, 4);
+    assert_eq!(history.stats().evicted_events, 6);
+    assert_eq!(history.stats().reported_input_drops, 0);
+    assert_eq!(capture.live_bytes(), bytes);
+    assert_eq!(
+        history.append(pinned.clone()),
+        Err(HistoryError::NonMonotonicSequence { index: 0 })
+    );
+    drop(pinned);
+    assert_eq!(capture.live_bytes(), 0);
+    ingest.push(can_event(6)).unwrap();
+    ingest.push(can_event(7)).unwrap();
+    history.append(receiver.try_recv().unwrap()).unwrap();
+    assert_eq!(history.newest().unwrap().sequence, 7);
+    ingest.shutdown().unwrap();
+    assert_eq!(ingest.stats().rejected_events, 0);
+    drop((history, cache, writer));
+    assert_eq!(manager.usage().live_bytes(), 0);
 }
