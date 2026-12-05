@@ -302,6 +302,8 @@ pub enum Update {
     Started,
     /// A valid intermediate transfer step.
     Progress,
+    /// A server boot-up invalidated old state and restored correlation.
+    Restarted,
     /// Transfer completed with a matching response.
     Completed(Completion),
     /// Transfer terminated by a matching abort.
@@ -333,9 +335,11 @@ struct Transfer {
 ///
 /// Storage is reserved at construction and reused. The caller must report
 /// source-local capture loss before feeding subsequent observations, and use
-/// a new monitor for a verified new connection/capture epoch. SDO has no
+/// a new monitor for a verified new connection/capture epoch. An observed
+/// boot-up from the configured server also restores correlation. SDO has no
 /// transaction identifier: after loss, timeout or protocol violation this
-/// monitor deliberately refuses further correlations rather than guessing.
+/// monitor deliberately refuses further correlations until a new epoch or
+/// observed server boot-up rather than guessing.
 /// A completed observation is not authorization or proof of persistent ECU
 /// configuration. It only describes the matching messages observed.
 pub struct Monitor {
@@ -347,7 +351,8 @@ pub struct Monitor {
     buffer: Vec<u8>,
     transfer: Option<Transfer>,
     completion: Option<Completion>,
-    latest: Option<(u64, Duration)>,
+    latest_sequence: Option<u64>,
+    latest_time: Option<Duration>,
     desynchronized: bool,
 }
 
@@ -379,7 +384,8 @@ impl Monitor {
             buffer,
             transfer: None,
             completion: None,
-            latest: None,
+            latest_sequence: None,
+            latest_time: None,
             desynchronized: false,
         })
     }
@@ -421,9 +427,10 @@ impl Monitor {
     ///
     /// Returns true only on the transition into the timed-out state.
     pub fn expire(&mut self, now: Duration) -> Result<bool, Error> {
-        if self.latest.is_some_and(|(_, at)| now < at) {
+        if self.latest_time.is_some_and(|at| now < at) {
             return Err(Error::TimeRegression);
         }
+        self.latest_time = Some(now);
         if self
             .transfer
             .is_some_and(|t| now - t.last_progress >= self.timeout)
@@ -641,33 +648,46 @@ impl Monitor {
     ///
     /// Foreign endpoints are ignored. Invalid sequence/time input leaves
     /// state unchanged. A timeout discards the arriving protocol frame;
-    /// malformed or unexpected traffic suspends correlation for this epoch.
+    /// malformed or unexpected traffic suspends correlation until the server
+    /// is observed booting up or the caller creates a new monitor.
     pub fn observe(
         &mut self,
         observation: &Observed<CanFrame>,
         at: Duration,
     ) -> Result<Update, Error> {
-        if observation.id.source != self.source
-            || observation.channel != self.channel
-            || endpoint(&observation.value).is_none_or(|(node, _)| node != self.node)
-        {
+        if observation.id.source != self.source || observation.channel != self.channel {
             return Ok(Update::Ignored);
         }
-        if let Some((sequence, previous)) = self.latest {
-            if observation.id.sequence <= sequence {
-                return Err(Error::NonIncreasingSequence);
-            }
-            if at < previous {
-                return Err(Error::TimeRegression);
-            }
+        let boot_up = matches!(
+            super::decode(&observation.value),
+            Ok(Some(super::Message::Heartbeat(node, super::Heartbeat::BootUp)))
+                if node == self.node
+        );
+        if !boot_up && endpoint(&observation.value).is_none_or(|(node, _)| node != self.node) {
+            return Ok(Update::Ignored);
         }
-        if self.desynchronized {
-            return Err(Error::Desynchronized);
+        if self
+            .latest_sequence
+            .is_some_and(|sequence| observation.id.sequence <= sequence)
+        {
+            return Err(Error::NonIncreasingSequence);
+        }
+        if self.latest_time.is_some_and(|previous| at < previous) {
+            return Err(Error::TimeRegression);
+        }
+        self.latest_sequence = Some(observation.id.sequence);
+        if boot_up {
+            self.invalidate();
+            self.desynchronized = false;
+            self.latest_time = Some(at);
+            return Ok(Update::Restarted);
         }
         if self.expire(at)? {
             return Err(Error::TimedOut);
         }
-        self.latest = Some((observation.id.sequence, at));
+        if self.desynchronized {
+            return Err(Error::Desynchronized);
+        }
         let result = match decode(&observation.value) {
             Ok(Some(frame)) => self.process(frame, observation, at),
             Ok(None) => Ok(Update::Ignored),

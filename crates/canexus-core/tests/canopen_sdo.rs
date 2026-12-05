@@ -10,6 +10,7 @@ use canexus_core::{
     },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    virtual_can::{VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
 use std::time::Duration;
@@ -417,4 +418,112 @@ fn abort_diagnostics_keep_unknown_codes_explicit() {
     );
     assert_eq!(sdo::abort_description(0x1234_5678), None);
     assert_eq!(sdo::abort_description(0), None);
+}
+
+#[test]
+fn observed_boot_up_recovers_only_the_matching_server() {
+    let mut monitor = monitor(8);
+    step(&mut monitor, 0, 0x601, init(0x40, [0; 4])).unwrap();
+    monitor.note_loss();
+    let mut reboot = event(1, 0x581, [0; 8]);
+    reboot.value = CanFrame::new(
+        CanId::standard(0x702).unwrap(),
+        CanFrameFlags::CLASSIC,
+        1,
+        &[0],
+    )
+    .unwrap();
+    assert_eq!(monitor.observe(&reboot, ms(1)), Ok(Update::Ignored));
+    assert!(monitor.is_desynchronized());
+    reboot.value = CanFrame::new(
+        CanId::standard(0x701).unwrap(),
+        CanFrameFlags::CLASSIC,
+        1,
+        &[0],
+    )
+    .unwrap();
+    reboot.id.source = SourceId::new(9);
+    assert_eq!(monitor.observe(&reboot, ms(1)), Ok(Update::Ignored));
+    reboot.id.source = SourceId::new(1);
+    assert_eq!(monitor.observe(&reboot, ms(1)), Ok(Update::Restarted));
+    assert!(!monitor.is_desynchronized());
+    assert_eq!(
+        step(&mut monitor, 2, 0x581, init(0x43, [1; 4])),
+        Ok(Update::Unmatched)
+    );
+    step(&mut monitor, 3, 0x601, init(0x40, [0; 4])).unwrap();
+    let result = step(&mut monitor, 4, 0x581, init(0x43, [2; 4])).unwrap();
+    assert!(matches!(result, Update::Completed(_)));
+    reboot.id.sequence = 5;
+    assert_eq!(monitor.observe(&reboot, ms(5)), Ok(Update::Restarted));
+    assert!(monitor.completed().is_none());
+    step(&mut monitor, 6, 0x601, init(0x40, [0; 4])).unwrap();
+    reboot.id.sequence = 7;
+    assert_eq!(monitor.observe(&reboot, ms(7)), Ok(Update::Restarted));
+    assert!(!monitor.is_pending());
+}
+
+#[test]
+fn timeout_clock_cannot_move_backwards_after_polling() {
+    let mut monitor = monitor(8);
+    step(&mut monitor, 1, 0x601, init(0x40, [0; 4])).unwrap();
+    assert_eq!(monitor.expire(ms(9)), Ok(false));
+    assert_eq!(monitor.expire(ms(8)), Err(Error::TimeRegression));
+    assert_eq!(
+        step(&mut monitor, 8, 0x581, init(0x43, [0; 4])),
+        Err(Error::TimeRegression)
+    );
+    assert_eq!(
+        step(&mut monitor, 11, 0x581, init(0x43, [0; 4])),
+        Err(Error::TimedOut)
+    );
+    assert!(monitor.completed().is_none());
+}
+
+#[test]
+fn virtual_adapter_reconstructs_a_multi_kibibyte_upload() {
+    let payload: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+    let mut fixtures = Vec::new();
+    let mut push = |id, bytes| {
+        let tick = fixtures.len() as u64;
+        fixtures.push(VirtualCanFixture {
+            at_tick: tick,
+            channel: ChannelId::new(2),
+            direction: EventDirection::Rx,
+            frame: event(tick, id, bytes).value,
+        });
+    };
+    push(0x601, init(0x40, [0; 4]));
+    push(0x581, init(0x41, 4096_u32.to_le_bytes()));
+    let mut toggle = 0;
+    for (index, chunk) in payload.chunks(7).enumerate() {
+        push(0x601, [0x60 | toggle, 0, 0, 0, 0, 0, 0, 0]);
+        let last = (index + 1) * 7 >= payload.len();
+        let mut bytes = [0; 8];
+        bytes[0] = toggle | ((7 - chunk.len()) as u8) << 1 | u8::from(last);
+        bytes[1..1 + chunk.len()].copy_from_slice(chunk);
+        push(0x581, bytes);
+        toggle ^= 0x10;
+    }
+    let mut adapter = VirtualCanAdapter::new(
+        SourceId::new(1),
+        ClockDomainId::new(7),
+        TimestampResolution::new(1_000_000, 1).unwrap(),
+        &fixtures,
+    )
+    .unwrap();
+    adapter.start().unwrap();
+    adapter.advance_to(fixtures.len() as u64).unwrap();
+    let mut monitor = monitor(payload.len());
+    while let Some(observation) = adapter.next_due().unwrap() {
+        let at = Duration::from_nanos(observation.timestamp.elapsed_ns().unwrap());
+        monitor.observe(&observation, at).unwrap();
+    }
+    let (done, actual) = monitor.completed().unwrap();
+    assert_eq!(done.size, Some(payload.len()));
+    assert_eq!(actual, payload);
+    assert_eq!(done.request.event.sequence, 0);
+    assert_eq!(done.response.event.sequence, fixtures.len() as u64 - 1);
+    assert_eq!(done.response.timestamp.domain, ClockDomainId::new(7));
+    adapter.stop().unwrap();
 }
