@@ -118,11 +118,7 @@ impl<'a> ActiveReceiver<'a> {
     ///
     /// The buffer is the exact maximum accepted payload size. A zero-capacity
     /// buffer or zero timeout is invalid. No frame is proposed on construction.
-    pub fn new(
-        config: RxConfig,
-        buffer: &'a mut [u8],
-        now: Duration,
-    ) -> Result<Self, RxError> {
+    pub fn new(config: RxConfig, buffer: &'a mut [u8], now: Duration) -> Result<Self, RxError> {
         if buffer.is_empty()
             || config.flow_timeout.is_zero()
             || config.consecutive_timeout.is_zero()
@@ -341,7 +337,12 @@ impl<'a> ActiveReceiver<'a> {
                 };
                 Ok(RxEvent::InProgress(progress))
             }
-            Err(error @ ReceiveError::Capacity { required, available }) if first => {
+            Err(
+                error @ ReceiveError::Capacity {
+                    required,
+                    available,
+                },
+            ) if first => {
                 self.phase = Phase::Flow {
                     since: now,
                     proposed: false,
