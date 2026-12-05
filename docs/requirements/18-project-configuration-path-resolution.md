@@ -6,7 +6,7 @@
 
 ## Context
 
-CANexus-Studio is installed outside ECU repositories. An existing ECU checkout should require only one CANexus-specific project configuration file (provisionally `canexus.toml`), without imposing a new directory structure. Its existing DBC, ELF build artifacts, EDS, diagnostics, scripts and source files stay where they are.
+CANexus-Studio is installed outside ECU repositories. An existing ECU checkout should require only one CANexus-specific project configuration file (provisionally `canexus.toml`), without imposing a new directory structure. Its existing DBC, ELF build artifacts, optional A2L, EDS, diagnostics, scripts and source files stay where they are.
 
 Git is **not** an application feature or dependency. There are no built-in commit, branch, checkout, merge or worktree operations. Independent checkouts and Git worktrees are ordinary, independent project directories. The design must support external Git workflows through portable, deterministic text configuration.
 
