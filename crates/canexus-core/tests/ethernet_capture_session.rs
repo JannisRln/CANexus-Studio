@@ -11,7 +11,9 @@ use canexus_core::{
         PayloadError, ResourceManager,
     },
     session::{
-        provider::{CaptureProviders, ProviderError, ProviderId, StartedProvider, CONTRACT_VERSION},
+        provider::{
+            CaptureProviders, ProviderError, ProviderId, StartedProvider, CONTRACT_VERSION,
+        },
         CaptureSession, EthernetCaptureSession, FlushClock, PayloadRejection, SessionConfig,
         SessionError, SessionPhase,
     },
