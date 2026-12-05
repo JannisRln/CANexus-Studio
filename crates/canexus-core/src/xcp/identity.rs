@@ -26,19 +26,19 @@ pub enum ElfIdentityError {
 }
 
 #[derive(Clone, Copy)]
-enum Class {
+pub(super) enum Class {
     Elf32,
     Elf64,
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
-    order: ByteOrder,
-    class: Class,
+    pub(super) order: ByteOrder,
+    pub(super) class: Class,
 }
 
 impl<'a> Reader<'a> {
-    fn range(&self, offset: u64, size: u64) -> Result<&'a [u8], ElfIdentityError> {
+    pub(super) fn range(&self, offset: u64, size: u64) -> Result<&'a [u8], ElfIdentityError> {
         let start = usize::try_from(offset).map_err(|_| ElfIdentityError::InvalidTable)?;
         let size = usize::try_from(size).map_err(|_| ElfIdentityError::InvalidTable)?;
         self.bytes
@@ -51,7 +51,7 @@ impl<'a> Reader<'a> {
             .ok_or(ElfIdentityError::InvalidTable)
     }
 
-    fn u16(&self, offset: u64) -> Result<u16, ElfIdentityError> {
+    pub(super) fn u16(&self, offset: u64) -> Result<u16, ElfIdentityError> {
         let bytes = self.range(offset, 2)?.try_into().unwrap();
         Ok(match self.order {
             ByteOrder::LittleEndian => u16::from_le_bytes(bytes),
@@ -59,7 +59,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn u32(&self, offset: u64) -> Result<u32, ElfIdentityError> {
+    pub(super) fn u32(&self, offset: u64) -> Result<u32, ElfIdentityError> {
         let bytes = self.range(offset, 4)?.try_into().unwrap();
         Ok(match self.order {
             ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
@@ -67,7 +67,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn word(&self, offset: u64) -> Result<u64, ElfIdentityError> {
+    pub(super) fn word(&self, offset: u64) -> Result<u64, ElfIdentityError> {
         match self.class {
             Class::Elf32 => self.u32(offset).map(u64::from),
             Class::Elf64 => {
@@ -170,13 +170,18 @@ fn align(value: u64, alignment: u64) -> Result<u64, ElfIdentityError> {
         .ok_or(ElfIdentityError::InvalidNote)
 }
 
-/// Extracts the GNU build-ID bytes from ELF32/ELF64 section or program notes.
-///
-/// Both byte orders are supported. Identical duplicate notes are accepted;
-/// contradictory notes, truncated tables and extended table numbering are
-/// rejected explicitly. No file I/O, allocation, section-name lookup or DWARF
-/// parsing is performed. A valid ELF without a GNU build ID returns `None`.
-pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
+pub(super) struct ElfHeader<'a> {
+    pub(super) reader: Reader<'a>,
+    pub(super) file_type: u16,
+    ph_offset: u64,
+    ph_size: u64,
+    ph_count: u64,
+    pub(super) sh_offset: u64,
+    pub(super) sh_size: u64,
+    pub(super) sh_count: u64,
+}
+
+pub(super) fn parse_elf(bytes: &[u8]) -> Result<ElfHeader<'_>, ElfIdentityError> {
     if !bytes.starts_with(b"\x7fELF") {
         return Err(ElfIdentityError::NotElf);
     }
@@ -224,6 +229,36 @@ pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
     let sh_count = u64::from(sh_count);
     reader.table(ph_offset, ph_size, ph_count, ph_min)?;
     reader.table(sh_offset, sh_size, sh_count, sh_min)?;
+    Ok(ElfHeader {
+        file_type: reader.u16(16)?,
+        reader,
+        ph_offset,
+        ph_size,
+        ph_count,
+        sh_offset,
+        sh_size,
+        sh_count,
+    })
+}
+
+/// Extracts the GNU build-ID bytes from ELF32/ELF64 section or program notes.
+///
+/// Both byte orders are supported. Identical duplicate notes are accepted;
+/// contradictory notes, truncated tables and extended table numbering are
+/// rejected explicitly. No file I/O, allocation, section-name lookup or DWARF
+/// parsing is performed. A valid ELF without a GNU build ID returns `None`.
+pub fn elf_build_id(bytes: &[u8]) -> Result<Option<&[u8]>, ElfIdentityError> {
+    let ElfHeader {
+        reader,
+        ph_offset,
+        ph_size,
+        ph_count,
+        sh_offset,
+        sh_size,
+        sh_count,
+        ..
+    } = parse_elf(bytes)?;
+    let class = reader.class;
     let mut result = None;
     let mut budget = MAX_NOTES;
     for index in 0..ph_count {
