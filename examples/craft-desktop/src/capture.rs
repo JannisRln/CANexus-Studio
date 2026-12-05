@@ -1,3 +1,4 @@
+use crate::recording_controller::RecordingTap;
 use canexus_core::{
     can::CanFrame,
     event::Observed,
@@ -61,7 +62,7 @@ fn automatic_profile(headroom: Option<usize>) -> Result<MemoryProfile, String> {
         })
 }
 
-fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
+pub(crate) fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
     let total = mib
         .checked_mul(MIB)
         .filter(|_| mib >= MIN_RAM_MIB)
@@ -240,12 +241,16 @@ impl Capture {
         output: Arc<Mutex<Snapshot>>,
         manager: ResourceManager,
         pages: Arc<Mutex<PageRequests>>,
+        tap: Arc<RecordingTap>,
     ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
+        tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
             .spawn(move || {
-                if let Err(error) = run(&command, &output, &manager, &pages) {
+                let result = run(&command, &output, &manager, &pages, &tap);
+                tap.reset_epoch();
+                if let Err(error) = result {
                     output.lock().expect("trace snapshot").error = Some(error);
                 }
             })?;
@@ -281,6 +286,7 @@ fn run(
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
     pages: &Mutex<PageRequests>,
+    tap: &RecordingTap,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -316,6 +322,8 @@ fn run(
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
     let mut sequence = 0_u64;
+    // Tick 0 of the synthetic clock maps to this instant in recordings.
+    tap.mark_epoch_now();
     loop {
         let mut fixture = fixtures[(sequence % fixtures.len() as u64) as usize];
         // Millisecond ticks in the synthetic domain are independent of OS scheduling.
@@ -346,8 +354,10 @@ fn run(
         match command.recv_timeout(PERIOD) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
+                    tap.submit(&delivery.batch);
                     append(&mut history, delivery.batch)?;
                 }
+                tap.note_loss(upstream_loss(&session, &receiver));
                 history
                     .trim_for_headroom(
                         &budget,
@@ -363,6 +373,7 @@ fn run(
     thread::scope(|scope| {
         scope.spawn(|| session.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
+            tap.submit(&delivery.batch);
             append(&mut history, delivery.batch)?;
         }
         Ok::<(), String>(())
@@ -372,6 +383,20 @@ fn run(
         history: Some(history),
     }));
     Ok(())
+}
+
+/// Events lost before they reached a recorder: ingest rejections plus
+/// receiver queue drops (monotonic totals).
+fn upstream_loss(session: &CaptureSession, receiver: &Subscription) -> u64 {
+    let rejected = session
+        .status()
+        .sources
+        .first()
+        .map_or(0, |source| source.ingest.rejected_events);
+    let dropped = receiver
+        .status()
+        .map_or(0, |status| status.delivery.dropped_events);
+    rejected.saturating_add(dropped)
 }
 
 /// Waits until `live_bytes` is zero, publishing `waiting_for_release` meanwhile.
@@ -621,8 +646,13 @@ mod tests {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let manager = ResourceManager::new(manual_profile(16).unwrap());
         let pages = Arc::new(Mutex::new(PageRequests::default()));
-        let mut capture =
-            Capture::start(Arc::clone(&snapshot), manager.clone(), Arc::clone(&pages)).unwrap();
+        let mut capture = Capture::start(
+            Arc::clone(&snapshot),
+            manager.clone(),
+            Arc::clone(&pages),
+            RecordingTap::new(),
+        )
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let current = snapshot.lock().unwrap().clone();
