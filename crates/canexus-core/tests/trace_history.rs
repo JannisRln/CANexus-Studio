@@ -746,7 +746,9 @@ fn pressure_trim_releases_only_unpinned_batches_and_preserves_order() {
         0
     );
     assert_eq!(history.version(), version);
-    let removed = history.trim_to(2 * event_size(), 4).unwrap();
+    let removed = history
+        .trim_for_headroom(&capture, bytes, NonZeroUsize::new(1).unwrap())
+        .unwrap();
     assert_eq!(removed.evicted_events, 2);
     assert_eq!(capture.live_bytes(), bytes);
     assert_eq!(history.oldest().unwrap().sequence, 2);
@@ -768,7 +770,16 @@ fn pressure_trim_releases_only_unpinned_batches_and_preserves_order() {
     let pinned = batch.clone();
     history.append(batch).unwrap();
     assert_eq!(capture.live_bytes(), 2 * bytes);
-    assert_eq!(history.trim_to(0, 0).unwrap().evicted_events, 4);
+    assert_eq!(
+        history
+            .trim_for_headroom(&capture, 2 * bytes, NonZeroUsize::new(1).unwrap())
+            .unwrap()
+            .evicted_events,
+        2
+    );
+    assert_eq!(history.stats().retained_events, 2);
+    assert_eq!(capture.available_bytes(), bytes);
+    assert_eq!(history.trim_to(0, 0).unwrap().evicted_events, 2);
     assert_eq!(history.stats().evicted_events, 6);
     assert_eq!(history.stats().reported_input_drops, 0);
     assert_eq!(capture.live_bytes(), bytes);
