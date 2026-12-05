@@ -15,7 +15,7 @@ use std::{
 use crate::{
     can::{CanFormat, CanFrame, CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchLoss, SharedBatch},
+    ingest::{BatchBudget, BatchLoss, SharedBatch},
     SourceId,
 };
 
@@ -426,13 +426,51 @@ impl<T> TraceHistory<T> {
         Ok(removed)
     }
 
+    /// Performs one bounded pressure-relief step on the history worker.
+    ///
+    /// Pass the budget used by the retained batches and a desired free byte
+    /// count for upcoming capture work. Rechecks effective admission headroom
+    /// after every complete batch release, and stops at the work limit even
+    /// when other consumers still pin the data. A concurrent reservation may
+    /// consume the recovered credit; this is not an admission guarantee.
+    /// No configured retention bound changes and no capture loss is reported.
+    pub fn trim_for_headroom(
+        &mut self,
+        budget: &BatchBudget,
+        min_free_bytes: usize,
+        max_eviction_batches: NonZeroUsize,
+    ) -> Result<AppendResult, HistoryError> {
+        if self.batches.is_empty() || budget.available_bytes() >= min_free_bytes {
+            return Ok(AppendResult::default());
+        }
+        let next_version = self
+            .version
+            .checked_add(1)
+            .ok_or(HistoryError::VersionExhausted)?;
+        let removed = self.evict_while(|_, count| {
+            count < max_eviction_batches.get() && budget.available_bytes() < min_free_bytes
+        });
+        if removed.evicted_batches != 0 {
+            self.version = next_version;
+        }
+        Ok(removed)
+    }
+
     fn evict_to(&mut self, max_event_bytes: usize, max_batches: usize) -> AppendResult {
+        self.evict_while(|history, _| {
+            history.batches.len() > max_batches
+                || history.stats.retained_event_bytes > max_event_bytes
+        })
+    }
+
+    fn evict_while(
+        &mut self,
+        mut should_evict: impl FnMut(&Self, usize) -> bool,
+    ) -> AppendResult {
         let mut removed = AppendResult::default();
         let mut first_evicted = None;
         let mut last_evicted = None;
-        while self.batches.len() > max_batches
-            || self.stats.retained_event_bytes > max_event_bytes
-        {
+        while !self.batches.is_empty() && should_evict(self, removed.evicted_batches) {
             let oldest = self.batches.pop_front().expect("budget requires oldest");
             let events = oldest.events();
             first_evicted.get_or_insert(events[0].id.sequence);
