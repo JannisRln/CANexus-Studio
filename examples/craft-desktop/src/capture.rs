@@ -78,7 +78,7 @@ pub struct Snapshot {
     pub retained: usize,
     pub oldest: Option<u64>,
     pub newest: Option<u64>,
-    pub(crate) archive: Option<Arc<TraceHistory<CanFrame>>>,
+    pub(crate) archive: Option<Arc<StoppedHistory>>,
     pub accepted: u64,
     pub rejected: u64,
     pub receiver_loss: u64,
@@ -105,9 +105,32 @@ impl Snapshot {
         let Some(history) = &self.archive else {
             return Ok(false);
         };
-        (self.rows, self.comparison_rows) = project_pages(history, anchors)?;
+        (self.rows, self.comparison_rows) = project_pages(history.history(), anchors)?;
         self.anchors = anchors;
         Ok(true)
+    }
+}
+
+/// Owns the stopped measurement. Free large histories away from the GUI
+/// when the last snapshot owner releases the archive.
+pub(crate) struct StoppedHistory {
+    history: Option<TraceHistory<CanFrame>>,
+}
+
+impl StoppedHistory {
+    fn history(&self) -> &TraceHistory<CanFrame> {
+        self.history.as_ref().expect("live archive")
+    }
+}
+
+impl Drop for StoppedHistory {
+    fn drop(&mut self) {
+        if let Some(history) = self.history.take() {
+            // If spawning fails, Rust drops the moved closure and its history.
+            let _ = thread::Builder::new()
+                .name("trace-release".into())
+                .spawn(move || drop(history));
+        }
     }
 }
 
@@ -181,6 +204,15 @@ fn run(
     let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest)
         .map_err(|error| format!("Cannot size capture queue: {error:?}"))?;
     let budget = manager.capture_budget();
+    // The preview has one capture session. A previous stopped archive can
+    // still be releasing its leases after the GUI has replaced the snapshot.
+    // Do not admit new capture work until that domain has been drained.
+    while budget.live_bytes() != 0 {
+        match command.recv_timeout(Duration::from_millis(10)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
     let headroom = (CAPTURE_QUEUE_BATCHES + 2)
         .checked_mul(batch_bytes)
         .ok_or("Capture queue headroom overflow")?;
@@ -255,7 +287,9 @@ fn run(
         Ok::<(), String>(())
     })?;
     publish(output, &history, &session, &receiver, &budget, pages)?;
-    output.lock().expect("trace snapshot").archive = Some(Arc::new(history));
+    output.lock().expect("trace snapshot").archive = Some(Arc::new(StoppedHistory {
+        history: Some(history),
+    }));
     Ok(())
 }
 
