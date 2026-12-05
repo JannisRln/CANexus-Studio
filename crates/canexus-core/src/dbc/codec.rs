@@ -25,7 +25,28 @@ pub struct DbcDecodedSignal<'a> {
     pub label: Option<&'a str>,
 }
 
+/// Value of one successfully decoded signal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DbcDecodedValue<'a> {
+    /// Exact integer or float extraction.
+    pub raw: DbcSignalRaw,
+    /// `raw * factor + offset`.
+    pub physical: f64,
+    /// Value-table label for the raw integer, when one is defined.
+    pub label: Option<&'a str>,
+}
+
+/// Per-signal decode result from [`DbcMessage::decode_signals`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DbcSignalOutcome<'a> {
+    /// Definition that was decoded.
+    pub signal: &'a DbcSignal,
+    /// Decoded value or the reason this signal is unavailable.
+    pub result: Result<DbcDecodedValue<'a>, DbcDecodeError>,
+}
+
 /// Failure while encoding physical values into a payload.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DbcMessageEncodeError {
     /// A supplied name matches no signal of the message.
@@ -89,49 +110,79 @@ fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 impl DbcMessage {
-    /// Decodes every signal that is active for `frame`.
-    ///
-    /// A signal with a multiplex condition is returned only when its
-    /// multiplexor chain is active and each multiplexor value lies in the
-    /// selecting ranges. Signals appear in definition order. Remote frames,
-    /// payloads too short for an active signal and non-finite results are
-    /// typed errors; nothing is decoded partially.
+    /// Decodes every signal that is active for `frame`, failing on the first
+    /// per-signal error. Use [`Self::decode_signals`] to keep other signals.
     pub fn decode(&self, frame: &CanFrame) -> Result<Vec<DbcDecodedSignal<'_>>, DbcDecodeError> {
+        self.decode_signals(frame)?
+            .into_iter()
+            .map(|outcome| {
+                outcome.result.map(|value| DbcDecodedSignal {
+                    signal: outcome.signal,
+                    raw: value.raw,
+                    physical: value.physical,
+                    label: value.label,
+                })
+            })
+            .collect()
+    }
+
+    /// Decodes every signal that is active for `frame`, reporting failures
+    /// per signal.
+    ///
+    /// A signal with a multiplex condition is included only when its
+    /// multiplexor chain is active and each multiplexor value lies in the
+    /// selecting ranges. A truncated payload, non-finite float or overflow
+    /// affects only the signals that depend on it; others still decode.
+    /// Signals appear in definition order. Only a remote frame is a
+    /// frame-level error.
+    pub fn decode_signals(
+        &self,
+        frame: &CanFrame,
+    ) -> Result<Vec<DbcSignalOutcome<'_>>, DbcDecodeError> {
         if frame.flags().remote {
             return Err(DbcDecodeError::RemoteFrame);
         }
-        let mut values: Vec<Option<Option<u64>>> = vec![None; self.signals.len()];
-        let mut decoded = Vec::new();
+        let mut values: Vec<Option<Result<Option<u64>, DbcDecodeError>>> =
+            vec![None; self.signals.len()];
+        let mut outcomes = Vec::new();
         for (index, signal) in self.signals.iter().enumerate() {
-            if !self.is_active(index, frame, &mut values)? {
-                continue;
-            }
-            let raw = signal.layout.decode_signal(frame)?;
-            let physical = match raw {
-                DbcSignalRaw::Integer(raw) => signal.conversion.convert(raw)?.physical,
-                DbcSignalRaw::Float(value) => {
-                    let physical = signal.conversion.convert_float(value);
-                    if !physical.is_finite() {
-                        return Err(DbcDecodeError::NonFiniteResult);
-                    }
-                    physical
-                }
+            let result = match self.is_active(index, frame, &mut values) {
+                Ok(false) => continue,
+                Ok(true) => Self::decode_one(signal, frame),
+                Err(error) => Err(error),
             };
-            decoded.push(DbcDecodedSignal {
-                signal,
-                raw,
-                physical,
-                label: signal.label(raw),
-            });
+            outcomes.push(DbcSignalOutcome { signal, result });
         }
-        Ok(decoded)
+        Ok(outcomes)
+    }
+
+    fn decode_one<'a>(
+        signal: &'a DbcSignal,
+        frame: &CanFrame,
+    ) -> Result<DbcDecodedValue<'a>, DbcDecodeError> {
+        let raw = signal.layout.decode_signal(frame)?;
+        let physical = match raw {
+            DbcSignalRaw::Integer(raw) => signal.conversion.convert(raw)?.physical,
+            DbcSignalRaw::Float(value) => {
+                let physical = signal.conversion.convert_float(value);
+                if !physical.is_finite() {
+                    return Err(DbcDecodeError::NonFiniteResult);
+                }
+                physical
+            }
+        };
+        Ok(DbcDecodedValue {
+            raw,
+            physical,
+            label: signal.label(raw),
+        })
     }
 
     fn is_active(
         &self,
         index: usize,
         frame: &CanFrame,
-        values: &mut [Option<Option<u64>>],
+        values: &mut [Option<Result<Option<u64>, DbcDecodeError>>],
     ) -> Result<bool, DbcDecodeError> {
         let mut current = index;
         // Import guarantees an acyclic chain; the bound is defensive.
@@ -143,11 +194,11 @@ impl DbcMessage {
             let value = match values[parent] {
                 Some(value) => value,
                 None => {
-                    let value = multiplexor_value(&self.signals[parent], frame)?;
+                    let value = multiplexor_value(&self.signals[parent], frame);
                     values[parent] = Some(value);
                     value
                 }
-            };
+            }?;
             let Some(value) = value else {
                 return Ok(false);
             };

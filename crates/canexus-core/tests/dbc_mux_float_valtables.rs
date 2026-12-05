@@ -864,36 +864,43 @@ fn resource_limits_are_enforced() {
         import(&at_limit).value_tables[0].entries.len(),
         MAX_VALUE_ENTRIES
     );
+    // Oversized statements are skipped with a per-statement diagnostic.
+    let limit_kinds = |text: &str| {
+        let report = import(text);
+        assert!(report.value_tables.is_empty());
+        kinds(&report)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect::<Vec<_>>()
+    };
     let over = format!("VAL_TABLE_ T {};\n", entries(MAX_VALUE_ENTRIES + 1));
     assert_eq!(
-        import_dbc(DbcSourceId::new(1), true, &over)
-            .unwrap_err()
-            .kind,
-        DbcImportErrorKind::LimitExceeded
+        limit_kinds(&over),
+        [DbcDiagnosticKind::StatementLimitExceeded]
     );
     let label = "x".repeat(MAX_LABEL_BYTES + 1);
     assert_eq!(
-        import_dbc(
-            DbcSourceId::new(1),
-            true,
-            &format!("VAL_TABLE_ T 1 \"{label}\";\n")
-        )
-        .unwrap_err()
-        .kind,
-        DbcImportErrorKind::LimitExceeded
+        limit_kinds(&format!("VAL_TABLE_ T 1 \"{label}\";\n")),
+        [DbcDiagnosticKind::StatementLimitExceeded]
     );
     let ranges = (0..=MAX_MULTIPLEX_RANGES)
-        .map(|i| format!("{i}-{i}"))
+        .map(|i| format!("{}-{}", i * 2, i * 2))
         .collect::<Vec<_>>()
         .join(",");
     let text = format!(
         "BO_ 1 M: 1 ECU\n SG_ X : 0|8@1+ (1,0) [0|0] \"\" ECU\nSG_MUL_VAL_ 1 X M {ranges};\n"
     );
     assert_eq!(
-        import_dbc(DbcSourceId::new(1), true, &text)
-            .unwrap_err()
-            .kind,
-        DbcImportErrorKind::LimitExceeded
+        limit_kinds(&text),
+        [DbcDiagnosticKind::StatementLimitExceeded]
+    );
+    // Invalid packed message IDs are per-statement diagnostics as well.
+    assert_eq!(
+        limit_kinds("VAL_ 2684354560 X 1 \"a\";\nSG_MUL_VAL_ 2684354560 X M 0-1;\n"),
+        [
+            DbcDiagnosticKind::InvalidMessageId,
+            DbcDiagnosticKind::InvalidMessageId
+        ]
     );
     let mut many = String::from("BO_ 1 M: 64 ECU\n");
     for i in 0..513 {
@@ -946,4 +953,120 @@ fn namespace_symbols_and_remote_frames_are_not_declarations() {
         msg.decode(&remote).unwrap_err(),
         DbcDecodeError::RemoteFrame
     );
+}
+
+#[test]
+fn hostile_overlap_and_range_input_completes_quickly() {
+    // One multiplexor, 511 signals on the same bits, each selected by 256
+    // ranges that overlap every other signal's ranges.
+    let mut text =
+        String::from("BO_ 1 Hostile: 64 ECU\n SG_ Sel M : 0|8@1+ (1,0) [0|0] \"\" ECU\n");
+    for i in 0..511 {
+        text.push_str(&format!(" SG_ S{i} m0 : 8|8@1+ (1,0) [0|0] \"\" ECU\n"));
+    }
+    for i in 0..511 {
+        let ranges = (0..256)
+            .map(|k| format!("{}-{}", k * 4, k * 4 + 2 + i % 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!("SG_MUL_VAL_ 1 S{i} Sel {ranges};\n"));
+    }
+    let started = std::time::Instant::now();
+    let report = import(&text);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(report.diagnostics.len(), 1024);
+    assert!(report.diagnostics_truncated);
+    // Disjoint 256-range selectors on shared bits are analysed and accepted.
+    let mut text = String::from("BO_ 1 Calm: 64 ECU\n SG_ Sel M : 0|8@1+ (1,0) [0|0] \"\" ECU\n");
+    for i in 0..2 {
+        text.push_str(&format!(" SG_ S{i} m0 : 8|8@1+ (1,0) [0|0] \"\" ECU\n"));
+    }
+    for i in 0..2 {
+        let ranges = (0..128)
+            .map(|k| format!("{}-{}", k * 2 + i, k * 2 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        text.push_str(&format!("SG_MUL_VAL_ 1 S{i} Sel {ranges};\n"));
+    }
+    assert!(import(&text).diagnostics.is_empty());
+}
+
+#[test]
+fn compatibility_parser_fails_closed_on_every_error_diagnostic() {
+    for text in [
+        // Dropped signal: float width mismatch.
+        "BO_ 1 M: 8 ECU\n SG_ X : 0|16@1+ (1,0) [0|0] \"\" ECU\nSIG_VALTYPE_ 1 X : 1;\n",
+        // Orphan multiplexed signal.
+        "BO_ 1 M: 8 ECU\n SG_ X m0 : 0|8@1+ (1,0) [0|0] \"\" ECU\n",
+        // Unknown VAL_ target.
+        "BO_ 1 M: 8 ECU\n SG_ X : 0|8@1+ (1,0) [0|0] \"\" ECU\nVAL_ 1 Y 1 \"a\";\n",
+    ] {
+        let error = parse_dbc_source(DbcSourceId::new(1), true, text).unwrap_err();
+        assert!(error.line > 0, "{text}");
+        assert!(import_dbc(DbcSourceId::new(1), true, text).is_ok());
+    }
+    // Warnings alone are accepted.
+    let overlap = "BO_ 1 M: 8 ECU\n SG_ A : 0|8@1+ (1,0) [0|0] \"\" ECU\n SG_ B : 4|8@1+ (1,0) [0|0] \"\" ECU\n";
+    assert!(parse_dbc_source(DbcSourceId::new(1), true, overlap).is_ok());
+}
+
+#[test]
+fn decode_reports_failures_per_signal_without_losing_others() {
+    let msg = message(FLOATS, 100);
+    let mut data = [0u8; 16];
+    data[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    data[4..8].copy_from_slice(&1.0f32.to_be_bytes());
+    let outcomes = msg.decode_signals(&frame(100, &data)).unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].result, Err(DbcDecodeError::NonFiniteResult));
+    assert_eq!(outcomes[1].result.unwrap().physical, 3.0);
+    assert_eq!(outcomes[2].result.unwrap().physical, 0.0);
+
+    // A short payload fails only the signals that do not fit.
+    let outcomes = msg.decode_signals(&frame(100, &[0; 8])).unwrap();
+    assert!(outcomes[0].result.is_ok() && outcomes[1].result.is_ok());
+    assert!(matches!(
+        outcomes[2].result,
+        Err(DbcDecodeError::TruncatedPayload { .. })
+    ));
+    // The strict wrapper still reports the first failure.
+    assert!(msg.decode(&frame(100, &[0; 8])).is_err());
+
+    // A truncated multiplexor makes its dependants unavailable too.
+    let mux = message(MUX, 200);
+    let outcomes = mux.decode_signals(&frame(200, &[])).unwrap();
+    assert!(outcomes.iter().all(|o| o.result.is_err()));
+}
+
+#[test]
+fn transitively_dropped_dependants_and_dropped_base_are_diagnosed() {
+    let text = concat!(
+        "BO_ 1 M: 2 ECU\n",
+        " SG_ Sel M : 8|16@1+ (1,0) [0|0] \"\" ECU\n",
+        " SG_ Kid m0 : 0|8@1+ (1,0) [0|0] \"\" ECU\n",
+        " SG_ Other M : 0|8@1+ (1,0) [0|0] \"\" ECU\n",
+        "BO_ 2 N: 8 ECU\n",
+        " SG_ P m0M : 0|8@1+ (1,0) [0|0] \"\" ECU\n",
+        " SG_ Q m0M : 8|8@1+ (1,0) [0|0] \"\" ECU\n",
+        " SG_ Leaf m0 : 16|8@1+ (1,0) [0|0] \"\" ECU\n",
+        "SG_MUL_VAL_ 2 P Q 0-0;\n",
+        "SG_MUL_VAL_ 2 Q P 0-0;\n",
+        "SG_MUL_VAL_ 2 Leaf Q 0-0;\n"
+    );
+    let report = import(text);
+    let on = |id: u16| -> Vec<_> {
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.message == CanId::standard(id))
+            .map(|d| (d.kind, d.signal.clone().unwrap()))
+            .collect()
+    };
+    // Sel is the base but exceeds the DLC; its dependant and the second `M`
+    // are diagnosed instead of silently adopting `Other` as the multiplexor.
+    let first = on(1);
+    assert!(first.contains(&(DbcDiagnosticKind::SignalOutOfMessage, "Sel".into())));
+    assert!(first.contains(&(DbcDiagnosticKind::MultipleMultiplexors, "Other".into())));
+    assert!(first.contains(&(DbcDiagnosticKind::InvalidMultiplexor, "Kid".into())));
+    assert!(message(text, 1).signals.is_empty());
 }

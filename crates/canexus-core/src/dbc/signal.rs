@@ -135,6 +135,7 @@ pub struct DbcPhysicalValue {
 
 /// Invalid signal geometry or an incompatible observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DbcDecodeError {
     /// Integer signal length must be between one and 64 bits.
     InvalidLength,
@@ -161,6 +162,7 @@ pub enum DbcDecodeError {
 
 /// Failure to convert a physical value to raw bits or to write it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DbcEncodeError {
     /// The physical value was NaN or infinite.
     NonFiniteValue,

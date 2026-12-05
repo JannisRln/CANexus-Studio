@@ -13,9 +13,12 @@ This increment extends the [integer text import](DEV-011-dbc-text-import.md), [i
 
 ## Behaviour notes
 
-- `parse_dbc_source` stays source-compatible and keeps its strict DLC and unknown `SIG_VALTYPE_` errors; use `import_dbc` for diagnostics and named tables. `DbcImportErrorKind::MultiplexedSignal` and `NonIntegerSignal` remain in the enum but are no longer produced.
+- `parse_dbc_source` stays source-compatible and fails closed on every error-severity diagnostic (`InconsistentDefinition` for kinds without a legacy equivalent); use `import_dbc` for diagnostics and named tables. `DbcImportErrorKind::MultiplexedSignal` and `NonIntegerSignal` remain in the enum but are no longer produced.
 - A signal with an error diagnostic is excluded from the message instead of being decoded ambiguously. Overlapping signals are kept (warning) and encoded in definition order.
 - The DBC `[min|max]` range is exposed but not enforced; encoding rejects only values the raw width, sign or float type cannot hold. Unsupplied signals are written as raw zero.
+- `DbcMessage::decode_signals` reports failures per signal (`DbcSignalOutcome`); `decode` is the strict wrapper. The CLI marks such signals `unavailable:<error>` with physical `nan` and exits non-zero when the import has error diagnostics.
+- `SG_MUL_VAL_` ranges are sorted and merged at import, so exclusivity checks are linear; overlap analysis has a fixed work budget and stops at the diagnostics limit (`diagnostics_truncated`). Oversized `VAL_`/`VAL_TABLE_`/`SG_MUL_VAL_` statements and invalid packed IDs there are per-statement diagnostics, not import errors.
+- API stability: `DbcSignal`, `DbcDiagnosticKind`, `DbcSeverity`, `DbcImportErrorKind`, `DbcDecodeError`, `DbcEncodeError` and `DbcMessageEncodeError` are `#[non_exhaustive]`.
 - Limits: 16 MiB text, 16384 messages, 512 signals per message, 4096 named tables, 4096 entries per table, 256-byte labels, 256 multiplex ranges per signal, 1024 retained diagnostics.
 - The CLI `virtual-signals` path now decodes through `DbcMessage::decode` and prints diagnostics on stderr; its TSV columns are unchanged.
 
