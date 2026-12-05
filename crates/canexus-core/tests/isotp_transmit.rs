@@ -41,7 +41,12 @@ fn classic() -> TxConfig {
     )
 }
 
-fn classic_flow(config: TxConfig, status: FlowStatus, block: u8, separation: SeparationTime) -> CanFrame {
+fn classic_flow(
+    config: TxConfig,
+    status: FlowStatus,
+    block: u8,
+    separation: SeparationTime,
+) -> CanFrame {
     TxLink::new(
         config.flow_id,
         config.flow_addressing,
