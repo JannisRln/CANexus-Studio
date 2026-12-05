@@ -4,7 +4,7 @@
 
 ## Confirmed product behavior
 
-CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **only one additional CANexus project file**, provisionally named `canexus.toml`; existing DBC, A2L, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
+CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **only one additional CANexus project file**, provisionally named `canexus.toml`; existing DBC, ELF build artifacts, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
 
 For example:
 
@@ -12,7 +12,7 @@ For example:
 ECU/
 ├── src/
 ├── config/network.dbc
-├── calibration/ecu.a2l
+├── build/firmware.elf
 ├── diagnostics/uds.yaml
 └── canexus.toml
 ```
