@@ -44,10 +44,7 @@ fn raw_server_golden_packets() {
     assert_eq!(ecu.process(&[]), None);
     assert_eq!(ecu.process(&[0xfd]), None);
     assert_eq!(ecu.process(&[0xfe]), None);
-    assert_eq!(
-        ecu.process(&[0xff, 1]).unwrap().as_bytes(),
-        &[0xfe, 0x22]
-    );
+    assert_eq!(ecu.process(&[0xff, 1]).unwrap().as_bytes(), &[0xfe, 0x22]);
     assert!(!ecu.is_connected());
     assert_eq!(
         ecu.process(&[0xff, 0]).unwrap().as_bytes(),
@@ -308,7 +305,10 @@ fn delivery_deadline_and_loss_require_explicit_recovery() {
     for (delivery, ecu_connected) in [
         (Delivery::DropRequest, false),
         (Delivery::DropResponse, true),
-        (Delivery::ReplyAfter(TIMEOUT + Duration::from_nanos(1)), true),
+        (
+            Delivery::ReplyAfter(TIMEOUT + Duration::from_nanos(1)),
+            true,
+        ),
     ] {
         let mut link = VirtualLink::new(VirtualEcu::new(config(), &[]).unwrap());
         assert_eq!(link.connect(delivery, TIMEOUT), Err(LinkError::Timeout));
