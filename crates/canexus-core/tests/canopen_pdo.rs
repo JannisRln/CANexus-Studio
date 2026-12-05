@@ -574,13 +574,7 @@ fn virtual_adapter_decodes_multiple_nodes_without_mutating_raw_frames() {
 #[test]
 fn eight_fields_and_invalid_final_value_are_handled_atomically() {
     let route = route(Kind::Transmit);
-    let mapping = Mapping::compile(
-        route,
-        1,
-        &dictionary(),
-        &[word(STATUS, 8); 8],
-    )
-    .unwrap();
+    let mapping = Mapping::compile(route, 1, &dictionary(), &[word(STATUS, 8); 8]).unwrap();
     let raw = observed(route, frame(route.id, &[0, 1, 0, 1, 0, 1, 0, 1]));
     let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
     let slots: Vec<_> = decoded.samples().map(|sample| sample.slot).collect();
@@ -601,12 +595,19 @@ fn full_width_pdo_retains_every_bit() {
     let route = route(Kind::Transmit);
     let address = Address::new(0x2003, 0);
     let dictionary = Dictionary::new(
-        vec![entry(address, DataType::Unsigned(Width::Bits64), PdoAccess::Transmit)],
+        vec![entry(
+            address,
+            DataType::Unsigned(Width::Bits64),
+            PdoAccess::Transmit,
+        )],
         1,
     )
     .unwrap();
     let mapping = Mapping::compile(route, 99, &dictionary, &[word(address, 64)]).unwrap();
     let raw = observed(route, frame(route.id, &[0xff; 8]));
     let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
-    assert_eq!(decoded.samples().next().unwrap().value, Value::Unsigned(u64::MAX));
+    assert_eq!(
+        decoded.samples().next().unwrap().value,
+        Value::Unsigned(u64::MAX)
+    );
 }
