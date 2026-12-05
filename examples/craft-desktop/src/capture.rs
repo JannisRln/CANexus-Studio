@@ -29,7 +29,18 @@ pub struct Snapshot {
     pub rejected: u64,
     pub receiver_loss: u64,
     pub evicted: u64,
+    /// Capture queue and shared backing high-water marks from the worker.
+    pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapturePressure {
+    pub queue_peak_batches: usize,
+    pub queue_capacity_batches: usize,
+    pub shared_batch_target_bytes: usize,
+    pub shared_batch_limit_bytes: usize,
+    pub shared_batch_peak_bytes: usize,
 }
 
 pub struct Capture {
@@ -93,7 +104,7 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
     let capture_limit = capture_target.max(CAPTURE_MINIMUM_LIMIT_BYTES);
     let budget = BatchBudget::with_burst_reserve(capture_target, capture_limit)
         .ok_or("Invalid capture target and burst limit")?;
-    let session = CaptureSession::start(config, budget, &[SOURCE])
+    let session = CaptureSession::start(config, budget.clone(), &[SOURCE])
         .map_err(|error| format!("Cannot start capture: {error:?}"))?;
     let receiver = session
         .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
@@ -140,7 +151,7 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
                 while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                     append(&mut history, delivery.batch)?;
                 }
-                publish(output, &history, &session, &receiver)?;
+                publish(output, &history, &session, &receiver, &budget)?;
             }
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -152,7 +163,7 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
         }
         Ok::<(), String>(())
     })?;
-    publish(output, &history, &session, &receiver)
+    publish(output, &history, &session, &receiver, &budget)
 }
 
 fn append(
@@ -170,8 +181,10 @@ fn publish(
     history: &TraceHistory<CanFrame>,
     session: &CaptureSession,
     receiver: &Subscription,
+    budget: &BatchBudget,
 ) -> Result<(), String> {
     let status = session.status();
+    let receiver_status = receiver.status().expect("attached receiver");
     let rows = history
         .page_with(
             PageRequest {
@@ -189,12 +202,15 @@ fn publish(
         rows,
         accepted: status.sources[0].ingest.accepted_events,
         rejected: status.sources[0].ingest.rejected_events,
-        receiver_loss: receiver
-            .status()
-            .expect("attached receiver")
-            .delivery
-            .dropped_events,
+        receiver_loss: receiver_status.delivery.dropped_events,
         evicted: history.stats().evicted_events,
+        pressure: Some(CapturePressure {
+            queue_peak_batches: receiver_status.peak_pending_batches,
+            queue_capacity_batches: CAPTURE_QUEUE_BATCHES,
+            shared_batch_target_bytes: budget.target_bytes(),
+            shared_batch_limit_bytes: budget.limit_bytes(),
+            shared_batch_peak_bytes: budget.peak_bytes(),
+        }),
         error: None,
     };
     Ok(())
@@ -237,6 +253,16 @@ mod tests {
             .any(|event| event.value.flags().format == CanFormat::Classic));
         assert_eq!(result.accepted, result.rows.len() as u64);
         assert_eq!(result.receiver_loss, 0);
+        let pressure = result
+            .pressure
+            .expect("worker publishes pressure diagnostics");
+        assert!(pressure.queue_capacity_batches > 0);
+        assert!(pressure.queue_peak_batches > 0);
+        assert!(pressure.queue_peak_batches <= pressure.queue_capacity_batches);
+        assert!(pressure.shared_batch_target_bytes > 0);
+        assert!(pressure.shared_batch_target_bytes <= pressure.shared_batch_limit_bytes);
+        assert!(pressure.shared_batch_peak_bytes > 0);
+        assert!(pressure.shared_batch_peak_bytes <= pressure.shared_batch_limit_bytes);
         assert!(result
             .rows
             .windows(2)
