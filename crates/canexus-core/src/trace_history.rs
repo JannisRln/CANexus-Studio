@@ -15,7 +15,7 @@ use std::{
 use crate::{
     can::{CanFormat, CanFrame, CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchLoss, SharedBatch},
+    ingest::{BatchBudget, BatchLoss, BoundedIngest, IngestConfig, SharedBatch},
     SourceId,
 };
 
@@ -46,6 +46,28 @@ impl HistoryLimits {
             max_batches: NonZeroUsize::new(max_batches).ok_or(HistoryError::InvalidLimit)?,
             max_page_rows: NonZeroUsize::new(max_page_rows).ok_or(HistoryError::InvalidLimit)?,
         })
+    }
+
+    /// Derives retention slots and inline capacity from the charged size of a
+    /// configured ingest batch. Sparse batches consume the same slot budget
+    /// as full batches, so a small flush cannot bypass the backing-byte limit.
+    ///
+    /// The caller reserves capture staging/queue headroom separately and must
+    /// use a shared BatchBudget for actual backing allocations. History deque
+    /// metadata, heap payloads and pinned consumers need separate accounting.
+    pub fn from_ingest_budget<T>(
+        retention_bytes: usize,
+        config: IngestConfig,
+        max_page_rows: usize,
+    ) -> Result<Self, HistoryError> {
+        let batch_bytes =
+            BoundedIngest::<T>::batch_bytes(config).map_err(|_| HistoryError::BatchTooLarge)?;
+        let slots = retention_bytes / batch_bytes;
+        let event_bytes = slots
+            .checked_mul(config.batch_events())
+            .and_then(|events| events.checked_mul(size_of::<Observed<T>>()))
+            .ok_or(HistoryError::BatchTooLarge)?;
+        Self::new(event_bytes, slots, max_page_rows)
     }
 
     /// Maximum retained inline event bytes, excluding metadata and external owners.
@@ -164,6 +186,18 @@ pub struct PageRequest {
     pub cursor: Option<PageCursor>,
     /// Requested maximum rows, in `1..=max_page_rows`.
     pub limit: usize,
+}
+
+/// Stable source-local anchor for an unfiltered sequence page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SequenceAnchor {
+    /// Latest retained page.
+    #[default]
+    Latest,
+    /// First retained event at or after this sequence.
+    AtOrAfter(u64),
+    /// Last retained page strictly before this sequence.
+    Before(u64),
 }
 
 /// Borrowed, zero-copy event references from a retained history version.
@@ -382,12 +416,90 @@ impl<T> TraceHistory<T> {
             .checked_add(1)
             .ok_or(HistoryError::VersionExhausted)?;
 
+        let removed = self.evict_to(
+            self.limits.max_event_bytes() - bytes,
+            self.limits.max_batches() - 1,
+        );
+        self.stats.retained_events += events.len();
+        self.stats.retained_event_bytes += bytes;
+        self.stats.admitted_events = self
+            .stats
+            .admitted_events
+            .saturating_add(events.len() as u64);
+        self.last_sequence = previous;
+        self.version = next_version;
+        self.batches.push_back(batch);
+        self.stats.retained_batches = self.batches.len();
+        Ok(removed)
+    }
+
+    /// Releases the oldest complete batches until the requested bounds are met.
+    ///
+    /// The retention worker may call this in response to memory pressure, without
+    /// waiting for a new batch to be admitted. Zero bounds clear retained data.
+    /// The configured append limits remain unchanged. Actual removal invalidates
+    /// cursors and increments retention counters, never capture-loss counters.
+    /// Other owners may still pin the allocation; inspect the shared budget
+    /// after trimming to determine how many backing bytes were actually freed.
+    pub fn trim_to(
+        &mut self,
+        max_event_bytes: usize,
+        max_batches: usize,
+    ) -> Result<AppendResult, HistoryError> {
+        if self.stats.retained_event_bytes <= max_event_bytes && self.batches.len() <= max_batches {
+            return Ok(AppendResult::default());
+        }
+        let next_version = self
+            .version
+            .checked_add(1)
+            .ok_or(HistoryError::VersionExhausted)?;
+        let removed = self.evict_to(max_event_bytes, max_batches);
+        self.version = next_version;
+        Ok(removed)
+    }
+
+    /// Performs one bounded pressure-relief step on the history worker.
+    ///
+    /// Pass the budget used by the retained batches and a desired free byte
+    /// count for upcoming capture work. Rechecks effective admission headroom
+    /// after every complete batch release, and stops at the work limit even
+    /// when other consumers still pin the data. A concurrent reservation may
+    /// consume the recovered credit; this is not an admission guarantee.
+    /// No configured retention bound changes and no capture loss is reported.
+    pub fn trim_for_headroom(
+        &mut self,
+        budget: &BatchBudget,
+        min_free_bytes: usize,
+        max_eviction_batches: NonZeroUsize,
+    ) -> Result<AppendResult, HistoryError> {
+        if self.batches.is_empty() || budget.available_bytes() >= min_free_bytes {
+            return Ok(AppendResult::default());
+        }
+        let next_version = self
+            .version
+            .checked_add(1)
+            .ok_or(HistoryError::VersionExhausted)?;
+        let removed = self.evict_while(|_, count| {
+            count < max_eviction_batches.get() && budget.available_bytes() < min_free_bytes
+        });
+        if removed.evicted_batches != 0 {
+            self.version = next_version;
+        }
+        Ok(removed)
+    }
+
+    fn evict_to(&mut self, max_event_bytes: usize, max_batches: usize) -> AppendResult {
+        self.evict_while(|history, _| {
+            history.batches.len() > max_batches
+                || history.stats.retained_event_bytes > max_event_bytes
+        })
+    }
+
+    fn evict_while(&mut self, mut should_evict: impl FnMut(&Self, usize) -> bool) -> AppendResult {
         let mut removed = AppendResult::default();
         let mut first_evicted = None;
         let mut last_evicted = None;
-        while self.batches.len() >= self.limits.max_batches()
-            || self.stats.retained_event_bytes > self.limits.max_event_bytes() - bytes
-        {
+        while !self.batches.is_empty() && should_evict(self, removed.evicted_batches) {
             let oldest = self.batches.pop_front().expect("budget requires oldest");
             let events = oldest.events();
             first_evicted.get_or_insert(events[0].id.sequence);
@@ -415,17 +527,8 @@ impl<T> TraceHistory<T> {
             .stats
             .evicted_batches
             .saturating_add(removed.evicted_batches as u64);
-        self.stats.retained_events += events.len();
-        self.stats.retained_event_bytes += bytes;
-        self.stats.admitted_events = self
-            .stats
-            .admitted_events
-            .saturating_add(events.len() as u64);
-        self.last_sequence = previous;
-        self.version = next_version;
-        self.batches.push_back(batch);
         self.stats.retained_batches = self.batches.len();
-        Ok(removed)
+        removed
     }
 
     /// Records a known consumer-input loss without treating it as RAM eviction.
@@ -535,6 +638,65 @@ impl<T> TraceHistory<T> {
             next: None,
             version: self.version,
         })
+    }
+
+    /// Returns at most one chronological page by source-local sequence.
+    ///
+    /// Gaps are skipped; a start below retention begins at the oldest
+    /// available observation. An anchor with no matching range returns an
+    /// empty page. Binary search locates the boundary batch and only
+    /// page-sized references are allocated.
+    pub fn sequence_page(
+        &self,
+        anchor: SequenceAnchor,
+        limit: usize,
+    ) -> Result<Vec<&Observed<T>>, PageError> {
+        if limit == 0 || limit > self.limits.max_page_rows() {
+            return Err(PageError::PageLimitExceeded);
+        }
+        let mut rows = Vec::with_capacity(limit.min(self.stats.retained_events));
+        if let SequenceAnchor::AtOrAfter(start) = anchor {
+            let first_batch = self.batches.partition_point(|batch| {
+                batch.events().last().expect("nonempty batch").id.sequence < start
+            });
+            for (index, batch) in self.batches.iter().enumerate().skip(first_batch) {
+                let events = batch.events();
+                let first_event = if index == first_batch {
+                    events.partition_point(|event| event.id.sequence < start)
+                } else {
+                    0
+                };
+                rows.extend(events[first_event..].iter().take(limit - rows.len()));
+                if rows.len() == limit {
+                    break;
+                }
+            }
+        } else {
+            let before = match anchor {
+                SequenceAnchor::Before(sequence) => Some(sequence),
+                _ => None,
+            };
+            let end_batch = before.map_or(self.batches.len(), |sequence| {
+                self.batches
+                    .partition_point(|batch| batch.events()[0].id.sequence < sequence)
+            });
+            for (index, batch) in self.batches.iter().take(end_batch).enumerate().rev() {
+                let events = batch.events();
+                let end_event = if index + 1 == end_batch {
+                    before.map_or(events.len(), |sequence| {
+                        events.partition_point(|event| event.id.sequence < sequence)
+                    })
+                } else {
+                    events.len()
+                };
+                rows.extend(events[..end_event].iter().rev().take(limit - rows.len()));
+                if rows.len() == limit {
+                    break;
+                }
+            }
+            rows.reverse();
+        }
+        Ok(rows)
     }
 
     /// Counts matching retained events without materializing results.

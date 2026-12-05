@@ -1,0 +1,37 @@
+name: Recording format validation
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/canexus-core/src/recording.rs'
+      - 'crates/canexus-core/src/recording/**'
+      - 'crates/canexus-core/tests/pcapng_recording.rs'
+      - '.github/workflows/recording-format.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/canexus-core/src/recording.rs'
+      - 'crates/canexus-core/src/recording/**'
+      - 'crates/canexus-core/tests/pcapng_recording.rs'
+      - '.github/workflows/recording-format.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pcapng-third-party-reader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Install independent PCAPNG reader
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          tshark --version
+      - name: Validate generated capture with TShark
+        run: cargo test --locked -p canexus-core --test pcapng_recording third_party_reader -- --ignored --nocapture

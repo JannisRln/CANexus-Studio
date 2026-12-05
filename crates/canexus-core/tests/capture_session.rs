@@ -250,6 +250,81 @@ fn repeated_queue_overflow_is_local_and_reports_only_known_sequence_bounds() {
 }
 
 #[test]
+fn stalled_subscriber_burst_uses_reserved_budget_and_releases_batches_on_drain() {
+    const BURST: usize = 64;
+    const TARGET_BATCHES: usize = 33;
+    const LIMIT_BATCHES: usize = 256;
+
+    fn run(queue_depth: usize) {
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 256, 3).unwrap(),
+            ..config(1)
+        };
+        let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+        let budget = BatchBudget::with_burst_reserve(
+            batch_bytes * TARGET_BATCHES,
+            batch_bytes * LIMIT_BATCHES,
+        )
+        .unwrap();
+        let session = CaptureSession::start(config, budget.clone(), &[FIRST]).unwrap();
+        let stalled = session.subscribe(FIRST, queue_depth).unwrap();
+        let script = fixtures::mixed_classic_fd();
+        let mut adapter = adapter(FIRST, &script[..1]);
+        let mut event = adapter.next_due().unwrap().unwrap();
+        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.peak_bytes(), 0);
+
+        let input = session.input();
+        for sequence in 0..BURST as u64 {
+            event.id.sequence = sequence;
+            input.submit(input.generation(), event).unwrap();
+        }
+
+        let before_drain = stalled.status().unwrap();
+        assert_eq!(before_drain.pending_events, queue_depth.min(BURST) as u64);
+        assert_eq!(
+            before_drain.overflow_events,
+            (BURST - queue_depth.min(BURST)) as u64
+        );
+        assert_eq!(
+            before_drain.delivery.dropped_events,
+            (BURST - queue_depth.min(BURST)) as u64
+        );
+        if queue_depth < BURST {
+            let loss = before_drain.delivery.last_loss.unwrap();
+            assert_eq!(
+                (loss.first_sequence, loss.last_sequence, loss.event_count),
+                ((BURST - 1) as u64, (BURST - 1) as u64, 1)
+            );
+            assert_eq!(loss.reason, LossReason::QueueFull);
+        }
+        assert_eq!(
+            budget.peak_bytes(),
+            batch_bytes * (queue_depth + 1).min(BURST)
+        );
+        assert_eq!(
+            budget.peak_bytes() > budget.target_bytes(),
+            queue_depth > 32
+        );
+        assert!(budget.peak_bytes() <= budget.limit_bytes());
+        assert_eq!(session.status().sources[0].budget_rejections, 0);
+
+        for sequence in 0..queue_depth.min(BURST) as u64 {
+            assert_batch(&receive(&stalled), FIRST, &[sequence]);
+        }
+        assert_eq!(budget.live_bytes(), 0);
+        let done = session.stop();
+        assert_eq!(done.sources[0].ingest.accepted_events, BURST as u64);
+        assert_eq!(done.sources[0].ingest.published_batches, BURST as u64);
+        assert_empty(&stalled, mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(budget.live_bytes(), 0);
+    }
+
+    run(32);
+    run(256);
+}
+
+#[test]
 fn reconnect_rejects_old_results_and_keeps_old_deadlines_generation_local() {
     let config = SessionConfig {
         stop_grace: Duration::ZERO,

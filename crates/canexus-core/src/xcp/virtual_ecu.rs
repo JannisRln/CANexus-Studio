@@ -1,0 +1,419 @@
+//! Deterministic, read-only virtual XCP ECU and exclusive in-process link.
+//!
+//! The simulator exposes explicitly mapped fixture bytes, never host memory.
+//! It does not implement a physical transport, DAQ, seed/key or write commands.
+
+use super::{AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State};
+use std::time::Duration;
+
+const MAX_REGIONS: usize = 256;
+const CAL_PAG: u8 = 0x01;
+const ERR_CMD_UNKNOWN: u8 = 0x20;
+const ERR_CMD_SYNTAX: u8 = 0x21;
+const ERR_OUT_OF_RANGE: u8 = 0x22;
+const ERR_ACCESS_DENIED: u8 = 0x24;
+const ERR_ACCESS_LOCKED: u8 = 0x25;
+
+/// Read permission of a simulated memory region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadAccess {
+    Allowed,
+    Denied,
+}
+
+/// A named XCP address space and a contiguous immutable byte slice.
+///
+/// The virtual ECU uses element-addressed regions: increasing the wire address
+/// by one advances by the configured address granularity. This is a simulator
+/// mapping convention, not a claim about physical target address semantics.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryRegion<'a> {
+    pub extension: u8,
+    pub base: u32,
+    pub data: &'a [u8],
+    pub access: ReadAccess,
+}
+
+/// Configuration of the supported virtual XCP profile.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub byte_order: ByteOrder,
+    pub granularity: AddressGranularity,
+    pub max_cto: u8,
+    pub max_dto: u16,
+    /// Simulates an ECU that requires authorization for CAL/PAG access.
+    pub calibration_locked: bool,
+}
+
+/// Invalid simulator configuration, rejected before any connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigError {
+    InvalidPacketLimits,
+    TooManyRegions,
+    EmptyOrMisalignedRegion { index: usize },
+    AddressOverflow { index: usize },
+    UnsortedOrOverlappingRegion { index: usize },
+}
+
+/// Bounded logical XCP response with no transport headers or padding.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Packet {
+    bytes: [u8; 255],
+    len: usize,
+}
+
+impl Packet {
+    fn new(prefix: &[u8]) -> Self {
+        let mut bytes = [0; 255];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        Self {
+            bytes,
+            len: prefix.len(),
+        }
+    }
+
+    fn negative(code: u8) -> Self {
+        Self::new(&[0xfe, code])
+    }
+
+    /// Returns only the logical bytes of the packet.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// A virtual server with bounded, validated address spaces.
+///
+/// Regions must be sorted by (extension, base), must not overlap in the same
+/// extension and must contain whole addressable elements. Their backing storage
+/// belongs to the caller. Reads never span multiple regions.
+#[derive(Debug)]
+pub struct VirtualEcu<'a> {
+    config: Config,
+    regions: &'a [MemoryRegion<'a>],
+    connected: bool,
+}
+
+impl<'a> VirtualEcu<'a> {
+    /// Validates packet limits and all region bounds without allocation.
+    pub fn new(config: Config, regions: &'a [MemoryRegion<'a>]) -> Result<Self, ConfigError> {
+        if config.max_cto < 8 || config.max_dto == 0 {
+            return Err(ConfigError::InvalidPacketLimits);
+        }
+        if regions.len() > MAX_REGIONS {
+            return Err(ConfigError::TooManyRegions);
+        }
+        let width = config.granularity.bytes();
+        let mut previous: Option<(u8, u64)> = None;
+        for (index, region) in regions.iter().enumerate() {
+            if region.data.is_empty() || !region.data.len().is_multiple_of(width) {
+                return Err(ConfigError::EmptyOrMisalignedRegion { index });
+            }
+            let elements = u64::try_from(region.data.len() / width)
+                .map_err(|_| ConfigError::AddressOverflow { index })?;
+            let end = u64::from(region.base)
+                .checked_add(elements)
+                .filter(|&end| end <= u64::from(u32::MAX) + 1)
+                .ok_or(ConfigError::AddressOverflow { index })?;
+            if previous.is_some_and(|(extension, previous_end)| {
+                region.extension < extension
+                    || (region.extension == extension && u64::from(region.base) < previous_end)
+            }) {
+                return Err(ConfigError::UnsortedOrOverlappingRegion { index });
+            }
+            previous = Some((region.extension, end));
+        }
+        Ok(Self {
+            config,
+            regions,
+            connected: false,
+        })
+    }
+
+    /// Returns whether a normal CONNECT was accepted.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Resets the virtual ECU connection; fixture memory is unchanged.
+    pub fn reset(&mut self) {
+        self.connected = false;
+    }
+
+    /// Processes one exact-length logical CTO.
+    ///
+    /// An empty packet or a non-CONNECT command while disconnected receives
+    /// no response. Connected unsupported commands are rejected, including
+    /// all write operations. Reserved request bytes are ignored.
+    pub fn process(&mut self, request: &[u8]) -> Option<Packet> {
+        let &pid = request.first()?;
+        if !self.connected && pid != 0xff {
+            return None;
+        }
+        if request.len() > usize::from(self.config.max_cto) {
+            return Some(Packet::negative(ERR_CMD_SYNTAX));
+        }
+        let packet = match pid {
+            0xff if request.len() == 2 => {
+                if request[1] != 0 {
+                    Packet::negative(ERR_OUT_OF_RANGE)
+                } else {
+                    self.connected = true;
+                    self.connect_response()
+                }
+            }
+            0xfe if request.len() == 1 => {
+                self.reset();
+                Packet::new(&[0xff])
+            }
+            0xfd if request.len() == 1 => Packet::new(&[
+                0xff,
+                0,
+                if self.config.calibration_locked {
+                    CAL_PAG
+                } else {
+                    0
+                },
+                0,
+                0,
+                0,
+            ]),
+            0xf4 if request.len() == 8 => self.short_upload(request),
+            0xff | 0xfe | 0xfd | 0xf4 => Packet::negative(ERR_CMD_SYNTAX),
+            _ => Packet::negative(ERR_CMD_UNKNOWN),
+        };
+        Some(packet)
+    }
+
+    fn connect_response(&self) -> Packet {
+        let (order, dto) = match self.config.byte_order {
+            ByteOrder::LittleEndian => (0, self.config.max_dto.to_le_bytes()),
+            ByteOrder::BigEndian => (1, self.config.max_dto.to_be_bytes()),
+        };
+        let granularity = match self.config.granularity {
+            AddressGranularity::Byte => 0,
+            AddressGranularity::Word => 2,
+            AddressGranularity::Dword => 4,
+        };
+        Packet::new(&[
+            0xff,
+            CAL_PAG,
+            order | granularity,
+            self.config.max_cto,
+            dto[0],
+            dto[1],
+            1,
+            1,
+        ])
+    }
+
+    fn short_upload(&self, request: &[u8]) -> Packet {
+        let width = self.config.granularity.bytes();
+        let count = usize::from(request[1]) * width;
+        if count == 0 || count + width > usize::from(self.config.max_cto) {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        if self.config.calibration_locked {
+            return Packet::negative(ERR_ACCESS_LOCKED);
+        }
+        let extension = request[3];
+        let bytes = [request[4], request[5], request[6], request[7]];
+        let address = match self.config.byte_order {
+            ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+            ByteOrder::BigEndian => u32::from_be_bytes(bytes),
+        };
+        let Some(data) = self.read_region(extension, address, count) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        match data {
+            Ok(data) => {
+                let mut packet = Packet::new(&[0xff]);
+                packet.bytes[width..width + count].copy_from_slice(data);
+                packet.len = width + count;
+                packet
+            }
+            Err(code) => Packet::negative(code),
+        }
+    }
+
+    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
+        let index = self
+            .regions
+            .partition_point(|region| (region.extension, region.base) <= (extension, address));
+        let region = self.regions.get(index.checked_sub(1)?)?;
+        if region.extension != extension {
+            return None;
+        }
+        let offset = usize::try_from(address.checked_sub(region.base)?)
+            .ok()?
+            .checked_mul(self.config.granularity.bytes())?;
+        let data = region.data.get(offset..offset.checked_add(count)?)?;
+        if region.access == ReadAccess::Denied {
+            return Some(Err(ERR_ACCESS_DENIED));
+        }
+        Some(Ok(data))
+    }
+}
+
+/// Deterministic delivery behavior for one virtual exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    /// Deliver both packets, with the specified simulated round-trip duration.
+    ReplyAfter(Duration),
+    /// The request never reaches the ECU.
+    DropRequest,
+    /// The ECU receives the request, but the reply is lost.
+    DropResponse,
+    /// The transport disconnects and the ECU resets before delivery.
+    Disconnect,
+}
+
+/// Failure of the exclusive virtual link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkError {
+    /// Client-side request validation or malformed response.
+    Protocol(Error),
+    /// No terminal reply was delivered within the supplied timeout.
+    Timeout,
+    /// The simulated transport disconnected.
+    Disconnected,
+}
+
+/// An exclusive in-process endpoint owning one client and one virtual ECU.
+///
+/// No wall clock, background thread, queue, hardware or retry is used. Each
+/// call specifies its simulated delivery and timeout. A reply at the exact
+/// timeout boundary is accepted. Loss or timeout invalidates the client;
+/// recovery explicitly resets both ends and discards all pending reply bytes.
+#[derive(Debug)]
+pub struct VirtualLink<'a> {
+    ecu: VirtualEcu<'a>,
+    client: Session,
+    reply: Packet,
+}
+
+impl<'a> VirtualLink<'a> {
+    /// Takes exclusive ownership of an ECU and creates a fresh session.
+    pub fn new(mut ecu: VirtualEcu<'a>) -> Self {
+        ecu.reset();
+        let client = Self::fresh_client(&ecu);
+        Self {
+            ecu,
+            client,
+            reply: Packet::new(&[]),
+        }
+    }
+
+    /// Returns the client state, which may differ from the ECU after loss.
+    #[must_use]
+    pub const fn state(&self) -> State {
+        self.client.state()
+    }
+
+    /// Returns the simulated ECU connection state.
+    #[must_use]
+    pub const fn ecu_connected(&self) -> bool {
+        self.ecu.is_connected()
+    }
+
+    /// Establishes a new virtual synchronization boundary.
+    ///
+    /// This operation is safe for this in-process link only. A real transport
+    /// must establish its own recovery boundary before replacing a client.
+    pub fn recover(&mut self) {
+        self.ecu.reset();
+        self.client = Self::fresh_client(&self.ecu);
+        self.reply = Packet::new(&[]);
+    }
+
+    /// Exchanges a normal CONNECT.
+    pub fn connect(
+        &mut self,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.connect().map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Exchanges GET_STATUS.
+    pub fn get_status(
+        &mut self,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.get_status().map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Exchanges a single-CTO read against virtual fixture memory.
+    pub fn short_upload(
+        &mut self,
+        address: u32,
+        extension: u8,
+        elements: u8,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self
+            .client
+            .short_upload(address, extension, elements)
+            .map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Exchanges DISCONNECT.
+    pub fn disconnect(
+        &mut self,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.disconnect().map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    fn fresh_client(ecu: &VirtualEcu<'_>) -> Session {
+        Session::new(ecu.config.max_cto, ecu.config.max_dto, Padding::Exact)
+            .expect("virtual ECU configuration was validated")
+    }
+
+    fn exchange(
+        &mut self,
+        command: Command,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let response = match delivery {
+            Delivery::DropRequest => None,
+            Delivery::DropResponse => {
+                let _ = self.ecu.process(command.as_bytes());
+                None
+            }
+            Delivery::Disconnect => {
+                self.ecu.reset();
+                self.client.invalidate();
+                self.reply = Packet::new(&[]);
+                return Err(LinkError::Disconnected);
+            }
+            Delivery::ReplyAfter(delay) => {
+                let response = self.ecu.process(command.as_bytes());
+                if delay <= timeout {
+                    response
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(response) = response else {
+            self.client.invalidate();
+            self.reply = Packet::new(&[]);
+            return Err(LinkError::Timeout);
+        };
+        self.reply = response;
+        self.client
+            .receive(self.reply.as_bytes())
+            .map_err(LinkError::Protocol)
+    }
+}

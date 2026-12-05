@@ -7,8 +7,10 @@ mod workspace_layout;
 use canexus_core::{
     can::{CanFormat, CanFrame},
     event::Observed,
+    ingest::ResourceManager,
+    trace_history::SequenceAnchor,
 };
-use capture::{Capture, Snapshot, ROW_LIMIT};
+use capture::{Capture, CapturePressure, PageRequests, Snapshot, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -89,6 +91,7 @@ struct Trace {
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
     jump_to_live_pending: bool,
+    page_anchor: SequenceAnchor,
 }
 
 impl Default for Trace {
@@ -100,6 +103,7 @@ impl Default for Trace {
             selected_preset: String::new(),
             selected: None,
             jump_to_live_pending: false,
+            page_anchor: SequenceAnchor::Latest,
         }
     }
 }
@@ -112,6 +116,7 @@ impl Trace {
         controls.descending = false;
         controls.follow = true;
         self.jump_to_live_pending = true;
+        self.page_anchor = SequenceAnchor::Latest;
     }
 
     fn reset_columns(&mut self) {
@@ -208,6 +213,8 @@ fn delete_selected_preset(
 
 struct Panels<'a> {
     snapshot: &'a Snapshot,
+    comparison_snapshot: &'a Snapshot,
+    frozen: bool,
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
@@ -233,6 +240,7 @@ impl DockContent<Panel> for Panels<'_> {
         match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
+                let frozen = self.frozen;
                 let (trace, other_selected_preset) = if *panel == Panel::Trace {
                     (&mut *self.primary, &mut self.comparison.selected_preset)
                 } else {
@@ -250,9 +258,10 @@ impl DockContent<Panel> for Panels<'_> {
                             .id_salt(*panel)
                             .accessibility_label("Comparison Trace"),
                         |ui| {
+                            Self::page_controls(ui, self.comparison_snapshot, trace, 1, frozen);
                             Self::trace(
                                 ui,
-                                self.snapshot,
+                                self.comparison_snapshot,
                                 trace,
                                 panel,
                                 inspector_source,
@@ -263,6 +272,7 @@ impl DockContent<Panel> for Panels<'_> {
                     );
                 } else {
                     ui.push_id(*panel, |ui| {
+                        Self::page_controls(ui, self.snapshot, trace, 0, frozen);
                         Self::trace(
                             ui,
                             self.snapshot,
@@ -276,16 +286,20 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Inspector => {
-                let (trace, name) = if *self.inspector_source == Panel::ComparisonTrace {
-                    (&mut self.comparison, "Comparison Trace")
+                let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
+                    (
+                        &mut self.comparison,
+                        "Comparison Trace",
+                        self.comparison_snapshot,
+                    )
                 } else {
-                    (&mut self.primary, "Trace")
+                    (&mut self.primary, "Trace", self.snapshot)
                 };
                 let clear_selection = inspector(
                     ui,
                     name,
                     trace.selected.is_some(),
-                    trace.inspected_frame(self.snapshot),
+                    trace.inspected_frame(snapshot),
                 );
                 if clear_selection {
                     trace.selected = None;
@@ -306,6 +320,54 @@ impl DockContent<Panel> for Panels<'_> {
 }
 
 impl Panels<'_> {
+    fn page_controls(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        trace: &mut Trace,
+        index: usize,
+        frozen: bool,
+    ) {
+        let pending = snapshot.anchors[index] != trace.page_anchor;
+        let first = snapshot.rows.first().map(|event| event.id.sequence);
+        let last = snapshot.rows.last().map(|event| event.id.sequence);
+        ui.horizontal_wrapped(|ui| {
+            let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
+            if ui
+                .add_enabled(
+                    !frozen && !pending && older.is_some(),
+                    egui::Button::new("Older page"),
+                )
+                .clicked()
+            {
+                trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
+                trace.controls.get_mut(trace.mode).follow = false;
+            }
+            let newer = last
+                .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
+                .and_then(|last| last.checked_add(1));
+            if ui
+                .add_enabled(
+                    !frozen && !pending && newer.is_some(),
+                    egui::Button::new("Newer page"),
+                )
+                .clicked()
+            {
+                trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
+                trace.controls.get_mut(trace.mode).follow = false;
+            }
+            if pending {
+                ui.label("Loading Trace page");
+            } else if let (Some(first), Some(last)) = (first, last) {
+                ui.label(format!(
+                    "Page {first}–{last} · {} retained",
+                    snapshot.retained
+                ));
+            } else if snapshot.retained != 0 {
+                ui.label("Requested range unavailable; Jump to Live");
+            }
+        });
+    }
+
     fn trace(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -334,7 +396,7 @@ impl Panels<'_> {
                 *jump_to_live = Some(*panel);
             }
             if trace.mode == TraceMode::Fixed {
-                ui.label("One row per message · counts within retained history");
+                ui.label("One row per message · counts within current page");
             }
         });
         let mode = trace.mode;
@@ -363,6 +425,7 @@ impl Panels<'_> {
         let controls = trace.controls.get_mut(mode);
         ui.horizontal_wrapped(|ui| {
             ui.strong("View filters");
+            ui.label("Current page");
             for (label, value, hint) in [
                 ("CAN ID", &mut controls.id, "ID/range/mask"),
                 (
@@ -967,6 +1030,8 @@ struct App {
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     output: Arc<Mutex<Snapshot>>,
+    page_requests: Arc<Mutex<PageRequests>>,
+    resource_manager: Result<ResourceManager, String>,
     frozen: Option<Snapshot>,
     capture: Option<Capture>,
     error: Option<String>,
@@ -1157,6 +1222,8 @@ impl App {
             },
             inspector_source: Panel::Trace,
             output: Arc::new(Mutex::new(Snapshot::default())),
+            page_requests: Arc::new(Mutex::new(PageRequests::default())),
+            resource_manager: capture::configured_manager(),
             frozen: None,
             capture: None,
             error: None,
@@ -1231,10 +1298,22 @@ impl App {
     }
 
     fn start(&mut self) {
+        let manager = match &self.resource_manager {
+            Ok(manager) => manager.clone(),
+            Err(error) => {
+                self.error = Some(error.clone());
+                return;
+            }
+        };
         self.output = Arc::new(Mutex::new(Snapshot::default()));
+        self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.reset_session_view();
         self.error = None;
-        match Capture::start(Arc::clone(&self.output)) {
+        match Capture::start(
+            Arc::clone(&self.output),
+            manager,
+            Arc::clone(&self.page_requests),
+        ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
         }
@@ -1460,6 +1539,8 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.jump_to_live_pending = false;
         self.comparison_trace.jump_to_live_pending = false;
+        self.trace.page_anchor = SequenceAnchor::Latest;
+        self.comparison_trace.page_anchor = SequenceAnchor::Latest;
         self.inspector_source = Panel::Trace;
         self.frozen = None;
     }
@@ -1471,7 +1552,15 @@ impl eframe::App for App {
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
-        let snapshot = self.output.lock().expect("trace snapshot").clone();
+        let mut snapshot = self.output.lock().expect("trace snapshot").clone();
+        if self.capture.is_none() {
+            let anchors = *self.page_requests.lock().expect("Trace page requests");
+            match snapshot.refresh_archive_pages(anchors) {
+                Ok(true) => *self.output.lock().expect("trace snapshot") = snapshot.clone(),
+                Ok(false) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
         let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
         if preview_frame {
             if let Some(capture) = &mut self.capture {
@@ -1540,6 +1629,23 @@ impl eframe::App for App {
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
             ));
+            match &self.resource_manager {
+                Ok(manager) => {
+                    let usage = manager.usage();
+                    ui.label(format!(
+                        "Managed RAM {:.1}/{:.1} MiB",
+                        usage.live_bytes() as f64 / (1024.0 * 1024.0),
+                        manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
+                    ))
+                    .on_hover_text("Set CANEXUS_RAM_MIB before launching to override the profile.");
+                }
+                Err(error) => {
+                    ui.label(error);
+                }
+            }
+            if let Some(pressure) = snapshot.pressure {
+                capture_pressure_status(ui, pressure);
+            }
             if self.frozen.is_some() {
                 ui.label("View frozen");
             }
@@ -1550,13 +1656,17 @@ impl eframe::App for App {
         ui.separator();
         let style = DockStyle::from_ui(ui);
         let mut jump_to_live = None;
+        let shown = self.frozen.as_ref().unwrap_or(&snapshot);
+        let comparison_snapshot = shown.comparison_view();
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
             .show_content(
                 ui,
                 &self.layout,
                 &style,
                 &mut Panels {
-                    snapshot: self.frozen.as_ref().unwrap_or(&snapshot),
+                    snapshot: shown,
+                    comparison_snapshot: &comparison_snapshot,
+                    frozen: self.frozen.is_some(),
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: &mut self.inspector_source,
@@ -1573,6 +1683,14 @@ impl eframe::App for App {
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
             ui.ctx().request_repaint();
+        }
+        let anchors = [self.trace.page_anchor, self.comparison_trace.page_anchor];
+        {
+            let mut requests = self.page_requests.lock().expect("Trace page requests");
+            if *requests != anchors {
+                *requests = anchors;
+                ui.ctx().request_repaint();
+            }
         }
         if self.capture.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -1607,6 +1725,17 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
+    ui.label(format!(
+        "Receiver queue peak {}/{} batches · shared batch backing peak {:.1} KiB, soft target {:.1} KiB, hard ceiling {:.1} KiB",
+        pressure.queue_peak_batches,
+        pressure.queue_capacity_batches,
+        pressure.shared_batch_peak_bytes as f64 / 1024.0,
+        pressure.shared_batch_target_bytes as f64 / 1024.0,
+        pressure.shared_batch_limit_bytes as f64 / 1024.0,
+    ));
 }
 
 fn panel_permissions(_: &Panel) -> Permissions {
