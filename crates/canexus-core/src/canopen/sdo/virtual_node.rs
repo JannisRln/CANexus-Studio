@@ -92,6 +92,10 @@ pub enum Error {
     Encode,
 }
 
+mod block_server;
+pub use block_server::Options as BlockOptions;
+use block_server::Server as BlockServer;
+
 struct Stored {
     object: Object,
     initial: Box<[u8]>,
@@ -183,6 +187,7 @@ pub struct Node {
     staging: Vec<u8>,
     transfer: Option<Transfer>,
     expired: Option<Object>,
+    block: Option<BlockServer>,
     online: bool,
     state: Heartbeat,
     boot_pending: bool,
@@ -253,12 +258,52 @@ impl Node {
             staging: allocate(&[], config.max_transfer)?,
             transfer: None,
             expired: None,
+            block: None,
             online: true,
             state: Heartbeat::PreOperational,
             boot_pending: true,
             last_heartbeat: now,
             latest: now,
         })
+    }
+
+    /// Enables block SDO with a separately reserved receive buffer. The extra
+    /// maximum payload plus seven padding bytes must fit the node byte budget.
+    /// Call once while no SDO transaction is active.
+    pub fn enable_block(&mut self, options: BlockOptions) -> Result<(), Error> {
+        if self.block.is_some() || self.transfer.is_some() {
+            return Err(Error::InvalidConfig);
+        }
+        let mut bytes = self.config.max_transfer;
+        for entry in &self.entries {
+            bytes = bytes.checked_add(entry.capacity)
+                .and_then(|n| n.checked_add(entry.initial.len()))
+                .ok_or(Error::CapacityExceeded)?;
+        }
+        bytes = bytes.checked_add(self.config.max_transfer)
+            .and_then(|n| n.checked_add(7))
+            .ok_or(Error::CapacityExceeded)?;
+        if bytes > self.config.max_bytes {
+            return Err(Error::CapacityExceeded);
+        }
+        self.block = Some(BlockServer::new(self.config.max_transfer, options)?);
+        Ok(())
+    }
+
+    /// Emits at most one simulated block upload segment, End, timeout abort or
+    /// partial download ACK. Call repeatedly at the same or increasing time to
+    /// drain a burst; this is actual simulated TX, not a physical proposal.
+    pub fn poll_block(&mut self, now: Duration) -> Result<Option<CanFrame>, Error> {
+        self.clock(now)?;
+        if !self.online || self.boot_pending || self.state == Heartbeat::Stopped {
+            return Ok(None);
+        }
+        let Some(mut block) = self.block.take() else {
+            return Ok(None);
+        };
+        let result = block.poll(self, now);
+        self.block = Some(block);
+        result
     }
 
     /// Configured node identifier.
@@ -310,6 +355,9 @@ impl Node {
         self.transfer = None;
         self.expired = None;
         self.staging.clear();
+        if let Some(block) = &mut self.block {
+            block.reset();
+        }
     }
 
     fn clock(&mut self, now: Duration) -> Result<(), Error> {
@@ -636,6 +684,16 @@ impl Node {
             || super::endpoint(incoming) != Some((self.config.node, Side::Client))
         {
             return Ok(None);
+        }
+        let block_init = self.transfer.is_none()
+            && incoming.data().first().is_some_and(|command| {
+                matches!(command, 0xc0 | 0xc2 | 0xc4 | 0xc6 | 0xa0 | 0xa4)
+            });
+        if self.block.as_ref().is_some_and(|block| block.active() || block_init) {
+            let mut block = self.block.take().ok_or(Error::InvalidConfig)?;
+            let result = block.receive(self, incoming, now);
+            self.block = Some(block);
+            return result;
         }
         match decode(incoming) {
             Ok(Some(frame)) => self.process(frame.message, now),
