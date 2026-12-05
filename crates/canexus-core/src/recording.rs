@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod pcapng;
+pub mod recovery;
 
 use crate::ingest::SharedBatch;
 
