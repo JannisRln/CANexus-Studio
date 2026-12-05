@@ -192,9 +192,10 @@ def main():
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Capturing", pyatspi.ROLE_LABEL)
-    live_peak = verify_capture_pressure(find_app)
+    # Select the first FD row before capture scrolls it out of the visible window.
     click_app("1")
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    live_peak = verify_capture_pressure(find_app)
     click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
     find_app("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
