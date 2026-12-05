@@ -188,6 +188,18 @@ pub struct PageRequest {
     pub limit: usize,
 }
 
+/// Stable source-local anchor for an unfiltered sequence page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SequenceAnchor {
+    /// Latest retained page.
+    #[default]
+    Latest,
+    /// First retained event at or after this sequence.
+    AtOrAfter(u64),
+    /// Last retained page strictly before this sequence.
+    Before(u64),
+}
+
 /// Borrowed, zero-copy event references from a retained history version.
 ///
 /// Each page allocates only a bounded vector of references; it does not copy
@@ -630,25 +642,23 @@ impl<T> TraceHistory<T> {
 
     /// Returns at most one chronological page by source-local sequence.
     ///
-    /// With no start, returns the latest retained rows. A start is inclusive;
-    /// gaps are skipped and a start below retention begins at the oldest
-    /// available observation. A start beyond the tail returns an empty page.
-    /// Binary search locates the first batch; only page-sized references are
-    /// allocated. This query does not scan or sort the whole retained history.
+    /// Gaps are skipped; a start below retention begins at the oldest
+    /// available observation. An anchor with no matching range returns an
+    /// empty page. Binary search locates the boundary batch and only
+    /// page-sized references are allocated.
     pub fn sequence_page(
         &self,
-        start: Option<u64>,
+        anchor: SequenceAnchor,
         limit: usize,
     ) -> Result<Vec<&Observed<T>>, PageError> {
         if limit == 0 || limit > self.limits.max_page_rows() {
             return Err(PageError::PageLimitExceeded);
         }
-        let capacity = limit.min(self.stats.retained_events);
-        if let Some(start) = start {
+        let mut rows = Vec::with_capacity(limit.min(self.stats.retained_events));
+        if let SequenceAnchor::AtOrAfter(start) = anchor {
             let first_batch = self.batches.partition_point(|batch| {
                 batch.events().last().expect("nonempty batch").id.sequence < start
             });
-            let mut rows = Vec::with_capacity(capacity);
             for (index, batch) in self.batches.iter().enumerate().skip(first_batch) {
                 let events = batch.events();
                 let first_event = if index == first_batch {
@@ -661,19 +671,31 @@ impl<T> TraceHistory<T> {
                     break;
                 }
             }
-            Ok(rows)
         } else {
-            let mut rows = Vec::with_capacity(capacity);
-            rows.extend(
-                self.batches
-                    .iter()
-                    .rev()
-                    .flat_map(|batch| batch.events().iter().rev())
-                    .take(limit),
-            );
+            let before = match anchor {
+                SequenceAnchor::Before(sequence) => Some(sequence),
+                _ => None,
+            };
+            let end_batch = before.map_or(self.batches.len(), |sequence| {
+                self.batches.partition_point(|batch| batch.events()[0].id.sequence < sequence)
+            });
+            for (index, batch) in self.batches.iter().take(end_batch).enumerate().rev() {
+                let events = batch.events();
+                let end_event = if index + 1 == end_batch {
+                    before.map_or(events.len(), |sequence| {
+                        events.partition_point(|event| event.id.sequence < sequence)
+                    })
+                } else {
+                    events.len()
+                };
+                rows.extend(events[..end_event].iter().rev().take(limit - rows.len()));
+                if rows.len() == limit {
+                    break;
+                }
+            }
             rows.reverse();
-            Ok(rows)
         }
+        Ok(rows)
     }
 
     /// Counts matching retained events without materializing results.
