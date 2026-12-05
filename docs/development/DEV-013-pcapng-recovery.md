@@ -1,11 +1,9 @@
 # DEV-013 / DEV-030 — offline native PCAPNG recovery inspection
 
-Branch: `feat/DEV-013-pcapng-recovery`. Independent of the pending #133
-rollover implementation: uses the already integrated #125 writer and the
-version-one marker/file naming contract proposed by #133. No modifications
-to the writer, session, ingest, CLI, GUI or shared planning. The typed capture
-session refactor #134 owns the session interface; live ordered detach/drain
-remains a separate follow-up.
+Branch: `feat/DEV-013-pcapng-recovery`. Builds on integrated #125 and #133 PCAPNG writers, with no modification
+of the rolling writer's version-one marker/file naming contract. No modifications
+to the writer, session, ingest, CLI, GUI or shared planning. The typed capture session refactor #134 is now integrated; live ordered
+detach/drain remains a separate follow-up.
 
 ## File inspection and salvage
 
@@ -24,7 +22,8 @@ remains a separate follow-up.
 - Recovery copies only the verified blocks into a new exclusively created
   sibling `.recovering` file, synchronizes file data, then publishes the
   user-selected salvage path via a no-replace same-directory hard link.
-  Original files remain byte-for-byte unchanged. No overwrite, automatic
+  Original files remain byte-for-byte unchanged. Reserved rolling segment
+  and marker destination names are rejected. No overwrite, automatic
   in-place truncation, completion marker, or destructive cleanup. An I/O
   error or cancellation can leave the pending recovery artifact. Destination
   needs hard-link support; directory-entry durability after power loss is
@@ -64,8 +63,9 @@ performed. The inspection is linear in bytes and files, with fixed memory.
 | REQ-LOG-003/006, REQ-ARCH-031/032 | All-byte truncation fixture, malformed data, no overwrite, cancellation, missing marker, damaged/pending segment inventory, actual child-process termination with an active recorder. | Partial: process kill tests at a flushed boundary, not a physical power cut or full disk. |
 | REQ-TX-015/018 | Read-only counters, valid prefix and explicit salvage destination. | Partial: UI, indexed offline replay, rate/loss provenance and production routing remain open. |
 
-Nine default integration tests plus one independent TShark test and an ignored
-child-process fixture. The existing recording-format workflow also checks the
+Ten default integration tests (including the actual rolling writer and
+completion marker), three unit tests for I/O fault and mid-scan cancellation,
+one independent TShark test and an ignored child-process fixture. The existing recording-format workflow also checks the
 salvaged output with TShark. No local Rust/TShark toolchain; exact-head CI
 must establish Windows/Linux build/test and third-party readability.
 

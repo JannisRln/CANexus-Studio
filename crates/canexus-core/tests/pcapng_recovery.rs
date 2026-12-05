@@ -10,10 +10,13 @@ use std::{
 
 use canexus_core::{
     can::CanFrame,
-    event::{ChannelId, Observed},
+    event::{ChannelId, EventDirection, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
     recording::{
-        pcapng::{PcapNgClock, PcapNgInterface, PcapNgWriter},
+        pcapng::{
+            rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
+            PcapNgClock, PcapNgInterface, PcapNgWriter,
+        },
         recovery::{inspect_file, inspect_run, recover_file, CompletionCounts, RunState, ScanEnd},
         Recorder, RecordingPhase,
     },
@@ -26,7 +29,7 @@ const SOURCE: SourceId = SourceId::new(7);
 const DOMAIN: ClockDomainId = ClockDomainId::new(9);
 const ANCHOR: u64 = 1_700_000_000_000_000_000;
 const WAIT: Duration = Duration::from_secs(10);
-const NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
 const CHILD_DIR: &str = "CANEXUS_RECOVERY_CHILD_DIR";
 
 struct TempDir(PathBuf);
@@ -202,6 +205,12 @@ fn recovery_copies_exact_prefix_without_mutating_source_or_existing_destination(
     );
     assert_eq!(fs::read(pending).unwrap(), b"preserve");
     assert!(!blocked.exists());
+    let reserved = segment_path(&temp.0, 1, false);
+    assert_eq!(
+        recover_file(&input, &reserved, &NOT_CANCELLED).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!reserved.exists());
 }
 
 #[test]
@@ -515,4 +524,61 @@ fn third_party_reader_opens_salvaged_prefix() {
             "1700000000.000000625\t0\t16",
         ]
     );
+}
+
+#[test]
+fn actual_rolling_recording_and_completion_marker_reconcile_after_stop() {
+    let temp = TempDir::new();
+    let full = reference(&temp);
+    let boundaries = ends(&full);
+    let header = boundaries[2].0;
+    let largest = boundaries[2..]
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .max()
+        .unwrap();
+    let dir = temp.0.join("rolling");
+    let mut recorder = RollingRecorder::start(RollingConfig {
+        directory: dir.clone(),
+        interfaces: interfaces().to_vec(),
+        filter: CanRecordingFilter {
+            direction: Some(EventDirection::Rx),
+            ..CanRecordingFilter::default()
+        },
+        rollover: RolloverPolicy {
+            max_bytes: Some((header + largest) as u64),
+            max_duration: None,
+        },
+        buffer_budget: BatchBudget::new(64 * 1024 + 512),
+        queue_batches: 2,
+        max_events_per_batch: 4,
+    })
+    .unwrap();
+    recorder.try_submit(batch(&observations())).unwrap();
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    let stats = recorder.segment_status();
+    assert!(stats.sealed_segments > 1);
+    assert_eq!(stats.sealed_events, 3);
+    assert_eq!(stats.filtered_events, 1);
+    let uncommitted = inspect_run(&dir, &NOT_CANCELLED).unwrap();
+    assert_eq!(uncommitted.state, RunState::Incomplete);
+    assert_eq!(uncommitted.sealed_packets, 3);
+    recorder.publish_completion().unwrap();
+    let committed = inspect_run(&dir, &NOT_CANCELLED).unwrap();
+    assert_eq!(committed.state, RunState::Committed);
+    assert_eq!(
+        committed.marker,
+        Some(CompletionCounts {
+            segments: stats.sealed_segments,
+            recorded: 3,
+            filtered: 1,
+            bytes: stats.sealed_bytes,
+        })
+    );
+
+    // Removing a finalized segment cannot leave a run marked committed.
+    fs::remove_file(segment_path(&dir, 1, false)).unwrap();
+    let missing = inspect_run(&dir, &NOT_CANCELLED).unwrap();
+    assert_eq!(missing.state, RunState::Inconsistent);
+    assert_eq!(missing.missing_sealed_segments, 1);
 }

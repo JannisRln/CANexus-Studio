@@ -90,6 +90,15 @@ pub fn recover_file(
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing destination filename"))?;
+    if name.to_str().is_some_and(|name| {
+        segment_name(name).is_some()
+            || matches!(name, "recording.complete" | "recording.complete.partial")
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recovery destination must not use a reserved recording name",
+        ));
+    }
     let mut pending_name = name.to_os_string();
     pending_name.push(".recovering");
     let pending = destination.with_file_name(pending_name);
@@ -561,4 +570,98 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
         bytes: read("bytes=")?,
     };
     lines.next().is_none().then_some(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const SECTION: [u8; 28] = [
+        0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, 0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 28, 0, 0, 0,
+    ];
+
+    struct ReadFault {
+        prefix: Cursor<&'static [u8]>,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for ReadFault {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.prefix.read(buffer)?;
+            if count == 0 {
+                Err(self.kind.into())
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    #[test]
+    fn read_failure_is_not_misclassified_as_truncated_eof() {
+        let input = ReadFault {
+            prefix: Cursor::new(&SECTION[..13]),
+            kind: io::ErrorKind::PermissionDenied,
+        };
+        let mut output = Vec::new();
+        let error = scan(input, &mut output, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(output.is_empty());
+    }
+
+    struct WriteFault;
+
+    impl Write for WriteFault {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn salvage_write_failure_is_not_reported_as_success() {
+        let error = scan(
+            Cursor::new(SECTION),
+            WriteFault,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+
+    struct CancellingReader<'a> {
+        input: Cursor<[u8; 28]>,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Read for CancellingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.input.read(buffer)?;
+            if self.input.position() == 28 {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn mid_scan_cancellation_is_observed_before_next_block() {
+        let cancel = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let error = scan(
+            CancellingReader {
+                input: Cursor::new(SECTION),
+                cancel: &cancel,
+            },
+            &mut output,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(output, SECTION);
+    }
 }
