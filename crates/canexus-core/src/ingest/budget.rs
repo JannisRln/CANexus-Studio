@@ -269,7 +269,10 @@ struct AdmissionPools {
 impl AdmissionPools {
     fn available_bytes(&self) -> usize {
         self.shared.available_bytes()
-            + self.reserved.as_ref().map_or(0, |pool| pool.available_bytes())
+            + self
+                .reserved
+                .as_ref()
+                .map_or(0, |pool| pool.available_bytes())
     }
 
     fn claim(&self, bytes: usize) -> Option<usize> {
@@ -539,9 +542,9 @@ mod tests {
             ready.wait();
             admitted.wait();
             let usage = manager.usage();
+            ready.wait();
             assert_eq!(usage.shared.live_bytes, 70);
             assert!(usage.live_bytes() <= 100);
-            ready.wait();
         });
         assert_eq!(manager.usage().live_bytes(), 0);
     }
