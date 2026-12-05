@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+pub mod pcapng;
+
 use crate::ingest::SharedBatch;
 
 /// A format writer owned exclusively by the recording worker.
