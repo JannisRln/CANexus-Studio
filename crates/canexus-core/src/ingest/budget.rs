@@ -61,7 +61,20 @@ impl BatchBudget {
         self.0.live.load(Relaxed)
     }
 
-    /// Highest charge reached since creation.
+    /// Approximate additional admission capacity at the time of observation.
+    ///
+    /// Other classes may consume common capacity immediately afterwards.
+    /// Use this to schedule pressure relief, not as a reservation guarantee.
+    #[must_use]
+    pub fn available_bytes(&self) -> usize {
+        let local = self.0.limit - self.live_bytes();
+        self.0
+            .pools
+            .as_ref()
+            .map_or(local, |pools| local.min(pools.available_bytes()))
+    }
+
+    /// Highest charge reached since creation (including concurrent provisional charges).
     #[must_use]
     pub fn peak_bytes(&self) -> usize {
         self.0.peak.load(Relaxed)
@@ -234,6 +247,10 @@ impl Pool {
         self.live.fetch_sub(bytes, Relaxed);
     }
 
+    fn available_bytes(&self) -> usize {
+        self.limit - self.live.load(Relaxed)
+    }
+
     fn snapshot(&self) -> PoolUsage {
         PoolUsage {
             capacity_bytes: self.limit,
@@ -250,6 +267,11 @@ struct AdmissionPools {
 }
 
 impl AdmissionPools {
+    fn available_bytes(&self) -> usize {
+        self.shared.available_bytes()
+            + self.reserved.as_ref().map_or(0, |pool| pool.available_bytes())
+    }
+
     fn claim(&self, bytes: usize) -> Option<usize> {
         let Some(reserved) = &self.reserved else {
             return self.shared.claim(bytes).then_some(0);
@@ -455,7 +477,9 @@ mod tests {
         let writing = recorder.try_reserve_bytes(10).unwrap();
         assert!(recorder.try_reserve_bytes(1).is_none());
         assert_eq!(manager.usage().live_bytes(), 100);
+        assert_eq!(capture.available_bytes(), 0);
         drop(cached);
+        assert_eq!(capture.available_bytes(), 70);
         let extra = recorder.try_reserve_bytes(70).unwrap();
         assert_eq!(manager.usage().live_bytes(), 100);
         drop((live, writing, extra));
