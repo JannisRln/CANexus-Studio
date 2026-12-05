@@ -136,7 +136,11 @@ fn independent_scalar_wire_vectors_and_type_codes() {
         (0x04, &[0, 0, 0, 0x80], Value::Signed(i64::from(i32::MIN))),
         (0x05, &[0xff], Value::Unsigned(255)),
         (0x06, &[0x34, 0x12], Value::Unsigned(0x1234)),
-        (0x07, &[0x78, 0x56, 0x34, 0x12], Value::Unsigned(0x1234_5678)),
+        (
+            0x07,
+            &[0x78, 0x56, 0x34, 0x12],
+            Value::Unsigned(0x1234_5678),
+        ),
         (0x08, &[0, 0, 0x80, 0x3f], Value::Real32Bits(0x3f80_0000)),
         (0x10, &[0, 0, 0x80], Value::Signed(-8_388_608)),
         (
@@ -169,12 +173,18 @@ fn scalar_errors_and_float_bit_patterns_are_explicit() {
     for bits in [0, 0x8000_0000, 0x7f80_0000, 0x7fc0_1234, 0x7f80_0001] {
         let value = Value::Real32Bits(bits);
         assert_eq!(DataType::Real32.decode(&bits.to_le_bytes()), Ok(value));
-        assert_eq!(DataType::Real32.encode(value).unwrap().bytes(), bits.to_le_bytes());
+        assert_eq!(
+            DataType::Real32.encode(value).unwrap().bytes(),
+            bits.to_le_bytes()
+        );
     }
     for bits in [0, 0x8000_0000_0000_0000, 0x7ff8_0000_0000_1234] {
         let value = Value::Real64Bits(bits);
         assert_eq!(DataType::Real64.decode(&bits.to_le_bytes()), Ok(value));
-        assert_eq!(DataType::Real64.encode(value).unwrap().bytes(), bits.to_le_bytes());
+        assert_eq!(
+            DataType::Real64.encode(value).unwrap().bytes(),
+            bits.to_le_bytes()
+        );
     }
     assert_eq!(
         DataType::Boolean.decode(&[2]),
@@ -205,7 +215,10 @@ fn dictionary_sorts_and_rejects_ambiguous_addresses() {
     let dictionary = dictionary();
     let addresses: Vec<_> = dictionary.entries().iter().map(|e| e.address).collect();
     assert_eq!(addresses, [SPEED, STATUS, COUNTER, VOLTAGE]);
-    assert_eq!(dictionary.get(SPEED).unwrap().data_type, DataType::Signed(Width::Bits24));
+    assert_eq!(
+        dictionary.get(SPEED).unwrap().data_type,
+        DataType::Signed(Width::Bits24)
+    );
     assert!(dictionary.get(Address::new(SPEED.index, 0)).is_none());
     let item = *dictionary.get(SPEED).unwrap();
     assert_eq!(
@@ -234,14 +247,9 @@ fn predefined_identifiers_and_mapping_parameter_indices() {
                 (Kind::Transmit, 0x180, 0x1a00),
                 (Kind::Receive, 0x200, 0x1600),
             ] {
-                let route = Route::predefined(
-                    SourceId::new(1),
-                    ChannelId::new(2),
-                    node,
-                    kind,
-                    number,
-                )
-                .unwrap();
+                let route =
+                    Route::predefined(SourceId::new(1), ChannelId::new(2), node, kind, number)
+                        .unwrap();
                 assert_eq!(
                     route.id,
                     CanId::standard(base + (ordinal - 1) * 0x100 + u16::from(raw)).unwrap()
@@ -297,7 +305,10 @@ fn mixed_pdo_values_and_original_provenance() {
     assert_eq!(decoded.evidence.timestamp, raw.timestamp);
     assert_eq!(decoded.evidence.direction, raw.direction);
     assert_eq!(decoded.evidence.observed_at, at);
-    let values: Vec<_> = decoded.samples().map(|s| (s.slot, s.entry.address, s.value)).collect();
+    let values: Vec<_> = decoded
+        .samples()
+        .map(|s| (s.slot, s.entry.address, s.value))
+        .collect();
     assert_eq!(
         values,
         [
@@ -315,7 +326,10 @@ fn mapping_validation_rejects_incompatible_metadata() {
     let route = route(Kind::Receive);
     let compile = |words: &[u32]| Mapping::compile(route, 0, &dictionary, words).err();
     assert_eq!(compile(&[]), Some(MappingError::Empty));
-    assert_eq!(compile(&[word(STATUS, 8); 9]), Some(MappingError::TooManyEntries));
+    assert_eq!(
+        compile(&[word(STATUS, 8); 9]),
+        Some(MappingError::TooManyEntries)
+    );
     for bits in [0, 1, 7, 9, 65, 72, 255] {
         assert_eq!(
             compile(&[word(STATUS, bits)]),
@@ -340,11 +354,8 @@ fn mapping_validation_rejects_incompatible_metadata() {
         Some(MappingError::SizeMismatch(SPEED))
     );
     let disabled = Address::new(0x2003, 0);
-    let dictionary = Dictionary::new(
-        vec![entry(disabled, DataType::Boolean, PdoAccess::None)],
-        1,
-    )
-    .unwrap();
+    let dictionary =
+        Dictionary::new(vec![entry(disabled, DataType::Boolean, PdoAccess::None)], 1).unwrap();
     assert_eq!(
         Mapping::compile(route, 0, &dictionary, &[word(disabled, 8)]).err(),
         Some(MappingError::NotMappable(disabled))
@@ -359,7 +370,12 @@ fn receive_dummy_offsets_and_duplicate_mapping_slots_are_retained() {
         route,
         5,
         &dictionary(),
-        &[word(STATUS, 8), word(dummy, 16), word(STATUS, 8), word(COUNTER, 32)],
+        &[
+            word(STATUS, 8),
+            word(dummy, 16),
+            word(STATUS, 8),
+            word(COUNTER, 32),
+        ],
     )
     .unwrap();
     assert_eq!(mapping.payload_len(), 8);
@@ -457,7 +473,8 @@ fn remapped_producer_and_consumer_have_independent_interpretations() {
         kind: Kind::Receive,
         ..producer
     };
-    let producer_mapping = Mapping::compile(producer, 1, &dictionary(), &[word(COUNTER, 32)]).unwrap();
+    let producer_mapping =
+        Mapping::compile(producer, 1, &dictionary(), &[word(COUNTER, 32)]).unwrap();
     let consumer_mapping = Mapping::compile(
         consumer,
         2,
@@ -466,13 +483,22 @@ fn remapped_producer_and_consumer_have_independent_interpretations() {
     )
     .unwrap();
     let raw = observed(producer, frame(id, &[0xfe, 0xff, 0xff, 1]));
-    let tx = producer_mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
-    let rx = consumer_mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    let tx = producer_mapping
+        .decode(&raw, Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let rx = consumer_mapping
+        .decode(&raw, Duration::ZERO)
+        .unwrap()
+        .unwrap();
     assert_eq!(tx.evidence, rx.evidence);
     assert_ne!(tx.route.node, rx.route.node);
     assert_eq!(tx.revision, 1);
     assert_eq!(rx.revision, 2);
-    assert_eq!(tx.samples().next().unwrap().value, Value::Unsigned(0x01ff_fffe));
+    assert_eq!(
+        tx.samples().next().unwrap().value,
+        Value::Unsigned(0x01ff_fffe)
+    );
     let values: Vec<_> = rx.samples().map(|sample| sample.value).collect();
     assert_eq!(values, [Value::Signed(-2), Value::Boolean(true)]);
 }
@@ -522,7 +548,10 @@ fn virtual_adapter_decodes_multiple_nodes_without_mutating_raw_frames() {
         let at = Duration::from_nanos(observation.timestamp.elapsed_ns().unwrap());
         for mapping in [&first_mapping, &second_mapping] {
             if let Some(decoded) = mapping.decode(&observation, at).unwrap() {
-                values.push((decoded.route.node.get(), decoded.samples().next().unwrap().value));
+                values.push((
+                    decoded.route.node.get(),
+                    decoded.samples().next().unwrap().value,
+                ));
                 assert_eq!(decoded.evidence.event, observation.id);
                 assert_eq!(decoded.evidence.timestamp, observation.timestamp);
             }
@@ -540,4 +569,44 @@ fn virtual_adapter_decodes_multiple_nodes_without_mutating_raw_frames() {
         ]
     );
     adapter.stop().unwrap();
+}
+
+#[test]
+fn eight_fields_and_invalid_final_value_are_handled_atomically() {
+    let route = route(Kind::Transmit);
+    let mapping = Mapping::compile(
+        route,
+        1,
+        &dictionary(),
+        &[word(STATUS, 8); 8],
+    )
+    .unwrap();
+    let raw = observed(route, frame(route.id, &[0, 1, 0, 1, 0, 1, 0, 1]));
+    let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    let slots: Vec<_> = decoded.samples().map(|sample| sample.slot).collect();
+    assert_eq!(slots, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let invalid = observed(route, frame(route.id, &[0, 1, 0, 1, 0, 1, 0, 2]));
+    assert_eq!(
+        mapping.decode(&invalid, Duration::ZERO).err(),
+        Some(DecodeError::Value {
+            slot: 8,
+            error: ValueError::InvalidBoolean(2),
+        })
+    );
+    assert_eq!(decoded.samples().count(), 8);
+}
+
+#[test]
+fn full_width_pdo_retains_every_bit() {
+    let route = route(Kind::Transmit);
+    let address = Address::new(0x2003, 0);
+    let dictionary = Dictionary::new(
+        vec![entry(address, DataType::Unsigned(Width::Bits64), PdoAccess::Transmit)],
+        1,
+    )
+    .unwrap();
+    let mapping = Mapping::compile(route, 99, &dictionary, &[word(address, 64)]).unwrap();
+    let raw = observed(route, frame(route.id, &[0xff; 8]));
+    let decoded = mapping.decode(&raw, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(decoded.samples().next().unwrap().value, Value::Unsigned(u64::MAX));
 }
