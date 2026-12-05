@@ -42,7 +42,12 @@ impl<'a> Reader<'a> {
         let start = usize::try_from(offset).map_err(|_| ElfIdentityError::InvalidTable)?;
         let size = usize::try_from(size).map_err(|_| ElfIdentityError::InvalidTable)?;
         self.bytes
-            .get(start..start.checked_add(size).ok_or(ElfIdentityError::InvalidTable)?)
+            .get(
+                start
+                    ..start
+                        .checked_add(size)
+                        .ok_or(ElfIdentityError::InvalidTable)?,
+            )
             .ok_or(ElfIdentityError::InvalidTable)
     }
 
