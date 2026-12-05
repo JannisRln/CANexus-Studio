@@ -11,6 +11,7 @@ use canexus_core::{
         PayloadError, ResourceManager,
     },
     session::{
+        provider::{CaptureProviders, ProviderError, ProviderId, StartedProvider, CONTRACT_VERSION},
         CaptureSession, EthernetCaptureSession, FlushClock, PayloadRejection, SessionConfig,
         SessionError, SessionPhase,
     },
@@ -341,4 +342,101 @@ fn explicitly_protected_can_reserve_survives_synthetic_ethernet_exhaustion() {
     assert_eq!(ethernet.stop().sources[0].payload_rejections, 1);
     assert_eq!(stalled.status().unwrap().discarded_events, 1);
     assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn provider_contract_checks_version_and_disablement_before_start() {
+    let host = CaptureProviders::default();
+    let config = config(1);
+    let budget = BatchBudget::new(4096);
+    let ids: Vec<_> = host.discover().map(|provider| provider.id).collect();
+    assert_eq!(ids, [ProviderId::VirtualCan]);
+    assert!(matches!(
+        host.start(
+            ProviderId::SyntheticEthernet,
+            CONTRACT_VERSION,
+            config,
+            budget.clone(),
+            &[ETH],
+        ),
+        Err(ProviderError::Disabled(ProviderId::SyntheticEthernet))
+    ));
+    assert!(matches!(
+        host.start(
+            ProviderId::VirtualCan,
+            CONTRACT_VERSION + 1,
+            config,
+            budget.clone(),
+            &[CAN],
+        ),
+        Err(ProviderError::IncompatibleVersion { .. })
+    ));
+    assert_eq!(budget.peak_bytes(), 0);
+
+    let StartedProvider::Can(can) = host
+        .start(
+            ProviderId::VirtualCan,
+            CONTRACT_VERSION,
+            config,
+            budget.clone(),
+            &[CAN],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+    let rx = can.subscribe(CAN, 1).unwrap();
+    let input = can.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut adapter = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &script,
+    )
+    .unwrap();
+    adapter.start().unwrap();
+    assert!(input
+        .poll_virtual(input.generation(), &mut adapter, 0)
+        .unwrap());
+    assert_eq!(rx.recv_timeout(WAIT).unwrap().batch.len(), 1);
+    assert_eq!(can.stop().sources[0].ingest.accepted_events, 1);
+
+    let enabled = CaptureProviders::new(true);
+    let descriptors: Vec<_> = enabled.discover().collect();
+    assert_eq!(descriptors.len(), 2);
+    assert_eq!(descriptors[0].id, ProviderId::VirtualCan);
+    assert_eq!(descriptors[1].id, ProviderId::SyntheticEthernet);
+    for descriptor in descriptors {
+        assert_eq!(descriptor.contract_version, CONTRACT_VERSION);
+        assert!(descriptor.capture && descriptor.loss_reporting);
+        assert!(descriptor.synthetic_timestamps);
+        assert!(!descriptor.transmit && !descriptor.physical_device);
+    }
+    let StartedProvider::Ethernet(ethernet) = enabled
+        .start(
+            ProviderId::SyntheticEthernet,
+            CONTRACT_VERSION,
+            config,
+            budget.clone(),
+            &[ETH],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+    let rx = ethernet.subscribe(ETH, 1).unwrap();
+    let input = ethernet.input();
+    let bytes = frame::<128>();
+    input
+        .submit(input.generation(), observation(0, &bytes))
+        .unwrap();
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap().batch.events()[0]
+            .value
+            .as_slice(),
+        &bytes
+    );
+    assert_eq!(ethernet.stop().sources[0].ingest.accepted_events, 1);
+    assert_eq!(budget.live_bytes(), 0);
 }
