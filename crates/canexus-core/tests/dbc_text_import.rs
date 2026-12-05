@@ -150,22 +150,20 @@ fn rejects_invalid_geometry_scaling_and_payload_bounds() {
 }
 
 #[test]
-fn rejects_multiplexed_and_explicit_float_signals() {
-    let multiplexed = "BO_ 291 M: 1 ECU\n SG_ X m0 : 0|1@1+ (1,0) [0|1] \"\" ECU\n";
-    assert_eq!(
-        parse(multiplexed).unwrap_err().kind,
-        DbcImportErrorKind::MultiplexedSignal
+fn accepts_multiplexed_and_explicit_float_signals() {
+    let multiplexed = concat!(
+        "BO_ 291 M: 1 ECU\n",
+        " SG_ S M : 0|1@1+ (1,0) [0|1] \"\" ECU\n",
+        " SG_ X m0 : 1|1@1+ (1,0) [0|1] \"\" ECU\n"
     );
+    assert_eq!(parse(multiplexed).unwrap().len(), 1);
 
     let floating = concat!(
         "BO_ 291 M: 8 ECU\n",
         " SG_ X : 0|32@1+ (1,0) [0|1] \"\" ECU\n",
         "SIG_VALTYPE_ 291 X : 1;\n"
     );
-    assert_eq!(
-        parse(floating).unwrap_err().kind,
-        DbcImportErrorKind::NonIntegerSignal
-    );
+    assert_eq!(parse(floating).unwrap().len(), 1);
 }
 
 #[test]

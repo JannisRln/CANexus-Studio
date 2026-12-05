@@ -6,10 +6,27 @@
 
 **Verified baselines:** [`f0a4bbb`](https://github.com/JannisRln/CANexus-Studio/commit/f0a4bbb94684eab04fdbb2b55ec75fcd4221cba7) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47377189144) CI on Windows and Linux. The latest native-required merge was [`9e82d52`](https://github.com/JannisRln/CANexus-Studio/commit/9e82d5207ce1a40ca360224ed48bc5d9d7b136fe), which passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512197) and [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512051) CI on both platforms.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
+
+## Orchestrated integration — 2026-12-05
+
+**Verified `main`:** `694de34` passed exact-main workspace, desktop and project-state CI on Windows and Linux; `7c5940d` additionally passed the PCAPNG third-party reader check. Later merges are listed below with their exact-head CI.
+
+| Merge | Scope | Evidence |
+|---|---|---|
+| #123 `242eba4`, #130 `ed5539c`, #131 `0a9f8b8`, #124 `19a7cb0`, #134 `56cab43`, #128 `24b7337`, #132 `4e9003f`, #133 `7c5940d` | CANopen SDO, Object Dictionary/PDO, EDS/DCF import; synthetic Ethernet ingestion and typed capture sessions; byte-sized Trace retention; ISO-TP active receive; filtered recording with PCAPNG rollover | Independent read-only reviews (no Critical/High). Combined local tree passed fmt, Clippy `-D warnings` and all workspace tests (0 failed, 4 ignored); `main` tree equals tested tree minus #136. Exact-main CI on `7c5940d` passed on Windows and Linux. |
+| #140 `918f830` | DEV-038: Ethernet payload copy outside the session lock; visible bounded wait for previous capture memory release | Exact-head CI passed (Windows/Linux workspace + desktop); exact-main `694de34` passed. |
+| #141 `694de34` | DEV-037: headless UDS codec, client (P2/P2*, 0x78, authorization), keepalive planner, virtual server; client↔server over ISO-TP | Review findings (pending+suppress, NRC priority, DTC mask, session authorization) fixed before merge; exact-head and exact-main CI passed. |
+| #142 `0d04cb0` | DEV-031 increment: bounded PCAPNG reader, segment-set validation, sparse index, sans-IO replay engine | Review (4 Medium) fixed before merge; exact-head CI passed incl. PCAPNG third-party reader. |
+| #143 `94ced28` | DEV-039: desktop Diagnostics panel (forms + raw, authorization toggles, virtual ECU over ISO-TP, bounded history with transport frames) | Review (Low only) fixed; exact-head CI passed incl. Windows/Linux desktop; manual Xvfb run read the VIN as an ISO-TP multi-frame response. |
+
+- Held: #136 (authorized SDO client) — Medium finding: no SDO abort proposal on client protocol errors (DEV-038).
+- Open PRs: #144 DBC float/multiplexing/value tables/encoding (in review), #145 UDS SecurityAccess/RoutineControl/timing (review fixed).
+- Active: desktop recording and offline replay (`feat/DEV-032-desktop-record-replay`).
+- Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
 
 ## Ordered branch integration
 
