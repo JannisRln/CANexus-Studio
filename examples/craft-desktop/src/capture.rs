@@ -73,12 +73,12 @@ fn available_ram_bytes() -> Option<usize> {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub rows: Arc<[Observed<CanFrame>]>,
-    comparison_rows: Arc<[Observed<CanFrame>]>,
+    pub(crate) comparison_rows: Arc<[Observed<CanFrame>]>,
     pub anchors: PageRequests,
     pub retained: usize,
     pub oldest: Option<u64>,
     pub newest: Option<u64>,
-    archive: Option<Arc<TraceHistory<CanFrame>>>,
+    pub(crate) archive: Option<Arc<TraceHistory<CanFrame>>>,
     pub accepted: u64,
     pub rejected: u64,
     pub receiver_loss: u64,
