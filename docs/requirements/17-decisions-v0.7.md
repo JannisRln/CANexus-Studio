@@ -19,7 +19,7 @@ Historical decision record. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes th
 | 7 | Extensible, protocol-agnostic flashing framework | REQ-FLASH-001 | [Diagnostics](13-diagnostics-flashing-simulation.md) |
 | 8 | Fully stateful virtual UDS ECU | REQ-SIM-001 | [Diagnostics](13-diagnostics-flashing-simulation.md) |
 | 9 | Automated XCP calibration workflows | REQ-XCP-006 | [XCP/CANopen](14-xcp-canopen.md) |
-| 10 | Multiple A2Ls/ECUs with compatibility/version checking (historical; ELF-only supersession in ADR-007, 2026-12-05) | REQ-XCP-007 | [XCP/CANopen](14-xcp-canopen.md) |
+| 10 | Multiple A2Ls/ECUs with compatibility/version checking (ELF-first, optional A2L per ADR-007 owner clarification 2026-12-05) | REQ-XCP-007 | [XCP/CANopen](14-xcp-canopen.md) |
 | 11 | Graphical CANopen network management | REQ-OPEN-006 | [XCP/CANopen](14-xcp-canopen.md) |
 | 12 | Isolated Python worker process per script session | REQ-SCR-022 | [Python/tests](15-python-tests-editor.md) |
 | 13 | External editor (e.g., VS Code), no full integrated Python editor | REQ-SCR-023 | [Python/tests](15-python-tests-editor.md) |
