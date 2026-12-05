@@ -1,4 +1,4 @@
-use std::{mem::size_of, sync::mpsc::TryRecvError};
+use std::{collections::VecDeque, io, mem::size_of, sync::mpsc::TryRecvError, time::Duration};
 
 use canexus_core::{
     can::CanFrame,
@@ -15,8 +15,9 @@ use canexus_core::{
     ingest::{
         BatchBudget, BoundedIngest, BudgetedBytes, BudgetedPayloadIngest, ConsumerState,
         IngestConfig, IngestError, IngestState, OverflowPolicy, PayloadAdmissionError,
-        PayloadError,
+        PayloadError, SharedBatch,
     },
+    recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
     virtual_can::{fixtures, VirtualCanAdapter},
@@ -296,5 +297,85 @@ fn invalid_scripts_and_lifecycle_errors_do_not_capture() {
     assert_eq!(source.start(), Err(IngestError::Stopped));
     assert_eq!(rx.try_recv().unwrap().events()[0].id, id(0));
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+struct CheckingWriter {
+    expected: VecDeque<SharedBatch<BudgetedBytes>>,
+}
+
+impl RecordingWriter<BudgetedBytes> for CheckingWriter {
+    fn write_batch(&mut self, batch: &SharedBatch<BudgetedBytes>) -> io::Result<()> {
+        let expected = self.expected.pop_front().expect("expected batch");
+        assert!(expected.shares_storage_with(batch));
+        for event in batch.events() {
+            let frame = EthernetFrame::parse(event.value.as_slice(), FcsPresence::Absent).unwrap();
+            assert_eq!(frame.type_or_length(), TypeOrLength::EtherType(0x0800));
+            assert!(frame.payload().len() > 64);
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> io::Result<()> {
+        assert!(self.expected.is_empty());
+        Ok(())
+    }
+}
+
+#[test]
+fn recorder_contract_accepts_same_ethernet_backing_as_trace() {
+    let short = frame::<128>();
+    let long = frame::<1514>();
+    let script = [fixture(1, &short), fixture(2, &long)];
+    let config = IngestConfig::new(1, 2, 2).unwrap();
+    let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
+    let budget = BatchBudget::new(2 * inline + short.len() + long.len());
+    let mut source = capture(&script, config, budget.clone()).unwrap();
+    let (_, trace) = source.subscribe(OverflowPolicy::DropNewest, 2).unwrap();
+    let (_, sink) = source.subscribe(OverflowPolicy::FailConsumer, 2).unwrap();
+    source.start().unwrap();
+    assert_eq!(source.poll(1), Ok(PollOutcome::Accepted(id(0))));
+    assert_eq!(source.poll(2), Ok(PollOutcome::Accepted(id(1))));
+    source.stop().unwrap();
+
+    let expected = VecDeque::from([trace.try_recv().unwrap(), trace.try_recv().unwrap()]);
+    let mut recorder = Recorder::start(CheckingWriter { expected }, 2, 1).unwrap();
+    recorder.try_submit(sink.try_recv().unwrap()).unwrap();
+    recorder.try_submit(sink.try_recv().unwrap()).unwrap();
+    let status = recorder.finish(Duration::from_secs(5));
+    assert_eq!(status.phase, RecordingPhase::Complete);
+    assert_eq!(status.written_events, 2);
+    assert_eq!(status.accepted_events, 2);
+    assert!(status.worker_exited);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn source_loss_must_fence_recording_before_finish() {
+    let bytes = frame::<128>();
+    let script = [fixture(0, &bytes)];
+    let config = IngestConfig::new(1, 1, 1).unwrap();
+    let inline = BudgetedPayloadIngest::batch_bytes(config).unwrap();
+    let budget = BatchBudget::new(inline.max(bytes.len()));
+    let mut source = capture(&script, config, budget.clone()).unwrap();
+    source.start().unwrap();
+    assert!(matches!(source.poll(0), Ok(PollOutcome::Lost(_))));
+    source.stop().unwrap();
+    let mut recorder = Recorder::start(
+        CheckingWriter {
+            expected: VecDeque::new(),
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    assert!(recorder.report_upstream_loss(source.health().lost));
+    let status = recorder.finish(Duration::from_secs(5));
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss)
+    );
+    assert_eq!(status.upstream_lost_events, 1);
+    assert!(status.worker_exited);
     assert_eq!(budget.live_bytes(), 0);
 }
