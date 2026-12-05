@@ -31,7 +31,8 @@ planning documents.
 
 ## Rollover and persisted state
 
-Size limit includes headers, options, padding and trailer. A packet that
+Size limit includes headers, options, padding and trailer. A limit smaller
+than the interface headers is rejected before directory creation. A packet that
 cannot fit into an empty segment fails the run; no oversized packet is written.
 The worker rolls before the next selected packet would exceed the limit.
 Time limit measures monotonic elapsed writer time since opening the active

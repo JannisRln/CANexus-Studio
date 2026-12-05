@@ -395,9 +395,9 @@ impl PcapNgWriter<PcapNgFile> {
         let reserve = |bytes| {
             budget
                 .map(|budget| {
-                    budget.try_reserve_bytes(bytes).ok_or_else(|| {
-                        io::Error::other("recording buffer budget exhausted")
-                    })
+                    budget
+                        .try_reserve_bytes(bytes)
+                        .ok_or_else(|| io::Error::other("recording buffer budget exhausted"))
                 })
                 .transpose()
         };
@@ -412,7 +412,13 @@ impl PcapNgWriter<PcapNgFile> {
             buffer: Some(buffer),
             _reservation: file_reservation,
         };
-        Self::with_lookup(output, interfaces, lookup, PcapNgFile::sync, block_reservation)
+        Self::with_lookup(
+            output,
+            interfaces,
+            lookup,
+            PcapNgFile::sync,
+            block_reservation,
+        )
     }
 }
 

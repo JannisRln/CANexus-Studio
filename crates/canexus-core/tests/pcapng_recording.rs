@@ -16,7 +16,7 @@ use canexus_core::{
     ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
     recording::{
         pcapng::{
-            rolling::{CanRecordingFilter, RolloverPolicy, RollingConfig, RollingRecorder},
+            rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
             PcapNgClock, PcapNgInterface, PcapNgWriter,
         },
         Recorder, RecordingFailure, RecordingPhase, RecordingWriter,
@@ -538,7 +538,11 @@ fn reference_capture() -> Vec<u8> {
 fn size_limit(reference: &[u8]) -> u64 {
     let blocks = blocks(reference);
     let headers: usize = blocks[..3].iter().map(|(_, body)| body.len() + 12).sum();
-    let largest = blocks[3..].iter().map(|(_, body)| body.len() + 12).max().unwrap();
+    let largest = blocks[3..]
+        .iter()
+        .map(|(_, body)| body.len() + 12)
+        .max()
+        .unwrap();
     (headers + largest) as u64
 }
 
@@ -599,14 +603,23 @@ fn rollover_size_preserves_exact_packet_order_and_budgeted_buffer_lifetime() {
         actual.extend(items[3..].iter().map(|(_, packet)| packet.to_vec()));
         assert!(!pending_path(&directory, index).exists());
     }
-    assert_eq!(actual, expected[3..].iter().map(|(_, packet)| packet.to_vec()).collect::<Vec<_>>());
+    assert_eq!(
+        actual,
+        expected[3..]
+            .iter()
+            .map(|(_, packet)| packet.to_vec())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(bytes_total, stats.sealed_bytes);
     assert!(!directory.join("recording.complete").exists());
     recorder.publish_completion().unwrap();
     recorder.publish_completion().unwrap();
     assert_eq!(
         fs::read_to_string(directory.join("recording.complete")).unwrap(),
-        format!("canexus-recording-v1\nsegments={}\nrecorded=4\nfiltered=0\nbytes={}\n", stats.sealed_segments, stats.sealed_bytes)
+        format!(
+            "canexus-recording-v1\nsegments={}\nrecorded=4\nfiltered=0\nbytes={}\n",
+            stats.sealed_segments, stats.sealed_bytes
+        )
     );
 }
 
@@ -648,7 +661,8 @@ fn rollover_recording_filter_is_independent_and_preserves_original_sequence() {
         CanFrameFlags::CLASSIC,
         2,
         &[0x12, 0x34],
-    ).unwrap();
+    )
+    .unwrap();
     assert!(!filter.matches(&event));
 }
 
@@ -688,7 +702,10 @@ fn rollover_loss_preserves_sealed_prefix_but_never_publishes_run_complete() {
     let prefix = fs::read(segment_path(&directory, 1)).unwrap();
     assert!(recorder.report_upstream_loss(1));
     let status = recorder.finish(WAIT);
-    assert_eq!(status.phase, RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss));
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss)
+    );
     assert!(recorder.publish_completion().is_err());
     assert!(!directory.join("recording.complete").exists());
     assert_eq!(fs::read(segment_path(&directory, 1)).unwrap(), prefix);
@@ -704,7 +721,10 @@ fn rollover_failure_does_not_replace_existing_segment_or_complete_marker() {
     fs::write(&final_path, b"preserve").unwrap();
     recorder.try_submit(batch(&observations())).unwrap();
     let done = recorder.finish(WAIT);
-    assert_eq!(done.phase, RecordingPhase::Incomplete(RecordingFailure::Finalize(io::ErrorKind::AlreadyExists)));
+    assert_eq!(
+        done.phase,
+        RecordingPhase::Incomplete(RecordingFailure::Finalize(io::ErrorKind::AlreadyExists))
+    );
     assert_eq!(fs::read(final_path).unwrap(), b"preserve");
     assert!(pending_path(&directory, 1).exists());
     assert!(recorder.publish_completion().is_err());
@@ -714,7 +734,10 @@ fn rollover_failure_does_not_replace_existing_segment_or_complete_marker() {
     let marker = empty.directory().join("recording.complete");
     fs::write(&marker, b"external").unwrap();
     assert_eq!(empty.finish(WAIT).phase, RecordingPhase::Complete);
-    assert_eq!(empty.publish_completion().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        empty.publish_completion().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
     assert_eq!(fs::read(marker).unwrap(), b"external");
 }
 
@@ -726,13 +749,21 @@ fn rollover_rejects_too_small_size_or_exhausted_buffer_budget() {
         if exhausted {
             config.buffer_budget = BatchBudget::new(64 * 1024);
         } else {
-            config.rollover.max_bytes = Some(1);
+            let reference = reference_capture();
+            let headers = blocks(&reference)[..3]
+                .iter()
+                .map(|(_, body)| (body.len() + 12) as u64)
+                .sum();
+            config.rollover.max_bytes = Some(headers);
         }
         let budget = config.buffer_budget.clone();
         let mut recorder = RollingRecorder::start(config).unwrap();
         recorder.try_submit(batch(&observations())).unwrap();
         let done = recorder.finish(WAIT);
-        assert!(matches!(done.phase, RecordingPhase::Incomplete(RecordingFailure::Write(_))));
+        assert!(matches!(
+            done.phase,
+            RecordingPhase::Incomplete(RecordingFailure::Write(_))
+        ));
         assert_eq!(recorder.segment_status().sealed_segments, 0);
         assert_eq!(budget.live_bytes(), 0);
         assert!(recorder.publish_completion().is_err());
@@ -757,6 +788,11 @@ fn rollover_empty_or_all_filtered_run_is_explicit_and_never_opens_segment() {
     let invalid_path = invalid.directory.clone();
     assert!(RollingRecorder::start(invalid).is_err());
     assert!(!invalid_path.exists());
+    let mut invalid = rolling_config(temp.0.join("invalid-size"));
+    invalid.rollover.max_bytes = Some(1);
+    let invalid_path = invalid.directory.clone();
+    assert!(RollingRecorder::start(invalid).is_err());
+    assert!(!invalid_path.exists());
 
     for submit in [true, false] {
         let mut config = rolling_config(temp.0.join(format!("empty-{submit}")));
@@ -769,7 +805,10 @@ fn rollover_empty_or_all_filtered_run_is_explicit_and_never_opens_segment() {
         }
         assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
         assert_eq!(recorder.segment_status().sealed_segments, 0);
-        assert_eq!(recorder.segment_status().filtered_events, if submit { 4 } else { 0 });
+        assert_eq!(
+            recorder.segment_status().filtered_events,
+            if submit { 4 } else { 0 }
+        );
         assert_eq!(fs::read_dir(recorder.directory()).unwrap().count(), 0);
         recorder.publish_completion().unwrap();
         assert_eq!(fs::read_dir(recorder.directory()).unwrap().count(), 1);
@@ -795,13 +834,25 @@ fn third_party_reader_opens_each_rolled_segment_in_order() {
             .args(["-T", "fields", "-e", "frame.time_epoch"])
             .output()
             .expect("install TShark");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        times.extend(String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        times.extend(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned),
+        );
     }
-    assert_eq!(times, [
-        "1700000000.000000000",
-        "1700000000.000000625",
-        "1700000000.000000625",
-        "1700000000.000001562",
-    ]);
+    assert_eq!(
+        times,
+        [
+            "1700000000.000000000",
+            "1700000000.000000625",
+            "1700000000.000000625",
+            "1700000000.000001562",
+        ]
+    );
 }

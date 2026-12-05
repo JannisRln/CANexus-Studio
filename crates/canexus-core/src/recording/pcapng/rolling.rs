@@ -19,7 +19,7 @@ use crate::{
     SourceId,
 };
 
-use super::{invalid_input, prepare, PcapNgFile, PcapNgInterface, PcapNgWriter};
+use super::{invalid_input, PcapNgFile, PcapNgInterface, PcapNgWriter};
 
 /// Independent recording selection. All specified predicates must match.
 /// The default selects every frame; no Trace or display state is consulted.
@@ -44,7 +44,9 @@ impl CanRecordingFilter {
         self.source.is_none_or(|value| value == event.id.source)
             && self.channel.is_none_or(|value| value == event.channel)
             && self.id.is_none_or(|value| value == event.value.id())
-            && self.format.is_none_or(|value| value == event.value.flags().format)
+            && self
+                .format
+                .is_none_or(|value| value == event.value.flags().format)
             && self.direction.is_none_or(|value| value == event.direction)
     }
 }
@@ -136,11 +138,7 @@ impl RollingWriter {
         let name = format!("segment-{index:020}.pcapng");
         let pending = self.directory.join(format!("{name}.partial"));
         let final_path = self.directory.join(name);
-        let writer = PcapNgWriter::create_new_budgeted(
-            &pending,
-            &self.interfaces,
-            &self.budget,
-        )?;
+        let writer = PcapNgWriter::create_new_budgeted(&pending, &self.interfaces, &self.budget)?;
         let header_bytes = writer.bytes_written;
         self.stats.active_bytes = header_bytes;
         self.segment = Some(Segment {
@@ -173,7 +171,11 @@ impl RollingWriter {
         fs::remove_file(segment.pending)
     }
 
-    fn process(&mut self, batch: &SharedBatch<CanFrame>, mut now: impl FnMut() -> Instant) -> io::Result<()> {
+    fn process(
+        &mut self,
+        batch: &SharedBatch<CanFrame>,
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
         for event in batch.events() {
             if !self.filter.matches(event) {
                 self.stats.filtered_events = self.stats.filtered_events.saturating_add(1);
@@ -186,12 +188,21 @@ impl RollingWriter {
             let segment = self.segment.as_mut().expect("open segment");
             segment.writer.prepare_observation(event)?;
             let packet_bytes = segment.writer.block.len() as u64;
-            let single_size = segment.header_bytes.checked_add(packet_bytes)
+            let single_size = segment
+                .header_bytes
+                .checked_add(packet_bytes)
                 .ok_or_else(|| io::Error::other("segment size overflow"))?;
-            if self.policy.max_bytes.is_some_and(|limit| single_size > limit) {
+            if self
+                .policy
+                .max_bytes
+                .is_some_and(|limit| single_size > limit)
+            {
                 return Err(invalid_input("packet and headers exceed segment limit"));
             }
-            let next_size = segment.writer.bytes_written.checked_add(packet_bytes)
+            let next_size = segment
+                .writer
+                .bytes_written
+                .checked_add(packet_bytes)
                 .ok_or_else(|| io::Error::other("segment size overflow"))?;
             let rollover = segment.events != 0
                 && (self.policy.max_bytes.is_some_and(|limit| next_size > limit)
@@ -201,7 +212,11 @@ impl RollingWriter {
             if rollover {
                 self.seal_segment()?;
                 self.open_segment(now())?;
-                self.segment.as_mut().expect("open segment").writer.prepare_observation(event)?;
+                self.segment
+                    .as_mut()
+                    .expect("open segment")
+                    .writer
+                    .prepare_observation(event)?;
             }
             let segment = self.segment.as_mut().expect("open segment");
             segment.writer.write_prepared()?;
@@ -259,12 +274,14 @@ impl RollingRecorder {
     /// control thread; this must not be invoked from a capture hot path.
     /// No segment is opened until a selected observation is received.
     pub fn start(config: RollingConfig) -> io::Result<Self> {
-        prepare(&config.interfaces)?;
-        if config.rollover.max_bytes == Some(0)
+        let headers = PcapNgWriter::new(io::sink(), &config.interfaces)?.bytes_written;
+        if config.rollover.max_bytes.is_some_and(|limit| limit < headers)
             || config.rollover.max_duration == Some(Duration::ZERO)
             || config.queue_batches == 0
             || config.max_events_per_batch == 0
-            || config.queue_batches.checked_add(1)
+            || config
+                .queue_batches
+                .checked_add(1)
                 .and_then(|batches| batches.checked_mul(config.max_events_per_batch))
                 .is_none()
         {
@@ -361,11 +378,17 @@ impl RollingRecorder {
         }
         let pending = self.directory.join("recording.complete.partial");
         let marker = self.directory.join("recording.complete");
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&pending)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending)?;
         writeln!(
             file,
             "canexus-recording-v1\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
-            segments.sealed_segments, segments.sealed_events, segments.filtered_events, segments.sealed_bytes
+            segments.sealed_segments,
+            segments.sealed_events,
+            segments.filtered_events,
+            segments.sealed_bytes
         )?;
         file.sync_all()?;
         drop(file);
