@@ -1,4 +1,6 @@
 mod capture;
+mod diagnostics;
+mod diagnostics_panel;
 mod native_renderer;
 mod trace_controls;
 mod trace_projection;
@@ -31,6 +33,7 @@ enum Panel {
     Trace,
     ComparisonTrace,
     Inspector,
+    Diagnostics,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -38,6 +41,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Trace => "Trace",
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
+        Panel::Diagnostics => "Diagnostics",
     }
 }
 
@@ -222,6 +226,7 @@ struct Panels<'a> {
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
+    diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
 }
 
 struct PresetUi<'a> {
@@ -285,6 +290,7 @@ impl DockContent<Panel> for Panels<'_> {
                     });
                 }
             }
+            Panel::Diagnostics => self.diagnostics.show(ui),
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -314,6 +320,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Trace => "Trace",
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
+            Panel::Diagnostics => "Diagnostics",
         }
         .into()
     }
@@ -1029,6 +1036,7 @@ struct App {
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    diagnostics: diagnostics_panel::DiagnosticsPanel,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
@@ -1221,6 +1229,7 @@ impl App {
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
+            diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
@@ -1273,6 +1282,7 @@ impl App {
                 "Show Comparison Trace",
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
+            (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1528,7 +1538,7 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector => return,
+            Panel::Inspector | Panel::Diagnostics => return,
         };
         trace.jump_to_live();
         self.frozen = None;
@@ -1674,6 +1684,7 @@ impl eframe::App for App {
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
+                    diagnostics: &mut self.diagnostics,
                 },
             )
             .actions;
@@ -1760,7 +1771,10 @@ fn default_layout() -> Layout<Panel> {
                 first: Box::new(tabs(Panel::Trace)),
                 second: Box::new(tabs(Panel::ComparisonTrace)),
             }),
-            second: Box::new(tabs(Panel::Inspector)),
+            second: Box::new(Node::Tabs {
+                panels: vec![Panel::Inspector, Panel::Diagnostics],
+                active: 0,
+            }),
         }),
         floating: Vec::new(),
     }

@@ -1,0 +1,1158 @@
+//! Toolkit-independent UDS diagnostics controller (DEV-039).
+//!
+//! The controller owns a UDS [`Client`] and a [`VirtualServer`] and connects
+//! them through the real ISO-TP sender and receiver state machines in a
+//! virtual loop with explicit, monotonic virtual time (REQ-SIM-003). Nothing
+//! sleeps, blocks or touches a clock: one request is a pure computation whose
+//! work is bounded by the ISO-TP payload limit, so it is safe to call from the
+//! UI thread. Form input and raw hex input both produce the same
+//! [`Request`] model (REQ-DIAG-007, REQ-DIAG-009); every request is gated by
+//! an explicit [`Authorization`] (REQ-DIAG-006) and recorded with raw bytes,
+//! decoded result and transport frames (REQ-DIAG-004).
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
+use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
+use canexus_core::can::isotp::{Addressing, SeparationTime};
+use canexus_core::can::{CanFrameFlags, CanId};
+use canexus_core::uds::{
+    Authorization, Client, ClientConfig, DataRecord, DidAccess, DidEntry, DtcRecord, DtcReport,
+    Nrc, ReadDtc, Request, ResetType, Response, ServerConfig, SessionType, Tick, UdsError,
+    VirtualServer,
+};
+
+/// Maximum number of retained history entries.
+pub const HISTORY_LIMIT: usize = 256;
+/// Maximum number of transport frames retained per entry.
+pub const FRAMES_PER_ENTRY_LIMIT: usize = 256;
+/// Maximum raw/hex input length in bytes.
+pub const INPUT_BYTES_LIMIT: usize = 4095;
+/// Upper bound of ISO-TP loop iterations for one message transfer.
+const TRANSFER_STEP_LIMIT: usize = 10_000;
+/// Virtual bus time consumed by each CAN frame.
+const FRAME_TIME: Duration = Duration::from_millis(1);
+/// Virtual gap between a request message and each server message.
+const SERVER_LATENCY: Duration = Duration::from_millis(10);
+
+/// CAN identifiers of the diagnostic link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkAddressing {
+    /// Tester to ECU request identifier.
+    pub request_id: u16,
+    /// ECU to tester response identifier.
+    pub response_id: u16,
+}
+
+impl Default for LinkAddressing {
+    fn default() -> Self {
+        Self {
+            request_id: 0x7e0,
+            response_id: 0x7e8,
+        }
+    }
+}
+
+/// Direction of a transport frame relative to the tester.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// Sent by the tester.
+    Tx,
+    /// Received by the tester.
+    Rx,
+}
+
+/// One ISO-TP CAN frame observed on the virtual link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransportFrame {
+    /// Direction relative to the tester.
+    pub direction: Direction,
+    /// Virtual time of the frame.
+    pub at: Duration,
+    /// Raw CAN identifier.
+    pub id: u32,
+    /// Payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// Result classification of a history entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    /// Positive response with a decoded summary.
+    Positive(String),
+    /// Positive response suppressed by the request.
+    Suppressed,
+    /// Negative response.
+    Negative {
+        /// NRC wire code.
+        code: u8,
+        /// Human-readable NRC name.
+        name: String,
+    },
+    /// Refused locally by the authorization gate; nothing was sent.
+    Blocked(String),
+    /// Transport, timeout or protocol failure.
+    Failed(String),
+}
+
+/// One recorded request with its result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryEntry {
+    /// Monotonic entry number.
+    pub number: u64,
+    /// Service display name.
+    pub service: &'static str,
+    /// Service identifier of the request.
+    pub sid: u8,
+    /// Encoded request bytes (empty if encoding failed).
+    pub request_bytes: Vec<u8>,
+    /// Final response bytes (empty if none).
+    pub response_bytes: Vec<u8>,
+    /// Decoded result.
+    pub outcome: Outcome,
+    /// Time from confirmed TX to completion.
+    pub elapsed: Duration,
+    /// P2 limit applied.
+    pub p2: Duration,
+    /// P2* limit applied after pending responses.
+    pub p2_star: Duration,
+    /// Number of NRC 0x78 messages seen.
+    pub pending_count: u8,
+    /// Retained transport frames, bounded by [`FRAMES_PER_ENTRY_LIMIT`].
+    pub frames: Vec<TransportFrame>,
+    /// Frames omitted because of the bound.
+    pub frames_dropped: usize,
+}
+
+impl HistoryEntry {
+    /// The timing limit that governed the final response.
+    #[must_use]
+    pub fn p2_used(&self) -> Duration {
+        if self.pending_count > 0 {
+            self.p2_star
+        } else {
+            self.p2
+        }
+    }
+}
+
+/// Failure of the user input before any request exists.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputError(pub String);
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn input_error<T>(message: impl Into<String>) -> Result<T, InputError> {
+    Err(InputError(message.into()))
+}
+
+/// Parses hexadecimal bytes separated by whitespace or commas.
+///
+/// Each token may carry a `0x` prefix and must have an even number of digits.
+/// Never panics on arbitrary text.
+pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, InputError> {
+    let mut bytes = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        let digits = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return input_error(format!("\"{token}\" is not hexadecimal"));
+        }
+        if digits.len() % 2 != 0 {
+            return input_error(format!(
+                "\"{token}\" has an odd number of digits; write whole bytes"
+            ));
+        }
+        for pair in digits.as_bytes().chunks(2) {
+            // Both bytes were verified as ASCII hex digits above.
+            let value = u8::from_str_radix(std::str::from_utf8(pair).unwrap_or("00"), 16)
+                .map_err(|_| InputError("invalid hexadecimal digit".into()))?;
+            bytes.push(value);
+            if bytes.len() > INPUT_BYTES_LIMIT {
+                return input_error(format!("input exceeds {INPUT_BYTES_LIMIT} bytes"));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn parse_hex_number(text: &str, max_digits: usize, what: &str) -> Result<u32, InputError> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() {
+        return input_error(format!("{what} is empty"));
+    }
+    if digits.len() > max_digits || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return input_error(format!(
+            "{what} must be 1 to {max_digits} hexadecimal digits"
+        ));
+    }
+    u32::from_str_radix(digits, 16).map_err(|_| InputError(format!("{what} is not hexadecimal")))
+}
+
+/// Converts raw request bytes into the shared request model.
+///
+/// Known services with exactly matching layouts become typed requests, so a
+/// raw `22 F1 90` equals the form request for DID 0xF190. Everything else is
+/// kept as [`Request::Raw`], which needs the separate raw authorization.
+pub fn request_from_bytes(bytes: &[u8]) -> Result<Request, InputError> {
+    let Some((&sid, rest)) = bytes.split_first() else {
+        return input_error("raw request is empty");
+    };
+    if sid == 0x7f {
+        return input_error("0x7F is a negative-response marker, not a request service");
+    }
+    let sub = rest.first().copied().unwrap_or(0);
+    let suppress = sub & 0x80 != 0;
+    let typed = match (sid, rest.len()) {
+        (0x10, 1) => Some(Request::SessionControl {
+            session: SessionType::from_code(sub),
+            suppress_positive_response: suppress,
+        }),
+        (0x11, 1) => Some(Request::EcuReset {
+            reset: ResetType::from_code(sub),
+            suppress_positive_response: suppress,
+        }),
+        (0x3e, 1) if sub & 0x7f == 0 => Some(Request::TesterPresent {
+            suppress_positive_response: suppress,
+        }),
+        (0x22, n) if n >= 2 && n % 2 == 0 => Some(Request::ReadDataByIdentifier {
+            dids: rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect(),
+        }),
+        (0x2e, n) if n >= 3 => Some(Request::WriteDataByIdentifier {
+            did: u16::from_be_bytes([rest[0], rest[1]]),
+            data: rest[2..].to_vec(),
+        }),
+        (0x19, 2) if sub == 0x01 => {
+            Some(Request::ReadDtcInformation(ReadDtc::NumberByStatusMask {
+                mask: rest[1],
+            }))
+        }
+        (0x19, 2) if sub == 0x02 => Some(Request::ReadDtcInformation(ReadDtc::ByStatusMask {
+            mask: rest[1],
+        })),
+        (0x19, 1) if sub == 0x0a => Some(Request::ReadDtcInformation(ReadDtc::SupportedDtcs)),
+        (0x14, 3) => Some(Request::ClearDiagnosticInformation {
+            group: u32::from_be_bytes([0, rest[0], rest[1], rest[2]]),
+        }),
+        _ => None,
+    };
+    Ok(typed.unwrap_or_else(|| Request::Raw {
+        sid,
+        data: rest.to_vec(),
+    }))
+}
+
+/// Service display name.
+#[must_use]
+pub fn service_name(request: &Request) -> &'static str {
+    match request {
+        Request::SessionControl { .. } => "DiagnosticSessionControl",
+        Request::EcuReset { .. } => "ECUReset",
+        Request::TesterPresent { .. } => "TesterPresent",
+        Request::ReadDataByIdentifier { .. } => "ReadDataByIdentifier",
+        Request::WriteDataByIdentifier { .. } => "WriteDataByIdentifier",
+        Request::ReadDtcInformation(_) => "ReadDTCInformation",
+        Request::ClearDiagnosticInformation { .. } => "ClearDiagnosticInformation",
+        Request::Raw { .. } => "Raw service",
+    }
+}
+
+/// Splits a CamelCase variant name into words, e.g. `RequestOutOfRange`.
+#[must_use]
+pub fn nrc_name(nrc: Nrc) -> String {
+    let debug = format!("{nrc:?}");
+    let name = debug.split('(').next().unwrap_or("");
+    if name == "Unknown" {
+        return "Unknown NRC".into();
+    }
+    let mut out = String::new();
+    for (index, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && index > 0 {
+            out.push(' ');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Formats bytes as upper-case spaced hex.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
+}
+
+fn describe_response(response: &Response) -> String {
+    match response {
+        Response::Negative { nrc, .. } => {
+            format!("NRC 0x{:02X} {}", nrc.code(), nrc_name(*nrc))
+        }
+        Response::SessionControl {
+            session,
+            p2,
+            p2_star,
+        } => format!(
+            "Session {session:?}, P2 {} ms, P2* {} ms",
+            p2.as_millis(),
+            p2_star.as_millis()
+        ),
+        Response::EcuReset { reset, .. } => format!("Reset {reset:?} accepted"),
+        Response::TesterPresent => "TesterPresent acknowledged".into(),
+        Response::ReadDataByIdentifier { records } => records
+            .iter()
+            .map(|DataRecord { did, data }| {
+                let text: String = data
+                    .iter()
+                    .map(|&b| {
+                        if (0x20..0x7f).contains(&b) {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                format!("DID 0x{did:04X} = {} \"{text}\"", hex(data))
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Response::WriteDataByIdentifier { did } => format!("DID 0x{did:04X} written"),
+        Response::ReadDtcInformation(DtcReport::Count { count, .. }) => {
+            format!("{count} DTC(s)")
+        }
+        Response::ReadDtcInformation(DtcReport::List { dtcs, .. }) => {
+            if dtcs.is_empty() {
+                "No DTCs".into()
+            } else {
+                dtcs.iter()
+                    .map(|d| format!("{:06X} (status 0x{:02X})", d.code, d.status))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        Response::ClearDiagnosticInformation => "DTCs cleared".into(),
+        Response::Raw { sid, data } => {
+            format!("Response SID 0x{:02X}, data {}", sid, hex(data))
+        }
+    }
+}
+
+fn describe_error(error: &UdsError) -> String {
+    match error {
+        UdsError::P2Timeout => "No response within P2".into(),
+        UdsError::P2StarTimeout => "No response within P2* after responsePending".into(),
+        UdsError::PendingLimit => "Too many responsePending (0x78) messages".into(),
+        UdsError::Encode(error) => format!("Request cannot be encoded: {error:?}"),
+        UdsError::Mismatch { raw, .. } => {
+            format!("Response does not match the request: {}", hex(raw))
+        }
+        UdsError::Malformed { error, raw } => {
+            format!("Malformed response ({error:?}): {}", hex(raw))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn blocked_message(request: &Request) -> String {
+    match request {
+        Request::Raw { sid, .. } => format!(
+            "Blocked: unmodelled raw service 0x{sid:02X} needs \"Allow raw services\". Nothing was sent."
+        ),
+        other => format!(
+            "Blocked: {} (SID 0x{:02X}) is state-changing. Enable \"Allow state-changing requests\" to send it. Nothing was sent.",
+            service_name(other),
+            other.sid()
+        ),
+    }
+}
+
+/// Service choices of the form UI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Service {
+    SessionControl,
+    EcuReset,
+    TesterPresent,
+    ReadDid,
+    WriteDid,
+    ReadDtc,
+    ClearDtc,
+}
+
+impl Service {
+    /// All services in display order.
+    pub const ALL: [Service; 7] = [
+        Service::SessionControl,
+        Service::EcuReset,
+        Service::TesterPresent,
+        Service::ReadDid,
+        Service::WriteDid,
+        Service::ReadDtc,
+        Service::ClearDtc,
+    ];
+
+    /// Display label including the SID.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Service::SessionControl => "0x10 DiagnosticSessionControl",
+            Service::EcuReset => "0x11 ECUReset",
+            Service::TesterPresent => "0x3E TesterPresent",
+            Service::ReadDid => "0x22 ReadDataByIdentifier",
+            Service::WriteDid => "0x2E WriteDataByIdentifier",
+            Service::ReadDtc => "0x19 ReadDTCInformation",
+            Service::ClearDtc => "0x14 ClearDiagnosticInformation",
+        }
+    }
+}
+
+/// ReadDTCInformation sub-function choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DtcSub {
+    /// 0x01.
+    Count,
+    /// 0x02.
+    ByMask,
+    /// 0x0A.
+    Supported,
+}
+
+/// Editable form state; [`FormState::build`] yields the shared request model.
+#[derive(Clone, Debug)]
+pub struct FormState {
+    /// Selected service.
+    pub service: Service,
+    /// Target session for 0x10.
+    pub session: SessionType,
+    /// Reset type for 0x11.
+    pub reset: ResetType,
+    /// Set the suppressPosRspMsgIndicationBit.
+    pub suppress: bool,
+    /// Hex DID list (0x22) or single DID (0x2E).
+    pub did: String,
+    /// Hex data bytes for 0x2E.
+    pub data: String,
+    /// 0x19 sub-function.
+    pub dtc_sub: DtcSub,
+    /// Hex status mask for 0x19.
+    pub mask: String,
+    /// Hex 24-bit group for 0x14.
+    pub group: String,
+}
+
+impl Default for FormState {
+    fn default() -> Self {
+        Self {
+            service: Service::ReadDid,
+            session: SessionType::Extended,
+            reset: ResetType::Soft,
+            suppress: false,
+            did: "F190".into(),
+            data: String::new(),
+            dtc_sub: DtcSub::ByMask,
+            mask: "08".into(),
+            group: "FFFFFF".into(),
+        }
+    }
+}
+
+impl FormState {
+    /// Builds the request, reporting the first invalid field.
+    pub fn build(&self) -> Result<Request, InputError> {
+        Ok(match self.service {
+            Service::SessionControl => Request::SessionControl {
+                session: self.session,
+                suppress_positive_response: self.suppress,
+            },
+            Service::EcuReset => Request::EcuReset {
+                reset: self.reset,
+                suppress_positive_response: self.suppress,
+            },
+            Service::TesterPresent => Request::TesterPresent {
+                suppress_positive_response: self.suppress,
+            },
+            Service::ReadDid => {
+                let mut dids = Vec::new();
+                for token in self.did.split(|c: char| c.is_whitespace() || c == ',') {
+                    if !token.is_empty() {
+                        dids.push(parse_hex_number(token, 4, "DID")? as u16);
+                    }
+                }
+                if dids.is_empty() {
+                    return input_error("DID is empty");
+                }
+                Request::ReadDataByIdentifier { dids }
+            }
+            Service::WriteDid => {
+                let did = parse_hex_number(&self.did, 4, "DID")? as u16;
+                let data = parse_hex_bytes(&self.data)?;
+                if data.is_empty() {
+                    return input_error("write data is empty");
+                }
+                Request::WriteDataByIdentifier { did, data }
+            }
+            Service::ReadDtc => {
+                let mask = || parse_hex_number(&self.mask, 2, "status mask").map(|m| m as u8);
+                Request::ReadDtcInformation(match self.dtc_sub {
+                    DtcSub::Count => ReadDtc::NumberByStatusMask { mask: mask()? },
+                    DtcSub::ByMask => ReadDtc::ByStatusMask { mask: mask()? },
+                    DtcSub::Supported => ReadDtc::SupportedDtcs,
+                })
+            }
+            Service::ClearDtc => Request::ClearDiagnosticInformation {
+                group: parse_hex_number(&self.group, 6, "DTC group")?,
+            },
+        })
+    }
+}
+
+fn demo_server_config() -> ServerConfig {
+    ServerConfig {
+        dids: vec![
+            DidEntry {
+                did: 0xf190,
+                data: b"WCNX0DEMO00000001".to_vec(),
+                access: DidAccess::ReadOnly,
+            },
+            DidEntry {
+                did: 0xf195,
+                data: b"SW 1.4.2".to_vec(),
+                access: DidAccess::ReadOnly,
+            },
+            DidEntry {
+                did: 0x0100,
+                data: vec![0x01, 0x02, 0x03],
+                access: DidAccess::Writable {
+                    extended_only: true,
+                },
+            },
+        ],
+        dtcs: vec![
+            DtcRecord {
+                code: 0x012345,
+                status: 0x09,
+            },
+            DtcRecord {
+                code: 0x030000,
+                status: 0x08,
+            },
+            DtcRecord {
+                code: 0xc10028,
+                status: 0x2f,
+            },
+        ],
+        p2: Duration::from_millis(100),
+        p2_star: Duration::from_millis(2000),
+        // Writes answer once with responsePending to exercise P2*.
+        pending: vec![(0x2e, 1)],
+        ..ServerConfig::default()
+    }
+}
+
+fn client_config(server: &ServerConfig) -> ClientConfig {
+    ClientConfig {
+        p2: server.p2,
+        p2_star: server.p2_star,
+        confirmation_timeout: Duration::from_millis(50),
+        max_pending: 4,
+        did_lengths: server.dids.iter().map(|d| (d.did, d.data.len())).collect(),
+        ..ClientConfig::default()
+    }
+}
+
+/// Description of a configured DID of the virtual ECU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DidInfo {
+    /// Identifier.
+    pub did: u16,
+    /// Current data.
+    pub data: Vec<u8>,
+    /// Write policy.
+    pub access: DidAccess,
+}
+
+/// The diagnostics controller: UDS client, virtual ECU and history.
+pub struct Diagnostics {
+    addressing: LinkAddressing,
+    server_config: ServerConfig,
+    client: Client,
+    server: VirtualServer,
+    now: Duration,
+    history: VecDeque<HistoryEntry>,
+    next_number: u64,
+    allow_state_changing: bool,
+    allow_raw: bool,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Diagnostics {
+    /// Creates a controller with the seeded demo ECU.
+    #[must_use]
+    pub fn new() -> Self {
+        let server_config = demo_server_config();
+        let client = Client::new(client_config(&server_config), Duration::ZERO)
+            .expect("demo client configuration is valid");
+        Self {
+            addressing: LinkAddressing::default(),
+            client,
+            server: VirtualServer::new(server_config.clone()),
+            server_config,
+            now: Duration::ZERO,
+            history: VecDeque::new(),
+            next_number: 1,
+            allow_state_changing: false,
+            allow_raw: false,
+        }
+    }
+
+    /// Restores the demo ECU to its seeded state; keeps the history.
+    pub fn reset_ecu(&mut self) {
+        self.server = VirtualServer::new(self.server_config.clone());
+        if let Ok(client) = Client::new(client_config(&self.server_config), self.now) {
+            self.client = client;
+        }
+    }
+
+    /// Link identifiers.
+    #[must_use]
+    pub fn addressing(&self) -> LinkAddressing {
+        self.addressing
+    }
+
+    /// Whether state-changing requests are authorized.
+    #[must_use]
+    pub fn allow_state_changing(&self) -> bool {
+        self.allow_state_changing
+    }
+
+    /// Sets the state-changing authorization (off by default).
+    pub fn set_allow_state_changing(&mut self, allow: bool) {
+        self.allow_state_changing = allow;
+    }
+
+    /// Whether unmodelled raw services are authorized.
+    #[must_use]
+    pub fn allow_raw(&self) -> bool {
+        self.allow_raw
+    }
+
+    /// Sets the raw-service authorization (off by default).
+    pub fn set_allow_raw(&mut self, allow: bool) {
+        self.allow_raw = allow;
+    }
+
+    /// Current ECU session.
+    #[must_use]
+    pub fn ecu_session(&self) -> SessionType {
+        self.server.session()
+    }
+
+    /// Configured DIDs with their current data.
+    #[must_use]
+    pub fn dids(&self) -> Vec<DidInfo> {
+        self.server_config
+            .dids
+            .iter()
+            .map(|entry| DidInfo {
+                did: entry.did,
+                data: self
+                    .server
+                    .did_data(entry.did)
+                    .unwrap_or(&entry.data)
+                    .to_vec(),
+                access: entry.access,
+            })
+            .collect()
+    }
+
+    /// DTCs currently stored in the virtual ECU.
+    #[must_use]
+    pub fn dtcs(&self) -> &[DtcRecord] {
+        self.server.dtcs()
+    }
+
+    /// History, oldest first.
+    #[must_use]
+    pub fn history(&self) -> &VecDeque<HistoryEntry> {
+        &self.history
+    }
+
+    /// Clears the history.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    fn authorization(&self) -> Authorization {
+        let mut auth = Authorization::read_only();
+        if self.allow_state_changing {
+            auth = auth.with_state_changing();
+        }
+        if self.allow_raw {
+            auth = auth.with_raw();
+        }
+        auth
+    }
+
+    /// Sends the form request.
+    pub fn submit_form(&mut self, form: &FormState) -> Result<u64, InputError> {
+        let request = form.build()?;
+        Ok(self.submit(request))
+    }
+
+    /// Parses `text` as hex bytes and sends it as a raw request.
+    pub fn submit_raw(&mut self, text: &str) -> Result<u64, InputError> {
+        let request = request_from_bytes(&parse_hex_bytes(text)?)?;
+        Ok(self.submit(request))
+    }
+
+    /// Runs one request through the virtual ISO-TP loop and records it.
+    /// Returns the entry number. Work is bounded and never blocks.
+    pub fn submit(&mut self, request: Request) -> u64 {
+        let number = self.next_number;
+        self.next_number += 1;
+        let config = self.client.config().clone();
+        let mut entry = HistoryEntry {
+            number,
+            service: service_name(&request),
+            sid: request.sid(),
+            request_bytes: request.encode(config.max_payload).unwrap_or_default(),
+            response_bytes: Vec::new(),
+            outcome: Outcome::Failed("not run".into()),
+            elapsed: Duration::ZERO,
+            p2: config.p2,
+            p2_star: config.p2_star,
+            pending_count: 0,
+            frames: Vec::new(),
+            frames_dropped: 0,
+        };
+        self.now += Duration::from_millis(5);
+        let outcome = self.exchange(request, &mut entry);
+        entry.outcome = outcome;
+        if self.history.len() >= HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(entry);
+        number
+    }
+
+    fn exchange(&mut self, request: Request, entry: &mut HistoryEntry) -> Outcome {
+        let auth = self.authorization();
+        let proposal = match self.client.begin(&auth, request.clone(), self.now) {
+            Ok(proposal) => proposal,
+            Err(UdsError::NotAuthorized { .. }) => {
+                return Outcome::Blocked(blocked_message(&request));
+            }
+            Err(error) => return Outcome::Failed(describe_error(&error)),
+        };
+        match self.run_loop(&proposal.bytes, entry) {
+            Ok(Some(done)) => {
+                entry.request_bytes = done.request_bytes.clone();
+                entry.response_bytes = done.response_bytes.clone();
+                entry.elapsed = done.elapsed;
+                entry.pending_count = done.pending_count;
+                match &done.response {
+                    None => Outcome::Suppressed,
+                    Some(Response::Negative { nrc, .. }) => Outcome::Negative {
+                        code: nrc.code(),
+                        name: nrc_name(*nrc),
+                    },
+                    Some(response) => Outcome::Positive(describe_response(response)),
+                }
+            }
+            Ok(None) => Outcome::Failed("exchange ended without a result".into()),
+            Err(message) => {
+                self.client.cancel();
+                Outcome::Failed(message)
+            }
+        }
+    }
+
+    fn run_loop(
+        &mut self,
+        request: &[u8],
+        entry: &mut HistoryEntry,
+    ) -> Result<Option<canexus_core::uds::Completed>, String> {
+        let a = self.addressing;
+        let (received, end) =
+            transfer(a.request_id, a.response_id, request, self.now, true, entry)?;
+        self.now = end;
+        self.client
+            .confirm_sent(self.now)
+            .map_err(|e| describe_error(&e))?;
+        let replies = self.server.handle(&received);
+        for reply in replies {
+            self.now += SERVER_LATENCY;
+            let (message, end) =
+                transfer(a.response_id, a.request_id, &reply, self.now, false, entry)?;
+            self.now = end;
+            match self.client.on_message(&message, self.now) {
+                Ok(Some(done)) => return Ok(Some(done)),
+                Ok(None) => {}
+                Err(UdsError::Mismatch { .. } | UdsError::Malformed { .. }) => {
+                    entry.response_bytes = message;
+                    return Err("Response does not match the request".into());
+                }
+                Err(error) => return Err(describe_error(&error)),
+            }
+        }
+        // No (further) message: advance virtual time to the deadline.
+        if let canexus_core::uds::Status::WaitingResponse { deadline, .. } = self.client.status() {
+            self.now = self.now.max(deadline);
+        }
+        match self.client.tick(self.now) {
+            Ok(Tick::Done(done)) => Ok(Some(done)),
+            Ok(_) => Err("no response".into()),
+            Err(error) => Err(describe_error(&error)),
+        }
+    }
+}
+
+fn link(id: u16) -> Result<TxLink, String> {
+    let id = CanId::standard(id).ok_or("CAN identifier out of range")?;
+    TxLink::new(
+        id,
+        Addressing::Normal,
+        CanFrameFlags::CLASSIC,
+        8,
+        Padding::Eight(0xcc),
+    )
+    .map_err(|e| format!("ISO-TP link: {e:?}"))
+}
+
+fn record(
+    entry: &mut HistoryEntry,
+    direction: Direction,
+    at: Duration,
+    frame: &canexus_core::can::CanFrame,
+) {
+    if entry.frames.len() < FRAMES_PER_ENTRY_LIMIT {
+        entry.frames.push(TransportFrame {
+            direction,
+            at,
+            id: frame.id().raw(),
+            data: frame.data().to_vec(),
+        });
+    } else {
+        entry.frames_dropped += 1;
+    }
+}
+
+/// Moves one message between ISO-TP sender and receiver on a virtual bus.
+/// Every frame costs [`FRAME_TIME`]. Returns the message and the end time.
+fn transfer(
+    from: u16,
+    to: u16,
+    message: &[u8],
+    mut now: Duration,
+    tester_sends: bool,
+    entry: &mut HistoryEntry,
+) -> Result<(Vec<u8>, Duration), String> {
+    let ms = Duration::from_millis;
+    let to_id = CanId::standard(to).ok_or("CAN identifier out of range")?;
+    let from_id = CanId::standard(from).ok_or("CAN identifier out of range")?;
+    let (data_dir, flow_dir) = if tester_sends {
+        (Direction::Tx, Direction::Rx)
+    } else {
+        (Direction::Rx, Direction::Tx)
+    };
+    let mut sender = Sender::new(
+        TxConfig {
+            link: link(from)?,
+            flow_id: to_id,
+            flow_addressing: Addressing::Normal,
+            max_payload: 4095,
+            flow_timeout: ms(100),
+            confirmation_timeout: ms(50),
+            max_wait_frames: 2,
+        },
+        message,
+        now,
+    )
+    .map_err(|e| format!("ISO-TP send: {e:?}"))?;
+    let mut buffer = vec![0u8; 4095];
+    let mut receiver = ActiveReceiver::new(
+        RxConfig {
+            data_id: from_id,
+            data_addressing: Addressing::Normal,
+            flow_link: link(to)?,
+            block_size: 4,
+            separation_time: SeparationTime::Milliseconds(0),
+            flow_timeout: ms(100),
+            consecutive_timeout: ms(100),
+        },
+        &mut buffer,
+        now,
+    )
+    .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
+    for _ in 0..TRANSFER_STEP_LIMIT {
+        now += FRAME_TIME;
+        if let Poll::Frame { index, frame } = sender
+            .poll(now)
+            .map_err(|e| format!("ISO-TP send: {e:?}"))?
+        {
+            record(entry, data_dir, now, &frame);
+            let event = receiver
+                .on_frame(&frame, now)
+                .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
+            sender
+                .confirm_sent(index, now)
+                .map_err(|e| format!("ISO-TP send: {e:?}"))?;
+            if let RxEvent::Complete(data) = event {
+                return Ok((data.to_vec(), now));
+            }
+        }
+        if let FlowPoll::Frame { index, frame } = receiver
+            .poll_flow(now)
+            .map_err(|e| format!("ISO-TP receive: {e:?}"))?
+        {
+            record(entry, flow_dir, now, &frame);
+            receiver
+                .confirm_flow(index, now)
+                .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
+            sender
+                .on_flow_control(&frame, now)
+                .map_err(|e| format!("ISO-TP send: {e:?}"))?;
+        }
+    }
+    Err("ISO-TP transfer did not finish".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_form(did: &str) -> FormState {
+        FormState {
+            service: Service::ReadDid,
+            did: did.into(),
+            ..FormState::default()
+        }
+    }
+
+    #[test]
+    fn form_and_raw_read_share_request_and_response_bytes() {
+        let mut diag = Diagnostics::new();
+        diag.submit_form(&read_form("F190")).unwrap();
+        diag.submit_raw("22 F1 90").unwrap();
+        let (a, b) = (&diag.history()[0], &diag.history()[1]);
+        assert_eq!(a.request_bytes, [0x22, 0xf1, 0x90]);
+        assert_eq!(a.request_bytes, b.request_bytes);
+        assert_eq!(a.response_bytes, b.response_bytes);
+        assert_eq!(a.outcome, b.outcome);
+        assert_eq!(a.response_bytes[..3], [0x62, 0xf1, 0x90]);
+        assert!(matches!(a.outcome, Outcome::Positive(_)));
+    }
+
+    #[test]
+    fn multi_frame_response_records_flow_control_frames() {
+        let mut diag = Diagnostics::new();
+        diag.submit_form(&read_form("F190")).unwrap();
+        let entry = &diag.history()[0];
+        assert_eq!(entry.response_bytes.len(), 20);
+        // Request: single frame TX. Response: FF + CFs RX, FC TX.
+        assert_eq!(entry.frames[0].direction, Direction::Tx);
+        assert_eq!(entry.frames[0].id, 0x7e0);
+        assert!(entry
+            .frames
+            .iter()
+            .any(|f| f.direction == Direction::Rx && f.id == 0x7e8 && f.data[0] >> 4 == 1));
+        assert!(entry
+            .frames
+            .iter()
+            .any(|f| f.direction == Direction::Tx && f.data[0] >> 4 == 3));
+        assert!(entry.elapsed > Duration::ZERO);
+        assert_eq!(entry.p2_used(), entry.p2);
+    }
+
+    #[test]
+    fn unknown_did_shows_named_nrc() {
+        let mut diag = Diagnostics::new();
+        diag.submit_form(&read_form("DEAD")).unwrap();
+        assert_eq!(
+            diag.history()[0].outcome,
+            Outcome::Negative {
+                code: 0x31,
+                name: "Request out of range".into()
+            }
+        );
+        assert_eq!(diag.history()[0].response_bytes, [0x7f, 0x22, 0x31]);
+    }
+
+    #[test]
+    fn write_is_blocked_without_authorization_and_allowed_in_extended_session() {
+        let mut diag = Diagnostics::new();
+        let write = FormState {
+            service: Service::WriteDid,
+            did: "0100".into(),
+            data: "09 09 09".into(),
+            ..FormState::default()
+        };
+        diag.submit_form(&write).unwrap();
+        let blocked = &diag.history()[0];
+        assert!(
+            matches!(&blocked.outcome, Outcome::Blocked(m) if m.contains("Allow state-changing"))
+        );
+        assert!(blocked.frames.is_empty(), "nothing may be sent");
+        assert_eq!(blocked.request_bytes, [0x2e, 0x01, 0x00, 9, 9, 9]);
+
+        diag.set_allow_state_changing(true);
+        // Default session: the server refuses with NRC 0x7F.
+        diag.submit_form(&write).unwrap();
+        assert!(matches!(
+            diag.history()[1].outcome,
+            Outcome::Negative { code: 0x7f, .. }
+        ));
+        let session = FormState {
+            service: Service::SessionControl,
+            session: SessionType::Extended,
+            ..FormState::default()
+        };
+        diag.submit_form(&session).unwrap();
+        diag.submit_form(&write).unwrap();
+        let written = &diag.history()[3];
+        assert!(
+            matches!(written.outcome, Outcome::Positive(_)),
+            "{written:?}"
+        );
+        assert_eq!(written.pending_count, 1);
+        assert_eq!(written.p2_used(), written.p2_star);
+        let did = diag.dids().into_iter().find(|d| d.did == 0x0100).unwrap();
+        assert_eq!(did.data, [9, 9, 9]);
+    }
+
+    #[test]
+    fn raw_unmodelled_service_needs_its_own_authorization() {
+        let mut diag = Diagnostics::new();
+        diag.submit_raw("85 01").unwrap();
+        assert!(matches!(diag.history()[0].outcome, Outcome::Blocked(_)));
+        diag.set_allow_raw(true);
+        diag.submit_raw("85 01").unwrap();
+        assert!(!matches!(diag.history()[1].outcome, Outcome::Blocked(_)));
+    }
+
+    #[test]
+    fn dtc_read_and_clear() {
+        let mut diag = Diagnostics::new();
+        let read = FormState {
+            service: Service::ReadDtc,
+            dtc_sub: DtcSub::ByMask,
+            mask: "08".into(),
+            ..FormState::default()
+        };
+        diag.submit_form(&read).unwrap();
+        assert!(matches!(&diag.history()[0].outcome, Outcome::Positive(t) if t.contains("012345")));
+        let clear = FormState {
+            service: Service::ClearDtc,
+            ..FormState::default()
+        };
+        diag.submit_form(&clear).unwrap();
+        assert!(matches!(diag.history()[1].outcome, Outcome::Blocked(_)));
+        diag.set_allow_state_changing(true);
+        diag.submit_form(&clear).unwrap();
+        assert!(matches!(diag.history()[2].outcome, Outcome::Positive(_)));
+        assert!(diag.dtcs().is_empty());
+    }
+
+    #[test]
+    fn suppressed_tester_present_has_no_response() {
+        let mut diag = Diagnostics::new();
+        diag.submit_raw("3E 80").unwrap();
+        assert_eq!(diag.history()[0].outcome, Outcome::Suppressed);
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut diag = Diagnostics::new();
+        for _ in 0..HISTORY_LIMIT + 10 {
+            diag.submit_raw("3E 00").unwrap();
+        }
+        assert_eq!(diag.history().len(), HISTORY_LIMIT);
+        assert_eq!(diag.history().front().unwrap().number, 11);
+        assert_eq!(
+            diag.history().back().unwrap().number,
+            HISTORY_LIMIT as u64 + 10
+        );
+    }
+
+    #[test]
+    fn bad_input_is_rejected_without_panic() {
+        let mut diag = Diagnostics::new();
+        for text in ["", "2", "22 F1 9", "zz", "0x", "22 F1,90 é", "7F 22"] {
+            assert!(diag.submit_raw(text).is_err(), "{text:?}");
+        }
+        let bad = FormState {
+            did: "12345".into(),
+            ..FormState::default()
+        };
+        assert!(diag.submit_form(&bad).is_err());
+        let empty_write = FormState {
+            service: Service::WriteDid,
+            ..FormState::default()
+        };
+        assert!(diag.submit_form(&empty_write).is_err());
+        assert!(diag.history().is_empty());
+        assert!(parse_hex_bytes(&"AA ".repeat(INPUT_BYTES_LIMIT + 1)).is_err());
+        assert_eq!(parse_hex_bytes("0x22,F1 90").unwrap(), [0x22, 0xf1, 0x90]);
+    }
+
+    #[test]
+    fn frame_list_per_entry_is_bounded() {
+        let mut entry = HistoryEntry {
+            number: 1,
+            service: "x",
+            sid: 0,
+            request_bytes: vec![],
+            response_bytes: vec![],
+            outcome: Outcome::Suppressed,
+            elapsed: Duration::ZERO,
+            p2: Duration::ZERO,
+            p2_star: Duration::ZERO,
+            pending_count: 0,
+            frames: vec![],
+            frames_dropped: 0,
+        };
+        let frame = canexus_core::can::CanFrame::new(
+            CanId::standard(1).unwrap(),
+            CanFrameFlags::CLASSIC,
+            1,
+            &[0],
+        )
+        .unwrap();
+        for _ in 0..FRAMES_PER_ENTRY_LIMIT + 3 {
+            record(&mut entry, Direction::Tx, Duration::ZERO, &frame);
+        }
+        assert_eq!(entry.frames.len(), FRAMES_PER_ENTRY_LIMIT);
+        assert_eq!(entry.frames_dropped, 3);
+    }
+}
