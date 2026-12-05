@@ -1,30 +1,84 @@
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    ingest::{BatchBudget, BoundedIngest, IngestConfig, IngestError},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager},
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
-    trace_history::{HistoryLimits, PageRequest, TraceHistory},
+    trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
     virtual_can::{fixtures, VirtualCanAdapter},
     SourceId,
 };
 use std::{
     io,
+    num::NonZeroUsize,
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 const SOURCE: SourceId = SourceId::new(1);
-pub const ROW_LIMIT: usize = 512;
+pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
-const CAPTURE_MINIMUM_LIMIT_BYTES: usize = 2 * 1024 * 1024;
-const BASELINE_QUEUE_BATCHES: usize = 32;
+const MIB: usize = 1024 * 1024;
+const DEFAULT_RAM_MIB: usize = 1024;
+const MIN_RAM_MIB: usize = 16;
+pub type PageRequests = [SequenceAnchor; 2];
+
+/// Uses an explicit machine-local environment override, or an available-memory
+/// estimate on Linux. Windows uses a conservative default pending OS telemetry.
+pub fn configured_manager() -> Result<ResourceManager, String> {
+    let profile = match std::env::var("CANEXUS_RAM_MIB") {
+        Ok(value) => {
+            let mib = value
+                .parse::<usize>()
+                .map_err(|_| "CANEXUS_RAM_MIB must be a positive integer".to_owned())?;
+            manual_profile(mib)?
+        }
+        Err(std::env::VarError::NotPresent) => available_ram_bytes()
+            .and_then(MemoryProfile::automatic)
+            .filter(|profile| profile.total_bytes() >= MIN_RAM_MIB * MIB)
+            .unwrap_or(manual_profile(DEFAULT_RAM_MIB)?),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("CANEXUS_RAM_MIB is not valid Unicode".to_owned());
+        }
+    };
+    Ok(ResourceManager::new(profile))
+}
+
+fn manual_profile(mib: usize) -> Result<MemoryProfile, String> {
+    let total = mib
+        .checked_mul(MIB)
+        .filter(|_| mib >= MIN_RAM_MIB)
+        .ok_or("Managed RAM must be at least 16 MiB and fit the address space")?;
+    MemoryProfile::new(total, total / 16, total / 16)
+        .ok_or_else(|| "Invalid managed RAM profile".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn available_ram_bytes() -> Option<usize> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo.lines().find_map(|line| {
+        let value = line.strip_prefix("MemAvailable:")?;
+        value.split_whitespace().next()?.parse::<usize>().ok()
+    })?;
+    kib.checked_mul(1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn available_ram_bytes() -> Option<usize> {
+    None
+}
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub rows: Arc<[Observed<CanFrame>]>,
+    comparison_rows: Arc<[Observed<CanFrame>]>,
+    pub anchors: PageRequests,
+    pub retained: usize,
+    pub oldest: Option<u64>,
+    pub newest: Option<u64>,
+    archive: Option<Arc<TraceHistory<CanFrame>>>,
     pub accepted: u64,
     pub rejected: u64,
     pub receiver_loss: u64,
@@ -32,6 +86,29 @@ pub struct Snapshot {
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
+}
+
+impl Snapshot {
+    pub fn comparison_view(&self) -> Self {
+        Self {
+            rows: Arc::clone(&self.comparison_rows),
+            ..self.clone()
+        }
+    }
+
+    /// The stopped history is immutable. A bounded indexed page does not
+    /// scan the complete archive or wait for a capture worker.
+    pub fn refresh_archive_pages(&mut self, anchors: PageRequests) -> Result<bool, String> {
+        if self.anchors == anchors {
+            return Ok(false);
+        }
+        let Some(history) = &self.archive else {
+            return Ok(false);
+        };
+        (self.rows, self.comparison_rows) = project_pages(history, anchors)?;
+        self.anchors = anchors;
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,12 +126,16 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(output: Arc<Mutex<Snapshot>>) -> io::Result<Self> {
+    pub fn start(
+        output: Arc<Mutex<Snapshot>>,
+        manager: ResourceManager,
+        pages: Arc<Mutex<PageRequests>>,
+    ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("virtual-can".into())
             .spawn(move || {
-                if let Err(error) = run(&command, &output) {
+                if let Err(error) = run(&command, &output, &manager, &pages) {
                     output.lock().expect("trace snapshot").error = Some(error);
                 }
             })?;
@@ -85,7 +166,12 @@ impl Drop for Capture {
     }
 }
 
-fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), String> {
+fn run(
+    command: &mpsc::Receiver<()>,
+    output: &Mutex<Snapshot>,
+    manager: &ResourceManager,
+    pages: &Mutex<PageRequests>,
+) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
         flush_after: Duration::from_millis(15),
@@ -94,27 +180,25 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
     };
     let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest)
         .map_err(|error| format!("Cannot size capture queue: {error:?}"))?;
-    let target_batches = ROW_LIMIT
-        .checked_add(BASELINE_QUEUE_BATCHES)
-        .and_then(|batches| batches.checked_add(2))
-        .ok_or("Capture target batch count overflow")?;
-    let capture_target = target_batches
+    let budget = manager.capture_budget();
+    let headroom = (CAPTURE_QUEUE_BATCHES + 2)
         .checked_mul(batch_bytes)
-        .ok_or("Capture target memory overflow")?;
-    let capture_limit = capture_target.max(CAPTURE_MINIMUM_LIMIT_BYTES);
-    let budget = BatchBudget::with_burst_reserve(capture_target, capture_limit)
-        .ok_or("Invalid capture target and burst limit")?;
+        .ok_or("Capture queue headroom overflow")?;
+    let retention_bytes = budget
+        .target_bytes()
+        .checked_sub(headroom)
+        .ok_or("Managed RAM profile cannot cover capture headroom")?;
     let session = CaptureSession::start(config, budget.clone(), &[SOURCE])
         .map_err(|error| format!("Cannot start capture: {error:?}"))?;
     let receiver = session
         .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
         .expect("fixed subscriber");
-    let limits = HistoryLimits::new(
-        ROW_LIMIT * std::mem::size_of::<Observed<CanFrame>>(),
-        ROW_LIMIT,
+    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(
+        retention_bytes,
+        config.ingest,
         ROW_LIMIT,
     )
-    .expect("fixed trace limits");
+    .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
     let mut history = TraceHistory::new(SOURCE, limits);
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
@@ -151,7 +235,14 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
                 while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                     append(&mut history, delivery.batch)?;
                 }
-                publish(output, &history, &session, &receiver, &budget)?;
+                history
+                    .trim_for_headroom(
+                        &budget,
+                        headroom,
+                        NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
+                    )
+                    .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
+                publish(output, &history, &session, &receiver, &budget, pages)?;
             }
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -163,7 +254,9 @@ fn run(command: &mpsc::Receiver<()>, output: &Mutex<Snapshot>) -> Result<(), Str
         }
         Ok::<(), String>(())
     })?;
-    publish(output, &history, &session, &receiver, &budget)
+    publish(output, &history, &session, &receiver, &budget, pages)?;
+    output.lock().expect("trace snapshot").archive = Some(Arc::new(history));
+    Ok(())
 }
 
 fn append(
@@ -182,24 +275,20 @@ fn publish(
     session: &CaptureSession,
     receiver: &Subscription,
     budget: &BatchBudget,
+    pages: &Mutex<PageRequests>,
 ) -> Result<(), String> {
     let status = session.status();
     let receiver_status = receiver.status().expect("attached receiver");
-    let rows = history
-        .page_with(
-            PageRequest {
-                cursor: None,
-                limit: ROW_LIMIT,
-            },
-            |_| true,
-        )
-        .map_err(|error| format!("Trace page: {error:?}"))?
-        .rows
-        .into_iter()
-        .copied()
-        .collect();
+    let anchors = *pages.lock().expect("Trace page requests");
+    let (rows, comparison_rows) = project_pages(history, anchors)?;
     *output.lock().expect("trace snapshot") = Snapshot {
         rows,
+        comparison_rows,
+        anchors,
+        retained: history.stats().retained_events,
+        oldest: history.oldest().map(|id| id.sequence),
+        newest: history.newest().map(|id| id.sequence),
+        archive: None,
         accepted: status.sources[0].ingest.accepted_events,
         rejected: status.sources[0].ingest.rejected_events,
         receiver_loss: receiver_status.delivery.dropped_events,
@@ -216,6 +305,29 @@ fn publish(
     Ok(())
 }
 
+type ProjectedRows = Arc<[Observed<CanFrame>]>;
+
+fn project_pages(
+    history: &TraceHistory<CanFrame>,
+    anchors: PageRequests,
+) -> Result<(ProjectedRows, ProjectedRows), String> {
+    let page = |anchor| -> Result<ProjectedRows, String> {
+        Ok(history
+            .sequence_page(anchor, ROW_LIMIT)
+            .map_err(|error| format!("Trace page: {error:?}"))?
+            .into_iter()
+            .copied()
+            .collect())
+    };
+    let primary = page(anchors[0])?;
+    let comparison = if anchors[0] == anchors[1] {
+        Arc::clone(&primary)
+    } else {
+        page(anchors[1])?
+    };
+    Ok((primary, comparison))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +337,10 @@ mod tests {
     #[test]
     fn running_worker_publishes_classic_and_fd_then_drains() {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-        let mut capture = Capture::start(Arc::clone(&snapshot)).unwrap();
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let pages = Arc::new(Mutex::new(PageRequests::default()));
+        let mut capture =
+            Capture::start(Arc::clone(&snapshot), manager.clone(), Arc::clone(&pages)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let current = snapshot.lock().unwrap().clone();
@@ -253,6 +368,10 @@ mod tests {
             .any(|event| event.value.flags().format == CanFormat::Classic));
         assert_eq!(result.accepted, result.rows.len() as u64);
         assert_eq!(result.receiver_loss, 0);
+        assert_eq!(result.retained, result.rows.len());
+        assert!(result.archive.is_some());
+        assert!(manager.capture_budget().live_bytes() > 0);
+        assert!(Arc::ptr_eq(&result.rows, &result.comparison_rows));
         let pressure = result
             .pressure
             .expect("worker publishes pressure diagnostics");
