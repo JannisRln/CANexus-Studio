@@ -3,6 +3,9 @@
 //! Enable only on explicitly selected CANopen heartbeat-based channels. This
 //! module does not transmit, infer device configuration, or implement guarding.
 
+/// Passive SDO transfer reconstruction.
+pub mod sdo;
+
 use crate::{
     can::{CanFormat, CanFrame},
     event::{ChannelId, EventDirection, Observed, RawEventId},
