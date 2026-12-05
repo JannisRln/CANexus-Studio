@@ -39,6 +39,8 @@ use crate::{
     SourceId,
 };
 
+pub mod provider;
+
 #[cfg(feature = "publication-benchmark")]
 mod publication_latency;
 #[cfg(feature = "publication-benchmark")]
