@@ -27,7 +27,10 @@ use std::{
 use crate::{
     can::CanFrame,
     event::{
-        ethernet::{EthernetFrame, EthernetFrameError, FcsPresence},
+        ethernet::{
+            synthetic::{SyntheticError, VirtualEthernetAdapter},
+            EthernetFrame, EthernetFrameError, FcsPresence,
+        },
         Observed, RawEventId,
     },
     ingest::{
@@ -119,6 +122,8 @@ pub enum SessionError {
     Ingest(IngestError),
     /// The virtual adapter rejected the requested operation.
     VirtualCan(VirtualCanError),
+    /// The virtual Ethernet fixture rejected the requested operation.
+    VirtualEthernet(SyntheticError),
     /// Supplied Ethernet bytes do not form a supported MAC frame without FCS.
     EthernetFrame(EthernetFrameError),
     /// A valid Ethernet observation could not acquire backing storage.
@@ -538,13 +543,60 @@ impl EthernetCaptureInput {
         let shared = self.resolve(generation)?;
         let mut state = shared.state.lock().expect("capture state");
         state.require_running()?;
+        shared.admit_ethernet(
+            &mut state,
+            event,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )
+    }
+
+    /// Advances a virtual Ethernet source and admits at most one observation.
+    ///
+    /// The generation, lifecycle and source are checked before the fixture
+    /// advances. A backing or batch admission failure consumes the fixture
+    /// and is reported in session health, just as on the virtual CAN path.
+    pub fn poll_virtual(
+        &self,
+        generation: Generation,
+        adapter: &mut VirtualEthernetAdapter<'_>,
+        ticks: u64,
+    ) -> Result<bool, SessionError> {
+        #[cfg(feature = "publication-benchmark")]
+        let received_at = Instant::now();
+        let shared = self.resolve(generation)?;
+        let mut state = shared.state.lock().expect("capture state");
+        state.require_running()?;
+        if !state.producers.contains_key(&adapter.source()) {
+            return Err(SessionError::UnknownSource);
+        }
+        let Some(event) = adapter.poll(ticks).map_err(SessionError::VirtualEthernet)? else {
+            return Ok(false);
+        };
+        shared.admit_ethernet(
+            &mut state,
+            event,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )?;
+        Ok(true)
+    }
+}
+
+impl Shared<BudgetedBytes> {
+    fn admit_ethernet(
+        &self,
+        state: &mut State<BudgetedBytes>,
+        event: Observed<&[u8]>,
+        #[cfg(feature = "publication-benchmark")] received_at: Instant,
+    ) -> Result<(), SessionError> {
         let producer = state
             .producers
             .get_mut(&event.id.source)
             .ok_or(SessionError::UnknownSource)?;
         EthernetFrame::parse(event.value, FcsPresence::Absent)
             .map_err(SessionError::EthernetFrame)?;
-        let value = match BudgetedBytes::try_from_slice(&shared.budget, event.value) {
+        let value = match BudgetedBytes::try_from_slice(&self.budget, event.value) {
             Ok(value) => value,
             Err(error) => {
                 producer.payload_rejections = producer.payload_rejections.saturating_add(1);
@@ -558,8 +610,8 @@ impl EthernetCaptureInput {
                 return Err(SessionError::Payload(error));
             }
         };
-        shared.admit(
-            &mut state,
+        self.admit(
+            state,
             Observed {
                 id: event.id,
                 channel: event.channel,
