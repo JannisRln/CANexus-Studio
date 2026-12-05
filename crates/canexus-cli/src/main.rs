@@ -5,7 +5,7 @@ use std::{
 use canexus_core::{
     can::{CanFormat, CanFrame},
     dbc::{
-        import::{parse_dbc_source, DbcImportError},
+        import::{import_dbc, DbcImportError, DbcSeverity},
         DbcCatalog, DbcChannel, DbcSourceId,
     },
     event::{ChannelId, EventDirection, Observed},
@@ -390,8 +390,27 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
         source: SOURCE,
         channel,
     };
-    let source = parse_dbc_source(DBC_SOURCE, true, &dbc)
+    let import = import_dbc(DBC_SOURCE, true, &dbc)
         .map_err(|error| format!("DBC import failed: {}", format_dbc_error(error)))?;
+    let error_count = import
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DbcSeverity::Error)
+        .count();
+    for diagnostic in &import.diagnostics {
+        eprintln!(
+            "dbc {}: line {}: {:?} message={:?} signal={:?}",
+            match diagnostic.severity {
+                DbcSeverity::Warning => "warning",
+                _ => "error",
+            },
+            diagnostic.line,
+            diagnostic.kind,
+            diagnostic.message.map(format_can_id),
+            diagnostic.signal
+        );
+    }
+    let source = import.source;
     let catalog = DbcCatalog::new(channel_catalog, vec![source])
         .map_err(|error| format!("DBC catalog failed: {error:?}"))?;
     let (history, _) = capture_virtual()?;
@@ -412,25 +431,24 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
         .filter(|event| event.channel == channel)
     {
         for interpretation in catalog.interpretations(event) {
-            for signal in &interpretation.definition.signals {
-                let raw = signal.layout.decode(&event.value).map_err(|error| {
+            let decoded = interpretation
+                .definition
+                .decode_signals(&event.value)
+                .map_err(|error| {
                     format!(
-                        "signal decode failed for event {}:{} message `{}` signal `{}`: {error:?}",
+                        "signal decode failed for event {}:{} message `{}`: {error:?}",
                         event.id.source.get(),
                         event.id.sequence,
-                        interpretation.definition.name,
-                        signal.name
+                        interpretation.definition.name
                     )
                 })?;
-                let physical = signal.conversion.convert(raw).map_err(|error| {
-                    format!(
-                        "signal decode failed for event {}:{} message `{}` signal `{}`: {error:?}",
-                        event.id.source.get(),
-                        event.id.sequence,
-                        interpretation.definition.name,
-                        signal.name
-                    )
-                })?;
+            for outcome in decoded {
+                // A signal that cannot be decoded is marked unavailable and
+                // does not hide the other signals of the frame.
+                let (raw, physical) = match outcome.result {
+                    Ok(value) => (format_raw(value.raw), value.physical.to_string()),
+                    Err(error) => (format!("unavailable:{error:?}"), "nan".to_owned()),
+                };
                 rows.push(format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     event.id.source.get(),
@@ -438,10 +456,10 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
                     event.channel.get(),
                     format_can_id(interpretation.can_id),
                     escape_tsv(&interpretation.definition.name),
-                    escape_tsv(&signal.name),
-                    format_raw(physical.raw),
-                    physical.physical,
-                    escape_tsv(&signal.unit)
+                    escape_tsv(&outcome.signal.name),
+                    raw,
+                    physical,
+                    escape_tsv(&outcome.signal.unit)
                 ));
             }
         }
@@ -449,6 +467,11 @@ fn virtual_signals(path: &str, channel: ChannelId) -> Result<(), String> {
     println!("event_source\tevent_seq\tchannel\tframe_id\tmessage\tsignal\traw\tphysical\tunit");
     for row in rows {
         println!("{row}");
+    }
+    if error_count > 0 {
+        return Err(format!(
+            "DBC import reported {error_count} error diagnostic(s); affected definitions were excluded"
+        ));
     }
     Ok(())
 }
@@ -480,10 +503,12 @@ fn format_dbc_error(error: DbcImportError) -> String {
     format!("line {}: {:?}", error.line, error.kind)
 }
 
-fn format_raw(value: canexus_core::dbc::signal::DbcRawValue) -> String {
+fn format_raw(value: canexus_core::dbc::signal::DbcSignalRaw) -> String {
+    use canexus_core::dbc::signal::{DbcRawValue, DbcSignalRaw};
     match value {
-        canexus_core::dbc::signal::DbcRawValue::Unsigned(value) => value.to_string(),
-        canexus_core::dbc::signal::DbcRawValue::Signed(value) => value.to_string(),
+        DbcSignalRaw::Integer(DbcRawValue::Unsigned(value)) => value.to_string(),
+        DbcSignalRaw::Integer(DbcRawValue::Signed(value)) => value.to_string(),
+        DbcSignalRaw::Float(value) => value.to_string(),
     }
 }
 
