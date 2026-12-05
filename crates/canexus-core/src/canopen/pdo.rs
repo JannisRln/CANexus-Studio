@@ -238,7 +238,7 @@ impl Mapping {
         for (index, word) in words.iter().enumerate() {
             let descriptor = Descriptor::from_word(*word);
             let slot = (index + 1) as u8;
-            if descriptor.bits == 0 || descriptor.bits > 64 || descriptor.bits % 8 != 0 {
+            if descriptor.bits == 0 || descriptor.bits > 64 || !descriptor.bits.is_multiple_of(8) {
                 return Err(MappingError::InvalidBitLength(slot));
             }
             let bytes = descriptor.bits / 8;

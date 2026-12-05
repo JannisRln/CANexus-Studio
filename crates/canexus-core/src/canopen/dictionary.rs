@@ -299,10 +299,8 @@ impl Dictionary {
             return Err(DictionaryError::CapacityExceeded);
         }
         entries.sort_unstable_by_key(|entry| entry.address);
-        if let Some(first) = entries.first() {
-            if first.address.index == 0 {
-                return Err(DictionaryError::InvalidIndex(first.address));
-            }
+        if let Some(first) = entries.first().filter(|entry| entry.address.index == 0) {
+            return Err(DictionaryError::InvalidIndex(first.address));
         }
         for pair in entries.windows(2) {
             if pair[0].address == pair[1].address {
