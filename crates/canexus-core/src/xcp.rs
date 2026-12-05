@@ -4,6 +4,9 @@
 //! transmission, deadlines and recovery. This module never performs I/O.
 //! A session is not an ECU identity or a permission to access target memory.
 
+/// Read-only virtual ECU and deterministic link fixtures.
+pub mod virtual_ecu;
+
 /// Byte order advertised in CONNECT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ByteOrder {
