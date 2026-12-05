@@ -110,7 +110,7 @@ fn measure(
                 .poll_virtual(input.generation(), adapter, index as u64)
                 .unwrap());
         }
-        if (index + 1) % BATCH == 0 {
+        if (index + 1).is_multiple_of(BATCH) {
             let delivery = can_rx.recv_timeout(WAIT).unwrap();
             assert_eq!(delivery.batch.len(), BATCH);
             assert_eq!(delivery.batch.events()[BATCH - 1].id.sequence, index as u64);
