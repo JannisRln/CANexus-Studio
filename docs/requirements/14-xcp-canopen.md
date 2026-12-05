@@ -7,15 +7,15 @@
 | ID | Proposed priority | Status | Requirement |
 |---|---|---|---|
 | REQ-XCP-006 | P2 | Accepted | Provide automated XCP calibration workflows in addition to a professional interactive calibration workspace. |
-| REQ-XCP-007 | P1 | Accepted | Manage multiple ELF/DWARF artifacts and XCP ECU sessions with automatic ELF-build-to-ECU identity compatibility checking. Optional versionable metadata supplies semantic/protocol facts; A2L is excluded (superseded 2026-12-05). |
+| REQ-XCP-007 | P1 | Accepted | Manage multiple ELF/DWARF artifacts and XCP ECU sessions with automatic ELF-build-to-ECU identity compatibility checking. Optional versionable metadata supplies semantic/protocol facts; A2L is supported optionally, never required for ELF-based sessions (owner clarification 2026-12-05). |
 | REQ-OPEN-006 | P2 | Accepted | Provide a graphical CANopen network-management workspace for discovering, monitoring and configuring nodes. |
 
 ## Proposed requirements
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-XCP-008 | Proposed | Each XCP session is linked to a specific logical transport endpoint, ELF artifact, optional metadata and build-identity matching status. |
-| REQ-XCP-009 | Proposed | Compatibility checking uses available ECU identification/fingerprint and ELF build identity under an explicitly configured identity contract; inconclusive results are distinguished from confirmed mismatches. |
+| REQ-XCP-008 | Proposed | Each XCP session is linked to a specific logical transport endpoint, ELF artifact and/or optional A2L description, optional metadata and identity-matching status. |
+| REQ-XCP-009 | Proposed | Compatibility checking uses available ECU identification/fingerprint and ELF build identity or applicable optional A2L version metadata under an explicitly configured identity contract; inconclusive results are distinguished from confirmed mismatches. |
 | REQ-XCP-010 | Proposed | Automated calibration has limits, validation, progress reporting, write permissions, dry-run/simulation where feasible and rollback only when supported by the ECU. |
 | REQ-XCP-011 | Proposed | Calibration objects, curves and maps expose raw and physical representation, conversion and write/compare status. |
 | REQ-OPEN-007 | Proposed | CANopen nodes are discovered and shown by Node-ID with NMT state, Heartbeat, PDO/SDO activity, EMCY and available EDS/DCF mapping. |
@@ -26,6 +26,7 @@
 
 - [ ] Open two different ELF artifacts with independent optional metadata and two XCP sessions; bind each to its own ECU and retain independent measurements/calibrations.
 - [ ] Validate matching, mismatched and unknown ECU/ELF build identities; unknown never masquerades as verified-compatible.
+- [ ] Exercise optional A2L import independently and alongside ELF; report conflicting structural facts, without requiring A2L or generating it on build.
 - [ ] Run a simulated calibration script with range checks, traceable changes and failed-write handling; a failed validation blocks unsafe writes.
 - [ ] Display a simulated CANopen network with at least two nodes, NMT states, Heartbeat and EMCY details.
 - [ ] Configure an Object Dictionary value through authorized SDO, observe the result, and test timeout/abort handling.
