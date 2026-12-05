@@ -174,3 +174,37 @@ difference: the 32-slot queue drops 32 of 64 one-frame batches and the 256-slot
 queue admits all 64 in order, exceeds the soft target within the admission
 ceiling and releases all batch bytes after drain. Full sample logs and resource
 metadata are under `/workspace/canexus-benchmark-evidence/burst-reserve/`.
+
+### Nominal 30-minute diagnostic with 256 slots (2026-12-05)
+
+The same instrumented executable then ran `54000 1800000 catch-up 256` on
+the shared Linux x86_64 environment. Integration builds and local test
+fixtures ran during parts of the long sample. The pacing duration determines
+the event count. Observed throughput uses actual submission time.
+
+| Metric | Observed |
+| --- | ---: |
+| Offered / accepted / delivered | 97,200,000 / 97,200,000 / 97,200,000 |
+| Receiver overflow / shared-budget rejection / stop discard | 0 / 0 / 0 |
+| Missing sequences / validation mismatches / clock anomalies | 0 / 0 / 0 |
+| Actual offered rate | 47,931 events/s |
+| Wall time via Linux `wait4` | 2,027.934 s |
+| Peak process RSS | 11,284 KiB |
+| Per-source queue peaks | 53 / 36 / 37 / 38 batches |
+| Shared batch byte target / peak / ceiling | 10,755,520 / 10,885,328 / 19,063,232 |
+| Peak over the soft target | 129,808 bytes |
+| Publication p99 bucket upper bound | 1.100 ms |
+| Publication samples at or above 10 ms | 90,504 |
+| Separate fixture-to-Trace p99 upper bound | 3.190 ms |
+| Executable exit status | 0 |
+
+All publication samples and delivered events reconcile. The accepted and
+delivered checksums both equal `0x22c6e7bb721c1761`. The peak of 53 batches
+exceeds the old 32-slot default. It remains below the earlier 64-slot
+diagnostic setting, so this sample cannot attribute its zero drops to
+capacity beyond 64. The measured allocation peak exercised the soft-target
+reserve. The workload stayed below the 50,000 events/s reference target.
+Dedicated reference hardware, repeat trials, concurrent desktop and recorder
+coverage, and burst-profile acceptance remain open. The raw counters and
+resource metadata are under
+`/workspace/canexus-benchmark-evidence/burst-reserve/30min-q256/`.
