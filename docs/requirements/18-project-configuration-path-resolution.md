@@ -6,7 +6,7 @@
 
 ## Context
 
-CANexus-Studio is installed outside ECU repositories. An existing ECU checkout should require only one CANexus-specific project configuration file (provisionally `canexus.toml`), without imposing a new directory structure. Its existing DBC, A2L, EDS, diagnostics, scripts and source files stay where they are.
+CANexus-Studio is installed outside ECU repositories. An existing ECU checkout should require only one CANexus-specific project configuration file (provisionally `canexus.toml`), without imposing a new directory structure. Its existing DBC, ELF build artifacts, optional A2L, EDS, diagnostics, scripts and source files stay where they are.
 
 Git is **not** an application feature or dependency. There are no built-in commit, branch, checkout, merge or worktree operations. Independent checkouts and Git worktrees are ordinary, independent project directories. The design must support external Git workflows through portable, deterministic text configuration.
 
@@ -42,7 +42,7 @@ Unknown/malformed variables fail with structured diagnostics. No shell evaluatio
 ECU/
 ├── src/
 ├── config/network.dbc
-├── calibration/ecu.a2l
+├── build/firmware.elf
 ├── diagnostics/uds.yaml
 └── canexus.toml
 ```
@@ -55,7 +55,7 @@ name = "Engine ECU"
 
 [resources]
 dbc = ["config/network.dbc"]
-a2l = ["${workspaceFolder}/calibration/ecu.a2l"]
+elf = "${workspaceFolder}/build/firmware.elf"
 diagnostics = ["diagnostics/uds.yaml"]
 scripts = ["tests/diagnostics.py"]
 
@@ -129,7 +129,7 @@ A dedicated `canexus-paths` crate is proposed; `canexus-project` owns loading, s
 3. Launch from an unrelated process CWD: identical project-local results.
 4. Run without Git installed or a `.git` directory: normal project functionality.
 5. Open/close and no-op save: no generated checkout files, and no diff to the existing project configuration.
-6. Missing DBC: per-resource error; unrelated A2L remains usable.
+6. Missing DBC: per-resource error; unrelated ELF remains usable.
 7. Unknown variable: error names variable and configuration field.
 8. Attempt `../../other/file.dbc` or symlink traversal from `ProjectInput`: denied; an explicitly authorized `ExternalInput` is handled separately.
 9. Windows/Linux fixture suite: relative and platform-specific paths behave as documented.

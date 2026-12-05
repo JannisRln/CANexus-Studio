@@ -39,7 +39,7 @@
 2. **Recording interoperability fixture:** sustained CAN FD load, direct write, independent-reader validation, bounded memory, interrupted-write behavior, replay; format choice requires evidence.
 3. **Script isolation fixture:** slow Python callback, high-rate virtual CAN, CLI/GUI parity, no capture stall, denied TX without permission.
 4. **Workspace portability fixture:** two Git worktrees and two machines map local hardware independently while preserving shared channel names; private presets cause no repository diff.
-5. **Fast-open fixture:** large DBC+A2L project with a missing resource, UI responsive, resources marked loading/failure, no stale results after switching projects.
+5. **Fast-open fixture:** large DBC+ELF/DWARF project (optional A2L; owner clarification 2026-12-05) with a missing resource, UI responsive, resources marked loading/failure, no stale results after switching projects.
 6. **Plot fixture:** millions of samples, synchronized multiple axes, cursors, formula source quality/error propagation, no UI freeze.
 7. **Public plugin SDK fixture:** a third-party plugin compiles out of tree, is discovered, verifies compatibility, exposes capabilities, and is rejected cleanly if incompatible.
 
