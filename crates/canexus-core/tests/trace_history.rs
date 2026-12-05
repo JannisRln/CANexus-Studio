@@ -12,7 +12,7 @@ use canexus_core::{
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{
         CanIdMask, CanTraceFilter, EventFilter, HistoryError, HistoryLimits, PageError,
-        PageRequest, TraceHistory,
+        PageRequest, SequenceAnchor, TraceHistory,
     },
     virtual_can::{fixtures, VirtualCanAdapter},
     SourceId,
@@ -797,4 +797,43 @@ fn pressure_trim_releases_only_unpinned_batches_and_preserves_order() {
     assert_eq!(ingest.stats().rejected_events, 0);
     drop((history, cache, writer));
     assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn byte_derived_retention_accounts_for_sparse_batches() {
+    let config = IngestConfig::new(256, 8, 1).unwrap();
+    let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(3 * charge, config, 2).unwrap();
+    assert_eq!(limits.max_batches(), 3);
+    assert_eq!(limits.max_event_bytes(), 3 * 256 * event_size());
+    assert_eq!(limits.max_page_rows(), 2);
+    assert!(HistoryLimits::from_ingest_budget::<CanFrame>(charge - 1, config, 2).is_err());
+    let mut history = TraceHistory::new(SourceId::new(7), limits);
+    for sequence in 0..4 {
+        history.append(batch_of([can_event(sequence)])).unwrap();
+    }
+    assert_eq!(history.oldest().unwrap().sequence, 1);
+    assert_eq!(history.stats().retained_batches, 3);
+}
+
+#[test]
+fn sequence_pages_skip_gaps_and_track_live_tail_without_stale_cursors() {
+    let mut history = TraceHistory::new(SourceId::new(7), limits(8, 4, 3));
+    history.append(batch_of([can_event(1), can_event(3)])).unwrap();
+    history.append(batch_of([can_event(10), can_event(15)])).unwrap();
+    history.append(batch_of([can_event(20), can_event(25)])).unwrap();
+    for (anchor, expected) in [
+        (SequenceAnchor::Latest, vec![15, 20, 25]),
+        (SequenceAnchor::Before(20), vec![3, 10, 15]),
+        (SequenceAnchor::Before(10), vec![1, 3]),
+        (SequenceAnchor::Before(1), vec![]),
+        (SequenceAnchor::AtOrAfter(4), vec![10, 15, 20]),
+        (SequenceAnchor::AtOrAfter(15), vec![15, 20, 25]),
+        (SequenceAnchor::AtOrAfter(26), vec![]),
+    ] {
+        assert_eq!(sequences(&history.sequence_page(anchor, 3).unwrap()), expected);
+    }
+    assert_eq!(history.sequence_page(SequenceAnchor::Latest, 4).unwrap_err(), PageError::PageLimitExceeded);
+    history.trim_to(2 * event_size(), 4).unwrap();
+    assert_eq!(sequences(&history.sequence_page(SequenceAnchor::AtOrAfter(1), 3).unwrap()), [20, 25]);
 }
