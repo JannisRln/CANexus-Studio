@@ -2,9 +2,9 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`4f4cc85`](https://github.com/JannisRln/CANexus-Studio/commit/4f4cc851b359709cda21d729149b1827c3f35e1f). See [capture burst reserve](#capture-burst-reserve).
+**Integrated `main` checkpoint:** [`a3433e7`](https://github.com/JannisRln/CANexus-Studio/commit/a3433e75a5940a7f034e748e74369f1f2442a43e). See [capture burst reserve](#capture-burst-reserve) and [continued integration](#continued-integration).
 
-**Verified baselines:** [`4f4cc85`](https://github.com/JannisRln/CANexus-Studio/commit/4f4cc851b359709cda21d729149b1827c3f35e1f) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493464825) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493464863) CI on Windows and Linux.
+**Verified baselines:** [`a3433e7`](https://github.com/JannisRln/CANexus-Studio/commit/a3433e75a5940a7f034e748e74369f1f2442a43e) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494378612) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494379254) CI on Windows and Linux.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-05
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
@@ -36,6 +36,7 @@ through stop. This is partial evidence for REQ-TRACE-024/050 and REQ-ARCH-007/00
 | PR and merge | Partial requirements and tests | Exact-main checks |
 | --- | --- | --- |
 | [#121](https://github.com/JannisRln/CANexus-Studio/pull/121) · `3204467` | REQ-XCP-001/005/007/008 and REQ-XCP-ELF-001/002/007. Read-only virtual XCP ECU and exclusive simulated link. Tests cover negotiated byte order and granularity, permissions, range checks, lost request/reply, timeout and explicit recovery. [Implementation and evidence](xcp-virtual-ecu.md) | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913701), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913680) |
+| [#126](https://github.com/JannisRln/CANexus-Studio/pull/126) · `a3433e7` | REQ-ARCH-006/007/037 and REQ-TRACE-045. Managed RAM profile, one accounting domain with shared capacity and protected capture/recorder reserves, lease release and bounded pressure-relief API. Tests cover concurrent admission, rollback and pinned Trace history. [Implementation and evidence](DEV-023-managed-ram.md) | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494378612), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494379254) |
 
 ## Ordered branch integration
 
