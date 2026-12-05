@@ -8,7 +8,7 @@ use eframe::egui;
 
 use crate::diagnostics::{
     hex, parse_hex_bytes, request_from_bytes, Diagnostics, DtcSub, FormState, HistoryEntry,
-    Outcome, Service,
+    Outcome, Service, DID_TEXT_LIMIT,
 };
 
 /// Input mode of the request editor.
