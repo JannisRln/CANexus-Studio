@@ -25,7 +25,7 @@ name = "My ECU"
 
 [resources]
 dbc = ["config/network.dbc"]
-a2l = ["calibration/ecu.a2l"]
+elf = "build/firmware.elf"
 diagnostics = ["diagnostics/uds.yaml"]
 ```
 
