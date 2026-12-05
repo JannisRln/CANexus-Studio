@@ -2,14 +2,23 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`f0a4bbb`](https://github.com/JannisRln/CANexus-Studio/commit/f0a4bbb94684eab04fdbb2b55ec75fcd4221cba7). See [ordered branch integration](#ordered-branch-integration) for the merged features and exact CI evidence.
+**Integrated `main` checkpoint:** [`70293b8`](https://github.com/JannisRln/CANexus-Studio/commit/70293b8e48e0a2331818e268c64579dc12a78cda). See [capture burst reserve](#capture-burst-reserve).
 
-**Verified baselines:** [`f0a4bbb`](https://github.com/JannisRln/CANexus-Studio/commit/f0a4bbb94684eab04fdbb2b55ec75fcd4221cba7) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47377189144) CI on Windows and Linux. The latest native-required merge was [`9e82d52`](https://github.com/JannisRln/CANexus-Studio/commit/9e82d5207ce1a40ca360224ed48bc5d9d7b136fe), which passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512197) and [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512051) CI on both platforms.
+**Verified baselines:** [`70293b8`](https://github.com/JannisRln/CANexus-Studio/commit/70293b8e48e0a2331818e268c64579dc12a78cda) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951954) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951956) CI on Windows and Linux.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-05
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
+
+## Capture burst reserve
+
+[#119](https://github.com/JannisRln/CANexus-Studio/pull/119) raised receiver
+capacity from 32 to 128 batches in the virtual desktop preview and to 256
+batches by default in the benchmark. Shared capture memory is admitted above
+its soft target up to a separate ceiling. Deterministic stall tests verify
+loss accounting and reclaiming the reserve. REQ-ARCH-006/007/009/035 remain
+partial. See the [benchmark and queue evidence](DEV-009-ingest-benchmark.md#capture-burst-reserve).
 
 ## Ordered branch integration
 

@@ -148,3 +148,29 @@ These batch bytes and the process RSS are separate measurements.
 | REQ-ARCH-006/007 (proposed) | Shared staged and retained allocations may cross their soft target. Atomic admission still enforces the ceiling, with the charge released by the last owner. | Core budget unit tests and the deterministic slow-receiver integration test. |
 | REQ-ARCH-009 (proposed) | Expand the existing receiver queues with explicit limits and loss counters. Each benchmark reader drains its source independently. | Stalled-receiver comparison, synthetic throughput runs and desktop CI. Production and hardware acceptance remain open. |
 | REQ-ARCH-035 (proposed) | Report the configured target and limit and measured peak on the instrumented Linux workload. | Reference-host Windows/Linux, GUI, recorder and hardware performance acceptance remains open. |
+
+### Sequential 64- and 256-slot comparison (2026-12-05)
+
+Built source `f7ab7342cd31f3a05dd897756154593491997a7a` with Rust 1.100.0 on
+the shared Linux x86_64 runner using
+`cargo build --locked --release -p canexus-core --features publication-benchmark --example capture_trace_latency`.
+The executable SHA-256 was
+`d649677e0a7963dcb6cd89987e9ffc06efa5f576311380cfa0225400ba43a4a4`.
+It ran `54000 60000 catch-up 64` and then `54000 60000 catch-up 256`.
+Both runs offered, accepted and delivered 3,240,000 events. Each exited 0 with
+matching accepted/delivered checksums and no capture drops, budget rejections or
+stop discards. Actual rates use the submission interval. Peak process RSS is
+from Linux `wait4`.
+
+| Receiver slots | Actual events/s | Highest pending batches among sources | Batch target / actual peak / ceiling (bytes) | Peak RSS | Publication p99 |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 64 | 51,221 | 9 | 10,755,520 / 9,809,776 / 11,942,336 | 11,008 KiB | ≤ 1.100 ms |
+| 256 | 51,441 | 11 | 10,755,520 / 9,772,688 / 19,063,232 | 11,008 KiB | ≤ 1.100 ms |
+
+Both short samples remained within the soft target. The measured queue depths
+were below 64, so this pair does not quantify the benefit during a prolonged
+consumer stall. The deterministic stalled-subscriber test establishes that
+difference: the 32-slot queue drops 32 of 64 one-frame batches and the 256-slot
+queue admits all 64 in order, exceeds the soft target within the admission
+ceiling and releases all batch bytes after drain. Full sample logs and resource
+metadata are under `/workspace/canexus-benchmark-evidence/burst-reserve/`.
