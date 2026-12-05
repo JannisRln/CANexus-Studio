@@ -26,15 +26,20 @@ use std::{
 
 use crate::{
     can::CanFrame,
-    event::Observed,
+    event::{
+        ethernet::{EthernetFrame, EthernetFrameError, FcsPresence},
+        Observed, RawEventId,
+    },
     ingest::{
-        BatchBudget, BatchLoss, BoundedIngest, ConsumerStats, IngestConfig, IngestError,
-        IngestStats, LossReason, OverflowPolicy, SharedBatch,
+        BatchBudget, BatchLoss, BoundedIngest, BudgetedBytes, ConsumerStats, IngestConfig,
+        IngestError, IngestStats, LossReason, OverflowPolicy, PayloadError, SharedBatch,
     },
     time::{correlation::ClockEpoch, ClockDomainId},
     virtual_can::{VirtualCanAdapter, VirtualCanError},
     SourceId,
 };
+
+pub mod provider;
 
 #[cfg(feature = "publication-benchmark")]
 mod publication_latency;
@@ -114,6 +119,10 @@ pub enum SessionError {
     Ingest(IngestError),
     /// The virtual adapter rejected the requested operation.
     VirtualCan(VirtualCanError),
+    /// Supplied Ethernet bytes do not form a supported MAC frame without FCS.
+    EthernetFrame(EthernetFrameError),
+    /// A valid Ethernet observation could not acquire backing storage.
+    Payload(PayloadError),
     /// The clock cannot be advanced manually or the requested time decreased.
     InvalidClockAdvance,
 }
@@ -135,11 +144,26 @@ pub struct SubscriptionId(u64);
 
 /// A delivery with the generation required to interpret its raw observation IDs.
 #[derive(Debug)]
-pub struct CaptureBatch {
+pub struct TypedCaptureBatch<T> {
     /// Session that published the observations.
     pub generation: Generation,
     /// Immutable observations shared by every receiver of the batch.
-    pub batch: SharedBatch<CanFrame>,
+    pub batch: SharedBatch<T>,
+}
+
+/// Existing CAN delivery type; the frame layout and API are unchanged.
+pub type CaptureBatch = TypedCaptureBatch<CanFrame>;
+
+/// Ethernet delivery with byte-budgeted, immutable MAC capture backing.
+pub type EthernetCaptureBatch = TypedCaptureBatch<BudgetedBytes>;
+
+/// A source-side rejection before inline batch admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PayloadRejection {
+    /// Source-local identity of the rejected observation.
+    pub id: RawEventId,
+    /// Backing storage failure.
+    pub error: PayloadError,
 }
 
 /// Producer health, separately from per-receiver delivery.
@@ -150,8 +174,12 @@ pub struct SourceStatus {
     /// Admission, publication and latest rejection. Unrouted counts refer to
     /// events published with no attached receiver.
     pub ingest: IngestStats,
-    /// Subset of producer rejections caused by shared-budget exhaustion.
+    /// Inline batch or payload backing rejections caused by shared-budget exhaustion.
     pub budget_rejections: u64,
+    /// Valid observations rejected before staging due to payload allocation.
+    pub payload_rejections: u64,
+    /// Most recent payload backing rejection, independent of inline rejection.
+    pub last_payload_rejection: Option<PayloadRejection>,
     /// Queue overflow losses for receivers detached before stop fenced input.
     pub detached_overflow_events: u64,
     /// Queued observations discarded when those receivers detached.
@@ -197,15 +225,43 @@ pub struct SessionStatus {
 }
 
 /// Owns one capture lifetime and its timer worker. Dropping it stops capture.
-pub struct CaptureSession {
-    shared: Arc<Shared>,
+pub struct TypedCaptureSession<T: Send + Sync + 'static> {
+    shared: Arc<Shared<T>>,
     worker: Option<JoinHandle<()>>,
 }
 
+/// The existing CAN session API and allocation-free CAN payload type.
+pub type CaptureSession = TypedCaptureSession<CanFrame>;
+
+/// A session using the same lifecycle and queues with byte-budgeted Ethernet.
+pub type EthernetCaptureSession = TypedCaptureSession<BudgetedBytes>;
+
 impl CaptureSession {
+    /// Starts a RAM-only CAN session.
+    pub fn start(
+        config: SessionConfig,
+        budget: BatchBudget,
+        sources: &[SourceId],
+    ) -> Result<Self, StartError> {
+        Self::start_typed(config, budget, sources)
+    }
+}
+
+impl EthernetCaptureSession {
+    /// Starts a RAM-only Ethernet session using the same typed runtime.
+    pub fn start(
+        config: SessionConfig,
+        budget: BatchBudget,
+        sources: &[SourceId],
+    ) -> Result<Self, StartError> {
+        Self::start_typed(config, budget, sources)
+    }
+}
+
+impl<T: Send + Sync + 'static> TypedCaptureSession<T> {
     /// Starts a RAM-only session. All sources charge the supplied budget,
     /// which callers may also share with other sessions.
-    pub fn start(
+    fn start_typed(
         config: SessionConfig,
         budget: BatchBudget,
         sources: &[SourceId],
@@ -230,6 +286,7 @@ impl CaptureSession {
         let shared = Arc::new(Shared {
             generation,
             config,
+            budget,
             started: Instant::now(),
             changed: Condvar::new(),
             state: Mutex::new(State {
@@ -255,8 +312,8 @@ impl CaptureSession {
 
     /// Creates an input handle scoped to this generation.
     #[must_use]
-    pub fn input(&self) -> CaptureInput {
-        CaptureInput {
+    pub fn input(&self) -> TypedCaptureInput<T> {
+        TypedCaptureInput {
             generation: self.shared.generation,
             shared: Arc::downgrade(&self.shared),
         }
@@ -268,7 +325,7 @@ impl CaptureSession {
         &self,
         source: SourceId,
         queue_batches: usize,
-    ) -> Result<Subscription, SessionError> {
+    ) -> Result<TypedSubscription<T>, SessionError> {
         let mut state = self.shared.state.lock().expect("capture state");
         state.require_running()?;
         let limits = self.shared.config.ingest;
@@ -296,7 +353,7 @@ impl CaptureSession {
             .subscribers
             .insert(id, Subscriber::new(id, source, queue_batches));
         self.shared.changed.notify_all();
-        Ok(Subscription {
+        Ok(TypedSubscription {
             id,
             shared: Arc::clone(&self.shared),
             detached: OnceLock::new(),
@@ -363,7 +420,7 @@ impl CaptureSession {
     }
 }
 
-impl Drop for CaptureSession {
+impl<T: Send + Sync + 'static> Drop for TypedCaptureSession<T> {
     fn drop(&mut self) {
         self.stop();
         if let Some(worker) = self.worker.take() {
@@ -373,19 +430,42 @@ impl Drop for CaptureSession {
 }
 
 /// Cloneable, generation-scoped entry point for virtual adapter input.
-#[derive(Clone)]
-pub struct CaptureInput {
+pub struct TypedCaptureInput<T> {
     generation: Generation,
-    shared: Weak<Shared>,
+    shared: Weak<Shared<T>>,
 }
 
-impl CaptureInput {
+/// Existing CAN input handle.
+pub type CaptureInput = TypedCaptureInput<CanFrame>;
+
+/// Generation-scoped input for borrowed Ethernet MAC bytes.
+pub type EthernetCaptureInput = TypedCaptureInput<BudgetedBytes>;
+
+impl<T> Clone for TypedCaptureInput<T> {
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<T> TypedCaptureInput<T> {
     /// Captures the identity to attach to asynchronous results.
     #[must_use]
     pub const fn generation(&self) -> Generation {
         self.generation
     }
 
+    fn resolve(&self, generation: Generation) -> Result<Arc<Shared<T>>, SessionError> {
+        if generation != self.generation {
+            return Err(SessionError::StaleGeneration);
+        }
+        self.shared.upgrade().ok_or(SessionError::Stopped)
+    }
+}
+
+impl CaptureInput {
     /// Accepts one result scoped at the time the work was scheduled.
     /// Stale results are rejected before any producer state changes.
     pub fn submit(
@@ -439,23 +519,74 @@ impl CaptureInput {
         )?;
         Ok(true)
     }
+}
 
-    fn resolve(&self, generation: Generation) -> Result<Arc<Shared>, SessionError> {
-        if generation != self.generation {
-            return Err(SessionError::StaleGeneration);
-        }
-        self.shared.upgrade().ok_or(SessionError::Stopped)
+impl EthernetCaptureInput {
+    /// Accepts a valid captured Ethernet MAC frame without FCS.
+    ///
+    /// Generation, lifecycle and source are checked before copying or allocating.
+    /// The caller assigns raw sequences, including for rejected observations.
+    /// A structural error is invalid input, not a budget rejection. Valid bytes
+    /// are copied once into the session's own budget; subscribers share them.
+    pub fn submit(
+        &self,
+        generation: Generation,
+        event: Observed<&[u8]>,
+    ) -> Result<(), SessionError> {
+        #[cfg(feature = "publication-benchmark")]
+        let received_at = Instant::now();
+        let shared = self.resolve(generation)?;
+        let mut state = shared.state.lock().expect("capture state");
+        state.require_running()?;
+        let producer = state
+            .producers
+            .get_mut(&event.id.source)
+            .ok_or(SessionError::UnknownSource)?;
+        EthernetFrame::parse(event.value, FcsPresence::Absent)
+            .map_err(SessionError::EthernetFrame)?;
+        let value = match BudgetedBytes::try_from_slice(&shared.budget, event.value) {
+            Ok(value) => value,
+            Err(error) => {
+                producer.payload_rejections = producer.payload_rejections.saturating_add(1);
+                producer.last_payload_rejection = Some(PayloadRejection {
+                    id: event.id,
+                    error,
+                });
+                if error == PayloadError::BudgetExhausted {
+                    producer.budget_rejections = producer.budget_rejections.saturating_add(1);
+                }
+                return Err(SessionError::Payload(error));
+            }
+        };
+        shared.admit(
+            &mut state,
+            Observed {
+                id: event.id,
+                channel: event.channel,
+                timestamp: event.timestamp,
+                direction: event.direction,
+                value,
+            },
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )
     }
 }
 
 /// A bounded receiver. Explicit detachment or drop releases its queue.
-pub struct Subscription {
+pub struct TypedSubscription<T> {
     id: SubscriptionId,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<T>>,
     detached: OnceLock<SubscriptionStatus>,
 }
 
-impl Subscription {
+/// Existing CAN subscription type.
+pub type Subscription = TypedSubscription<CanFrame>;
+
+/// Ethernet subscription sharing the same bounded queue implementation.
+pub type EthernetSubscription = TypedSubscription<BudgetedBytes>;
+
+impl<T> TypedSubscription<T> {
     /// Reads receiver counters independently of queue capacity. After detach,
     /// returns the final counters for as long as this handle is retained.
     #[must_use]
@@ -471,7 +602,10 @@ impl Subscription {
 
     /// Takes one delivery, waiting at most the supplied duration. An empty
     /// queue is disconnected after detach or when the session fences input.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<CaptureBatch, RecvTimeoutError> {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<TypedCaptureBatch<T>, RecvTimeoutError> {
         let began = Instant::now();
         let mut state = self.shared.state.lock().expect("capture state");
         loop {
@@ -490,7 +624,7 @@ impl Subscription {
                 if !running {
                     self.shared.changed.notify_all();
                 }
-                return Ok(CaptureBatch {
+                return Ok(TypedCaptureBatch {
                     generation: self.shared.generation,
                     batch,
                 });
@@ -540,22 +674,23 @@ impl Subscription {
     }
 }
 
-impl Drop for Subscription {
+impl<T> Drop for TypedSubscription<T> {
     fn drop(&mut self) {
         self.unsubscribe();
     }
 }
 
-struct Shared {
+struct Shared<T> {
     generation: Generation,
     config: SessionConfig,
+    budget: BatchBudget,
     started: Instant,
     changed: Condvar,
-    state: Mutex<State>,
+    state: Mutex<State<T>>,
 }
 
-impl Shared {
-    fn drain_remaining(&self, state: &State) -> Option<Duration> {
+impl<T> Shared<T> {
+    fn drain_remaining(&self, state: &State<T>) -> Option<Duration> {
         state
             .draining_since
             .map(|since| self.config.stop_grace.saturating_sub(since.elapsed()))
@@ -563,7 +698,7 @@ impl Shared {
 
     // Every path that can change a draining queue first respects the same
     // cutoff, even when the stopping thread has yet to reacquire the lock.
-    fn complete_if_ready(&self, state: &mut State) -> Option<Arc<SessionStatus>> {
+    fn complete_if_ready(&self, state: &mut State<T>) -> Option<Arc<SessionStatus>> {
         if let Some(completed) = &state.completed {
             return Some(Arc::clone(completed));
         }
@@ -584,7 +719,7 @@ impl Shared {
         Some(completed)
     }
 
-    fn now(&self, state: &State) -> Duration {
+    fn now(&self, state: &State<T>) -> Duration {
         match self.config.clock {
             FlushClock::RealTime => self.started.elapsed(),
             FlushClock::Manual => state.manual_time,
@@ -593,9 +728,9 @@ impl Shared {
 
     fn wait<'a>(
         &self,
-        state: std::sync::MutexGuard<'a, State>,
+        state: std::sync::MutexGuard<'a, State<T>>,
         remaining: Duration,
-    ) -> std::sync::MutexGuard<'a, State> {
+    ) -> std::sync::MutexGuard<'a, State<T>> {
         // Keep relative waits representable by OS timeout APIs.
         self.changed
             .wait_timeout(state, remaining.min(Duration::from_secs(86_400)))
@@ -605,8 +740,8 @@ impl Shared {
 
     fn admit(
         &self,
-        state: &mut State,
-        event: Observed<CanFrame>,
+        state: &mut State<T>,
+        event: Observed<T>,
         #[cfg(feature = "publication-benchmark")] received_at: Instant,
     ) -> Result<(), SessionError> {
         let source = event.id.source;
@@ -676,9 +811,9 @@ impl Shared {
     }
 }
 
-struct State {
-    producers: HashMap<SourceId, Producer>,
-    subscribers: HashMap<SubscriptionId, Subscriber>,
+struct State<T> {
+    producers: HashMap<SourceId, Producer<T>>,
+    subscribers: HashMap<SubscriptionId, Subscriber<T>>,
     next_subscription: u64,
     manual_time: Duration,
     draining_since: Option<Instant>,
@@ -686,7 +821,7 @@ struct State {
     incomplete_delivery: bool,
 }
 
-impl State {
+impl<T> State<T> {
     fn require_running(&self) -> Result<(), SessionError> {
         if self.draining_since.is_some() {
             return Err(SessionError::Stopped);
@@ -701,7 +836,7 @@ impl State {
         }
     }
 
-    fn publish(&mut self, source: SourceId, batch: SharedBatch<CanFrame>) {
+    fn publish(&mut self, source: SourceId, batch: SharedBatch<T>) {
         let producer = self.producers.get_mut(&source).expect("configured source");
         self.incomplete_delivery |= producer.publish(source, batch, &mut self.subscribers);
     }
@@ -729,6 +864,8 @@ impl State {
                     ..producer.ingest.stats()
                 },
                 budget_rejections: producer.budget_rejections,
+                payload_rejections: producer.payload_rejections,
+                last_payload_rejection: producer.last_payload_rejection,
                 detached_overflow_events: producer.detached_overflow_events,
                 detached_discarded_events: producer.detached_discarded_events,
             })
@@ -750,11 +887,13 @@ impl State {
     }
 }
 
-struct Producer {
-    ingest: BoundedIngest<CanFrame>,
-    published: Receiver<SharedBatch<CanFrame>>,
+struct Producer<T> {
+    ingest: BoundedIngest<T>,
+    published: Receiver<SharedBatch<T>>,
     deadline: Option<Duration>,
     budget_rejections: u64,
+    payload_rejections: u64,
+    last_payload_rejection: Option<PayloadRejection>,
     detached_overflow_events: u64,
     detached_discarded_events: u64,
     unrouted_events: u64,
@@ -764,7 +903,7 @@ struct Producer {
     latency: PublicationLatency,
 }
 
-impl Producer {
+impl<T> Producer<T> {
     fn new(
         source: SourceId,
         config: IngestConfig,
@@ -783,6 +922,8 @@ impl Producer {
             published,
             deadline: None,
             budget_rejections: 0,
+            payload_rejections: 0,
+            last_payload_rejection: None,
             detached_overflow_events: 0,
             detached_discarded_events: 0,
             unrouted_events: 0,
@@ -793,11 +934,11 @@ impl Producer {
         })
     }
 
-    fn take_published(&self) -> SharedBatch<CanFrame> {
+    fn take_published(&self) -> SharedBatch<T> {
         self.published.try_recv().expect("one published batch")
     }
 
-    fn flush(&mut self) -> Option<SharedBatch<CanFrame>> {
+    fn flush(&mut self) -> Option<SharedBatch<T>> {
         self.deadline = None;
         self.ingest
             .flush()
@@ -808,8 +949,8 @@ impl Producer {
     fn publish(
         &mut self,
         source: SourceId,
-        batch: SharedBatch<CanFrame>,
-        subscribers: &mut HashMap<SubscriptionId, Subscriber>,
+        batch: SharedBatch<T>,
+        subscribers: &mut HashMap<SubscriptionId, Subscriber<T>>,
     ) -> bool {
         let mut routed = false;
         let mut lost = false;
@@ -849,14 +990,14 @@ impl Producer {
     }
 }
 
-struct Subscriber {
+struct Subscriber<T> {
     attached: bool,
     capacity: usize,
-    queue: VecDeque<SharedBatch<CanFrame>>,
+    queue: VecDeque<SharedBatch<T>>,
     status: SubscriptionStatus,
 }
 
-impl Subscriber {
+impl<T> Subscriber<T> {
     fn new(id: SubscriptionId, source: SourceId, capacity: usize) -> Self {
         Self {
             attached: true,
@@ -884,7 +1025,7 @@ impl Subscriber {
         discarded
     }
 
-    fn record_loss(&mut self, batch: &SharedBatch<CanFrame>, reason: LossReason) {
+    fn record_loss(&mut self, batch: &SharedBatch<T>, reason: LossReason) {
         let events = batch.events();
         let first = events.first().expect("published batch is nonempty").id;
         let last = events.last().expect("published batch is nonempty").id;

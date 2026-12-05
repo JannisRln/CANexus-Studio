@@ -3,10 +3,10 @@
 ## Scope and ownership
 
 Independent headless UDS increment, based on the merged ISO-TP TX foundation
-(#122). Active receive #132 is not a dependency: the transaction consumes
-application PDUs and transport lifecycle observations, not CAN frames. Owns
-only the root module declaration, new UDS module, dedicated tests and this
-note. No GUI, session, HAL, shared manifest, capture or shared status changes.
+(#122). The transaction consumes application PDUs and transport lifecycle observations,
+not CAN frames. Merged #132 permits real ISO-TP peer integration tests without
+coupling the UDS module to CAN. Owns
+only the root module declaration, new UDS module, dedicated unit/peer integration tests and this note. No GUI, session, HAL, shared manifest, capture or shared status changes.
 
 | Requirement | Evidence | Remaining |
 |---|---|---|
@@ -56,3 +56,10 @@ bounded pending, cancellation, route/service isolation, stale/malformed
 responses, DTC records and a borrowed 4096-byte response.
 Local Rust tools are unavailable; exact-head Windows/Linux workspace CI
 must verify the change. Native post-merge CI follows CI.md.
+
+Four additional virtual-wire tests use the merged ISO-TP sender and active
+receiver in both directions. They cover normal/prefix addressing and Classic/FD,
+4096-byte DID replies after NRC 0x78 with response start before P2* and completion
+after it, segmented request confirmation, final NRCs and missing CF failure.
+The scripted peer is a test fixture, not a persistent virtual UDS ECU or live
+session/HAL integration. The production UDS module remains transport independent.
