@@ -533,18 +533,39 @@ impl EthernetCaptureInput {
         generation: Generation,
         event: Observed<&[u8]>,
     ) -> Result<(), SessionError> {
+        self.submit_with_hook(generation, event, || {})
+    }
+
+    /// Payload allocation and copy run outside the state lock; state is
+    /// re-validated at admission and the payload refunds its budget on drop.
+    fn submit_with_hook(
+        &self,
+        generation: Generation,
+        event: Observed<&[u8]>,
+        after_alloc: impl FnOnce(),
+    ) -> Result<(), SessionError> {
         #[cfg(feature = "publication-benchmark")]
         let received_at = Instant::now();
         let shared = self.resolve(generation)?;
+        {
+            let state = shared.state.lock().expect("capture state");
+            state.require_running()?;
+            if !state.producers.contains_key(&event.id.source) {
+                return Err(SessionError::UnknownSource);
+            }
+        }
+        EthernetFrame::parse(event.value, FcsPresence::Absent)
+            .map_err(SessionError::EthernetFrame)?;
+        let allocated = BudgetedBytes::try_from_slice(&shared.budget, event.value);
+        after_alloc();
         let mut state = shared.state.lock().expect("capture state");
+        // On failure below, `allocated` drops and returns its budget.
         state.require_running()?;
         let producer = state
             .producers
             .get_mut(&event.id.source)
             .ok_or(SessionError::UnknownSource)?;
-        EthernetFrame::parse(event.value, FcsPresence::Absent)
-            .map_err(SessionError::EthernetFrame)?;
-        let value = match BudgetedBytes::try_from_slice(&shared.budget, event.value) {
+        let value = match allocated {
             Ok(value) => value,
             Err(error) => {
                 producer.payload_rejections = producer.payload_rejections.saturating_add(1);
@@ -1055,6 +1076,58 @@ mod tests {
         time::{ClockDomainId, TimestampResolution},
         virtual_can::fixtures,
     };
+
+    #[test]
+    fn ethernet_stop_between_allocation_and_admission_refunds_budget() {
+        use crate::event::{ChannelId, EventDirection, RawEventId};
+        use crate::time::{EventTimestamp, TimestampOrigin, TimestampQuality};
+
+        let source = SourceId::new(8);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 2, 1).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let batch_bytes = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+        let budget = BatchBudget::new(batch_bytes * 2 + 4096);
+        let session = EthernetCaptureSession::start(config, budget.clone(), &[source]).unwrap();
+        let receiver = session.subscribe(source, 2).unwrap();
+        let input = session.input();
+        let generation = input.generation();
+        let baseline = budget.live_bytes();
+        let mut bytes = [0x5a_u8; 60];
+        bytes[..6].fill(0xff);
+        bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let event = Observed {
+            id: RawEventId {
+                source,
+                sequence: 0,
+            },
+            channel: ChannelId::new(1),
+            timestamp: EventTimestamp::new(
+                1,
+                ClockDomainId::new(9),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: &bytes[..],
+        };
+        let mut during = 0;
+        let result = input.submit_with_hook(generation, event, || {
+            during = budget.live_bytes();
+            let _ = session.stop();
+        });
+        assert!(during > baseline, "payload was allocated before the stop");
+        assert!(result.is_err());
+        assert!(receiver.recv_timeout(Duration::ZERO).is_err());
+        drop(receiver);
+        assert!(budget.live_bytes() <= baseline);
+        assert_eq!(budget.live_bytes(), 0);
+    }
 
     #[test]
     fn peak_pending_batches_survives_drain_and_detach() {

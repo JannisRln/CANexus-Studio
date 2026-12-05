@@ -22,6 +22,8 @@ const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// Upper bound for waiting on the previous archive before reporting an error.
+const RELEASE_WAIT: Duration = Duration::from_secs(30);
 const MIB: usize = 1024 * 1024;
 const DEFAULT_RAM_MIB: usize = 1024;
 const MIN_RAM_MIB: usize = 16;
@@ -169,6 +171,8 @@ pub struct Snapshot {
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
+    /// Set while a new capture waits for the previous archive's memory release.
+    pub waiting_for_release: bool,
 }
 
 impl Snapshot {
@@ -290,11 +294,8 @@ fn run(
     // The preview has one capture session. A previous stopped archive can
     // still be releasing its leases after the GUI has replaced the snapshot.
     // Do not admit new capture work until that domain has been drained.
-    while budget.live_bytes() != 0 {
-        match command.recv_timeout(Duration::from_millis(10)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-        }
+    if !wait_for_release(command, output, || budget.live_bytes(), RELEASE_WAIT)? {
+        return Ok(());
     }
     let headroom = (CAPTURE_QUEUE_BATCHES + 2)
         .checked_mul(batch_bytes)
@@ -373,6 +374,35 @@ fn run(
     Ok(())
 }
 
+/// Waits until `live_bytes` is zero, publishing `waiting_for_release` meanwhile.
+/// Returns `Ok(false)` if stopped first, and an error once `limit` elapses.
+fn wait_for_release(
+    command: &mpsc::Receiver<()>,
+    output: &Mutex<Snapshot>,
+    live_bytes: impl Fn() -> usize,
+    limit: Duration,
+) -> Result<bool, String> {
+    if live_bytes() == 0 {
+        return Ok(true);
+    }
+    output.lock().expect("trace snapshot").waiting_for_release = true;
+    let began = std::time::Instant::now();
+    let result = loop {
+        match command.recv_timeout(Duration::from_millis(10)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(false),
+        }
+        if live_bytes() == 0 {
+            break Ok(true);
+        }
+        if began.elapsed() >= limit {
+            break Err("Previous capture memory was not released in time".to_owned());
+        }
+    };
+    output.lock().expect("trace snapshot").waiting_for_release = false;
+    result
+}
+
 fn append(
     history: &mut TraceHistory<CanFrame>,
     batch: canexus_core::ingest::SharedBatch<CanFrame>,
@@ -415,6 +445,7 @@ fn publish(
             shared_batch_peak_bytes: budget.peak_bytes(),
         }),
         error: None,
+        waiting_for_release: false,
     };
     Ok(())
 }
@@ -449,6 +480,68 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::fs;
     use std::time::Instant;
+
+    #[test]
+    fn release_wait_publishes_status_and_honours_stop_and_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let output = Mutex::new(Snapshot::default());
+        let (stop, command) = mpsc::sync_channel(1);
+        let live = AtomicUsize::new(0);
+        assert_eq!(
+            wait_for_release(
+                &command,
+                &output,
+                || live.load(Ordering::SeqCst),
+                RELEASE_WAIT
+            ),
+            Ok(true)
+        );
+        live.store(8, Ordering::SeqCst);
+        let command = thread::scope(|scope| {
+            let (output, live, command) = (&output, &live, command);
+            let waiter = scope.spawn(move || {
+                let result = wait_for_release(
+                    &command,
+                    output,
+                    || live.load(Ordering::SeqCst),
+                    RELEASE_WAIT,
+                );
+                (result, command)
+            });
+            let began = Instant::now();
+            while !output.lock().unwrap().waiting_for_release {
+                assert!(began.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            live.store(0, Ordering::SeqCst);
+            let (result, returned) = waiter.join().unwrap();
+            assert_eq!(result, Ok(true));
+            returned
+        });
+        assert!(!output.lock().unwrap().waiting_for_release);
+        live.store(8, Ordering::SeqCst);
+        stop.send(()).unwrap();
+        assert_eq!(
+            wait_for_release(
+                &command,
+                &output,
+                || live.load(Ordering::SeqCst),
+                RELEASE_WAIT
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            wait_for_release(
+                &command,
+                &output,
+                || live.load(Ordering::SeqCst),
+                Duration::ZERO
+            )
+            .unwrap_err(),
+            "Previous capture memory was not released in time"
+        );
+        assert!(!output.lock().unwrap().waiting_for_release);
+    }
 
     #[cfg(target_os = "linux")]
     fn write_cgroup(path: &std::path::Path, limit: &str, usage: &str) {
