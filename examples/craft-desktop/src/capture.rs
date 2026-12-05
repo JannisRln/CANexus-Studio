@@ -420,5 +420,34 @@ mod tests {
             .rows
             .windows(2)
             .all(|pair| pair[0].id.sequence + 1 == pair[1].id.sequence));
+        let newest = result.newest.unwrap();
+        let mut earlier = result.clone();
+        assert!(earlier
+            .refresh_archive_pages([SequenceAnchor::Before(newest), SequenceAnchor::Latest])
+            .unwrap());
+        assert_eq!(earlier.rows.last().unwrap().id.sequence, newest - 1);
+        assert_eq!(
+            earlier.comparison_view().rows.last().unwrap().id.sequence,
+            newest
+        );
+        assert_eq!(earlier.retained, result.retained);
+        drop(result);
+        drop((earlier, snapshot));
+        let release_deadline = Instant::now() + Duration::from_secs(3);
+        while manager.usage().live_bytes() != 0 {
+            assert!(Instant::now() < release_deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn manual_profiles_validate_units_and_address_space() {
+        assert!(manual_profile(15).is_err());
+        assert!(manual_profile(usize::MAX).is_err());
+        let profile = manual_profile(1024).unwrap();
+        assert_eq!(profile.total_bytes(), 1024 * MIB);
+        assert_eq!(profile.capture_reserve_bytes(), 64 * MIB);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(manual_profile(65536).unwrap().total_bytes(), 65536 * MIB);
     }
 }
