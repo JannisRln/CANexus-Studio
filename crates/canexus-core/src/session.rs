@@ -175,6 +175,9 @@ pub struct SubscriptionStatus {
     pub received_events: u64,
     /// Observations still waiting for the receiver.
     pub pending_events: u64,
+    /// Largest number of queued batches observed for this receiver.
+    /// Retained after the queue drains or the receiver detaches.
+    pub peak_pending_batches: usize,
 }
 
 /// Session snapshot, including a frozen copy at the end of stop.
@@ -815,7 +818,8 @@ impl Producer {
             .filter(|sub| sub.status.source == source)
         {
             routed = true;
-            if sub.queue.len() == sub.capacity {
+            let queue_depth = sub.queue.len();
+            if queue_depth == sub.capacity {
                 sub.record_loss(&batch, LossReason::QueueFull);
                 lost = true;
                 continue;
@@ -827,6 +831,7 @@ impl Producer {
                 sub.status.delivery.queued_events.saturating_add(count);
             sub.status.pending_events += count;
             sub.queue.push_back(batch.clone());
+            sub.status.peak_pending_batches = sub.status.peak_pending_batches.max(queue_depth + 1);
         }
         if !routed {
             self.unrouted_events = self.unrouted_events.saturating_add(batch.len() as u64);
@@ -865,6 +870,7 @@ impl Subscriber {
                 discarded_events: 0,
                 received_events: 0,
                 pending_events: 0,
+                peak_pending_batches: 0,
             },
         }
     }
@@ -908,6 +914,47 @@ mod tests {
         time::{ClockDomainId, TimestampResolution},
         virtual_can::fixtures,
     };
+
+    #[test]
+    fn peak_pending_batches_survives_drain_and_detach() {
+        let source = SourceId::new(1);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 2, 1).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+        let budget = BatchBudget::new(batch_bytes * 2);
+        let session = CaptureSession::start(config, budget, &[source]).unwrap();
+        let receiver = session.subscribe(source, 2).unwrap();
+        let script = fixtures::mixed_classic_fd();
+        let mut adapter = VirtualCanAdapter::new(
+            source,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            &script,
+        )
+        .unwrap();
+        adapter.start().unwrap();
+        let input = session.input();
+        let generation = input.generation();
+
+        for fixture in script.iter().take(2) {
+            adapter.advance_to(fixture.at_tick).unwrap();
+            input
+                .submit(generation, adapter.next_due().unwrap().unwrap())
+                .unwrap();
+        }
+
+        assert_eq!(receiver.status().unwrap().peak_pending_batches, 2);
+        receiver.recv_timeout(Duration::ZERO).unwrap();
+        receiver.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(receiver.status().unwrap().peak_pending_batches, 2);
+        assert_eq!(receiver.status().unwrap().pending_events, 0);
+        assert_eq!(receiver.unsubscribe().unwrap().peak_pending_batches, 2);
+        session.stop();
+    }
 
     #[cfg(feature = "publication-benchmark")]
     #[test]
