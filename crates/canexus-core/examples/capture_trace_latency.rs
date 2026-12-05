@@ -33,7 +33,8 @@ const DEFAULT_DURATION_MS: u64 = 1_000;
 const MIN_DURATION_MS: u64 = 100;
 const MAX_DURATION_MS: u64 = 30 * 60 * 1_000;
 const BATCH_EVENTS: usize = 64;
-const QUEUE_BATCHES: usize = 32;
+const QUEUE_BATCHES: usize = 256;
+const TARGET_QUEUE_BATCHES: usize = 32;
 const MAX_QUEUE_BATCHES: usize = 1_024;
 const HISTORY_BYTES_PER_SOURCE: usize = 8 * 1024 * 1024;
 const HISTORY_BATCHES_PER_SOURCE: usize = 256;
@@ -80,8 +81,10 @@ fn per_source_capture_budget(
     batch_bytes: usize,
     queue_batches: usize,
 ) -> Result<usize, String> {
+    // Reserve the bounded receiver queue, the producer's staging batch, and
+    // one batch temporarily held by the consumer while appending to Trace.
     let queued_and_staging_batches = queue_batches
-        .checked_add(1)
+        .checked_add(2)
         .ok_or_else(|| "Capture queue capacity overflow".to_owned())?;
     let queued_and_staging_bytes = batch_bytes
         .checked_mul(queued_and_staging_batches)
@@ -194,8 +197,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up] [QUEUE_BATCHES]");
-            eprintln!("DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum).");
+            eprintln!(
+                "Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up] [QUEUE_BATCHES]"
+            );
+            eprintln!(
+                "DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum)."
+            );
             ExitCode::FAILURE
         }
     }
@@ -220,10 +227,18 @@ fn run(config: Config) -> Result<(), String> {
     let retained_batch_bytes = batch_bytes
         .checked_mul(HISTORY_BATCHES_PER_SOURCE)
         .ok_or_else(|| "Capture budget overflow".to_owned())?;
-    let retained_history_budget = HISTORY_BYTES_PER_SOURCE.max(retained_batch_bytes);
-    let per_source_budget =
+    let retained_history_budget = retained_batch_bytes;
+    let target_per_source_budget = per_source_capture_budget(
+        retained_history_budget,
+        batch_bytes,
+        config.queue_batches.min(TARGET_QUEUE_BATCHES),
+    )?;
+    let limit_per_source_budget =
         per_source_capture_budget(retained_history_budget, batch_bytes, config.queue_batches)?;
-    let budget_bytes = per_source_budget
+    let target_budget_bytes = target_per_source_budget
+        .checked_mul(SOURCE_COUNT)
+        .ok_or_else(|| "Capture target budget overflow".to_owned())?;
+    let budget_bytes = limit_per_source_budget
         .checked_mul(SOURCE_COUNT)
         .ok_or_else(|| "Capture budget overflow".to_owned())?;
     let session_config = SessionConfig {
@@ -235,7 +250,10 @@ fn run(config: Config) -> Result<(), String> {
     let sources: Vec<_> = (0..SOURCE_COUNT)
         .map(|index| SourceId::new(index as u64 + 1))
         .collect();
-    let session = CaptureSession::start(session_config, BatchBudget::new(budget_bytes), &sources)
+    let budget = BatchBudget::with_burst_reserve(target_budget_bytes, budget_bytes)
+        .ok_or_else(|| "Invalid capture budget target and limit".to_owned())?;
+    let budget_for_report = budget.clone();
+    let session = CaptureSession::start(session_config, budget, &sources)
         .map_err(|error| format!("Cannot start capture session: {error:?}"))?;
     let input = session.input();
     let generation = input.generation();
@@ -353,7 +371,7 @@ fn run(config: Config) -> Result<(), String> {
             &sequence_counts,
             pacing_stats,
             started,
-            budget_bytes,
+            &budget_for_report,
         )
     })
 }
@@ -705,7 +723,7 @@ fn report(
     offered_per_source: &[u64; SOURCE_COUNT],
     pacing_stats: PacingStats,
     started: Instant,
-    budget_bytes: usize,
+    budget: &BatchBudget,
 ) -> Result<(), String> {
     let mut delivered = 0_u64;
     let mut delivered_checksum = 0_u64;
@@ -912,8 +930,22 @@ fn report(
     println!("capture_batch_events={BATCH_EVENTS}");
     println!("capture_flush_deadline_ms={}", FLUSH_AFTER.as_millis());
     println!("receiver_queue_batches={}", config.queue_batches);
+    for subscription in &final_status.subscriptions {
+        println!(
+            "source_{}_receiver_peak_pending_batches={}",
+            subscription.source.get(),
+            subscription.peak_pending_batches,
+        );
+    }
     println!("trace_history_max_bytes_per_source={HISTORY_BYTES_PER_SOURCE}");
-    println!("shared_batch_budget_bytes={budget_bytes}");
+    let peak_budget_bytes = budget.peak_bytes();
+    println!("shared_batch_budget_target_bytes={}", budget.target_bytes());
+    println!("shared_batch_budget_bytes={}", budget.limit_bytes());
+    println!("shared_batch_budget_peak_bytes={peak_budget_bytes}");
+    println!(
+        "shared_batch_budget_over_target_bytes={}",
+        peak_budget_bytes.saturating_sub(budget.target_bytes())
+    );
     println!("latency_samples={}", histogram.samples);
     println!("latency_histogram_fine_resolution_ns={FINE_HISTOGRAM_WIDTH_NS}");
     println!("latency_histogram_fine_limit_ns={FINE_HISTOGRAM_LIMIT_NS}");
@@ -932,7 +964,9 @@ fn report(
         }
     }
     println!("latency_boundary=before_fixture_construction_to_trace_history_append");
-    println!("latency_interval_includes=fixture_construction_submission_publication_flush_dequeue_trace_append");
+    println!(
+        "latency_interval_includes=fixture_construction_submission_publication_flush_dequeue_trace_append"
+    );
     println!("run_workload_includes=scheduled_pacing_checksums_validation_and_latency_measurement");
     println!("timing_excludes=gui_adapter_io_recording_and_hardware");
 
@@ -1013,6 +1047,12 @@ mod tests {
                 .queue_batches,
             64
         );
+        assert_eq!(
+            parse_args(&["50000", "1000", "catch-up", "1024"])
+                .unwrap()
+                .queue_batches,
+            MAX_QUEUE_BATCHES
+        );
         assert!(parse_args(&["50000", "1000", "catch-up", "0"]).is_err());
         assert!(parse_args(&["50000", "1000", "catch-up", "1025"]).is_err());
         assert!(parse_args(&["50000", "1000", "catch-up", "many"]).is_err());
@@ -1021,8 +1061,9 @@ mod tests {
 
     #[test]
     fn queue_capacity_budget_tracks_config_and_rejects_overflow() {
-        assert_eq!(per_source_capture_budget(1_000, 100, 32), Ok(4_300));
-        assert_eq!(per_source_capture_budget(1_000, 100, 64), Ok(7_500));
+        assert_eq!(per_source_capture_budget(1_000, 100, 32), Ok(4_400));
+        assert_eq!(per_source_capture_budget(1_000, 100, 64), Ok(7_600));
+        assert_eq!(per_source_capture_budget(1_000, 100, 256), Ok(26_800));
         assert!(per_source_capture_budget(0, usize::MAX, 1).is_err());
         assert!(per_source_capture_budget(usize::MAX, 1, 0).is_err());
     }

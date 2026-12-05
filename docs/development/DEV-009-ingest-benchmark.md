@@ -126,3 +126,25 @@ An optimized Rust 1.100.0 build from [`f09f1d0`](https://github.com/JannisRln/CA
 The run failed the zero-loss check. The 607 receiver overflows matched 607 missing sequences. The measured offered rate was below 50,000 events/s. The 58,806 publication histogram overflow samples count latency observations and have their own measurement boundary.
 
 Publication samples include the `submit` lock wait and bounded batch fan-out. The software diagnostic excludes physical input, GUI rendering, and recording. The shared-host timing and peak process RSS characterize this run. Reference-host, burst, GUI, recorder and hardware acceptance remain open.
+
+## Capture burst reserve
+
+The benchmark defaults to 256 batches per receiver. Its fourth positional
+argument still accepts 1–1,024 batches for explicit comparisons. The desktop
+preview allocates 128 slots for its single capture subscription. Both paths use
+the existing bounded subscriber queues and shared batch allocations.
+
+The benchmark target accounts for up to 32 queued batches per source, one
+staging batch, one batch being appended by the reader, and the maximum retained
+Trace batch count. The admission ceiling covers the full configured queue.
+The prior budget used the larger of the Trace event-byte limit and the maximum
+shared charge implied by the batch count. The current charge uses the batch
+count directly because every retained allocation occupies one of those slots.
+The report includes the target, ceiling, peak, and maximum bytes over target.
+These batch bytes and the process RSS are separate measurements.
+
+| Requirement | Implementation | Verification scope |
+| --- | --- | --- |
+| REQ-ARCH-006/007 (proposed) | Shared staged and retained allocations may cross their soft target. Atomic admission still enforces the ceiling, with the charge released by the last owner. | Core budget unit tests and the deterministic slow-receiver integration test. |
+| REQ-ARCH-009 (proposed) | Expand the existing receiver queues with explicit limits and loss counters. Each benchmark reader drains its source independently. | Stalled-receiver comparison, synthetic throughput runs and desktop CI. Production and hardware acceptance remain open. |
+| REQ-ARCH-035 (proposed) | Report the configured target and limit and measured peak on the instrumented Linux workload. | Reference-host Windows/Linux, GUI, recorder and hardware performance acceptance remains open. |

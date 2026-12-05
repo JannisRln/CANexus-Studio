@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 from functools import partial
 from time import monotonic, sleep
 
@@ -95,6 +96,7 @@ def query_nodes(name, role, app_process):
     """Walk one fresh registry snapshot and return matches plus diagnostic names."""
     matches = []
     sample = []
+    name_matches = name.match if isinstance(name, re.Pattern) else name.__eq__
     for app in pyatspi.Registry.getDesktop(0):
         if (
             app is None
@@ -108,7 +110,7 @@ def query_nodes(name, role, app_process):
                 continue
             if len(sample) < 20:
                 sample.append(node_name)
-            if node_name == name and (role is None or node.getRole() == role):
+            if name_matches(node_name) and (role is None or node.getRole() == role):
                 matches.append(node)
     return matches, sample
 
@@ -167,6 +169,14 @@ def verify_trace_control_names(find_app):
     find_app("Comparison Columns", pyatspi.ROLE_TOGGLE_BUTTON)
 
 
+def verify_capture_pressure(find_app):
+    pattern = re.compile(r"^Receiver queue peak ([1-9][0-9]*)/([1-9][0-9]*) batches")
+    label = find_app(pattern, pyatspi.ROLE_LABEL).name
+    peak, capacity = map(int, pattern.match(label).groups())
+    assert peak <= capacity, f"Reported queue peak exceeds capacity: {label}"
+    return peak
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-pid", type=int, required=True)
@@ -182,8 +192,10 @@ def main():
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Capturing", pyatspi.ROLE_LABEL)
+    # Select the first FD row before capture scrolls it out of the visible window.
     click_app("1")
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    live_peak = verify_capture_pressure(find_app)
     click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
     find_app("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
@@ -191,9 +203,10 @@ def main():
     find_app("Cycle (ms)", absent=True)
     click_app("Stop", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Stopped", pyatspi.ROLE_LABEL)
+    assert verify_capture_pressure(find_app) >= live_peak, "Capture reset its queue peak on stop"
     print(
         "AT-SPI API check passed: distinct primary/comparison Trace controls, named theme "
-        "controls, Dark theme action, virtual capture, FD Inspector and both Trace modes"
+        "controls, Dark theme action, virtual capture with queue peak, FD Inspector and both Trace modes"
     )
 
 
