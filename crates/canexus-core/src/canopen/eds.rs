@@ -1,0 +1,707 @@
+//! Read-only CiA 306-style EDS/DCF text import and explicit PDO compilation.
+//!
+//! The input resource and node identity are supplied by the caller. No file
+//! mentioned in the resource is opened, no live configuration is inferred,
+//! and no device writes are performed.
+
+use super::{
+    dictionary::{Access, Address, DataType, Dictionary, Entry, PdoAccess, Value, ValueError},
+    pdo::{Kind, Mapping, MappingError, Number, Route},
+    NodeId,
+};
+use crate::{
+    can::CanId,
+    event::ChannelId,
+    project_path::{ProjectPathContext, ProjectPathError},
+    SourceId,
+};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::PathBuf,
+};
+
+/// Resource kind is explicit; a DCF's configured values override defaults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    /// Electronic Data Sheet, describing device defaults.
+    Eds,
+    /// Device Configuration File, describing a particular configuration.
+    Dcf,
+}
+
+/// Limits enforced before expanding or storing object descriptions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Maximum UTF-8 input bytes.
+    pub bytes: usize,
+    /// Maximum INI sections.
+    pub sections: usize,
+    /// Maximum key/value pairs.
+    pub properties: usize,
+    /// Maximum expanded scalar or unsupported leaf objects.
+    pub objects: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            bytes: 4 * 1024 * 1024,
+            sections: 32_768,
+            properties: 262_144,
+            objects: 32_768,
+        }
+    }
+}
+
+/// Failure category with a source line where one exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Problem {
+    /// Input or expansion limit exceeded.
+    Limit,
+    /// Text is not UTF-8 or contains an embedded NUL.
+    Encoding,
+    /// Invalid INI syntax or property outside a section.
+    Syntax,
+    /// Case-insensitive duplicate section or key.
+    Duplicate,
+    /// Missing required object property.
+    Missing,
+    /// Malformed value or out-of-range numeric field.
+    InvalidValue,
+    /// Inconsistent object/subobject definition.
+    InvalidObject,
+    /// Selected profile cannot expand this representation.
+    Unsupported,
+    /// Commissioned node does not match the caller's node.
+    NodeMismatch,
+    /// A PDO value is not available in the selected description.
+    MissingPdoValue(Address),
+    /// A PDO communication/mapping value is invalid.
+    InvalidPdoValue(Address),
+    /// Compiled PDO mapping is invalid.
+    Mapping(MappingError),
+}
+
+/// Located diagnostic; line zero indicates a missing source field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Error {
+    /// One-based source line, or zero for an absent field.
+    pub line: usize,
+    /// Failure category.
+    pub problem: Problem,
+}
+
+fn error(line: usize, problem: Problem) -> Error {
+    Error { line, problem }
+}
+
+/// Resource reading is explicitly separated from path authorization.
+#[derive(Debug)]
+pub enum ReadError {
+    /// I/O error from the caller-authorized reader.
+    Io(std::io::Error),
+    /// Invalid or oversized device description.
+    Parse(Error),
+}
+
+/// Resolves a literal resource against the opened project file's directory.
+///
+/// This does not open files or establish filesystem containment/authorization.
+pub fn resolve_resource(
+    project: &ProjectPathContext,
+    reference: &str,
+) -> Result<PathBuf, ProjectPathError> {
+    project.resolve_literal(reference)
+}
+
+/// Original property value and source location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Property {
+    /// Uninterpreted trimmed value.
+    pub value: String,
+    /// One-based source line.
+    pub line: usize,
+}
+
+/// INI section retaining even properties not interpreted by this profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Section {
+    /// Section header line.
+    pub line: usize,
+    properties: BTreeMap<String, Property>,
+}
+
+impl Section {
+    /// Case-insensitive key lookup.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Property> {
+        self.properties.get(&key.to_ascii_lowercase())
+    }
+
+    /// All properties in normalized key order.
+    pub fn properties(&self) -> impl Iterator<Item = (&str, &Property)> {
+        self.properties.iter().map(|(key, value)| (key.as_str(), value))
+    }
+}
+
+fn number(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if text.len() > 1 && text.starts_with('0') {
+        u64::from_str_radix(text, 8).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn integer(text: &str, node: Option<NodeId>) -> Option<i128> {
+    let text = text.trim();
+    if text.starts_with('$') {
+        let mut terms = text.split('+');
+        if !terms.next()?.trim().eq_ignore_ascii_case("$NODEID") {
+            return None;
+        }
+        let mut sum = i128::from(node?.get());
+        for term in terms {
+            sum = sum.checked_add(i128::from(number(term)?))?;
+        }
+        Some(sum)
+    } else if let Some(rest) = text.strip_prefix('-') {
+        Some(-i128::from(number(rest)?))
+    } else {
+        Some(i128::from(number(text.strip_prefix('+').unwrap_or(text))?))
+    }
+}
+
+fn unsigned(property: &Property) -> Result<u64, Error> {
+    number(&property.value).ok_or_else(|| error(property.line, Problem::InvalidValue))
+}
+
+fn required<'a>(section: &'a Section, key: &str) -> Result<&'a Property, Error> {
+    section.get(key).ok_or_else(|| error(section.line, Problem::Missing))
+}
+
+fn property_number(section: &Section, key: &str, fallback: u64) -> Result<u64, Error> {
+    section.get(key).map(unsigned).transpose().map(|v| v.unwrap_or(fallback))
+}
+
+fn parse_sections(text: &str, limits: Limits) -> Result<BTreeMap<String, Section>, Error> {
+    let mut sections = BTreeMap::new();
+    let mut current: Option<&mut Section> = None;
+    let mut properties = 0;
+    for (index, original) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = index + 1;
+        let text = original.trim();
+        if text.is_empty() || text.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = text.strip_prefix('[') {
+            let name = name.strip_suffix(']').ok_or_else(|| error(line, Problem::Syntax))?;
+            if name.trim().is_empty() || name.contains(['[', ']']) {
+                return Err(error(line, Problem::Syntax));
+            }
+            if sections.len() >= limits.sections {
+                return Err(error(line, Problem::Limit));
+            }
+            match sections.entry(name.trim().to_ascii_lowercase()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    current = Some(slot.insert(Section {
+                        line,
+                        properties: BTreeMap::new(),
+                    }));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    return Err(error(line, Problem::Duplicate));
+                }
+            }
+        } else {
+            let section = current.as_deref_mut().ok_or_else(|| error(line, Problem::Syntax))?;
+            let (key, value) = text.split_once('=').ok_or_else(|| error(line, Problem::Syntax))?;
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(error(line, Problem::Syntax));
+            }
+            if properties >= limits.properties {
+                return Err(error(line, Problem::Limit));
+            }
+            properties += 1;
+            let property = Property {
+                value: value.trim().to_owned(),
+                line,
+            };
+            if section.properties.insert(key.to_ascii_lowercase(), property).is_some() {
+                return Err(error(line, Problem::Duplicate));
+            }
+        }
+    }
+    Ok(sections)
+}
+
+fn index_name(name: &str) -> Option<u16> {
+    if name.len() == 4 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        u16::from_str_radix(name, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn sub_name(name: &str) -> Option<Address> {
+    let (index, sub) = name.split_once("sub")?;
+    if sub.is_empty() || sub.len() > 2 || !sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Address::new(index_name(index)?, u8::from_str_radix(sub, 16).ok()?))
+}
+
+fn access(property: &Property) -> Result<(Access, PdoAccess), Error> {
+    match property.value.to_ascii_lowercase().as_str() {
+        "ro" => Ok((Access::ReadOnly, PdoAccess::Transmit)),
+        "wo" => Ok((Access::WriteOnly, PdoAccess::Receive)),
+        "rw" => Ok((Access::ReadWrite, PdoAccess::Both)),
+        "rwr" => Ok((Access::ReadWrite, PdoAccess::Transmit)),
+        "rww" => Ok((Access::ReadWrite, PdoAccess::Receive)),
+        "const" => Ok((Access::Constant, PdoAccess::Transmit)),
+        _ => Err(error(property.line, Problem::InvalidValue)),
+    }
+}
+
+/// Imported leaf metadata, including unsupported data type codes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Object {
+    /// Exact Object Dictionary address.
+    pub address: Address,
+    /// Parameter name (or compact name override).
+    pub name: String,
+    /// Header line of the defining section.
+    pub line: usize,
+    /// Original CANopen datatype number.
+    pub type_code: u16,
+    /// Descriptive access.
+    pub access: Access,
+    /// Directional PDO eligibility.
+    pub pdo: PdoAccess,
+    /// Factory default expression, if specified.
+    pub default: Option<Property>,
+    /// Configured DCF expression, if specified.
+    pub parameter: Option<Property>,
+    /// Lower limit expression, if specified.
+    pub low_limit: Option<Property>,
+    /// Upper limit expression, if specified.
+    pub high_limit: Option<Property>,
+}
+
+impl Object {
+    /// Returns supported scalar metadata, without guessing unsupported types.
+    #[must_use]
+    pub fn entry(&self) -> Option<Entry> {
+        Some(Entry {
+            address: self.address,
+            data_type: DataType::from_code(self.type_code)?,
+            access: self.access,
+            pdo: self.pdo,
+        })
+    }
+
+    /// Effective expression for the requested resource kind.
+    #[must_use]
+    pub fn effective(&self, format: Format) -> Option<&Property> {
+        match format {
+            Format::Eds => self.default.as_ref(),
+            Format::Dcf => self.parameter.as_ref().or(self.default.as_ref()),
+        }
+    }
+
+    /// Evaluates a property as a supported scalar; no truncation or substitution
+    /// occurs without an explicit valid node. Unsupported types stay raw.
+    pub fn evaluate(&self, property: &Property, node: Option<NodeId>) -> Result<Value, Error> {
+        let data_type = DataType::from_code(self.type_code)
+            .ok_or_else(|| error(property.line, Problem::Unsupported))?;
+        let invalid = || error(property.line, Problem::InvalidValue);
+        let value = match data_type {
+            DataType::Real32 => {
+                let value: f32 = property.value.parse().map_err(|_| invalid())?;
+                if !value.is_finite() {
+                    return Err(invalid());
+                }
+                Value::Real32Bits(value.to_bits())
+            }
+            DataType::Real64 => {
+                let value: f64 = property.value.parse().map_err(|_| invalid())?;
+                if !value.is_finite() {
+                    return Err(invalid());
+                }
+                Value::Real64Bits(value.to_bits())
+            }
+            DataType::Boolean => match integer(&property.value, node).ok_or_else(invalid)? {
+                0 => Value::Boolean(false),
+                1 => Value::Boolean(true),
+                _ => return Err(invalid()),
+            },
+            DataType::Unsigned(_) => Value::Unsigned(
+                u64::try_from(integer(&property.value, node).ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?,
+            ),
+            DataType::Signed(width) => {
+                let raw = integer(&property.value, node).ok_or_else(invalid)?;
+                let text = property.value.trim();
+                let signed = if text.starts_with("0x") || text.starts_with("0X") {
+                    let bits = u64::try_from(raw).map_err(|_| invalid())?;
+                    let shift = 64 - width.bits();
+                    if (bits << shift) >> shift != bits {
+                        return Err(invalid());
+                    }
+                    ((bits << shift) as i64) >> shift
+                } else {
+                    i64::try_from(raw).map_err(|_| invalid())?
+                };
+                Value::Signed(signed)
+            }
+        };
+        data_type.encode(value).map_err(|_: ValueError| invalid())?;
+        Ok(value)
+    }
+
+    /// Evaluates the selected value, preserving absence versus invalid data.
+    pub fn value(&self, format: Format, node: Option<NodeId>) -> Result<Option<Value>, Error> {
+        self.effective(format).map(|p| self.evaluate(p, node)).transpose()
+    }
+}
+
+fn leaf(address: Address, section: &Section) -> Result<Object, Error> {
+    let type_property = required(section, "DataType")?;
+    let type_code = u16::try_from(unsigned(type_property)?)
+        .map_err(|_| error(type_property.line, Problem::InvalidValue))?;
+    let (access, eligibility) = access(required(section, "AccessType")?)?;
+    let pdo = match property_number(section, "PDOMapping", 0)? {
+        0 => PdoAccess::None,
+        1 => eligibility,
+        _ => return Err(error(section.line, Problem::InvalidValue)),
+    };
+    Ok(Object {
+        address,
+        name: required(section, "ParameterName")?.value.clone(),
+        line: section.line,
+        type_code,
+        access,
+        pdo,
+        default: section.get("DefaultValue").cloned(),
+        parameter: section.get("ParameterValue").cloned(),
+        low_limit: section.get("LowLimit").cloned(),
+        high_limit: section.get("HighLimit").cloned(),
+    })
+}
+
+fn insert(
+    objects: &mut BTreeMap<Address, Object>,
+    object: Object,
+    limits: Limits,
+) -> Result<(), Error> {
+    let line = object.line;
+    if objects.len() >= limits.objects {
+        return Err(error(line, Problem::Limit));
+    }
+    if objects.insert(object.address, object).is_some() {
+        return Err(error(line, Problem::Duplicate));
+    }
+    Ok(())
+}
+
+fn compact_count(section: &Section) -> Result<u8, Error> {
+    let count = property_number(section, "CompactSubObj", 0)?;
+    u8::try_from(count).map_err(|_| error(section.line, Problem::InvalidValue))
+}
+
+fn expand_compact(
+    index: u16,
+    section: &Section,
+    sections: &BTreeMap<String, Section>,
+    objects: &mut BTreeMap<Address, Object>,
+    limits: Limits,
+    count: u8,
+) -> Result<(), Error> {
+    let base = leaf(Address::new(index, 1), section)?;
+    let names = sections.get(&format!("{index:04x}name"));
+    let values = sections.get(&format!("{index:04x}value"));
+    let count_value = Property {
+        value: count.to_string(),
+        line: section.line,
+    };
+    insert(
+        objects,
+        Object {
+            address: Address::new(index, 0),
+            name: section.get("CompactSub0Name").map_or_else(
+                || "Number of entries".to_owned(),
+                |p| p.value.clone(),
+            ),
+            line: section.line,
+            type_code: 5,
+            access: Access::ReadOnly,
+            pdo: PdoAccess::None,
+            default: Some(count_value),
+            parameter: None,
+            low_limit: None,
+            high_limit: None,
+        },
+        limits,
+    )?;
+    for sub in 1..=count {
+        let key = sub.to_string();
+        let mut object = base.clone();
+        object.address.subindex = sub;
+        object.name = names.and_then(|s| s.get(&key)).map_or_else(
+            || format!("{}_{}", base.name, sub),
+            |p| p.value.clone(),
+        );
+        if let Some(value) = values.and_then(|s| s.get(&key)) {
+            object.parameter = Some(value.clone());
+        }
+        insert(objects, object, limits)?;
+    }
+    Ok(())
+}
+
+/// Imported device description; unknown sections and unsupported leaf types
+/// remain available for inspection rather than being silently reinterpreted.
+pub struct Description {
+    format: Format,
+    node: Option<NodeId>,
+    sections: BTreeMap<String, Section>,
+    objects: BTreeMap<Address, Object>,
+    dictionary: Dictionary,
+}
+
+impl Description {
+    /// Reads at most the configured byte limit plus one detection byte.
+    ///
+    /// The caller opens the resource after applying its access policy.
+    pub fn read(
+        reader: impl Read,
+        format: Format,
+        node: Option<NodeId>,
+        limits: Limits,
+    ) -> Result<Self, ReadError> {
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(limits.bytes).unwrap_or(u64::MAX).saturating_add(1);
+        reader.take(limit).read_to_end(&mut bytes).map_err(ReadError::Io)?;
+        Self::parse(&bytes, format, node, limits).map_err(ReadError::Parse)
+    }
+
+    /// Parses explicit VAR, ARRAY, RECORD and compact ARRAY descriptions.
+    ///
+    /// Text must be UTF-8 (ASCII is a subset); non-UTF-8 inputs need explicit
+    /// transcoding by the resource owner. Unknown sections are preserved.
+    pub fn parse(
+        bytes: &[u8],
+        format: Format,
+        selected_node: Option<NodeId>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        if bytes.len() > limits.bytes {
+            return Err(error(0, Problem::Limit));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| error(0, Problem::Encoding))?;
+        if text.contains('\0') {
+            return Err(error(0, Problem::Encoding));
+        }
+        let sections = parse_sections(text, limits)?;
+        let commissioned = if format == Format::Dcf {
+            sections.get("devicecomissioning")
+                .or_else(|| sections.get("devicecommissioning"))
+                .and_then(|s| s.get("NodeID"))
+                .map(|p| {
+                    let raw = u8::try_from(unsigned(p)?)
+                        .map_err(|_| error(p.line, Problem::InvalidValue))?;
+                    NodeId::new(raw).ok_or_else(|| error(p.line, Problem::InvalidValue))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let (Some(a), Some(b)) = (commissioned, selected_node) {
+            if a != b {
+                return Err(error(0, Problem::NodeMismatch));
+            }
+        }
+        let node = selected_node.or(commissioned);
+        let mut objects = BTreeMap::new();
+        for (name, section) in &sections {
+            if let Some(index) = index_name(name) {
+                if index == 0 {
+                    return Err(error(section.line, Problem::InvalidObject));
+                }
+                let object_type = property_number(section, "ObjectType", 7)?;
+                let compact = compact_count(section)?;
+                match object_type {
+                    7 if compact == 0 => insert(
+                        &mut objects,
+                        leaf(Address::new(index, 0), section)?,
+                        limits,
+                    )?,
+                    8 if compact > 0 => expand_compact(
+                        index, section, &sections, &mut objects, limits, compact,
+                    )?,
+                    8 | 9 if compact == 0 => {}
+                    // DOMAIN metadata is preserved without inventing a scalar.
+                    2 if compact == 0 => insert(
+                        &mut objects,
+                        leaf(Address::new(index, 0), section)?,
+                        limits,
+                    )?,
+                    _ => return Err(error(section.line, Problem::Unsupported)),
+                }
+            } else if let Some(address) = sub_name(name) {
+                let parent_name = format!("{:04x}", address.index);
+                let parent = sections.get(&parent_name)
+                    .ok_or_else(|| error(section.line, Problem::InvalidObject))?;
+                if !matches!(property_number(parent, "ObjectType", 7)?, 8 | 9)
+                    || compact_count(parent)? != 0
+                    || property_number(section, "ObjectType", 7)? != 7
+                {
+                    return Err(error(section.line, Problem::InvalidObject));
+                }
+                insert(&mut objects, leaf(address, section)?, limits)?;
+            }
+        }
+        for (name, section) in &sections {
+            if let Some(index) = index_name(name) {
+                if matches!(property_number(section, "ObjectType", 7)?, 8 | 9)
+                    && compact_count(section)? == 0
+                {
+                    let count = objects.range(Address::new(index, 0)..=Address::new(index, 255)).count();
+                    if count == 0
+                        || !objects.contains_key(&Address::new(index, 0))
+                        || section.get("SubNumber").map(unsigned).transpose()?
+                            .is_some_and(|declared| declared != count as u64)
+                    {
+                        return Err(error(section.line, Problem::InvalidObject));
+                    }
+                }
+            }
+        }
+        let entries = objects.values().filter_map(Object::entry).collect();
+        let dictionary = Dictionary::new(entries, limits.objects)
+            .map_err(|_| error(0, Problem::InvalidObject))?;
+        Ok(Self {
+            format,
+            node,
+            sections,
+            objects,
+            dictionary,
+        })
+    }
+
+    /// Selected resource kind.
+    #[must_use]
+    pub const fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Configured node, if available.
+    #[must_use]
+    pub const fn node(&self) -> Option<NodeId> {
+        self.node
+    }
+
+    /// Looks up a raw section case-insensitively.
+    #[must_use]
+    pub fn section(&self, name: &str) -> Option<&Section> {
+        self.sections.get(&name.to_ascii_lowercase())
+    }
+
+    /// Exact object lookup, including unsupported leaf types.
+    #[must_use]
+    pub fn object(&self, address: Address) -> Option<&Object> {
+        self.objects.get(&address)
+    }
+
+    /// All imported leaves in stable index/subindex order.
+    pub fn objects(&self) -> impl Iterator<Item = &Object> {
+        self.objects.values()
+    }
+
+    /// Supported immutable scalar dictionary.
+    #[must_use]
+    pub const fn dictionary(&self) -> &Dictionary {
+        &self.dictionary
+    }
+
+    /// Resolves the selected value for one object.
+    pub fn value(&self, address: Address) -> Result<Option<Value>, Error> {
+        self.object(address).map(|o| o.value(self.format, self.node))
+            .transpose().map(Option::flatten)
+    }
+
+    fn pdo_unsigned(&self, address: Address, expected_type: u16) -> Result<u64, Error> {
+        let object = self.object(address)
+            .ok_or_else(|| error(0, Problem::MissingPdoValue(address)))?;
+        if object.type_code != expected_type {
+            return Err(error(object.line, Problem::InvalidPdoValue(address)));
+        }
+        match object.value(self.format, self.node)? {
+            Some(Value::Unsigned(value)) => Ok(value),
+            None => Err(error(object.line, Problem::MissingPdoValue(address))),
+            _ => Err(error(object.line, Problem::InvalidPdoValue(address))),
+        }
+    }
+
+    /// Compiles one explicitly described PDO. Disabled PDOs and zero-count
+    /// maps are not active decoders; missing or invalid values are errors.
+    /// EDS defaults are not evidence of live ECU configuration.
+    pub fn compile_pdo(
+        &self,
+        source: SourceId,
+        channel: ChannelId,
+        kind: Kind,
+        number: Number,
+        revision: u64,
+    ) -> Result<Option<Mapping>, Error> {
+        let node = self.node.ok_or_else(|| error(0, Problem::Missing))?;
+        let map_index = number.mapping_index(kind);
+        let comm = Address::new(map_index - 0x200, 1);
+        let cob_id = self.pdo_unsigned(comm, 7)? as u32;
+        if cob_id & 0x8000_0000 != 0 {
+            return Ok(None);
+        }
+        let raw_id = cob_id & 0x1fff_ffff;
+        let id = if cob_id & 0x2000_0000 != 0 {
+            CanId::extended(raw_id)
+        } else if raw_id <= 0x7ff {
+            CanId::standard(raw_id as u16)
+        } else {
+            None
+        }.ok_or_else(|| error(self.object(comm).map_or(0, |o| o.line), Problem::InvalidPdoValue(comm)))?;
+        let count_address = Address::new(map_index, 0);
+        let count = self.pdo_unsigned(count_address, 5)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if count > 8 {
+            return Err(error(
+                self.object(count_address).map_or(0, |o| o.line),
+                Problem::Mapping(MappingError::TooManyEntries),
+            ));
+        }
+        let mut words = [0; 8];
+        for sub in 1..=count as u8 {
+            words[usize::from(sub - 1)] = self.pdo_unsigned(Address::new(map_index, sub), 7)? as u32;
+        }
+        let route = Route {
+            source,
+            channel,
+            node,
+            kind,
+            number,
+            id,
+            enabled: true,
+        };
+        Mapping::compile(route, revision, &self.dictionary, &words[..count as usize])
+            .map(Some)
+            .map_err(|problem| error(
+                self.object(count_address).map_or(0, |o| o.line),
+                Problem::Mapping(problem),
+            ))
+    }
+}

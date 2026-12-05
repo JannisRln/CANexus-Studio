@@ -411,3 +411,5 @@ impl NetworkMonitor {
 pub mod dictionary;
 /// Compiled passive PDO mapping.
 pub mod pdo;
+/// Read-only CANopen EDS/DCF resource import.
+pub mod eds;
