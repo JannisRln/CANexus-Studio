@@ -383,6 +383,43 @@ fn wire_validation_and_configuration_limits() {
 }
 
 #[test]
+fn nonzero_reserved_control_bytes_are_rejected_before_completion() {
+    for (id, command, byte) in [
+        (0x601, 0x40, 4), // upload initiate request
+        (0x581, 0x60, 4), // download initiate response
+        (0x601, 0x60, 1), // first upload segment request
+        (0x601, 0x70, 1), // toggled upload segment request
+        (0x581, 0x20, 1), // first download segment acknowledgement
+        (0x581, 0x30, 1), // toggled download segment acknowledgement
+    ] {
+        let mut bytes = [0; 8];
+        bytes[0] = command;
+        bytes[1] = 1;
+        bytes[2] = 0x20;
+        bytes[3] = 3;
+        bytes[byte] = 1;
+        assert_eq!(
+            sdo::decode(&event(0, id, bytes).value),
+            Err(DecodeError::InvalidCommand(command))
+        );
+    }
+
+    let mut monitor = monitor(4);
+    assert_eq!(
+        step(&mut monitor, 0, 0x601, init(0x2f, [1, 2, 3, 4])),
+        Ok(Update::Started)
+    );
+    let mut malformed_ack = init(0x60, [0; 4]);
+    malformed_ack[4] = 1;
+    assert_eq!(
+        step(&mut monitor, 1, 0x581, malformed_ack),
+        Err(Error::Decode(DecodeError::InvalidCommand(0x60)))
+    );
+    assert!(monitor.is_desynchronized());
+    assert!(monitor.completed().is_none());
+}
+
+#[test]
 fn short_intermediate_and_empty_final_segments_are_preserved() {
     let mut monitor = monitor(3);
     step(&mut monitor, 0, 0x601, init(0x40, [0; 4])).unwrap();

@@ -140,10 +140,19 @@ fn mode(command: u8, bytes: [u8; 4]) -> Result<Mode, DecodeError> {
     }
 }
 
+fn require_zero(command: u8, bytes: &[u8]) -> Result<(), DecodeError> {
+    if bytes.iter().any(|byte| *byte != 0) {
+        return Err(DecodeError::InvalidCommand(command));
+    }
+    Ok(())
+}
+
 /// Decodes a standard Classic CAN default SDO frame without allocation.
 ///
 /// Only use this decoder on a configured CANopen network. Other identifiers,
-/// extended frames, CAN FD and remote frames are ignored.
+/// extended frames, CAN FD and remote frames are ignored. Required-zero
+/// control fields are enforced to avoid false passive completion evidence;
+/// unused data bytes are retained or ignored according to the indicated size.
 pub fn decode(frame: &CanFrame) -> Result<Option<Frame>, DecodeError> {
     let Some((node, side)) = endpoint(frame) else {
         return Ok(None);
@@ -160,12 +169,24 @@ pub fn decode(frame: &CanFrame) -> Result<Option<Frame>, DecodeError> {
     let bytes = [data[4], data[5], data[6], data[7]];
     let message = match (side, command) {
         (_, 0x80) => Message::Abort(object, u32::from_le_bytes(bytes)),
-        (Side::Client, 0x40) => Message::UploadRequest(object),
+        (Side::Client, 0x40) => {
+            require_zero(command, &data[4..])?;
+            Message::UploadRequest(object)
+        }
         (Side::Client, 0x20..=0x3f) => Message::DownloadRequest(object, mode(command, bytes)?),
         (Side::Server, 0x40..=0x5f) => Message::UploadResponse(object, mode(command, bytes)?),
-        (Side::Server, 0x60) => Message::DownloadResponse(object),
-        (Side::Client, 0x60 | 0x70) => Message::UploadSegmentRequest(command & 0x10 != 0),
-        (Side::Server, 0x20 | 0x30) => Message::DownloadSegmentResponse(command & 0x10 != 0),
+        (Side::Server, 0x60) => {
+            require_zero(command, &data[4..])?;
+            Message::DownloadResponse(object)
+        }
+        (Side::Client, 0x60 | 0x70) => {
+            require_zero(command, &data[1..])?;
+            Message::UploadSegmentRequest(command & 0x10 != 0)
+        }
+        (Side::Server, 0x20 | 0x30) => {
+            require_zero(command, &data[1..])?;
+            Message::DownloadSegmentResponse(command & 0x10 != 0)
+        }
         (_, 0x00..=0x1f) => {
             let last = command & 1 != 0;
             let unused = (command >> 1) & 7;
