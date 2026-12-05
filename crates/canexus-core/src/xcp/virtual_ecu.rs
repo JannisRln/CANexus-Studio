@@ -107,7 +107,7 @@ impl<'a> VirtualEcu<'a> {
         let width = config.granularity.bytes();
         let mut previous: Option<(u8, u64)> = None;
         for (index, region) in regions.iter().enumerate() {
-            if region.data.is_empty() || region.data.len() % width != 0 {
+            if region.data.is_empty() || !region.data.len().is_multiple_of(width) {
                 return Err(ConfigError::EmptyOrMisalignedRegion { index });
             }
             let elements = u64::try_from(region.data.len() / width)
@@ -116,12 +116,11 @@ impl<'a> VirtualEcu<'a> {
                 .checked_add(elements)
                 .filter(|&end| end <= u64::from(u32::MAX) + 1)
                 .ok_or(ConfigError::AddressOverflow { index })?;
-            if let Some((extension, previous_end)) = previous {
-                if region.extension < extension
+            if previous.is_some_and(|(extension, previous_end)| {
+                region.extension < extension
                     || (region.extension == extension && u64::from(region.base) < previous_end)
-                {
-                    return Err(ConfigError::UnsortedOrOverlappingRegion { index });
-                }
+            }) {
+                return Err(ConfigError::UnsortedOrOverlappingRegion { index });
             }
             previous = Some((region.extension, end));
         }
@@ -172,7 +171,11 @@ impl<'a> VirtualEcu<'a> {
             0xfd if request.len() == 1 => Packet::new(&[
                 0xff,
                 0,
-                if self.config.calibration_locked { CAL_PAG } else { 0 },
+                if self.config.calibration_locked {
+                    CAL_PAG
+                } else {
+                    0
+                },
                 0,
                 0,
                 0,
@@ -235,12 +238,7 @@ impl<'a> VirtualEcu<'a> {
         }
     }
 
-    fn read_region(
-        &self,
-        extension: u8,
-        address: u32,
-        count: usize,
-    ) -> Option<Result<&[u8], u8>> {
+    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
         let index = self
             .regions
             .partition_point(|region| (region.extension, region.base) <= (extension, address));
@@ -390,7 +388,7 @@ impl<'a> VirtualLink<'a> {
         let response = match delivery {
             Delivery::DropRequest => None,
             Delivery::DropResponse => {
-                self.ecu.process(command.as_bytes());
+                let _ = self.ecu.process(command.as_bytes());
                 None
             }
             Delivery::Disconnect => {
