@@ -33,6 +33,7 @@ scope. This task does not change any requirement status.
   `TimestampOrigin::Synthetic`, `TimestampQuality::Uncorrelated`. No existing
   variant means "imported from file"; `Synthetic` is the closest and imported
   times must not be correlated with live clocks.
+* Classic DLC 9..15 lines are skipped with a reason; negative or overflowing timestamps on message-like lines are typed errors.
 * The model has no error frames, so ASC `ErrorFrame` lines (and statistics,
   `TxRq`, system events) are skipped, counted and reported with line numbers.
   Malformed CAN message lines abort the read with a typed error and line

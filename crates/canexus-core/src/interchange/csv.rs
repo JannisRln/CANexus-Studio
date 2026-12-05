@@ -36,6 +36,8 @@ pub const COLUMNS: [&str; 12] = [
     "remote", "data_hex",
 ];
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
 /// Streaming CSV writer. Wrap the destination in a `BufWriter` for files.
 pub struct CsvWriter<W: Write> {
     out: W,
@@ -73,7 +75,8 @@ impl<W: Write> CsvWriter<W> {
         let bit = |value: bool| if value { "1" } else { "0" };
         let mut data = String::with_capacity(frame.data().len() * 2);
         for byte in frame.data() {
-            data.push_str(&format!("{byte:02X}"));
+            data.push(char::from(HEX[usize::from(byte >> 4)]));
+            data.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         write_row(
             &mut self.out,

@@ -51,7 +51,14 @@
 //! fails the read with a typed [`AscError`]. In FD lines an optional symbolic
 //! name is recognised as "the token after the id that is neither `0` nor
 //! `1`"; a name that is literally `0` or `1` is therefore not supported.
-//! Trailing fields after the data bytes are ignored.
+//! Trailing fields after the data bytes are ignored. Classic lines with a DLC
+//! of 9 to 15 are skipped with a recorded reason (the model keeps classic
+//! DLC at most 8). A message-like line (second field `CANFD` or a channel
+//! number) whose timestamp is negative, malformed or overflows is an error.
+//!
+//! The writer deliberately omits the optional symbolic name of FD lines: there
+//! is no name in the typed model and a placeholder could not be distinguished
+//! from a real name by other tools.
 
 use std::io::{self, BufRead, Write};
 
@@ -442,6 +449,16 @@ impl<R: BufRead> AscReader<R> {
             return Ok(Outcome::Header);
         };
         let Some(time_ns) = parse_seconds_ns(first) else {
+            let numeric = first.bytes().any(|b| b.is_ascii_digit())
+                && first
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"+-.".contains(&b));
+            let frame_like = fields
+                .get(1)
+                .is_some_and(|second| second.eq_ignore_ascii_case("CANFD") || is_digits(second));
+            if numeric && frame_like {
+                return Err(MalformedKind::Timestamp);
+            }
             return self.parse_header(fields);
         };
         let time_ns = if self.relative {
@@ -543,6 +560,13 @@ impl<R: BufRead> AscReader<R> {
         };
         let channel = channel_from_interchange(channel).ok_or(MalformedKind::Channel)?;
         let id = parse_id(fields[2], radix)?;
+        let dlc_field = fields.get(5).copied();
+        if dlc_field
+            .and_then(|f| parse_radix(f, 10, 2))
+            .is_some_and(|dlc| (9..=15).contains(&dlc))
+        {
+            return Ok(Err("classic DLC 9..15 is not supported"));
+        }
         let (dlc, data_start) = if remote {
             match fields.get(5).copied().filter(|f| is_digits(f)) {
                 Some(field) => (parse_dlc(field, 10)?, 6),
@@ -904,6 +928,18 @@ mod tests {
     }
 
     #[test]
+    fn classic_dlc_above_eight_is_skipped_not_fatal() {
+        let text = "0.1 1 1 Rx d 9 1 2 3 4 5 6 7 8 9\n0.2 1 2 Rx r 15\n0.3 1 3 Rx d 0\n";
+        let (frames, stats) = read_all(text);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(stats.skipped_lines, 2);
+        assert_eq!(
+            stats.diagnostics[0].reason,
+            "classic DLC 9..15 is not supported"
+        );
+    }
+
+    #[test]
     fn diagnostics_are_bounded_but_counting_continues() {
         let text = "junk\n".repeat(10);
         let mut reader = AscReader::with_options(
@@ -938,7 +974,13 @@ mod tests {
             ("0.1 1 20000000x Rx d 0\n", MalformedKind::IdOutOfRange),
             ("0.1 1 zz Rx d 0\n", MalformedKind::Id),
             ("0.1 0 1 Rx d 0\n", MalformedKind::Channel),
-            ("0.1 1 1 Rx d 9\n", MalformedKind::Dlc),
+            ("0.1 1 1 Rx d 99\n", MalformedKind::Dlc),
+            ("-0.1 1 1 Rx d 0\n", MalformedKind::Timestamp),
+            (
+                "99999999999999999999.5 1 1 Rx d 0\n",
+                MalformedKind::Timestamp,
+            ),
+            ("-1 CANFD 1 Rx 1 0 0 0 0\n", MalformedKind::Timestamp),
             ("0.1 1 1 Rx d\n", MalformedKind::Dlc),
             ("0.1 1 1 Rx d 3 01 02\n", MalformedKind::MissingData),
             ("0.1 1 1 Rx d 1 GG\n", MalformedKind::DataByte),

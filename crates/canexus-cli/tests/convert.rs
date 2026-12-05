@@ -143,3 +143,22 @@ fn unsupported_arguments_fail_and_existing_output_is_kept() {
         let _ = fs::remove_file(path);
     }
 }
+
+#[test]
+fn output_equal_to_input_or_existing_is_never_touched() {
+    let asc = temp("asc");
+    let content = "0.1 1 1 Rx d 0\n";
+    fs::write(&asc, content).unwrap();
+    let output = cli(&["convert", asc.to_str().unwrap(), asc.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&asc).unwrap(), content);
+
+    let existing = temp("asc");
+    fs::write(&existing, "keep").unwrap();
+    let output = cli(&["convert", asc.to_str().unwrap(), existing.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+    for path in [asc, existing] {
+        let _ = fs::remove_file(path);
+    }
+}
