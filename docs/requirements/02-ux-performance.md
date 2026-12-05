@@ -53,7 +53,7 @@ Command palette presentation, global search, keyboard-first details, plugin-pane
 |---|---|---|
 | REQ-UX-011 | Accepted | Opening large ECU projects shows an interactive UI immediately and loads resources asynchronously, exposing per-resource status. |
 
-Acceptance: opening a large DBC/ELF-DWARF project never blocks UI interactions; unrelated trace panels remain usable; cancellation and switching projects cannot apply stale background results; no new files appear inside the ECU checkout.
+Acceptance: opening a large DBC/ELF-DWARF project (with or without optional A2L) never blocks UI interactions; unrelated trace panels remain usable; cancellation and switching projects cannot apply stale background results; no new files appear inside the ECU checkout.
 
 ## v0.7 commands and extension UX
 
