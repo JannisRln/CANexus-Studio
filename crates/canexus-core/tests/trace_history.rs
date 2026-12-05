@@ -837,3 +837,67 @@ fn sequence_pages_skip_gaps_and_track_live_tail_without_stale_cursors() {
     history.trim_to(2 * event_size(), 4).unwrap();
     assert_eq!(sequences(&history.sequence_page(SequenceAnchor::AtOrAfter(1), 3).unwrap()), [20, 25]);
 }
+
+fn exercise_managed_history(event_count: usize) {
+    let source = SourceId::new(7);
+    let config = IngestConfig::new(256, 8, 1).unwrap();
+    let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let batches = event_count.div_ceil(config.batch_events());
+    let retention = batches.checked_mul(charge).unwrap();
+    let headroom = 10 * charge;
+    let profile =
+        MemoryProfile::new(retention + 3 * headroom, headroom, headroom).unwrap();
+    let manager = ResourceManager::new(profile);
+    let budget = manager.capture_budget();
+    let limits =
+        HistoryLimits::from_ingest_budget::<CanFrame>(retention, config, 2048).unwrap();
+    let mut history = TraceHistory::new(source, limits);
+    let mut ingest = BoundedIngest::with_budget(source, config, budget.clone()).unwrap();
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 8).unwrap();
+    ingest.start().unwrap();
+    for sequence in 0..event_count as u64 {
+        ingest.push(can_event(sequence)).unwrap();
+        if let Ok(batch) = receiver.try_recv() {
+            history.append(batch).unwrap();
+        }
+    }
+    ingest.shutdown().unwrap();
+    while let Ok(batch) = receiver.try_recv() {
+        history.append(batch).unwrap();
+    }
+    assert_eq!(ingest.stats().rejected_events, 0);
+    assert_eq!(history.stats().retained_events, event_count);
+    assert_eq!(history.stats().evicted_events, 0);
+    assert_eq!(budget.live_bytes(), retention);
+    assert!(manager.usage().live_bytes() <= profile.total_bytes());
+
+    let latest = history.sequence_page(SequenceAnchor::Latest, 2048).unwrap();
+    assert_eq!(latest.len(), 2048);
+    assert_eq!(latest.last().unwrap().id.sequence, event_count as u64 - 1);
+    let middle = event_count as u64 / 2;
+    let page = history
+        .sequence_page(SequenceAnchor::AtOrAfter(middle), 2048)
+        .unwrap();
+    assert_eq!(page.len(), 2048);
+    assert_eq!(page[0].id.sequence, middle);
+    assert_eq!(page[2047].id.sequence, middle + 2047);
+    drop(history);
+    assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn managed_history_retains_one_million_frames_and_projects_bounded_pages() {
+    exercise_managed_history(1_000_000);
+}
+
+#[test]
+#[ignore = "requires a suitable reference host with sufficient available RAM"]
+fn managed_history_retains_ten_million_frames() {
+    exercise_managed_history(10_000_000);
+}
+
+#[test]
+#[ignore = "requires a suitable 64-bit reference host with sufficient available RAM"]
+fn managed_history_retains_one_hundred_million_frames() {
+    exercise_managed_history(100_000_000);
+}
