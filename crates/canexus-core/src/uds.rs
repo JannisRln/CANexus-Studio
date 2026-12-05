@@ -209,10 +209,14 @@ pub struct DtcList<'a> {
 impl DtcList<'_> {
     /// Iterates over exact four-byte records without allocating.
     pub fn records(&self) -> impl ExactSizeIterator<Item = DtcRecord> + '_ {
-        self.records.as_chunks::<4>().0.iter().map(|record| DtcRecord {
-            code: u32::from_be_bytes([0, record[0], record[1], record[2]]),
-            status: record[3],
-        })
+        self.records
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|record| DtcRecord {
+                code: u32::from_be_bytes([0, record[0], record[1], record[2]]),
+                status: record[3],
+            })
     }
 }
 
