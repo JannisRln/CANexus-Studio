@@ -3,6 +3,8 @@
 //! The caller owns the bytes and chooses whether an FCS is present. Parsing
 //! never validates physical link size or copies the variable-length payload.
 
+pub mod synthetic;
+
 /// Maximum supported nesting of standard customer/service VLAN tags.
 pub const MAX_VLAN_TAGS: usize = 2;
 
