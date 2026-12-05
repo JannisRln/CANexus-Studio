@@ -329,14 +329,7 @@ fn timeout_loss_foreign_endpoint_and_ordering() {
         step(&mut monitor, 12, 0x581, init(0x43, [0; 4])),
         Err(Error::Desynchronized)
     );
-    let mut lost = Monitor::new(
-        SourceId::new(1),
-        ChannelId::new(2),
-        node(),
-        8,
-        ms(10),
-    )
-    .unwrap();
+    let mut lost = Monitor::new(SourceId::new(1), ChannelId::new(2), node(), 8, ms(10)).unwrap();
     step(&mut lost, 0, 0x601, init(0x40, [0; 4])).unwrap();
     lost.note_loss();
     assert_eq!(
@@ -500,7 +493,7 @@ fn virtual_adapter_reconstructs_a_multi_kibibyte_upload() {
         push(0x601, [0x60 | toggle, 0, 0, 0, 0, 0, 0, 0]);
         let last = (index + 1) * 7 >= payload.len();
         let mut bytes = [0; 8];
-        bytes[0] = toggle | ((7 - chunk.len()) as u8) << 1 | u8::from(last);
+        bytes[0] = toggle | (((7 - chunk.len()) as u8) << 1) | u8::from(last);
         bytes[1..1 + chunk.len()].copy_from_slice(chunk);
         push(0x581, bytes);
         toggle ^= 0x10;
