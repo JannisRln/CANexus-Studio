@@ -544,3 +544,26 @@ fn validation_reports_invalid_values_limits_and_object_lists() {
         .iter()
         .any(|d| d.error.problem == Problem::InvalidValue));
 }
+
+#[test]
+fn eds_granularity_selects_bit_mapping_and_static_layouts_are_decodable() {
+    for granularity in [0, 1] {
+        let text = EDS.replace(
+            "[DeviceInfo]",
+            &format!("[DeviceInfo]\nGranularity={granularity}"),
+        ).replace("0x20010008", "0x20010001");
+        let description = parse(&text, Format::Eds, Some(node(3)));
+        let mapping = mapping(&description).unwrap().unwrap();
+        assert_eq!(mapping.payload_bits(), 25);
+        assert_eq!(mapping.payload_len(), 4);
+        assert_eq!(
+            mapping.encode(&[Value::Signed(-2), Value::Boolean(true)]).unwrap().bytes(),
+            &[0xfe, 0xff, 0xff, 1]
+        );
+    }
+    let text = EDS.replace("0x20010008", "0x20010001");
+    assert_eq!(
+        mapping(&parse(&text, Format::Eds, Some(node(3)))).err().unwrap().problem,
+        Problem::Mapping(MappingError::InvalidBitLength(2))
+    );
+}

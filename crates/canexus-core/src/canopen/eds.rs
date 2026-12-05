@@ -905,13 +905,13 @@ impl Description {
         if count == 0 {
             return Ok(None);
         }
-        if count > 8 {
+        if count > 64 {
             return Err(error(
                 self.object(count_address).map_or(0, |o| o.line),
                 Problem::Mapping(MappingError::TooManyEntries),
             ));
         }
-        let mut words = [0; 8];
+        let mut words = [0; 64];
         for sub in 1..=count as u8 {
             words[usize::from(sub - 1)] =
                 self.pdo_unsigned(Address::new(map_index, sub), 7)? as u32;
@@ -925,7 +925,24 @@ impl Description {
             id,
             enabled: true,
         };
-        Mapping::compile(route, revision, &self.dictionary, &words[..count as usize])
+        // Granularity zero means mapping is not configurable, not that an
+        // explicitly described static layout is undecodable.
+        let granularity = self
+            .section("DeviceInfo")
+            .map(|s| property_number(s, "Granularity", 8))
+            .transpose()?
+            .unwrap_or(8);
+        let granularity = if granularity == 0 { 1 } else { granularity };
+        let granularity = u8::try_from(granularity).map_err(|_| {
+            error(0, Problem::Mapping(MappingError::InvalidGranularity))
+        })?;
+        Mapping::compile_with_granularity(
+            route,
+            revision,
+            &self.dictionary,
+            &words[..count as usize],
+            granularity,
+        )
             .map(Some)
             .map_err(|problem| {
                 error(
