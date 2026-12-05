@@ -78,6 +78,7 @@ impl RecordingTap {
     /// Clears the capture clock mapping (capture not running).
     pub fn reset_epoch(&self) {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
+        self.observed_loss.store(0, Ordering::SeqCst);
     }
 
     /// Maps tick 0 of the capture clock to the current wall clock.
@@ -163,6 +164,8 @@ impl Default for RecordingSettings {
 pub enum RecordingPhaseView {
     /// Never started or reset.
     Idle,
+    /// Output directory and writer are being prepared on a worker thread.
+    Starting,
     /// Accepting batches.
     Recording,
     /// Input fenced, queue draining and completion marker being written.
@@ -223,6 +226,11 @@ struct Final {
 
 enum State {
     Idle,
+    /// Directory creation and recorder start run on a worker thread.
+    Starting {
+        directory: PathBuf,
+        result: Arc<Mutex<Option<Result<RollingRecorder, String>>>>,
+    },
     Recording {
         directory: PathBuf,
     },
@@ -310,49 +318,48 @@ impl RecordingController {
     pub fn is_busy(&self) -> bool {
         matches!(
             self.state,
-            State::Recording { .. } | State::Finalizing { .. }
+            State::Starting { .. } | State::Recording { .. } | State::Finalizing { .. }
         )
     }
 
     /// Starts a new run in a fresh subdirectory of the chosen base directory.
     ///
-    /// Failures (no capture, unusable directory) end in a failed view; the
-    /// live capture is never touched.
+    /// Validation is immediate; directory creation and writer start run on a
+    /// worker thread (state `Starting`), so the UI thread never touches the
+    /// filesystem. Failures end in a failed view; the live capture is never
+    /// touched.
     pub fn start(&mut self, budget: BatchBudget) {
         if self.is_busy() {
             return;
         }
-        match self.try_start(budget) {
-            Ok(directory) => self.state = State::Recording { directory },
-            Err(message) => {
-                self.state = State::Done {
-                    directory: None,
-                    counters: Counters::default(),
-                    error: Some(message),
-                }
-            }
-        }
-    }
-
-    fn try_start(&mut self, budget: BatchBudget) -> Result<PathBuf, String> {
-        let base = self.directory_text.trim();
+        let failed = |message: String| State::Done {
+            directory: None,
+            counters: Counters::default(),
+            error: Some(message),
+        };
+        let base = self.directory_text.trim().to_owned();
         if base.is_empty() {
-            return Err("Choose an output directory for the recording".into());
+            self.state = failed("Choose an output directory for the recording".into());
+            return;
         }
-        let anchor_unix_ns = self.tap.epoch().ok_or("Start a capture before recording")?;
-        let base = Path::new(base);
-        fs::create_dir_all(base)
-            .map_err(|error| format!("Cannot use output directory {}: {error}", base.display()))?;
+        let Some(anchor_unix_ns) = self.tap.epoch() else {
+            self.state = failed("Start a capture before recording".into());
+            return;
+        };
+        let Some(resolution) = TimestampResolution::new(1_000_000, 1) else {
+            self.state = failed("invalid clock".into());
+            return;
+        };
         self.runs = self.runs.saturating_add(1);
         let stamp = anchor_unix_ns / 1_000_000_000;
-        let directory = base.join(format!("recording-{stamp}-{}", self.runs));
+        let directory = Path::new(&base).join(format!("recording-{stamp}-{}", self.runs));
         let clock = PcapNgClock {
             domain: CLOCK_DOMAIN,
-            resolution: TimestampResolution::new(1_000_000, 1).ok_or("invalid clock")?,
+            resolution,
             anchor_ticks: 0,
             anchor_unix_ns,
         };
-        let recorder = RollingRecorder::start(RollingConfig {
+        let config = RollingConfig {
             directory: directory.clone(),
             interfaces: CHANNELS
                 .iter()
@@ -367,10 +374,25 @@ impl RecordingController {
             buffer_budget: budget,
             queue_batches: self.settings.queue_batches,
             max_events_per_batch: self.settings.max_events_per_batch,
-        })
-        .map_err(|error| format!("Cannot start recording in {}: {error}", directory.display()))?;
-        self.tap.install(recorder);
-        Ok(directory)
+        };
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+        let spawned = thread::Builder::new()
+            .name("recording-start".into())
+            .spawn(move || {
+                let outcome = fs::create_dir_all(&base)
+                    .map_err(|error| format!("Cannot use output directory {base}: {error}"))
+                    .and_then(|()| {
+                        let place = config.directory.display().to_string();
+                        RollingRecorder::start(config)
+                            .map_err(|error| format!("Cannot start recording in {place}: {error}"))
+                    });
+                *lock(&slot) = Some(outcome);
+            });
+        self.state = match spawned {
+            Ok(_) => State::Starting { directory, result },
+            Err(error) => failed(format!("Cannot start recording worker: {error}")),
+        };
     }
 
     /// Fences input and finalizes on a background thread; never blocks.
@@ -422,14 +444,36 @@ impl RecordingController {
     /// Advances the lifecycle: detects recorder failure and finalizer exit.
     pub fn poll(&mut self) {
         match &self.state {
+            State::Starting { directory, result } => {
+                let finished = lock(result).take();
+                match finished {
+                    Some(Ok(recorder)) => {
+                        let directory = directory.clone();
+                        self.tap.install(recorder);
+                        self.state = State::Recording { directory };
+                    }
+                    Some(Err(message)) => {
+                        self.state = State::Done {
+                            directory: None,
+                            counters: Counters::default(),
+                            error: Some(message),
+                        };
+                    }
+                    None => {}
+                }
+            }
             State::Recording { directory } => {
                 let Some((status, counters)) = self.tap.sample() else {
                     return;
                 };
                 if let Some(error) = status_error(status) {
                     let directory = directory.clone();
-                    // The recorder is fenced; release it off the capture path.
-                    drop(self.tap.take());
+                    // The recorder is fenced; release it off the UI and capture threads.
+                    if let Some(recorder) = self.tap.take() {
+                        let _ = thread::Builder::new()
+                            .name("recording-release".into())
+                            .spawn(move || drop(recorder));
+                    }
                     self.state = State::Done {
                         directory: Some(directory),
                         counters,
@@ -461,6 +505,12 @@ impl RecordingController {
                 phase: RecordingPhaseView::Idle,
                 counters: Counters::default(),
                 directory: None,
+                error: None,
+            },
+            State::Starting { directory, .. } => RecordingView {
+                phase: RecordingPhaseView::Starting,
+                counters: Counters::default(),
+                directory: Some(directory.clone()),
                 error: None,
             },
             State::Recording { directory } => {
@@ -563,6 +613,14 @@ mod tests {
         }
     }
 
+    fn start_recording(controller: &mut RecordingController, rig: &Rig) {
+        controller.start(rig.manager.recorder_budget());
+        wait_until("recording started", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Starting
+        });
+    }
+
     fn controller(rig: &Rig, base: &Path, max_bytes: u64) -> RecordingController {
         let mut controller = RecordingController::with_settings(
             Arc::clone(&rig.tap),
@@ -592,7 +650,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rig = rig();
         let mut controller = controller(&rig, dir.path(), 2048);
-        controller.start(rig.manager.recorder_budget());
+        start_recording(&mut controller, &rig);
         assert_eq!(controller.view().phase, RecordingPhaseView::Recording);
         wait_until("frames recorded", || {
             controller.poll();
@@ -647,13 +705,54 @@ mod tests {
     }
 
     #[test]
+    fn stopping_after_capture_exit_keeps_every_delivered_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 4096);
+        start_recording(&mut controller, &rig);
+        wait_until("some frames", || {
+            controller.poll();
+            controller.view().counters.frames >= 4
+        });
+        // Capture stops first (final drain feeds the recorder), then the
+        // recorder is finalized, as `RecordingUi::tick` does.
+        let ram = rig.finish();
+        controller.stop();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+        let opened = open_recording(
+            &view.directory.unwrap(),
+            &CancelToken::new(),
+            &Arc::new(Progress::default()),
+        )
+        .unwrap();
+        assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+        let mut player = OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap();
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        while player.status(Duration::ZERO).state != ReplayState::Finished {
+            player.poll(Duration::ZERO);
+        }
+        let recorded = player.snapshot(PageRequests::default()).rows;
+        assert_eq!(
+            recorded.last().unwrap().id.sequence,
+            ram.newest.unwrap(),
+            "last delivered frame must be recorded"
+        );
+    }
+
+    #[test]
     fn unwritable_directory_fails_visibly_while_capture_continues() {
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("file");
         fs::write(&blocker, b"x").unwrap();
         let mut rig = rig();
         let mut controller = controller(&rig, &blocker.join("below"), 4096);
-        controller.start(rig.manager.recorder_budget());
+        start_recording(&mut controller, &rig);
         let view = controller.view();
         assert_eq!(view.phase, RecordingPhaseView::Failed);
         assert!(view.error.unwrap().contains("output directory"));
@@ -670,7 +769,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rig = rig();
         let mut controller = controller(&rig, dir.path(), 4096);
-        controller.start(rig.manager.recorder_budget());
+        start_recording(&mut controller, &rig);
         // Removing the run directory makes the first segment open fail.
         fs::remove_dir_all(controller.view().directory.unwrap()).unwrap();
         wait_until("failure reported", || {

@@ -273,8 +273,9 @@ fn open_file(
         BufReader::new(File::open(path).map_err(|error| io_error(path, &error))?),
         limits,
     );
-    let mut source = FileSource::new(reader, index);
-    source.set_cancel(cancel.clone());
+    // The job's cancel token is deliberately not given to the source: dropping
+    // the finished job cancels it. Replay cancellation uses the engine's own token.
+    let source = FileSource::new(reader, index);
     Ok(OpenedRecording {
         source: RecordingSource::File(source),
         frames,
@@ -312,8 +313,7 @@ fn open_set(
         }
     }
     let frames = index.frames;
-    let mut reader = SegmentReader::new(&set, index, limits).map_err(|error| set_error(&error))?;
-    reader.set_cancel(cancel.clone());
+    let reader = SegmentReader::new(&set, index, limits).map_err(|error| set_error(&error))?;
     Ok(OpenedRecording {
         source: RecordingSource::Set(reader),
         frames,
@@ -1026,6 +1026,35 @@ mod tests {
             player.snapshot(PageRequests::default()).rows[0].id.sequence,
             0
         );
+    }
+
+    #[test]
+    fn job_to_session_path_plays_after_the_job_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 30, 2048);
+        for path in [set.clone(), first_segment(&set)] {
+            let job = OpenJob::start(path).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let opened = loop {
+                if let Some(result) = job.take_result() {
+                    break result.unwrap();
+                }
+                assert!(Instant::now() < deadline, "index job timed out");
+                thread::sleep(Duration::from_millis(5));
+            };
+            // The UI drops the job (which cancels its token) before replaying.
+            drop(job);
+            let expected = opened.frames as usize;
+            let session = OfflineSession::start(opened).unwrap();
+            session.set_speed(Speed::Unbounded);
+            session.play();
+            while session.snapshot().rows.len() != expected {
+                assert!(Instant::now() < deadline, "no frames emitted");
+                assert_ne!(session.status().state, ReplayState::Failed);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(session.snapshot().error.is_none());
+        }
     }
 
     #[test]

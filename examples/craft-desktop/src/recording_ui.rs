@@ -35,6 +35,8 @@ const SPEEDS: [(&str, Option<u32>); 9] = [
 pub enum ViewChange {
     /// An offline source was opened or closed: reset Trace paging state.
     SourceSwitched,
+    /// The replay position jumped: Trace page anchors refer to a cleared window.
+    Seeked,
 }
 
 /// Recording and offline replay state owned by the app.
@@ -89,9 +91,12 @@ impl RecordingUi {
     }
 
     /// Polls background work. Call once per UI frame.
-    pub fn tick(&mut self, capture_running: bool) -> Option<ViewChange> {
-        if !capture_running && self.controller.is_recording() {
-            // Capture ended: the final drain already reached the recorder.
+    ///
+    /// `capture_alive` is true until the capture thread has exited, including
+    /// its final drain; the recorder is finalized only after that, so the last
+    /// delivered batches are never lost.
+    pub fn tick(&mut self, capture_alive: bool) -> Option<ViewChange> {
+        if !capture_alive && self.controller.is_recording() {
             self.controller.stop();
         }
         self.controller.poll();
@@ -232,6 +237,7 @@ impl RecordingUi {
         let status = session.status();
         let mut close = false;
         let mut seek = None;
+        let mut seeked = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Offline: {}", session.label()));
             let playing = status.state == ReplayState::Playing;
@@ -291,6 +297,7 @@ impl RecordingUi {
         });
         if let Some(relative) = seek {
             session.seek(relative);
+            seeked = true;
         }
         let colour = ui.visuals().warn_fg_color;
         for warning in session.warnings() {
@@ -313,7 +320,7 @@ impl RecordingUi {
             self.seek_drag = None;
             return Some(ViewChange::SourceSwitched);
         }
-        None
+        seeked.then_some(ViewChange::Seeked)
     }
 }
 
@@ -360,6 +367,7 @@ fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
 pub fn recording_status_text(view: &RecordingView) -> String {
     let state = match view.phase {
         RecordingPhaseView::Idle => "Not recording",
+        RecordingPhaseView::Starting => "Recording starting",
         RecordingPhaseView::Recording => "Recording",
         RecordingPhaseView::Finalizing => "Recording finalizing",
         RecordingPhaseView::Complete => "Recording complete",
@@ -377,4 +385,33 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         counters.segments,
         counters.lost,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::manual_profile;
+    use canexus_core::ingest::ResourceManager;
+
+    #[test]
+    fn recorder_is_finalized_only_after_the_capture_thread_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = RecordingUi::new();
+        ui.tap.set_epoch(1_700_000_000_000_000_000);
+        ui.controller.directory_text = dir.path().display().to_string();
+        let budget = ResourceManager::new(manual_profile(16).unwrap()).recorder_budget();
+        ui.controller.start(budget);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ui.controller.is_recording() {
+            ui.tick(true);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Capture is stopping but its thread is alive: keep recording.
+        ui.tick(true);
+        assert!(ui.controller.is_recording());
+        ui.tick(false);
+        assert!(!ui.controller.is_recording());
+        assert_eq!(ui.controller.view().phase, RecordingPhaseView::Finalizing);
+    }
 }

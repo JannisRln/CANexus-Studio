@@ -1552,6 +1552,17 @@ impl App {
         self.frozen = None;
     }
 
+    fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
+        match change {
+            recording_ui::ViewChange::SourceSwitched => self.reset_session_view(),
+            // A seek clears the replay window: old page anchors would be empty.
+            recording_ui::ViewChange::Seeked => {
+                self.trace.page_anchor = SequenceAnchor::Latest;
+                self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+            }
+        }
+    }
+
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -1571,8 +1582,8 @@ impl eframe::App for App {
             self.capture = None;
         }
         let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
-        if self.recording.tick(capture_running).is_some() {
-            self.reset_session_view();
+        if let Some(change) = self.recording.tick(self.capture.is_some()) {
+            self.apply_view_change(change);
         }
         // An open offline recording replaces the live snapshot as the Trace source.
         let offline = self.recording.offline_snapshot();
@@ -1650,8 +1661,8 @@ impl eframe::App for App {
             .ok()
             .map(ResourceManager::recorder_budget);
         self.recording.toolbar(ui, capture_running, recorder_budget);
-        if self.recording.replay_bar(ui).is_some() {
-            self.reset_session_view();
+        if let Some(change) = self.recording.replay_bar(ui) {
+            self.apply_view_change(change);
         }
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
@@ -2383,6 +2394,19 @@ mod tests {
         );
         assert_eq!(primary.selected, Some(snapshot.rows[0]));
         assert_eq!(comparison.selected, Some(snapshot.rows[1]));
+    }
+
+    #[test]
+    fn replay_seek_resets_page_anchors_but_keeps_selection() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.trace.page_anchor = SequenceAnchor::Before(7);
+        app.comparison_trace.page_anchor = SequenceAnchor::AtOrAfter(3);
+        app.trace.selected = Some(snapshot.rows[0]);
+        app.apply_view_change(recording_ui::ViewChange::Seeked);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected, Some(snapshot.rows[0]));
     }
 
     #[test]
