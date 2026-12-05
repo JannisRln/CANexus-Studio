@@ -278,6 +278,7 @@ impl<'a> Transfer<'a> {
         now: Duration,
     ) -> Result<Self, Error> {
         if config.max_payload == 0
+            || u32::try_from(config.max_payload).is_err()
             || config.confirmation_timeout.is_zero()
             || config.response_timeout.is_zero()
             || config.transfer_timeout.is_zero()
