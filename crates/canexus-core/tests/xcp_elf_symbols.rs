@@ -109,15 +109,27 @@ impl Fixture {
     }
 
     fn width(&self) -> usize {
-        if self.wide { 8 } else { 4 }
+        if self.wide {
+            8
+        } else {
+            4
+        }
     }
 
     fn shent(&self) -> usize {
-        if self.wide { 64 } else { 40 }
+        if self.wide {
+            64
+        } else {
+            40
+        }
     }
 
     fn syment(&self) -> usize {
-        if self.wide { 24 } else { 16 }
+        if self.wide {
+            24
+        } else {
+            16
+        }
     }
 
     fn put(&mut self, at: usize, size: usize, value: u64) {
@@ -530,10 +542,8 @@ fn indexes_real_rust_test_executable_without_assuming_load_bias() {
     let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
     assert_ne!(catalog.table_kind(), TableKind::None);
-    assert!(
-        catalog
-            .symbols()
-            .iter()
-            .any(|symbol| symbol.kind == SymbolKind::Function)
-    );
+    assert!(catalog
+        .symbols()
+        .iter()
+        .any(|symbol| symbol.kind == SymbolKind::Function));
 }
