@@ -33,8 +33,8 @@ impl Authorization {
         }
     }
 
-    /// Adds non-default sessions, WriteDataByIdentifier, ECUReset and
-    /// ClearDiagnosticInformation.
+    /// Adds non-default sessions, WriteDataByIdentifier, SecurityAccess,
+    /// RoutineControl, ECUReset and ClearDiagnosticInformation.
     #[must_use]
     pub const fn with_state_changing(mut self) -> Self {
         self.allow_state_changing = true;
@@ -59,6 +59,9 @@ impl Authorization {
             | Request::ReadDataByIdentifier { .. }
             | Request::ReadDtcInformation(_) => true,
             Request::WriteDataByIdentifier { .. }
+            | Request::SecurityAccessRequestSeed { .. }
+            | Request::SecurityAccessSendKey { .. }
+            | Request::RoutineControl { .. }
             | Request::EcuReset { .. }
             | Request::ClearDiagnosticInformation { .. } => self.allow_state_changing,
             Request::Raw { .. } => self.allow_raw,
@@ -142,7 +145,10 @@ pub struct Proposal {
 }
 
 /// Finished request with raw bytes and decoded form together (REQ-DIAG-004).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` redacts the raw bytes of SecurityAccess exchanges (SID 0x27) so
+/// seeds and keys do not reach logs.
+#[derive(Clone, Eq, PartialEq)]
 pub struct Completed {
     pub request: Request,
     pub request_bytes: Vec<u8>,
@@ -156,7 +162,87 @@ pub struct Completed {
     pub elapsed: Duration,
 }
 
+impl std::fmt::Debug for Completed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = self.request.sid() == super::codec::sid::SECURITY_ACCESS;
+        let mut d = f.debug_struct("Completed");
+        d.field("request", &self.request);
+        if secret {
+            d.field("request_bytes", &format_args!("<redacted>"));
+            d.field("response_bytes", &format_args!("<redacted>"));
+        } else {
+            d.field("request_bytes", &self.request_bytes);
+            d.field("response_bytes", &self.response_bytes);
+        }
+        d.field("response", &self.response)
+            .field("pending_count", &self.pending_count)
+            .field("elapsed", &self.elapsed)
+            .finish()
+    }
+}
+
+/// P2 and P2* announced by a DiagnosticSessionControl positive response.
+///
+/// Units after parsing: both are [`Duration`]s. On the wire P2 is in ms and
+/// P2* in units of 10 ms; the codec already converted them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionTiming {
+    pub p2: Duration,
+    pub p2_star: Duration,
+}
+
+/// Bounds applied before server-announced timing is adopted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimingLimits {
+    pub min_p2: Duration,
+    pub max_p2: Duration,
+    pub min_p2_star: Duration,
+    pub max_p2_star: Duration,
+}
+
+impl Default for TimingLimits {
+    fn default() -> Self {
+        Self {
+            min_p2: Duration::from_millis(1),
+            max_p2: Duration::from_secs(5),
+            min_p2_star: Duration::from_millis(10),
+            max_p2_star: Duration::from_secs(60),
+        }
+    }
+}
+
+impl SessionTiming {
+    /// Clamps into `limits`; P2* is additionally raised to at least P2.
+    #[must_use]
+    pub fn clamped(self, limits: &TimingLimits) -> Self {
+        let p2 = self.p2.clamp(
+            limits.min_p2.min(limits.max_p2),
+            limits.max_p2.max(limits.min_p2),
+        );
+        let p2_star = self
+            .p2_star
+            .clamp(
+                limits.min_p2_star.min(limits.max_p2_star),
+                limits.max_p2_star.max(limits.min_p2_star),
+            )
+            .max(p2);
+        Self { p2, p2_star }
+    }
+}
+
 impl Completed {
+    /// Timing announced by a positive session-control response, if any.
+    #[must_use]
+    pub fn session_timing(&self) -> Option<SessionTiming> {
+        match &self.response {
+            Some(Response::SessionControl { p2, p2_star, .. }) => Some(SessionTiming {
+                p2: *p2,
+                p2_star: *p2_star,
+            }),
+            _ => None,
+        }
+    }
+
     /// True for a positive response or a suppressed positive response.
     #[must_use]
     pub fn is_positive(&self) -> bool {
@@ -228,6 +314,26 @@ impl Client {
     #[must_use]
     pub fn config(&self) -> &ClientConfig {
         &self.config
+    }
+
+    /// Opt-in: adopts the server-announced timing after clamping it to
+    /// `limits`. Never called implicitly. Only allowed while idle so a
+    /// running request keeps its deadlines. Returns the applied values.
+    pub fn apply_session_timing(
+        &mut self,
+        timing: SessionTiming,
+        limits: &TimingLimits,
+    ) -> Result<SessionTiming, UdsError> {
+        if !matches!(self.phase, Phase::Idle) {
+            return Err(UdsError::Busy);
+        }
+        let applied = timing.clamped(limits);
+        if applied.p2.is_zero() || applied.p2_star.is_zero() {
+            return Err(UdsError::InvalidConfig);
+        }
+        self.config.p2 = applied.p2;
+        self.config.p2_star = applied.p2_star;
+        Ok(applied)
     }
 
     /// Reports the phase without advancing time.

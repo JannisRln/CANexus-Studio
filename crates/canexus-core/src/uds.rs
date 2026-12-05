@@ -11,17 +11,24 @@
 pub mod client;
 pub mod codec;
 pub mod keepalive;
+pub mod security;
 pub mod server;
 
 pub use client::{
-    Authorization, Client, ClientConfig, Completed, Proposal, Status, Tick, UdsError,
+    Authorization, Client, ClientConfig, Completed, Proposal, SessionTiming, Status, Tick,
+    TimingLimits, UdsError,
 };
 pub use codec::{
     CodecError, DataRecord, DtcRecord, DtcReport, Nrc, ReadDtc, Request, ResetType, Response,
-    SessionType,
+    RoutineControlType, SecretBytes, SessionType,
 };
 pub use keepalive::{KeepAlive, KeepAliveAction};
-pub use server::{DidAccess, DidEntry, ServerConfig, VirtualServer};
+pub use security::{
+    ProviderError, SecurityAccess, SecurityError, SecurityProvider, SecurityStage, SecurityStep,
+};
+pub use server::{
+    DidAccess, DidEntry, KeyAlgorithm, RoutineConfig, SecurityConfig, ServerConfig, VirtualServer,
+};
 
 /// Default maximum UDS message size, matching the classic ISO-TP limit.
 pub const DEFAULT_MAX_PAYLOAD: usize = 4095;

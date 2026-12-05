@@ -14,6 +14,8 @@ pub mod sid {
     pub const READ_DTC: u8 = 0x19;
     pub const READ_DID: u8 = 0x22;
     pub const WRITE_DID: u8 = 0x2e;
+    pub const SECURITY_ACCESS: u8 = 0x27;
+    pub const ROUTINE_CONTROL: u8 = 0x31;
     pub const TESTER_PRESENT: u8 = 0x3e;
     /// Negative response marker.
     pub const NEGATIVE: u8 = 0x7f;
@@ -206,6 +208,83 @@ impl ResetType {
     }
 }
 
+/// RoutineControl sub-function (7-bit).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoutineControlType {
+    Start,
+    Stop,
+    RequestResults,
+    /// Other value; rejected by the encoder and the virtual server.
+    Other(u8),
+}
+
+impl RoutineControlType {
+    /// Decodes the low seven bits of a sub-function byte.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        match code & 0x7f {
+            1 => Self::Start,
+            2 => Self::Stop,
+            3 => Self::RequestResults,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the sub-function value.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Start => 1,
+            Self::Stop => 2,
+            Self::RequestResults => 3,
+            Self::Other(code) => code & 0x7f,
+        }
+    }
+}
+
+/// Seed or key bytes. Debug output never shows the content, so secrets do
+/// not reach logs by accident. Equality is not constant time.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    /// Wraps bytes.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Exposes the bytes; callers must not log them.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Number of bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// True when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Vec<u8>> for SecretBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretBytes(<{} bytes redacted>)", self.0.len())
+    }
+}
+
 /// Supported ReadDTCInformation sub-functions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadDtc {
@@ -252,6 +331,24 @@ pub enum Request {
         data: Vec<u8>,
     },
     ReadDtcInformation(ReadDtc),
+    /// SecurityAccess requestSeed. `level` is odd (0x01..=0x7D); `data` is the
+    /// optional securityAccessDataRecord.
+    SecurityAccessRequestSeed {
+        level: u8,
+        data: Vec<u8>,
+    },
+    /// SecurityAccess sendKey. `level` is the even sub-function (requestSeed
+    /// level + 1, 0x02..=0x7E); `key` must not be empty.
+    SecurityAccessSendKey {
+        level: u8,
+        key: SecretBytes,
+    },
+    /// RoutineControl with routine identifier and routineControlOptionRecord.
+    RoutineControl {
+        control: RoutineControlType,
+        routine_id: u16,
+        option: Vec<u8>,
+    },
     /// 24-bit group of DTC; 0xFFFFFF means all groups.
     ClearDiagnosticInformation {
         group: u32,
@@ -299,6 +396,10 @@ impl Request {
             Self::ReadDataByIdentifier { .. } => sid::READ_DID,
             Self::WriteDataByIdentifier { .. } => sid::WRITE_DID,
             Self::ReadDtcInformation(_) => sid::READ_DTC,
+            Self::SecurityAccessRequestSeed { .. } | Self::SecurityAccessSendKey { .. } => {
+                sid::SECURITY_ACCESS
+            }
+            Self::RoutineControl { .. } => sid::ROUTINE_CONTROL,
             Self::ClearDiagnosticInformation { .. } => sid::CLEAR_DTC,
             Self::Raw { sid, .. } => *sid,
         }
@@ -381,6 +482,35 @@ impl Request {
                     ReadDtc::SupportedDtcs => {}
                 }
             }
+            Self::SecurityAccessRequestSeed { level, data } => {
+                if level.is_multiple_of(2) || *level > 0x7d {
+                    return Err(CodecError::InvalidField);
+                }
+                check_len(2usize.saturating_add(data.len()), max_len)?;
+                out.push(*level);
+                out.extend_from_slice(data);
+            }
+            Self::SecurityAccessSendKey { level, key } => {
+                if !level.is_multiple_of(2) || *level == 0 || *level > 0x7e || key.is_empty() {
+                    return Err(CodecError::InvalidField);
+                }
+                check_len(2usize.saturating_add(key.len()), max_len)?;
+                out.push(*level);
+                out.extend_from_slice(key.expose());
+            }
+            Self::RoutineControl {
+                control,
+                routine_id,
+                option,
+            } => {
+                if matches!(control, RoutineControlType::Other(_)) {
+                    return Err(CodecError::InvalidField);
+                }
+                check_len(4usize.saturating_add(option.len()), max_len)?;
+                out.push(control.code());
+                out.extend_from_slice(&routine_id.to_be_bytes());
+                out.extend_from_slice(option);
+            }
             Self::ClearDiagnosticInformation { group } => {
                 if *group > 0x00ff_ffff {
                     return Err(CodecError::InvalidGroup);
@@ -462,6 +592,21 @@ pub enum Response {
         did: u16,
     },
     ReadDtcInformation(DtcReport),
+    /// Positive response to requestSeed; an all-zero seed means that the
+    /// level is already unlocked.
+    SecurityAccessSeed {
+        level: u8,
+        seed: SecretBytes,
+    },
+    SecurityAccessKeyAccepted {
+        level: u8,
+    },
+    RoutineControl {
+        control: RoutineControlType,
+        routine_id: u16,
+        /// routineStatusRecord (may be empty).
+        status: Vec<u8>,
+    },
     ClearDiagnosticInformation,
     /// Positive response to a raw request: bytes after the response SID.
     Raw {
@@ -569,6 +714,41 @@ pub fn decode_response(
             _ => Err(CodecError::BadLength),
         },
         Request::ReadDtcInformation(read) => decode_dtc(*read, rest),
+        Request::SecurityAccessRequestSeed { level, .. } => {
+            let (&sub, seed) = rest.split_first().ok_or(CodecError::BadLength)?;
+            if sub != *level {
+                return Err(CodecError::EchoMismatch);
+            }
+            if seed.is_empty() {
+                return Err(CodecError::BadLength);
+            }
+            Ok(Response::SecurityAccessSeed {
+                level: sub,
+                seed: SecretBytes::new(seed.to_vec()),
+            })
+        }
+        Request::SecurityAccessSendKey { level, .. } => match rest {
+            [sub] if sub == level => Ok(Response::SecurityAccessKeyAccepted { level: *sub }),
+            [_] => Err(CodecError::EchoMismatch),
+            _ => Err(CodecError::BadLength),
+        },
+        Request::RoutineControl {
+            control,
+            routine_id,
+            ..
+        } => {
+            let [sub, hi, lo, status @ ..] = rest else {
+                return Err(CodecError::BadLength);
+            };
+            if *sub != control.code() || u16::from_be_bytes([*hi, *lo]) != *routine_id {
+                return Err(CodecError::EchoMismatch);
+            }
+            Ok(Response::RoutineControl {
+                control: *control,
+                routine_id: *routine_id,
+                status: status.to_vec(),
+            })
+        }
         Request::ClearDiagnosticInformation { .. } => {
             if rest.is_empty() {
                 Ok(Response::ClearDiagnosticInformation)
