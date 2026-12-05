@@ -17,6 +17,9 @@ pub mod time;
 pub mod trace_history;
 pub mod virtual_can;
 
+/// Transport-independent UDS diagnostic services.
+pub mod uds;
+
 pub mod recording;
 
 /// Identifies a logical data source within a running application.
