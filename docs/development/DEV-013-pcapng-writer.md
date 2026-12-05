@@ -3,7 +3,8 @@
 Status: independent format evaluation and implementation on
 `feat/DEV-013-pcapng-writer`. The existing recorder from #106 remains unchanged
 apart from a module registration. No GUI, session, ingest, Cargo, shared
-status, decision-log or CI edits. DEV-013 and DEV-030 remain open.
+status or decision-log edits. A separate path-filtered recording-format workflow
+runs TShark on Linux; the existing workspace and desktop workflows are unchanged. DEV-013 and DEV-030 remain open.
 
 ## Format scope and decision
 
@@ -71,7 +72,9 @@ Windows/Linux CI is required. The byte-level test reader is separate test
 code, not an independent third-party application. No tests reported passed
 until executed. No 8 GiB or independent reader result is claimed.
 
-Run the independent reader test with a recent TShark on PATH:
+The isolated recording-format workflow installs TShark from the Ubuntu runner's
+package repository and records its version. The same test can be run manually
+with TShark on PATH:
 
 ```sh
 cargo test --locked -p canexus-core --test pcapng_recording third_party_reader -- --ignored --nocapture
