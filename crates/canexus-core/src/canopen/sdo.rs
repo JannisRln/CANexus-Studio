@@ -723,3 +723,5 @@ impl Monitor {
 
 /// Confirmed-transmission SDO client planning.
 pub mod client;
+/// Bounded virtual SDO and NMT node.
+pub mod virtual_node;
