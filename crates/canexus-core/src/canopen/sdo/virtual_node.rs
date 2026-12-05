@@ -124,8 +124,18 @@ impl Stored {
 
 #[derive(Clone, Copy)]
 enum Transfer {
-    Upload { entry: usize, offset: usize, toggle: bool, last: Duration },
-    Download { entry: usize, expected: Option<usize>, toggle: bool, last: Duration },
+    Upload {
+        entry: usize,
+        offset: usize,
+        toggle: bool,
+        last: Duration,
+    },
+    Download {
+        entry: usize,
+        expected: Option<usize>,
+        toggle: bool,
+        last: Duration,
+    },
 }
 
 impl Transfer {
@@ -149,13 +159,14 @@ fn addressed(command: u8, object: Object) -> [u8; 8] {
 
 fn frame(id: u16, data: &[u8]) -> Result<CanFrame, Error> {
     let id = CanId::standard(id).ok_or(Error::Encode)?;
-    CanFrame::new(id, CanFrameFlags::CLASSIC, data.len() as u8, data)
-        .map_err(|_| Error::Encode)
+    CanFrame::new(id, CanFrameFlags::CLASSIC, data.len() as u8, data).map_err(|_| Error::Encode)
 }
 
 fn allocate(bytes: &[u8], capacity: usize) -> Result<Vec<u8>, Error> {
     let mut value = Vec::new();
-    value.try_reserve_exact(capacity).map_err(|_| Error::AllocationFailed)?;
+    value
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::AllocationFailed)?;
     value.extend_from_slice(bytes);
     Ok(value)
 }
@@ -206,13 +217,16 @@ impl Node {
             if fixture.initial.len() > capacity || capacity > config.max_transfer {
                 return Err(Error::InvalidLength(fixture.object));
             }
-            total = total.checked_add(capacity)
+            total = total
+                .checked_add(capacity)
                 .and_then(|total| total.checked_add(fixture.initial.len()))
                 .filter(|&total| total <= config.max_bytes)
                 .ok_or(Error::CapacityExceeded)?;
         }
         let mut entries = Vec::new();
-        entries.try_reserve_exact(fixtures.len()).map_err(|_| Error::AllocationFailed)?;
+        entries
+            .try_reserve_exact(fixtures.len())
+            .map_err(|_| Error::AllocationFailed)?;
         for fixture in fixtures {
             let capacity = match fixture.length {
                 Length::Fixed => fixture.initial.len(),
@@ -262,20 +276,32 @@ impl Node {
     /// Fixture inspection, not an SDO read permission grant.
     #[must_use]
     pub fn value(&self, object: Object) -> Option<&[u8]> {
-        self.find(object).ok().map(|index| self.entries[index].value.as_slice())
+        self.find(object)
+            .ok()
+            .map(|index| self.entries[index].value.as_slice())
     }
 
     fn find(&self, object: Object) -> Result<usize, u32> {
-        match self.entries.binary_search_by_key(
-            &(object.index, object.subindex),
-            |entry| (entry.object.index, entry.object.subindex),
-        ) {
+        match self
+            .entries
+            .binary_search_by_key(&(object.index, object.subindex), |entry| {
+                (entry.object.index, entry.object.subindex)
+            }) {
             Ok(index) => Ok(index),
             Err(index) => {
-                let exists = self.entries.get(index).is_some_and(|entry| entry.object.index == object.index)
-                    || index.checked_sub(1).and_then(|i| self.entries.get(i))
+                let exists = self
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| entry.object.index == object.index)
+                    || index
+                        .checked_sub(1)
+                        .and_then(|i| self.entries.get(i))
                         .is_some_and(|entry| entry.object.index == object.index);
-                Err(if exists { UNKNOWN_SUBINDEX } else { UNKNOWN_OBJECT })
+                Err(if exists {
+                    UNKNOWN_SUBINDEX
+                } else {
+                    UNKNOWN_OBJECT
+                })
             }
         }
     }
@@ -291,9 +317,10 @@ impl Node {
             return Err(Error::TimeRegression);
         }
         self.latest = now;
-        if let Some(transfer) = self.transfer.filter(|transfer| {
-            now - transfer.last() >= self.config.sdo_timeout
-        }) {
+        if let Some(transfer) = self
+            .transfer
+            .filter(|transfer| now - transfer.last() >= self.config.sdo_timeout)
+        {
             self.expired = Some(self.entries[transfer.entry()].object);
             self.transfer = None;
             self.staging.clear();
@@ -424,7 +451,9 @@ impl Node {
             Mode::Expedited { bytes, size } => {
                 let len = match size {
                     Some(size) => usize::from(size),
-                    None if entry.length == Length::Fixed && (1..=4).contains(&entry.capacity) => entry.capacity,
+                    None if entry.length == Length::Fixed && (1..=4).contains(&entry.capacity) => {
+                        entry.capacity
+                    }
                     None => return self.abort(object, SIZE),
                 };
                 if let Some(code) = entry.size_error(len) {
@@ -453,11 +482,7 @@ impl Node {
         self.reply(&addressed(0x60, object))
     }
 
-    fn process(
-        &mut self,
-        message: Message,
-        now: Duration,
-    ) -> Result<Option<CanFrame>, Error> {
+    fn process(&mut self, message: Message, now: Duration) -> Result<Option<CanFrame>, Error> {
         let addressed_object = match message {
             Message::UploadRequest(object)
             | Message::DownloadRequest(object, _)
@@ -465,7 +490,9 @@ impl Node {
             _ => None,
         };
         if let Message::Abort(object, _) = message {
-            if self.transfer.is_some_and(|transfer| self.entries[transfer.entry()].object == object)
+            if self
+                .transfer
+                .is_some_and(|transfer| self.entries[transfer.entry()].object == object)
                 || self.expired == Some(object)
             {
                 self.clear_transfer();
@@ -481,13 +508,24 @@ impl Node {
             return match message {
                 Message::UploadRequest(object) => self.upload_init(object, now),
                 Message::DownloadRequest(object, mode) => self.download_init(object, mode, now),
-                _ => self.abort(Object { index: 0, subindex: 0 }, COMMAND),
+                _ => self.abort(
+                    Object {
+                        index: 0,
+                        subindex: 0,
+                    },
+                    COMMAND,
+                ),
             };
         };
         let object = self.entries[transfer.entry()].object;
         match (transfer, message) {
             (
-                Transfer::Upload { entry, offset, toggle, .. },
+                Transfer::Upload {
+                    entry,
+                    offset,
+                    toggle,
+                    ..
+                },
                 Message::UploadSegmentRequest(actual),
             ) => {
                 if actual != toggle {
@@ -497,9 +535,7 @@ impl Node {
                 let count = remaining.len().min(7);
                 let last = remaining.len() <= 7;
                 let mut bytes = [0; 8];
-                bytes[0] = (u8::from(toggle) << 4)
-                    | (((7 - count) as u8) << 1)
-                    | u8::from(last);
+                bytes[0] = (u8::from(toggle) << 4) | (((7 - count) as u8) << 1) | u8::from(last);
                 bytes[1..1 + count].copy_from_slice(&remaining[..count]);
                 self.transfer = if last {
                     None
@@ -514,8 +550,18 @@ impl Node {
                 self.reply(&bytes)
             }
             (
-                Transfer::Download { entry, expected, toggle, .. },
-                Message::Segment { toggle: actual, last, bytes, size },
+                Transfer::Download {
+                    entry,
+                    expected,
+                    toggle,
+                    ..
+                },
+                Message::Segment {
+                    toggle: actual,
+                    last,
+                    bytes,
+                    size,
+                },
             ) => {
                 if actual != toggle {
                     return self.abort(object, TOGGLE);
@@ -595,8 +641,13 @@ impl Node {
             Ok(Some(frame)) => self.process(frame.message, now),
             Ok(None) => Ok(None),
             Err(_) => {
-                let object = self.transfer.map(|transfer| self.entries[transfer.entry()].object)
-                    .unwrap_or(Object { index: 0, subindex: 0 });
+                let object = self
+                    .transfer
+                    .map(|transfer| self.entries[transfer.entry()].object)
+                    .unwrap_or(Object {
+                        index: 0,
+                        subindex: 0,
+                    });
                 self.abort(object, COMMAND)
             }
         }

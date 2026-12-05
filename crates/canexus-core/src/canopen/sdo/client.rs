@@ -54,7 +54,10 @@ pub struct Authorization {
 impl Authorization {
     fn allows(self, endpoint: Endpoint, direction: Direction) -> bool {
         self.endpoint == endpoint
-            && matches!(self.state, Some(Heartbeat::Operational | Heartbeat::PreOperational))
+            && matches!(
+                self.state,
+                Some(Heartbeat::Operational | Heartbeat::PreOperational)
+            )
             && match direction {
                 Direction::Upload => self.permission != Permission::Denied,
                 Direction::Download => self.permission == Permission::ReadWrite,
@@ -224,9 +227,17 @@ enum Step {
 #[derive(Clone, Copy)]
 enum Await {
     UploadInit,
-    DownloadInit { expedited: bool },
-    UploadSegment { toggle: bool },
-    DownloadSegment { toggle: bool, count: usize, last: bool },
+    DownloadInit {
+        expedited: bool,
+    },
+    UploadSegment {
+        toggle: bool,
+    },
+    DownloadSegment {
+        toggle: bool,
+        count: usize,
+        last: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -414,11 +425,16 @@ impl<'a> Transfer<'a> {
                 let count = remaining.len().min(7);
                 let last = remaining.len() <= 7;
                 let mut data = [0; 8];
-                data[0] = (u8::from(toggle) << 4)
-                    | (((7 - count) as u8) << 1)
-                    | u8::from(last);
+                data[0] = (u8::from(toggle) << 4) | (((7 - count) as u8) << 1) | u8::from(last);
                 data[1..1 + count].copy_from_slice(&remaining[..count]);
-                Ok((data, Await::DownloadSegment { toggle, count, last }))
+                Ok((
+                    data,
+                    Await::DownloadSegment {
+                        toggle,
+                        count,
+                        last,
+                    },
+                ))
             }
             _ => Err(Error::UnexpectedMessage),
         }
@@ -441,7 +457,10 @@ impl<'a> Transfer<'a> {
                 };
                 self.phase = Phase::Confirm { next, since: now };
                 Ok(Poll::Frame(Proposal {
-                    token: Token { endpoint: self.config.endpoint, index: self.ordinal },
+                    token: Token {
+                        endpoint: self.config.endpoint,
+                        index: self.ordinal,
+                    },
                     frame,
                 }))
             }
@@ -531,7 +550,10 @@ impl<'a> Transfer<'a> {
                     }
                     Mode::Segmented(size) => {
                         self.indicated = size.map(|size| size as usize);
-                        if self.indicated.is_some_and(|size| size > self.config.max_payload) {
+                        if self
+                            .indicated
+                            .is_some_and(|size| size > self.config.max_payload)
+                        {
                             return Err(Error::CapacityExceeded);
                         }
                         Step::UploadSegment(false)
@@ -551,7 +573,12 @@ impl<'a> Transfer<'a> {
             }
             (
                 Await::UploadSegment { toggle },
-                Message::Segment { toggle: actual, last, bytes, size },
+                Message::Segment {
+                    toggle: actual,
+                    last,
+                    bytes,
+                    size,
+                },
             ) => {
                 if actual != toggle {
                     return Err(Error::ToggleMismatch);
@@ -560,9 +587,9 @@ impl<'a> Transfer<'a> {
                     return Err(Error::SizeMismatch);
                 }
                 self.append(&bytes[..usize::from(size)])?;
-                if self.indicated.is_some_and(|size| self.upload.len() > size
-                    || (last && self.upload.len() != size))
-                {
+                if self.indicated.is_some_and(|size| {
+                    self.upload.len() > size || (last && self.upload.len() != size)
+                }) {
                     return Err(Error::SizeMismatch);
                 }
                 self.acknowledged = self.upload.len();
@@ -572,7 +599,11 @@ impl<'a> Transfer<'a> {
                 Step::UploadSegment(!toggle)
             }
             (
-                Await::DownloadSegment { toggle, count, last },
+                Await::DownloadSegment {
+                    toggle,
+                    count,
+                    last,
+                },
                 Message::DownloadSegmentResponse(actual),
             ) => {
                 if actual != toggle {
@@ -627,7 +658,10 @@ impl<'a> Transfer<'a> {
         if super::endpoint(&observation.value) != Some((endpoint.node, Side::Server)) {
             return Ok(Update::Ignored);
         }
-        if self.last_response_sequence.is_some_and(|seq| observation.id.sequence <= seq) {
+        if self
+            .last_response_sequence
+            .is_some_and(|seq| observation.id.sequence <= seq)
+        {
             return Err(Error::StaleResponse);
         }
         self.last_response_sequence = Some(observation.id.sequence);

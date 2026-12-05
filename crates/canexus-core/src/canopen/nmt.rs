@@ -74,8 +74,8 @@ pub fn plan(
         NmtTarget::Node(node) => node.get(),
     };
     let id = CanId::standard(0).ok_or(Error::Encode)?;
-    let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[raw, node])
-        .map_err(|_| Error::Encode)?;
+    let frame =
+        CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[raw, node]).map_err(|_| Error::Encode)?;
     Ok(Proposal {
         source,
         channel,
