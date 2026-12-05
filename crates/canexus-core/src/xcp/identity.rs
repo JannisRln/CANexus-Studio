@@ -318,7 +318,9 @@ impl BuildIdContract {
         }
         if ecu
             .bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(expected)
             .all(|(pair, expected)| (hex(pair[0]) << 4 | hex(pair[1])) == *expected)
         {
