@@ -15,7 +15,10 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
     recording::{
-        pcapng::{PcapNgClock, PcapNgInterface, PcapNgWriter},
+        pcapng::{
+            rolling::{CanRecordingFilter, RolloverPolicy, RollingConfig, RollingRecorder},
+            PcapNgClock, PcapNgInterface, PcapNgWriter,
+        },
         Recorder, RecordingFailure, RecordingPhase, RecordingWriter,
     },
     session::{CaptureSession, FlushClock, SessionConfig},
@@ -501,4 +504,304 @@ fn third_party_reader_opens_capture_with_expected_timestamps_and_interfaces() {
         assert!(fields[3].contains("can"));
         assert!(!fields[3].contains("malformed"));
     }
+}
+
+fn rolling_config(directory: PathBuf) -> RollingConfig {
+    RollingConfig {
+        directory,
+        interfaces: interfaces().to_vec(),
+        filter: CanRecordingFilter::default(),
+        rollover: RolloverPolicy::default(),
+        buffer_budget: BatchBudget::new(64 * 1024 + 512),
+        queue_batches: 2,
+        max_events_per_batch: 4,
+    }
+}
+
+fn segment_path(directory: &std::path::Path, index: u64) -> PathBuf {
+    directory.join(format!("segment-{index:020}.pcapng"))
+}
+
+fn pending_path(directory: &std::path::Path, index: u64) -> PathBuf {
+    directory.join(format!("segment-{index:020}.pcapng.partial"))
+}
+
+fn reference_capture() -> Vec<u8> {
+    let sink = Sink::default();
+    let mut writer = PcapNgWriter::new(sink.clone(), &interfaces()).unwrap();
+    writer.write_batch(&batch(&observations())).unwrap();
+    writer.finalize().unwrap();
+    let bytes = sink.0.lock().unwrap().bytes.clone();
+    bytes
+}
+
+fn size_limit(reference: &[u8]) -> u64 {
+    let blocks = blocks(reference);
+    let headers: usize = blocks[..3].iter().map(|(_, body)| body.len() + 12).sum();
+    let largest = blocks[3..].iter().map(|(_, body)| body.len() + 12).max().unwrap();
+    (headers + largest) as u64
+}
+
+fn wait_processed(recorder: &RollingRecorder, expected: u64) {
+    let started = Instant::now();
+    loop {
+        let status = recorder.status();
+        if status.written_events >= expected {
+            return;
+        }
+        assert_eq!(status.phase, RecordingPhase::Recording);
+        assert!(started.elapsed() < WAIT);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn rollover_size_preserves_exact_packet_order_and_budgeted_buffer_lifetime() {
+    let temp = TempDir::new();
+    let reference = reference_capture();
+    let limit = size_limit(&reference);
+    let mut config = rolling_config(temp.0.join("rolling"));
+    config.rollover.max_bytes = Some(limit);
+    let budget = config.buffer_budget.clone();
+    let mut recorder = RollingRecorder::start(config).unwrap();
+    let directory = recorder.directory().to_path_buf();
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+    let data = batch(&observations());
+    recorder.try_submit(data.clone()).unwrap();
+    wait_processed(&recorder, 4);
+    assert_eq!(data.len(), 4);
+    assert_eq!(budget.live_bytes(), 64 * 1024 + 512);
+    assert!(recorder.segment_status().sealed_segments > 0);
+    assert!(!directory.join("recording.complete").exists());
+    assert!(recorder.publish_completion().is_err());
+
+    let done = recorder.finish(WAIT);
+    assert_eq!(done.phase, RecordingPhase::Complete);
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), 64 * 1024 + 512);
+    let stats = recorder.segment_status();
+    assert_eq!(stats.encoded_events, 4);
+    assert_eq!(stats.sealed_events, 4);
+    assert_eq!(stats.filtered_events, 0);
+    assert_eq!(stats.active_bytes, 0);
+
+    let expected = blocks(&reference);
+    let mut actual = Vec::new();
+    let mut bytes_total = 0;
+    for index in 1..=stats.sealed_segments {
+        let bytes = fs::read(segment_path(&directory, index)).unwrap();
+        assert!(bytes.len() as u64 <= limit);
+        bytes_total += bytes.len() as u64;
+        let items = blocks(&bytes);
+        assert_eq!(&items[..3], &expected[..3]);
+        assert!(!items[3..].is_empty());
+        actual.extend(items[3..].iter().map(|(_, packet)| packet.to_vec()));
+        assert!(!pending_path(&directory, index).exists());
+    }
+    assert_eq!(actual, expected[3..].iter().map(|(_, packet)| packet.to_vec()).collect::<Vec<_>>());
+    assert_eq!(bytes_total, stats.sealed_bytes);
+    assert!(!directory.join("recording.complete").exists());
+    recorder.publish_completion().unwrap();
+    recorder.publish_completion().unwrap();
+    assert_eq!(
+        fs::read_to_string(directory.join("recording.complete")).unwrap(),
+        format!("canexus-recording-v1\nsegments={}\nrecorded=4\nfiltered=0\nbytes={}\n", stats.sealed_segments, stats.sealed_bytes)
+    );
+}
+
+#[test]
+fn rollover_recording_filter_is_independent_and_preserves_original_sequence() {
+    let temp = TempDir::new();
+    let mut config = rolling_config(temp.0.join("filter"));
+    config.filter = CanRecordingFilter {
+        source: Some(SOURCE),
+        channel: Some(ChannelId::new(1)),
+        format: Some(canexus_core::can::CanFormat::Fd),
+        id: CanId::extended(0x1abcde),
+        direction: Some(EventDirection::Rx),
+    };
+    let mut recorder = RollingRecorder::start(config).unwrap();
+    let original = observations();
+    let trace = batch(&original);
+    recorder.try_submit(trace.clone()).unwrap();
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(trace.events(), original.as_slice());
+    let stats = recorder.segment_status();
+    assert_eq!(stats.sealed_events, 1);
+    assert_eq!(stats.filtered_events, 3);
+    let bytes = fs::read(segment_path(recorder.directory(), 1)).unwrap();
+    let actual = blocks(&bytes);
+    let reference = reference_capture();
+    assert_eq!(actual.len(), 4);
+    assert_eq!(actual[3], blocks(&reference)[4]);
+    recorder.publish_completion().unwrap();
+
+    let mut event = original[0];
+    let filter = CanRecordingFilter {
+        id: CanId::standard(0x123),
+        ..CanRecordingFilter::default()
+    };
+    assert!(filter.matches(&event));
+    event.value = CanFrame::new(
+        CanId::extended(0x123).unwrap(),
+        CanFrameFlags::CLASSIC,
+        2,
+        &[0x12, 0x34],
+    ).unwrap();
+    assert!(!filter.matches(&event));
+}
+
+#[test]
+fn rollover_time_waits_for_next_selected_event_without_empty_segments() {
+    let temp = TempDir::new();
+    let mut config = rolling_config(temp.0.join("time"));
+    config.rollover.max_duration = Some(Duration::from_millis(10));
+    config.filter.direction = Some(EventDirection::Rx);
+    let mut recorder = RollingRecorder::start(config).unwrap();
+    let events = observations();
+    recorder.try_submit(batch(&events[..1])).unwrap();
+    wait_processed(&recorder, 1);
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(recorder.segment_status().sealed_segments, 0);
+    recorder.try_submit(batch(&events[2..3])).unwrap(); // TX is filtered.
+    wait_processed(&recorder, 2);
+    assert_eq!(recorder.segment_status().sealed_segments, 0);
+    recorder.try_submit(batch(&events[3..])).unwrap();
+    wait_processed(&recorder, 3);
+    assert_eq!(recorder.segment_status().sealed_segments, 1);
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(recorder.segment_status().sealed_segments, 2);
+    assert_eq!(recorder.segment_status().sealed_events, 2);
+    recorder.publish_completion().unwrap();
+}
+
+#[test]
+fn rollover_loss_preserves_sealed_prefix_but_never_publishes_run_complete() {
+    let temp = TempDir::new();
+    let mut config = rolling_config(temp.0.join("loss"));
+    config.rollover.max_bytes = Some(size_limit(&reference_capture()));
+    let mut recorder = RollingRecorder::start(config).unwrap();
+    recorder.try_submit(batch(&observations())).unwrap();
+    wait_processed(&recorder, 4);
+    let directory = recorder.directory().to_path_buf();
+    let prefix = fs::read(segment_path(&directory, 1)).unwrap();
+    assert!(recorder.report_upstream_loss(1));
+    let status = recorder.finish(WAIT);
+    assert_eq!(status.phase, RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss));
+    assert!(recorder.publish_completion().is_err());
+    assert!(!directory.join("recording.complete").exists());
+    assert_eq!(fs::read(segment_path(&directory, 1)).unwrap(), prefix);
+    assert!(pending_path(&directory, recorder.segment_status().sealed_segments + 1).exists());
+}
+
+#[test]
+fn rollover_failure_does_not_replace_existing_segment_or_complete_marker() {
+    let temp = TempDir::new();
+    let mut recorder = RollingRecorder::start(rolling_config(temp.0.join("collision"))).unwrap();
+    let directory = recorder.directory().to_path_buf();
+    let final_path = segment_path(&directory, 1);
+    fs::write(&final_path, b"preserve").unwrap();
+    recorder.try_submit(batch(&observations())).unwrap();
+    let done = recorder.finish(WAIT);
+    assert_eq!(done.phase, RecordingPhase::Incomplete(RecordingFailure::Finalize(io::ErrorKind::AlreadyExists)));
+    assert_eq!(fs::read(final_path).unwrap(), b"preserve");
+    assert!(pending_path(&directory, 1).exists());
+    assert!(recorder.publish_completion().is_err());
+    assert!(!directory.join("recording.complete").exists());
+
+    let mut empty = RollingRecorder::start(rolling_config(temp.0.join("marker"))).unwrap();
+    let marker = empty.directory().join("recording.complete");
+    fs::write(&marker, b"external").unwrap();
+    assert_eq!(empty.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(empty.publish_completion().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(marker).unwrap(), b"external");
+}
+
+#[test]
+fn rollover_rejects_too_small_size_or_exhausted_buffer_budget() {
+    let temp = TempDir::new();
+    for exhausted in [true, false] {
+        let mut config = rolling_config(temp.0.join(format!("failed-{exhausted}")));
+        if exhausted {
+            config.buffer_budget = BatchBudget::new(64 * 1024);
+        } else {
+            config.rollover.max_bytes = Some(1);
+        }
+        let budget = config.buffer_budget.clone();
+        let mut recorder = RollingRecorder::start(config).unwrap();
+        recorder.try_submit(batch(&observations())).unwrap();
+        let done = recorder.finish(WAIT);
+        assert!(matches!(done.phase, RecordingPhase::Incomplete(RecordingFailure::Write(_))));
+        assert_eq!(recorder.segment_status().sealed_segments, 0);
+        assert_eq!(budget.live_bytes(), 0);
+        assert!(recorder.publish_completion().is_err());
+        assert!(!recorder.directory().join("recording.complete").exists());
+        if exhausted {
+            assert_eq!(fs::read_dir(recorder.directory()).unwrap().count(), 0);
+        }
+    }
+
+    let path = temp.0.join("denied.pcapng");
+    let budget = BatchBudget::new(64 * 1024);
+    assert!(PcapNgWriter::create_new_budgeted(&path, &interfaces(), &budget).is_err());
+    assert!(!path.exists());
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn rollover_empty_or_all_filtered_run_is_explicit_and_never_opens_segment() {
+    let temp = TempDir::new();
+    let mut invalid = rolling_config(temp.0.join("invalid"));
+    invalid.rollover.max_duration = Some(Duration::ZERO);
+    let invalid_path = invalid.directory.clone();
+    assert!(RollingRecorder::start(invalid).is_err());
+    assert!(!invalid_path.exists());
+
+    for submit in [true, false] {
+        let mut config = rolling_config(temp.0.join(format!("empty-{submit}")));
+        config.filter.channel = Some(ChannelId::new(99));
+        let path = config.directory.clone();
+        let mut recorder = RollingRecorder::start(config).unwrap();
+        assert!(RollingRecorder::start(rolling_config(path)).is_err());
+        if submit {
+            recorder.try_submit(batch(&observations())).unwrap();
+        }
+        assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+        assert_eq!(recorder.segment_status().sealed_segments, 0);
+        assert_eq!(recorder.segment_status().filtered_events, if submit { 4 } else { 0 });
+        assert_eq!(fs::read_dir(recorder.directory()).unwrap().count(), 0);
+        recorder.publish_completion().unwrap();
+        assert_eq!(fs::read_dir(recorder.directory()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+#[ignore = "requires a recent Wireshark TShark executable on PATH"]
+fn third_party_reader_opens_each_rolled_segment_in_order() {
+    let temp = TempDir::new();
+    let mut config = rolling_config(temp.0.join("external-rolling"));
+    config.rollover.max_bytes = Some(size_limit(&reference_capture()));
+    let mut recorder = RollingRecorder::start(config).unwrap();
+    recorder.try_submit(batch(&observations())).unwrap();
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+
+    let mut times = Vec::new();
+    for index in 1..=recorder.segment_status().sealed_segments {
+        let output = std::process::Command::new("tshark")
+            .arg("-r")
+            .arg(segment_path(recorder.directory(), index))
+            .args(["-T", "fields", "-e", "frame.time_epoch"])
+            .output()
+            .expect("install TShark");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        times.extend(String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned));
+    }
+    assert_eq!(times, [
+        "1700000000.000000000",
+        "1700000000.000000625",
+        "1700000000.000000625",
+        "1700000000.000001562",
+    ]);
 }
