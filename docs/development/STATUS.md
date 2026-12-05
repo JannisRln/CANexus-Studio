@@ -2,9 +2,9 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`70293b8`](https://github.com/JannisRln/CANexus-Studio/commit/70293b8e48e0a2331818e268c64579dc12a78cda). See [capture burst reserve](#capture-burst-reserve).
+**Integrated `main` checkpoint:** [`4f4cc85`](https://github.com/JannisRln/CANexus-Studio/commit/4f4cc851b359709cda21d729149b1827c3f35e1f). See [capture burst reserve](#capture-burst-reserve).
 
-**Verified baselines:** [`70293b8`](https://github.com/JannisRln/CANexus-Studio/commit/70293b8e48e0a2331818e268c64579dc12a78cda) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951954) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951956) CI on Windows and Linux.
+**Verified baselines:** [`4f4cc85`](https://github.com/JannisRln/CANexus-Studio/commit/4f4cc851b359709cda21d729149b1827c3f35e1f) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493464825) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493464863) CI on Windows and Linux.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-05
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
@@ -19,6 +19,17 @@ batches by default in the benchmark. Shared capture memory is admitted above
 its soft target up to a separate ceiling. Deterministic stall tests verify
 loss accounting and reclaiming the reserve. REQ-ARCH-006/007/009/035 remain
 partial. See the [benchmark and queue evidence](DEV-009-ingest-benchmark.md#capture-burst-reserve).
+Its integrated tree passed the exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951954)
+and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951956)
+workflows on Windows and Linux.
+
+[#120](https://github.com/JannisRln/CANexus-Studio/pull/120) displays receiver
+queue peak/capacity and shared batch allocation peak/target/ceiling in the
+desktop preview. Pressure stays visible after stop and continues updating
+while the Trace rows are frozen. The worker test checks diagnostic bounds.
+The native X11 and Wayland AT-SPI checks verify live peak and its preservation
+through stop. This is partial evidence for REQ-TRACE-024/050 and REQ-ARCH-007/009.
+
 
 ## Ordered branch integration
 
