@@ -198,7 +198,7 @@ fn dtc_services() {
     );
     assert_eq!(
         one(&mut s, &[0x19]),
-        nrc(0x19, Nrc::SubFunctionNotSupported)
+        nrc(0x19, Nrc::IncorrectMessageLengthOrInvalidFormat)
     );
     assert_eq!(one(&mut s, &[0x14, 0x12, 0x34, 0x56]), [0x54]);
     assert_eq!(s.dtcs().len(), 1);
@@ -219,4 +219,69 @@ fn unknown_service_and_empty_input() {
     let mut s = server();
     assert_eq!(one(&mut s, &[0x85, 1]), nrc(0x85, Nrc::ServiceNotSupported));
     assert!(s.handle(&[]).is_empty());
+}
+
+#[test]
+fn sub_function_checked_before_length() {
+    let mut s = server();
+    assert_eq!(
+        one(&mut s, &[0x10, 0x09, 0x00]),
+        nrc(0x10, Nrc::SubFunctionNotSupported)
+    );
+    assert_eq!(
+        one(&mut s, &[0x11, 0x09, 0x00]),
+        nrc(0x11, Nrc::SubFunctionNotSupported)
+    );
+    assert_eq!(
+        one(&mut s, &[0x3e, 0x05, 0x00]),
+        nrc(0x3e, Nrc::SubFunctionNotSupported)
+    );
+    assert_eq!(
+        one(&mut s, &[0x10, 0x01, 0x00]),
+        nrc(0x10, Nrc::IncorrectMessageLengthOrInvalidFormat)
+    );
+}
+
+#[test]
+fn suppressed_request_still_gets_nrc_and_pending_forces_final() {
+    let mut s = VirtualServer::new(ServerConfig {
+        pending: vec![(0x3e, 2), (0x85, 3)],
+        ..ServerConfig::default()
+    });
+    // Suppressed but failing: NRC is sent.
+    assert_eq!(
+        one(&mut s, &[0x3e, 0x85]),
+        nrc(0x3e, Nrc::SubFunctionNotSupported)
+    );
+    // Pending chain then mandatory positive response despite suppress bit.
+    assert_eq!(
+        s.handle(&[0x3e, 0x80]),
+        vec![
+            nrc(0x3e, Nrc::ResponsePending),
+            nrc(0x3e, Nrc::ResponsePending),
+            vec![0x7e, 0]
+        ]
+    );
+    // Unsupported service is rejected directly, without a pending chain.
+    assert_eq!(one(&mut s, &[0x85, 1]), nrc(0x85, Nrc::ServiceNotSupported));
+    // Invalid format is not delayed either.
+    assert_eq!(
+        one(&mut s, &[0x3e]),
+        nrc(0x3e, Nrc::IncorrectMessageLengthOrInvalidFormat)
+    );
+}
+
+#[test]
+fn dtc_status_mask_is_limited_by_availability_mask() {
+    let mut s = VirtualServer::new(ServerConfig {
+        dtcs: vec![DtcRecord {
+            code: 0x000001,
+            status: 0x88,
+        }],
+        status_availability_mask: 0x08,
+        ..ServerConfig::default()
+    });
+    assert_eq!(one(&mut s, &[0x19, 1, 0x80]), [0x59, 1, 0x08, 1, 0, 0]);
+    assert_eq!(one(&mut s, &[0x19, 2, 0x80]), [0x59, 2, 0x08]);
+    assert_eq!(one(&mut s, &[0x19, 1, 0x88]), [0x59, 1, 0x08, 1, 0, 1]);
 }

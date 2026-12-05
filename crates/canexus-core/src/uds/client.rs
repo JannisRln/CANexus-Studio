@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use super::codec::{decode_response, CodecError, Nrc, Request, Response};
+use super::codec::{decode_response, CodecError, Nrc, Request, Response, SessionType};
 use super::DEFAULT_MAX_PAYLOAD;
 
 /// Explicit permission to produce requests (REQ-DIAG-006).
@@ -23,7 +23,8 @@ pub struct Authorization {
 }
 
 impl Authorization {
-    /// Read-only access: session control, TesterPresent, DID read, DTC read.
+    /// Read-only access: switching to the default session, TesterPresent, DID
+    /// read and DTC read. Any other session needs `with_state_changing`.
     #[must_use]
     pub const fn read_only() -> Self {
         Self {
@@ -32,7 +33,8 @@ impl Authorization {
         }
     }
 
-    /// Adds WriteDataByIdentifier, ECUReset and ClearDiagnosticInformation.
+    /// Adds non-default sessions, WriteDataByIdentifier, ECUReset and
+    /// ClearDiagnosticInformation.
     #[must_use]
     pub const fn with_state_changing(mut self) -> Self {
         self.allow_state_changing = true;
@@ -50,8 +52,10 @@ impl Authorization {
     #[must_use]
     pub fn permits(&self, request: &Request) -> bool {
         match request {
-            Request::SessionControl { .. }
-            | Request::TesterPresent { .. }
+            Request::SessionControl { session, .. } => {
+                *session == SessionType::Default || self.allow_state_changing
+            }
+            Request::TesterPresent { .. }
             | Request::ReadDataByIdentifier { .. }
             | Request::ReadDtcInformation(_) => true,
             Request::WriteDataByIdentifier { .. }

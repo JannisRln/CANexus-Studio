@@ -111,46 +111,59 @@ impl VirtualServer {
         let Some(&service) = request.first() else {
             return Vec::new();
         };
-        let mut out: Vec<Vec<u8>> = Vec::new();
         let count = self
             .config
             .pending
             .iter()
             .find(|(s, _)| *s == service)
             .map_or(0, |(_, n)| *n);
-        for _ in 0..count {
-            out.push(negative(service, Nrc::ResponsePending));
+        // After NRC 0x78 the final response is mandatory, even with suppressPosRsp.
+        let result = self.dispatch(service, request, count == 0);
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        // The pending chain is only emitted for requests that passed validation.
+        if result.is_ok() {
+            for _ in 0..count {
+                out.push(negative(service, Nrc::ResponsePending));
+            }
         }
-        let reply = match self.dispatch(service, request) {
+        out.extend(match result {
             Ok(Some(positive)) if positive.len() > self.config.max_response => {
                 Some(negative(service, Nrc::ResponseTooLong))
             }
             Ok(positive) => positive,
             Err(nrc) => Some(negative(service, nrc)),
-        };
-        out.extend(reply);
+        });
         out
     }
 
     /// Returns `Ok(None)` for a suppressed positive response.
-    fn dispatch(&mut self, service: u8, request: &[u8]) -> Result<Option<Vec<u8>>, Nrc> {
+    fn dispatch(
+        &mut self,
+        service: u8,
+        request: &[u8],
+        allow_suppress: bool,
+    ) -> Result<Option<Vec<u8>>, Nrc> {
         let positive = service.wrapping_add(sid::POSITIVE_OFFSET);
-        let suppress = request
-            .get(1)
-            .is_some_and(|b| b & SUPPRESS_POSITIVE_RESPONSE != 0);
+        let suppress = allow_suppress
+            && request
+                .get(1)
+                .is_some_and(|b| b & SUPPRESS_POSITIVE_RESPONSE != 0);
         let sub = request.get(1).map(|b| b & 0x7f);
         match service {
             sid::SESSION_CONTROL => {
-                let [_, _] = request else {
+                let Some(sub) = sub else {
                     return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
                 };
-                let session = SessionType::from_code(sub.unwrap_or(0));
+                let session = SessionType::from_code(sub);
                 if !matches!(
                     session,
                     SessionType::Default | SessionType::Programming | SessionType::Extended
                 ) {
                     return Err(Nrc::SubFunctionNotSupported);
                 }
+                let [_, _] = request else {
+                    return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+                };
                 self.session = session;
                 let p2 = u16::try_from(self.config.p2.as_millis()).unwrap_or(u16::MAX);
                 let p2s = u16::try_from(self.config.p2_star.as_millis() / 10).unwrap_or(u16::MAX);
@@ -160,24 +173,29 @@ impl VirtualServer {
                 Ok((!suppress).then_some(reply))
             }
             sid::ECU_RESET => {
-                let [_, _] = request else {
+                let Some(code) = sub else {
                     return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
                 };
-                let code = sub.unwrap_or(0);
                 if !(1..=3).contains(&code) {
                     return Err(Nrc::SubFunctionNotSupported);
                 }
+                let [_, _] = request else {
+                    return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+                };
                 self.session = SessionType::Default;
                 self.reset_count = self.reset_count.saturating_add(1);
                 Ok((!suppress).then(|| vec![positive, code]))
             }
             sid::TESTER_PRESENT => {
-                let [_, _] = request else {
+                if sub.is_none() {
                     return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
-                };
+                }
                 if sub != Some(0) {
                     return Err(Nrc::SubFunctionNotSupported);
                 }
+                let [_, _] = request else {
+                    return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+                };
                 Ok((!suppress).then(|| vec![positive, 0]))
             }
             sid::READ_DID => self.read_did(positive, request).map(Some),
@@ -268,7 +286,7 @@ impl VirtualServer {
         let list = |filter: Option<u8>| {
             let mut reply = vec![positive, sub.unwrap_or(0), mask];
             for dtc in &self.config.dtcs {
-                if filter.is_none_or(|m| dtc.status & m != 0) {
+                if filter.is_none_or(|m| dtc.status & m & mask != 0) {
                     reply.extend_from_slice(&dtc.code.to_be_bytes()[1..]);
                     reply.push(dtc.status);
                 }
@@ -281,7 +299,7 @@ impl VirtualServer {
                     .config
                     .dtcs
                     .iter()
-                    .filter(|d| d.status & m != 0)
+                    .filter(|d| d.status & m & mask != 0)
                     .count();
                 let count = u16::try_from(count).unwrap_or(u16::MAX);
                 let mut reply = vec![positive, 0x01, mask, 0x01];
@@ -291,6 +309,7 @@ impl VirtualServer {
             (Some(0x02), [_, _, m]) => Ok(Some(list(Some(*m)))),
             (Some(0x0a), [_, _]) => Ok(Some(list(None))),
             (Some(0x01 | 0x02 | 0x0a), _) => Err(Nrc::IncorrectMessageLengthOrInvalidFormat),
+            (None, _) => Err(Nrc::IncorrectMessageLengthOrInvalidFormat),
             _ => Err(Nrc::SubFunctionNotSupported),
         }
     }

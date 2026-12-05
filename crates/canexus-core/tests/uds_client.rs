@@ -400,3 +400,43 @@ fn keepalive_planning() {
     assert!(KeepAlive::request().suppresses_positive_response());
     let _ = ReadDtc::SupportedDtcs;
 }
+
+#[test]
+fn session_control_authorization_is_scoped() {
+    let ro = Authorization::read_only();
+    let session = |session| Request::SessionControl {
+        session,
+        suppress_positive_response: false,
+    };
+    assert!(ro.permits(&session(SessionType::Default)));
+    for denied in [
+        SessionType::Programming,
+        SessionType::Extended,
+        SessionType::Other(0x40),
+    ] {
+        assert!(!ro.permits(&session(denied)));
+        assert!(ro.clone().with_state_changing().permits(&session(denied)));
+    }
+    let mut c = client();
+    assert_eq!(
+        c.begin(&ro, session(SessionType::Extended), ms(0)),
+        Err(UdsError::NotAuthorized { sid: 0x10 })
+    );
+}
+
+#[test]
+fn suppressed_request_after_pending_requires_final_response() {
+    let request = Request::TesterPresent {
+        suppress_positive_response: true,
+    };
+    let mut c = client();
+    start(&mut c, request.clone());
+    assert_eq!(c.on_message(&[0x7f, 0x3e, 0x78], ms(10)), Ok(None));
+    // Silence after 0x78 is a P2* timeout, not a suppressed completion.
+    assert_eq!(c.tick(ms(510)), Err(UdsError::P2StarTimeout));
+    start_again_with(&mut c, request, 600);
+    assert_eq!(c.on_message(&[0x7f, 0x3e, 0x78], ms(610)), Ok(None));
+    let result = done(c.on_message(&[0x7e, 0], ms(700)));
+    assert_eq!(result.pending_count, 1);
+    assert_eq!(result.response, Some(Response::TesterPresent));
+}
