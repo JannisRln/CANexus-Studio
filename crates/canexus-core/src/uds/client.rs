@@ -139,15 +139,31 @@ pub enum UdsError {
 }
 
 /// Request bytes to transmit. Not transmitted until the owner confirms.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` redacts the bytes of SecurityAccess requests (SID 0x27). The
+/// buffer is a plain `Vec` and is not wiped on drop.
+#[derive(Clone, Eq, PartialEq)]
 pub struct Proposal {
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for Proposal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Proposal");
+        if self.bytes.first() == Some(&super::codec::sid::SECURITY_ACCESS) {
+            d.field("bytes", &format_args!("<redacted>"));
+        } else {
+            d.field("bytes", &self.bytes);
+        }
+        d.finish()
+    }
 }
 
 /// Finished request with raw bytes and decoded form together (REQ-DIAG-004).
 ///
 /// `Debug` redacts the raw bytes of SecurityAccess exchanges (SID 0x27) so
-/// seeds and keys do not reach logs.
+/// seeds and keys do not reach logs. The byte buffers are plain `Vec`s and
+/// are not wiped on drop.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Completed {
     pub request: Request,

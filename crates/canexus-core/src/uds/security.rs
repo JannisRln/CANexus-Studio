@@ -2,8 +2,11 @@
 //!
 //! The caller supplies a [`SecurityProvider`] (REQ-DIAG-005). Secrets such as
 //! algorithms or keys belong to that provider and must never be stored in
-//! versioned project files. This module only moves seeds and keys between the
-//! wire and the provider, never logs them and keeps no copy after use.
+//! versioned project files. This module keeps no seed or key after use.
+//! Protection is limited to: `Debug` redaction (`SecretBytes`, `Request`,
+//! `Response`, `Proposal`, `Completed` for SID 0x27) and a best-effort wipe of
+//! `SecretBytes` on drop. `Proposal` and `Completed` raw byte buffers are
+//! kept for the audit trail (REQ-DIAG-004) and are not wiped.
 
 use std::time::Duration;
 

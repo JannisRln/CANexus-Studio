@@ -582,3 +582,54 @@ fn secrets_are_not_in_debug_output() {
     // Request bytes stay available for the audit trail (REQ-DIAG-004).
     assert_eq!(key_done.request_bytes[..2], [0x27, 2]);
 }
+
+#[test]
+fn debug_redacts_raw_proposal_and_seed_data() {
+    let raw = Request::Raw {
+        sid: 0x27,
+        data: vec![0xc0, 0xff, 0xee],
+    };
+    let resp = Response::Raw {
+        sid: 0x27,
+        data: vec![0xc0, 0xff, 0xee],
+    };
+    let seed_req = Request::SecurityAccessRequestSeed {
+        level: 1,
+        data: vec![0xc0, 0xff, 0xee],
+    };
+    let proposal = Proposal {
+        bytes: vec![0x27, 2, 0xc0, 0xff, 0xee],
+    };
+    for text in [
+        format!("{raw:?}"),
+        format!("{resp:?}"),
+        format!("{seed_req:?}"),
+        format!("{proposal:?}"),
+    ] {
+        assert!(text.contains("redacted"), "{text}");
+        assert!(!text.contains("192") && !text.contains("0xc0"), "{text}");
+        assert!(!text.contains("255") && !text.contains("238"), "{text}");
+    }
+    // Other services stay readable.
+    let other = Request::Raw {
+        sid: 0x85,
+        data: vec![7],
+    };
+    assert!(format!("{other:?}").contains('7'));
+    let p = Proposal {
+        bytes: vec![0x22, 1],
+    };
+    assert!(format!("{p:?}").contains("34"));
+}
+
+#[test]
+fn secret_bytes_clone_is_independent_and_server_rejects_suppress_bit() {
+    let a = SecretBytes::new(vec![1, 2]);
+    let b = a.clone();
+    drop(a);
+    assert_eq!(b.expose(), &[1, 2]);
+    let (mut c, mut s) = (client(), server());
+    extended(&mut c, &mut s, 0);
+    assert_eq!(s.handle(&[0x27, 0x81]), vec![vec![0x7f, 0x27, 0x12]]);
+    assert_eq!(s.handle(&[0x27, 0x82, 1]), vec![vec![0x7f, 0x27, 0x12]]);
+}

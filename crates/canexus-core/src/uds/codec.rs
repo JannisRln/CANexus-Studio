@@ -242,8 +242,10 @@ impl RoutineControlType {
     }
 }
 
-/// Seed or key bytes. Debug output never shows the content, so secrets do
-/// not reach logs by accident. Equality is not constant time.
+/// Seed or key bytes. Debug output never shows the content, and the buffer is
+/// overwritten with zeros on drop (best effort; the compiler or allocator may
+/// still leave copies, for example after `Clone` or `expose().to_vec()`).
+/// Each clone is wiped on its own drop. Equality is not constant time.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SecretBytes(Vec<u8>);
 
@@ -270,6 +272,14 @@ impl SecretBytes {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&mut self.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -309,7 +319,7 @@ impl ReadDtc {
 }
 
 /// Typed diagnostic request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Request {
     SessionControl {
         session: SessionType,
@@ -568,7 +578,7 @@ pub enum DtcReport {
 }
 
 /// Decoded response to a known request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Response {
     Negative {
         /// Request SID named by the negative response.
@@ -827,6 +837,159 @@ fn decode_dtc(read: ReadDtc, rest: &[u8]) -> Result<Response, CodecError> {
                 status_availability_mask: mask,
                 dtcs,
             }))
+        }
+    }
+}
+
+/// Marker used instead of secret-bearing bytes in `Debug` output.
+fn redacted(len: usize) -> String {
+    format!("<{len} bytes redacted>")
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionControl {
+                session,
+                suppress_positive_response,
+            } => f
+                .debug_struct("SessionControl")
+                .field("session", session)
+                .field("suppress_positive_response", suppress_positive_response)
+                .finish(),
+            Self::EcuReset {
+                reset,
+                suppress_positive_response,
+            } => f
+                .debug_struct("EcuReset")
+                .field("reset", reset)
+                .field("suppress_positive_response", suppress_positive_response)
+                .finish(),
+            Self::TesterPresent {
+                suppress_positive_response,
+            } => f
+                .debug_struct("TesterPresent")
+                .field("suppress_positive_response", suppress_positive_response)
+                .finish(),
+            Self::ReadDataByIdentifier { dids } => f
+                .debug_struct("ReadDataByIdentifier")
+                .field("dids", dids)
+                .finish(),
+            Self::WriteDataByIdentifier { did, data } => f
+                .debug_struct("WriteDataByIdentifier")
+                .field("did", did)
+                .field("data", data)
+                .finish(),
+            Self::ReadDtcInformation(read) => {
+                f.debug_tuple("ReadDtcInformation").field(read).finish()
+            }
+            Self::SecurityAccessRequestSeed { level, data } => f
+                .debug_struct("SecurityAccessRequestSeed")
+                .field("level", level)
+                .field("data", &format_args!("{}", redacted(data.len())))
+                .finish(),
+            Self::SecurityAccessSendKey { level, key } => f
+                .debug_struct("SecurityAccessSendKey")
+                .field("level", level)
+                .field("key", key)
+                .finish(),
+            Self::RoutineControl {
+                control,
+                routine_id,
+                option,
+            } => f
+                .debug_struct("RoutineControl")
+                .field("control", control)
+                .field("routine_id", routine_id)
+                .field("option", option)
+                .finish(),
+            Self::ClearDiagnosticInformation { group } => f
+                .debug_struct("ClearDiagnosticInformation")
+                .field("group", group)
+                .finish(),
+            Self::Raw { sid, data } => {
+                let mut d = f.debug_struct("Raw");
+                d.field("sid", sid);
+                if *sid == sid::SECURITY_ACCESS {
+                    d.field("data", &format_args!("{}", redacted(data.len())));
+                } else {
+                    d.field("data", data);
+                }
+                d.finish()
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Negative { sid, nrc } => f
+                .debug_struct("Negative")
+                .field("sid", sid)
+                .field("nrc", nrc)
+                .finish(),
+            Self::SessionControl {
+                session,
+                p2,
+                p2_star,
+            } => f
+                .debug_struct("SessionControl")
+                .field("session", session)
+                .field("p2", p2)
+                .field("p2_star", p2_star)
+                .finish(),
+            Self::EcuReset {
+                reset,
+                power_down_time,
+            } => f
+                .debug_struct("EcuReset")
+                .field("reset", reset)
+                .field("power_down_time", power_down_time)
+                .finish(),
+            Self::TesterPresent => f.write_str("TesterPresent"),
+            Self::ReadDataByIdentifier { records } => f
+                .debug_struct("ReadDataByIdentifier")
+                .field("records", records)
+                .finish(),
+            Self::WriteDataByIdentifier { did } => f
+                .debug_struct("WriteDataByIdentifier")
+                .field("did", did)
+                .finish(),
+            Self::ReadDtcInformation(report) => {
+                f.debug_tuple("ReadDtcInformation").field(report).finish()
+            }
+            Self::SecurityAccessSeed { level, seed } => f
+                .debug_struct("SecurityAccessSeed")
+                .field("level", level)
+                .field("seed", seed)
+                .finish(),
+            Self::SecurityAccessKeyAccepted { level } => f
+                .debug_struct("SecurityAccessKeyAccepted")
+                .field("level", level)
+                .finish(),
+            Self::RoutineControl {
+                control,
+                routine_id,
+                status,
+            } => f
+                .debug_struct("RoutineControl")
+                .field("control", control)
+                .field("routine_id", routine_id)
+                .field("status", status)
+                .finish(),
+            Self::ClearDiagnosticInformation => f.write_str("ClearDiagnosticInformation"),
+            Self::Raw { sid, data } => {
+                let mut d = f.debug_struct("Raw");
+                d.field("sid", sid);
+                // Positive 0x27 responses carry seeds.
+                if *sid == sid::SECURITY_ACCESS {
+                    d.field("data", &format_args!("{}", redacted(data.len())));
+                } else {
+                    d.field("data", data);
+                }
+                d.finish()
+            }
         }
     }
 }

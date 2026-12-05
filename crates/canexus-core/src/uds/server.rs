@@ -279,6 +279,8 @@ impl VirtualServer {
     }
 
     /// Handles one request and returns messages in transmission order.
+    /// Uses the last time given to `handle_at`; a security lockout delay only
+    /// expires through `handle_at` with a later time.
     /// An empty vector means that nothing is sent. Never panics.
     pub fn handle(&mut self, request: &[u8]) -> Vec<Vec<u8>> {
         let Some(&service) = request.first() else {
@@ -420,7 +422,10 @@ impl VirtualServer {
         if session == SessionType::Default && !sec.config.allow_default_session {
             return Err(Nrc::ServiceNotSupportedInActiveSession);
         }
-        let sub = sub & 0x7f;
+        if sub & SUPPRESS_POSITIVE_RESPONSE != 0 {
+            return Err(Nrc::SubFunctionNotSupported);
+        }
+        let sub = *sub;
         if !sub.is_multiple_of(2) {
             let seed = sec
                 .config
