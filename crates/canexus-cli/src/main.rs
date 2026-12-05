@@ -21,13 +21,15 @@ use canexus_core::{
     SourceId,
 };
 
+mod recovery_cli;
+
 const SOURCE: SourceId = SourceId::new(1);
 const DBC_SOURCE: DbcSourceId = DbcSourceId::new(1);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
@@ -66,6 +68,19 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
             virtual_signals(path, ChannelId::new(channel))
         }
         [command, path] if command == "virtual-record" => virtual_record(path),
+        [command, path] if command == "recording-inspect" => recovery_cli::inspect(path),
+        [command, path] if command == "recording-inspect-run" => recovery_cli::inspect_run(path),
+        [command, source, destination] if command == "recording-recover" => {
+            recovery_cli::recover(source, destination)
+        }
+        [command, ..]
+            if matches!(
+                command.as_str(),
+                "recording-inspect" | "recording-inspect-run" | "recording-recover"
+            ) =>
+        {
+            Err(format!("invalid arguments for `{command}`\n\n{HELP}"))
+        }
         [command, ..] if command == "virtual-record" => Err(format!(
             "virtual-record requires a PCAPNG output path\n\n{HELP}"
         )),
