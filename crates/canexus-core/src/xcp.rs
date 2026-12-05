@@ -7,6 +7,9 @@
 /// Build identity comparison independent of artifact and metadata file formats.
 pub mod identity;
 
+/// ELF symbol-table discovery without an A2L dependency.
+pub mod symbols;
+
 /// Read-only virtual ECU and deterministic link fixtures.
 pub mod virtual_ecu;
 
@@ -285,7 +288,7 @@ impl Session {
     }
 
     /// Requests descriptive ID 0 or a configured vendor-specific ID (128..=255).
-    /// A2L-specific ID types and other reserved types are not supported.
+    /// A2L-specific ID types and reserved types are not implemented in this subset.
     pub fn get_id(&mut self, kind: u8) -> Result<Command, Error> {
         self.ensure_idle()?;
         self.connection()?;
