@@ -21,7 +21,7 @@ A signal/object reference must include source module/plugin, network/session, so
 | REQ-SIG-005 | P1 | Proposed | A typed capability model describes streamable, on-demand readable, writable, calibratable and diagnosable objects. |
 | REQ-SIG-006 | P1 | Proposed | Drag an appropriate object into a plot, value monitor or compatible panel; incompatible actions explain why. |
 | REQ-SIG-007 | P1 | Proposed | Multiple signals from different transports can share a plot or time cursor when clock correlation is known; uncertain correlation is reported. |
-| REQ-SIG-008 | P1 | Proposed | Objects are linked back to their DBC/A2L/EDS/DCF or diagnostic description without changing source files. |
+| REQ-SIG-008 | P1 | Proposed | Objects are linked back to their DBC/ELF-DWARF/EDS/DCF or diagnostic description without changing source files. |
 | REQ-SIG-009 | P1 | Proposed | Each value retains validity/quality state (fresh, stale, unavailable, invalid) and source timestamp. |
 | REQ-SIG-010 | P1 | Proposed | Common explorer and plots remain functional when an optional protocol plugin is not installed; unavailable objects are signaled. |
 | REQ-SIG-011 | P1 | Proposed | Module-specific contextual operations are registered through capability-based commands, with explicit permission checks for writes. |
