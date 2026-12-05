@@ -86,7 +86,7 @@ See [v0.6 decisions and conflict register](11-decisions-v0.6.md).
 - Custom dashboard widgets and dockable panels may be supplied by external plugins. [ADR-012](26-adr-012-egui-craft-ui.md) updates the toolkit-specific design.
 - Prefer hardware timestamps, with explicit clock quality and cross-channel synchronization limits.
 - UDS service browser with form and raw mode; long-term ODX/PDX/CDD/vendor import, universal extensible flashing and stateful virtual UDS ECUs.
-- Automated XCP calibration with A2L/ECU compatibility checks; graphical CANopen network management.
+- Automated XCP calibration with ELF-build/ECU compatibility checks (ELF-only owner decision, 2026-12-05; see ADR-007); graphical CANopen network management.
 - Isolated Python process per script session; Python files with test functions; external script editor instead of built-in editor.
 - Fully customizable command system and macros shared across modules.
 
