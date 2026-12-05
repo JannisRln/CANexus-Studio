@@ -46,7 +46,10 @@ fn inline_get_id_golden_response_and_exact_bytes() {
         })
     );
     assert_eq!(session.identity_remaining(), 0);
-    assert_eq!(session.upload_identity_chunk(), Err(Error::NoIdentityTransfer));
+    assert_eq!(
+        session.upload_identity_chunk(),
+        Err(Error::NoIdentityTransfer)
+    );
     assert_eq!(session.pending_command(), None);
 }
 
@@ -62,11 +65,11 @@ fn deferred_transfer_uses_negotiated_elements_and_never_exceeds_length() {
         })
     );
     assert_eq!(session.identity_remaining(), 8);
-    assert_eq!(session.upload_identity_chunk().unwrap().as_bytes(), &[0xf5, 3]);
     assert_eq!(
-        session.pending_command(),
-        Some(CommandKind::IdentityUpload)
+        session.upload_identity_chunk().unwrap().as_bytes(),
+        &[0xf5, 3]
     );
+    assert_eq!(session.pending_command(), Some(CommandKind::IdentityUpload));
     assert_eq!(session.get_status(), Err(Error::Busy));
     assert_eq!(
         session.receive(&[0xff, 0, b'0', b'1', b'a', b'b', b'c', b'd']),
@@ -75,7 +78,10 @@ fn deferred_transfer_uses_negotiated_elements_and_never_exceeds_length() {
             remaining: 2,
         })
     );
-    assert_eq!(session.upload_identity_chunk().unwrap().as_bytes(), &[0xf5, 1]);
+    assert_eq!(
+        session.upload_identity_chunk().unwrap().as_bytes(),
+        &[0xf5, 1]
+    );
     assert_eq!(
         session.receive(&[0xff, 0, b'e', b'f']),
         Ok(Response::IdentityChunk {
@@ -83,7 +89,10 @@ fn deferred_transfer_uses_negotiated_elements_and_never_exceeds_length() {
             remaining: 0,
         })
     );
-    assert_eq!(session.upload_identity_chunk(), Err(Error::NoIdentityTransfer));
+    assert_eq!(
+        session.upload_identity_chunk(),
+        Err(Error::NoIdentityTransfer)
+    );
 }
 
 #[test]
@@ -97,10 +106,7 @@ fn malformed_identity_packets_fail_closed_and_never_allocate() {
             [0xff, 0, 0, 0, 1, 16, 0, 0],
             Error::InvalidIdentityLength(MAX_IDENTITY_BYTES as u32 + 1),
         ),
-        (
-            [0xff, 0, 0, 0, 3, 0, 0, 0],
-            Error::InvalidIdentityLength(3),
-        ),
+        ([0xff, 0, 0, 0, 3, 0, 0, 0], Error::InvalidIdentityLength(3)),
         (
             [0xff, 1, 0, 0, 1, 0, 0, 0],
             Error::InvalidLength {
@@ -141,13 +147,19 @@ fn padding_is_not_part_of_the_identity() {
 fn other_commands_and_rejected_upload_invalidate_the_identity_cursor() {
     let mut session = client(0, 8, Padding::Exact);
     for kind in [1, 2, 3, 4, 5, 127] {
-        assert_eq!(session.get_id(kind), Err(Error::UnsupportedIdentityKind(kind)));
+        assert_eq!(
+            session.get_id(kind),
+            Err(Error::UnsupportedIdentityKind(kind))
+        );
     }
     session.get_id(KIND).unwrap();
     session.receive(&[0xff, 0, 0, 0, 8, 0, 0, 0]).unwrap();
     session.get_status().unwrap();
     session.receive(&[0xff, 0, 0, 0, 0, 0]).unwrap();
-    assert_eq!(session.upload_identity_chunk(), Err(Error::NoIdentityTransfer));
+    assert_eq!(
+        session.upload_identity_chunk(),
+        Err(Error::NoIdentityTransfer)
+    );
     session.get_id(KIND).unwrap();
     session.receive(&[0xff, 0, 0, 0, 8, 0, 0, 0]).unwrap();
     session.upload_identity_chunk().unwrap();
@@ -173,14 +185,8 @@ fn virtual_ecu_raw_get_id_upload_and_cursor_boundaries() {
         ecu.process(&[0xfa, KIND]).unwrap().as_bytes(),
         &[0xff, 0, 0, 0, 16, 0, 0, 0]
     );
-    assert_eq!(
-        ecu.process(&[0xf5, 7]).unwrap().as_bytes(),
-        b"\xff0123456"
-    );
-    assert_eq!(
-        ecu.process(&[0xf5, 7]).unwrap().as_bytes(),
-        b"\xff789abcd"
-    );
+    assert_eq!(ecu.process(&[0xf5, 7]).unwrap().as_bytes(), b"\xff0123456");
+    assert_eq!(ecu.process(&[0xf5, 7]).unwrap().as_bytes(), b"\xff789abcd");
     assert_eq!(ecu.process(&[0xf5, 2]).unwrap().as_bytes(), b"\xffef");
     assert_eq!(ecu.process(&[0xf5, 1]).unwrap().as_bytes(), &[0xfe, 0x24]);
     ecu.process(&[0xfa, KIND]).unwrap();
@@ -197,7 +203,11 @@ fn put(bytes: &mut [u8], at: usize, size: usize, value: u64, big: bool) {
     } else {
         value.to_le_bytes()
     };
-    let source = if big { &encoded[8 - size..] } else { &encoded[..size] };
+    let source = if big {
+        &encoded[8 - size..]
+    } else {
+        &encoded[..size]
+    };
     bytes[at..at + size].copy_from_slice(source);
 }
 
@@ -268,7 +278,10 @@ fn elf_build_id_from_program_and_section_notes_in_all_four_formats() {
 fn elf_malformed_tables_notes_and_conflicting_ids_are_rejected() {
     assert_eq!(elf_build_id(b"not an elf"), Err(ElfIdentityError::NotElf));
     let bytes = elf_fixture(true, false, true, true);
-    assert_eq!(elf_build_id(&bytes[..100]), Err(ElfIdentityError::InvalidTable));
+    assert_eq!(
+        elf_build_id(&bytes[..100]),
+        Err(ElfIdentityError::InvalidTable)
+    );
     let mut malformed = bytes;
     put(&mut malformed, 324, 4, u64::from(u32::MAX), false);
     assert_eq!(elf_build_id(&malformed), Err(ElfIdentityError::InvalidNote));
