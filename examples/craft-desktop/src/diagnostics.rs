@@ -277,6 +277,10 @@ pub fn service_name(request: &Request) -> &'static str {
         Request::WriteDataByIdentifier { .. } => "WriteDataByIdentifier",
         Request::ReadDtcInformation(_) => "ReadDTCInformation",
         Request::ClearDiagnosticInformation { .. } => "ClearDiagnosticInformation",
+        Request::SecurityAccessRequestSeed { .. } | Request::SecurityAccessSendKey { .. } => {
+            "SecurityAccess"
+        }
+        Request::RoutineControl { .. } => "RoutineControl",
         Request::Raw { .. } => "Raw service",
     }
 }
@@ -362,6 +366,21 @@ fn describe_response(response: &Response) -> String {
             }
         }
         Response::ClearDiagnosticInformation => "DTCs cleared".into(),
+        // Seed bytes are security material and are never displayed.
+        Response::SecurityAccessSeed { level, .. } => {
+            format!("Seed received for level 0x{level:02X}")
+        }
+        Response::SecurityAccessKeyAccepted { level } => {
+            format!("Security level 0x{level:02X} unlocked")
+        }
+        Response::RoutineControl {
+            control,
+            routine_id,
+            status,
+        } => format!(
+            "Routine 0x{routine_id:04X} {control:?}, status {}",
+            hex(status)
+        ),
         Response::Raw { sid, data } => {
             format!("Response SID 0x{:02X}, data {}", sid, hex(data))
         }
