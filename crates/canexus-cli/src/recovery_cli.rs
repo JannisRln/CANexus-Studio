@@ -11,7 +11,9 @@ pub(crate) fn inspect(path: &str) -> Result<(), String> {
     if report.clean_eof() {
         Ok(())
     } else {
-        Err(format!("recording `{path}` has no clean native PCAPNG structure"))
+        Err(format!(
+            "recording `{path}` has no clean native PCAPNG structure"
+        ))
     }
 }
 
