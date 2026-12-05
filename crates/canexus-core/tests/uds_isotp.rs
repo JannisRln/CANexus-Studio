@@ -152,8 +152,9 @@ fn exchange(
                 }
                 RxEvent::Complete(data) => {
                     assert_eq!(tx.confirmed_bytes(), payload.len());
+                    let data = data.to_vec();
                     assert_eq!(rx.status(), RxStatus::Complete);
-                    return (data.to_vec(), now);
+                    return (data, now);
                 }
                 other => panic!("unexpected receive event: {other:?}"),
             }
@@ -298,7 +299,10 @@ fn missing_consecutive_frame_never_exposes_partial_uds_response() {
         panic!("expected FF");
     };
     tx.confirm_sent(index, now).unwrap();
-    assert!(matches!(rx.on_frame(&frame, now), Ok(RxEvent::InProgress(_))));
+    assert!(matches!(
+        rx.on_frame(&frame, now),
+        Ok(RxEvent::InProgress(_))
+    ));
     let Pci::First { data, .. } = decode(&frame, response_route.data_address).unwrap() else {
         panic!("expected FF data");
     };
