@@ -1625,6 +1625,9 @@ impl eframe::App for App {
                 None => "Stopped",
             };
             ui.strong(state);
+            if snapshot.waiting_for_release {
+                ui.label("Waiting for previous capture memory release");
+            }
             ui.label(format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
