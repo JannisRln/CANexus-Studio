@@ -193,12 +193,24 @@ fn location(elf: &ElfHeader<'_>, symbol: &Symbol<'_>) -> Result<Location, Catalo
     if symbol.size == 0 {
         return Ok(Location::UnknownSize);
     }
+    let address_max = match elf.reader.class {
+        Class::Elf32 => u64::from(u32::MAX),
+        Class::Elf64 => u64::MAX,
+    };
     let valid = symbol
         .value
         .checked_sub(target.address)
         .and_then(|offset| offset.checked_add(symbol.size))
         .is_some_and(|end| end <= target.size)
-        && symbol.value.checked_add(symbol.size - 1).is_some();
+        && symbol
+            .value
+            .checked_add(symbol.size - 1)
+            .is_some_and(|last| last <= address_max)
+        && target
+            .size
+            .checked_sub(1)
+            .and_then(|last| target.address.checked_add(last))
+            .is_some_and(|last| last <= address_max);
     if valid {
         Ok(Location::StaticObject {
             address: symbol.value,
