@@ -412,9 +412,7 @@ impl<T> TraceHistory<T> {
         max_event_bytes: usize,
         max_batches: usize,
     ) -> Result<AppendResult, HistoryError> {
-        if self.stats.retained_event_bytes <= max_event_bytes
-            && self.batches.len() <= max_batches
-        {
+        if self.stats.retained_event_bytes <= max_event_bytes && self.batches.len() <= max_batches {
             return Ok(AppendResult::default());
         }
         let next_version = self
@@ -463,10 +461,7 @@ impl<T> TraceHistory<T> {
         })
     }
 
-    fn evict_while(
-        &mut self,
-        mut should_evict: impl FnMut(&Self, usize) -> bool,
-    ) -> AppendResult {
+    fn evict_while(&mut self, mut should_evict: impl FnMut(&Self, usize) -> bool) -> AppendResult {
         let mut removed = AppendResult::default();
         let mut first_evicted = None;
         let mut last_evicted = None;
