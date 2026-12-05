@@ -930,6 +930,13 @@ fn report(
     println!("capture_batch_events={BATCH_EVENTS}");
     println!("capture_flush_deadline_ms={}", FLUSH_AFTER.as_millis());
     println!("receiver_queue_batches={}", config.queue_batches);
+    for subscription in &final_status.subscriptions {
+        println!(
+            "source_{}_receiver_peak_pending_batches={}",
+            subscription.source.get(),
+            subscription.peak_pending_batches,
+        );
+    }
     println!("trace_history_max_bytes_per_source={HISTORY_BYTES_PER_SOURCE}");
     let peak_budget_bytes = budget.peak_bytes();
     println!("shared_batch_budget_target_bytes={}", budget.target_bytes());
