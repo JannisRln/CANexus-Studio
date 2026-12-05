@@ -197,6 +197,10 @@ The [analysis release baseline](25-analysis-release-baseline.md#proposed-perform
 
 This is **not** a whole-process memory limit; binaries, runtime, debug indexes, drivers and plugins add to it. Account shared event batches once in global backing allocation yet enforce each consumer's retained-reference budget. Bound pool allocation, burst admission, cache eviction and pending jobs; instrument pinned batches and memory high-water marks. Reserve independent critical headroom for capture and the recorder. Users select a machine-local RAM profile with effective subsystem limits derived from the chosen budget. Keep distinct disk quotas for disposable Trace history and durable recording, with settings and evidence in [logging and replay](10-transmission-trigger-replay.md#configurable-resource-budgets-and-long-recordings).
 
+### Capture batch target and burst reserve
+
+The working-set budget for shared capture batch storage is a soft target. Admission may use a bounded reserve above that target until the capture allocation ceiling is reached. The ceiling still includes staging and every retained shared batch, including references held outside subscriber queues. Queue capacities and Trace retention limits continue to apply independently. Report the target, ceiling and observed peak separately. Additional memory for a burst comes from the same shared batch budget; it does not introduce another copy or queue. This policy applies to capture batch allocation. Recorder queues, Trace retention and overall process-memory acceptance keep their own budgets.
+
 ## 8. Measurement integration (ADR-008 boundary)
 
 ADR-008 remains an unsaved design draft. This ADR specifies its architectural dependency but does not pretend remaining measurement decisions are accepted.
