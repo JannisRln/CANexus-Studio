@@ -41,9 +41,9 @@ GUI, shared manifest, dependency or capture-path changes.
 
 ## Verification
 
-Ten integration tests cover known wire vectors, all legal configured TX lengths,
+Twelve integration tests cover known wire vectors, all legal configured TX lengths,
 addressing, padding, 4096-byte transfers, block and sequence wrap, confirmation
-and flow timeouts, WAIT bounds, reserved STmin, cancel and clock regression.
+and flow timeouts, WAIT bounds, reserved STmin, cancel, clock regression, invalid FC format and stale TX confirmations.
 Local Rust/Cargo is unavailable; exact-head Windows/Linux workspace CI is
 required. No desktop behavior changes, so pre-merge native CI follows the
 Core-only policy in CI.md; post-merge native CI remains required.
