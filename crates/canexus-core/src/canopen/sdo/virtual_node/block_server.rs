@@ -1,10 +1,15 @@
 //! Optional block SDO state for the deterministic virtual node.
 
-use super::{Access, Error, Node, Object, COMMAND, MEMORY, READ_DENIED, SIZE, TIMEOUT, WRITE_DENIED};
+use super::{
+    Access, Error, Node, Object, COMMAND, MEMORY, READ_DENIED, SIZE, TIMEOUT, WRITE_DENIED,
+};
 use crate::{
     can::CanFrame,
     canopen::sdo::{
-        block::{decode_control, decode_segment, BlockSize, Control, Error as BlockError, Received, Receiver, Sender},
+        block::{
+            decode_control, decode_segment, BlockSize, Control, Error as BlockError, Received,
+            Receiver, Sender,
+        },
         Side,
     },
 };
@@ -70,7 +75,10 @@ impl Server {
     }
 
     fn send(node: &Node, control: Control) -> Result<Option<CanFrame>, Error> {
-        control.encode(node.id(), Side::Server).map(Some).map_err(|_| Error::Encode)
+        control
+            .encode(node.id(), Side::Server)
+            .map(Some)
+            .map_err(|_| Error::Encode)
     }
 
     fn abort(&mut self, node: &Node, object: Object, code: u32) -> Result<Option<CanFrame>, Error> {
@@ -97,7 +105,11 @@ impl Server {
     }
 
     fn advance(&mut self, entry: usize, step: Step, now: Duration) {
-        self.active = Some(Active { entry, step, last: now });
+        self.active = Some(Active {
+            entry,
+            step,
+            last: now,
+        });
     }
 
     fn download_ack(
@@ -107,7 +119,9 @@ impl Server {
         now: Duration,
     ) -> Result<Option<CanFrame>, Error> {
         let object = node.entries[active.entry].object;
-        let result = self.receiver.prepare_ack(self.options.block_size)
+        let result = self
+            .receiver
+            .prepare_ack(self.options.block_size)
             .and_then(|ack| {
                 self.receiver.confirm_ack(ack)?;
                 Ok(ack)
@@ -140,17 +154,36 @@ impl Server {
                 if node.entries[entry].access == Access::ReadOnly {
                     return self.abort(node, object, WRITE_DENIED);
                 }
-                if let Some(code) = size.and_then(|len| node.entries[entry].size_error(len as usize)) {
+                if let Some(code) =
+                    size.and_then(|len| node.entries[entry].size_error(len as usize))
+                {
                     return self.abort(node, object, code);
                 }
                 let crc = crc && self.options.crc;
-                if let Err(error) = self.receiver.start(self.options.block_size, size, crc, self.options.max_retries) {
+                if let Err(error) = self.receiver.start(
+                    self.options.block_size,
+                    size,
+                    crc,
+                    self.options.max_retries,
+                ) {
                     return self.protocol_error(node, object, error);
                 }
                 self.advance(entry, Step::DownloadData, now);
-                Self::send(node, Control::DownloadResponse { object, block_size: self.options.block_size, crc })
+                Self::send(
+                    node,
+                    Control::DownloadResponse {
+                        object,
+                        block_size: self.options.block_size,
+                        crc,
+                    },
+                )
             }
-            Control::UploadRequest { object, block_size, crc, .. } => {
+            Control::UploadRequest {
+                object,
+                block_size,
+                crc,
+                ..
+            } => {
                 let entry = match node.find(object) {
                     Ok(entry) => entry,
                     Err(code) => return self.abort(node, object, code),
@@ -160,16 +193,36 @@ impl Server {
                 }
                 let bytes = &node.entries[entry].value;
                 let crc = crc && self.options.crc;
-                let sender = match Sender::new(bytes, node.config.max_transfer, block_size, crc, self.options.max_retries) {
+                let sender = match Sender::new(
+                    bytes,
+                    node.config.max_transfer,
+                    block_size,
+                    crc,
+                    self.options.max_retries,
+                ) {
                     Ok(sender) => sender,
                     Err(error) => return self.protocol_error(node, object, error),
                 };
                 self.sender = Some(sender);
                 self.advance(entry, Step::UploadStart, now);
-                Self::send(node, Control::UploadResponse { object, size: Some(bytes.len() as u32), crc })
+                Self::send(
+                    node,
+                    Control::UploadResponse {
+                        object,
+                        size: Some(bytes.len() as u32),
+                        crc,
+                    },
+                )
             }
             Control::Abort(_, _) => Ok(None),
-            _ => self.abort(node, Object { index: 0, subindex: 0 }, COMMAND),
+            _ => self.abort(
+                node,
+                Object {
+                    index: 0,
+                    subindex: 0,
+                },
+                COMMAND,
+            ),
         }
     }
 
@@ -183,7 +236,14 @@ impl Server {
             return match decode_control(frame) {
                 Ok(Some((_, _, control))) => self.initiate(node, control, now),
                 Ok(None) => Ok(None),
-                Err(error) => self.protocol_error(node, Object { index: 0, subindex: 0 }, error),
+                Err(error) => self.protocol_error(
+                    node,
+                    Object {
+                        index: 0,
+                        subindex: 0,
+                    },
+                    error,
+                ),
             };
         };
         let object = node.entries[active.entry].object;
@@ -244,7 +304,11 @@ impl Server {
                 if let Err(error) = sender.acknowledge(ack) {
                     return self.protocol_error(node, object, error);
                 }
-                let step = if sender.end().is_some() { Step::UploadEnd } else { Step::UploadData };
+                let step = if sender.end().is_some() {
+                    Step::UploadEnd
+                } else {
+                    Step::UploadData
+                };
                 self.advance(active.entry, step, now);
                 Ok(None)
             }
@@ -276,16 +340,26 @@ impl Server {
                     Ok(None) => return Ok(None),
                     Err(error) => return self.protocol_error(node, object, error),
                 };
-                let frame = segment.encode(node.id(), Side::Server).map_err(|_| Error::Encode)?;
+                let frame = segment
+                    .encode(node.id(), Side::Server)
+                    .map_err(|_| Error::Encode)?;
                 if let Err(error) = sender.confirm(segment.sequence) {
                     return self.protocol_error(node, object, error);
                 }
-                let step = if sender.waiting_ack() { Step::UploadAck } else { Step::UploadData };
+                let step = if sender.waiting_ack() {
+                    Step::UploadAck
+                } else {
+                    Step::UploadData
+                };
                 self.advance(active.entry, step, now);
                 Ok(Some(frame))
             }
             Step::UploadEnd => {
-                let end = self.sender.as_ref().and_then(Sender::end).ok_or(Error::Encode)?;
+                let end = self
+                    .sender
+                    .as_ref()
+                    .and_then(Sender::end)
+                    .ok_or(Error::Encode)?;
                 self.advance(active.entry, Step::UploadEndAck, now);
                 Self::send(node, Control::End(end))
             }

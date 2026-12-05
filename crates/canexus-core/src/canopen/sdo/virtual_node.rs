@@ -276,11 +276,13 @@ impl Node {
         }
         let mut bytes = self.config.max_transfer;
         for entry in &self.entries {
-            bytes = bytes.checked_add(entry.capacity)
+            bytes = bytes
+                .checked_add(entry.capacity)
                 .and_then(|n| n.checked_add(entry.initial.len()))
                 .ok_or(Error::CapacityExceeded)?;
         }
-        bytes = bytes.checked_add(self.config.max_transfer)
+        bytes = bytes
+            .checked_add(self.config.max_transfer)
             .and_then(|n| n.checked_add(7))
             .ok_or(Error::CapacityExceeded)?;
         if bytes > self.config.max_bytes {
@@ -686,10 +688,15 @@ impl Node {
             return Ok(None);
         }
         let block_init = self.transfer.is_none()
-            && incoming.data().first().is_some_and(|command| {
-                matches!(command, 0xc0 | 0xc2 | 0xc4 | 0xc6 | 0xa0 | 0xa4)
-            });
-        if self.block.as_ref().is_some_and(|block| block.active() || block_init) {
+            && incoming
+                .data()
+                .first()
+                .is_some_and(|command| matches!(command, 0xc0 | 0xc2 | 0xc4 | 0xc6 | 0xa0 | 0xa4));
+        if self
+            .block
+            .as_ref()
+            .is_some_and(|block| block.active() || block_init)
+        {
             let mut block = self.block.take().ok_or(Error::InvalidConfig)?;
             let result = block.receive(self, incoming, now);
             self.block = Some(block);

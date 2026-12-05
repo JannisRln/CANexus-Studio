@@ -4,12 +4,18 @@
 //! RX observations and serialize SDO operations on the connection. The
 //! protocol does not contain a transaction ID. No hardware sends occur here.
 
-use super::{decode_control, decode_segment, Ack, BlockSize, Control, Error as BlockError, Received, Receiver, Sender};
+use super::{
+    decode_control, decode_segment, Ack, BlockSize, Control, Error as BlockError, Received,
+    Receiver, Sender,
+};
 use crate::{
     can::CanFrame,
     canopen::{
         sdo::{
-            client::{Authorization, Completion, Config as TransportConfig, Error as TransportError, Poll, Proposal, Request, Token, Update},
+            client::{
+                Authorization, Completion, Config as TransportConfig, Error as TransportError,
+                Poll, Proposal, Request, Token, Update,
+            },
             Object, Side,
         },
         Evidence, Heartbeat,
@@ -304,7 +310,10 @@ impl<'a> Transfer<'a> {
                     return Err(BlockError::Phase.into());
                 };
                 let segment = self.sender()?.propose(data)?.ok_or(BlockError::Phase)?;
-                return Ok((segment.encode(node, Side::Client)?, Sent::DownloadSegment(segment.sequence)));
+                return Ok((
+                    segment.encode(node, Side::Client)?,
+                    Sent::DownloadSegment(segment.sequence),
+                ));
             }
             Step::DownloadEnd => (
                 Control::End(self.sender()?.end().ok_or(BlockError::Phase)?),
@@ -408,7 +417,12 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    fn completion(&self, observation: &Observed<CanFrame>, now: Duration, len: usize) -> Completion {
+    fn completion(
+        &self,
+        observation: &Observed<CanFrame>,
+        now: Duration,
+        len: usize,
+    ) -> Completion {
         Completion {
             object: self.object,
             direction: self.request.direction(),
@@ -442,7 +456,11 @@ impl<'a> Transfer<'a> {
             (
                 Await::Initiate,
                 Request::Download(data),
-                Control::DownloadResponse { object, block_size, crc },
+                Control::DownloadResponse {
+                    object,
+                    block_size,
+                    crc,
+                },
             ) => {
                 self.object_matches(object)?;
                 self.validate_crc(crc)?;
@@ -459,7 +477,8 @@ impl<'a> Transfer<'a> {
                 self.object_matches(object)?;
                 self.validate_crc(crc)?;
                 let config = self.config;
-                self.receiver()?.start(config.block_size, size, crc, config.max_retries)?;
+                self.receiver()?
+                    .start(config.block_size, size, crc, config.max_retries)?;
                 Step::UploadStart
             }
             (Await::DownloadAck, Request::Download(_), Control::Ack(ack)) => {
@@ -523,18 +542,28 @@ impl<'a> Transfer<'a> {
             // Once initiation has actually been sent, an addressed abort
             // also terminates a burst while a later segment is being proposed.
             if self.ordinal > 0 && observation.value.data().first() == Some(&0x80) {
-                if let Ok(Some((_, _, Control::Abort(object, code)))) = decode_control(&observation.value) {
+                if let Ok(Some((_, _, Control::Abort(object, code)))) =
+                    decode_control(&observation.value)
+                {
                     if object == self.object {
-                        if self.last_response_sequence.is_some_and(|seq| observation.id.sequence <= seq) {
+                        if self
+                            .last_response_sequence
+                            .is_some_and(|seq| observation.id.sequence <= seq)
+                        {
                             return Err(TransportError::StaleResponse.into());
                         }
-                        return self.fail(TransportError::Abort(Evidence::new(observation, now, code)).into());
+                        return self.fail(
+                            TransportError::Abort(Evidence::new(observation, now, code)).into(),
+                        );
                     }
                 }
             }
             return Ok(Update::Ignored);
         };
-        if self.last_response_sequence.is_some_and(|seq| observation.id.sequence <= seq) {
+        if self
+            .last_response_sequence
+            .is_some_and(|seq| observation.id.sequence <= seq)
+        {
             return Err(TransportError::StaleResponse.into());
         }
         self.last_response_sequence = Some(observation.id.sequence);
