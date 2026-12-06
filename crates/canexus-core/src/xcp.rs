@@ -123,7 +123,10 @@ impl Command {
     fn new(payload: &[u8]) -> Self {
         let mut bytes = [0; 12];
         bytes[..payload.len()].copy_from_slice(payload);
-        Self { bytes, len: payload.len() }
+        Self {
+            bytes,
+            len: payload.len(),
+        }
     }
 
     /// Returns the exact logical command bytes.
@@ -245,7 +248,10 @@ pub enum Error {
     WriteContextChanged,
     CalibrationUnavailable,
     MisalignedWrite,
-    WriteTooLarge { requested: usize, maximum: usize },
+    WriteTooLarge {
+        requested: usize,
+        maximum: usize,
+    },
     NoPreparedWrite,
 }
 
@@ -445,14 +451,23 @@ impl Session {
         let header = width.max(2);
         let maximum = (usize::from(info.max_cto) - header).min(MAX_WRITE_BYTES) / width * width;
         if data.len() > maximum {
-            return Err(Error::WriteTooLarge { requested: data.len(), maximum });
+            return Err(Error::WriteTooLarge {
+                requested: data.len(),
+                maximum,
+            });
         }
         let mut payload = [0; 12];
         payload[0] = 0xf0;
         payload[1] = (data.len() / width) as u8;
         payload[header..header + data.len()].copy_from_slice(data);
         let address = info.byte_order.encode_u32(address);
-        let command = self.start(Pending::SetMta, [0xf6, 0, 0, extension, address[0], address[1], address[2], address[3]], 8);
+        let command = self.start(
+            Pending::SetMta,
+            [
+                0xf6, 0, 0, extension, address[0], address[1], address[2], address[3],
+            ],
+            8,
+        );
         self.prepared_write = Some(PreparedWrite {
             command: Command::new(&payload[..header + data.len()]),
             context_revision: access.context_revision,
@@ -468,7 +483,9 @@ impl Session {
         self.connection()?;
         let prepared = self.prepared_write.take().ok_or(Error::NoPreparedWrite)?;
         access.validate()?;
-        if prepared.context_revision != access.context_revision || prepared.compatibility != access.compatibility {
+        if prepared.context_revision != access.context_revision
+            || prepared.compatibility != access.compatibility
+        {
             return Err(Error::WriteContextChanged);
         }
         Ok(self.start_command(Pending::Download, prepared.command))
