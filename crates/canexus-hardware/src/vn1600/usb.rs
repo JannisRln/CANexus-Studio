@@ -238,7 +238,9 @@ pub unsafe fn run_multi_bench(
     // SAFETY: caller attests the exact images and isolated hardware environment.
     unsafe {
         with_port(library, selected, |port| {
-            Ok(bench::run_multi(port, selected, firmware, config, input, cancel))
+            Ok(bench::run_multi(
+                port, selected, firmware, config, input, cancel,
+            ))
         })
     }
 }

@@ -13,7 +13,10 @@ use nusb::{
 
 use super::{
     async_rx::{Completion, Queue, Stream, DRAIN_TIMEOUT, TRANSFER_BYTES},
-    bench::{self, AsyncError, Config, DrainReport, Firmware, MultiConfig, Outcome, Transport, TransportError},
+    bench::{
+        self, AsyncError, Config, DrainReport, Firmware, MultiConfig, Outcome, Transport,
+        TransportError,
+    },
     UsbDevice, VECTOR_VID,
 };
 

@@ -450,7 +450,11 @@ fn initialize(
     stats.clock_hz = Some(clock);
     // Validate every timing against the measured clock before configuring any
     // channel. Firmware is loaded only once for the whole device.
-    if config.channels.iter().any(|channel| !channel.timing.valid(clock)) {
+    if config
+        .channels
+        .iter()
+        .any(|channel| !channel.timing.valid(clock))
+    {
         return Err(fail(TIMING, Fault::InvalidConfig));
     }
     for config in config.channels {
