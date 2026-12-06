@@ -138,6 +138,7 @@ fn relative_path_is_resolved_against_the_current_directory() {
     let dir = Dir::new();
     dir.write("a.dbc", "");
     dir.write("canexus.toml", CLEAN);
+    fs::create_dir(dir.0.join("sub")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
         .current_dir(&dir.0)
         .args(["project", "check", "./sub/../canexus.toml"])
@@ -145,4 +146,57 @@ fn relative_path_is_resolved_against_the_current_directory() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", err(&output));
     assert!(out(&output).contains("[present]"));
+}
+
+#[test]
+fn escaping_resource_is_an_error_with_exit_one() {
+    let dir = Dir::new();
+    let file = dir.write(
+        "canexus.toml",
+        "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\ndbc = [\"${workspaceFolder}/../x.dbc\"]\n",
+    );
+    let output = check(&file);
+    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    assert!(out(&output).contains("error escapes-project resources.dbc[0]"));
+}
+
+#[test]
+fn nonexistent_parent_directory_exits_two() {
+    let dir = Dir::new();
+    let output = check(&dir.0.join("nope").join("canexus.toml"));
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_with_dotdot_checks_the_os_target() {
+    // real/inner/link -> real/other ; `inner/link/../canexus.toml` means
+    // real/canexus.toml for the OS, not real/inner/canexus.toml.
+    let dir = Dir::new();
+    let inner = dir.0.join("real/inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(dir.0.join("real/other/deep")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("real/other/deep"), inner.join("link")).unwrap();
+    // OS target of inner/link/.. is real/other.
+    fs::write(dir.0.join("real/other/canexus.toml"), CLEAN).unwrap();
+    fs::write(dir.0.join("real/other/a.dbc"), "").unwrap();
+    // A decoy at the lexical location with a missing resource.
+    fs::write(inner.join("canexus.toml"), CLEAN).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+        .current_dir(&dir.0)
+        .args(["project", "check", "real/inner/link/../canexus.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        out(&output),
+        err(&output)
+    );
+    assert!(
+        out(&output).contains("real/other/a.dbc [present]"),
+        "{}",
+        out(&output)
+    );
 }

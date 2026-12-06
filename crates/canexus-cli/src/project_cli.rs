@@ -5,6 +5,8 @@
 
 use std::{
     ffi::OsString,
+    fmt::Write as _,
+    io::Write as _,
     path::{Component, Path, PathBuf},
     process::ExitCode,
 };
@@ -28,24 +30,43 @@ pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
 ///
 /// This is the only use of the process working directory: it completes the
 /// path the user typed. Project resources never depend on it (REQ-PATH-001).
-/// `..` is removed lexically because the loader rejects it.
+/// The parent directory is canonicalized (OS-correct handling of `..` and
+/// symlinked directories); the final component is kept as typed so a
+/// symlinked project file itself is not followed.
 fn absolute_argument(path: &Path) -> std::io::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut out = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
+    let invalid = |text: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, text);
+    let name = match joined.components().next_back() {
+        Some(Component::Normal(name)) => name.to_owned(),
+        _ => return Err(invalid("path must end with a file name")),
+    };
+    let parent = joined
+        .parent()
+        .ok_or_else(|| invalid("path has no parent directory"))?;
+    Ok(strip_verbatim(std::fs::canonicalize(parent)?).join(name))
+}
+
+/// Removes the Windows `\\?\` verbatim prefix only for simple drive-letter
+/// paths (`\\?\C:\...`), where the plain form is equivalent. UNC and other
+/// verbatim forms are kept. A no-op for paths without that prefix.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
             }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
         }
     }
-    Ok(out)
+    path
 }
 
 fn check(path: &Path) -> ExitCode {
@@ -71,8 +92,10 @@ fn check(path: &Path) -> ExitCode {
             &b.message,
         ))
     });
+    let mut report = String::new();
     for diagnostic in &diagnostics {
-        println!(
+        let _ = writeln!(
+            report,
             "{} {} {}: {}",
             severity_name(diagnostic.severity),
             code_name(&diagnostic.code),
@@ -81,18 +104,23 @@ fn check(path: &Path) -> ExitCode {
         );
     }
     for resource in &project.resources {
-        println!("{}", resource_line(resource));
+        let _ = writeln!(report, "{}", resource_line(resource));
     }
     let errors = diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .count();
-    println!(
+    let _ = writeln!(
+        report,
         "summary: {} error(s), {} warning(s), {} resource(s) resolved",
         errors,
         diagnostics.len() - errors,
         project.resources.len()
     );
+    if let Err(error) = std::io::stdout().lock().write_all(report.as_bytes()) {
+        eprintln!("canexus-cli: cannot write report: {error}");
+        return ExitCode::from(2);
+    }
     if errors == 0 {
         ExitCode::SUCCESS
     } else {
@@ -135,8 +163,5 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::UnsupportedChannelType => "unsupported-channel-type".into(),
         DiagnosticCode::InvalidBitrate => "invalid-bitrate".into(),
         DiagnosticCode::InvalidValue => "invalid-value".into(),
-        // The enum is not marked non-exhaustive; keep output stable if extended.
-        #[allow(unreachable_patterns)]
-        _ => "other".into(),
     }
 }
