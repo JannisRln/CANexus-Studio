@@ -160,10 +160,10 @@ impl Trace {
     fn jump_to_live(&mut self) {
         self.mode = TraceMode::Chronological;
         let controls = self.controls.get_mut(self.mode);
-        // Keep the chronological analysis sort. Following is only meaningful
-        // for the live end when rows remain in ascending sequence order.
-        controls.follow = controls.sort == Column::Sequence && !controls.descending;
-        self.jump_to_live_pending = controls.follow;
+        controls.sort = Column::Sequence;
+        controls.descending = false;
+        controls.follow = true;
+        self.jump_to_live_pending = true;
         self.page_anchor = SequenceAnchor::Latest;
     }
 
@@ -3034,11 +3034,10 @@ mod tests {
         assert_eq!(app.trace.mode, TraceMode::Chronological);
         let chronological = app.trace.controls.get(TraceMode::Chronological);
         assert_eq!(chronological.id, "123");
-        assert_eq!(chronological.sort, Column::Id);
-        assert!(chronological.descending);
-        assert!(!chronological.follow);
-        assert!(!app.trace.jump_to_live_pending);
-        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(chronological.sort, Column::Sequence);
+        assert!(!chronological.descending);
+        assert!(chronological.follow);
+        assert!(app.trace.jump_to_live_pending);
         assert_eq!(app.trace.controls.get(TraceMode::Fixed).sort, Column::Count);
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
         assert_eq!(app.comparison_trace.selected, Some(snapshot.rows[0]));
@@ -3076,25 +3075,21 @@ mod tests {
     }
 
     #[test]
-    fn jump_to_live_keeps_chronological_sort_and_only_follows_sequence_order() {
+    fn manual_sort_then_jump_to_live_resumes_latest_sequence_follow() {
         let mut trace = Trace::default();
-        {
-            let controls = trace.controls.get_mut(TraceMode::Chronological);
-            controls.sort = Column::Time;
-            controls.descending = true;
-            controls.follow = false;
-        }
-        trace.mode = TraceMode::Fixed;
+        trace.set_sort(Column::Time);
+        assert!(!trace.controls.get(TraceMode::Chronological).follow);
+
         trace.jump_to_live();
         assert_eq!(trace.mode, TraceMode::Chronological);
         assert_eq!(
             trace.controls.get(TraceMode::Chronological).sort,
-            Column::Time
+            Column::Sequence
         );
-        assert!(trace.controls.get(TraceMode::Chronological).descending);
-        assert!(!trace.controls.get(TraceMode::Chronological).follow);
+        assert!(!trace.controls.get(TraceMode::Chronological).descending);
+        assert!(trace.controls.get(TraceMode::Chronological).follow);
         assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
-        assert!(!trace.jump_to_live_pending);
+        assert!(trace.jump_to_live_pending);
     }
 
     #[test]
