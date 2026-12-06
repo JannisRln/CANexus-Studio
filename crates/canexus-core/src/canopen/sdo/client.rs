@@ -707,7 +707,7 @@ impl<'a> Transfer<'a> {
                         Error::ToggleMismatch => Some(0x0503_0000),
                         Error::SizeMismatch => Some(0x0607_0010),
                         Error::CapacityExceeded => Some(0x0607_0012),
-                        Error::UnexpectedMessage => Some(0x0504_0001),
+                        Error::UnexpectedMessage | Error::Unsupported(_) => Some(0x0504_0001),
                         _ => None,
                     };
                 }

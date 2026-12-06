@@ -542,6 +542,29 @@ fn remote_abort_does_not_create_outgoing_abort_proposal() {
 }
 
 #[test]
+fn unsupported_mode_failure_preserves_reason_and_proposes_command_abort() {
+    let c = config(1, 44);
+    let permit = auth(c);
+    let mut transfer = Transfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let outgoing = proposal(&mut transfer, ms(0), permit);
+    transfer
+        .confirm(outgoing.token, true, ms(0), permit)
+        .unwrap();
+    let unsupported = observed(1, frame(0x581, &init(0xa0, OBJECT, [0; 4])));
+    assert_eq!(
+        transfer.on_rx(44, &unsupported, ms(1), permit),
+        Err(Error::Unsupported(0xa0))
+    );
+    assert_eq!(transfer.status(), Status::Failed(Error::Unsupported(0xa0)));
+    let abort = transfer.propose_abort(permit).unwrap().unwrap();
+    assert_eq!(
+        u32::from_le_bytes(abort.frame.data()[4..8].try_into().unwrap()),
+        0x0504_0001
+    );
+    assert_eq!(transfer.status(), Status::Failed(Error::Unsupported(0xa0)));
+}
+
+#[test]
 fn access_unknown_object_and_length_abort_codes_retain_provenance() {
     let mut server = simulator(1, &[1, 2]);
     let mut tick = 0;
