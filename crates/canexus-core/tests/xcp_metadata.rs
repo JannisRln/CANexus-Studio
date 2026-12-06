@@ -1,6 +1,6 @@
 use canexus_core::xcp::metadata::{
-    Conversion, ConversionError, Definitions, ErrorKind, FileKind, Input, Limits, Metadata,
-    Origin, SymbolRef,
+    Conversion, ConversionError, Definitions, ErrorKind, FileKind, Input, Limits, Metadata, Origin,
+    SymbolRef,
 };
 
 const ALIASES: &[u8] = br#"{
@@ -45,7 +45,11 @@ const METADATA: &[u8] = br#"{
 }"#;
 
 fn input<'a>(source: &'a str, kind: FileKind, bytes: &'a [u8]) -> Input<'a> {
-    Input { source, kind, bytes }
+    Input {
+        source,
+        kind,
+        bytes,
+    }
 }
 
 fn alias(id: &str) -> SymbolRef {
@@ -69,7 +73,9 @@ fn separate_documents_keep_stable_ids_and_unresolved_references() {
     assert_eq!(metadata.metadata.raw(100.0), Ok(200.0));
     assert_eq!(metadata.origin.source, "metadata/motor.json");
     assert!(definitions.alias("motor.not_yet_defined").is_none());
-    assert!(definitions.metadata(&alias("motor.not_yet_defined")).is_some());
+    assert!(definitions
+        .metadata(&alias("motor.not_yet_defined"))
+        .is_some());
     assert_eq!(definitions.metadata_entries().count(), 3);
     let reversed = [inputs[1], inputs[0]];
     let second = Definitions::load(&reversed, Limits::default()).unwrap();
@@ -94,16 +100,19 @@ fn duplicate_alias_and_metadata_errors_are_deterministic_with_provenance() {
         assert_eq!(first, second);
         assert_eq!(first.source, "b.json");
         assert_eq!(first.record, Some(0));
-        let previous = Origin { source: "a.json".into(), record: 0 };
+        let previous = Origin {
+            source: "a.json".into(),
+            record: 0,
+        };
         match kind {
             FileKind::Aliases => assert_eq!(
                 first.kind,
-                ErrorKind::DuplicateAlias { id: "motor.speed".into(), previous }
+                ErrorKind::DuplicateAlias {
+                    id: "motor.speed".into(),
+                    previous
+                }
             ),
-            FileKind::Metadata => assert_eq!(
-                first.kind,
-                ErrorKind::DuplicateMetadata { previous }
-            ),
+            FileKind::Metadata => assert_eq!(first.kind, ErrorKind::DuplicateMetadata { previous }),
         }
     }
 }
@@ -130,7 +139,12 @@ fn schema_rejects_addresses_permissions_and_duplicate_fields() {
     }
     let bytes = br#"{"schema_version":2,"namespace":"m","symbols":[]}"#;
     assert_eq!(
-        Definitions::load(&[input("a.json", FileKind::Aliases, bytes)], Limits::default()).unwrap_err().kind,
+        Definitions::load(
+            &[input("a.json", FileKind::Aliases, bytes)],
+            Limits::default()
+        )
+        .unwrap_err()
+        .kind,
         ErrorKind::UnsupportedVersion(2)
     );
 }
@@ -164,18 +178,39 @@ fn parsing_limits_and_duplicate_sources_are_enforced() {
         input("metadata.json", FileKind::Metadata, METADATA),
     ];
     for limits in [
-        Limits { max_files: 1, ..Limits::default() },
-        Limits { max_file_bytes: 8, ..Limits::default() },
-        Limits { max_total_bytes: ALIASES.len() + METADATA.len() - 1, ..Limits::default() },
-        Limits { max_entries: 3, ..Limits::default() },
+        Limits {
+            max_files: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_file_bytes: 8,
+            ..Limits::default()
+        },
+        Limits {
+            max_total_bytes: ALIASES.len() + METADATA.len() - 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_entries: 3,
+            ..Limits::default()
+        },
     ] {
-        assert_eq!(Definitions::load(&inputs, limits).unwrap_err().kind, ErrorKind::LimitExceeded);
+        assert_eq!(
+            Definitions::load(&inputs, limits).unwrap_err().kind,
+            ErrorKind::LimitExceeded
+        );
     }
     assert_eq!(
-        Definitions::load(&[inputs[0], inputs[0]], Limits::default()).unwrap_err().kind,
+        Definitions::load(&[inputs[0], inputs[0]], Limits::default())
+            .unwrap_err()
+            .kind,
         ErrorKind::DuplicateSource
     );
-    assert!(Definitions::load(&[], Limits::default()).unwrap().aliases().next().is_none());
+    assert!(Definitions::load(&[], Limits::default())
+        .unwrap()
+        .aliases()
+        .next()
+        .is_none());
 }
 
 #[test]
@@ -183,7 +218,10 @@ fn physical_conversion_enforces_finite_numbers_and_write_candidate_limits() {
     let meta = Metadata {
         min: Some(-40.0),
         max: Some(100.0),
-        conversion: Conversion::Linear { scale: -0.5, offset: 100.0 },
+        conversion: Conversion::Linear {
+            scale: -0.5,
+            offset: 100.0,
+        },
         ..Metadata::default()
     };
     assert_eq!(meta.physical(20.0), Ok(90.0));
@@ -193,12 +231,21 @@ fn physical_conversion_enforces_finite_numbers_and_write_candidate_limits() {
     assert_eq!(meta.raw(100.1), Err(ConversionError::OutsidePhysicalLimits));
     assert_eq!(meta.physical(1000.0), Ok(-400.0));
     assert_eq!(meta.raw(f64::NAN), Err(ConversionError::NonFinite));
-    assert_eq!(meta.physical(f64::INFINITY), Err(ConversionError::NonFinite));
+    assert_eq!(
+        meta.physical(f64::INFINITY),
+        Err(ConversionError::NonFinite)
+    );
     let huge = Metadata {
-        conversion: Conversion::Linear { scale: f64::MAX, offset: 0.0 },
+        conversion: Conversion::Linear {
+            scale: f64::MAX,
+            offset: 0.0,
+        },
         ..Metadata::default()
     };
     assert_eq!(huge.physical(2.0), Err(ConversionError::NonFinite));
-    let invalid = Metadata { min: Some(f64::NAN), ..Metadata::default() };
+    let invalid = Metadata {
+        min: Some(f64::NAN),
+        ..Metadata::default()
+    };
     assert_eq!(invalid.raw(1.0), Err(ConversionError::InvalidMetadata));
 }
