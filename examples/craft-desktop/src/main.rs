@@ -160,11 +160,23 @@ impl Trace {
     fn jump_to_live(&mut self) {
         self.mode = TraceMode::Chronological;
         let controls = self.controls.get_mut(self.mode);
-        controls.sort = Column::Sequence;
-        controls.descending = false;
-        controls.follow = true;
-        self.jump_to_live_pending = true;
+        // Keep the chronological analysis sort. Following is only meaningful
+        // for the live end when rows remain in ascending sequence order.
+        controls.follow = controls.sort == Column::Sequence && !controls.descending;
+        self.jump_to_live_pending = controls.follow;
         self.page_anchor = SequenceAnchor::Latest;
+    }
+
+    /// Applies a header sort. Manual chronological sorting pauses only this
+    /// Trace's live following; Fixed row ordering remains independent.
+    fn set_sort(&mut self, column: Column) {
+        let controls = self.controls.get_mut(self.mode);
+        controls.descending = controls.sort == column && !controls.descending;
+        controls.sort = column;
+        if self.mode == TraceMode::Chronological {
+            controls.follow = false;
+        }
+        self.jump_to_live_pending = false;
     }
 
     /// Whether this view is away from the live end: frozen, paged back, or
@@ -771,7 +783,6 @@ impl Panels<'_> {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let controls = trace.controls.get_mut(mode);
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -779,8 +790,12 @@ impl Panels<'_> {
                     } else {
                         label.to_owned()
                     };
-                    let label = if controls.sort == column {
-                        format!("{label} {}", if controls.descending { "↓" } else { "↑" })
+                    let (sort, descending) = {
+                        let controls = trace.controls.get(mode);
+                        (controls.sort, controls.descending)
+                    };
+                    let label = if sort == column {
+                        format!("{label} {}", if descending { "↓" } else { "↑" })
                     } else {
                         label
                     };
@@ -790,8 +805,7 @@ impl Panels<'_> {
                     );
                     header.clone().on_hover_text("Shift+F10 to open column filter");
                     if header.clicked() {
-                        controls.descending = controls.sort == column && !controls.descending;
-                        controls.sort = column;
+                        trace.set_sort(column);
                     }
                     header.dnd_set_drag_payload(TraceColumnDrag {
                         panel: *panel,
@@ -3020,14 +3034,67 @@ mod tests {
         assert_eq!(app.trace.mode, TraceMode::Chronological);
         let chronological = app.trace.controls.get(TraceMode::Chronological);
         assert_eq!(chronological.id, "123");
-        assert_eq!(chronological.sort, Column::Sequence);
-        assert!(!chronological.descending);
-        assert!(chronological.follow);
-        assert!(app.trace.jump_to_live_pending);
+        assert_eq!(chronological.sort, Column::Id);
+        assert!(chronological.descending);
+        assert!(!chronological.follow);
+        assert!(!app.trace.jump_to_live_pending);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
         assert_eq!(app.trace.controls.get(TraceMode::Fixed).sort, Column::Count);
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
         assert_eq!(app.comparison_trace.selected, Some(snapshot.rows[0]));
         assert!(!app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
+    fn chronological_manual_sort_pauses_only_that_trace() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace::default();
+        primary.set_sort(Column::Id);
+
+        assert_eq!(
+            primary.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+        assert!(comparison.controls.get(TraceMode::Chronological).follow);
+
+        // Toggling direction remains a manual sort and keeps following paused.
+        primary.set_sort(Column::Id);
+        assert!(primary.controls.get(TraceMode::Chronological).descending);
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+    }
+
+    #[test]
+    fn fixed_manual_sort_does_not_change_follow_state() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.set_sort(Column::Data);
+        assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
+        assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn jump_to_live_keeps_chronological_sort_and_only_follows_sequence_order() {
+        let mut trace = Trace::default();
+        {
+            let controls = trace.controls.get_mut(TraceMode::Chronological);
+            controls.sort = Column::Time;
+            controls.descending = true;
+            controls.follow = false;
+        }
+        trace.mode = TraceMode::Fixed;
+        trace.jump_to_live();
+        assert_eq!(trace.mode, TraceMode::Chronological);
+        assert_eq!(
+            trace.controls.get(TraceMode::Chronological).sort,
+            Column::Time
+        );
+        assert!(trace.controls.get(TraceMode::Chronological).descending);
+        assert!(!trace.controls.get(TraceMode::Chronological).follow);
+        assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
+        assert!(!trace.jump_to_live_pending);
     }
 
     #[test]
