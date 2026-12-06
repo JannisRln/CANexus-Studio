@@ -202,6 +202,14 @@ pub struct MemberLayout {
     pub byte_size: u64,
 }
 
+/// Byte range of an array element relative to the complete array.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ElementLayout {
+    pub type_id: DieId,
+    pub byte_offset: u64,
+    pub byte_size: u64,
+}
+
 /// All parsed entries, including scopes and unresolved types, in DIE order.
 #[derive(Debug)]
 pub struct Catalog<'a> {
@@ -498,6 +506,104 @@ impl<'a> Catalog<'a> {
         Err(ResolveError::ReferenceCycleOrLimit)
     }
 
+    /// Resolves a packed fixed-size array element by zero-based ordinals.
+    ///
+    /// The caller supplies one ordinal per DWARF subrange, not a language-level
+    /// index. Only explicit row/column ordering or the C/C++ default is used.
+    /// Dynamic bounds, non-packed strides and inconsistent sizes fail closed.
+    pub fn array_element_layout(
+        &self,
+        id: DieId,
+        ordinals: &[u64],
+    ) -> Result<ElementLayout, ResolveError> {
+        let array = self.underlying_type(id)?;
+        if array.kind != Kind::Array || is_declaration(array) {
+            return Err(ResolveError::Unsupported);
+        }
+        let Fact::Value(type_id) = array.type_ref else {
+            return Err(ResolveError::Unsupported);
+        };
+        let byte_size = size(self.underlying_type(type_id)?)?;
+        if array.bit_stride != Fact::Missing {
+            return Err(ResolveError::Unsupported);
+        }
+        if array.byte_stride != Fact::Missing
+            && !matches!(array.byte_stride, Fact::Value(value) if value.nonnegative() == Some(byte_size))
+        {
+            return Err(ResolveError::Unsupported);
+        }
+        let c_language = self.c_language(array)?;
+        let mut count = 0usize;
+        let mut total = 1u64;
+        let mut row_major = 0u64;
+        let mut column_major = 0u64;
+        for dimension in self.children(array.id) {
+            if dimension.kind != Kind::Subrange {
+                continue;
+            }
+            if dimension.bit_stride != Fact::Missing || dimension.byte_stride != Fact::Missing {
+                return Err(ResolveError::Unsupported);
+            }
+            let ordinal = *ordinals.get(count).ok_or(ResolveError::InvalidBounds)?;
+            let length = dimension_length(dimension, c_language)?;
+            if ordinal >= length {
+                return Err(ResolveError::InvalidBounds);
+            }
+            row_major = row_major
+                .checked_mul(length)
+                .and_then(|offset| offset.checked_add(ordinal))
+                .ok_or(ResolveError::InvalidBounds)?;
+            column_major = ordinal
+                .checked_mul(total)
+                .and_then(|offset| offset.checked_add(column_major))
+                .ok_or(ResolveError::InvalidBounds)?;
+            total = total.checked_mul(length).ok_or(ResolveError::InvalidBounds)?;
+            count += 1;
+        }
+        if count == 0 || count != ordinals.len() {
+            return Err(ResolveError::InvalidBounds);
+        }
+        let offset = match array.ordering {
+            Fact::Value(0) => row_major,
+            Fact::Value(1) => column_major,
+            Fact::Missing if count == 1 || c_language => row_major,
+            _ => return Err(ResolveError::Unsupported),
+        };
+        let total_size = total.checked_mul(byte_size).ok_or(ResolveError::InvalidBounds)?;
+        if array.byte_size != Fact::Missing && size(array)? != total_size {
+            return Err(ResolveError::InvalidBounds);
+        }
+        let byte_offset = offset.checked_mul(byte_size).ok_or(ResolveError::InvalidBounds)?;
+        Ok(ElementLayout {
+            type_id,
+            byte_offset,
+            byte_size,
+        })
+    }
+
+    fn c_language(&self, node: &Node<'a>) -> Result<bool, ResolveError> {
+        let mut node = node;
+        for _ in 0..=128 {
+            if let Fact::Value(language) = node.language {
+                return Ok([
+                    gimli::DW_LANG_C89.0,
+                    gimli::DW_LANG_C.0,
+                    gimli::DW_LANG_C_plus_plus.0,
+                    gimli::DW_LANG_C99.0,
+                    gimli::DW_LANG_C11.0,
+                    gimli::DW_LANG_C_plus_plus_03.0,
+                    gimli::DW_LANG_C_plus_plus_11.0,
+                    gimli::DW_LANG_C_plus_plus_14.0,
+                ].contains(&language));
+            }
+            let Some(parent) = node.parent else {
+                return Ok(false);
+            };
+            node = self.get(parent).ok_or(ResolveError::Missing)?;
+        }
+        Err(ResolveError::ReferenceCycleOrLimit)
+    }
+
     /// Computes a non-bitfield member's byte range from explicit target layout.
     /// No union offset, dynamic expression, missing size, or type is guessed.
     pub fn member_layout(&self, owner: DieId, name: &[u8]) -> Result<MemberLayout, ResolveError> {
@@ -546,5 +652,39 @@ fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
         Fact::Value(value) => value.nonnegative().filter(|&value| value != 0).ok_or(ResolveError::InvalidBounds),
         Fact::Missing if matches!(node.kind, Kind::Pointer | Kind::Reference) && node.address_class == Fact::Missing && matches!(node.address_size, 1 | 2 | 4 | 8) => Ok(u64::from(node.address_size)),
         _ => Err(ResolveError::Unsupported),
+    }
+}
+
+fn dimension_length(node: &Node<'_>, c_language: bool) -> Result<u64, ResolveError> {
+    let count = match node.count {
+        Fact::Value(value) => Some(value.nonnegative().ok_or(ResolveError::InvalidBounds)?),
+        Fact::Missing => None,
+        Fact::Unsupported => return Err(ResolveError::Unsupported),
+    };
+    let lower = match node.lower_bound {
+        Fact::Value(value) => Some(wide_number(value)),
+        Fact::Missing if c_language => Some(0),
+        Fact::Missing => None,
+        Fact::Unsupported => return Err(ResolveError::Unsupported),
+    };
+    let from_bounds = match (lower, node.upper_bound) {
+        (Some(lower), Fact::Value(upper)) => {
+            let length = wide_number(upper) - lower + 1;
+            Some(u64::try_from(length).map_err(|_| ResolveError::InvalidBounds)?)
+        }
+        (_, Fact::Missing) | (None, Fact::Value(_)) => None,
+        (_, Fact::Unsupported) => return Err(ResolveError::Unsupported),
+    };
+    match (count, from_bounds) {
+        (Some(count), Some(bounds)) if count != bounds => Err(ResolveError::InvalidBounds),
+        (Some(count), _) | (_, Some(count)) => Ok(count),
+        _ => Err(ResolveError::Unsupported),
+    }
+}
+
+fn wide_number(number: Number) -> i128 {
+    match number {
+        Number::Signed(value) => i128::from(value),
+        Number::Unsigned(value) => i128::from(value),
     }
 }
