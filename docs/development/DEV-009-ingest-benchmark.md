@@ -208,3 +208,17 @@ Dedicated reference hardware, repeat trials, concurrent desktop and recorder
 coverage, and burst-profile acceptance remain open. The raw counters and
 resource metadata are under
 `/workspace/canexus-benchmark-evidence/burst-reserve/30min-q256/`.
+
+### Current-main 60-second follow-up (2026-12-06)
+
+An optimized Rust 1.100.0 build of main `38c1b3760c0b945c8476c746853e5b358722878e`
+ran the same publication-feature workload with `54000 60000 catch-up 256`.
+It offered, accepted and delivered 3,240,000 events with matching checksums,
+zero receiver overflows or shared-budget rejections, and exit status 0.
+The measured offer rate was 51,377 events/s. Wall time was 63.073 s and
+peak process RSS was 11,136 KiB via Linux `wait4`. Receiver queue peaks
+were 48, 16, 11 and 14 batches. Shared batch backing peaked at 10,013,120
+bytes. Publication p99 was within 1.100 ms and the separate fixture-to-Trace
+p99 was within 1.180 ms. The raw sample and executable hash are under
+`/workspace/canexus-benchmark-evidence/dec06-current-main-60s/`.
+This short shared-host diagnostic leaves sustained reference acceptance open.
