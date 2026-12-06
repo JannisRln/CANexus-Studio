@@ -541,7 +541,7 @@ impl<'a> Catalog<'a> {
             .partition_point(|&index| self.nodes[index].name <= Some(name));
         self.variable_index[start..end]
             .iter()
-            .map(|&index| &self.nodes[index])
+            .map(move |&index| &self.nodes[index])
     }
 
     /// Unwraps only aliases and qualifiers, never a pointer or reference.
