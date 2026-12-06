@@ -53,6 +53,7 @@ pub struct RecordingUi {
     range_start_text: String,
     range_end_text: String,
     range_input_error: Option<String>,
+    pending_loop: Option<bool>,
     signals: Option<SignalFeed>,
 }
 
@@ -72,6 +73,7 @@ impl RecordingUi {
             range_start_text: String::new(),
             range_end_text: String::new(),
             range_input_error: None,
+            pending_loop: None,
             signals: None,
         }
     }
@@ -130,7 +132,7 @@ impl RecordingUi {
                     Ok(session) => {
                         self.offline = Some(session);
                         self.open_message = None;
-                        self.seek_drag = None;
+                        self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
                     }
                     Err(error) => self.open_message = Some(error),
@@ -281,6 +283,15 @@ impl RecordingUi {
         }
     }
 
+    /// Drops per-recording replay inputs so they cannot leak into another recording.
+    fn reset_replay_inputs(&mut self) {
+        self.seek_drag = None;
+        self.range_start_text.clear();
+        self.range_end_text.clear();
+        self.range_input_error = None;
+        self.pending_loop = None;
+    }
+
     fn begin_open(&mut self) {
         self.open_message = None;
         match OpenJob::start(PathBuf::from(self.open_path.trim())) {
@@ -366,12 +377,19 @@ impl RecordingUi {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let mut looping = status.looping;
+            if self
+                .pending_loop
+                .is_some_and(|wanted| wanted == status.looping || status.range_error.is_some())
+            {
+                self.pending_loop = None;
+            }
+            let mut looping = self.pending_loop.unwrap_or(status.looping);
             if ui
                 .checkbox(&mut looping, "Loop")
                 .accessible_name("Replay Loop")
                 .changed()
             {
+                self.pending_loop = Some(looping);
                 session.set_loop(looping);
             }
             ui.label("Range start (s)");
@@ -463,7 +481,7 @@ impl RecordingUi {
         }
         if close {
             self.offline = None;
-            self.seek_drag = None;
+            self.reset_replay_inputs();
             return Some(ViewChange::SourceSwitched);
         }
         seeked.then_some(ViewChange::Seeked)
@@ -519,7 +537,17 @@ fn parse_seconds(text: &str, what: &str) -> Result<u64, String> {
 /// re-validates against its real bounds.
 fn parse_range(start: &str, end: &str, duration_ns: u64) -> Result<(u64, u64), String> {
     let start_ns = parse_seconds(start, "start")?;
-    let end_ns = parse_seconds(end, "end")?;
+    let end_ns = if end.trim().is_empty() {
+        duration_ns
+    } else {
+        parse_seconds(end, "end")?
+    };
+    // Millisecond display rounding may land just past the end.
+    let end_ns = if end_ns > duration_ns && end_ns - duration_ns <= 1_000_000 {
+        duration_ns
+    } else {
+        end_ns
+    };
     if start_ns >= end_ns {
         return Err("Range start must be before its end".into());
     }
@@ -630,6 +658,14 @@ mod tests {
         assert!(parse_range("", "1", 5_000_000_000)
             .unwrap_err()
             .contains("start"));
+        assert_eq!(
+            parse_range("1", "", 5_000_000_000),
+            Ok((1_000_000_000, 5_000_000_000))
+        );
+        assert_eq!(
+            parse_range("1", "5.0004", 5_000_000_000),
+            Ok((1_000_000_000, 5_000_000_000))
+        );
         assert!(parse_range("a", "1", 5_000_000_000)
             .unwrap_err()
             .contains("not a number"));
@@ -671,5 +707,19 @@ mod tests {
             range_summary(&status),
             "Range: 1.000 s to 2.500 s, loop 3 done"
         );
+    }
+
+    #[test]
+    fn replay_inputs_are_reset_for_a_new_recording() {
+        let mut ui = RecordingUi::new();
+        ui.range_start_text = "1".into();
+        ui.range_end_text = "2".into();
+        ui.range_input_error = Some("x".into());
+        ui.pending_loop = Some(true);
+        ui.seek_drag = Some(0.5);
+        ui.reset_replay_inputs();
+        assert!(ui.range_start_text.is_empty() && ui.range_end_text.is_empty());
+        assert!(ui.range_input_error.is_none() && ui.pending_loop.is_none());
+        assert!(ui.seek_drag.is_none());
     }
 }
