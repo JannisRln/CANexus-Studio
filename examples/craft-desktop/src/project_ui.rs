@@ -438,7 +438,8 @@ mod tests {
         let project = ui.open_project().expect("project open");
         let shown = project.instance.context().project_dir().to_path_buf();
         assert!(!shown.components().any(|c| c == Component::ParentDir));
-        assert_eq!(shown, fs::canonicalize(dir.path()).unwrap());
+        // Same normalization as the code under test (no `\\?\` on Windows).
+        assert_eq!(shown, strip_verbatim(fs::canonicalize(dir.path()).unwrap()));
         assert_eq!(signals.project_dbc_count(), 1);
         // A nonexistent parent is a load error.
         open(
