@@ -14,7 +14,10 @@ use std::{
 };
 
 pub mod pcapng;
+pub mod reader;
 pub mod recovery;
+pub mod replay;
+pub mod segments;
 
 use crate::ingest::SharedBatch;
 

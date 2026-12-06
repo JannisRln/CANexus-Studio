@@ -268,6 +268,11 @@ enum PanelId {
     Trace,
     ComparisonTrace,
     Inspector,
+    Diagnostics,
+    Signals,
+    Plot,
+    Send,
+    Trigger,
 }
 
 impl From<Panel> for PanelId {
@@ -276,6 +281,11 @@ impl From<Panel> for PanelId {
             Panel::Trace => Self::Trace,
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
+            Panel::Diagnostics => Self::Diagnostics,
+            Panel::Signals => Self::Signals,
+            Panel::Plot => Self::Plot,
+            Panel::Send => Self::Send,
+            Panel::Trigger => Self::Trigger,
         }
     }
 }
@@ -286,6 +296,11 @@ impl From<PanelId> for Panel {
             PanelId::Trace => Self::Trace,
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
+            PanelId::Diagnostics => Self::Diagnostics,
+            PanelId::Signals => Self::Signals,
+            PanelId::Plot => Self::Plot,
+            PanelId::Send => Self::Send,
+            PanelId::Trigger => Self::Trigger,
         }
     }
 }
@@ -671,6 +686,137 @@ mod tests {
         assert!(saved.column_presets.is_empty());
         assert_eq!(saved.trace_preferences, None);
         assert_eq!(saved.comparison_preferences, None);
+    }
+
+    #[test]
+    fn layouts_saved_before_signals_and_plot_still_load_and_new_panels_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: no Signals or Plot panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Signals) && !old.contains(&Panel::Plot));
+        assert!(old.contains(&Panel::Diagnostics));
+        assert!(load(&path).unwrap().is_some());
+
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Signals) && current.contains(&Panel::Plot));
+        save_layout(&path, &current).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"signals\"") && text.contains("\"plot\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
+    }
+
+    #[test]
+    fn layouts_saved_before_send_load_and_the_send_panel_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: no Send panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace","signals","plot"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Send));
+        assert!(old.contains(&Panel::Diagnostics) && old.contains(&Panel::Signals));
+        assert!(load(&path).unwrap().is_some());
+
+        // The default layout groups Send with Inspector and Diagnostics.
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Send));
+        let Some(Node::Split { second, .. }) = &current.root else {
+            panic!("default layout splits the workspace");
+        };
+        assert_eq!(
+            **second,
+            Node::Tabs {
+                panels: vec![
+                    Panel::Inspector,
+                    Panel::Diagnostics,
+                    Panel::Send,
+                    Panel::Trigger
+                ],
+                active: 0,
+            }
+        );
+        save_layout(&path, &current).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"send\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
+    }
+
+    #[test]
+    fn layouts_saved_before_trigger_load_without_it_and_the_trigger_panel_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: Send, but no Trigger panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace","signals","plot"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics","send"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Trigger));
+        assert!(old.contains(&Panel::Send) && old.contains(&Panel::Diagnostics));
+        assert!(load(&path).unwrap().is_some());
+
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Trigger));
+        save_layout(&path, &current).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"trigger\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
+    }
+
+    #[test]
+    fn layouts_saved_with_the_even_trace_split_keep_their_ratio_and_default_favours_trace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // Earlier releases split Trace and Comparison Trace 50/50; a saved
+        // layout must keep that user-visible choice.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"vertical","size":{"ratio":0.5},"first":{"kind":"tabs","panels":["trace"],"active":"trace"},"second":{"kind":"tabs","panels":["comparison_trace"],"active":"comparison_trace"}}}"#,
+        )
+        .unwrap();
+        let Some(Node::Split { size, .. }) = loaded_layout(&path).unwrap().unwrap().root else {
+            panic!("saved layout is a split");
+        };
+        assert_eq!(size, SplitSize::Ratio(0.5));
+
+        let Some(Node::Split { first, .. }) = crate::default_layout().root else {
+            panic!("default layout splits the workspace");
+        };
+        let Node::Split { size, .. } = *first else {
+            panic!("default layout stacks the Trace panels");
+        };
+        assert!(matches!(size, SplitSize::Ratio(ratio) if ratio > 0.5));
+    }
+
+    #[test]
+    fn layout_without_diagnostics_restores_and_diagnostics_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // A version 1 layout saved before the Diagnostics panel existed.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"tabs","panels":["trace","comparison_trace","inspector"],"active":"inspector"}}"#,
+        )
+        .unwrap();
+        let layout = loaded_layout(&path).unwrap().unwrap();
+        assert!(!layout.contains(&Panel::Diagnostics));
+        assert!(layout.contains(&Panel::Inspector));
+
+        let with_diagnostics = crate::default_layout();
+        assert!(with_diagnostics.contains(&Panel::Diagnostics));
+        save_layout(&path, &with_diagnostics).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"diagnostics\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(with_diagnostics));
     }
 
     #[test]
