@@ -75,4 +75,6 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 Acceptance: two checkouts resolve distinct DBCs; local view edits leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
 
-Open: preset sharing/override schema and local mapping identity.
+Local mapping identity and store: see DEV-DEC-020 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects are unmapped).
+
+Open: preset sharing/override schema.
