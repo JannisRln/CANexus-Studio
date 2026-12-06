@@ -656,11 +656,9 @@ pub fn resolve<'catalog, 'elf>(
     if !selector.is_valid() {
         return Err(ResolutionError::InvalidSelector);
     }
-    let mut candidates = catalog.nodes().iter().filter(|node| {
-        node.kind == Kind::Variable
-            && node.name == Some(selector.root.as_bytes())
-            && matches_context(catalog, node, selector)
-    });
+    let mut candidates = catalog
+        .variables(selector.root.as_bytes())
+        .filter(|node| matches_context(catalog, node, selector));
     let root = candidates.next().ok_or(ResolutionError::MissingVariable)?;
     if candidates.next().is_some() {
         return Err(ResolutionError::AmbiguousVariable);
