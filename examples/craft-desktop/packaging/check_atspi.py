@@ -92,8 +92,12 @@ def flatten(node):
             yield from flatten(child)
 
 
-def query_nodes(name, role, app_process):
-    """Walk one fresh registry snapshot and return matches plus diagnostic names."""
+def query_nodes(name, role, app_process, actionable=False):
+    """Walk one fresh registry snapshot and return matches plus diagnostic names.
+
+    With ``actionable`` only nodes exposing the AT-SPI Action interface match,
+    so a same-named static label cannot shadow the control a test clicks.
+    """
     matches = []
     sample = []
     name_matches = name.match if isinstance(name, re.Pattern) else name.__eq__
@@ -111,17 +115,21 @@ def query_nodes(name, role, app_process):
             if len(sample) < 20:
                 sample.append(node_name)
             if name_matches(node_name) and (role is None or node.getRole() == role):
+                if actionable and node.get_action_iface() is None:
+                    continue
                 matches.append(node)
     return matches, sample
 
 
-def find(name, role=None, timeout=6, *, absent=False, app_process):
+def find(name, role=None, timeout=6, *, absent=False, actionable=False, app_process):
     deadline = monotonic() + timeout
     last_sample = []
     transient_timeout = False
     while monotonic() < deadline:
         result = query_with_transient_retry(
-            lambda: query_nodes(name, role, app_process), deadline, app_process
+            lambda: query_nodes(name, role, app_process, actionable),
+            deadline,
+            app_process,
         )
         if result is _RETRY_DEADLINE:
             transient_timeout = True
@@ -145,7 +153,8 @@ def find(name, role=None, timeout=6, *, absent=False, app_process):
 
 
 def click(name, role=None, *, app_process):
-    actions = find(name, role, app_process=app_process).queryAction()
+    node = find(name, role, actionable=True, app_process=app_process)
+    actions = node.queryAction()
     for index in range(actions.nActions):
         if actions.getName(index) == "click":
             if actions.doAction(index):

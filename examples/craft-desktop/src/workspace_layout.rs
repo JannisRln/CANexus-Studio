@@ -271,6 +271,7 @@ enum PanelId {
     Diagnostics,
     Signals,
     Plot,
+    Send,
 }
 
 impl From<Panel> for PanelId {
@@ -282,6 +283,7 @@ impl From<Panel> for PanelId {
             Panel::Diagnostics => Self::Diagnostics,
             Panel::Signals => Self::Signals,
             Panel::Plot => Self::Plot,
+            Panel::Send => Self::Send,
         }
     }
 }
@@ -295,6 +297,7 @@ impl From<PanelId> for Panel {
             PanelId::Diagnostics => Self::Diagnostics,
             PanelId::Signals => Self::Signals,
             PanelId::Plot => Self::Plot,
+            PanelId::Send => Self::Send,
         }
     }
 }
@@ -702,6 +705,39 @@ mod tests {
         save_layout(&path, &current).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"signals\"") && text.contains("\"plot\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
+    }
+
+    #[test]
+    fn layouts_saved_before_send_load_and_the_send_panel_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: no Send panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace","signals","plot"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Send));
+        assert!(old.contains(&Panel::Diagnostics) && old.contains(&Panel::Signals));
+        assert!(load(&path).unwrap().is_some());
+
+        // The default layout groups Send with Inspector and Diagnostics.
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Send));
+        let Some(Node::Split { second, .. }) = &current.root else {
+            panic!("default layout splits the workspace");
+        };
+        assert_eq!(
+            **second,
+            Node::Tabs {
+                panels: vec![Panel::Inspector, Panel::Diagnostics, Panel::Send],
+                active: 0,
+            }
+        );
+        save_layout(&path, &current).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"send\""));
         assert_eq!(loaded_layout(&path).unwrap(), Some(current));
     }
 
