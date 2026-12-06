@@ -74,3 +74,21 @@ No blanket Vector Linux claim.
 | REQ-CORE-002/003 | Existing bounded CaptureInput | Partial; worker and driver health integration, performance evidence pending |
 
 No shared BACKLOG/STATUS changes while this feature branch is unmerged.
+
+## Hardware-free contract and headless probe
+
+The separate native-contract workflow builds a C++ fixture with no SDK,
+loads it through the real Rust ABI, and checks discovery, stale selection,
+Classic/FD frames, driver overflow, clock reset, fault latch, and close.
+This is ABI evidence, not vendor-driver evidence.
+
+Discover hardware (replace the library path with the installed trusted shim):
+
+```sh
+cargo run --locked -p canexus-hardware --example hardware_probe -- /absolute/path/to/shim
+```
+
+For a finite Classic receive-only test, append the exact discovered channel,
+device ID, controller number, nominal bitrate and seconds to that command.
+FD capture is available through the explicit Timing API, not this CLI probe.
+No automatic channel selection, TX or physical bus confirmation is implied.

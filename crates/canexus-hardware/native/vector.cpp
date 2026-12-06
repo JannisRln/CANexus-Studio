@@ -132,7 +132,7 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         }
         if (event.tag == XL_CAN_EV_TAG_CHIP_STATE) {
             *status = event.tagData.canChipState.busStatus;
-            return 3;
+            return (*status & XL_CHIPSTAT_BUSOFF) ? -1 : 3;
         }
         if (event.tag != XL_CAN_EV_TAG_RX_OK && event.tag != XL_CAN_EV_TAG_TX_OK) {
             *status = event.tag;
@@ -164,7 +164,7 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         }
         if (event.tag == XL_CHIP_STATE) {
             *status = event.tagData.chipState.busStatus;
-            return 3;
+            return (*status & XL_CHIPSTAT_BUSOFF) ? -1 : 3;
         }
         if (event.tag != XL_RECEIVE_MSG) { *status = event.tag; return 4; }
         const auto& msg = event.tagData.msg;
@@ -172,6 +172,7 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
             *status = msg.flags;
             return 3;
         }
+        if (msg.dlc > 8) { *status = msg.dlc; return -1; }
         const auto flags = ((msg.flags & XL_CAN_MSG_FLAG_TX_COMPLETED) ? 16 : 0)
                          | ((msg.flags & XL_CAN_MSG_FLAG_REMOTE_FRAME) ? 32 : 0);
         decode(out, msg.id, static_cast<uint8_t>(flags), static_cast<uint8_t>(msg.dlc),

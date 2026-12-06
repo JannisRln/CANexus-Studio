@@ -66,6 +66,8 @@ int32_t read_status(uint32_t status) {
     if (status == PCAN_ERROR_QRCVEMPTY) return 0;
     if (status & PCAN_ERROR_BUSOFF) return -1;
     if (status & (PCAN_ERROR_QOVERRUN | PCAN_ERROR_OVERRUN)) return 2;
+    if ((status & ~(PCAN_ERROR_BUSLIGHT | PCAN_ERROR_BUSHEAVY | PCAN_ERROR_BUSPASSIVE)) == 0)
+        return 3;
     return -1;
 }
 }
@@ -146,8 +148,13 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         TPCANTimestampFD timestamp{};
         *status = CAN_ReadFD(context->channel, &msg, &timestamp);
         if (*status) return read_status(*status);
-        if (msg.MSGTYPE & (PCAN_MESSAGE_STATUS | PCAN_MESSAGE_ERRFRAME)) {
-            *status = msg.MSGTYPE;
+        if (msg.MSGTYPE & PCAN_MESSAGE_STATUS) {
+            *status = (uint32_t(msg.DATA[0]) << 24) | (uint32_t(msg.DATA[1]) << 16)
+                    | (uint32_t(msg.DATA[2]) << 8) | uint32_t(msg.DATA[3]);
+            return *status ? read_status(*status) : 3;
+        }
+        if (msg.MSGTYPE & PCAN_MESSAGE_ERRFRAME) {
+            *status = msg.DATA[0];
             return 3;
         }
         decode(out, msg.ID, msg.MSGTYPE, msg.DLC, msg.DATA, 64, timestamp);
@@ -156,8 +163,13 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         TPCANTimestamp timestamp{};
         *status = CAN_Read(context->channel, &msg, &timestamp);
         if (*status) return read_status(*status);
-        if (msg.MSGTYPE & (PCAN_MESSAGE_STATUS | PCAN_MESSAGE_ERRFRAME)) {
-            *status = msg.MSGTYPE;
+        if (msg.MSGTYPE & PCAN_MESSAGE_STATUS) {
+            *status = (uint32_t(msg.DATA[0]) << 24) | (uint32_t(msg.DATA[1]) << 16)
+                    | (uint32_t(msg.DATA[2]) << 8) | uint32_t(msg.DATA[3]);
+            return *status ? read_status(*status) : 3;
+        }
+        if (msg.MSGTYPE & PCAN_MESSAGE_ERRFRAME) {
+            *status = msg.DATA[0];
             return 3;
         }
         const uint64_t ticks = ((uint64_t(timestamp.millis_overflow) << 32)

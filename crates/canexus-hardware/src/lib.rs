@@ -63,16 +63,16 @@ impl Timing {
         if self.data_bitrate == 0 {
             return true;
         }
-        let phase = |rate, brp, tseg1, tseg2, sjw| {
-            let divisor = u64::from(brp) * (1 + u64::from(tseg1) + u64::from(tseg2));
+        let phase = |rate: u32, brp: u32, tseg1: u32, tseg2: u32, sjw: u32| {
+            let divisor = u128::from(brp) * (1 + u128::from(tseg1) + u128::from(tseg2));
             brp != 0
                 && tseg1 != 0
                 && tseg2 != 0
                 && sjw != 0
                 && sjw <= tseg2
                 && divisor != 0
-                && u64::from(self.clock_hz) % divisor == 0
-                && u64::from(self.clock_hz) / divisor == u64::from(rate)
+                && u128::from(self.clock_hz) % divisor == 0
+                && u128::from(self.clock_hz) / divisor == u128::from(rate)
         };
         self.data_bitrate >= self.nominal_bitrate
             && phase(
@@ -117,7 +117,8 @@ impl Default for Record {
 
 type Version = unsafe extern "C" fn() -> u32;
 type Discover = unsafe extern "C" fn(*mut Device, u32, *mut u32, *mut u32) -> i32;
-type Open = unsafe extern "C" fn(*const Device, *const Timing, *mut *mut std::ffi::c_void, *mut u32) -> i32;
+type Open =
+    unsafe extern "C" fn(*const Device, *const Timing, *mut *mut std::ffi::c_void, *mut u32) -> i32;
 type Read = unsafe extern "C" fn(*mut std::ffi::c_void, *mut Record, *mut u32) -> i32;
 type Close = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32;
 
@@ -133,6 +134,7 @@ pub enum Error {
     Frame(CanFrameError),
     SequenceExhausted,
     Closed,
+    Faulted,
     Session(SessionError),
 }
 
@@ -253,6 +255,8 @@ impl Adapter {
             domain,
             sequence: 0,
             last_ticks: None,
+            discontinuous: false,
+            faulted: false,
         })
     }
 }
@@ -266,12 +270,17 @@ pub struct Channel {
     domain: ClockDomainId,
     sequence: u64,
     last_ticks: Option<u64>,
+    discontinuous: bool,
+    faulted: bool,
 }
 
 impl Channel {
     /// Polls one driver event without waiting for a frame.
     pub fn poll(&mut self) -> Result<Poll, Error> {
         let handle = self.handle.ok_or(Error::Closed)?;
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
         let mut record = Record::default();
         let mut status = 0;
         // SAFETY: the handle is uniquely owned and the output buffer is live.
@@ -280,8 +289,12 @@ impl Channel {
             0 => Ok(Poll::Empty),
             1 => {
                 let frame = decode(&record)?;
-                let following = self.sequence.checked_add(1).ok_or(Error::SequenceExhausted)?;
-                let quality = if self.last_ticks.is_some_and(|last| record.ticks < last) {
+                let following = self
+                    .sequence
+                    .checked_add(1)
+                    .ok_or(Error::SequenceExhausted)?;
+                self.discontinuous |= self.last_ticks.is_some_and(|last| record.ticks < last);
+                let quality = if self.discontinuous {
                     TimestampQuality::Discontinuous
                 } else {
                     TimestampQuality::Uncorrelated
@@ -317,7 +330,10 @@ impl Channel {
             2 => Ok(Poll::Overflow(status)),
             3 => Ok(Poll::BusStatus(status)),
             4 => Ok(Poll::Other(status)),
-            _ => Err(Error::Driver(status)),
+            _ => {
+                self.faulted = true;
+                Err(Error::Driver(status))
+            }
         }
     }
 
@@ -405,7 +421,10 @@ mod tests {
             assert!(frame.id().is_extended());
             assert!(frame.flags().bit_rate_switch);
             assert!(frame.flags().error_state_indicator);
-            assert_eq!(Some(frame.data_len()), payload_len_from_dlc(CanFormat::Fd, dlc));
+            assert_eq!(
+                Some(frame.data_len()),
+                payload_len_from_dlc(CanFormat::Fd, dlc)
+            );
         }
     }
 
@@ -448,6 +467,10 @@ mod tests {
         assert!(!timing.valid());
         timing.data_sjw = 4;
         timing.clock_hz = 0;
+        assert!(!timing.valid());
+        timing.nominal_brp = u32::MAX;
+        timing.nominal_tseg1 = u32::MAX;
+        timing.nominal_tseg2 = u32::MAX;
         assert!(!timing.valid());
     }
 }
