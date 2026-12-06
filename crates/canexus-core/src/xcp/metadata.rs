@@ -167,15 +167,24 @@ pub enum ErrorKind {
     LimitExceeded,
     InvalidSource,
     DuplicateSource,
-    Json { line: usize, column: usize, message: String },
+    Json {
+        line: usize,
+        column: usize,
+        message: String,
+    },
     UnsupportedVersion(u32),
     InvalidNamespace,
     InvalidAlias,
     InvalidSelector,
     InvalidExpectedType,
     InvalidMetadata,
-    DuplicateAlias { id: String, previous: Origin },
-    DuplicateMetadata { previous: Origin },
+    DuplicateAlias {
+        id: String,
+        previous: Origin,
+    },
+    DuplicateMetadata {
+        previous: Origin,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,7 +223,9 @@ fn text_valid(value: &str, max: usize) -> bool {
 fn segment_valid(segment: &str) -> bool {
     !segment.is_empty()
         && segment.len() <= 128
-        && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn alias_valid(id: &str) -> bool {
@@ -226,14 +237,19 @@ impl SymbolKey {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         text_valid(&self.root, MAX_NAME)
-            && self.unit.as_ref().is_none_or(|unit| text_valid(unit, MAX_NAME))
+            && self
+                .unit
+                .as_ref()
+                .is_none_or(|unit| text_valid(unit, MAX_NAME))
             && self.scope.as_ref().is_none_or(|scope| {
                 scope.len() <= MAX_STEPS && scope.iter().all(|name| text_valid(name, MAX_NAME))
             })
             && self.steps.len() <= MAX_STEPS
             && self.steps.iter().all(|step| match step {
                 Step::Member { name } => text_valid(name, MAX_NAME),
-                Step::Element { ordinals } => !ordinals.is_empty() && ordinals.len() <= MAX_DIMENSIONS,
+                Step::Element { ordinals } => {
+                    !ordinals.is_empty() && ordinals.len() <= MAX_DIMENSIONS
+                }
             })
     }
 }
@@ -265,18 +281,28 @@ impl Metadata {
     /// Can be called for manually constructed metadata as well as parsed data.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.display_name.as_ref().is_none_or(|value| text_valid(value, MAX_NAME))
-            && self.unit.as_ref().is_none_or(|value| text_valid(value, MAX_NAME))
+        self.display_name
+            .as_ref()
+            .is_none_or(|value| text_valid(value, MAX_NAME))
+            && self
+                .unit
+                .as_ref()
+                .is_none_or(|value| text_valid(value, MAX_NAME))
             && self.description.as_ref().is_none_or(|value| {
-                !value.is_empty() && value.len() <= MAX_TEXT
-                    && !value.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+                !value.is_empty()
+                    && value.len() <= MAX_TEXT
+                    && !value
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\t')
             })
             && self.min.is_none_or(f64::is_finite)
             && self.max.is_none_or(f64::is_finite)
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
             && match self.conversion {
                 Conversion::Identity {} => true,
-                Conversion::Linear { scale, offset } => scale.is_finite() && scale != 0.0 && offset.is_finite(),
+                Conversion::Linear { scale, offset } => {
+                    scale.is_finite() && scale != 0.0 && offset.is_finite()
+                }
             }
     }
 
@@ -307,7 +333,8 @@ impl Metadata {
         if !physical.is_finite() {
             return Err(ConversionError::NonFinite);
         }
-        if self.min.is_some_and(|min| physical < min) || self.max.is_some_and(|max| physical > max) {
+        if self.min.is_some_and(|min| physical < min) || self.max.is_some_and(|max| physical > max)
+        {
             return Err(ConversionError::OutsidePhysicalLimits);
         }
         let value = match self.conversion {
@@ -350,7 +377,10 @@ impl Definitions {
         if inputs.len() > limits.max_files {
             return Err(error("", None, ErrorKind::LimitExceeded));
         }
-        if inputs.iter().any(|input| !text_valid(input.source, MAX_TEXT)) {
+        if inputs
+            .iter()
+            .any(|input| !text_valid(input.source, MAX_TEXT))
+        {
             return Err(error("", None, ErrorKind::InvalidSource));
         }
         let mut ordered = inputs.to_vec();
@@ -365,9 +395,9 @@ impl Definitions {
             if input.bytes.len() > limits.max_file_bytes {
                 return Err(error(input.source, None, ErrorKind::LimitExceeded));
             }
-            remaining = remaining.checked_sub(input.bytes.len()).ok_or_else(|| {
-                error(input.source, None, ErrorKind::LimitExceeded)
-            })?;
+            remaining = remaining
+                .checked_sub(input.bytes.len())
+                .ok_or_else(|| error(input.source, None, ErrorKind::LimitExceeded))?;
         }
         let mut result = Self::default();
         let mut entries = limits.max_entries;
@@ -386,7 +416,11 @@ impl Definitions {
                             Some(ErrorKind::InvalidAlias)
                         } else if !alias.selector.is_valid() {
                             Some(ErrorKind::InvalidSelector)
-                        } else if alias.expected.as_ref().is_some_and(|expected| !expected.is_valid()) {
+                        } else if alias
+                            .expected
+                            .as_ref()
+                            .is_some_and(|expected| !expected.is_valid())
+                        {
                             Some(ErrorKind::InvalidExpectedType)
                         } else {
                             None
@@ -395,16 +429,26 @@ impl Definitions {
                             return Err(error(input.source, Some(record), kind));
                         }
                         if let Some(previous) = result.aliases.get(&id) {
-                            return Err(error(input.source, Some(record), ErrorKind::DuplicateAlias {
-                                id,
-                                previous: previous.origin.clone(),
-                            }));
+                            return Err(error(
+                                input.source,
+                                Some(record),
+                                ErrorKind::DuplicateAlias {
+                                    id,
+                                    previous: previous.origin.clone(),
+                                },
+                            ));
                         }
-                        result.aliases.insert(id, Alias {
-                            selector: alias.selector,
-                            expected: alias.expected,
-                            origin: Origin { source: input.source.to_owned(), record },
-                        });
+                        result.aliases.insert(
+                            id,
+                            Alias {
+                                selector: alias.selector,
+                                expected: alias.expected,
+                                origin: Origin {
+                                    source: input.source.to_owned(),
+                                    record,
+                                },
+                            },
+                        );
                     }
                 }
                 FileKind::Metadata => {
@@ -413,17 +457,31 @@ impl Definitions {
                     consume(input.source, &mut entries, file.symbols.len())?;
                     for (record, entry) in file.symbols.into_iter().enumerate() {
                         if !entry.symbol.is_valid() || !entry.metadata.is_valid() {
-                            return Err(error(input.source, Some(record), ErrorKind::InvalidMetadata));
+                            return Err(error(
+                                input.source,
+                                Some(record),
+                                ErrorKind::InvalidMetadata,
+                            ));
                         }
                         if let Some(previous) = result.metadata.get(&entry.symbol) {
-                            return Err(error(input.source, Some(record), ErrorKind::DuplicateMetadata {
-                                previous: previous.origin.clone(),
-                            }));
+                            return Err(error(
+                                input.source,
+                                Some(record),
+                                ErrorKind::DuplicateMetadata {
+                                    previous: previous.origin.clone(),
+                                },
+                            ));
                         }
-                        result.metadata.insert(entry.symbol, Semantic {
-                            metadata: entry.metadata,
-                            origin: Origin { source: input.source.to_owned(), record },
-                        });
+                        result.metadata.insert(
+                            entry.symbol,
+                            Semantic {
+                                metadata: entry.metadata,
+                                origin: Origin {
+                                    source: input.source.to_owned(),
+                                    record,
+                                },
+                            },
+                        );
                     }
                 }
             }
@@ -464,7 +522,8 @@ impl Definitions {
                 if alias.expected.as_ref().is_some_and(|expected| {
                     resolved.byte_size != expected.byte_size
                         || expected.encoding.is_some_and(|value| {
-                            resolved.ty.kind != Kind::BaseType || resolved.ty.encoding != Fact::Value(value)
+                            resolved.ty.kind != Kind::BaseType
+                                || resolved.ty.encoding != Fact::Value(value)
                         })
                 }) {
                     return Err(ResolutionError::ExpectedTypeMismatch);
@@ -484,7 +543,9 @@ fn check_version(source: &str, version: u32) -> Result<(), LoadError> {
 }
 
 fn consume(source: &str, remaining: &mut usize, entries: usize) -> Result<(), LoadError> {
-    *remaining = remaining.checked_sub(entries).ok_or_else(|| error(source, None, ErrorKind::LimitExceeded))?;
+    *remaining = remaining
+        .checked_sub(entries)
+        .ok_or_else(|| error(source, None, ErrorKind::LimitExceeded))?;
     Ok(())
 }
 
@@ -561,11 +622,17 @@ fn matches_context(catalog: &Catalog<'_>, node: &Node<'_>, selector: &SymbolKey)
         };
         if ancestor.kind == Kind::CompilationUnit {
             return ancestor.parent.is_none()
-                && selector.unit.as_ref().is_none_or(|unit| ancestor.name == Some(unit.as_bytes()))
+                && selector
+                    .unit
+                    .as_ref()
+                    .is_none_or(|unit| ancestor.name == Some(unit.as_bytes()))
                 && scope.as_mut().is_none_or(|scope| scope.next().is_none());
         }
         if let Some(scope) = &mut scope {
-            if !scope.next().is_some_and(|name| ancestor.name == Some(name.as_bytes())) {
+            if !scope
+                .next()
+                .is_some_and(|name| ancestor.name == Some(name.as_bytes()))
+            {
                 return false;
             }
         }
@@ -589,13 +656,18 @@ pub fn resolve<'catalog, 'elf>(
     if !selector.is_valid() {
         return Err(ResolutionError::InvalidSelector);
     }
-    let mut candidates = catalog.variables(selector.root.as_bytes())
-        .filter(|node| matches_context(catalog, node, selector));
+    let mut candidates = catalog.nodes().iter().filter(|node| {
+        node.kind == Kind::Variable
+            && node.name == Some(selector.root.as_bytes())
+            && matches_context(catalog, node, selector)
+    });
     let root = candidates.next().ok_or(ResolutionError::MissingVariable)?;
     if candidates.next().is_some() {
         return Err(ResolutionError::AmbiguousVariable);
     }
-    if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported) || root.address_class != Fact::Missing {
+    if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported)
+        || root.address_class != Fact::Missing
+    {
         return Err(ResolutionError::UnavailableLocation);
     }
     let Location::StaticCandidate(base) = root.location else {
@@ -610,7 +682,10 @@ pub fn resolve<'catalog, 'elf>(
     };
     let mut id = reference(root)?;
     let root_size = catalog.type_byte_size(id)?;
-    if !base.checked_add(root_size - 1).is_some_and(|end| end <= max_address) {
+    if !base
+        .checked_add(root_size - 1)
+        .is_some_and(|end| end <= max_address)
+    {
         return Err(ResolutionError::AddressOverflow);
     }
     let mut offset = 0u64;
@@ -626,10 +701,15 @@ pub fn resolve<'catalog, 'elf>(
                 (layout.type_id, layout.byte_offset, layout.byte_size)
             }
         };
-        if !relative.checked_add(next_size).is_some_and(|end| end <= size) {
+        if !relative
+            .checked_add(next_size)
+            .is_some_and(|end| end <= size)
+        {
             return Err(ResolutionError::AddressOverflow);
         }
-        offset = offset.checked_add(relative).ok_or(ResolutionError::AddressOverflow)?;
+        offset = offset
+            .checked_add(relative)
+            .ok_or(ResolutionError::AddressOverflow)?;
         id = next;
         size = next_size;
     }
@@ -637,7 +717,9 @@ pub fn resolve<'catalog, 'elf>(
     Ok(Resolved {
         root,
         ty,
-        address: base.checked_add(offset).ok_or(ResolutionError::AddressOverflow)?,
+        address: base
+            .checked_add(offset)
+            .ok_or(ResolutionError::AddressOverflow)?,
         byte_size: size,
         byte_order: catalog.byte_order(),
     })
