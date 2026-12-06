@@ -764,11 +764,30 @@ mod tests {
         let dir = parent.join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(OUTPUT_NAME), b"pcapng bytes").unwrap();
-        File::open(&dir)
-            .unwrap()
+        open_dir(&dir)
             .set_modified(SystemTime::now() - age)
             .unwrap();
         dir
+    }
+
+    /// Opens a directory handle so its modification time can be set.
+    #[cfg(not(windows))]
+    fn open_dir(dir: &Path) -> File {
+        File::open(dir).unwrap()
+    }
+
+    /// Opens a directory handle so its modification time can be set.
+    /// Windows needs `FILE_FLAG_BACKUP_SEMANTICS` and write-attribute access.
+    #[cfg(windows)]
+    fn open_dir(dir: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
     }
 
     const OLD: Duration = Duration::from_secs(25 * 60 * 60);
@@ -821,7 +840,9 @@ mod tests {
         // A regular file with a matching name is not a directory.
         let file = parent.path().join("canexus-import-fileXX");
         fs::write(&file, b"x").unwrap();
-        File::open(&file)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
             .unwrap()
             .set_modified(SystemTime::now() - OLD)
             .unwrap();
