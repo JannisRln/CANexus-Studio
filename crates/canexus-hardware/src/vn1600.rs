@@ -29,6 +29,8 @@ pub enum Model {
     Vn1630,
     Vn1630A,
     Vn1640A,
+    /// Conflicting model identification in available references.
+    Ambiguous(u16),
     Other(u16),
 }
 
@@ -37,7 +39,8 @@ impl Model {
     pub const fn from_pid(pid: u16) -> Self {
         match pid {
             0x1060 => Self::Vn1630,
-            0x1072 => Self::Vn1630A,
+            0x1061 | 0x1062 => Self::Vn1630A,
+            0x1072 => Self::Ambiguous(pid),
             0x1073 => Self::Vn1640A,
             other => Self::Other(other),
         }

@@ -21,7 +21,10 @@ fn record(tag: u16, control: u32, identifier: u32, payload: &[u8]) -> Vec<u8> {
 #[test]
 fn original_and_a_models_are_not_interchangeable() {
     assert_eq!(Model::from_pid(0x1060), Model::Vn1630);
-    assert_eq!(Model::from_pid(0x1072), Model::Vn1630A);
+    assert_eq!(Model::from_pid(0x1061), Model::Vn1630A);
+    assert_eq!(Model::from_pid(0x1062), Model::Vn1630A);
+    assert_eq!(Model::from_pid(0x1072), Model::Ambiguous(0x1072));
+    assert!(!Model::from_pid(0x1072).has_reference_protocol());
     assert_eq!(Model::from_pid(0x1073), Model::Vn1640A);
     assert!(!Model::Vn1630.has_reference_protocol());
     assert!(!Model::Vn1630A.has_reference_protocol());
@@ -52,7 +55,8 @@ fn discovery_distinguishes_models_without_opening_usb() {
     for (name, vid, pid, address) in [
         ("1-1", "1248", "1073", "7"),
         ("1-2", "1248", "1060", "2"),
-        ("1-3", "1248", "1072", "5"),
+        ("1-3", "1248", "1061", "5"),
+        ("1-5", "1248", "1072", "9"),
         ("1-4", "abcd", "1073", "1"),
     ] {
         let path = root.join(name);
@@ -72,10 +76,11 @@ fn discovery_distinguishes_models_without_opening_usb() {
     #[cfg(target_os = "linux")]
     fs::create_dir(root.join("1-1:1.0")).unwrap();
     let found = canexus_hardware::vn1600::discover_at(&root).unwrap();
-    assert_eq!(found.len(), 3);
+    assert_eq!(found.len(), 4);
     assert_eq!(found[0].model, Model::Vn1630);
     assert_eq!(found[1].model, Model::Vn1630A);
     assert_eq!(found[2].model, Model::Vn1640A);
+    assert_eq!(found[3].model, Model::Ambiguous(0x1072));
     assert_eq!(found[2].serial.as_deref(), Some("123456"));
     assert_eq!(found[2].bcd_device, Some(0x0101));
     fs::write(root.join("1-1/devnum"), "bad").unwrap();

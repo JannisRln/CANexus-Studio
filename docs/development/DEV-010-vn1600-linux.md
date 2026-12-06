@@ -11,7 +11,9 @@ status files. DEV-009/029 and TX authorization gates remain open.
   VN1670, VN5650 and hardware-service Debian packages, not VN1640A/VN1630.
   This does not prove that no future or separately supplied driver exists.
 - MIT-licensed [jcan reference](https://github.com/ImArjunJ/jcan/blob/6c3a87f1c23b1ddb5b4d4b2acfd2d86f339a5eeb/src/hardware_vector.hpp)
-  uses USB VID 1248, PID 1073 for VN1640A, PID 1072 for VN1630A.
+  uses USB VID 1248, PID 1073 for VN1640A, and labels PID 1072 VN1630A.
+  The latter mapping conflicts with historical Windows driver metadata (see
+  the identity correction below).
   Its README identifies VN1640A as supported and now marks TX debugging done.
   No physical TX evidence was independently reproduced here.
 - The original VN1630 appears as PID 1060 in historical Windows driver
@@ -220,3 +222,18 @@ Linux CI and its queue policy is exercised through deterministic fake
 completions; actual hardware throughput, cancellation timing and DMA use
 remain unmeasured. The normal application still does not activate the
 experimental device.
+
+## USB identity correction (additional research)
+
+Historical Windows driver listings distinguish original VN1630 PID 1060
+from VN1630A PIDs 1061 and 1062:
+[VN1630](https://www.drivermax.com/download/VN1630-Vector-Informatik-GmbH-Vector-Hardware-USB-VID-1248-PID-1060-2567866-1-driver-versions.htm),
+[VN1630A 1061](https://www.drivermax.com/download/VN1630A-Vector-Informatik-GmbH-USB-VID-1248-PID-1061-2567867-1-driver-versions.htm),
+[VN1630A 1062](https://www.drivermax.com/VN1630A-Vector-Informatik-GmbH-USB-VID-1248-PID-1062-22_14_10_0-2022-07-27-4528618-driver.htm).
+A [VN1640A listing](https://www.drivermax.com/download/VN1640A-Vector-Informatik-GmbH-2567869-1-models.htm)
+labels 1072 VN1640A, in conflict with jcan. Discovery now explicitly reports
+1072 as ambiguous and 1061/1062 as VN1630A candidates. None of these
+discovery-only identities are authorized to send protocol commands or
+receive firmware. Only 1073 is enabled in the experimental bench protocol;
+even that still needs direct hardware/revision evidence. Do not fetch
+or run binaries from unofficial driver listings.
