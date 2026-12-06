@@ -11,6 +11,7 @@ on:
       - 'crates/canexus-core/src/interchange/**'
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
+      - 'scripts/blf_interop.py'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   push:
@@ -24,6 +25,7 @@ on:
       - 'crates/canexus-core/src/interchange/**'
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
+      - 'scripts/blf_interop.py'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   workflow_dispatch:
@@ -66,3 +68,19 @@ jobs:
         run: cargo build --locked -p canexus-cli
       - name: Verify ASC interoperability with python-can
         run: '"$RUNNER_TEMP/asc-venv/bin/python" scripts/asc_interop.py --cli target/debug/canexus-cli'
+  blf-third-party-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Install pinned independent BLF implementation (python-can)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/blf-venv"
+          "$RUNNER_TEMP/blf-venv/bin/pip" install --require-hashes --no-deps -r scripts/asc-interop-requirements.txt
+      - name: Build canexus-cli
+        run: cargo build --locked -p canexus-cli
+      - name: Verify BLF interoperability with python-can
+        run: '"$RUNNER_TEMP/blf-venv/bin/python" scripts/blf_interop.py --cli target/debug/canexus-cli'
