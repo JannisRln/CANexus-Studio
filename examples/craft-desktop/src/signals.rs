@@ -206,6 +206,13 @@ pub fn mux_info(message: &DbcMessage, signal: &DbcSignal) -> Option<String> {
     ))
 }
 
+/// Live values of the selected signals, one entry per observed bus.
+#[derive(Default)]
+struct Live {
+    selected: HashSet<SignalKey>,
+    views: HashMap<SignalKey, Vec<(String, LatestView)>>,
+}
+
 #[derive(Clone, Debug)]
 struct LatestView {
     text: String,
@@ -289,17 +296,22 @@ impl SignalWorkspace {
     }
 
     /// Selects which acquisition path is decoded (live capture or replay).
-    pub fn set_active_origin(&self, origin: FeedOrigin) {
-        if let Some(hub) = &self.hub {
-            hub.set_active_origin(origin);
+    pub fn set_active_origin(&mut self, origin: FeedOrigin) {
+        if self
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.set_active_origin(origin))
+        {
+            self.plot.reset_view();
         }
     }
 
     /// Clears decoded samples for a new capture or replay session.
-    pub fn reset_session(&self) {
+    pub fn reset_session(&mut self) {
         if let Some(hub) = &self.hub {
             hub.reset();
         }
+        self.plot.reset_view();
     }
 
     /// True while a DBC import runs (repaint hint).
@@ -437,51 +449,54 @@ impl SignalWorkspace {
         };
     }
 
-    fn latest_views(&self) -> (HashMap<SignalKey, LatestView>, usize) {
+    fn latest_views(&self) -> Live {
         let Some(hub) = &self.hub else {
-            return (HashMap::new(), 0);
+            return Live::default();
         };
         hub.with_state(|state| {
-            let views = state
-                .series()
-                .iter()
-                .map(|series| {
-                    let age_s = state.age_of(series);
-                    let view = match series.latest {
-                        None => LatestView {
-                            text: "no data".to_owned(),
-                            raw: String::new(),
-                            freshness: Freshness::NoData,
-                            age_s: None,
-                            valid: false,
-                        },
-                        Some(sample) => {
-                            let text = if sample.valid {
-                                let mut text = format_value(sample.value);
-                                if !series.meta.unit.is_empty() {
-                                    text.push(' ');
-                                    text.push_str(&series.meta.unit);
-                                }
-                                if let Some(label) = series.label_of(&sample) {
-                                    text.push_str(&format!(" ({label})"));
-                                }
-                                text
-                            } else {
-                                "invalid".to_owned()
-                            };
-                            LatestView {
-                                text,
-                                raw: sample.raw.display(),
-                                freshness: classify(age_s, STALE_AFTER_S),
-                                age_s,
-                                valid: sample.valid,
+            let mut live = Live {
+                selected: state.selection().iter().map(|m| m.key.clone()).collect(),
+                views: HashMap::new(),
+            };
+            for series in state.series() {
+                let age_s = state.effective_age(series);
+                let view = match series.latest {
+                    None => LatestView {
+                        text: "no data".to_owned(),
+                        raw: String::new(),
+                        freshness: Freshness::NoData,
+                        age_s: None,
+                        valid: false,
+                    },
+                    Some(sample) => {
+                        let text = if sample.valid {
+                            let mut text = format_value(sample.value);
+                            if !series.meta.unit.is_empty() {
+                                text.push(' ');
+                                text.push_str(&series.meta.unit);
                             }
+                            if let Some(label) = series.label_of(&sample) {
+                                text.push_str(&format!(" ({label})"));
+                            }
+                            text
+                        } else {
+                            "invalid".to_owned()
+                        };
+                        LatestView {
+                            text,
+                            raw: sample.raw.display(),
+                            freshness: classify(age_s, STALE_AFTER_S),
+                            age_s,
+                            valid: sample.valid,
                         }
-                    };
-                    (series.meta.key.clone(), view)
-                })
-                .collect();
-            (views, state.series().len())
+                    }
+                };
+                live.views
+                    .entry(series.meta.key.clone())
+                    .or_default()
+                    .push((series.bus.label(), view));
+            }
+            live
         })
     }
 
@@ -491,7 +506,8 @@ impl SignalWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         self.load_controls(ui);
-        let (latest, selected) = self.latest_views();
+        let latest = self.latest_views();
+        let selected = latest.selected.len();
         ui.horizontal_wrapped(|ui| {
             ui.label("Search");
             ui.add(
@@ -647,7 +663,7 @@ fn row_ui(
     ui: &mut egui::Ui,
     row: Row,
     slots: &[DbcSlot],
-    latest: &HashMap<SignalKey, LatestView>,
+    latest: &Live,
     actions: &mut Vec<Action>,
 ) {
     match row {
@@ -722,9 +738,9 @@ fn row_ui(
                 message: message_ref.can_id,
                 signal: signal.name.clone(),
             };
-            let live = latest.get(&key);
+            let live = latest.views.get(&key);
             ui.add_space(36.0);
-            let mut checked = live.is_some();
+            let mut checked = latest.selected.contains(&key);
             if ui
                 .checkbox(&mut checked, "")
                 .on_hover_text("Decode and plot this signal")
@@ -760,7 +776,8 @@ fn row_ui(
                 ui.weak(format!("{} labels", signal.value_table.len()))
                     .on_hover_text(table);
             }
-            if let Some(live) = live {
+            for (bus, live) in live.into_iter().flatten() {
+                ui.weak(format!("@{bus}"));
                 ui.monospace(&live.text)
                     .on_hover_text(format!("raw: {}", live.raw));
                 let (text, color) = match live.freshness {
@@ -926,7 +943,7 @@ impl SignalWorkspace {
         self.hub
             .as_ref()
             .unwrap()
-            .with_state(|state| state.series().len())
+            .with_state(|state| state.selection().len())
     }
 }
 
@@ -1100,7 +1117,7 @@ mod tests {
         workspace.publish();
         workspace.select(0, 0, 0);
         let selected =
-            |w: &SignalWorkspace| w.hub.as_ref().unwrap().with_state(|s| s.series().len());
+            |w: &SignalWorkspace| w.hub.as_ref().unwrap().with_state(|s| s.selection().len());
         assert_eq!(selected(&workspace), 1);
         workspace.select(0, 0, 0); // duplicate is ignored
         assert_eq!(selected(&workspace), 1);

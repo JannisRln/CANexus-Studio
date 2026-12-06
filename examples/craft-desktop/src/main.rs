@@ -1855,7 +1855,7 @@ fn default_layout() -> Layout<Panel> {
     Layout {
         root: Some(Node::Split {
             axis: SplitAxis::Vertical,
-            size: SplitSize::Ratio(0.58),
+            size: SplitSize::Ratio(0.7),
             first: Box::new(analysis),
             second: Box::new(Node::Split {
                 axis: SplitAxis::Horizontal,

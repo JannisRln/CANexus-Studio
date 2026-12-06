@@ -18,11 +18,12 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
@@ -162,6 +163,8 @@ impl SeriesMeta {
 pub struct Series {
     /// Static description.
     pub meta: SeriesMeta,
+    /// Source and channel the samples were observed on.
+    pub bus: Bus,
     samples: VecDeque<Sample>,
     capacity: usize,
     /// Samples overwritten because the ring was full.
@@ -186,10 +189,11 @@ pub enum PushOutcome {
 impl Series {
     /// Creates an empty ring of `capacity` samples (at least one).
     #[must_use]
-    pub fn new(meta: SeriesMeta, capacity: usize) -> Self {
+    pub fn new(meta: SeriesMeta, bus: Bus, capacity: usize) -> Self {
         let capacity = capacity.max(1);
         Self {
             meta,
+            bus,
             samples: VecDeque::with_capacity(capacity.min(1024)),
             capacity,
             evicted: 0,
@@ -217,14 +221,6 @@ impl Series {
         outcome
     }
 
-    /// Drops all samples but keeps the selection.
-    pub fn clear(&mut self) {
-        self.samples.clear();
-        self.latest = None;
-        self.evicted = 0;
-        self.invalid = 0;
-    }
-
     /// Retained samples in time order.
     #[must_use]
     pub fn samples(&self) -> &VecDeque<Sample> {
@@ -232,15 +228,10 @@ impl Series {
     }
 
     /// Number of retained samples.
+    #[allow(clippy::len_without_is_empty)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.samples.len()
-    }
-
-    /// True when no sample is retained.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
     }
 
     /// Oldest and newest retained sample time.
@@ -306,6 +297,8 @@ pub struct Counters {
     pub untimed: u64,
     /// Frames dropped because the decode queue was full.
     pub queue_dropped_frames: u64,
+    /// Samples skipped because [`MAX_SERIES`] was reached.
+    pub series_limit: u64,
 }
 
 /// Why a signal could not be selected.
@@ -317,37 +310,72 @@ pub enum SelectError {
     LimitReached,
 }
 
+/// Bus a series was observed on: capture source and channel.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Bus {
+    /// Runtime source identifier.
+    pub source: u64,
+    /// Channel local to that source.
+    pub channel: u32,
+}
+
+impl Bus {
+    /// Short label such as `src1/ch0`.
+    #[must_use]
+    pub fn label(self) -> String {
+        format!("src{}/ch{}", self.source, self.channel)
+    }
+}
+
+/// Upper bound on series (selected signals times observed buses).
+pub const MAX_SERIES: usize = 64;
+
 /// Mutable store contents guarded by the hub's mutex.
+///
+/// The *selection* names signals (DBC, message, name). A series is created
+/// lazily for every `(source, channel)` on which a selected signal is
+/// observed, so frames of different channels never interleave
+/// (REQ-DBC-008).
 #[derive(Debug)]
 pub struct StoreState {
+    selection: Vec<SeriesMeta>,
     series: Vec<Series>,
     capacity: usize,
     counters: Counters,
     origin: Option<(ClockDomainId, u64)>,
     newest_t: Option<f64>,
+    last_frame: Option<Instant>,
     revision: u64,
     dbc: Arc<DbcSet>,
 }
 
 impl StoreState {
-    /// Creates an empty store with `capacity` samples per signal.
+    /// Creates an empty store with `capacity` samples per series.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
+            selection: Vec::new(),
             series: Vec::new(),
             capacity,
             counters: Counters::default(),
             origin: None,
             newest_t: None,
+            last_frame: None,
             revision: 0,
             dbc: Arc::new(Vec::new()),
         }
     }
 
-    /// Selected signals in selection order.
+    /// Observed series (selected signal x bus), in creation order.
     #[must_use]
     pub fn series(&self) -> &[Series] {
         &self.series
+    }
+
+    /// Selected signals, whether or not data has been observed yet.
+    #[must_use]
+    pub fn selection(&self) -> &[SeriesMeta] {
+        &self.selection
     }
 
     /// Counters excluding the queue drop count (owned by the hub).
@@ -365,14 +393,27 @@ impl StoreState {
     /// Whether `key` is selected.
     #[must_use]
     pub fn is_selected(&self, key: &SignalKey) -> bool {
-        self.series.iter().any(|series| &series.meta.key == key)
+        self.selection.iter().any(|meta| &meta.key == key)
     }
 
-    /// Age of the latest sample of `series` relative to the newest frame.
+    /// Age of the latest sample of `series` relative to the newest frame
+    /// (data time only).
     #[must_use]
     pub fn age_of(&self, series: &Series) -> Option<f64> {
         let latest = series.latest?;
         Some((self.newest_t? - latest.t).max(0.0))
+    }
+
+    /// Wall-clock seconds since the decoder last saw any frame.
+    #[must_use]
+    pub fn idle_s(&self) -> f64 {
+        self.last_frame.map_or(0.0, |at| at.elapsed().as_secs_f64())
+    }
+
+    /// Data-time age plus idle time, so a silent source also goes stale.
+    #[must_use]
+    pub fn effective_age(&self, series: &Series) -> Option<f64> {
+        self.age_of(series).map(|age| age + self.idle_s())
     }
 
     /// Selects a signal for decoding.
@@ -380,32 +421,33 @@ impl StoreState {
         if self.is_selected(&meta.key) {
             return Err(SelectError::Duplicate);
         }
-        if self.series.len() >= MAX_SELECTED {
+        if self.selection.len() >= MAX_SELECTED {
             return Err(SelectError::LimitReached);
         }
-        // Lowest palette slot not used by a current series.
         meta.color = (0..MAX_SELECTED)
-            .find(|slot| self.series.iter().all(|series| series.meta.color != *slot))
+            .find(|slot| self.selection.iter().all(|other| other.color != *slot))
             .unwrap_or(0);
-        self.series.push(Series::new(meta, self.capacity));
+        self.selection.push(meta);
         self.revision += 1;
         Ok(())
     }
 
-    /// Removes a signal and its samples.
+    /// Removes a signal with all its per-bus series.
     pub fn deselect(&mut self, key: &SignalKey) {
-        let before = self.series.len();
+        let before = self.selection.len();
+        self.selection.retain(|meta| &meta.key != key);
         self.series.retain(|series| &series.meta.key != key);
-        if self.series.len() != before {
+        if self.selection.len() != before {
             self.revision += 1;
         }
     }
 
     /// Removes every signal of a DBC that is no longer loaded.
     pub fn retain_dbcs(&mut self, loaded: impl Fn(u64) -> bool) {
-        let before = self.series.len();
+        let before = self.selection.len();
+        self.selection.retain(|meta| loaded(meta.key.dbc));
         self.series.retain(|series| loaded(series.meta.key.dbc));
-        if self.series.len() != before {
+        if self.selection.len() != before {
             self.revision += 1;
         }
     }
@@ -416,21 +458,48 @@ impl StoreState {
         self.revision += 1;
     }
 
-    /// Clears samples, counters and the time origin; keeps selection.
+    /// Clears samples, series, counters and the time origin; keeps selection.
     pub fn reset_data(&mut self) {
-        for series in &mut self.series {
-            series.clear();
-        }
+        self.series.clear();
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
+        self.last_frame = None;
+    }
+
+    /// Index of the series of `key` on `bus`, creating it if the selection
+    /// still contains the signal and the series bound allows it.
+    fn series_index(&mut self, key: &SignalKey, bus: Bus) -> Option<usize> {
+        if let Some(index) = self
+            .series
+            .iter()
+            .position(|series| series.bus == bus && &series.meta.key == key)
+        {
+            return Some(index);
+        }
+        if self.series.len() >= MAX_SERIES {
+            self.counters.series_limit += 1;
+            return None;
+        }
+        let mut meta = self.selection.iter().find(|meta| &meta.key == key)?.clone();
+        // A second bus of the same signal gets its own palette slot.
+        if self
+            .series
+            .iter()
+            .any(|series| series.meta.color == meta.color)
+        {
+            meta.color = (0..MAX_SERIES)
+                .find(|slot| self.series.iter().all(|series| series.meta.color != *slot))
+                .unwrap_or(0);
+        }
+        self.series.push(Series::new(meta, bus, self.capacity));
+        Some(self.series.len() - 1)
     }
 }
 
 struct Target {
     dbc: u64,
     signal: String,
-    index: usize,
 }
 
 /// Decodes frames into a [`StoreState`]; owned by the decode thread.
@@ -457,40 +526,60 @@ impl Decoder {
             self.dbc = Some(Arc::clone(&state.dbc));
         }
         self.wanted.clear();
-        for (index, series) in state.series.iter().enumerate() {
+        for meta in &state.selection {
             self.wanted
-                .entry(series.meta.key.message)
+                .entry(meta.key.message)
                 .or_default()
                 .push(Target {
-                    dbc: series.meta.key.dbc,
-                    signal: series.meta.key.signal.clone(),
-                    index,
+                    dbc: meta.key.dbc,
+                    signal: meta.key.signal.clone(),
                 });
         }
     }
 
-    /// Decodes the selected signals of `events` into `state`.
+    #[cfg(test)]
+    /// Decodes the selected signals of `events` into `state`, timing them
+    /// by their own timestamps relative to the first frame of the epoch.
+    pub fn process(&mut self, state: &mut StoreState, events: &[Observed<CanFrame>]) {
+        self.process_timed(state, events, None);
+    }
+
+    /// Like [`process`](Self::process); `timeline_ns[i]` optionally gives the
+    /// time of `events[i]` in nanoseconds on a caller-defined axis (replay:
+    /// relative to the recording start), bypassing the epoch origin.
     ///
     /// Work is bounded by `events.len()` times the signal count of the
     /// selected messages; unselected messages cost one hash lookup.
-    pub fn process(&mut self, state: &mut StoreState, events: &[Observed<CanFrame>]) {
+    pub fn process_timed(
+        &mut self,
+        state: &mut StoreState,
+        events: &[Observed<CanFrame>],
+        timeline_ns: Option<&[u64]>,
+    ) {
         self.refresh(state);
-        for event in events {
-            let Some(ns) = event.timestamp.elapsed_ns() else {
-                state.counters.untimed += 1;
-                continue;
+        if !events.is_empty() {
+            state.last_frame = Some(Instant::now());
+        }
+        for (position, event) in events.iter().enumerate() {
+            let t = if let Some(ns) = timeline_ns.and_then(|times| times.get(position)) {
+                *ns as f64 / 1e9
+            } else {
+                let Some(ns) = event.timestamp.elapsed_ns() else {
+                    state.counters.untimed += 1;
+                    continue;
+                };
+                let domain = event.timestamp.domain;
+                let (origin_domain, origin_ns) = *state.origin.get_or_insert((domain, ns));
+                if domain != origin_domain {
+                    state.counters.clock_mismatch += 1;
+                    continue;
+                }
+                let Some(relative) = ns.checked_sub(origin_ns) else {
+                    state.counters.out_of_order += 1;
+                    continue;
+                };
+                relative as f64 / 1e9
             };
-            let domain = event.timestamp.domain;
-            let (origin_domain, origin_ns) = *state.origin.get_or_insert((domain, ns));
-            if domain != origin_domain {
-                state.counters.clock_mismatch += 1;
-                continue;
-            }
-            let Some(relative) = ns.checked_sub(origin_ns) else {
-                state.counters.out_of_order += 1;
-                continue;
-            };
-            let t = relative as f64 / 1e9;
             state.newest_t = Some(state.newest_t.map_or(t, |newest| newest.max(t)));
             let frame = &event.value;
             if frame.flags().remote {
@@ -518,14 +607,24 @@ impl Decoder {
             let Ok(outcomes) = interpretation.definition.decode_signals(frame) else {
                 continue;
             };
+            let bus = Bus {
+                source: event.id.source.get(),
+                channel: event.channel.get(),
+            };
             for outcome in outcomes {
                 for target in targets
                     .iter()
                     .filter(|target| target.dbc == dbc_id && target.signal == outcome.signal.name)
                 {
-                    let Some(series) = state.series.get_mut(target.index) else {
+                    let signal_key = SignalKey {
+                        dbc: target.dbc,
+                        message: frame.id(),
+                        signal: target.signal.clone(),
+                    };
+                    let Some(index) = state.series_index(&signal_key, bus) else {
                         continue;
                     };
+                    let series = &mut state.series[index];
                     let sample = match outcome.result {
                         Ok(value) => {
                             let raw = StoredRaw::from_core(value.raw);
@@ -580,6 +679,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Chunk {
     epoch: u64,
     events: Vec<Observed<CanFrame>>,
+    /// Optional caller-defined time axis in nanoseconds, one per event.
+    timeline_ns: Option<Vec<u64>>,
 }
 
 struct Shared {
@@ -588,6 +689,7 @@ struct Shared {
     selected: AtomicUsize,
     active: AtomicU8,
     queue_dropped: AtomicU64,
+    shutdown: AtomicBool,
 }
 
 impl Shared {
@@ -616,12 +718,31 @@ impl SignalFeed {
 
     /// Like [`submit`](Self::submit) for an iterator of frames.
     pub fn submit_iter(&self, events: impl Iterator<Item = Observed<CanFrame>>) {
+        self.send(events.collect(), None);
+    }
+
+    /// Delivers replayed frames with their time in nanoseconds relative to
+    /// the recording start, so the plot axis stays recording-relative
+    /// across seeks.
+    pub fn submit_timeline(&self, events: impl Iterator<Item = (Observed<CanFrame>, u64)>) {
+        if !self.accepting() {
+            return;
+        }
+        let (events, times): (Vec<_>, Vec<_>) = events.unzip();
+        self.send(events, Some(times));
+    }
+
+    fn accepting(&self) -> bool {
+        self.shared.selected.load(Ordering::Relaxed) != 0
+            && self.shared.active.load(Ordering::Relaxed) == self.origin as u8
+    }
+
+    fn send(&self, events: Vec<Observed<CanFrame>>, timeline_ns: Option<Vec<u64>>) {
         if self.shared.selected.load(Ordering::Relaxed) == 0
             || self.shared.active.load(Ordering::Relaxed) != self.origin as u8
         {
             return;
         }
-        let events: Vec<_> = events.collect();
         if events.is_empty() {
             return;
         }
@@ -629,6 +750,7 @@ impl SignalFeed {
         let chunk = Chunk {
             epoch: self.shared.epoch.load(Ordering::SeqCst),
             events,
+            timeline_ns,
         };
         match self.sender.try_send(chunk) {
             Ok(()) => {}
@@ -650,7 +772,7 @@ impl SignalFeed {
 pub struct SignalHub {
     shared: Arc<Shared>,
     sender: SyncSender<Chunk>,
-    _worker: JoinHandle<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl SignalHub {
@@ -667,6 +789,7 @@ impl SignalHub {
             selected: AtomicUsize::new(0),
             active: AtomicU8::new(FeedOrigin::Live as u8),
             queue_dropped: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
         });
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CHUNKS);
         let worker_shared = Arc::clone(&shared);
@@ -676,7 +799,7 @@ impl SignalHub {
         Ok(Self {
             shared,
             sender,
-            _worker: worker,
+            worker: Some(worker),
         })
     }
 
@@ -691,10 +814,13 @@ impl SignalHub {
     }
 
     /// Chooses which acquisition path is decoded; switching clears samples.
-    pub fn set_active_origin(&self, origin: FeedOrigin) {
-        if self.shared.active.swap(origin as u8, Ordering::SeqCst) != origin as u8 {
+    /// Returns true when the origin changed.
+    pub fn set_active_origin(&self, origin: FeedOrigin) -> bool {
+        let changed = self.shared.active.swap(origin as u8, Ordering::SeqCst) != origin as u8;
+        if changed {
             self.shared.reset();
         }
+        changed
     }
 
     /// Discards samples and counters (new capture or replay session).
@@ -708,7 +834,7 @@ impl SignalHub {
         let result = f(&mut state);
         self.shared
             .selected
-            .store(state.series.len(), Ordering::Relaxed);
+            .store(state.selection.len(), Ordering::Relaxed);
         result
     }
 
@@ -721,14 +847,30 @@ impl SignalHub {
     }
 }
 
+impl Drop for SignalHub {
+    /// Stops and joins the decode thread. Feeds that outlive the hub keep
+    /// working as no-ops: their queue has no receiver and drops are counted.
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
     let mut decoder = Decoder::default();
-    while let Ok(chunk) = receiver.recv() {
+    while !shared.shutdown.load(Ordering::SeqCst) {
+        let chunk = match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(chunk) => chunk,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         let mut state = lock(&shared.state);
         if chunk.epoch != shared.epoch.load(Ordering::SeqCst) {
             continue;
         }
-        decoder.process(&mut state, &chunk.events);
+        decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
     }
 }
 
@@ -874,7 +1016,7 @@ mod tests {
         assert_eq!(selector.label_of(&sample), Some("Block A"));
         // Multiplexing: m165 is active for 0xA5, m3 is not.
         assert_eq!(series(&state, &temp).latest.unwrap().value, 125.0);
-        assert!(series(&state, &other).is_empty());
+        assert!(state.series().iter().all(|s| s.meta.key != other));
         assert_eq!(series(&state, &word).latest.unwrap().value, 4240.5);
         // The FD frame is the second of each round, 75 ms after the first.
         assert_eq!(series(&state, &temp).samples()[0].t, 0.075);
@@ -973,25 +1115,92 @@ mod tests {
         let signal = &message.message.signals[0];
         let again = SeriesMeta::new(slot.entry.id.get(), id, &message.message, signal);
         assert_eq!(state.select(again), Err(SelectError::Duplicate));
-        let second = select(&mut state, &dbc, id, "DriveMode");
-        assert_eq!(series(&state, &second).meta.color, 1);
+        select(&mut state, &dbc, id, "DriveMode");
+        assert_eq!(state.selection()[1].color, 1);
         state.deselect(&first);
-        let third = select(
+        select(
             &mut state,
             &dbc,
             CanId::standard(0x456).unwrap(),
             "BrakePressure",
         );
-        assert_eq!(series(&state, &third).meta.color, 0);
+        assert_eq!(state.selection()[1].color, 0);
         let mut limit = StoreState::new(4);
         for index in 0..MAX_SELECTED {
-            let mut meta = state.series[0].meta.clone();
+            let mut meta = state.selection()[0].clone();
             meta.key.signal = format!("s{index}");
             limit.select(meta).unwrap();
         }
-        let mut meta = state.series[0].meta.clone();
+        let mut meta = state.selection()[0].clone();
         meta.key.signal = "extra".into();
         assert_eq!(limit.select(meta), Err(SelectError::LimitReached));
+    }
+
+    #[test]
+    fn same_id_on_two_channels_makes_separate_series_without_interleaving() {
+        let (mut state, _library, dbc) = demo_state(16);
+        let id = CanId::standard(0x123).unwrap();
+        let key = select(&mut state, &dbc, id, "Throttle");
+        let frame = |byte| CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[byte, 0]).unwrap();
+        // Channel 1 delivers a frame stamped earlier than the newest
+        // channel 0 frame; per-channel series stay ordered.
+        Decoder::default().process(
+            &mut state,
+            &[
+                observed(frame(2), 0, 0, 0),
+                observed(frame(4), 0, 100, 1),
+                observed(frame(20), 1, 50, 2),
+                observed(frame(6), 0, 200, 3),
+                observed(frame(22), 1, 150, 4),
+            ],
+        );
+        assert_eq!(state.counters().out_of_order, 0);
+        let all: Vec<&Series> = state
+            .series()
+            .iter()
+            .filter(|series| series.meta.key == key)
+            .collect();
+        assert_eq!(all.len(), 2);
+        let ch = |channel| all.iter().find(|s| s.bus.channel == channel).unwrap();
+        assert_eq!(ch(0).len(), 3);
+        assert_eq!(ch(1).len(), 2);
+        assert_eq!(ch(1).samples()[0].value, 10.0);
+        assert_ne!(ch(0).meta.color, ch(1).meta.color);
+        // Deselecting removes both.
+        state.deselect(&key);
+        assert!(state.series().is_empty());
+    }
+
+    #[test]
+    fn explicit_timeline_overrides_the_epoch_origin() {
+        let (mut state, _library, dbc) = demo_state(16);
+        let id = CanId::standard(0x123).unwrap();
+        let key = select(&mut state, &dbc, id, "Throttle");
+        let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[2, 0]).unwrap();
+        // After a replay seek the first frame is 100 ms into the recording.
+        Decoder::default().process_timed(
+            &mut state,
+            &[observed(frame, 0, 7_000, 0), observed(frame, 0, 7_010, 1)],
+            Some(&[100_000_000, 110_000_000]),
+        );
+        let series = series(&state, &key);
+        assert_eq!(series.samples()[0].t, 0.1);
+        assert_eq!(series.samples()[1].t, 0.11);
+        assert_eq!(state.newest_time(), Some(0.11));
+    }
+
+    #[test]
+    fn idle_source_makes_values_stale_by_wall_clock() {
+        let (mut state, _library, dbc) = demo_state(4);
+        let id = CanId::standard(0x123).unwrap();
+        let key = select(&mut state, &dbc, id, "Throttle");
+        let frame = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[2, 0]).unwrap();
+        Decoder::default().process(&mut state, &[observed(frame, 0, 0, 0)]);
+        let fresh = state.effective_age(series(&state, &key)).unwrap();
+        assert!(fresh < 1.0);
+        state.last_frame = Some(Instant::now() - Duration::from_secs(3));
+        let age = state.effective_age(series(&state, &key)).unwrap();
+        assert_eq!(classify(Some(age), STALE_AFTER_S), Freshness::Stale);
     }
 
     #[test]
@@ -1058,7 +1267,8 @@ mod tests {
         let mut decoder = Decoder::default();
         decoder.process(&mut state, &virtual_frames(2));
         state.reset_data();
-        assert!(series(&state, &key).is_empty());
+        assert!(state.series().is_empty());
+        assert!(state.is_selected(&key));
         assert_eq!(state.counters(), Counters::default());
         // A new epoch starts at t = 0 again, even with a later clock.
         let later: Vec<_> = virtual_frames(1)
@@ -1103,23 +1313,32 @@ mod tests {
         replay.submit(&virtual_frames(1));
         live.submit(&virtual_frames(2));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while hub.with_state(|state| state.series()[0].len()) < 2 {
+        while hub.with_state(|state| state.series().first().map_or(0, Series::len)) < 2 {
             assert!(Instant::now() < deadline, "decoder did not run");
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(hub.with_state(|state| state.series()[0].len()), 2);
+        assert_eq!(
+            hub.with_state(|state| state.series().first().map_or(0, Series::len)),
+            2
+        );
 
         // Switching the origin or resetting clears samples.
         hub.set_active_origin(FeedOrigin::Replay);
-        assert_eq!(hub.with_state(|state| state.series()[0].len()), 0);
+        assert_eq!(
+            hub.with_state(|state| state.series().first().map_or(0, Series::len)),
+            0
+        );
         replay.submit(&virtual_frames(1));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while hub.with_state(|state| state.series()[0].len()) < 1 {
+        while hub.with_state(|state| state.series().first().map_or(0, Series::len)) < 1 {
             assert!(Instant::now() < deadline, "replay not decoded");
             thread::sleep(Duration::from_millis(2));
         }
         hub.reset();
-        assert_eq!(hub.with_state(|state| state.series()[0].len()), 0);
+        assert_eq!(
+            hub.with_state(|state| state.series().first().map_or(0, Series::len)),
+            0
+        );
     }
 
     #[test]
@@ -1131,6 +1350,7 @@ mod tests {
             selected: AtomicUsize::new(1),
             active: AtomicU8::new(FeedOrigin::Live as u8),
             queue_dropped: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
         });
         let feed = SignalFeed {
             shared: Arc::clone(&shared),

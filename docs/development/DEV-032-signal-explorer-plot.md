@@ -18,12 +18,14 @@ First increment of DBC import -> decoding -> signal store -> plot in the egui de
 - Hooks: `capture.rs` offers each delivered batch next to the recorder tap; `OfflinePlayer::poll` offers replayed frames and resets the store on seek. Only the active origin (live or replay) is decoded; switching clears samples. A new capture or replay source also resets.
 - Bounds: 16 signals, 16384 samples each, 64 queued chunks, 16 DBC files, 20000 tree rows. Counters: queue-dropped frames, ring-evicted samples, decode errors (stored as invalid samples), out-of-order frames, clock mismatches.
 - Time is seconds since the first frame of the epoch in one clock domain; other domains are counted, not plotted.
-- Channel scope: signals of an "all channels" DBC merge same-ID frames of different channels into one series. Scope a DBC to one channel to separate them.
-- Layout: `Signals` and `Plot` are new panel ids; older layout files without them still load (test), panels can be shown from the toolbar. The default layout adds a bottom row.
+- Channel scope: the selection names a signal; one series is created per observed (source, channel), so frames of different channels never interleave (REQ-DBC-008). The Explorer lists each bus as `@srcN/chM`; at most 64 series.
+- Replay time is the recording timeline relative to its start, so it stays stable across seeks. Samples older than 1 s of data time or an idle source (wall clock) are stale.
+- Non-finite and invalid samples are gaps in the plot and excluded from the y range. Visible windows are copied out of the store lock before decimation. The decode thread is joined when the hub is dropped.
+- Layout: `Signals` and `Plot` are new panel ids; older layout files without them still load (test), panels can be shown from the toolbar. The default layout adds a bottom row (30% height).
 - Demo DBC (`DEMO_DBC`, fabricated) matches virtual fixture IDs 0x123 (ch 0), 0x1ABCDE (extended FD, ch 1, multiplexed) and 0x456 (remote frame, never decodable). The virtual capture sends constant payloads, so demo plots are flat lines.
 
 ## Limits and follow-ups
 
-- Decimation scans at most the ring capacity per signal per frame under the store lock; a block min/max pyramid would make it independent of history.
+- Decimation scans at most the ring capacity per series per frame (outside the store lock); a block min/max pyramid would make it independent of history.
 - No history before a signal is selected; no second cursor, no per-signal axes with ticks; selection and plot state are not persisted.
 - Messages are enumerated by scanning `BO_` lines; a core iterator would remove this.
