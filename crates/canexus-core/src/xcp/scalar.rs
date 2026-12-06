@@ -171,7 +171,10 @@ impl Codec {
     pub fn decode(self, bytes: &[u8]) -> Result<RawValue, CodecError> {
         let len = self.kind.bytes();
         if bytes.len() != len {
-            return Err(CodecError::WrongLength { expected: len, actual: bytes.len() });
+            return Err(CodecError::WrongLength {
+                expected: len,
+                actual: bytes.len(),
+            });
         }
         let mut storage = [0; 8];
         let bits = match self.order {
@@ -325,19 +328,35 @@ impl ElementMap {
         if byte_len == 0 || !byte_len.is_multiple_of(width) || !elf_start.is_multiple_of(width) {
             return Err(MapError::InvalidRange);
         }
-        elf_start.checked_add(byte_len - 1).ok_or(MapError::AddressOverflow)?;
-        if u64::from(wire_start).checked_add(byte_len / width - 1).is_none_or(|last| last > u64::from(u32::MAX)) {
+        elf_start
+            .checked_add(byte_len - 1)
+            .ok_or(MapError::AddressOverflow)?;
+        if u64::from(wire_start)
+            .checked_add(byte_len / width - 1)
+            .is_none_or(|last| last > u64::from(u32::MAX))
+        {
             return Err(MapError::AddressOverflow);
         }
-        Ok(Self { elf_start, byte_len, extension, wire_start, granularity })
+        Ok(Self {
+            elf_start,
+            byte_len,
+            extension,
+            wire_start,
+            granularity,
+        })
     }
 
     /// Resolves one complete scalar, never a partial or cross-range object.
     pub fn map(self, elf_address: u64, codec: Codec) -> Result<MappedScalar, MapError> {
         let size = codec.kind.bytes() as u64;
         let width = self.granularity.bytes() as u64;
-        let offset = elf_address.checked_sub(self.elf_start).ok_or(MapError::OutsideRange)?;
-        if offset.checked_add(size).is_none_or(|end| end > self.byte_len) {
+        let offset = elf_address
+            .checked_sub(self.elf_start)
+            .ok_or(MapError::OutsideRange)?;
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > self.byte_len)
+        {
             return Err(MapError::OutsideRange);
         }
         if !offset.is_multiple_of(width) || !size.is_multiple_of(width) {
