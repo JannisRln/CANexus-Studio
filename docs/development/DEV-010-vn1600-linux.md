@@ -168,3 +168,30 @@ the fields needed to correlate an asynchronous bus confirmation with an
 individual pending request and interpret flow control still need traces.
 The active physical path stays receive-only. No scheduler or core API
 changes are made.
+
+## USBPcap evidence collection (both device models)
+
+The read-only `scripts/vn1600_usb_trace.py` accepts classic PCAP or PCAPNG
+with USBPcap link type 249. Select the exact capture section/interface and
+USB bus/address from Wireshark. It emits JSONL bulk-transfer metadata
+(packet index, IRP, endpoint, direction/stage, USB completion status, lengths
+and candidate VN1640A command IDs/status where the envelope matches).
+It never prints payload or copies firmware by default. USB OUT submission
+and IN completion are distinct; a command submission is not proof of success.
+For VN1630, candidate IDs are only comparison hints, not protocol validation.
+
+```sh
+python scripts/vn1600_usb_trace.py reference.pcapng --bus 1 --address 7 > usb-metadata.jsonl
+python scripts/vn1600_usb_trace.py reference.pcapng --bus 1 --address 7 --event-endpoint 0x85 --events event-stream.bin > usb-metadata.jsonl
+cargo run --locked -p canexus-hardware --example vn1600_decode -- event-stream.bin
+```
+
+Choose the actual IN endpoint from metadata; 0x85 is the VN1640A reference,
+not an assertion about the VN1630. Use a single device on an isolated bench
+with known test frames, preserve the original capture privately, and only
+share sanitized metadata/fixtures. A capture must start at a known event
+boundary. USB address reuse after reconnect must be separated into captures.
+The extractor rejects failed/truncated selected IN completions, unsupported
+packet blocks and malformed container lengths; it does not reconstruct
+missing bytes or guess record alignment. The tool does not authenticate
+device identity, validate timestamps or infer TX acknowledgements.

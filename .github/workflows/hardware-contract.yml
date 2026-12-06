@@ -7,6 +7,8 @@ on:
       - ".github/workflows/hardware-contract.yml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/vn1600_usb_trace.py"
+      - "tests/test_vn1600_usb_trace.py"
   push:
     branches: [main]
     paths:
@@ -14,6 +16,8 @@ on:
       - ".github/workflows/hardware-contract.yml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/vn1600_usb_trace.py"
+      - "tests/test_vn1600_usb_trace.py"
   workflow_dispatch:
 
 jobs:
@@ -53,3 +57,5 @@ jobs:
           export CANEXUS_TEST_LIBUSB="$PWD/build/native-contract/libcanexus_mock_libusb.so"
           cargo test --locked -p canexus-hardware --test vn1600 -- --ignored
           cargo test --locked -p canexus-hardware --test vn1600_bench -- --ignored
+      - name: Test offline USBPcap analysis
+        run: python -m unittest discover -s tests -p test_vn1600_usb_trace.py -v
