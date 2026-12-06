@@ -44,6 +44,7 @@ use canexus_core::{
 
 mod project_cli;
 mod recovery_cli;
+mod replay_cli;
 
 const SOURCE: SourceId = SourceId::new(1);
 const DBC_SOURCE: DbcSourceId = DbcSourceId::new(1);
@@ -51,12 +52,15 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc, .blf or .mf4.\n    Output: .asc, .blf, .mf4 or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC, BLF and MF4 input keep their own times.\n    MF4 is ASAM MDF 4.1 with the CAN_DataFrame bus-logging convention (no compression).\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc, .blf or .mf4.\n    Output: .asc, .blf, .mf4 or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC, BLF and MF4 input keep their own times.\n    MF4 is ASAM MDF 4.1 with the CAN_DataFrame bus-logging convention (no compression).\n  canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N]\n    [--channel-map FILE_CH=VIRT_CH ...] [--json]\n    Replay a .pcapng file, recording directory, .asc, .blf or .mf4 onto the virtual CAN adapter\n    only (no hardware). Speed 0.1..100 (default 1); --max is unthrottled. Range seconds are\n    relative to the first frame; --loop N plays N iterations. Summary on stderr, --json on stdout.\n    Exit 0: ok; 1: runtime error; 2: usage error.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|first| first == "project") {
         return project_cli::run(&arguments[1..], HELP);
+    }
+    if arguments.first().is_some_and(|first| first == "replay") {
+        return replay_cli::run(&arguments[1..]);
     }
     match run(arguments.into_iter()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -682,27 +686,39 @@ impl FrameSource {
         }
     }
 
-    fn report(&self) {
+    /// Items the reader skipped or could not decode so far.
+    fn skipped_items(&self) -> u64 {
+        match self {
+            Self::Pcapng(reader, invalid_packets) => {
+                *invalid_packets + reader.stats().unsupported_packets
+            }
+            Self::Asc(reader) => reader.stats().skipped_lines,
+            Self::Blf(reader) => reader.stats().skipped_objects,
+            Self::Mdf4(reader) => reader.stats().skipped_groups + reader.stats().skipped_records,
+        }
+    }
+
+    fn report(&self, label: &str) {
         match self {
             Self::Pcapng(reader, invalid_packets) => {
                 let stats = reader.stats();
                 eprintln!(
-                    "convert: pcapng skipped_blocks={} unsupported_packets={} invalid_packets={invalid_packets}",
+                    "{label}: pcapng skipped_blocks={} unsupported_packets={} invalid_packets={invalid_packets}",
                     stats.skipped_blocks, stats.unsupported_packets
                 );
             }
             Self::Asc(reader) => {
                 let stats = reader.stats();
                 eprintln!(
-                    "convert: asc lines={} skipped_lines={}",
+                    "{label}: asc lines={} skipped_lines={}",
                     stats.lines, stats.skipped_lines
                 );
                 for skipped in &stats.diagnostics {
-                    eprintln!("convert: skipped line {}: {}", skipped.line, skipped.reason);
+                    eprintln!("{label}: skipped line {}: {}", skipped.line, skipped.reason);
                 }
                 if stats.skipped_lines > stats.diagnostics.len() as u64 {
                     eprintln!(
-                        "convert: {} further skipped lines not listed",
+                        "{label}: {} further skipped lines not listed",
                         stats.skipped_lines - stats.diagnostics.len() as u64
                     );
                 }
@@ -710,18 +726,18 @@ impl FrameSource {
             Self::Blf(reader) => {
                 let stats = reader.stats();
                 eprintln!(
-                    "convert: blf containers={} objects={} skipped_objects={}",
+                    "{label}: blf containers={} objects={} skipped_objects={}",
                     stats.containers, stats.objects, stats.skipped_objects
                 );
                 for skipped in &stats.diagnostics {
                     eprintln!(
-                        "convert: skipped object {} (type {}, container at offset {}): {}",
+                        "{label}: skipped object {} (type {}, container at offset {}): {}",
                         skipped.index, skipped.object_type, skipped.offset, skipped.reason
                     );
                 }
                 if stats.skipped_objects > stats.diagnostics.len() as u64 {
                     eprintln!(
-                        "convert: {} further skipped objects not listed",
+                        "{label}: {} further skipped objects not listed",
                         stats.skipped_objects - stats.diagnostics.len() as u64
                     );
                 }
@@ -729,7 +745,7 @@ impl FrameSource {
             Self::Mdf4(reader) => {
                 let stats = reader.stats();
                 eprintln!(
-                    "convert: mf4 data_groups={} channel_groups={} skipped_groups={} skipped_records={}",
+                    "{label}: mf4 data_groups={} channel_groups={} skipped_groups={} skipped_records={}",
                     stats.data_groups,
                     stats.channel_groups,
                     stats.skipped_groups,
@@ -737,25 +753,25 @@ impl FrameSource {
                 );
                 for skipped in &stats.group_diagnostics {
                     eprintln!(
-                        "convert: skipped channel group at offset {} ({} records): {}",
+                        "{label}: skipped channel group at offset {} ({} records): {}",
                         skipped.offset, skipped.records, skipped.reason
                     );
                 }
                 for skipped in &stats.record_diagnostics {
                     eprintln!(
-                        "convert: skipped record {} (channel group at offset {}): {}",
+                        "{label}: skipped record {} (channel group at offset {}): {}",
                         skipped.index, skipped.offset, skipped.reason
                     );
                 }
                 if stats.skipped_groups > stats.group_diagnostics.len() as u64 {
                     eprintln!(
-                        "convert: {} further skipped groups not listed",
+                        "{label}: {} further skipped groups not listed",
                         stats.skipped_groups - stats.group_diagnostics.len() as u64
                     );
                 }
                 if stats.skipped_records > stats.record_diagnostics.len() as u64 {
                     eprintln!(
-                        "convert: {} further skipped records not listed",
+                        "{label}: {} further skipped records not listed",
                         stats.skipped_records - stats.record_diagnostics.len() as u64
                     );
                 }
@@ -794,6 +810,22 @@ impl FrameSink {
     }
 }
 
+fn open_frame_source(input: &str, format: LogFormat) -> Result<FrameSource, String> {
+    let reader = BufReader::new(
+        File::open(input).map_err(|error| format!("cannot read `{input}`: {error}"))?,
+    );
+    Ok(match format {
+        LogFormat::Pcapng => FrameSource::Pcapng(Box::new(PcapNgReader::new(reader)), 0),
+        LogFormat::Blf => FrameSource::Blf(Box::new(
+            BlfReader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
+        )),
+        LogFormat::Mdf4 => FrameSource::Mdf4(Box::new(
+            Mdf4Reader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
+        )),
+        _ => FrameSource::Asc(Box::new(AscReader::new(reader))),
+    })
+}
+
 fn convert(input: &str, output: &str) -> Result<(), String> {
     let input_format = match log_format(input) {
         Some(format @ (LogFormat::Pcapng | LogFormat::Asc | LogFormat::Blf | LogFormat::Mdf4)) => {
@@ -820,19 +852,7 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
             ))
         }
     };
-    let reader = BufReader::new(
-        File::open(input).map_err(|error| format!("cannot read `{input}`: {error}"))?,
-    );
-    let mut source = match input_format {
-        LogFormat::Pcapng => FrameSource::Pcapng(Box::new(PcapNgReader::new(reader)), 0),
-        LogFormat::Blf => FrameSource::Blf(Box::new(
-            BlfReader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
-        )),
-        LogFormat::Mdf4 => FrameSource::Mdf4(Box::new(
-            Mdf4Reader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
-        )),
-        _ => FrameSource::Asc(Box::new(AscReader::new(reader))),
-    };
+    let mut source = open_frame_source(input, input_format)?;
     let origin = if input_format == LogFormat::Pcapng {
         TimeOrigin::FirstFrame
     } else {
@@ -844,7 +864,7 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
         .open(output)
         .map_err(|error| format!("cannot create `{output}`: {error}"))?;
     let result = convert_frames(&mut source, file, output_format, origin, input);
-    source.report();
+    source.report("convert");
     match result {
         Ok(frames) => {
             eprintln!("convert: complete frames={frames} output={output}");
