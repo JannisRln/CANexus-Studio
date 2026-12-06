@@ -1838,30 +1838,24 @@ fn default_layout() -> Layout<Panel> {
         panels: vec![panel],
         active: 0,
     };
-    let analysis = Node::Split {
-        axis: SplitAxis::Horizontal,
-        size: SplitSize::Ratio(0.73),
-        first: Box::new(Node::Split {
-            axis: SplitAxis::Vertical,
-            size: SplitSize::Ratio(0.5),
-            first: Box::new(tabs(Panel::Trace)),
-            second: Box::new(tabs(Panel::ComparisonTrace)),
-        }),
-        second: Box::new(Node::Tabs {
-            panels: vec![Panel::Inspector, Panel::Diagnostics],
-            active: 0,
-        }),
-    };
     Layout {
         root: Some(Node::Split {
-            axis: SplitAxis::Vertical,
-            size: SplitSize::Ratio(0.7),
-            first: Box::new(analysis),
-            second: Box::new(Node::Split {
-                axis: SplitAxis::Horizontal,
-                size: SplitSize::Ratio(0.45),
-                first: Box::new(tabs(Panel::Signals)),
-                second: Box::new(tabs(Panel::Plot)),
+            axis: SplitAxis::Horizontal,
+            size: SplitSize::Ratio(0.73),
+            first: Box::new(Node::Split {
+                axis: SplitAxis::Vertical,
+                size: SplitSize::Ratio(0.5),
+                first: Box::new(tabs(Panel::Trace)),
+                // Signals and Plot share the Comparison Trace tab group so
+                // the Trace panels keep their size.
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::ComparisonTrace, Panel::Signals, Panel::Plot],
+                    active: 0,
+                }),
+            }),
+            second: Box::new(Node::Tabs {
+                panels: vec![Panel::Inspector, Panel::Diagnostics],
+                active: 0,
             }),
         }),
         floating: Vec::new(),
