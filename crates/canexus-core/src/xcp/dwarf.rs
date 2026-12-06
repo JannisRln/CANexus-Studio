@@ -785,6 +785,11 @@ impl<'a> Catalog<'a> {
             return Err(ResolveError::Unsupported);
         };
         let byte_size = self.type_byte_size(type_id)?;
+        if member.byte_size != Fact::Missing
+            && !matches!(member.byte_size, Fact::Value(value) if value.nonnegative() == Some(byte_size))
+        {
+            return Err(ResolveError::Unsupported);
+        }
         let byte_offset = match member.member_offset {
             Fact::Value(value) => value.nonnegative().ok_or(ResolveError::InvalidBounds)?,
             _ => return Err(ResolveError::Unsupported),
