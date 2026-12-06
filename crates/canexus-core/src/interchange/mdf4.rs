@@ -776,6 +776,10 @@ struct Source<R> {
     file_len: u64,
     max_block: u64,
     max_text: u64,
+    /// Remaining metadata block accesses (amplification guard).
+    block_budget: u64,
+    /// Remaining data bytes that may be referenced (amplification guard).
+    data_budget: u64,
 }
 
 fn io_error(offset: u64, error: &io::Error) -> Mdf4Error {
@@ -815,6 +819,12 @@ impl<R: Read + Seek> Source<R> {
         {
             return Err(fail(offset, Mdf4ErrorKind::Truncated));
         }
+        self.block_budget = self.block_budget.checked_sub(1).ok_or_else(|| {
+            fail(
+                offset,
+                Mdf4ErrorKind::LimitExceeded("metadata blocks relative to file size"),
+            )
+        })?;
         let mut head = [0_u8; BLOCK_HEADER];
         self.read_at(offset, &mut head)?;
         let id: [u8; 4] = [head[0], head[1], head[2], head[3]];
@@ -1252,7 +1262,14 @@ impl DataStream {
                 {
                     return Err(fail(offset, Mdf4ErrorKind::Truncated));
                 }
-                self.current = Some((offset + BLOCK_HEADER as u64, length - BLOCK_HEADER as u64));
+                let data_len = length - BLOCK_HEADER as u64;
+                source.data_budget = source.data_budget.checked_sub(data_len).ok_or_else(|| {
+                    fail(
+                        offset,
+                        Mdf4ErrorKind::LimitExceeded("referenced data exceeds file size"),
+                    )
+                })?;
+                self.current = Some((offset + BLOCK_HEADER as u64, data_len));
                 continue;
             }
             if self.next_list != 0 {
@@ -1359,6 +1376,8 @@ impl<R: Read + Seek> Mdf4Reader<R> {
             file_len,
             max_block: options.max_block_bytes as u64,
             max_text: options.max_text_bytes as u64,
+            block_budget: file_len / 8 + 1024,
+            data_budget: file_len.saturating_add(64 * 1024),
         };
         let mut id = [0_u8; ID_BYTES];
         if file_len < 8 {
@@ -1475,6 +1494,17 @@ impl<R: Read + Seek> Mdf4Reader<R> {
             let (group, next) = self.load_channel_group(cg)?;
             groups.push(group);
             cg = next;
+        }
+        if rid_size == 0
+            && groups
+                .iter()
+                .any(|group| group.record_bytes == 0 && !group.vlsd)
+        {
+            // Zero-size records would let a huge cycle count spin without I/O.
+            return Err(fail(
+                offset,
+                Mdf4ErrorKind::Malformed(MalformedKind::GroupStructure),
+            ));
         }
         if rid_size == 0 && groups.len() > 1 {
             return Err(fail(
@@ -2704,7 +2734,7 @@ mod tests {
         chain[cn + 24..cn + 32].copy_from_slice(&(cn as u64).to_le_bytes());
         assert!(matches!(
             read_error(&chain).kind,
-            Mdf4ErrorKind::LimitExceeded("channels")
+            Mdf4ErrorKind::LimitExceeded("channels" | "metadata blocks relative to file size")
         ));
         // A self-referencing data list.
         let list = foreign_file(
@@ -2755,6 +2785,56 @@ mod tests {
             reader.next_frame().unwrap_err().kind,
             Mdf4ErrorKind::LimitExceeded("record size")
         );
+    }
+
+    #[test]
+    fn hostile_amplification_is_rejected() {
+        // Sorted group of zero-size records with a huge cycle count.
+        let mut bytes = foreign_file(
+            &recs(),
+            Foreign {
+                error_group: true,
+                ..PLAIN
+            },
+        );
+        let cg = bytes.windows(4).rposition(|w| w == b"##CG").unwrap();
+        let base = cg + 24 + 48;
+        bytes[base + 8..base + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[base + 24..base + 32].fill(0); // data and invalidation bytes
+        assert_eq!(
+            read_error(&bytes).kind,
+            Mdf4ErrorKind::Malformed(MalformedKind::GroupStructure)
+        );
+        // One data block listed many times in a data list.
+        let mut buf = foreign_file(&recs(), PLAIN);
+        let dt = buf.windows(4).position(|w| w == b"##DT").unwrap() as u64;
+        let mut links = vec![0];
+        links.extend(std::iter::repeat_n(dt, 5000));
+        let mut data = vec![0, 0, 0, 0];
+        data.extend_from_slice(&5000_u32.to_le_bytes());
+        data.resize(8 + 5000 * 8, 0);
+        let mut tail = buf.split_off(buf.len());
+        let dl = put_block(&mut buf, b"##DL", &links, &data);
+        tail.clear();
+        let dg = le_u64(&buf, 64 + 24).unwrap() as usize;
+        buf[dg + 24 + 16..dg + 24 + 24].copy_from_slice(&dl.to_le_bytes());
+        let cg = buf.windows(4).position(|w| w == b"##CG").unwrap();
+        buf[cg + 24 + 48 + 8..cg + 24 + 48 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            read_error(&buf).kind,
+            Mdf4ErrorKind::LimitExceeded("referenced data exceeds file size")
+        );
+        // Many data groups sharing one channel group chain.
+        let mut shared = foreign_file(&recs(), PLAIN);
+        let dg = le_u64(&shared, 64 + 24).unwrap() as usize;
+        shared[dg..dg + 4].copy_from_slice(b"##DG");
+        shared[dg + 24..dg + 32].copy_from_slice(&(dg as u64).to_le_bytes());
+        let error = read_error(&shared);
+        assert!(matches!(
+            error.kind,
+            Mdf4ErrorKind::LimitExceeded("metadata blocks relative to file size")
+                | Mdf4ErrorKind::LimitExceeded("data groups")
+        ));
     }
 
     #[test]
