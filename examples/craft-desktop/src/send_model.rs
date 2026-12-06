@@ -672,16 +672,39 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect()
         };
-        assert_eq!(names(&binding), ["FdMuxSel", "FdWord"]);
+        assert_eq!(
+            names(&binding),
+            ["FdMuxSel", "FdWord", "FdCounter", "FdFlag", "FdTriangle"]
+        );
         set(&mut binding, "FdMuxSel", 165.0);
         set(&mut binding, "FdTemp", 25.0);
-        assert_eq!(names(&binding), ["FdMuxSel", "FdTemp", "FdWord"]);
+        assert_eq!(
+            names(&binding),
+            [
+                "FdMuxSel",
+                "FdTemp",
+                "FdWord",
+                "FdCounter",
+                "FdFlag",
+                "FdTriangle"
+            ]
+        );
         let flags = CanFrameFlags::FD;
         let frame = preview(&binding, flags).frame.unwrap();
         assert_eq!(frame.data_len(), 64);
         assert_eq!(&frame.data()[..2], &[165, 65]);
         set(&mut binding, "FdMuxSel", 3.0);
-        assert_eq!(names(&binding), ["FdMuxSel", "FdOther", "FdWord"]);
+        assert_eq!(
+            names(&binding),
+            [
+                "FdMuxSel",
+                "FdOther",
+                "FdWord",
+                "FdCounter",
+                "FdFlag",
+                "FdTriangle"
+            ]
+        );
         // A Classic frame cannot carry a 64 byte message.
         let classic = preview(&binding, CanFrameFlags::CLASSIC).frame;
         assert!(classic.is_err());

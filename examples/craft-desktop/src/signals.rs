@@ -1043,7 +1043,7 @@ mod tests {
         );
         assert_eq!(
             signal_names(&library, &rows_for(&library, "0x1abcde")).len(),
-            4
+            7
         );
         // Tokens combine message and signal fields.
         assert_eq!(
