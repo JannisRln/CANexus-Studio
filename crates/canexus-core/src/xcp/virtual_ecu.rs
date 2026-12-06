@@ -6,8 +6,8 @@
 
 use super::scalar::{MapError, MappedScalar, RawValue};
 use super::{
-    AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State,
-    WriteAccess, MAX_IDENTITY_BYTES, MAX_WRITE_BYTES,
+    AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State, WriteAccess,
+    MAX_IDENTITY_BYTES, MAX_WRITE_BYTES,
 };
 use std::time::Duration;
 
@@ -186,19 +186,28 @@ impl<'a> VirtualEcu<'a> {
         let mut selected = [false; MAX_REGIONS];
         let mut remaining = max_bytes;
         for &index in indices {
-            let region = self.regions.get(index).ok_or(ConfigError::InvalidWritableRegion { index })?;
+            let region = self
+                .regions
+                .get(index)
+                .ok_or(ConfigError::InvalidWritableRegion { index })?;
             if selected[index] {
                 return Err(ConfigError::DuplicateWritableRegion { index });
             }
             selected[index] = true;
-            remaining = remaining.checked_sub(region.data.len()).ok_or(ConfigError::WritableMemoryLimit)?;
+            remaining = remaining
+                .checked_sub(region.data.len())
+                .ok_or(ConfigError::WritableMemoryLimit)?;
         }
         let mut buffers = Vec::new();
-        buffers.try_reserve_exact(self.regions.len()).map_err(|_| ConfigError::AllocationFailed)?;
+        buffers
+            .try_reserve_exact(self.regions.len())
+            .map_err(|_| ConfigError::AllocationFailed)?;
         for (index, region) in self.regions.iter().enumerate() {
             if selected[index] {
                 let mut bytes = Vec::new();
-                bytes.try_reserve_exact(region.data.len()).map_err(|_| ConfigError::AllocationFailed)?;
+                bytes
+                    .try_reserve_exact(region.data.len())
+                    .map_err(|_| ConfigError::AllocationFailed)?;
                 bytes.extend_from_slice(region.data);
                 buffers.push(Some(bytes));
             } else {
@@ -408,7 +417,11 @@ impl<'a> VirtualEcu<'a> {
         if region.access == ReadAccess::Denied {
             return Some(Err(ERR_ACCESS_DENIED));
         }
-        let data = self.writable.get(index).and_then(Option::as_deref).unwrap_or(region.data);
+        let data = self
+            .writable
+            .get(index)
+            .and_then(Option::as_deref)
+            .unwrap_or(region.data);
         Some(Ok(&data[offset..offset + count]))
     }
 
@@ -422,7 +435,9 @@ impl<'a> VirtualEcu<'a> {
             ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
             ByteOrder::BigEndian => u32::from_be_bytes(bytes),
         };
-        let Some((index, _)) = self.region_span(extension, address, self.config.granularity.bytes()) else {
+        let Some((index, _)) =
+            self.region_span(extension, address, self.config.granularity.bytes())
+        else {
             return Packet::negative(ERR_OUT_OF_RANGE);
         };
         if self.writable[index].is_none() {
@@ -440,7 +455,10 @@ impl<'a> VirtualEcu<'a> {
             return Packet::negative(ERR_CMD_SYNTAX);
         }
         let count = usize::from(request[1]) * width;
-        if count == 0 || count > MAX_WRITE_BYTES || count + header > usize::from(self.config.max_cto) {
+        if count == 0
+            || count > MAX_WRITE_BYTES
+            || count + header > usize::from(self.config.max_cto)
+        {
             return Packet::negative(ERR_OUT_OF_RANGE);
         }
         if request.len() != header + count {
@@ -493,7 +511,10 @@ pub enum LinkError {
 pub enum ScalarLinkError {
     Mapping(MapError),
     Link(LinkError),
-    Rejected { command: super::CommandKind, code: u8 },
+    Rejected {
+        command: super::CommandKind,
+        code: u8,
+    },
     UnexpectedResponse,
 }
 
@@ -611,10 +632,20 @@ impl<'a> VirtualLink<'a> {
         delivery: Delivery,
         timeout: Duration,
     ) -> Result<RawValue, ScalarLinkError> {
-        let command = mapped.read(&mut self.client).map_err(ScalarLinkError::Mapping)?;
-        match self.exchange(command, delivery, timeout).map_err(ScalarLinkError::Link)? {
-            Response::Read(data) => mapped.codec().decode(data).map_err(|error| ScalarLinkError::Mapping(MapError::Codec(error))),
-            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+        let command = mapped
+            .read(&mut self.client)
+            .map_err(ScalarLinkError::Mapping)?;
+        match self
+            .exchange(command, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
+            Response::Read(data) => mapped
+                .codec()
+                .decode(data)
+                .map_err(|error| ScalarLinkError::Mapping(MapError::Codec(error))),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
             _ => Err(ScalarLinkError::UnexpectedResponse),
         }
     }
@@ -628,10 +659,17 @@ impl<'a> VirtualLink<'a> {
         delivery: Delivery,
         timeout: Duration,
     ) -> Result<(), ScalarLinkError> {
-        let command = mapped.prepare_write(&mut self.client, value, access).map_err(ScalarLinkError::Mapping)?;
-        match self.exchange(command, delivery, timeout).map_err(ScalarLinkError::Link)? {
+        let command = mapped
+            .prepare_write(&mut self.client, value, access)
+            .map_err(ScalarLinkError::Mapping)?;
+        match self
+            .exchange(command, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
             Response::WritePrepared => Ok(()),
-            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
             _ => Err(ScalarLinkError::UnexpectedResponse),
         }
     }
@@ -643,9 +681,14 @@ impl<'a> VirtualLink<'a> {
         delivery: Delivery,
         timeout: Duration,
     ) -> Result<(), ScalarLinkError> {
-        match self.download_prepared(access, delivery, timeout).map_err(ScalarLinkError::Link)? {
+        match self
+            .download_prepared(access, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
             Response::Written => Ok(()),
-            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
             _ => Err(ScalarLinkError::UnexpectedResponse),
         }
     }
@@ -660,7 +703,10 @@ impl<'a> VirtualLink<'a> {
         delivery: Delivery,
         timeout: Duration,
     ) -> Result<Response<'_>, LinkError> {
-        let command = self.client.prepare_write(address, extension, data, access).map_err(LinkError::Protocol)?;
+        let command = self
+            .client
+            .prepare_write(address, extension, data, access)
+            .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
     }
 
@@ -671,13 +717,18 @@ impl<'a> VirtualLink<'a> {
         delivery: Delivery,
         timeout: Duration,
     ) -> Result<Response<'_>, LinkError> {
-        let command = self.client.download_prepared(access).map_err(LinkError::Protocol)?;
+        let command = self
+            .client
+            .download_prepared(access)
+            .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
     }
 
     /// Discards an acknowledged plan; no bytes are transmitted.
     pub fn discard_prepared_write(&mut self) -> Result<(), LinkError> {
-        self.client.discard_prepared_write().map_err(LinkError::Protocol)
+        self.client
+            .discard_prepared_write()
+            .map_err(LinkError::Protocol)
     }
 
     /// Exchanges DISCONNECT.
