@@ -4,6 +4,13 @@
 //! the running virtual capture through a [`TxLink`]. It never blocks: commands
 //! go through a bounded queue and the status is a published snapshot.
 //!
+//! Row edits mark the job registry stale synchronously (see
+//! [`SendPanel::mark_rows_edited`]). The only remaining window is inside one
+//! row's widget code on the UI thread, between a widget mutating the row and
+//! the bump right after that row is drawn: microseconds, bounded by one row.
+//! Trigger starts in that window can still see the previous definition; the
+//! post-draw comparison is the final safety net.
+//!
 //! Nothing is sent until the user arms transmission in this panel. The armed
 //! flag is session state: it is not persisted, it is cleared whenever the
 //! capture ends or restarts, and the engine refuses starts while disarmed even
@@ -375,6 +382,11 @@ impl SendPanel {
     }
 
     /// Draws the panel.
+    ///
+    /// A widget mutates its row inside `row_ui`; the edit generation is bumped
+    /// right after that row is drawn, before the next row and the rest of the
+    /// frame. The sub-row window between mutation and bump is bounded by one
+    /// row's widget code on the UI thread (microseconds) and is accepted.
     pub fn show(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
         match link {
             Some(link) => self.set_status(link.status()),
@@ -1199,5 +1211,31 @@ mod tests {
         panel.publish_jobs(Some(&link));
         assert_eq!(link.job_table().edit_generation(), settled + 1);
         assert!(!link.job_table().is_stale());
+    }
+
+    #[test]
+    fn an_edit_during_a_failed_lock_rebuilds_with_a_second_bump() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "AA".into();
+        panel.mark_rows_edited(Some(&link));
+        {
+            let _reading = link.job_table().hold_lock();
+            panel.publish_jobs(Some(&link));
+            panel.rows[0].data_text = "BB".into();
+            panel.mark_rows_edited(Some(&link));
+            panel.publish_jobs(Some(&link));
+            assert!(link.job_table().is_stale());
+        }
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 2);
+        assert!(!link.job_table().is_stale());
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xBB], "the latest rows are published");
     }
 }
