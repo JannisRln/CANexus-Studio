@@ -116,6 +116,8 @@ pub struct Transfer<'a> {
     latest: Duration,
     ordinal: u64,
     last_response_sequence: Option<u64>,
+    abort_code: Option<u32>,
+    abort_proposed: bool,
 }
 
 impl From<BlockError> for Error {
@@ -173,6 +175,8 @@ impl<'a> Transfer<'a> {
             latest: now,
             ordinal: 0,
             last_response_sequence: None,
+            abort_code: None,
+            abort_proposed: false,
         })
     }
 
@@ -202,6 +206,30 @@ impl<'a> Transfer<'a> {
             || self.receiver.as_ref().map_or(0, Receiver::retries),
             Sender::retries,
         )
+    }
+
+    /// Builds one explicit abort proposal after a correlated local protocol error.
+    /// This does not transmit the frame or change the terminal failure.
+    pub fn propose_abort(&mut self, auth: Authorization) -> Result<Option<Proposal>, Error> {
+        if !auth.allows(self.config.transport.endpoint, self.request.direction()) {
+            return Err(TransportError::Unauthorized.into());
+        }
+        let Some(code) = self.abort_code else {
+            return Ok(None);
+        };
+        if self.abort_proposed {
+            return Ok(None);
+        }
+        let frame = Control::Abort(self.object, code)
+            .encode(self.config.transport.endpoint.node, Side::Client)?;
+        self.abort_proposed = true;
+        Ok(Some(Proposal {
+            token: Token {
+                endpoint: self.config.transport.endpoint,
+                index: self.ordinal,
+            },
+            frame,
+        }))
     }
 
     /// Upload data is visible only after validated End and confirmed EndAck.
@@ -569,7 +597,37 @@ impl<'a> Transfer<'a> {
         self.last_response_sequence = Some(observation.id.sequence);
         match self.process(next, observation, now) {
             Ok(update) => Ok(update),
-            Err(error) => self.fail(error),
+            Err(error) => {
+                if !matches!(
+                    error,
+                    Error::Transport(TransportError::Abort(_))
+                        | Error::Transport(TransportError::ObjectMismatch)
+                ) {
+                    self.abort_code = match error {
+                        Error::Transport(TransportError::ToggleMismatch) => Some(0x0503_0000),
+                        Error::Transport(TransportError::SizeMismatch) => Some(0x0607_0010),
+                        Error::Transport(TransportError::CapacityExceeded) => Some(0x0607_0012),
+                        Error::Block(BlockError::Crc { .. } | BlockError::UnexpectedCrc) => {
+                            Some(0x0504_0004)
+                        }
+                        Error::Block(BlockError::Size) => Some(0x0607_0010),
+                        Error::Block(BlockError::Capacity) => Some(0x0607_0012),
+                        Error::Block(
+                            BlockError::Length(_)
+                            | BlockError::Command(_)
+                            | BlockError::InvalidBlockSize(_)
+                            | BlockError::Sequence(_)
+                            | BlockError::Padding(_)
+                            | BlockError::Phase,
+                        ) => Some(0x0504_0001),
+                        Error::Transport(
+                            TransportError::UnexpectedMessage | TransportError::Unsupported(_),
+                        ) => Some(0x0504_0001),
+                        _ => None,
+                    };
+                }
+                self.fail(error)
+            }
         }
     }
 }

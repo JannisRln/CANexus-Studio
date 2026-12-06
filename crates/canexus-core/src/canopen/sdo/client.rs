@@ -277,6 +277,8 @@ pub struct Transfer<'a> {
     upload: Vec<u8>,
     indicated: Option<usize>,
     last_response_sequence: Option<u64>,
+    abort_code: Option<u32>,
+    abort_proposed: bool,
 }
 
 impl<'a> Transfer<'a> {
@@ -323,6 +325,8 @@ impl<'a> Transfer<'a> {
             upload,
             indicated: None,
             last_response_sequence: None,
+            abort_code: None,
+            abort_proposed: false,
         })
     }
 
@@ -342,6 +346,31 @@ impl<'a> Transfer<'a> {
     #[must_use]
     pub const fn acknowledged_bytes(&self) -> usize {
         self.acknowledged
+    }
+
+    /// Builds one explicit abort proposal after a correlated local protocol error.
+    /// The caller still decides whether to submit it to a transport.
+    pub fn propose_abort(&mut self, auth: Authorization) -> Result<Option<Proposal>, Error> {
+        if !auth.allows(self.config.endpoint, self.request.direction()) {
+            return Err(Error::Unauthorized);
+        }
+        let Some(code) = self.abort_code else {
+            return Ok(None);
+        };
+        if self.abort_proposed {
+            return Ok(None);
+        }
+        let mut data = addressed(0x80, self.object);
+        data[4..8].copy_from_slice(&code.to_le_bytes());
+        let frame = frame(self.config.endpoint.node, &data)?;
+        self.abort_proposed = true;
+        Ok(Some(Proposal {
+            token: Token {
+                endpoint: self.config.endpoint,
+                index: self.ordinal,
+            },
+            frame,
+        }))
     }
 
     /// Returns reconstructed upload bytes only after final success.
@@ -672,7 +701,18 @@ impl<'a> Transfer<'a> {
         };
         match self.process(next, message, observation, now) {
             Ok(update) => Ok(update),
-            Err(error) => self.fail(error),
+            Err(error) => {
+                if !matches!(error, Error::Abort(_) | Error::ObjectMismatch) {
+                    self.abort_code = match error {
+                        Error::ToggleMismatch => Some(0x0503_0000),
+                        Error::SizeMismatch => Some(0x0607_0010),
+                        Error::CapacityExceeded => Some(0x0607_0012),
+                        Error::UnexpectedMessage => Some(0x0504_0001),
+                        _ => None,
+                    };
+                }
+                self.fail(error)
+            }
         }
     }
 }

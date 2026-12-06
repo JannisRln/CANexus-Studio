@@ -480,6 +480,68 @@ fn invalid_response_and_unknown_size_are_explicit() {
 }
 
 #[test]
+fn local_protocol_failure_allows_one_authorized_abort_proposal() {
+    let c = config(1, 41);
+    let permit = auth(c);
+    let mut transfer = Transfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let outgoing = proposal(&mut transfer, ms(0), permit);
+    transfer
+        .confirm(outgoing.token, true, ms(0), permit)
+        .unwrap();
+    let wrong_phase = observed(1, frame(0x581, &[0; 8]));
+    assert_eq!(
+        transfer.on_rx(41, &wrong_phase, ms(1), permit),
+        Err(Error::UnexpectedMessage)
+    );
+    assert_eq!(transfer.status(), Status::Failed(Error::UnexpectedMessage));
+
+    let denied = Authorization {
+        permission: Permission::Denied,
+        ..permit
+    };
+    assert_eq!(transfer.propose_abort(denied), Err(Error::Unauthorized));
+    let wrong_generation = Authorization {
+        endpoint: Endpoint {
+            generation: 42,
+            ..permit.endpoint
+        },
+        ..permit
+    };
+    assert_eq!(
+        transfer.propose_abort(wrong_generation),
+        Err(Error::Unauthorized)
+    );
+    let abort = transfer.propose_abort(permit).unwrap().unwrap();
+    assert_eq!(&abort.frame.data()[..4], &[0x80, 0x00, 0x20, 1]);
+    assert_eq!(
+        u32::from_le_bytes(abort.frame.data()[4..8].try_into().unwrap()),
+        0x0504_0001
+    );
+    assert_eq!(transfer.propose_abort(permit).unwrap(), None);
+    assert_eq!(transfer.status(), Status::Failed(Error::UnexpectedMessage));
+}
+
+#[test]
+fn remote_abort_does_not_create_outgoing_abort_proposal() {
+    let c = config(1, 42);
+    let permit = auth(c);
+    let mut transfer = Transfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let outgoing = proposal(&mut transfer, ms(0), permit);
+    transfer
+        .confirm(outgoing.token, true, ms(0), permit)
+        .unwrap();
+    let remote = observed(
+        1,
+        frame(0x581, &init(0x80, OBJECT, 0x0602_0000_u32.to_le_bytes())),
+    );
+    assert!(matches!(
+        transfer.on_rx(42, &remote, ms(1), permit),
+        Err(Error::Abort(_))
+    ));
+    assert_eq!(transfer.propose_abort(permit).unwrap(), None);
+}
+
+#[test]
 fn access_unknown_object_and_length_abort_codes_retain_provenance() {
     let mut server = simulator(1, &[1, 2]);
     let mut tick = 0;
@@ -680,6 +742,31 @@ fn block_server(raw: u8, initial: &[u8], crc: bool) -> Node {
         })
         .unwrap();
     server
+}
+
+#[test]
+fn block_local_protocol_failure_offers_one_abort_with_original_object() {
+    use sdo::block::client::{Error as BlockClientError, Transfer as BlockTransfer};
+
+    let c = block_config(1, 43);
+    let permit = auth(c.transport);
+    let mut transfer = BlockTransfer::new(c, OBJECT, Request::Upload, permit, ms(0)).unwrap();
+    let Poll::Frame(outgoing) = transfer.poll(ms(0), permit).unwrap() else {
+        panic!("expected block request");
+    };
+    transfer
+        .confirm(outgoing.token, true, ms(0), permit)
+        .unwrap();
+    let response = sdo::block::Control::EndAck
+        .encode(node(1), sdo::Side::Server)
+        .unwrap();
+    assert!(matches!(
+        transfer.on_rx(43, &observed(1, response), ms(1), permit),
+        Err(BlockClientError::Transport(Error::UnexpectedMessage))
+    ));
+    let abort = transfer.propose_abort(permit).unwrap().unwrap();
+    assert_eq!(abort.frame.data(), &[0x80, 0x00, 0x20, 1, 1, 0, 4, 5]);
+    assert_eq!(transfer.propose_abort(permit).unwrap(), None);
 }
 
 fn exchange_block(
