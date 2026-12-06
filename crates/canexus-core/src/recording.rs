@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub mod index_cache;
 pub mod pcapng;
 pub mod reader;
 pub mod recovery;
