@@ -4,6 +4,7 @@ mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
+mod import;
 mod native_renderer;
 mod offline_source;
 mod plot;
