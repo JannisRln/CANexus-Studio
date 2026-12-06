@@ -10,5 +10,9 @@ rust-version.workspace = true
 [features]
 publication-benchmark = []
 
+[dependencies]
+# Pure-Rust zlib for BLF LogContainer objects only (MIT OR Zlib OR Apache-2.0).
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
 [lints]
 workspace = true
