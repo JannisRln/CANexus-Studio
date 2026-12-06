@@ -7,6 +7,11 @@ on:
       - 'crates/canexus-core/src/recording/**'
       - 'crates/canexus-core/tests/pcapng_recording.rs'
       - 'crates/canexus-core/tests/pcapng_recovery.rs'
+      - 'crates/canexus-core/src/interchange.rs'
+      - 'crates/canexus-core/src/interchange/**'
+      - 'crates/canexus-cli/src/**'
+      - 'scripts/asc_interop.py'
+      - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   push:
     branches: [main]
@@ -15,6 +20,11 @@ on:
       - 'crates/canexus-core/src/recording/**'
       - 'crates/canexus-core/tests/pcapng_recording.rs'
       - 'crates/canexus-core/tests/pcapng_recovery.rs'
+      - 'crates/canexus-core/src/interchange.rs'
+      - 'crates/canexus-core/src/interchange/**'
+      - 'crates/canexus-cli/src/**'
+      - 'scripts/asc_interop.py'
+      - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   workflow_dispatch:
 permissions:
@@ -39,3 +49,19 @@ jobs:
         run: cargo test --locked -p canexus-core --test pcapng_recording third_party_reader -- --ignored --nocapture
       - name: Validate recovered capture with TShark
         run: cargo test --locked -p canexus-core --test pcapng_recovery third_party_reader -- --ignored --nocapture
+  asc-third-party-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Install pinned independent ASC implementation (python-can)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install --require-hashes --no-deps -r scripts/asc-interop-requirements.txt
+      - name: Build canexus-cli
+        run: cargo build --locked -p canexus-cli
+      - name: Verify ASC interoperability with python-can
+        run: '"$RUNNER_TEMP/asc-venv/bin/python" scripts/asc_interop.py --cli target/debug/canexus-cli'
