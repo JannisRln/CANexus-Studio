@@ -24,6 +24,18 @@ cargo run -p canexus-cli -- virtual-trace
 
 The command captures the bundled Classic CAN and CAN FD fixture in RAM and prints tab-separated frames followed by capture, delivery and retention counts. The fixture runs without a display or a physical adapter. Run `canexus-cli --help` for command usage.
 
+## Capture provider capabilities
+
+List the built-in virtual CAN provider without starting capture:
+
+```sh
+cargo run --locked -p canexus-cli -- capture-providers
+```
+
+Pass `--include-synthetic-ethernet` to include the deterministic synthetic
+Ethernet fixture. This command reports fixture capabilities only; it does not
+start providers or probe physical devices.
+
 ## Headless virtual signal decoding
 
 ```sh
