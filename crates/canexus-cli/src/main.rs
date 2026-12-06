@@ -28,8 +28,11 @@ use canexus_core::{
         Recorder, RecordingPhase,
     },
     session::{
-        provider::{CaptureProviders, ProviderDescriptor, ProviderId, Transport},
-        CaptureSession, FlushClock, SessionConfig,
+        provider::{
+            CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport,
+            CONTRACT_VERSION,
+        },
+        FlushClock, SessionConfig,
     },
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -263,8 +266,24 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
     };
     let budget_bytes = BoundedIngest::<CanFrame>::batch_bytes(ingest)
         .map_err(|error| format!("Invalid batch size: {error:?}"))?;
-    let session = CaptureSession::start(config, BatchBudget::new(budget_bytes), &[SOURCE])
+    let providers = CaptureProviders::new(false);
+    let started = providers
+        .start(
+            ProviderId::VirtualCan,
+            CONTRACT_VERSION,
+            config,
+            BatchBudget::new(budget_bytes),
+            &[SOURCE],
+        )
         .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?;
+    let session = match started {
+        StartedProvider::Can(session) => session,
+        StartedProvider::Ethernet(_) => {
+            return Err(
+                "Cannot start virtual capture: provider returned unexpected transport".into(),
+            )
+        }
+    };
     let receiver = session
         .subscribe(SOURCE, 1)
         .map_err(|error| format!("Cannot subscribe to virtual capture: {error:?}"))?;
