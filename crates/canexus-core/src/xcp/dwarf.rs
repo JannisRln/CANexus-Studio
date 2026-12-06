@@ -527,6 +527,56 @@ impl<'a> Catalog<'a> {
         Err(ResolveError::ReferenceCycleOrLimit)
     }
 
+    /// Returns a supported type's target byte size, including packed arrays
+    /// whose total size is represented by dimensions rather than DW_AT_byte_size.
+    pub fn type_byte_size(&self, id: DieId) -> Result<u64, ResolveError> {
+        self.type_byte_size_at(id, 0)
+    }
+
+    fn type_byte_size_at(&self, id: DieId, depth: usize) -> Result<u64, ResolveError> {
+        if depth >= 64 {
+            return Err(ResolveError::ReferenceCycleOrLimit);
+        }
+        let node = self.underlying_type(id)?;
+        if node.kind != Kind::Array {
+            return size(node);
+        }
+        if is_declaration(node) || node.bit_stride != Fact::Missing {
+            return Err(ResolveError::Unsupported);
+        }
+        let Fact::Value(element) = node.type_ref else {
+            return Err(ResolveError::Unsupported);
+        };
+        let element_size = self.type_byte_size_at(element, depth + 1)?;
+        if node.byte_stride != Fact::Missing
+            && !matches!(node.byte_stride, Fact::Value(value) if value.nonnegative() == Some(element_size))
+        {
+            return Err(ResolveError::Unsupported);
+        }
+        let c_language = self.c_language(node)?;
+        let mut total = element_size;
+        let mut count = 0usize;
+        for dimension in self.children(node.id) {
+            if dimension.kind != Kind::Subrange {
+                continue;
+            }
+            if dimension.bit_stride != Fact::Missing || dimension.byte_stride != Fact::Missing {
+                return Err(ResolveError::Unsupported);
+            }
+            total = total
+                .checked_mul(dimension_length(dimension, c_language)?)
+                .ok_or(ResolveError::InvalidBounds)?;
+            count += 1;
+        }
+        if count == 0 || total == 0 {
+            return Err(ResolveError::InvalidBounds);
+        }
+        if node.byte_size != Fact::Missing && size(node)? != total {
+            return Err(ResolveError::InvalidBounds);
+        }
+        Ok(total)
+    }
+
     /// Resolves a packed fixed-size array element by zero-based ordinals.
     ///
     /// The caller supplies one ordinal per DWARF subrange, not a language-level
@@ -544,7 +594,7 @@ impl<'a> Catalog<'a> {
         let Fact::Value(type_id) = array.type_ref else {
             return Err(ResolveError::Unsupported);
         };
-        let byte_size = size(self.underlying_type(type_id)?)?;
+        let byte_size = self.type_byte_size(type_id)?;
         if array.bit_stride != Fact::Missing {
             return Err(ResolveError::Unsupported);
         }
@@ -641,7 +691,7 @@ impl<'a> Catalog<'a> {
         {
             return Err(ResolveError::Unsupported);
         }
-        let owner_size = size(owner)?;
+        let owner_size = self.type_byte_size(owner.id)?;
         let mut members = self
             .children(owner.id)
             .filter(|node| node.kind == Kind::Member && node.name == Some(name));
@@ -659,7 +709,7 @@ impl<'a> Catalog<'a> {
         let Fact::Value(type_id) = member.type_ref else {
             return Err(ResolveError::Unsupported);
         };
-        let byte_size = size(self.underlying_type(type_id)?)?;
+        let byte_size = self.type_byte_size(type_id)?;
         let byte_offset = match member.member_offset {
             Fact::Value(value) => value.nonnegative().ok_or(ResolveError::InvalidBounds)?,
             _ => return Err(ResolveError::Unsupported),
