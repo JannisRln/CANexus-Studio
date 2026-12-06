@@ -304,7 +304,10 @@ impl SendPanel {
     /// Replaces rows and sequences by the content of `path`. Refused while
     /// any job or sequence runs (use Stop all first). Never starts anything
     /// and never changes arming. Bad entries are skipped and reported; if
-    /// nothing valid remains the current list is kept.
+    /// nothing valid remains the current list is kept. Status is the published
+    /// snapshot (at most ~20 ms old): a Start queued within that window is not
+    /// yet visible and is not detected; such a job keeps running by its row
+    /// id and the user can Stop all.
     pub fn load_list(&mut self, path: &Path, link: Option<&TxLink>) {
         if !self.status.active.is_empty() || self.sequences.any_active() {
             self.message = Some(

@@ -583,7 +583,8 @@ fn parse_document(text: &str) -> Result<Parsed, String> {
         .parse()
         .map_err(|e: toml::de::Error| format!("Not a valid TOML file: {e}"))?;
     let mut parsed = Parsed::default();
-    let root_value = toml::Value::Table(root.clone());
+    let root_value = toml::Value::Table(root);
+    let root = root_value.as_table().ok_or("Not a valid TOML file")?;
     parsed.top = entry_from(&root_value, 0, &["row", "sequence"]);
     // Only format and version matter for the header; other top-level keys are
     // reported later as unknown, whatever their type.
@@ -908,6 +909,15 @@ fn decode_sequence(
 
 /// Reads at most [`MAX_FILE_BYTES`] of `path` as UTF-8 text.
 fn read_bounded(path: &Path) -> Result<String, String> {
+    // Refuse FIFOs, devices and directories before opening: opening or
+    // reading them could block the UI thread.
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{} is larger than 4 MiB", path.display()));
+    }
     let file = fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
@@ -937,7 +947,21 @@ pub fn save_file(
     sequences: &[SequenceDraft],
 ) -> Result<usize, String> {
     let text = render(rows, sequences)?;
-    if path.exists() {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Cannot inspect {}: {e}", path.display())),
+    };
+    if let Some(meta) = &existing {
+        // A symlink is followed for the content check only when it points
+        // to a regular file; read_bounded refuses anything else.
+        if !meta.is_file() && !meta.file_type().is_symlink() {
+            return Err(format!(
+                "{} exists and is not a regular file; nothing was overwritten. \
+                 Choose a new path.",
+                path.display()
+            ));
+        }
         read_bounded(path)
             .and_then(|existing| parse(&existing, 1, 1).map(|_| ()))
             .map_err(|e| {
@@ -957,6 +981,10 @@ pub fn save_file(
     temp.write_all(text.as_bytes())
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    if let Some(meta) = fs::metadata(path).ok().filter(|m| m.is_file()) {
+        // Keep the permissions of the file that is being replaced.
+        let _ = temp.as_file().set_permissions(meta.permissions());
+    }
     temp.persist(path)
         .map_err(|e| format!("Cannot replace {}: {}", path.display(), e.error))?;
     Ok(text.len())
@@ -1184,6 +1212,40 @@ step = [
         // No stray temporary files remain.
         let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn non_regular_paths_are_refused_for_load_and_save() {
+        let (rows, sequences) = sample();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_file(dir.path(), 1, 1)
+            .unwrap_err()
+            .contains("not a regular file"));
+        assert!(save_file(dir.path(), &rows, &sequences)
+            .unwrap_err()
+            .contains("not a regular file"));
+        #[cfg(unix)]
+        {
+            let device = Path::new("/dev/null");
+            assert!(load_file(device, 1, 1)
+                .unwrap_err()
+                .contains("not a regular file"));
+            assert!(save_file(device, &rows, &sequences)
+                .unwrap_err()
+                .contains("not a regular file"));
+        }
+    }
+
+    #[test]
+    fn missing_targets_are_created_and_inspection_errors_refuse() {
+        let (rows, sequences) = sample();
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("new.toml");
+        save_file(&fresh, &rows, &sequences).unwrap();
+        assert!(fresh.is_file());
+        // A parent that is a file makes inspection fail with a non-NotFound error.
+        let below_file = fresh.join("child.toml");
+        assert!(save_file(&below_file, &rows, &sequences).is_err());
     }
 
     #[test]
