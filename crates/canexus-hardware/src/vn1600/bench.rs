@@ -64,8 +64,7 @@ pub struct ClassicTiming {
 
 impl ClassicTiming {
     pub fn valid(self, clock: u32) -> bool {
-        let divisor = u128::from(self.brp)
-            * (1 + u128::from(self.tseg1) + u128::from(self.tseg2));
+        let divisor = u128::from(self.brp) * (1 + u128::from(self.tseg1) + u128::from(self.tseg2));
         self.bitrate > 0
             && self.bitrate <= 1_000_000
             && self.brp > 0
@@ -96,11 +95,7 @@ pub enum TransportError {
 
 /// Synchronous bounded transport on a dedicated service thread, never the UI.
 pub trait Transport {
-    fn exchange(
-        &mut self,
-        request: &[u8],
-        response: &mut [u8],
-    ) -> Result<usize, TransportError>;
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError>;
 
     /// A timeout with no bytes returns zero; a timeout with bytes returns
     /// the received prefix, not a dropped transfer.
@@ -153,11 +148,7 @@ pub struct Outcome {
 }
 
 /// Validates all local prerequisites before opening a native device.
-pub fn validate(
-    device: &UsbDevice,
-    firmware: &Firmware<'_>,
-    config: Config,
-) -> Result<(), Fault> {
+pub fn validate(device: &UsbDevice, firmware: &Firmware<'_>, config: Config) -> Result<(), Fault> {
     if device.model != Model::Vn1640A || device.pid != 0x1073 {
         return Err(Fault::UnsupportedDevice);
     }
@@ -235,7 +226,10 @@ fn exchange(
     }
     let status = get32(response, 12);
     if status != 0 {
-        return Err(fail(command, Fault::Protocol(WireError::DeviceStatus(status))));
+        return Err(fail(
+            command,
+            Fault::Protocol(WireError::DeviceStatus(status)),
+        ));
     }
     Ok(count)
 }
@@ -266,7 +260,11 @@ fn download(
         let offset = index * CHUNK;
         let size = (28 + chunk.len()).next_multiple_of(4);
         let mut buffer = request(id, size);
-        put32(&mut buffer, 16, u32::from(offset + chunk.len() == image.len()));
+        put32(
+            &mut buffer,
+            16,
+            u32::from(offset + chunk.len() == image.len()),
+        );
         put32(&mut buffer, 20, offset as u32);
         put32(&mut buffer, 24, chunk.len() as u32);
         buffer[28..28 + chunk.len()].copy_from_slice(chunk);
@@ -284,12 +282,24 @@ fn initialize(
     stats: &mut Stats,
 ) -> Result<(), Failure> {
     command(transport, cancel, BOOT, 136, |_| {})?;
-    download(transport, cancel, MAIN, firmware.main, &mut stats.main_bytes)?;
+    download(
+        transport,
+        cancel,
+        MAIN,
+        firmware.main,
+        &mut stats.main_bytes,
+    )?;
     transport.settle(Duration::from_millis(1000));
     // No retry after an ambiguous USB response. Start a fresh bench session
     // rather than consuming a stale command response.
     command(transport, cancel, INFO, 156, |_| {})?;
-    download(transport, cancel, FPGA, firmware.fpga, &mut stats.fpga_bytes)?;
+    download(
+        transport,
+        cancel,
+        FPGA,
+        firmware.fpga,
+        &mut stats.fpga_bytes,
+    )?;
     command(transport, cancel, INFO, 156, |_| {})?;
     command(transport, cancel, RX_MODE, 24, |buf| put32(buf, 16, 1))?;
     command(transport, cancel, TRANSCEIVERS, 16, |_| {})?;
@@ -301,7 +311,10 @@ fn initialize(
             .read_events(&mut startup)
             .map_err(|error| fail(TRANSCEIVERS, Fault::Transport(error)))?;
         if count > startup.len() {
-            return Err(fail(TRANSCEIVERS, Fault::Transport(TransportError::ShortTransfer)));
+            return Err(fail(
+                TRANSCEIVERS,
+                Fault::Transport(TransportError::ShortTransfer),
+            ));
         }
         if count != 0 {
             seen = true;
@@ -442,7 +455,9 @@ fn capture(
             return Err(fail(0, error));
         }
     }
-    decoder.finish().map_err(|error| fail(0, Fault::Protocol(error)))
+    decoder
+        .finish()
+        .map_err(|error| fail(0, Fault::Protocol(error)))
 }
 
 /// Executes the candidate protocol against a caller-supplied transport.
@@ -471,11 +486,15 @@ pub fn run(
     }
     let channel = u32::from(config.physical_channel);
     // Even an ambiguous activation failure gets a best-effort deactivation.
-    let result = command(transport, cancel, ACTIVATE, 24, |buf| put32(buf, 16, channel))
-        .and_then(|()| capture(transport, cancel, config, input, &mut outcome.stats));
+    let result = command(transport, cancel, ACTIVATE, 24, |buf| {
+        put32(buf, 16, channel)
+    })
+    .and_then(|()| capture(transport, cancel, config, input, &mut outcome.stats));
     outcome.fault = result.err();
     let cleanup = AtomicBool::new(false);
-    outcome.deactivate_fault =
-        command(transport, &cleanup, DEACTIVATE, 24, |buf| put32(buf, 16, channel)).err();
+    outcome.deactivate_fault = command(transport, &cleanup, DEACTIVATE, 24, |buf| {
+        put32(buf, 16, channel)
+    })
+    .err();
     outcome
 }

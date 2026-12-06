@@ -182,7 +182,9 @@ pub unsafe fn probe_boot_info(library: &Path, selected: &UsbDevice) -> Result<Ve
         with_port(library, selected, |port| {
             let request = boot_info_request();
             let mut response = [0; BOOT_INFO_SIZE];
-            let count = port.exchange(&request, &mut response).map_err(map_transport)?;
+            let count = port
+                .exchange(&request, &mut response)
+                .map_err(map_transport)?;
             boot_info_response(&response[..count]).map_err(ProbeError::Wire)?;
             Ok(response[..count].to_vec())
         })
@@ -361,11 +363,7 @@ impl Port<'_> {
 }
 
 impl Transport for Port<'_> {
-    fn exchange(
-        &mut self,
-        request: &[u8],
-        response: &mut [u8],
-    ) -> Result<usize, TransportError> {
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError> {
         let mut buffer = [0; 1000];
         let output = buffer
             .get_mut(..request.len())

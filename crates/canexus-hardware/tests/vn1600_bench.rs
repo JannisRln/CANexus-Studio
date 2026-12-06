@@ -109,11 +109,7 @@ fn frame(channel: u8, control: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 impl Transport for Mock<'_> {
-    fn exchange(
-        &mut self,
-        request: &[u8],
-        response: &mut [u8],
-    ) -> Result<usize, TransportError> {
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError> {
         assert_eq!(get32(request, 0) as usize, request.len());
         assert_eq!(request.len(), response.len());
         let id = get32(request, 4);
@@ -183,18 +179,27 @@ fn firmware_chunks_silent_configuration_and_capture_are_ordered() {
     assert_eq!(
         mock.ids(),
         [
-            0x10041, 0x10040, 0x10040, 0x20002, 0x20001, 0x20002, 0x20007, 0x2002e,
-            0x2002b, 0x30013, 0x30016, 0x30003, 0x30010, 0x1e0001, 0x30001, 0x30002,
+            0x10041, 0x10040, 0x10040, 0x20002, 0x20001, 0x20002, 0x20007, 0x2002e, 0x2002b,
+            0x30013, 0x30016, 0x30003, 0x30010, 0x1e0001, 0x30001, 0x30002,
         ]
     );
     let first = &mock.commands[1];
     let last = &mock.commands[2];
     let fpga = &mock.commands[4];
-    assert_eq!((get32(first, 16), get32(first, 20), get32(first, 24)), (0, 0, 972));
+    assert_eq!(
+        (get32(first, 16), get32(first, 20), get32(first, 24)),
+        (0, 0, 972)
+    );
     assert_eq!(&first[28..], &main[..972]);
-    assert_eq!((get32(last, 16), get32(last, 20), get32(last, 24)), (1, 972, 1));
+    assert_eq!(
+        (get32(last, 16), get32(last, 20), get32(last, 24)),
+        (1, 972, 1)
+    );
     assert_eq!(&last[28..], &[0xa5, 0, 0, 0]);
-    assert_eq!((get32(fpga, 16), get32(fpga, 20), get32(fpga, 24)), (1, 0, 7));
+    assert_eq!(
+        (get32(fpga, 16), get32(fpga, 20), get32(fpga, 24)),
+        (1, 0, 7)
+    );
     assert_eq!(&fpga[28..], &[0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0]);
     assert_eq!(get32(&mock.commands[11], 20), 2);
     assert_eq!(get32(&mock.commands[12], 20), 500_000);
@@ -294,7 +299,10 @@ fn rejected_firmware_clock_and_activation_are_fail_closed() {
     let mut mock = Mock::new(&stop);
     mock.reject_command = Some(0x10040);
     let result = bench::run(&mut mock, &device(), &firmware, config(), &input, &stop);
-    assert_eq!(result.fault.unwrap().fault, Fault::Protocol(WireError::DeviceStatus(123)));
+    assert_eq!(
+        result.fault.unwrap().fault,
+        Fault::Protocol(WireError::DeviceStatus(123))
+    );
     assert_eq!(result.stats.main_bytes, 0);
     assert_eq!(mock.ids(), [0x10041, 0x10040]);
     let mut mock = Mock::new(&stop);
@@ -306,7 +314,10 @@ fn rejected_firmware_clock_and_activation_are_fail_closed() {
     mock.fail_command = Some(0x30001);
     mock.reject_command = Some(0x30002);
     let result = bench::run(&mut mock, &device(), &firmware, config(), &input, &stop);
-    assert_eq!(result.fault.unwrap().fault, Fault::Transport(TransportError::Usb(-7)));
+    assert_eq!(
+        result.fault.unwrap().fault,
+        Fault::Transport(TransportError::Usb(-7))
+    );
     assert_eq!(
         result.deactivate_fault.unwrap().fault,
         Fault::Protocol(WireError::DeviceStatus(123))

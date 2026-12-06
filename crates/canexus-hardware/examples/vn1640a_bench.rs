@@ -38,17 +38,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() != 14 || args[0] != "--isolated-bench-confirmed" {
-        return Err(
-            concat!(
-                "usage: vn1640a_bench --isolated-bench-confirmed ",
-                "<libusb> <bus> <address> <serial> <bcd-device-hex> ",
-                "<main-image> <fpga-image> <physical-channel> ",
-                "<bitrate> <brp> <tseg1> <tseg2> <sjw>\n",
-                "Only use verified model/revision-matching images and an isolated CAN bench. ",
-                "The example captures for 5 seconds after activation."
-            )
-            .into(),
-        );
+        return Err(concat!(
+            "usage: vn1640a_bench --isolated-bench-confirmed ",
+            "<libusb> <bus> <address> <serial> <bcd-device-hex> ",
+            "<main-image> <fpga-image> <physical-channel> ",
+            "<bitrate> <brp> <tseg1> <tseg2> <sjw>\n",
+            "Only use verified model/revision-matching images and an isolated CAN bench. ",
+            "The example captures for 5 seconds after activation."
+        )
+        .into());
     }
     let bus = args[2].parse::<u8>()?;
     let address = args[3].parse::<u8>()?;
@@ -86,15 +84,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop_grace: Duration::from_millis(100),
         clock: FlushClock::RealTime,
     };
-    let batch_bytes =
-        BoundedIngest::<CanFrame>::batch_bytes(session_config.ingest).map_err(|e| format!("{e:?}"))?;
+    let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(session_config.ingest)
+        .map_err(|e| format!("{e:?}"))?;
     let session = CaptureSession::start(
         session_config,
         BatchBudget::new(batch_bytes * 66),
         &[source],
     )
     .map_err(|error| format!("{error:?}"))?;
-    let receiver = session.subscribe(source, 64).map_err(|error| format!("{error:?}"))?;
+    let receiver = session
+        .subscribe(source, 64)
+        .map_err(|error| format!("{error:?}"))?;
     let path = fs::canonicalize(&args[1])?;
     let reader = std::thread::spawn(move || loop {
         match receiver.recv_timeout(Duration::from_secs(1)) {
