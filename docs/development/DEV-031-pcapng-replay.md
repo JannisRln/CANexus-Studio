@@ -101,6 +101,38 @@ replays every frame once per iteration.
 
 Follow-up: desktop transport controls (range handles, loop toggle) are not integrated.
 
+## CLI replay (DEV-031-CLIREPLAY; REQ-TX-016/017/019 Proposed, statuses unchanged)
+
+`canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N]
+[--channel-map FILE_CH=VIRT_CH ...] [--output FILE] [--json]` (`crates/canexus-cli/src/replay_cli.rs`, tests in
+`crates/canexus-cli/tests/replay.rs`).
+
+- Input: `.pcapng` (indexed `FileSource`), a recording directory (`SegmentSet` + `SegmentReader`,
+  completeness issues are reported, not fatal), `.asc`, `.blf`, `.mf4`.
+- Interchange formats use a forward-only source with rewind by reopening the file (chosen over a
+  temporary PCAPNG because `convert` has no PCAPNG output). A first streaming pass derives bounds
+  and import diagnostics; the timeline is rebased to the first frame. No temporary files exist, so
+  no cleanup is needed on error or Ctrl-C.
+- Drives `ReplayEngine` (`set_speed`, `set_range`, `seek`, `play`, `poll`) with a real monotonic
+  clock; batches of 256 frames, reused buffers, no per-frame heap allocation. The replay target is
+  a paced in-process virtual output stream: frames are counted per (mapped) channel and, with
+  `--output FILE` (.asc/.csv/.blf/.mf4, existing interchange writers, `create_new`, partial file
+  removed on error), written with their source timestamps unchanged and the channel map applied.
+  Looped iterations therefore repeat the source timestamps. There is no bus or hardware
+  transmission of any kind (REQ-TX-017: physical replay needs a separate confirmed action that
+  this command does not offer). The deterministic `VirtualCanAdapter` is a fixture source and is
+  not used here.
+- `--range` seconds are relative to the first frame; an end beyond the last frame is clamped.
+  `--loop N` runs N iterations driven by the CLI (seek to range start after `Finished`), padded to
+  the range length at finite speed; N > 1 needs a non-empty range. `--max` is `Speed::Unbounded`.
+- Late frame: emitted more than 5 ms after its due wall time (DEV-DEC-018); always 0 with `--max`.
+- Output: summary on stderr; `--json` writes one object on stdout (`input`, `output`, `frames_emitted`,
+  `per_channel`, `loop_iterations`, `wall_time_s`, `late_frames`, `skipped`, `unsupported`,
+  `truncated`, `issues`). Import diagnostics are counted once, not per iteration.
+- Exit codes: 0 ok, 1 runtime/input error (missing, corrupt, no frames), 2 usage error.
+- Limits: no Ctrl-C handler (default signal terminates); interchange rewind is O(file) per loop
+  iteration; recording-directory input is covered by a one-segment test only.
+
 ## Persisted index
 
 REQ-TRACE-046/047 (Proposed, status unchanged) -> `recording/index_cache.rs` -> `tests/index_cache.rs`.
