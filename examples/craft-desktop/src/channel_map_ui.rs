@@ -1,0 +1,794 @@
+//! Local logical-channel mappings of the open project (DEV-029, DEV-DEC-020).
+//!
+//! The store `channel-map.toml` lives in the per-user state directory (see
+//! [`crate::workspace_layout::state_dir`]), never inside an ECU project. All
+//! store I/O (load, set, remove, save) runs on a short-lived worker thread;
+//! the UI thread only polls the result and re-resolves the declared channels.
+//!
+//! A mapping only says where a channel would be connected. It never arms
+//! transmission and never selects a transmit device (DEV-DEC-016); this
+//! module does not touch the Send panel or the TX scheduler.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+use canexus_project::{
+    ChannelState, DeviceSelector, LoadedProject, LocalChannelMap, MapError, ProjectKey,
+    ResolvedChannel,
+};
+use eframe::egui;
+
+/// Backends offered in the combo box (identifiers accepted by `channel_map`).
+pub(crate) const KNOWN_BACKENDS: [&str; 4] = ["virtual", "socketcan", "pcan", "vector"];
+
+/// File name of the store inside the per-user state directory.
+const STORE_FILE: &str = "channel-map.toml";
+
+/// Safety hint shown next to the mapping editor.
+pub(crate) const SAFETY_HINT: &str = "Mappings do not authorize transmission.";
+
+/// Default store location, next to the workspace layout.
+pub(crate) fn default_store_path() -> Option<PathBuf> {
+    Some(crate::workspace_layout::state_dir()?.join(STORE_FILE))
+}
+
+/// Mapping state label; text, not colour, carries the meaning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StateLabel {
+    Mapped,
+    Unmapped,
+    Stale,
+    Ambiguous,
+}
+
+impl StateLabel {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Mapped => "Mapped",
+            Self::Unmapped => "Unmapped",
+            Self::Stale => "Stale",
+            Self::Ambiguous => "Ambiguous",
+        }
+    }
+}
+
+/// Display form of one resolved channel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DisplayRow {
+    pub name: String,
+    pub label: StateLabel,
+    /// Backend / device / channel or an explanation.
+    pub detail: String,
+    /// Current mapping, used to prefill the editor.
+    pub selector: Option<DeviceSelector>,
+    /// True if the project declares the channel (stale rows are not editable
+    /// except for removal).
+    pub declared: bool,
+}
+
+fn selector_text(selector: &DeviceSelector) -> String {
+    format!(
+        "backend {} / device {} / channel {}",
+        selector.backend(),
+        selector.device(),
+        selector.channel().unwrap_or("(whole device)")
+    )
+}
+
+/// Converts resolver output to display rows.
+pub(crate) fn display_rows(rows: &[ResolvedChannel]) -> Vec<DisplayRow> {
+    rows.iter()
+        .map(|row| {
+            let (label, detail, selector, declared) = match &row.state {
+                ChannelState::Mapped(s) => (StateLabel::Mapped, selector_text(s), Some(s), true),
+                ChannelState::Unmapped => (
+                    StateLabel::Unmapped,
+                    "no device assigned".to_owned(),
+                    None,
+                    true,
+                ),
+                ChannelState::MappingRefersToUnknownChannel(s) => (
+                    StateLabel::Stale,
+                    format!(
+                        "{}; the project does not declare this channel (entry kept)",
+                        selector_text(s)
+                    ),
+                    Some(s),
+                    false,
+                ),
+                ChannelState::Ambiguous { selector, channels } => (
+                    StateLabel::Ambiguous,
+                    format!(
+                        "{}; overlaps with: {}",
+                        selector_text(selector),
+                        channels
+                            .iter()
+                            .filter(|c| **c != row.name)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some(selector),
+                    true,
+                ),
+                // `ChannelState` is non-exhaustive: treat future states as unmapped.
+                _ => (StateLabel::Unmapped, "unknown state".to_owned(), None, true),
+            };
+            DisplayRow {
+                name: row.name.clone(),
+                label,
+                detail,
+                selector: selector.cloned(),
+                declared,
+            }
+        })
+        .collect()
+}
+
+/// User-facing text for a store error. Failed loads and saves never modify the
+/// file, which the text says explicitly where it matters.
+pub(crate) fn error_text(error: &MapError, path: &Path) -> String {
+    let file = path.display();
+    match error {
+        MapError::Corrupt { .. } | MapError::NewerSchema { .. } | MapError::TooLarge => {
+            format!("Mapping file {file} was not overwritten: {error}")
+        }
+        other => format!("Mapping file {file}: {other}"),
+    }
+}
+
+/// One store operation executed on the worker.
+#[derive(Clone, Debug)]
+enum Op {
+    Load,
+    Set {
+        channel: String,
+        selector: DeviceSelector,
+    },
+    Remove {
+        channel: String,
+    },
+}
+
+/// Worker outcome: the project key (built off the UI thread) and the map.
+type JobResult = Result<(ProjectKey, LocalChannelMap), MapError>;
+
+/// One queued store operation for the project file `project_file`.
+struct Request {
+    project_file: PathBuf,
+    label: String,
+    op: Op,
+}
+
+/// Builds the project key (touches the filesystem) and runs `op` against the
+/// store at `path`. Set/remove re-read the file first, so a concurrent edit by
+/// another instance is not lost wholesale (last writer wins per operation).
+fn run_op(path: &Path, request: &Request) -> JobResult {
+    let key = ProjectKey::from_project_file(&request.project_file)?;
+    let mut map = LocalChannelMap::load(path)?;
+    match &request.op {
+        Op::Load => {}
+        Op::Set { channel, selector } => {
+            map.set_mapping(&key, Some(&request.label), channel, selector.clone())?;
+            map.save(path)?;
+        }
+        Op::Remove { channel } => {
+            map.remove_mapping(&key, channel);
+            map.save(path)?;
+        }
+    }
+    Ok((key, map))
+}
+
+/// Editable text of one channel row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Draft {
+    pub backend: String,
+    pub device: String,
+    pub channel: String,
+}
+
+impl Draft {
+    fn from_selector(selector: Option<&DeviceSelector>) -> Self {
+        match selector {
+            Some(s) => Self {
+                backend: s.backend().to_owned(),
+                device: s.device().to_owned(),
+                channel: s.channel().unwrap_or_default().to_owned(),
+            },
+            None => Self {
+                backend: KNOWN_BACKENDS[0].to_owned(),
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Validated selector; an empty channel field means the whole device.
+    pub(crate) fn selector(&self) -> Result<DeviceSelector, MapError> {
+        let channel = self.channel.trim();
+        DeviceSelector::new(
+            self.backend.trim(),
+            self.device.trim(),
+            (!channel.is_empty()).then_some(channel),
+        )
+    }
+}
+
+/// State of the mapping editor for the currently open project.
+///
+/// At most one worker thread runs at a time. A newer request replaces a queued
+/// one; a result whose generation is outdated (another project was opened in
+/// the meantime) is discarded.
+#[derive(Default)]
+pub(crate) struct ChannelMapUi {
+    store_path: Option<PathBuf>,
+    project_file: Option<PathBuf>,
+    label: String,
+    generation: u64,
+    worker: Option<(u64, mpsc::Receiver<JobResult>)>,
+    queued: Option<Request>,
+    map: Option<LocalChannelMap>,
+    rows: Vec<DisplayRow>,
+    drafts: BTreeMap<String, Draft>,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+impl ChannelMapUi {
+    /// Creates the editor with an explicit store path (`None`: no per-user
+    /// directory is known, mappings are unavailable).
+    pub(crate) fn new(store_path: Option<PathBuf>) -> Self {
+        Self {
+            store_path,
+            ..Self::default()
+        }
+    }
+
+    /// True while a store operation runs or is queued (repaint hint).
+    pub(crate) fn is_busy(&self) -> bool {
+        self.worker.is_some() || self.queued.is_some()
+    }
+
+    /// Current display rows.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[DisplayRow] {
+        &self.rows
+    }
+
+    /// Last error text.
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Mutable draft of one channel (the same data the text fields edit).
+    #[cfg(test)]
+    pub(crate) fn draft_mut(&mut self, channel: &str) -> Option<&mut Draft> {
+        self.drafts.get_mut(channel)
+    }
+
+    /// Resets the editor for a newly opened project and queues the store load.
+    /// Nothing here touches the filesystem; the key is built on the worker.
+    pub(crate) fn start_load(&mut self, project: &LoadedProject) {
+        self.generation += 1;
+        self.map = None;
+        self.rows.clear();
+        self.drafts.clear();
+        self.message = None;
+        self.error = None;
+        self.label = project.definition.name.clone();
+        let file = project.instance.project_file().to_path_buf();
+        self.project_file = Some(file.clone());
+        self.queued = Some(Request {
+            project_file: file,
+            label: self.label.clone(),
+            op: Op::Load,
+        });
+        self.pump();
+    }
+
+    /// Starts the queued request if no worker is running.
+    fn pump(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let Some(request) = self.queued.take() else {
+            return;
+        };
+        let Some(path) = self.store_path.clone() else {
+            self.error = Some("No per-user state directory is available".to_owned());
+            return;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let failed = sender.clone();
+        let spawned = thread::Builder::new()
+            .name("channel-map".into())
+            .spawn(move || {
+                let _ = sender.send(run_op(&path, &request));
+            });
+        if let Err(error) = spawned {
+            let _ = failed.send(Err(MapError::Io {
+                kind: error.kind(),
+                message: format!("cannot start worker: {error}"),
+            }));
+        }
+        self.worker = Some((self.generation, receiver));
+    }
+
+    /// Polls the worker and re-resolves against `project`.
+    pub(crate) fn poll(&mut self, project: Option<&LoadedProject>) {
+        if let Some((generation, receiver)) = &self.worker {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(MapError::Io {
+                    kind: std::io::ErrorKind::Other,
+                    message: "mapping worker stopped unexpectedly".to_owned(),
+                })),
+            };
+            if let Some(result) = result {
+                let current = *generation == self.generation;
+                self.worker = None;
+                if current {
+                    self.apply(result, project);
+                }
+            }
+        }
+        self.pump();
+    }
+
+    fn apply(&mut self, result: JobResult, project: Option<&LoadedProject>) {
+        let path = self.store_path.clone().unwrap_or_default();
+        match result {
+            Ok((_key, map)) => {
+                self.map = Some(map);
+                self.error = None;
+                self.reresolve(project);
+            }
+            Err(error) => self.error = Some(error_text(&error, &path)),
+        }
+    }
+
+    /// Rebuilds rows. A row whose mapping did not change keeps its draft, so
+    /// unsaved edits of other channels survive a save.
+    fn reresolve(&mut self, project: Option<&LoadedProject>) {
+        let (Some(map), Some(project)) = (&self.map, project) else {
+            return;
+        };
+        match map.resolve(project) {
+            Ok(rows) => {
+                let previous: BTreeMap<String, Option<DeviceSelector>> = self
+                    .rows
+                    .iter()
+                    .map(|r| (r.name.clone(), r.selector.clone()))
+                    .collect();
+                let mut old_drafts = std::mem::take(&mut self.drafts);
+                self.rows = display_rows(&rows);
+                for row in &self.rows {
+                    let unchanged = previous.get(&row.name) == Some(&row.selector);
+                    let draft = match old_drafts.remove(&row.name) {
+                        Some(draft) if unchanged => draft,
+                        _ => Draft::from_selector(row.selector.as_ref()),
+                    };
+                    self.drafts.insert(row.name.clone(), draft);
+                }
+            }
+            Err(error) => {
+                self.rows.clear();
+                self.error = Some(format!("Cannot resolve channels: {error}"));
+            }
+        }
+    }
+
+    fn submit(&mut self, op: Op) {
+        let Some(project_file) = self.project_file.clone() else {
+            return;
+        };
+        self.queued = Some(Request {
+            project_file,
+            label: self.label.clone(),
+            op,
+        });
+        self.pump();
+    }
+
+    /// Validates the draft of `channel` and saves it in the background.
+    /// Ignored while another operation is in flight.
+    pub(crate) fn save_mapping(&mut self, channel: &str) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(draft) = self.drafts.get(channel) else {
+            return;
+        };
+        match draft.selector() {
+            Ok(selector) => {
+                self.message = Some(format!("Saving mapping of {channel}"));
+                self.error = None;
+                self.submit(Op::Set {
+                    channel: channel.to_owned(),
+                    selector,
+                });
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    /// Removes the mapping of `channel` in the background. Ignored while
+    /// another operation is in flight.
+    pub(crate) fn remove_mapping(&mut self, channel: &str) {
+        if self.is_busy() {
+            return;
+        }
+        self.message = Some(format!("Removing mapping of {channel}"));
+        self.error = None;
+        self.submit(Op::Remove {
+            channel: channel.to_owned(),
+        });
+    }
+
+    /// Draws the mapping section.
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Local channel mappings");
+        ui.label(SAFETY_HINT);
+        match &self.store_path {
+            Some(path) => {
+                ui.label(format!(
+                    "Store (per user, outside the project): {}",
+                    path.display()
+                ));
+            }
+            None => {
+                ui.label("No per-user state directory: mappings are unavailable.");
+            }
+        }
+        if self.is_busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(self.message.as_deref().unwrap_or("Loading mappings"));
+            });
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Error: {error}"));
+        }
+        if self.rows.is_empty() && !self.is_busy() && self.error.is_none() {
+            ui.label("The project declares no logical channels.");
+        }
+        let busy = self.is_busy();
+        let editable = self.map.is_some() && !busy;
+        let mut save = None;
+        let mut remove = None;
+        for row in &self.rows {
+            let Some(draft) = self.drafts.get_mut(&row.name) else {
+                continue;
+            };
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&row.name);
+                ui.label(format!("[{}]", row.label.text()));
+                ui.label(&row.detail);
+            });
+            ui.horizontal_wrapped(|ui| {
+                if row.declared {
+                    backend_combo(ui, &row.name, &mut draft.backend);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.device)
+                            .desired_width(110.0)
+                            .hint_text("device id"),
+                    )
+                    .on_hover_text(format!("Device id for logical channel {}", row.name));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.channel)
+                            .desired_width(80.0)
+                            .hint_text("channel"),
+                    )
+                    .on_hover_text(format!(
+                        "Optional channel on the device for logical channel {}",
+                        row.name
+                    ));
+                    if ui
+                        .add_enabled(editable, egui::Button::new("Save mapping"))
+                        .on_hover_text(format!("Save the mapping of {}", row.name))
+                        .clicked()
+                    {
+                        save = Some(row.name.clone());
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        editable && row.selector.is_some(),
+                        egui::Button::new("Remove mapping"),
+                    )
+                    .on_hover_text(format!("Remove the mapping of {}", row.name))
+                    .clicked()
+                {
+                    remove = Some(row.name.clone());
+                }
+            });
+        }
+        if let Some(name) = save {
+            self.save_mapping(&name);
+        }
+        if let Some(name) = remove {
+            self.remove_mapping(&name);
+        }
+    }
+}
+
+fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
+    egui::ComboBox::from_id_salt(("channel-map-backend", channel))
+        .selected_text(backend.as_str())
+        .show_ui(ui, |ui| {
+            for known in KNOWN_BACKENDS {
+                ui.selectable_value(backend, known.to_owned(), known);
+            }
+            if !KNOWN_BACKENDS.contains(&backend.as_str()) {
+                let current = backend.clone();
+                ui.selectable_value(backend, current.clone(), current);
+            }
+        })
+        .response
+        .on_hover_text(format!("Backend for logical channel {channel}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    const PROJECT: &str = "schema_version = 1\n[project]\nname = \"ecu\"\n\
+        [channels.CAN1]\ntype = \"can\"\nbitrate = 500000\n\
+        [channels.CAN2]\ntype = \"can\"\nbitrate = 500000\n";
+
+    fn project(dir: &Path) -> LoadedProject {
+        let file = dir.join("canexus.toml");
+        fs::write(&file, PROJECT).unwrap();
+        canexus_project::load(&file).expect("project loads")
+    }
+
+    fn settle(ui: &mut ChannelMapUi, project: &LoadedProject) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_busy() {
+            ui.poll(Some(project));
+            assert!(Instant::now() < deadline, "worker timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn fill(ui: &mut ChannelMapUi, channel: &str, backend: &str, device: &str) {
+        let draft = ui.draft_mut(channel).unwrap();
+        draft.backend = backend.to_owned();
+        draft.device = device.to_owned();
+    }
+
+    #[test]
+    fn store_path_is_in_state_dir_and_not_in_a_project() {
+        let dir = crate::workspace_layout::state_dir();
+        let path = default_store_path();
+        assert_eq!(path, dir.as_ref().map(|d| d.join(STORE_FILE)));
+        if let Some(path) = path {
+            assert_eq!(path.file_name().unwrap(), STORE_FILE);
+        }
+    }
+
+    #[test]
+    fn rows_show_every_state_with_text_labels() {
+        let sel = |b: &str, d: &str| DeviceSelector::new(b, d, None).unwrap();
+        let rows = vec![
+            ResolvedChannel {
+                name: "A".into(),
+                state: ChannelState::Mapped(sel("pcan", "1")),
+            },
+            ResolvedChannel {
+                name: "B".into(),
+                state: ChannelState::Unmapped,
+            },
+            ResolvedChannel {
+                name: "C".into(),
+                state: ChannelState::Ambiguous {
+                    selector: sel("virtual", "v0"),
+                    channels: vec!["C".into(), "D".into()],
+                },
+            },
+            ResolvedChannel {
+                name: "Old".into(),
+                state: ChannelState::MappingRefersToUnknownChannel(sel("vector", "9")),
+            },
+        ];
+        let out = display_rows(&rows);
+        let labels: Vec<_> = out.iter().map(|r| r.label).collect();
+        assert_eq!(
+            labels,
+            [
+                StateLabel::Mapped,
+                StateLabel::Unmapped,
+                StateLabel::Ambiguous,
+                StateLabel::Stale
+            ]
+        );
+        assert!(out[0].detail.contains("backend pcan / device 1"));
+        assert!(out[2].detail.contains("overlaps with: D"));
+        assert!(!out[2].detail.contains("overlaps with: C"));
+        assert!(!out[3].declared && out[3].selector.is_some());
+        assert!(out[1].selector.is_none());
+    }
+
+    #[test]
+    fn save_then_remove_roundtrip_through_the_store() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join("nested").join(STORE_FILE);
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        assert!(ui.error().is_none());
+        assert!(ui.rows().iter().all(|r| r.label == StateLabel::Unmapped));
+
+        fill(&mut ui, "CAN1", "virtual", "v0");
+        ui.save_mapping("CAN1");
+        settle(&mut ui, &project);
+        assert!(store.is_file());
+        assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
+        // Same device on CAN2 is ambiguous for both.
+        fill(&mut ui, "CAN2", "virtual", "v0");
+        ui.save_mapping("CAN2");
+        settle(&mut ui, &project);
+        assert!(ui.rows().iter().all(|r| r.label == StateLabel::Ambiguous));
+        ui.remove_mapping("CAN2");
+        settle(&mut ui, &project);
+        assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
+        assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
+        // Nothing was written into the project directory.
+        assert_eq!(fs::read_dir(pdir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_draft_is_reported_without_touching_the_store() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        fill(&mut ui, "CAN1", "Bad Backend", "");
+        ui.save_mapping("CAN1");
+        assert!(!ui.is_busy());
+        assert!(ui.error().is_some());
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn corrupt_and_newer_stores_are_kept_and_reported() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        for text in ["not [toml", "schema_version = 99\n"] {
+            fs::write(&store, text).unwrap();
+            let mut ui = ChannelMapUi::new(Some(store.clone()));
+            ui.start_load(&project);
+            settle(&mut ui, &project);
+            let error = ui.error().expect("load error").to_owned();
+            assert!(error.contains("was not overwritten"), "{error}");
+            assert!(error.contains(&store.display().to_string()), "{error}");
+            assert!(ui.rows().is_empty());
+            // Editing after a good load, then the file turning bad: the save
+            // fails the same way and leaves the bytes alone.
+            let good = sdir.path().join("good.toml");
+            let _ = fs::remove_file(&good);
+            let mut ui = ChannelMapUi::new(Some(good.clone()));
+            ui.start_load(&project);
+            settle(&mut ui, &project);
+            assert!(ui.error().is_none());
+            fs::write(&good, text).unwrap();
+            fill(&mut ui, "CAN1", "virtual", "v0");
+            ui.save_mapping("CAN1");
+            settle(&mut ui, &project);
+            assert!(ui.error().unwrap().contains("was not overwritten"));
+            assert_eq!(fs::read_to_string(&good).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn oversize_store_is_reported_as_too_large() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        fs::File::create(&store)
+            .unwrap()
+            .set_len(canexus_project::MAX_MAP_FILE_BYTES + 1)
+            .unwrap();
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        assert!(ui.error().unwrap().contains("exceeds"));
+        assert!(ui.error().unwrap().contains("not overwritten"));
+    }
+
+    #[test]
+    fn stale_entries_are_listed_and_kept() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let key = ProjectKey::from_project(&project).unwrap();
+        let mut map = LocalChannelMap::new();
+        map.set_mapping(
+            &key,
+            None,
+            "Gone",
+            DeviceSelector::new("pcan", "1", None).unwrap(),
+        )
+        .unwrap();
+        map.save(&store).unwrap();
+        let mut ui = ChannelMapUi::new(Some(store));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        let stale = ui.rows().iter().find(|r| r.name == "Gone").unwrap();
+        assert_eq!(stale.label, StateLabel::Stale);
+        // Saving another channel keeps the stale entry.
+        fill(&mut ui, "CAN1", "virtual", "v0");
+        ui.save_mapping("CAN1");
+        settle(&mut ui, &project);
+        assert!(ui.rows().iter().any(|r| r.label == StateLabel::Stale));
+    }
+
+    #[test]
+    fn missing_state_directory_reports_an_error() {
+        let pdir = tempfile::tempdir().unwrap();
+        let project = project(pdir.path());
+        let mut ui = ChannelMapUi::new(None);
+        ui.start_load(&project);
+        assert!(!ui.is_busy());
+        assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn saving_one_channel_keeps_unsaved_edits_of_another() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        fill(&mut ui, "CAN2", "pcan", "unsaved");
+        fill(&mut ui, "CAN1", "virtual", "v0");
+        ui.save_mapping("CAN1");
+        settle(&mut ui, &project);
+        assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
+        let draft = ui.draft_mut("CAN2").unwrap();
+        assert_eq!(
+            (draft.backend.as_str(), draft.device.as_str()),
+            ("pcan", "unsaved")
+        );
+    }
+
+    #[test]
+    fn result_of_a_previous_project_is_not_applied_after_reopen() {
+        let (a, b, sdir) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let project_a = project(a.path());
+        let file_b = b.path().join("canexus.toml");
+        fs::write(
+            &file_b,
+            "schema_version = 1\n[project]\nname = \"b\"\n\
+             [channels.OnlyB]\ntype = \"can\"\nbitrate = 500000\n",
+        )
+        .unwrap();
+        let project_b = canexus_project::load(&file_b).unwrap();
+        let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
+        ui.start_load(&project_a); // worker for A is in flight
+        ui.start_load(&project_b); // B is queued behind it, never two workers
+        assert!(ui.is_busy());
+        settle(&mut ui, &project_b);
+        let names: Vec<_> = ui.rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["OnlyB"]);
+    }
+}

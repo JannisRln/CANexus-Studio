@@ -4,6 +4,8 @@
 //! The caller supplies explicit UTC anchors; raw clock provenance is retained
 //! in packet comments. No proprietary intermediate file is required.
 
+pub mod rolling;
+
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -14,7 +16,7 @@ use std::{
 use crate::{
     can::{CanFormat, CanFrame},
     event::{ChannelId, EventDirection, Observed},
-    ingest::SharedBatch,
+    ingest::{BatchBudget, MemoryReservation, SharedBatch},
     recording::RecordingWriter,
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
     SourceId,
@@ -23,6 +25,7 @@ use crate::{
 const LINKTYPE_CAN_SOCKETCAN: u16 = 227;
 const MAX_INTERFACES: usize = 4096;
 const BUFFER_BYTES: usize = 64 * 1024;
+const BLOCK_BYTES: usize = 512;
 
 /// Explicit mapping from a continuous raw counter to Unix nanoseconds.
 ///
@@ -113,6 +116,8 @@ pub struct PcapNgWriter<W> {
     finalize_output: fn(&mut W) -> io::Result<()>,
     failed: bool,
     finalized: bool,
+    bytes_written: u64,
+    _block_reservation: Option<MemoryReservation>,
 }
 
 impl<W: Write> PcapNgWriter<W> {
@@ -121,7 +126,7 @@ impl<W: Write> PcapNgWriter<W> {
     /// The output must be positioned at the start of an empty destination.
     /// No implicit time origin or interface creation is performed.
     pub fn new(output: W, interfaces: &[PcapNgInterface]) -> io::Result<Self> {
-        Self::with_lookup(output, interfaces, prepare(interfaces)?, W::flush)
+        Self::with_lookup(output, interfaces, prepare(interfaces)?, W::flush, None)
     }
 
     fn with_lookup(
@@ -129,15 +134,22 @@ impl<W: Write> PcapNgWriter<W> {
         interfaces: &[PcapNgInterface],
         lookup: Interfaces,
         finalize_output: fn(&mut W) -> io::Result<()>,
+        block_reservation: Option<MemoryReservation>,
     ) -> io::Result<Self> {
+        let budgeted = block_reservation.is_some();
         let mut writer = Self {
             output,
             interfaces: lookup,
-            block: Vec::with_capacity(512),
+            block: Vec::with_capacity(BLOCK_BYTES),
             finalize_output,
             failed: false,
             finalized: false,
+            bytes_written: 0,
+            _block_reservation: block_reservation,
         };
+        if budgeted && writer.block.capacity() != BLOCK_BYTES {
+            return Err(io::Error::other("unexpected PCAPNG block buffer capacity"));
+        }
         writer.begin_block(0x0a0d_0d0a);
         writer
             .block
@@ -186,14 +198,28 @@ impl<W: Write> PcapNgWriter<W> {
         self.block.resize(self.block.len().next_multiple_of(4), 0);
     }
 
-    fn end_block(&mut self) -> io::Result<()> {
+    fn finish_block(&mut self) {
         let length = ((self.block.len() + 4) as u32).to_le_bytes();
         self.block[4..8].copy_from_slice(&length);
         self.block.extend_from_slice(&length);
-        self.output.write_all(&self.block)
     }
 
-    fn write_observation(&mut self, event: &Observed<CanFrame>) -> io::Result<()> {
+    fn write_prepared(&mut self) -> io::Result<()> {
+        let next = self
+            .bytes_written
+            .checked_add(self.block.len() as u64)
+            .ok_or_else(|| invalid_data("PCAPNG byte count overflow"))?;
+        self.output.write_all(&self.block)?;
+        self.bytes_written = next;
+        Ok(())
+    }
+
+    fn end_block(&mut self) -> io::Result<()> {
+        self.finish_block();
+        self.write_prepared()
+    }
+
+    fn prepare_observation(&mut self, event: &Observed<CanFrame>) -> io::Result<()> {
         let &(interface, clock) = self
             .interfaces
             .get(&(event.id.source, event.channel))
@@ -245,20 +271,26 @@ impl<W: Write> PcapNgWriter<W> {
         let stamp = event.timestamp;
         write!(
             self.block,
-            "canexus-v1 sequence={} ticks={} domain={} tick_ns={}/{} origin={:?} quality={:?}",
+            "canexus-v1 sequence={} ticks={} domain={} tick_ns={}/{} origin={} quality={:?}",
             event.id.sequence,
             stamp.ticks,
             stamp.domain.get(),
             stamp.resolution.numerator_ns(),
             stamp.resolution.denominator(),
-            stamp.origin,
+            stamp.origin.as_str(),
             stamp.quality
         )?;
         let len = (self.block.len() - start - 4) as u16;
         self.block[start + 2..start + 4].copy_from_slice(&len.to_le_bytes());
         self.pad_block();
         self.option(0, &[]);
-        self.end_block()
+        self.finish_block();
+        Ok(())
+    }
+
+    fn write_observation(&mut self, event: &Observed<CanFrame>) -> io::Result<()> {
+        self.prepare_observation(event)?;
+        self.write_prepared()
     }
 
     fn ensure_writable(&self) -> io::Result<()> {
@@ -304,6 +336,7 @@ impl<W: Write + Send + 'static> RecordingWriter<CanFrame> for PcapNgWriter<W> {
 /// rather than silently attempting more I/O. Previously written bytes remain.
 pub struct PcapNgFile {
     buffer: Option<BufWriter<File>>,
+    _reservation: Option<MemoryReservation>,
 }
 
 impl Write for PcapNgFile {
@@ -339,12 +372,53 @@ impl PcapNgWriter<PcapNgFile> {
     /// until the owner observes a complete recorder outcome. The file is not
     /// automatically renamed or deleted after failure; recovery is explicit.
     pub fn create_new(path: &Path, interfaces: &[PcapNgInterface]) -> io::Result<Self> {
+        Self::open(path, interfaces, None)
+    }
+
+    /// Creates a new file with the encoder and file buffers charged to a
+    /// caller-supplied managed recorder budget for their full lifetime.
+    /// A denied reservation does not create a file.
+    pub fn create_new_budgeted(
+        path: &Path,
+        interfaces: &[PcapNgInterface],
+        budget: &BatchBudget,
+    ) -> io::Result<Self> {
+        Self::open(path, interfaces, Some(budget))
+    }
+
+    fn open(
+        path: &Path,
+        interfaces: &[PcapNgInterface],
+        budget: Option<&BatchBudget>,
+    ) -> io::Result<Self> {
         let lookup = prepare(interfaces)?;
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let output = PcapNgFile {
-            buffer: Some(BufWriter::with_capacity(BUFFER_BYTES, file)),
+        let reserve = |bytes| {
+            budget
+                .map(|budget| {
+                    budget
+                        .try_reserve_bytes(bytes)
+                        .ok_or_else(|| io::Error::other("recording buffer budget exhausted"))
+                })
+                .transpose()
         };
-        Self::with_lookup(output, interfaces, lookup, PcapNgFile::sync)
+        let file_reservation = reserve(BUFFER_BYTES)?;
+        let block_reservation = reserve(BLOCK_BYTES)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let buffer = BufWriter::with_capacity(BUFFER_BYTES, file);
+        if file_reservation.is_some() && buffer.capacity() != BUFFER_BYTES {
+            return Err(io::Error::other("unexpected PCAPNG file buffer capacity"));
+        }
+        let output = PcapNgFile {
+            buffer: Some(buffer),
+            _reservation: file_reservation,
+        };
+        Self::with_lookup(
+            output,
+            interfaces,
+            lookup,
+            PcapNgFile::sync,
+            block_reservation,
+        )
     }
 }
 

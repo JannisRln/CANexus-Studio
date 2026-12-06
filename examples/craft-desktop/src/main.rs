@@ -1,14 +1,38 @@
 mod capture;
+mod channel_map_ui;
+mod dbc_library;
+mod demo_traffic;
+mod diagnostics;
+mod diagnostics_panel;
 mod native_renderer;
+mod offline_source;
+mod plot;
+mod project_ui;
+mod recording_controller;
+#[cfg(test)]
+mod recording_fixtures;
+mod recording_ui;
+mod send_engine;
+mod send_model;
+mod send_panel;
+mod signal_store;
+mod signals;
 mod trace_controls;
 mod trace_projection;
+mod trace_unseen;
+mod trigger_actions;
+mod trigger_host;
+mod trigger_model;
+mod trigger_panel;
 mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    event::Observed,
+    event::{EventDirection, Observed},
+    ingest::ResourceManager,
+    trace_history::SequenceAnchor,
 };
-use capture::{Capture, CapturePressure, Snapshot, ROW_LIMIT};
+use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -29,6 +53,11 @@ enum Panel {
     Trace,
     ComparisonTrace,
     Inspector,
+    Diagnostics,
+    Signals,
+    Plot,
+    Send,
+    Trigger,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -36,6 +65,11 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Trace => "Trace",
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
+        Panel::Diagnostics => "Diagnostics",
+        Panel::Signals => "Signals",
+        Panel::Plot => "Plot",
+        Panel::Send => "Send",
+        Panel::Trigger => "Trigger",
     }
 }
 
@@ -89,6 +123,18 @@ struct Trace {
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
     jump_to_live_pending: bool,
+    page_anchor: SequenceAnchor,
+    /// Whether this view's filter row is shown. Per view and transient; the
+    /// Comparison Trace starts collapsed to leave rows visible in small windows.
+    filters_open: bool,
+    /// Matching row count of the last drawn frame, shown on the paging row.
+    matching_rows: usize,
+    /// Whether the column editor is shown; toggled from the paging row.
+    columns_open: bool,
+    /// Unseen-event reference of this view; see `trace_unseen`.
+    unseen: trace_unseen::UnseenTracker,
+    /// Label of the last report, drawn while the view is not following live.
+    unseen_label: Option<String>,
 }
 
 impl Default for Trace {
@@ -100,6 +146,12 @@ impl Default for Trace {
             selected_preset: String::new(),
             selected: None,
             jump_to_live_pending: false,
+            page_anchor: SequenceAnchor::Latest,
+            filters_open: true,
+            matching_rows: 0,
+            columns_open: false,
+            unseen: trace_unseen::UnseenTracker::default(),
+            unseen_label: None,
         }
     }
 }
@@ -112,6 +164,33 @@ impl Trace {
         controls.descending = false;
         controls.follow = true;
         self.jump_to_live_pending = true;
+        self.page_anchor = SequenceAnchor::Latest;
+    }
+
+    /// Whether this view is away from the live end: frozen, paged back, or
+    /// (chronological only) Follow off. Fixed rows update in place, so Follow
+    /// does not apply there.
+    fn is_paused(&self, frozen: bool) -> bool {
+        frozen
+            || self.page_anchor != SequenceAnchor::Latest
+            || (self.mode == TraceMode::Chronological && !self.controls.get(self.mode).follow)
+    }
+
+    /// Updates the unseen-event label from the live snapshot in O(1).
+    fn refresh_unseen(&mut self, frozen: bool, live: &Snapshot) {
+        let paused = self.is_paused(frozen);
+        self.unseen.observe(paused, live);
+        let filters = self.controls.get(self.mode).any_filter_active();
+        self.unseen_label = self
+            .unseen
+            .report(live, filters)
+            .map(|report| report.label());
+    }
+
+    /// Forgets the unseen-event reference, e.g. on Jump to Live or a new session.
+    fn reset_unseen(&mut self) {
+        self.unseen = Default::default();
+        self.unseen_label = None;
     }
 
     fn reset_columns(&mut self) {
@@ -187,6 +266,16 @@ fn apply_saved_trace_preferences(
     if let Some(preferences) = comparison_preferences {
         comparison.controls.restore_preferences(preferences);
     }
+    primary.filters_open |= has_active_filters(primary);
+    comparison.filters_open |= has_active_filters(comparison);
+}
+
+/// Whether any mode of `trace` has an active column filter, so a restored
+/// filter is never hidden behind a collapsed row.
+fn has_active_filters(trace: &Trace) -> bool {
+    [TraceMode::Chronological, TraceMode::Fixed]
+        .into_iter()
+        .any(|mode| !active_filter_columns(trace.controls.get(mode), mode).is_empty())
 }
 
 fn delete_selected_preset(
@@ -208,6 +297,8 @@ fn delete_selected_preset(
 
 struct Panels<'a> {
     snapshot: &'a Snapshot,
+    comparison_snapshot: &'a Snapshot,
+    frozen: bool,
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
@@ -215,6 +306,14 @@ struct Panels<'a> {
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
+    diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    signals: &'a mut signals::SignalWorkspace,
+    send: &'a mut send_panel::SendPanel,
+    tx: Option<TxLink>,
+    trigger: &'a mut trigger_panel::TriggerPanel,
+    trigger_link: Option<TriggerLink>,
+    trigger_last: Option<TriggerLink>,
+    trigger_jump: &'a mut Option<u64>,
 }
 
 struct PresetUi<'a> {
@@ -233,6 +332,7 @@ impl DockContent<Panel> for Panels<'_> {
         match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
+                let frozen = self.frozen;
                 let (trace, other_selected_preset) = if *panel == Panel::Trace {
                     (&mut *self.primary, &mut self.comparison.selected_preset)
                 } else {
@@ -252,7 +352,7 @@ impl DockContent<Panel> for Panels<'_> {
                         |ui| {
                             Self::trace(
                                 ui,
-                                self.snapshot,
+                                (self.comparison_snapshot, 1, frozen),
                                 trace,
                                 panel,
                                 inspector_source,
@@ -265,7 +365,7 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.push_id(*panel, |ui| {
                         Self::trace(
                             ui,
-                            self.snapshot,
+                            (self.snapshot, 0, frozen),
                             trace,
                             panel,
                             inspector_source,
@@ -275,17 +375,39 @@ impl DockContent<Panel> for Panels<'_> {
                     });
                 }
             }
+            Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Signals => self.signals.show_explorer(ui),
+            Panel::Plot => self.signals.show_plot(ui),
+            Panel::Send => self
+                .send
+                .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
+            Panel::Trigger => {
+                let send_rows = self.send.row_names();
+                if let Some(sequence) = self.trigger.show(
+                    ui,
+                    self.trigger_link.as_ref(),
+                    self.trigger_last.as_ref(),
+                    self.signals.dbc_library(),
+                    &send_rows,
+                ) {
+                    *self.trigger_jump = Some(sequence);
+                }
+            }
             Panel::Inspector => {
-                let (trace, name) = if *self.inspector_source == Panel::ComparisonTrace {
-                    (&mut self.comparison, "Comparison Trace")
+                let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
+                    (
+                        &mut self.comparison,
+                        "Comparison Trace",
+                        self.comparison_snapshot,
+                    )
                 } else {
-                    (&mut self.primary, "Trace")
+                    (&mut self.primary, "Trace", self.snapshot)
                 };
                 let clear_selection = inspector(
                     ui,
                     name,
                     trace.selected.is_some(),
-                    trace.inspected_frame(self.snapshot),
+                    trace.inspected_frame(snapshot),
                 );
                 if clear_selection {
                     trace.selected = None;
@@ -300,22 +422,103 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Trace => "Trace",
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
+            Panel::Diagnostics => "Diagnostics",
+            Panel::Signals => "Signals",
+            Panel::Plot => "Plot",
+            Panel::Send => "Send",
+            Panel::Trigger => "Trigger",
         }
         .into()
     }
 }
 
+/// Default share of the left column given to the primary Trace.
+const DEFAULT_TRACE_SPLIT: f32 = 0.55;
+
+/// The Comparison Trace starts with its filter row collapsed so about six frame
+/// rows stay visible at the default 1260x760 window.
+const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
+
+/// Accessible name of the Comparison Trace filter toggle; it reports the active count.
+fn comparison_filters_accessible_name(active: usize) -> String {
+    match active {
+        0 => "Comparison Filters".to_owned(),
+        n => format!("Comparison Filters ({n} active)"),
+    }
+}
+
+/// Label of the filter toggle; a collapsed view reports its active filter count.
+fn filters_toggle_label(open: bool, active: usize) -> String {
+    match (open, active) {
+        (true, _) => "Filters".to_owned(),
+        (false, 0) => "Filters".to_owned(),
+        (false, n) => format!("Filters ({n} active)"),
+    }
+}
+
 impl Panels<'_> {
-    fn trace(
+    /// Adds the paging controls to the caller's (wrapping) row so paging and
+    /// mode switching share one line in small windows.
+    fn page_controls(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
+        trace: &mut Trace,
+        index: usize,
+        frozen: bool,
+    ) {
+        let pending = snapshot.anchors[index] != trace.page_anchor;
+        let first = snapshot.rows.first().map(|event| event.id.sequence);
+        let last = snapshot.rows.last().map(|event| event.id.sequence);
+        let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
+        if ui
+            .add_enabled(
+                !frozen && !pending && older.is_some(),
+                egui::Button::new("Older page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        let newer = last
+            .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
+            .and_then(|last| last.checked_add(1));
+        if ui
+            .add_enabled(
+                !frozen && !pending && newer.is_some(),
+                egui::Button::new("Newer page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        if pending {
+            ui.label("Loading Trace page");
+        } else if let (Some(first), Some(last)) = (first, last) {
+            ui.label(format!(
+                "Page {first}–{last} · {} retained",
+                snapshot.retained
+            ));
+        } else if snapshot.retained != 0 {
+            ui.label("Requested range unavailable; Jump to Live");
+        }
+    }
+
+    fn trace(
+        ui: &mut egui::Ui,
+        (snapshot, page_index, frozen): (&Snapshot, usize, bool),
         trace: &mut Trace,
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
         jump_to_live: &mut Option<Panel>,
     ) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            // Tighter spacing keeps paging, mode and view toggles on one line.
+            ui.spacing_mut().item_spacing.x = 2.0;
+            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
             let fixed = ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
@@ -334,7 +537,40 @@ impl Panels<'_> {
                 *jump_to_live = Some(*panel);
             }
             if trace.mode == TraceMode::Fixed {
-                ui.label("One row per message · counts within retained history");
+                ui.label("One row per message · counts within current page");
+            }
+            ui.label(format!("Matching rows: {}", trace.matching_rows));
+            if let Some(text) = &trace.unseen_label {
+                ui.label(text);
+            }
+            let mode = trace.mode;
+            let controls = trace.controls.get_mut(mode);
+            if !trace.filters_open {
+                // The filter row is hidden, so keep Follow reachable here.
+                ui.add_enabled(
+                    mode == TraceMode::Chronological,
+                    egui::Checkbox::new(&mut controls.follow, "Follow"),
+                );
+            }
+            let active = active_filter_columns(controls, mode).len();
+            let toggle = ui.selectable_label(
+                trace.filters_open,
+                filters_toggle_label(trace.filters_open, active),
+            );
+            if *panel == Panel::ComparisonTrace {
+                toggle
+                    .clone()
+                    .accessible_name(comparison_filters_accessible_name(active));
+            }
+            if toggle.clicked() {
+                trace.filters_open = !trace.filters_open;
+            }
+            let columns = ui.selectable_label(trace.columns_open, "Columns");
+            if *panel == Panel::ComparisonTrace {
+                columns.clone().accessible_name("Comparison Columns");
+            }
+            if columns.clicked() {
+                trace.columns_open = !trace.columns_open;
             }
         });
         let mode = trace.mode;
@@ -361,60 +597,62 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let controls = trace.controls.get_mut(mode);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("View filters");
-            for (label, value, hint) in [
-                ("CAN ID", &mut controls.id, "ID/range/mask"),
-                (
-                    "Sequence filter",
-                    &mut controls.sequence,
-                    "Value/range/list",
-                ),
-                (
-                    "Time (ms) filter",
-                    &mut controls.time_ms,
-                    "Value/range/list",
-                ),
-                ("Channel filter", &mut controls.channel, "Value/range/list"),
-            ] {
-                if *panel == Panel::ComparisonTrace && label == "CAN ID" {
-                    trace_filter_field_with_accessible_name(
-                        ui,
-                        label,
-                        value,
-                        hint,
-                        "Comparison CAN ID",
-                    );
-                } else {
-                    trace_filter_field(ui, label, value, hint);
+        if trace.filters_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("View filters");
+                ui.label("Current page");
+                for (label, value, hint) in [
+                    ("CAN ID", &mut controls.id, "ID/range/mask"),
+                    (
+                        "Sequence filter",
+                        &mut controls.sequence,
+                        "Value/range/list",
+                    ),
+                    (
+                        "Time (ms) filter",
+                        &mut controls.time_ms,
+                        "Value/range/list",
+                    ),
+                    ("Channel filter", &mut controls.channel, "Value/range/list"),
+                ] {
+                    if *panel == Panel::ComparisonTrace && label == "CAN ID" {
+                        trace_filter_field_with_accessible_name(
+                            ui,
+                            label,
+                            value,
+                            hint,
+                            "Comparison CAN ID",
+                        );
+                    } else {
+                        trace_filter_field(ui, label, value, hint);
+                    }
                 }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
-            if mode == TraceMode::Fixed {
-                trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
-                trace_filter_field(
-                    ui,
-                    "Cycle (ms) filter",
-                    &mut controls.cycle_ms,
-                    "Value/range/list",
+                trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
+                if mode == TraceMode::Fixed {
+                    trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
+                    trace_filter_field(
+                        ui,
+                        "Cycle (ms) filter",
+                        &mut controls.cycle_ms,
+                        "Value/range/list",
+                    );
+                }
+                ui.label("Frame format");
+                ui.selectable_value(&mut controls.format, None, "All");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+                ui.add_enabled(
+                    mode == TraceMode::Chronological,
+                    egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
-            }
-            ui.label("Frame format");
-            ui.selectable_value(&mut controls.format, None, "All");
-            ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-            ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-            ui.add_enabled(
-                mode == TraceMode::Chronological,
-                egui::Checkbox::new(&mut controls.follow, "Follow"),
-            );
-            if ui.button("Clear filters").clicked() {
-                controls.clear_filters();
-            }
-            active_filter_menu(ui, controls, mode);
-        });
-        let columns = ui.collapsing("Columns", |ui| {
+                if ui.button("Clear filters").clicked() {
+                    controls.clear_filters();
+                }
+                active_filter_menu(ui, controls, mode);
+            });
+        }
+        let columns_open = trace.columns_open;
+        let mut columns_body = |ui: &mut egui::Ui| {
             ui.horizontal_wrapped(|ui| {
                 let selected = if trace.selected_preset.is_empty() {
                     "Select preset"
@@ -525,13 +763,12 @@ impl Panels<'_> {
                     }
                 });
             }
-        });
-        if *panel == Panel::ComparisonTrace {
-            columns
-                .header_response
-                .accessible_name("Comparison Columns");
+        };
+        // The Columns toggle lives on the paging row; only its body is drawn here.
+        if columns_open {
+            columns_body(ui);
         }
-        ui.add_space(8.0);
+        ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
@@ -643,11 +880,15 @@ impl Panels<'_> {
             let rows = match trace.rows(snapshot) {
                 Ok(rows) => rows,
                 Err(error) => {
+                    trace.matching_rows = 0;
                     ui.label(error);
                     return;
                 }
             };
-            ui.label(format!("Matching rows: {}", rows.len()));
+            if trace.matching_rows != rows.len() {
+                trace.matching_rows = rows.len();
+                ui.ctx().request_repaint();
+            }
             if rows.is_empty() {
                 ui.label("No frames match the current view.");
                 return;
@@ -747,15 +988,23 @@ impl Panels<'_> {
     }
 }
 
-fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
-    let active: Vec<_> = COLUMNS
+/// Columns with an active filter that apply in `mode` (Count and Cycle only in Fixed).
+fn active_filter_columns(
+    controls: &ModeControls,
+    mode: TraceMode,
+) -> Vec<&'static (Column, &'static str, f32)> {
+    COLUMNS
         .iter()
         .chain(OPTIONAL_COLUMNS.iter())
         .filter(|&&(column, _, _)| {
             (mode == TraceMode::Fixed || !matches!(column, Column::Count | Column::Cycle))
                 && controls.column_filter_active(column)
         })
-        .collect();
+        .collect()
+}
+
+fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+    let active = active_filter_columns(controls, mode);
     ui.menu_button(format!("Active filters: {}", active.len()), |ui| {
         if active.is_empty() {
             ui.label("No active view filters");
@@ -828,7 +1077,13 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
     match column {
         Column::Sequence => row.first_sequence.to_string(),
         Column::Time => event.timestamp.ticks.to_string(),
-        Column::Channel => format!("CAN {}", u64::from(event.channel.get()) + 1),
+        Column::Channel => {
+            let channel = u64::from(event.channel.get()) + 1;
+            match event.direction {
+                EventDirection::Rx => format!("CAN {channel}"),
+                EventDirection::Tx => format!("CAN {channel} Tx"),
+            }
+        }
         Column::Id => format!("{:X}", event.value.id().raw()),
         Column::Format => format_name(event.value.flags().format).to_owned(),
         Column::Data => payload(event.value.data()),
@@ -907,6 +1162,16 @@ fn payload(bytes: &[u8]) -> String {
     payload
 }
 
+/// REQ-TX-010: what the timestamp of a transmitted frame means.
+fn tx_timestamp_note(event: &Observed<CanFrame>) -> Option<String> {
+    (event.direction == EventDirection::Tx).then(|| {
+        format!(
+            "Tx timestamp: {:?} clock of the adapter's transmit observation, not a bus measurement",
+            event.timestamp.origin
+        )
+    })
+}
+
 fn inspector(
     ui: &mut egui::Ui,
     trace_name: &str,
@@ -934,6 +1199,9 @@ fn inspector(
         event.direction,
         format_name(event.value.flags().format)
     ));
+    if let Some(note) = tx_timestamp_note(event) {
+        ui.label(note);
+    }
     ui.label(if event.value.id().is_extended() {
         "Extended identifier"
     } else {
@@ -966,7 +1234,18 @@ struct App {
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    diagnostics: diagnostics_panel::DiagnosticsPanel,
+    signals: signals::SignalWorkspace,
+    send: send_panel::SendPanel,
+    trigger: trigger_panel::TriggerPanel,
+    /// Link of the most recent capture; readable after it ended so the final
+    /// trigger status still reaches the panel.
+    trigger_last: Option<TriggerLink>,
+    recording: recording_ui::RecordingUi,
+    project: project_ui::ProjectUi,
     output: Arc<Mutex<Snapshot>>,
+    page_requests: Arc<Mutex<PageRequests>>,
+    resource_manager: Result<ResourceManager, String>,
     frozen: Option<Snapshot>,
     capture: Option<Capture>,
     error: Option<String>,
@@ -1153,10 +1432,20 @@ impl App {
             },
             comparison_trace: Trace {
                 columns: comparison_columns,
+                filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
+            diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            signals: signals::SignalWorkspace::new(),
+            send: send_panel::SendPanel::new(),
+            trigger: trigger_panel::TriggerPanel::new(),
+            trigger_last: None,
+            recording: recording_ui::RecordingUi::new(),
+            project: project_ui::ProjectUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
+            page_requests: Arc::new(Mutex::new(PageRequests::default())),
+            resource_manager: capture::configured_manager(),
             frozen: None,
             capture: None,
             error: None,
@@ -1172,6 +1461,8 @@ impl App {
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
         };
+        app.recording
+            .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
         apply_saved_trace_preferences(
             &mut app.trace,
             &mut app.comparison_trace,
@@ -1206,6 +1497,11 @@ impl App {
                 "Show Comparison Trace",
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
+            (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Signals, "Hide Signals", "Show Signals"),
+            (Panel::Plot, "Hide Plot", "Show Plot"),
+            (Panel::Send, "Hide Send", "Show Send"),
+            (Panel::Trigger, "Hide Trigger", "Show Trigger"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1231,10 +1527,27 @@ impl App {
     }
 
     fn start(&mut self) {
+        let manager = match &self.resource_manager {
+            Ok(manager) => manager.clone(),
+            Err(error) => {
+                self.error = Some(error.clone());
+                return;
+            }
+        };
         self.output = Arc::new(Mutex::new(Snapshot::default()));
+        self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.reset_session_view();
+        self.signals.reset_session();
+        // A new session never inherits armed transmission (REQ-TX-008).
+        self.send.reset_session();
         self.error = None;
-        match Capture::start(Arc::clone(&self.output)) {
+        match Capture::start(
+            Arc::clone(&self.output),
+            manager,
+            Arc::clone(&self.page_requests),
+            self.recording.tap(),
+            self.signals.feed(signal_store::FeedOrigin::Live),
+        ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
         }
@@ -1449,10 +1762,40 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector => return,
+            Panel::Inspector
+            | Panel::Diagnostics
+            | Panel::Signals
+            | Panel::Plot
+            | Panel::Send
+            | Panel::Trigger => return,
         };
         trace.jump_to_live();
+        trace.reset_unseen();
         self.frozen = None;
+    }
+
+    /// Shows the primary Trace page starting at a bookmarked sequence.
+    fn show_sequence(&mut self, sequence: u64) {
+        self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
+        self.trace.controls.get_mut(self.trace.mode).follow = false;
+        self.frozen = None;
+    }
+
+    fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
+        match change {
+            recording_ui::ViewChange::SourceSwitched => {
+                self.reset_session_view();
+                self.signals.reset_session();
+            }
+            // A seek clears the replay window: old page anchors would be empty.
+            recording_ui::ViewChange::Seeked => {
+                self.trace.page_anchor = SequenceAnchor::Latest;
+                self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+                // The replay window changed; an old reference would miscount.
+                self.trace.reset_unseen();
+                self.comparison_trace.reset_unseen();
+            }
+        }
     }
 
     fn reset_session_view(&mut self) {
@@ -1460,6 +1803,10 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.jump_to_live_pending = false;
         self.comparison_trace.jump_to_live_pending = false;
+        self.trace.reset_unseen();
+        self.comparison_trace.reset_unseen();
+        self.trace.page_anchor = SequenceAnchor::Latest;
+        self.comparison_trace.page_anchor = SequenceAnchor::Latest;
         self.inspector_source = Panel::Trace;
         self.frozen = None;
     }
@@ -1471,7 +1818,34 @@ impl eframe::App for App {
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
-        let snapshot = self.output.lock().expect("trace snapshot").clone();
+        let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
+        if let Some(change) = self.recording.tick(self.capture.is_some()) {
+            self.apply_view_change(change);
+        }
+        // Decode either the live capture or the open replay, never both.
+        if let Some(dbcs) = self.project.poll() {
+            self.signals.apply_project_dbcs(dbcs);
+        }
+        self.signals.poll();
+        self.signals
+            .set_active_origin(if self.recording.is_offline_open() {
+                signal_store::FeedOrigin::Replay
+            } else {
+                signal_store::FeedOrigin::Live
+            });
+        // An open offline recording replaces the live snapshot as the Trace source.
+        let offline = self.recording.offline_snapshot();
+        let mut snapshot = offline
+            .clone()
+            .unwrap_or_else(|| self.output.lock().expect("trace snapshot").clone());
+        if self.capture.is_none() && offline.is_none() {
+            let anchors = *self.page_requests.lock().expect("Trace page requests");
+            match snapshot.refresh_archive_pages(anchors) {
+                Ok(true) => *self.output.lock().expect("trace snapshot") = snapshot.clone(),
+                Ok(false) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
         let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
         if preview_frame {
             if let Some(capture) = &mut self.capture {
@@ -1529,6 +1903,21 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
+        let recorder_budget = self
+            .resource_manager
+            .as_ref()
+            .ok()
+            .map(ResourceManager::recorder_budget);
+        self.recording
+            .toolbar(ui, capture_running, recorder_budget.clone());
+        self.project.toolbar(
+            ui,
+            self.signals.project_notes(),
+            self.signals.project_dbc_count(),
+        );
+        if let Some(change) = self.recording.replay_bar(ui) {
+            self.apply_view_change(change);
+        }
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
@@ -1536,30 +1925,91 @@ impl eframe::App for App {
                 None => "Stopped",
             };
             ui.strong(state);
+            if snapshot.waiting_for_release {
+                ui.label("Waiting for previous capture memory release");
+            }
             ui.label(format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
             ));
+            match &self.resource_manager {
+                Ok(manager) => {
+                    let usage = manager.usage();
+                    ui.label(format!(
+                        "Managed RAM {:.1}/{:.1} MiB",
+                        usage.live_bytes() as f64 / (1024.0 * 1024.0),
+                        manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
+                    ))
+                    .on_hover_text("Set CANEXUS_RAM_MIB before launching to override the profile.");
+                }
+                Err(error) => {
+                    ui.label(error);
+                }
+            }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
             }
             if self.frozen.is_some() {
                 ui.label("View frozen");
             }
+            self.recording.status(ui);
         });
         if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
             ui.label(error);
         }
         ui.separator();
         let style = DockStyle::from_ui(ui);
+        // Only a running, not yet stopping capture can transmit.
+        let tx = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::tx);
+        if tx.is_none() {
+            self.send.reset_session();
+        }
+        let trigger_link = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::triggers);
+        if let Some(capture) = &self.capture {
+            self.trigger_last = Some(capture.triggers());
+        }
+        // Trigger actions reach the worker and the recorder even while the
+        // Send and Trigger tabs are hidden.
+        self.send.publish_jobs(tx.as_ref());
+        let tx_after = tx.clone();
+        self.trigger
+            .sync(trigger_link.as_ref(), self.trigger_last.as_ref());
+        if let Some(link) = &trigger_link {
+            for request in link.take_logging() {
+                let outcome = match request.kind {
+                    trigger_host::LoggingKind::Start => self
+                        .recording
+                        .trigger_start(capture_running, recorder_budget.clone()),
+                    trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
+                };
+                self.trigger.report_logging(request, outcome);
+            }
+        }
+        let mut trigger_jump = None;
         let mut jump_to_live = None;
+        let frozen = self.frozen.is_some();
+        for trace in [&mut self.trace, &mut self.comparison_trace] {
+            trace.refresh_unseen(frozen, &snapshot);
+        }
+        let shown = self.frozen.as_ref().unwrap_or(&snapshot);
+        let comparison_snapshot = shown.comparison_view();
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
             .show_content(
                 ui,
                 &self.layout,
                 &style,
                 &mut Panels {
-                    snapshot: self.frozen.as_ref().unwrap_or(&snapshot),
+                    snapshot: shown,
+                    comparison_snapshot: &comparison_snapshot,
+                    frozen: self.frozen.is_some(),
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: &mut self.inspector_source,
@@ -1567,17 +2017,48 @@ impl eframe::App for App {
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
+                    diagnostics: &mut self.diagnostics,
+                    signals: &mut self.signals,
+                    send: &mut self.send,
+                    tx,
+                    trigger: &mut self.trigger,
+                    trigger_link,
+                    trigger_last: self.trigger_last.clone(),
+                    trigger_jump: &mut trigger_jump,
                 },
             )
             .actions;
+        // Register Send row edits made in this pass before the worker can
+        // act on an old definition.
+        self.send.publish_jobs(tx_after.as_ref());
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
+        }
+        if let Some(sequence) = trigger_jump {
+            self.show_sequence(sequence);
+            ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
             ui.ctx().request_repaint();
         }
-        if self.capture.is_some() {
+        let anchors = [self.trace.page_anchor, self.comparison_trace.page_anchor];
+        {
+            let slot = self
+                .recording
+                .offline_pages()
+                .unwrap_or(&self.page_requests);
+            let mut requests = slot.lock().expect("Trace page requests");
+            if *requests != anchors {
+                *requests = anchors;
+                ui.ctx().request_repaint();
+            }
+        }
+        if self.capture.is_some()
+            || self.recording.is_active()
+            || self.signals.is_loading()
+            || self.project.is_loading()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         if preview_frame && self.capture.is_none() {
@@ -1641,11 +2122,24 @@ fn default_layout() -> Layout<Panel> {
             size: SplitSize::Ratio(0.73),
             first: Box::new(Node::Split {
                 axis: SplitAxis::Vertical,
-                size: SplitSize::Ratio(0.5),
+                size: SplitSize::Ratio(DEFAULT_TRACE_SPLIT),
                 first: Box::new(tabs(Panel::Trace)),
-                second: Box::new(tabs(Panel::ComparisonTrace)),
+                // Signals and Plot share the Comparison Trace tab group so
+                // the Trace panels keep their size.
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::ComparisonTrace, Panel::Signals, Panel::Plot],
+                    active: 0,
+                }),
             }),
-            second: Box::new(tabs(Panel::Inspector)),
+            second: Box::new(Node::Tabs {
+                panels: vec![
+                    Panel::Inspector,
+                    Panel::Diagnostics,
+                    Panel::Send,
+                    Panel::Trigger,
+                ],
+                active: 0,
+            }),
         }),
         floating: Vec::new(),
     }
@@ -1715,6 +2209,31 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn signal_panels_render_with_the_demo_dbc_and_a_selection() {
+        use crate::signal_store::FeedOrigin;
+        let mut workspace = signals::SignalWorkspace::new();
+        assert!(workspace.feed(FeedOrigin::Live).is_some());
+        let context = egui::Context::default();
+        // Empty state: no DBC, no selection.
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            workspace.show_explorer(ui);
+            workspace.show_plot(ui);
+        });
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("FdTemp");
+        workspace.inject_virtual_frames(6);
+        for _ in 0..3 {
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(800.0, 500.0));
+                workspace.show_explorer(ui);
+                workspace.show_plot(ui);
+            });
+        }
+        assert_eq!(workspace.selected_count(), 2);
     }
 
     #[test]
@@ -1912,6 +2431,62 @@ mod tests {
             rows,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn trace_marks_transmitted_frames_and_inspector_explains_their_timestamp() {
+        let snapshot = captured_fixture();
+        let rx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Rx)
+            .unwrap();
+        let tx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Tx)
+            .unwrap();
+        let cell = |event| {
+            trace_cell(
+                &TraceRow {
+                    event,
+                    first_sequence: event.id.sequence,
+                    count: 1,
+                    cycle_ticks: None,
+                },
+                Column::Channel,
+            )
+        };
+        assert_eq!(cell(rx), "CAN 1");
+        assert_eq!(cell(tx), "CAN 1 Tx");
+        let context = egui::Context::default();
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            assert!(!inspector(ui, "Trace", true, Some(tx)));
+        });
+        assert!(tx_timestamp_note(tx)
+            .unwrap()
+            .contains("Synthetic clock of the adapter's transmit observation"));
+        assert_eq!(tx_timestamp_note(rx), None);
+    }
+
+    #[test]
+    fn app_starts_disarmed_with_send_in_the_right_hand_group() {
+        let app = App::new(true, None);
+        assert!(!app.send.is_armed());
+        assert!(app.layout.contains(&Panel::Send));
+    }
+
+    #[test]
+    fn trigger_panel_is_in_the_default_layout_and_bookmarks_page_the_primary_trace() {
+        let mut app = App::new(false, None);
+        assert!(app.layout.contains(&Panel::Trigger));
+        assert_eq!(app.trigger.definition_count(), 0, "no persisted triggers");
+        app.frozen = Some(Snapshot::default());
+        app.show_sequence(42);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::AtOrAfter(42));
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen.is_none());
+        assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
     }
 
     #[test]
@@ -2187,6 +2762,63 @@ mod tests {
     }
 
     #[test]
+    fn comparison_view_collapses_filters_by_default_without_touching_state() {
+        assert!(
+            Trace::default().filters_open,
+            "primary keeps its filters visible"
+        );
+        const { assert!(!COMPARISON_FILTERS_OPEN_BY_DEFAULT) };
+        const { assert!(DEFAULT_TRACE_SPLIT > 0.4 && DEFAULT_TRACE_SPLIT < 0.7) };
+        let mut collapsed = Trace {
+            filters_open: false,
+            ..Trace::default()
+        };
+        collapsed.controls.get_mut(TraceMode::Chronological).id = "123".to_owned();
+        // Collapsing only hides the editor: the filter stays active and counted.
+        let controls = collapsed.controls.get(TraceMode::Chronological);
+        assert_eq!(
+            active_filter_columns(controls, TraceMode::Chronological).len(),
+            1
+        );
+        assert_eq!(filters_toggle_label(false, 1), "Filters (1 active)");
+        assert_eq!(filters_toggle_label(false, 0), "Filters");
+        assert_eq!(filters_toggle_label(true, 3), "Filters");
+        // The other view and the other mode keep their own state.
+        assert!(Trace::default()
+            .controls
+            .get(TraceMode::Chronological)
+            .id
+            .is_empty());
+        let fixed = collapsed.controls.get(TraceMode::Fixed);
+        assert!(active_filter_columns(fixed, TraceMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn restored_active_filters_expand_the_filter_row_and_none_leaves_it_collapsed() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace {
+            filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
+            ..Trace::default()
+        };
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, None);
+        assert!(
+            !comparison.filters_open,
+            "no active filter keeps it collapsed"
+        );
+
+        let mut saved = trace_controls::TracePreferences::default();
+        saved.fixed.data = "12 AB".into();
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, Some(saved));
+        assert!(comparison.filters_open, "restored filter must be visible");
+        assert!(primary.filters_open);
+        assert_eq!(
+            comparison_filters_accessible_name(2),
+            "Comparison Filters (2 active)"
+        );
+        assert_eq!(comparison_filters_accessible_name(0), "Comparison Filters");
+    }
+
+    #[test]
     fn primary_and_comparison_traces_keep_independent_view_state() {
         let snapshot = captured_fixture();
         let mut primary = Trace::default();
@@ -2221,6 +2853,149 @@ mod tests {
         );
         assert_eq!(primary.selected, Some(snapshot.rows[0]));
         assert_eq!(comparison.selected, Some(snapshot.rows[1]));
+    }
+
+    #[test]
+    fn replay_seek_resets_page_anchors_but_keeps_selection() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.trace.page_anchor = SequenceAnchor::Before(7);
+        app.comparison_trace.page_anchor = SequenceAnchor::AtOrAfter(3);
+        app.trace.selected = Some(snapshot.rows[0]);
+        app.apply_view_change(recording_ui::ViewChange::Seeked);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected, Some(snapshot.rows[0]));
+    }
+
+    #[test]
+    fn replay_seek_and_source_switch_reset_the_unseen_reference() {
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        for change in [
+            recording_ui::ViewChange::Seeked,
+            recording_ui::ViewChange::SourceSwitched,
+        ] {
+            let mut app = App::new(false, None);
+            app.trace.controls.get_mut(app.trace.mode).follow = false;
+            app.trace.refresh_unseen(false, &at(10));
+            app.trace.refresh_unseen(false, &at(12));
+            assert!(app.trace.unseen_label.is_some());
+            app.apply_view_change(change);
+            assert!(app.trace.unseen_label.is_none());
+            // The reference restarts at the next observation, not at 10.
+            app.trace.refresh_unseen(false, &at(20));
+            assert_eq!(app.trace.unseen_label.as_deref(), Some("0 new since pause"));
+        }
+    }
+
+    #[test]
+    fn unfreezing_while_paged_back_keeps_the_view_paused() {
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        let mut trace = Trace {
+            page_anchor: SequenceAnchor::Before(5),
+            ..Trace::default()
+        };
+        trace.refresh_unseen(true, &at(10));
+        trace.refresh_unseen(false, &at(13));
+        assert_eq!(trace.unseen_label.as_deref(), Some("3 new since pause"));
+    }
+
+    /// Fixed rows update in place, and the Follow checkbox is disabled in
+    /// Fixed mode by design, so Follow off alone does not pause a Fixed view.
+    #[test]
+    fn fixed_mode_ignores_follow_but_not_freeze_or_paging() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.controls.get_mut(TraceMode::Fixed).follow = false;
+        assert!(!trace.is_paused(false));
+        assert!(trace.is_paused(true));
+        trace.page_anchor = SequenceAnchor::Before(1);
+        assert!(trace.is_paused(false));
+    }
+
+    #[test]
+    fn any_filter_column_marks_the_unseen_count_as_an_upper_bound() {
+        let live = Snapshot {
+            accepted: 5,
+            newest: Some(4),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        for column in [
+            Column::Sequence,
+            Column::Time,
+            Column::Channel,
+            Column::Id,
+            Column::Data,
+            Column::Count,
+            Column::Cycle,
+            Column::Format,
+        ] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                let mut trace = Trace {
+                    mode,
+                    page_anchor: SequenceAnchor::Before(1),
+                    ..Trace::default()
+                };
+                let controls = trace.controls.get_mut(mode);
+                match controls.column_filter_text_mut(column) {
+                    Some(text) => *text = "1".into(),
+                    None => controls.format = Some(CanFormat::Fd),
+                }
+                trace.refresh_unseen(false, &Snapshot::default());
+                trace.refresh_unseen(false, &live);
+                let label = trace.unseen_label.expect("paused view");
+                assert!(label.starts_with("Up to"), "{column:?} {mode:?}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn unseen_count_is_per_view_and_resets_on_jump_to_live() {
+        let mut app = App::new(false, None);
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        app.trace.refresh_unseen(false, &at(10));
+        app.comparison_trace.refresh_unseen(false, &at(10));
+        assert!(app.trace.unseen_label.is_none());
+        app.trace.controls.get_mut(app.trace.mode).follow = false;
+        app.trace.refresh_unseen(false, &at(10));
+        app.trace.refresh_unseen(false, &at(14));
+        app.comparison_trace.refresh_unseen(false, &at(14));
+        assert_eq!(app.trace.unseen_label.as_deref(), Some("4 new since pause"));
+        assert!(app.comparison_trace.unseen_label.is_none());
+        // A freeze pauses every view, including one that follows.
+        app.comparison_trace.refresh_unseen(true, &at(14));
+        app.comparison_trace.refresh_unseen(true, &at(16));
+        assert_eq!(
+            app.comparison_trace.unseen_label.as_deref(),
+            Some("2 new since pause")
+        );
+        app.jump_to_live(Panel::Trace);
+        assert!(app.trace.unseen_label.is_none());
+        app.trace.refresh_unseen(false, &at(20));
+        assert!(app.trace.unseen_label.is_none());
+        // Paging back also pauses the view.
+        app.trace.page_anchor = SequenceAnchor::Before(5);
+        app.trace.refresh_unseen(false, &at(20));
+        app.trace.refresh_unseen(false, &at(21));
+        assert_eq!(app.trace.unseen_label.as_deref(), Some("1 new since pause"));
     }
 
     #[test]

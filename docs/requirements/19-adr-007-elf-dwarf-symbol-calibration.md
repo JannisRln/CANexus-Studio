@@ -1,7 +1,9 @@
 # ADR-007 — ELF/DWARF Symbols, Metadata, Dashboards and Direct XCP Access
 
-**Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05  
-**Detailed requirements status:** Proposed · **Revision:** 1.4  
+**Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05
+
+**Detailed requirements status:** Proposed · **Revision:** 1.4
+
 **Related:** [Project Model](01-project-model.md), [Signal Explorer](07-signal-workspace.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-006 Paths](18-project-configuration-path-resolution.md)
 
 ## Context and decision
@@ -201,7 +203,7 @@ IDs above are new for this ADR; preserve already accepted IDs in earlier specifi
 13. Two dashboards stored in separate files can be edited independently without unrelated file rewrites.
 14. Opening/closing without edits leaves the ECU checkout unchanged; cache and personal layouts remain outside.
 15. Invalid or duplicate alias/metadata definitions emit source-located diagnostics.
-16. Open and use two ELF sessions with different metadata without any A2L file. Separately exercise optional A2L-only and combined ELF/A2L sessions; report conflicting structural facts without silently overriding ELF.
+16. Open and use two ELF sessions with different metadata without any A2L file. Open two independent A2L-only ECU sessions with distinct A2L descriptions and verify each retains its own bindings and compatibility status. In a combined ELF/A2L session, report conflicting structural facts and retain the ELF values.
 17. Large symbol fixtures and malformed DWARF do not freeze UI/acquisition or cause unbounded indexing.
 
 ## Risks and non-goals

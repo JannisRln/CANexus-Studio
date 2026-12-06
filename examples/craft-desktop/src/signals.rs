@@ -1,0 +1,1236 @@
+//! Signal Explorer panel and the workspace that owns DBCs, store and plot.
+//!
+//! REQ-SIG-001/003/004/008/009 and REQ-DBC-002/003/008: a tree
+//! DBC -> message -> signal with incremental search, per-signal details,
+//! live value/label/validity/age for selected signals and a link back to the
+//! DBC file. The tree is flattened into rows that are virtualised with
+//! `show_rows`, so only visible rows are laid out.
+//!
+//! Decoding runs on the store's own thread ([`crate::signal_store`]); this
+//! module only reads small per-frame snapshots from it.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+};
+
+use canexus_core::{
+    can::CanId,
+    dbc::{
+        import::{DbcDiagnostic, DbcMessage, DbcSeverity, DbcSignal},
+        DbcSourceId,
+    },
+};
+use eframe::egui;
+
+use crate::{
+    dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
+    plot::{format_value, PlotState},
+    signal_store::{
+        classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
+        SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
+    },
+};
+
+/// Rows built for the tree; more are summarised as truncated.
+const MAX_ROWS: usize = 20_000;
+/// Search tokens considered.
+const MAX_TOKENS: usize = 8;
+/// Diagnostics listed per DBC when expanded.
+const MAX_LISTED_DIAGNOSTICS: usize = 200;
+/// Channels offered in the scope selector.
+const SCOPE_CHANNELS: u32 = 16;
+const ROW_HEIGHT: f32 = 22.0;
+
+/// One flattened tree row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Row {
+    /// DBC header (slot index).
+    Dbc(usize),
+    /// One diagnostic of a DBC (slot, index).
+    Diagnostic(usize, usize),
+    /// Message (slot, message).
+    Message(usize, usize),
+    /// Signal (slot, message, signal).
+    Signal(usize, usize, usize),
+}
+
+/// Splits a query into lowercase tokens.
+#[must_use]
+pub fn tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .take(MAX_TOKENS)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn full_mask(count: usize) -> u8 {
+    match count.min(MAX_TOKENS) {
+        0 => 0,
+        n => u8::MAX >> (8 - n),
+    }
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn message_fields(can_id: CanId, message: &DbcMessage) -> [String; 2] {
+    [format!("{:#x}", can_id.raw()), message.name.clone()]
+}
+
+/// Bit set of the tokens satisfied by any of `fields`.
+fn token_mask<'a>(tokens: &[String], fields: impl IntoIterator<Item = &'a str> + Clone) -> u8 {
+    let mut mask = 0;
+    for (bit, token) in tokens.iter().enumerate() {
+        if fields
+            .clone()
+            .into_iter()
+            .any(|field| contains_ci(field, token))
+        {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
+fn signal_mask(tokens: &[String], signal: &DbcSignal) -> u8 {
+    token_mask(
+        tokens,
+        [signal.name.as_str(), signal.unit.as_str()]
+            .into_iter()
+            .chain(signal.value_table.iter().map(|entry| entry.label.as_str())),
+    )
+}
+
+/// Builds the visible rows for the current search and expansion state.
+///
+/// With a non-empty query only matching signals (and their messages) appear
+/// and messages are shown expanded. Returns the rows and whether the row cap
+/// truncated the result.
+#[must_use]
+pub fn build_rows(
+    slots: &[DbcSlot],
+    query: &str,
+    collapsed_dbcs: &HashSet<u64>,
+    expanded_messages: &HashSet<(u64, CanId)>,
+    expanded_diagnostics: &HashSet<u64>,
+) -> (Vec<Row>, bool) {
+    let tokens = tokens(query);
+    let searching = !tokens.is_empty();
+    let full = full_mask(tokens.len());
+    let mut rows = Vec::new();
+    for (slot_index, slot) in slots.iter().enumerate() {
+        let id = slot.entry.id.get();
+        let mut slot_rows = Vec::new();
+        for (message_index, message_ref) in slot.entry.messages.iter().enumerate() {
+            let message = &*message_ref.message;
+            let message_tokens = if searching {
+                let fields = message_fields(message_ref.can_id, message);
+                token_mask(&tokens, fields.iter().map(String::as_str))
+            } else {
+                0
+            };
+            let expanded = searching || expanded_messages.contains(&(id, message_ref.can_id));
+            let mut signal_rows = Vec::new();
+            for (signal_index, signal) in message.signals.iter().enumerate() {
+                if !searching || (message_tokens | signal_mask(&tokens, signal)) & full == full {
+                    signal_rows.push(Row::Signal(slot_index, message_index, signal_index));
+                }
+            }
+            let message_matches_alone = searching && message_tokens & full == full;
+            if searching && signal_rows.is_empty() && !message_matches_alone {
+                continue;
+            }
+            slot_rows.push(Row::Message(slot_index, message_index));
+            if expanded {
+                slot_rows.extend(signal_rows);
+            }
+            if rows.len() + slot_rows.len() > MAX_ROWS {
+                break;
+            }
+        }
+        if searching && slot_rows.is_empty() {
+            continue;
+        }
+        rows.push(Row::Dbc(slot_index));
+        if !collapsed_dbcs.contains(&id) || searching {
+            if expanded_diagnostics.contains(&id) {
+                let shown = slot.entry.diagnostics.len().min(MAX_LISTED_DIAGNOSTICS);
+                rows.extend((0..shown).map(|index| Row::Diagnostic(slot_index, index)));
+            }
+            rows.extend(slot_rows);
+        }
+        if rows.len() >= MAX_ROWS {
+            rows.truncate(MAX_ROWS);
+            return (rows, true);
+        }
+    }
+    (rows, false)
+}
+
+/// Describes the multiplexing role of a signal, if any.
+#[must_use]
+pub fn mux_info(message: &DbcMessage, signal: &DbcSignal) -> Option<String> {
+    if signal.is_multiplexor && signal.multiplex.is_none() {
+        return Some("mux selector".to_owned());
+    }
+    let condition = signal.multiplex.as_ref()?;
+    let selector = message.signals.get(condition.multiplexor)?;
+    let ranges: Vec<String> = condition
+        .ranges
+        .iter()
+        .map(|&(low, high)| {
+            if low == high {
+                low.to_string()
+            } else {
+                format!("{low}..{high}")
+            }
+        })
+        .collect();
+    let role = if signal.is_multiplexor {
+        "mux selector, "
+    } else {
+        ""
+    };
+    Some(format!(
+        "{role}when {} = {}",
+        selector.name,
+        ranges.join(", ")
+    ))
+}
+
+/// Live values of the selected signals, one entry per observed bus.
+#[derive(Default)]
+struct Live {
+    selected: HashSet<SignalKey>,
+    views: HashMap<SignalKey, Vec<(String, LatestView)>>,
+}
+
+#[derive(Clone, Debug)]
+struct LatestView {
+    text: String,
+    raw: String,
+    freshness: Freshness,
+    age_s: Option<f64>,
+    valid: bool,
+}
+
+enum Action {
+    Select(usize, usize, usize),
+    Deselect(SignalKey),
+    SetEnabled(DbcSourceId, bool),
+    MoveUp(DbcSourceId),
+    MoveDown(DbcSourceId),
+    Remove(DbcSourceId),
+    SetScope(DbcSourceId, ChannelScope),
+    ToggleDbc(u64),
+    ToggleMessage(u64, CanId),
+    ToggleDiagnostics(u64),
+}
+
+/// Owns DBCs, the signal store and the plot state shared by both panels.
+pub struct SignalWorkspace {
+    hub: Option<SignalHub>,
+    startup_error: Option<String>,
+    library: DbcLibrary,
+    load_job: Option<DbcLoadJob>,
+    /// DBC identities that came from the open project (DEV-029).
+    project_ids: HashSet<u64>,
+    /// Project DBC files still to be imported, in project order.
+    project_queue: VecDeque<PathBuf>,
+    /// Incremented per project application; stale project jobs are dropped.
+    project_generation: u64,
+    /// Project generation of the running job, `None` for a manual load.
+    job_generation: Option<u64>,
+    /// Per-file failures of the current project's DBC imports.
+    project_notes: Vec<String>,
+    path_text: String,
+    load_scope: ChannelScope,
+    message: Option<String>,
+    search: String,
+    collapsed_dbcs: HashSet<u64>,
+    expanded_messages: HashSet<(u64, CanId)>,
+    expanded_diagnostics: HashSet<u64>,
+    rows: Vec<Row>,
+    rows_truncated: bool,
+    rows_key: Option<(u64, String)>,
+    revision: u64,
+    plot: PlotState,
+}
+
+impl Default for SignalWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignalWorkspace {
+    /// Creates the workspace and starts the decode thread.
+    #[must_use]
+    pub fn new() -> Self {
+        let (hub, startup_error) = match SignalHub::new() {
+            Ok(hub) => (Some(hub), None),
+            Err(error) => (None, Some(format!("Cannot start signal decoder: {error}"))),
+        };
+        Self {
+            hub,
+            startup_error,
+            library: DbcLibrary::default(),
+            load_job: None,
+            project_ids: HashSet::new(),
+            project_queue: VecDeque::new(),
+            project_generation: 0,
+            job_generation: None,
+            project_notes: Vec::new(),
+            path_text: String::new(),
+            load_scope: ChannelScope::All,
+            message: None,
+            search: String::new(),
+            collapsed_dbcs: HashSet::new(),
+            expanded_messages: HashSet::new(),
+            expanded_diagnostics: HashSet::new(),
+            rows: Vec::new(),
+            rows_truncated: false,
+            rows_key: None,
+            revision: 0,
+            plot: PlotState::default(),
+        }
+    }
+
+    /// Feed handle for an acquisition path, if the decoder is running.
+    #[must_use]
+    pub fn feed(&self, origin: FeedOrigin) -> Option<SignalFeed> {
+        self.hub.as_ref().map(|hub| hub.feed(origin))
+    }
+
+    /// Loaded DBCs, for panels that bind to messages (Send).
+    #[must_use]
+    pub fn dbc_library(&self) -> &DbcLibrary {
+        &self.library
+    }
+
+    /// Selects which acquisition path is decoded (live capture or replay).
+    pub fn set_active_origin(&mut self, origin: FeedOrigin) {
+        if self
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.set_active_origin(origin))
+        {
+            self.plot.reset_view();
+        }
+    }
+
+    /// Clears decoded samples for a new capture or replay session.
+    pub fn reset_session(&mut self) {
+        if let Some(hub) = &self.hub {
+            hub.reset();
+        }
+        self.plot.reset_view();
+    }
+
+    /// True while a DBC import runs or project DBCs are queued (repaint hint).
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.load_job.is_some() || !self.project_queue.is_empty()
+    }
+
+    /// Replaces the DBCs of a previously opened project with `paths`
+    /// (DEV-029). DBCs loaded manually are kept. Files are imported one at a
+    /// time through the normal [`DbcLoadJob`] path from [`Self::poll`]; a
+    /// failing file is reported in [`Self::project_notes`] and does not stop
+    /// the others (REQ-PATH-012).
+    pub fn apply_project_dbcs(&mut self, paths: Vec<PathBuf>) {
+        let old = std::mem::take(&mut self.project_ids);
+        for id in &old {
+            self.library.remove(DbcSourceId::new(*id));
+        }
+        if !old.is_empty() {
+            self.publish();
+        }
+        self.project_generation += 1;
+        self.project_notes.clear();
+        self.project_queue = paths.into();
+    }
+
+    /// Failures of the current project's DBC imports.
+    #[must_use]
+    pub fn project_notes(&self) -> &[String] {
+        &self.project_notes
+    }
+
+    /// Number of loaded DBCs that came from the open project.
+    #[must_use]
+    pub fn project_dbc_count(&self) -> usize {
+        self.library
+            .slots()
+            .iter()
+            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
+            .count()
+    }
+
+    /// Polls the background import. Call once per UI frame.
+    pub fn poll(&mut self) {
+        if let Some(result) = self.load_job.as_ref().and_then(DbcLoadJob::poll) {
+            let scope = self
+                .load_job
+                .take()
+                .map_or(ChannelScope::All, |job| job.scope);
+            match self.job_generation.take() {
+                Some(generation) if generation != self.project_generation => {}
+                Some(_) => self.finish_project_job(result, scope),
+                None => self.finish_manual_job(result, scope),
+            }
+        }
+        self.start_next_project_job();
+    }
+
+    fn finish_manual_job(
+        &mut self,
+        result: crate::dbc_library::DbcLoadResult,
+        scope: ChannelScope,
+    ) {
+        match result {
+            Ok(entry) => {
+                let label = entry.label.clone();
+                let (messages, diagnostics) = (entry.messages.len(), entry.diagnostics.len());
+                match self.library.add(entry, scope) {
+                    Ok(()) => {
+                        self.message = Some(format!(
+                            "Loaded {label}: {messages} messages, {diagnostics} diagnostics"
+                        ));
+                        self.publish();
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn finish_project_job(
+        &mut self,
+        result: crate::dbc_library::DbcLoadResult,
+        scope: ChannelScope,
+    ) {
+        match result {
+            Ok(entry) => {
+                let (id, label) = (entry.id.get(), entry.label.clone());
+                match self.library.add(entry, scope) {
+                    Ok(()) => {
+                        self.project_ids.insert(id);
+                        self.publish();
+                    }
+                    Err(error) => self.project_notes.push(format!("{label}: {error}")),
+                }
+            }
+            Err(error) => self.project_notes.push(error),
+        }
+    }
+
+    fn start_next_project_job(&mut self) {
+        if self.load_job.is_some() {
+            return;
+        }
+        let Some(path) = self.project_queue.pop_front() else {
+            return;
+        };
+        if self.library.slots().len() >= MAX_DBC_FILES {
+            self.project_notes.push(format!(
+                "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
+                path.display()
+            ));
+            return;
+        }
+        let id = self.library.allocate_id();
+        self.job_generation = Some(self.project_generation);
+        self.load_job = Some(DbcLoadJob::start_file(id, path, self.load_scope));
+    }
+
+    fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
+        if self.load_job.is_some() {
+            return;
+        }
+        if self.library.slots().len() >= MAX_DBC_FILES {
+            self.message = Some(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
+            return;
+        }
+        let id = self.library.allocate_id();
+        self.message = None;
+        self.job_generation = None;
+        self.load_job = Some(job(id, self.load_scope));
+    }
+
+    fn publish(&mut self) {
+        self.revision += 1;
+        let snapshot = self.library.snapshot();
+        let loaded: HashSet<u64> = snapshot.iter().map(|slot| slot.entry.id.get()).collect();
+        if let Some(hub) = &self.hub {
+            hub.with_state(|state| {
+                state.set_dbc(snapshot);
+                state.retain_dbcs(|id| loaded.contains(&id));
+            });
+        }
+    }
+
+    fn apply(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Select(slot, message, signal) => self.select(slot, message, signal),
+                Action::Deselect(key) => {
+                    if let Some(hub) = &self.hub {
+                        hub.with_state(|state| state.deselect(&key));
+                    }
+                }
+                Action::SetEnabled(id, enabled) => {
+                    self.library.set_enabled(id, enabled);
+                    self.publish();
+                }
+                Action::MoveUp(id) => {
+                    self.library.move_up(id);
+                    self.publish();
+                }
+                Action::MoveDown(id) => {
+                    self.library.move_down(id);
+                    self.publish();
+                }
+                Action::Remove(id) => {
+                    self.library.remove(id);
+                    self.publish();
+                }
+                Action::SetScope(id, scope) => {
+                    self.library.set_scope(id, scope);
+                    self.publish();
+                }
+                Action::ToggleDbc(id) => {
+                    if !self.collapsed_dbcs.remove(&id) {
+                        self.collapsed_dbcs.insert(id);
+                    }
+                    self.revision += 1;
+                }
+                Action::ToggleMessage(id, can_id) => {
+                    if !self.expanded_messages.remove(&(id, can_id)) {
+                        self.expanded_messages.insert((id, can_id));
+                    }
+                    self.revision += 1;
+                }
+                Action::ToggleDiagnostics(id) => {
+                    if !self.expanded_diagnostics.remove(&id) {
+                        self.expanded_diagnostics.insert(id);
+                    }
+                    self.revision += 1;
+                }
+            }
+        }
+    }
+
+    fn select(&mut self, slot: usize, message: usize, signal: usize) {
+        let Some(hub) = &self.hub else { return };
+        let Some(slot) = self.library.slots().get(slot) else {
+            return;
+        };
+        let Some(message_ref) = slot.entry.messages.get(message) else {
+            return;
+        };
+        let Some(signal) = message_ref.message.signals.get(signal) else {
+            return;
+        };
+        let meta = SeriesMeta::new(
+            slot.entry.id.get(),
+            message_ref.can_id,
+            &message_ref.message,
+            signal,
+        );
+        let result = hub.with_state(|state| state.select(meta));
+        self.message = match result {
+            Ok(()) | Err(SelectError::Duplicate) => None,
+            Err(SelectError::LimitReached) => Some(format!(
+                "At most {MAX_SELECTED} signals can be plotted at once"
+            )),
+        };
+    }
+
+    fn latest_views(&self) -> Live {
+        let Some(hub) = &self.hub else {
+            return Live::default();
+        };
+        hub.with_state(|state| {
+            let mut live = Live {
+                selected: state.selection().iter().map(|m| m.key.clone()).collect(),
+                views: HashMap::new(),
+            };
+            for series in state.series() {
+                let age_s = state.effective_age(series);
+                let view = match series.latest {
+                    None => LatestView {
+                        text: "no data".to_owned(),
+                        raw: String::new(),
+                        freshness: Freshness::NoData,
+                        age_s: None,
+                        valid: false,
+                    },
+                    Some(sample) => {
+                        let text = if sample.valid {
+                            let mut text = format_value(sample.value);
+                            if !series.meta.unit.is_empty() {
+                                text.push(' ');
+                                text.push_str(&series.meta.unit);
+                            }
+                            if let Some(label) = series.label_of(&sample) {
+                                text.push_str(&format!(" ({label})"));
+                            }
+                            text
+                        } else {
+                            "invalid".to_owned()
+                        };
+                        LatestView {
+                            text,
+                            raw: sample.raw.display(),
+                            freshness: classify(age_s, STALE_AFTER_S),
+                            age_s,
+                            valid: sample.valid,
+                        }
+                    }
+                };
+                live.views
+                    .entry(series.meta.key.clone())
+                    .or_default()
+                    .push((series.bus.label(), view));
+            }
+            live
+        })
+    }
+
+    /// Draws the Signal Explorer panel.
+    pub fn show_explorer(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.startup_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        self.load_controls(ui);
+        let latest = self.latest_views();
+        let selected = latest.selected.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("name, ID (0x123), unit, value label")
+                    .desired_width(240.0),
+            );
+            if !self.search.is_empty() && ui.small_button("Clear").clicked() {
+                self.search.clear();
+            }
+            ui.label(format!("{selected}/{MAX_SELECTED} signals plotted"));
+        });
+        if let Some(hub) = &self.hub {
+            let c = hub.counters();
+            ui.weak(format!(
+                "Decoded {}   ring evicted {}   queue dropped {}   decode errors {}   out of order {}   clock mismatch {}",
+                c.decoded_samples,
+                c.evicted_samples,
+                c.queue_dropped_frames,
+                c.decode_errors,
+                c.out_of_order,
+                c.clock_mismatch
+            ));
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+        ui.separator();
+
+        let key = (self.revision, self.search.clone());
+        if self.rows_key.as_ref() != Some(&key) {
+            let (rows, truncated) = build_rows(
+                self.library.slots(),
+                &self.search,
+                &self.collapsed_dbcs,
+                &self.expanded_messages,
+                &self.expanded_diagnostics,
+            );
+            self.rows = rows;
+            self.rows_truncated = truncated;
+            self.rows_key = Some(key);
+        }
+        if self.library.slots().is_empty() {
+            ui.label("No DBC loaded. Enter a path and press Load DBC, or load the demo DBC.");
+            return;
+        }
+        if self.rows.is_empty() {
+            ui.label("No signal matches the search.");
+        }
+        let mut actions = Vec::new();
+        let slots = self.library.slots();
+        let rows = &self.rows;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    ui.horizontal(|ui| {
+                        row_ui(ui, *row, slots, &latest, &mut actions);
+                    });
+                }
+            });
+        if self.rows_truncated {
+            ui.weak(format!(
+                "Showing the first {MAX_ROWS} rows; refine the search."
+            ));
+        }
+        self.apply(actions);
+    }
+
+    fn load_controls(&mut self, ui: &mut egui::Ui) {
+        let mut load_file = false;
+        let mut load_demo = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("DBC file");
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.path_text)
+                    .hint_text("path/to/file.dbc")
+                    .desired_width(260.0),
+            );
+            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                load_file = true;
+            }
+            scope_combo(ui, "load-scope", &mut self.load_scope);
+            let can_load = self.load_job.is_none() && !self.path_text.trim().is_empty();
+            if ui
+                .add_enabled(can_load, egui::Button::new("Load DBC..."))
+                .on_disabled_hover_text("Enter a file path first")
+                .clicked()
+            {
+                load_file = true;
+            }
+            if ui
+                .add_enabled(self.load_job.is_none(), egui::Button::new("Load demo DBC"))
+                .on_hover_text("Fabricated DBC matching the virtual capture frames")
+                .clicked()
+            {
+                load_demo = true;
+            }
+            if let Some(job) = &self.load_job {
+                ui.spinner();
+                ui.label(format!("Importing {}", job.label));
+            }
+        });
+        if load_file && !self.path_text.trim().is_empty() {
+            let path = PathBuf::from(self.path_text.trim());
+            self.start_load(|id, scope| DbcLoadJob::start_file(id, path, scope));
+        } else if load_demo {
+            self.start_load(DbcLoadJob::start_demo);
+        }
+    }
+
+    /// Draws the Plot panel.
+    pub fn show_plot(&mut self, ui: &mut egui::Ui) {
+        let Some(hub) = &self.hub else {
+            ui.label("Signal decoder unavailable.");
+            return;
+        };
+        let removed = self.plot.show(ui, hub);
+        if !removed.is_empty() {
+            hub.with_state(|state| {
+                for key in &removed {
+                    state.deselect(key);
+                }
+            });
+        }
+    }
+}
+
+fn scope_combo(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    scope: &mut ChannelScope,
+) -> bool {
+    let before = *scope;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(scope.label())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(scope, ChannelScope::All, "all channels");
+            for channel in 0..SCOPE_CHANNELS {
+                ui.selectable_value(
+                    scope,
+                    ChannelScope::Channel(channel),
+                    format!("channel {channel}"),
+                );
+            }
+        })
+        .response
+        .on_hover_text("Channels this DBC interprets");
+    *scope != before
+}
+
+fn row_ui(
+    ui: &mut egui::Ui,
+    row: Row,
+    slots: &[DbcSlot],
+    latest: &Live,
+    actions: &mut Vec<Action>,
+) {
+    match row {
+        Row::Dbc(slot_index) => {
+            let Some(slot) = slots.get(slot_index) else {
+                return;
+            };
+            dbc_header(ui, slot_index, slot, slots.len(), actions);
+        }
+        Row::Diagnostic(slot_index, index) => {
+            let Some(diagnostic) = slots
+                .get(slot_index)
+                .and_then(|slot| slot.entry.diagnostics.get(index))
+            else {
+                return;
+            };
+            ui.add_space(24.0);
+            let color = match diagnostic.severity {
+                DbcSeverity::Error => ui.visuals().error_fg_color,
+                _ => ui.visuals().warn_fg_color,
+            };
+            ui.colored_label(color, describe_diagnostic(diagnostic));
+        }
+        Row::Message(slot_index, message_index) => {
+            let Some(slot) = slots.get(slot_index) else {
+                return;
+            };
+            let Some(message_ref) = slot.entry.messages.get(message_index) else {
+                return;
+            };
+            let id = slot.entry.id.get();
+            ui.add_space(12.0);
+            if ui
+                .small_button("[+/-]")
+                .on_hover_text("Expand or collapse")
+                .clicked()
+            {
+                actions.push(Action::ToggleMessage(id, message_ref.can_id));
+            }
+            let ext = if message_ref.can_id.is_extended() {
+                " ext"
+            } else {
+                ""
+            };
+            ui.strong(format!("0x{:X}{ext}", message_ref.can_id.raw()));
+            ui.label(&message_ref.message.name);
+            ui.weak(format!(
+                "{} signals, {} bytes, {}",
+                message_ref.message.signals.len(),
+                message_ref.message.length,
+                slot.scope.label()
+            ));
+            if let Some(winner) = shadowed_by(slots, slot_index, message_ref.can_id) {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("hidden by higher-priority {}", slots[winner].entry.label),
+                );
+            }
+        }
+        Row::Signal(slot_index, message_index, signal_index) => {
+            let Some(slot) = slots.get(slot_index) else {
+                return;
+            };
+            let Some(message_ref) = slot.entry.messages.get(message_index) else {
+                return;
+            };
+            let Some(signal) = message_ref.message.signals.get(signal_index) else {
+                return;
+            };
+            let key = SignalKey {
+                dbc: slot.entry.id.get(),
+                message: message_ref.can_id,
+                signal: signal.name.clone(),
+            };
+            let live = latest.views.get(&key);
+            ui.add_space(36.0);
+            let mut checked = latest.selected.contains(&key);
+            if ui
+                .checkbox(&mut checked, "")
+                .on_hover_text("Decode and plot this signal")
+                .changed()
+            {
+                actions.push(if checked {
+                    Action::Select(slot_index, message_index, signal_index)
+                } else {
+                    Action::Deselect(key.clone())
+                });
+            }
+            let source = slot.entry.path.as_ref().map_or_else(
+                || slot.entry.label.clone(),
+                |path| path.display().to_string(),
+            );
+            ui.label(&signal.name)
+                .on_hover_text(format!("Defined in {source}"));
+            ui.weak(type_label(signal));
+            if !signal.unit.is_empty() {
+                ui.weak(format!("[{}]", signal.unit));
+            }
+            if let Some(mux) = mux_info(&message_ref.message, signal) {
+                ui.weak(mux);
+            }
+            if !signal.value_table.is_empty() {
+                let table = signal
+                    .value_table
+                    .iter()
+                    .take(32)
+                    .map(|entry| format!("{} = {}", entry.raw, entry.label))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.weak(format!("{} labels", signal.value_table.len()))
+                    .on_hover_text(table);
+            }
+            for (bus, live) in live.into_iter().flatten() {
+                ui.weak(format!("@{bus}"));
+                ui.monospace(&live.text)
+                    .on_hover_text(format!("raw: {}", live.raw));
+                let (text, color) = match live.freshness {
+                    Freshness::Fresh => ("fresh", ui.visuals().text_color()),
+                    Freshness::Stale => ("stale", ui.visuals().warn_fg_color),
+                    Freshness::NoData => ("no data", ui.visuals().weak_text_color()),
+                };
+                let age = live
+                    .age_s
+                    .map_or(String::new(), |age| format!(" {age:.2} s"));
+                ui.colored_label(color, format!("{text}{age}"));
+                if !live.valid && live.freshness != Freshness::NoData {
+                    ui.colored_label(ui.visuals().error_fg_color, "invalid");
+                }
+            }
+        }
+    }
+}
+
+fn dbc_header(
+    ui: &mut egui::Ui,
+    index: usize,
+    slot: &DbcSlot,
+    count: usize,
+    actions: &mut Vec<Action>,
+) {
+    let id = slot.entry.id;
+    if ui
+        .small_button("[+/-]")
+        .on_hover_text("Expand or collapse")
+        .clicked()
+    {
+        actions.push(Action::ToggleDbc(id.get()));
+    }
+    let mut enabled = slot.enabled;
+    if ui
+        .checkbox(&mut enabled, "")
+        .on_hover_text("Enabled; disabled DBCs keep their priority")
+        .changed()
+    {
+        actions.push(Action::SetEnabled(id, enabled));
+    }
+    ui.strong(format!("#{} {}", index + 1, slot.entry.label));
+    let source = slot.entry.path.as_ref().map_or_else(
+        || "built-in demo".to_owned(),
+        |path| path.display().to_string(),
+    );
+    ui.weak(format!(
+        "{} messages, {} signals",
+        slot.entry.messages.len(),
+        slot.entry.signal_count()
+    ))
+    .on_hover_text(format!("Source file: {source}"));
+    let mut scope = slot.scope;
+    if scope_combo(ui, ("scope", id.get()), &mut scope) {
+        actions.push(Action::SetScope(id, scope));
+    }
+    if ui
+        .add_enabled(index > 0, egui::Button::new("Up").small())
+        .on_hover_text("Higher priority wins ID collisions")
+        .clicked()
+    {
+        actions.push(Action::MoveUp(id));
+    }
+    if ui
+        .add_enabled(index + 1 < count, egui::Button::new("Down").small())
+        .clicked()
+    {
+        actions.push(Action::MoveDown(id));
+    }
+    if ui.small_button("Remove").clicked() {
+        actions.push(Action::Remove(id));
+    }
+    let diagnostics = slot.entry.diagnostics.len();
+    if diagnostics > 0 || slot.entry.lossy_text {
+        let more = if slot.entry.diagnostics_truncated {
+            "+"
+        } else {
+            ""
+        };
+        if ui
+            .small_button(format!("{diagnostics}{more} diagnostics"))
+            .on_hover_text("Show or hide import diagnostics")
+            .clicked()
+        {
+            actions.push(Action::ToggleDiagnostics(id.get()));
+        }
+        if slot.entry.lossy_text {
+            ui.colored_label(ui.visuals().warn_fg_color, "not UTF-8: decoded lossily");
+        }
+    }
+}
+
+fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
+    let message = diagnostic
+        .message
+        .map_or(String::new(), |id| format!(" 0x{:X}", id.raw()));
+    let signal = diagnostic
+        .signal
+        .as_ref()
+        .map_or(String::new(), |name| format!(" {name}"));
+    let related = diagnostic
+        .related_signal
+        .as_ref()
+        .map_or(String::new(), |name| format!(" / {name}"));
+    format!(
+        "line {}:{message}{signal}{related} {:?} ({:?})",
+        diagnostic.line, diagnostic.kind, diagnostic.severity
+    )
+}
+
+#[cfg(test)]
+impl SignalWorkspace {
+    /// Imports the demo DBC synchronously.
+    pub(crate) fn load_demo_blocking(&mut self) {
+        let id = self.library.allocate_id();
+        let entry = crate::dbc_library::import_text(
+            id,
+            "demo".into(),
+            None,
+            crate::dbc_library::DEMO_DBC,
+            false,
+        )
+        .unwrap();
+        self.library.add(entry, ChannelScope::All).unwrap();
+        self.publish();
+    }
+
+    /// Selects the first signal called `name` of any loaded DBC.
+    pub(crate) fn select_by_name(&mut self, name: &str) {
+        let found = self
+            .library
+            .slots()
+            .iter()
+            .enumerate()
+            .find_map(|(s, slot)| {
+                slot.entry
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .find_map(|(m, message)| {
+                        message
+                            .message
+                            .signals
+                            .iter()
+                            .position(|signal| signal.name == name)
+                            .map(|g| (s, m, g))
+                    })
+            });
+        let (slot, message, signal) = found.expect("signal exists");
+        self.select(slot, message, signal);
+    }
+
+    /// Decodes virtual fixture rounds synchronously on the calling thread.
+    pub(crate) fn inject_virtual_frames(&self, rounds: u64) {
+        let frames = crate::signal_store::test_support::virtual_frames(rounds);
+        let hub = self.hub.as_ref().unwrap();
+        hub.with_state(|state| crate::signal_store::Decoder::default().process(state, &frames));
+    }
+
+    /// Number of plotted signals.
+    pub(crate) fn selected_count(&self) -> usize {
+        self.hub
+            .as_ref()
+            .unwrap()
+            .with_state(|state| state.selection().len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dbc_library::{import_text, DEMO_DBC};
+
+    fn demo_library() -> DbcLibrary {
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        let entry = import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        library
+    }
+
+    fn rows_for(library: &DbcLibrary, query: &str) -> Vec<Row> {
+        build_rows(
+            library.slots(),
+            query,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .0
+    }
+
+    fn signal_names(library: &DbcLibrary, rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .filter_map(|row| match *row {
+                Row::Signal(s, m, g) => Some(
+                    library.slots()[s].entry.messages[m].message.signals[g]
+                        .name
+                        .clone(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tree_shows_collapsed_messages_until_expanded_or_searched() {
+        let library = demo_library();
+        let rows = rows_for(&library, "");
+        // DBC header plus three collapsed messages.
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0], Row::Dbc(0)));
+
+        let id = library.slots()[0].entry.id.get();
+        let expanded = HashSet::from([(id, CanId::standard(0x123).unwrap())]);
+        let (rows, truncated) = build_rows(
+            library.slots(),
+            "",
+            &HashSet::new(),
+            &expanded,
+            &HashSet::new(),
+        );
+        assert!(!truncated);
+        assert_eq!(signal_names(&library, &rows), ["Throttle", "DriveMode"]);
+
+        let collapsed = HashSet::from([id]);
+        let (rows, _) = build_rows(library.slots(), "", &collapsed, &expanded, &HashSet::new());
+        assert_eq!(rows, vec![Row::Dbc(0)]);
+    }
+
+    #[test]
+    fn incremental_search_matches_name_id_unit_and_value_labels() {
+        let library = demo_library();
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "thr")),
+            ["Throttle"]
+        );
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "THROTTLE")),
+            ["Throttle"]
+        );
+        // Unit.
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "degc")),
+            ["FdTemp"]
+        );
+        // Value-table label.
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "sport")),
+            ["DriveMode"]
+        );
+        // Message ID in hex, standard and extended.
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "0x123")),
+            ["Throttle", "DriveMode"]
+        );
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "0x1abcde")).len(),
+            7
+        );
+        // Tokens combine message and signal fields.
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "brake pressure")),
+            ["BrakePressure"]
+        );
+        assert!(rows_for(&library, "nonexistent").is_empty());
+        // Matching rows keep their DBC and message headers.
+        let rows = rows_for(&library, "fdword");
+        assert!(matches!(rows[0], Row::Dbc(0)));
+        assert!(matches!(rows[1], Row::Message(0, _)));
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn message_only_match_lists_all_its_signals() {
+        let library = demo_library();
+        let names = signal_names(&library, &rows_for(&library, "enginestatus"));
+        assert_eq!(names, ["Throttle", "DriveMode"]);
+    }
+
+    #[test]
+    fn mux_info_describes_selector_and_dependent_signals() {
+        let library = demo_library();
+        let message = &library.slots()[0]
+            .entry
+            .message(CanId::extended(0x1abcde).unwrap())
+            .unwrap()
+            .message;
+        let info = |name: &str| {
+            let signal = message.signals.iter().find(|s| s.name == name).unwrap();
+            mux_info(message, signal)
+        };
+        assert_eq!(info("FdMuxSel").as_deref(), Some("mux selector"));
+        assert_eq!(info("FdTemp").as_deref(), Some("when FdMuxSel = 165"));
+        assert_eq!(info("FdWord"), None);
+    }
+
+    #[test]
+    fn row_cap_truncates_large_trees() {
+        let mut text = String::new();
+        for id in 1..=2000u32 {
+            text.push_str(&format!("BO_ {id} M{id}: 8 X\n"));
+            for signal in 0..24 {
+                text.push_str(&format!(
+                    " SG_ S{signal} : {}|8@1+ (1,0) [0|255] \"\" X\n",
+                    signal % 8
+                ));
+            }
+            // Duplicate bit positions only produce overlap warnings.
+        }
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "big".into(), None, &text, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let (rows, truncated) = build_rows(
+            library.slots(),
+            "s",
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert!(truncated);
+        assert!(rows.len() <= MAX_ROWS);
+    }
+
+    #[test]
+    fn selecting_through_the_workspace_reaches_the_store_and_is_bounded() {
+        let mut workspace = SignalWorkspace::new();
+        let id = workspace.library.allocate_id();
+        let entry = import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap();
+        workspace.library.add(entry, ChannelScope::All).unwrap();
+        workspace.publish();
+        workspace.select(0, 0, 0);
+        let selected =
+            |w: &SignalWorkspace| w.hub.as_ref().unwrap().with_state(|s| s.selection().len());
+        assert_eq!(selected(&workspace), 1);
+        workspace.select(0, 0, 0); // duplicate is ignored
+        assert_eq!(selected(&workspace), 1);
+        // Removing the DBC drops its signals from the store.
+        workspace.apply(vec![Action::Remove(id)]);
+        assert_eq!(selected(&workspace), 0);
+        assert_eq!(tokens("  A  b "), ["a", "b"]);
+    }
+}

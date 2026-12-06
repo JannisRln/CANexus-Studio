@@ -1,0 +1,87 @@
+# DEV-031 increment — bounded PCAPNG offline reader and virtual replay
+
+Status: partial increment on `feat/DEV-031-pcapng-replay` (base 7c5940d). DEV-031 stays open; no
+STATUS/BACKLOG, Cargo, writer or requirement-status change. The module registration in
+`recording.rs` and three new modules under `recording/` are the only production changes.
+
+## Scope delivered
+
+- `recording/reader.rs`: streaming `PcapNgReader<R: Read>` (optional `Seek` for restore),
+  `ReaderLimits` (default 1 MiB block, 4096 interfaces), `CancelToken`, sparse `FileIndex`,
+  `FileSource`.
+- `recording/segments.rs`: `SegmentSet` (directory scan, completeness issues), `SetIndex`,
+  `SegmentReader` (one open file at a time, seek across segments).
+- `recording/replay.rs`: `FrameSource` trait and sans-IO `ReplayEngine`.
+- Tests: `tests/recording_reader.rs` (writer round trips, rollover, corruption, segment issues),
+  `tests/replay_engine.rs` (timing, speed, seek, cancellation, segment boundaries).
+
+## Reader behavior
+
+- Reads exactly what the DEV-013 writer emits: little-endian SHB, one IDB per source/channel
+  (`source-N/channel-M` name, `if_tsresol` 9, link type 227), EPB with SocketCAN payload (16 byte
+  Classic incl. RTR, 72 byte FD with BRS/ESI), direction in `epb_flags`, and the `canexus-v1`
+  packet comment, which restores sequence, original ticks, clock domain, rational resolution,
+  origin and quality. The decoded value is the existing `Observed<CanFrame>`; no parallel type.
+- Foreign/unknown input: either byte order, any `if_tsresol` (decimal or binary), unknown block
+  types skipped (`ReaderStats::skipped_blocks`), non-CAN link types and CAN error frames counted
+  (`unsupported_packets`), frames without a CANexus comment get a synthetic ns timestamp in clock
+  domain 0 and a reader ordinal as sequence. Foreign interface names map to source 0 / channel =
+  interface index.
+- Validation: SHB magic/byte order/version, length >= 12, multiple of four, `<= max_block_bytes`
+  (checked before any allocation; reads grow only with available data), trailing length equality,
+  option bounds, captured length within block, declared interface. Every error carries the block
+  start offset (`ReadError`).
+- Severity: framing errors are fatal (reader then yields `Ok(None)`). A malformed CAN payload in a
+  well-framed block is recoverable (`ReadError::is_fatal() == false`) and reading continues. A
+  file ending inside a block is `ReadErrorKind::Truncated` (incomplete recording); all preceding
+  frames were already delivered. A cut at a block boundary is indistinguishable from a shorter
+  file at format level; completeness comes from the segment marker.
+- Ethernet: the writer does not emit Ethernet; the reader skips other link types and does not
+  claim Ethernet support.
+
+## Segments
+
+`SegmentSet::open` reads names and sizes only. Issues: missing/invalid `recording.complete`
+marker, missing segment ranges, pending `.partial` segments, marker segment-count and byte-total
+mismatch, truncated segments (from the index), and frame-count mismatch via `verify_frames`.
+A recording is complete only without issues. `is_stale` compares segment list and file lengths
+with a `SetIndex`; `SegmentReader::new` rejects a stale index, and the caller rebuilds it.
+The marker is not authenticated; concurrent external mutation is unsupported (as in DEV-013).
+
+## Index and seek
+
+One pass, one entry every `stride` frames (timeline ns, offset, interface-table snapshot index),
+capped at `max_entries` by halving (decimation, stride doubles). Interface-table snapshots are
+capped (`max_tables`). Index memory is O(max_entries * files), independent of frame count. Seek
+picks the last entry strictly before the target and scans forward, so a frame exactly at the target
+is returned and seeking is exact for non-decreasing timelines (`FileIndex::ordered`); for unordered
+files seek is best effort. Building is cancellable and records truncation and invalid packets.
+
+## Replay engine
+
+- Time is an explicit monotonic `Duration` per call; there are no threads, sleeps or clocks.
+  Position = base position + (now - base wall) * speed, recomputed from the last play/pause/
+  speed/seek event, so it is drift-free and polling does not change it.
+- Speed 0.1x-100x (`Speed::Milli(100..=100_000)`), or `Speed::Unbounded`. Batches are bounded by
+  `max_batch`; overdue frames continue in later polls and `next_due_in` reports the wall delay.
+- Seek before the start clamps to the first frame; after the end the position stays at the target
+  (reported clamped to the end) and the engine finishes without frames. Play/pause is preserved.
+- Position is a timeline value, not a file offset, so it is stable at segment boundaries.
+- Cancellation through a cloneable `CancelToken` is terminal. A truncated tail ends playback and
+  is flagged (`truncated()`); other fatal errors fail the engine once; recoverable invalid
+  packets are skipped and counted; reads per poll are bounded.
+- Frames are emitted unchanged for virtual (analysis) replay. Nothing here transmits; physical
+  replay needs a separate, explicitly gated path.
+
+## Traceability (partial)
+
+REQ-LOG-001 (direct interoperable format read back), REQ-LOG-005 (rolled segments read),
+REQ-TRACE-046/047/048 and REQ-CAN-007/010 (offline index, seek, pause, speed; no physical replay).
+Statuses are unchanged.
+
+## Open follow-ups
+
+- Incremental pages/search UI integration, 10M/100M-event fixture timings and process-memory
+  profiling, background index job wrapper and persisted index/stale policy, reading `.partial`
+  segments on request, replay time correlation across clock domains, Ethernet reading once the
+  writer supports it, Windows CI confirmation.

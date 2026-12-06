@@ -1,4 +1,5 @@
-//! Allocation-free extraction of integer signals from validated CAN frames.
+//! Allocation-free extraction and insertion of integer and IEEE-754 float
+//! signals in validated CAN frames.
 //!
 //! DBC start bits use sawtooth numbering: bit zero is the least significant
 //! bit of byte zero. Intel starts at the least significant signal bit;
@@ -31,6 +32,26 @@ pub enum DbcRawValue {
     Unsigned(u64),
     /// A signed, sign-extended value.
     Signed(i64),
+}
+
+/// Storage type of a signal as declared by `SIG_VALTYPE_`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DbcValueType {
+    /// Plain integer, optionally signed (DBC default, `SIG_VALTYPE_` 0).
+    Integer,
+    /// IEEE-754 binary32 (`SIG_VALTYPE_` 1); the signal must be 32 bits wide.
+    Float32,
+    /// IEEE-754 binary64 (`SIG_VALTYPE_` 2); the signal must be 64 bits wide.
+    Float64,
+}
+
+/// Raw signal content before scaling: an exact integer or a float.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DbcSignalRaw {
+    /// Exact integer extraction.
+    Integer(DbcRawValue),
+    /// Float extracted from a float32 or float64 signal, widened to f64.
+    Float(f64),
 }
 
 /// Validated affine conversion from a raw integer to a physical value.
@@ -72,6 +93,32 @@ impl DbcPhysicalConversion {
         }
         Ok(DbcPhysicalValue { raw, physical })
     }
+
+    /// Applies `value * factor + offset` to a float raw value.
+    ///
+    /// The result can be non-finite for extreme factors; callers must check.
+    #[must_use]
+    pub fn convert_float(self, value: f64) -> f64 {
+        value.mul_add(self.factor, self.offset)
+    }
+
+    /// Inverts the conversion, returning the unrounded raw value.
+    ///
+    /// A zero factor cannot be inverted. The result must be finite.
+    pub fn to_raw_float(self, physical: f64) -> Result<f64, DbcEncodeError> {
+        if !physical.is_finite() {
+            return Err(DbcEncodeError::NonFiniteValue);
+        }
+        if self.factor == 0.0 {
+            return Err(DbcEncodeError::ZeroFactor);
+        }
+        let raw = (physical - self.offset) / self.factor;
+        if raw.is_finite() {
+            Ok(raw)
+        } else {
+            Err(DbcEncodeError::OutOfRange)
+        }
+    }
 }
 
 /// Exact raw signal integer and its scaled physical value.
@@ -88,6 +135,7 @@ pub struct DbcPhysicalValue {
 
 /// Invalid signal geometry or an incompatible observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DbcDecodeError {
     /// Integer signal length must be between one and 64 bits.
     InvalidLength,
@@ -106,6 +154,26 @@ pub enum DbcDecodeError {
     NonFiniteConversion,
     /// The raw value and finite scaling parameters overflowed to infinity.
     NonFiniteResult,
+    /// An integer extraction was requested for a float layout.
+    NotInteger,
+    /// A float extraction was requested for an integer layout.
+    NotFloat,
+}
+
+/// Failure to convert a physical value to raw bits or to write it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DbcEncodeError {
+    /// The physical value was NaN or infinite.
+    NonFiniteValue,
+    /// A zero factor makes the physical value non-invertible.
+    ZeroFactor,
+    /// The raw value does not fit the signal's width, sign or float range.
+    OutOfRange,
+    /// The destination payload is shorter than the signal requires.
+    PayloadTooShort,
+    /// The raw value kind does not match the layout's value type.
+    WrongValueType,
 }
 
 /// Validated integer signal geometry, independent of a particular DBC parser.
@@ -118,6 +186,7 @@ pub struct DbcSignalLayout {
     bit_length: u8,
     byte_order: DbcByteOrder,
     signedness: DbcSignedness,
+    value_type: DbcValueType,
     required_bytes: u8,
 }
 
@@ -151,8 +220,52 @@ impl DbcSignalLayout {
             bit_length,
             byte_order,
             signedness,
+            value_type: DbcValueType::Integer,
             required_bytes: (last_bit / 8 + 1) as u8,
         })
+    }
+
+    /// Reinterprets the same bits as a float or integer signal.
+    ///
+    /// `Float32` requires a 32-bit and `Float64` a 64-bit signal.
+    pub fn with_value_type(self, value_type: DbcValueType) -> Result<Self, DbcDecodeError> {
+        let valid = match value_type {
+            DbcValueType::Integer => true,
+            DbcValueType::Float32 => self.bit_length == 32,
+            DbcValueType::Float64 => self.bit_length == 64,
+        };
+        if !valid {
+            return Err(DbcDecodeError::InvalidLength);
+        }
+        Ok(Self { value_type, ..self })
+    }
+
+    /// Returns the declared storage type.
+    #[must_use]
+    pub const fn value_type(self) -> DbcValueType {
+        self.value_type
+    }
+
+    /// Returns the signal width in bits.
+    #[must_use]
+    pub const fn bit_length(self) -> u8 {
+        self.bit_length
+    }
+
+    /// Returns a bitmap of occupied payload bits; bit `n` of byte `b` is
+    /// index `b * 8 + n` (wire bit order, independent of byte order).
+    #[must_use]
+    pub fn occupied_bits(self) -> [u64; 8] {
+        let mut map = [0u64; 8];
+        for offset in 0..u16::from(self.bit_length) {
+            let position = self.first_bit + offset;
+            let bit = match self.byte_order {
+                DbcByteOrder::Intel => position,
+                DbcByteOrder::Motorola => position / 8 * 8 + (7 - position % 8),
+            };
+            map[usize::from(bit / 64)] |= 1 << (bit % 64);
+        }
+        map
     }
 
     /// Returns the minimum number of actual payload bytes needed.
@@ -164,8 +277,49 @@ impl DbcSignalLayout {
     /// Extracts an exact integer from an immutable Classic CAN or FD frame.
     ///
     /// This does not perform scaling, multiplex selection or message matching.
-    /// The caller must select the applicable signal definition first.
+    /// The caller must select the applicable signal definition first. Float
+    /// layouts return [`DbcDecodeError::NotInteger`]; use [`Self::decode_signal`].
     pub fn decode(self, frame: &CanFrame) -> Result<DbcRawValue, DbcDecodeError> {
+        if self.value_type != DbcValueType::Integer {
+            return Err(DbcDecodeError::NotInteger);
+        }
+        let raw = self.extract_bits(frame)?;
+        Ok(match self.signedness {
+            DbcSignedness::Unsigned => DbcRawValue::Unsigned(raw),
+            DbcSignedness::Signed => {
+                let shift = 64 - self.bit_length;
+                DbcRawValue::Signed(((raw << shift) as i64) >> shift)
+            }
+        })
+    }
+
+    /// Extracts an integer or IEEE-754 float according to the value type.
+    ///
+    /// A NaN or infinite float is reported as [`DbcDecodeError::NonFiniteResult`].
+    pub fn decode_signal(self, frame: &CanFrame) -> Result<DbcSignalRaw, DbcDecodeError> {
+        match self.value_type {
+            DbcValueType::Integer => self.decode(frame).map(DbcSignalRaw::Integer),
+            DbcValueType::Float32 => {
+                let bits = self.extract_bits(frame)?;
+                let value = f64::from(f32::from_bits(bits as u32));
+                if value.is_finite() {
+                    Ok(DbcSignalRaw::Float(value))
+                } else {
+                    Err(DbcDecodeError::NonFiniteResult)
+                }
+            }
+            DbcValueType::Float64 => {
+                let value = f64::from_bits(self.extract_bits(frame)?);
+                if value.is_finite() {
+                    Ok(DbcSignalRaw::Float(value))
+                } else {
+                    Err(DbcDecodeError::NonFiniteResult)
+                }
+            }
+        }
+    }
+
+    fn extract_bits(self, frame: &CanFrame) -> Result<u64, DbcDecodeError> {
         if frame.flags().remote {
             return Err(DbcDecodeError::RemoteFrame);
         }
@@ -192,14 +346,109 @@ impl DbcSignalLayout {
                 }
             }
         }
+        Ok(raw)
+    }
 
-        Ok(match self.signedness {
-            DbcSignedness::Unsigned => DbcRawValue::Unsigned(raw),
-            DbcSignedness::Signed => {
-                let shift = 64 - self.bit_length;
-                DbcRawValue::Signed(((raw << shift) as i64) >> shift)
+    /// Converts a physical value to validated raw content for this layout.
+    ///
+    /// Integers are rounded to nearest (ties away from zero) and must fit the
+    /// signal width and signedness; floats must be finite in the target type.
+    pub fn physical_to_raw(
+        self,
+        conversion: DbcPhysicalConversion,
+        physical: f64,
+    ) -> Result<DbcSignalRaw, DbcEncodeError> {
+        let raw = conversion.to_raw_float(physical)?;
+        match self.value_type {
+            DbcValueType::Float32 => {
+                let narrowed = raw as f32;
+                if narrowed.is_finite() {
+                    Ok(DbcSignalRaw::Float(f64::from(narrowed)))
+                } else {
+                    Err(DbcEncodeError::OutOfRange)
+                }
             }
-        })
+            DbcValueType::Float64 => Ok(DbcSignalRaw::Float(raw)),
+            DbcValueType::Integer => {
+                let rounded = raw.round();
+                let bits = i32::from(self.bit_length);
+                match self.signedness {
+                    DbcSignedness::Unsigned => {
+                        if rounded < 0.0 || rounded >= 2f64.powi(bits) {
+                            return Err(DbcEncodeError::OutOfRange);
+                        }
+                        Ok(DbcSignalRaw::Integer(DbcRawValue::Unsigned(rounded as u64)))
+                    }
+                    DbcSignedness::Signed => {
+                        let limit = 2f64.powi(bits - 1);
+                        if rounded < -limit || rounded >= limit {
+                            return Err(DbcEncodeError::OutOfRange);
+                        }
+                        Ok(DbcSignalRaw::Integer(DbcRawValue::Signed(rounded as i64)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes raw content into `payload`, replacing only this signal's bits.
+    ///
+    /// Integer values must be representable in the signal width and
+    /// signedness; the payload must hold at least `required_bytes()` bytes.
+    pub fn write(self, payload: &mut [u8], raw: DbcSignalRaw) -> Result<(), DbcEncodeError> {
+        if payload.len() < usize::from(self.required_bytes) {
+            return Err(DbcEncodeError::PayloadTooShort);
+        }
+        let bits = match (self.value_type, raw) {
+            (DbcValueType::Integer, DbcSignalRaw::Integer(value)) => {
+                let wide = match value {
+                    DbcRawValue::Unsigned(value) => i128::from(value),
+                    DbcRawValue::Signed(value) => i128::from(value),
+                };
+                let width = u32::from(self.bit_length);
+                let (low, high) = match self.signedness {
+                    DbcSignedness::Unsigned => (0i128, (1i128 << width) - 1),
+                    DbcSignedness::Signed => (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1),
+                };
+                if wide < low || wide > high {
+                    return Err(DbcEncodeError::OutOfRange);
+                }
+                let mask = if width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                (wide as u64) & mask
+            }
+            (DbcValueType::Float32, DbcSignalRaw::Float(value)) => {
+                let narrowed = value as f32;
+                if !narrowed.is_finite() {
+                    return Err(DbcEncodeError::OutOfRange);
+                }
+                u64::from(narrowed.to_bits())
+            }
+            (DbcValueType::Float64, DbcSignalRaw::Float(value)) => {
+                if !value.is_finite() {
+                    return Err(DbcEncodeError::OutOfRange);
+                }
+                value.to_bits()
+            }
+            _ => return Err(DbcEncodeError::WrongValueType),
+        };
+        for offset in 0..u16::from(self.bit_length) {
+            let position = self.first_bit + offset;
+            let (index, shift, bit) = match self.byte_order {
+                DbcByteOrder::Intel => (position / 8, position % 8, (bits >> offset) & 1),
+                DbcByteOrder::Motorola => (
+                    position / 8,
+                    7 - position % 8,
+                    (bits >> (u16::from(self.bit_length) - 1 - offset)) & 1,
+                ),
+            };
+            let byte = &mut payload[usize::from(index)];
+            *byte = (*byte & !(1 << shift)) | ((bit as u8) << shift);
+        }
+        Ok(())
     }
 }
 
