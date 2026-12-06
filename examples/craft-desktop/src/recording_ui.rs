@@ -3,7 +3,11 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
     ingest::BatchBudget,
@@ -493,12 +497,22 @@ impl RecordingUi {
     }
 }
 
+/// Total time the exit path may spend waiting for background workers.
+const SHUTDOWN_BUDGET: Duration = Duration::from_millis(500);
+
 impl Drop for RecordingUi {
-    /// Waits briefly for the replay worker so imported temp files are removed.
+    /// Waits at most [`SHUTDOWN_BUDGET`] in total for the open or import worker
+    /// and the replay worker, so that imported temporary files are removed
+    /// before the process exits. Dropping an open job cancels it.
     fn drop(&mut self) {
-        self.open_job = None;
+        let deadline = Instant::now() + SHUTDOWN_BUDGET;
+        if let Some(job) = self.open_job.take() {
+            job.cancel();
+            let _ = job.wait_finished(deadline.saturating_duration_since(Instant::now()));
+            drop(job);
+        }
         if let Some(session) = self.offline.take() {
-            session.shutdown(Duration::from_millis(500));
+            session.shutdown(deadline.saturating_duration_since(Instant::now()));
         }
     }
 }

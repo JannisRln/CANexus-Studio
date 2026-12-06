@@ -26,7 +26,14 @@
 //! import fails or is cancelled and when the recording is closed (the owning
 //! [`TempDir`] drops after the PCAPNG reader).
 
-use std::{collections::HashSet, fs::File, io::BufReader, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufReader},
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -57,6 +64,114 @@ const CANCEL_STRIDE: u64 = 256;
 const LISTED_DIAGNOSTICS: usize = 3;
 /// Prefix of the temporary directories.
 const TEMP_PREFIX: &str = "canexus-import-";
+/// Random characters `tempfile` appends to [`TEMP_PREFIX`] (its default).
+const RANDOM_SUFFIX_LEN: usize = 6;
+/// Name of the only file the importer writes into its directory.
+const OUTPUT_NAME: &str = "import.pcapng";
+/// Age after which a leftover import directory is considered abandoned.
+/// Active imports of other instances are always younger than this.
+pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Diagnostic for leftover-directory handling; release builds stay silent.
+fn debug_log(message: &str) {
+    if cfg!(debug_assertions) {
+        eprintln!("[import] {message}");
+    }
+}
+
+/// Refuses a relative temporary directory: the output must never land under
+/// the current working directory.
+fn require_absolute(parent: &Path, path: &Path) -> Result<(), OpenError> {
+    if parent.is_absolute() {
+        Ok(())
+    } else {
+        Err(OpenError::Failed(format!(
+            "Cannot import {}: the temporary directory {} is relative; set TMPDIR to an absolute path",
+            path.display(),
+            parent.display()
+        )))
+    }
+}
+
+/// Removes import directories left behind by a crashed or killed run.
+///
+/// Only entries named exactly `canexus-import-` plus six ASCII alphanumerics
+/// are considered, and only real directories (symbolic links are never
+/// followed) whose modification time is at least [`STALE_AFTER`] before `now`.
+/// Inside such a directory only `import.pcapng` may exist; any other entry
+/// keeps the whole directory. Returns the number of directories removed.
+/// Errors are ignored apart from a debug log. Blocking: run it on a background
+/// thread, never on the UI thread.
+pub fn sweep_stale_imports(parent: &Path, now: SystemTime) -> usize {
+    if !parent.is_absolute() {
+        debug_log("sweep skipped: temporary directory is relative");
+        return 0;
+    }
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) => {
+            debug_log(&format!("sweep skipped: {error}"));
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_import_dir_name) {
+            continue;
+        }
+        match sweep_one(&entry.path(), now) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => debug_log(&format!(
+                "sweep of {} failed: {error}",
+                entry.path().display()
+            )),
+        }
+    }
+    removed
+}
+
+/// `canexus-import-` followed by exactly [`RANDOM_SUFFIX_LEN`] ASCII alphanumerics.
+fn is_import_dir_name(name: &str) -> bool {
+    name.strip_prefix(TEMP_PREFIX).is_some_and(|suffix| {
+        suffix.len() == RANDOM_SUFFIX_LEN && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Removes one stale import directory; `Ok(false)` when it is kept.
+fn sweep_one(dir: &Path, now: SystemTime) -> io::Result<bool> {
+    // `symlink_metadata` does not follow links, so a symlink is never a directory here.
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    // A modification time in the future yields age zero and keeps the directory.
+    let age = now.duration_since(metadata.modified()?).unwrap_or_default();
+    if age < STALE_AFTER {
+        return Ok(false);
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path)?;
+        if entry.file_name() != OUTPUT_NAME || !kind.is_file() {
+            debug_log(&format!(
+                "kept {}: unexpected entry {}",
+                dir.display(),
+                path.display()
+            ));
+            return Ok(false);
+        }
+        files.push(path);
+    }
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    fs::remove_dir(dir)?;
+    Ok(true)
+}
 
 /// Interchange formats the desktop can import.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,6 +391,7 @@ pub(crate) fn open_import_in(
     progress: &Arc<Progress>,
     on_batch: &mut dyn FnMut(u64),
 ) -> Result<OpenedRecording, OpenError> {
+    require_absolute(parent, path)?;
     // Pass 1: interface table.
     let (mut reader, len) = LogReader::open(path, format, progress)?;
     progress.begin(Phase::Scanning, len);
@@ -326,6 +442,7 @@ pub(crate) fn open_import_in(
     // Pass 2: write the temporary PCAPNG. Any early return drops `temp`.
     let temp = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
+        .rand_bytes(RANDOM_SUFFIX_LEN)
         .tempdir_in(parent)
         .map_err(|error| {
             OpenError::Failed(format!(
@@ -333,7 +450,7 @@ pub(crate) fn open_import_in(
                 parent.display()
             ))
         })?;
-    let output = temp.path().join("import.pcapng");
+    let output = temp.path().join(OUTPUT_NAME);
     let write_error = |error: std::io::Error| {
         OpenError::Failed(format!(
             "Import of {} failed: write error: {error}",
@@ -640,6 +757,153 @@ mod tests {
         assert_eq!(session.status().emitted, COUNT);
         session.shutdown(Duration::from_secs(5));
         assert_eq!(entries(temp.path()), 0);
+    }
+
+    /// Creates `<parent>/<name>` holding `import.pcapng`, aged by `age`.
+    fn leftover(parent: &Path, name: &str, age: Duration) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(OUTPUT_NAME), b"pcapng bytes").unwrap();
+        open_dir(&dir)
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+        dir
+    }
+
+    /// Opens a directory handle so its modification time can be set.
+    #[cfg(not(windows))]
+    fn open_dir(dir: &Path) -> File {
+        File::open(dir).unwrap()
+    }
+
+    /// Opens a directory handle so its modification time can be set.
+    /// Windows needs `FILE_FLAG_BACKUP_SEMANTICS` and write-attribute access.
+    #[cfg(windows)]
+    fn open_dir(dir: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
+    }
+
+    const OLD: Duration = Duration::from_secs(25 * 60 * 60);
+    const LEFTOVER: &str = "canexus-import-a1B2c3";
+
+    #[test]
+    fn stale_leftover_is_swept_and_a_fresh_one_is_kept() {
+        let parent = tempfile::tempdir().unwrap();
+        let stale = leftover(parent.path(), LEFTOVER, OLD);
+        let fresh = leftover(
+            parent.path(),
+            "canexus-import-Zz9Zz9",
+            Duration::from_secs(60),
+        );
+        assert_eq!(sweep_stale_imports(parent.path(), SystemTime::now()), 1);
+        assert!(!stale.exists(), "stale directory removed");
+        assert!(fresh.join(OUTPUT_NAME).exists(), "fresh directory kept");
+        // Boundary: exactly STALE_AFTER old is removable.
+        let boundary = leftover(parent.path(), "canexus-import-000000", STALE_AFTER);
+        assert_eq!(sweep_stale_imports(parent.path(), SystemTime::now()), 1);
+        assert!(!boundary.exists());
+    }
+
+    #[test]
+    fn a_stale_directory_with_an_unexpected_entry_is_kept() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = leftover(parent.path(), LEFTOVER, OLD);
+        fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        let nested = leftover(parent.path(), "canexus-import-nested", OLD);
+        fs::create_dir(nested.join("sub")).unwrap();
+        assert_eq!(sweep_stale_imports(parent.path(), SystemTime::now()), 0);
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join(OUTPUT_NAME).exists(), "nothing removed partially");
+        assert!(nested.join("sub").is_dir());
+    }
+
+    #[test]
+    fn names_and_entry_kinds_outside_the_pattern_are_ignored() {
+        let parent = tempfile::tempdir().unwrap();
+        let others = [
+            "other-a1B2c3",
+            "canexus-import-a1B2c",
+            "canexus-import-a1B2c3d",
+            "canexus-import-a1B2c-",
+        ];
+        let kept: Vec<PathBuf> = others
+            .iter()
+            .map(|name| leftover(parent.path(), name, OLD))
+            .collect();
+        // A regular file with a matching name is not a directory.
+        let file = parent.path().join("canexus-import-fileXX");
+        fs::write(&file, b"x").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::now() - OLD)
+            .unwrap();
+        assert_eq!(sweep_stale_imports(parent.path(), SystemTime::now()), 0);
+        assert!(kept.iter().all(|dir| dir.join(OUTPUT_NAME).exists()));
+        assert!(file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_are_never_followed_or_removed() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = leftover(outside.path(), "target-dir", OLD);
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("canexus-import-linked1");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(sweep_stale_imports(parent.path(), SystemTime::now()), 0);
+        assert!(target.join(OUTPUT_NAME).exists(), "link target untouched");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn relative_temp_directories_are_refused_without_writing_anything() {
+        let relative = Path::new("canexus-relative-temp-under-test");
+        let parent = tempfile::tempdir().unwrap();
+        assert_eq!(sweep_stale_imports(relative, SystemTime::now()), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = write_log(dir.path(), ImportFormat::Asc, 10);
+        let Err(OpenError::Failed(message)) = open_import_in(
+            &log,
+            ImportFormat::Asc,
+            "log.asc",
+            relative,
+            &CancelToken::new(),
+            &Arc::new(Progress::default()),
+            &mut |_| {},
+        ) else {
+            panic!("relative temporary directory must be refused");
+        };
+        assert!(message.contains("relative"), "{message}");
+        assert!(
+            !relative.exists(),
+            "nothing created under the working directory"
+        );
+        assert_eq!(entries(parent.path()), 0);
+    }
+
+    #[test]
+    fn waiting_for_a_cancelled_job_returns_after_its_output_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = write_log(dir.path(), ImportFormat::Blf, 20_000);
+        let temp = tempfile::tempdir().unwrap();
+        let job = OpenJob::start_in(log, temp.path().to_path_buf()).unwrap();
+        job.cancel();
+        assert!(job.wait_finished(Duration::from_secs(10)));
+        // No polling: the worker has already removed its directory.
+        assert_eq!(entries(temp.path()), 0);
+        assert!(job.wait_finished(Duration::ZERO), "finished stays finished");
     }
 
     #[test]

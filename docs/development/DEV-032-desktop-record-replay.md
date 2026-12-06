@@ -62,9 +62,15 @@ directories (`import.rs`).
   "MDF4 offset N: ..."). Skipped records appear as warnings, e.g. "ASC: 12 lines skipped (line 5: ...; ... more not
   listed)", also for BLF objects and MF4 groups/records. A file without CAN frames is an error.
 - **Temp lifetime.** The `TempDir` is owned by the replay source and dropped after its file is closed, so Close, opening
-  another recording, cancel, failure and app exit (`RecordingUi` drop waits up to 500 ms for the replay worker) remove it.
-  A hard kill or crash can leave a `canexus-import-*` directory in the OS temp directory. Nothing is ever written next to
-  the source file or into a project.
+  another recording, cancel, failure and app exit remove it. App exit cancels a running import and waits up to 500 ms in
+  total for the open/import worker and the replay worker (`RecordingUi` drop). Nothing is ever written next to the source
+  file or into a project.
+- **Crash leftovers.** A hard kill can leave a `canexus-import-` plus six alphanumerics directory. At startup a background
+  thread (`import::sweep_stale_imports`) removes such directories only when they are real directories (symlinks are not
+  followed), older than 24 h, and contain nothing but `import.pcapng`. Anything else keeps the directory and is logged in
+  debug builds.
+- **Relative temp directory.** If the OS temp directory is not absolute (for example a relative `TMPDIR`), the import is
+  refused with an error asking for an absolute `TMPDIR`; nothing is written under the working directory.
 - **Limits.** MF4 follows the core reader (ASAM MDF 4.1 bus logging, no compression). No GUI run was performed.
 
 ## Traceability

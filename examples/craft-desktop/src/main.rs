@@ -14,6 +14,7 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod send_engine;
+mod send_list_file;
 mod send_model;
 mod send_panel;
 mod sequence_host;
@@ -2266,6 +2267,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     configure_renderer(&mut options);
+    // Leftovers of crashed imports are swept off the UI thread; failures are ignored.
+    let _ = std::thread::Builder::new()
+        .name("import-sweep".into())
+        .spawn(|| {
+            import::sweep_stale_imports(&std::env::temp_dir(), std::time::SystemTime::now());
+        });
     eframe::run_native(
         "CANexus Studio",
         options,
