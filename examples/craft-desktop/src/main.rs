@@ -19,6 +19,7 @@ mod signal_store;
 mod signals;
 mod trace_controls;
 mod trace_projection;
+mod trace_unseen;
 mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
@@ -130,6 +131,10 @@ struct Trace {
     matching_rows: usize,
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
+    /// Unseen-event reference of this view; see `trace_unseen`.
+    unseen: trace_unseen::UnseenTracker,
+    /// Label of the last report, drawn while the view is not following live.
+    unseen_label: Option<String>,
 }
 
 impl Default for Trace {
@@ -145,6 +150,8 @@ impl Default for Trace {
             filters_open: true,
             matching_rows: 0,
             columns_open: false,
+            unseen: trace_unseen::UnseenTracker::default(),
+            unseen_label: None,
         }
     }
 }
@@ -158,6 +165,32 @@ impl Trace {
         controls.follow = true;
         self.jump_to_live_pending = true;
         self.page_anchor = SequenceAnchor::Latest;
+    }
+
+    /// Whether this view is away from the live end: frozen, paged back, or
+    /// (chronological only) Follow off. Fixed rows update in place, so Follow
+    /// does not apply there.
+    fn is_paused(&self, frozen: bool) -> bool {
+        frozen
+            || self.page_anchor != SequenceAnchor::Latest
+            || (self.mode == TraceMode::Chronological && !self.controls.get(self.mode).follow)
+    }
+
+    /// Updates the unseen-event label from the live snapshot in O(1).
+    fn refresh_unseen(&mut self, frozen: bool, live: &Snapshot) {
+        let paused = self.is_paused(frozen);
+        self.unseen.observe(paused, live);
+        let filters = self.controls.get(self.mode).any_filter_active();
+        self.unseen_label = self
+            .unseen
+            .report(live, filters)
+            .map(|report| report.label());
+    }
+
+    /// Forgets the unseen-event reference, e.g. on Jump to Live or a new session.
+    fn reset_unseen(&mut self) {
+        self.unseen = Default::default();
+        self.unseen_label = None;
     }
 
     fn reset_columns(&mut self) {
@@ -507,6 +540,9 @@ impl Panels<'_> {
                 ui.label("One row per message · counts within current page");
             }
             ui.label(format!("Matching rows: {}", trace.matching_rows));
+            if let Some(text) = &trace.unseen_label {
+                ui.label(text);
+            }
             let mode = trace.mode;
             let controls = trace.controls.get_mut(mode);
             if !trace.filters_open {
@@ -1734,6 +1770,7 @@ impl App {
             | Panel::Trigger => return,
         };
         trace.jump_to_live();
+        trace.reset_unseen();
         self.frozen = None;
     }
 
@@ -1754,6 +1791,9 @@ impl App {
             recording_ui::ViewChange::Seeked => {
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+                // The replay window changed; an old reference would miscount.
+                self.trace.reset_unseen();
+                self.comparison_trace.reset_unseen();
             }
         }
     }
@@ -1763,6 +1803,8 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.jump_to_live_pending = false;
         self.comparison_trace.jump_to_live_pending = false;
+        self.trace.reset_unseen();
+        self.comparison_trace.reset_unseen();
         self.trace.page_anchor = SequenceAnchor::Latest;
         self.comparison_trace.page_anchor = SequenceAnchor::Latest;
         self.inspector_source = Panel::Trace;
@@ -1953,6 +1995,10 @@ impl eframe::App for App {
         }
         let mut trigger_jump = None;
         let mut jump_to_live = None;
+        let frozen = self.frozen.is_some();
+        for trace in [&mut self.trace, &mut self.comparison_trace] {
+            trace.refresh_unseen(frozen, &snapshot);
+        }
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
         let comparison_snapshot = shown.comparison_view();
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
@@ -2820,6 +2866,136 @@ mod tests {
         assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
         assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
         assert_eq!(app.trace.selected, Some(snapshot.rows[0]));
+    }
+
+    #[test]
+    fn replay_seek_and_source_switch_reset_the_unseen_reference() {
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        for change in [
+            recording_ui::ViewChange::Seeked,
+            recording_ui::ViewChange::SourceSwitched,
+        ] {
+            let mut app = App::new(false, None);
+            app.trace.controls.get_mut(app.trace.mode).follow = false;
+            app.trace.refresh_unseen(false, &at(10));
+            app.trace.refresh_unseen(false, &at(12));
+            assert!(app.trace.unseen_label.is_some());
+            app.apply_view_change(change);
+            assert!(app.trace.unseen_label.is_none());
+            // The reference restarts at the next observation, not at 10.
+            app.trace.refresh_unseen(false, &at(20));
+            assert_eq!(app.trace.unseen_label.as_deref(), Some("0 new since pause"));
+        }
+    }
+
+    #[test]
+    fn unfreezing_while_paged_back_keeps_the_view_paused() {
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        let mut trace = Trace {
+            page_anchor: SequenceAnchor::Before(5),
+            ..Trace::default()
+        };
+        trace.refresh_unseen(true, &at(10));
+        trace.refresh_unseen(false, &at(13));
+        assert_eq!(trace.unseen_label.as_deref(), Some("3 new since pause"));
+    }
+
+    /// Fixed rows update in place, and the Follow checkbox is disabled in
+    /// Fixed mode by design, so Follow off alone does not pause a Fixed view.
+    #[test]
+    fn fixed_mode_ignores_follow_but_not_freeze_or_paging() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.controls.get_mut(TraceMode::Fixed).follow = false;
+        assert!(!trace.is_paused(false));
+        assert!(trace.is_paused(true));
+        trace.page_anchor = SequenceAnchor::Before(1);
+        assert!(trace.is_paused(false));
+    }
+
+    #[test]
+    fn any_filter_column_marks_the_unseen_count_as_an_upper_bound() {
+        let live = Snapshot {
+            accepted: 5,
+            newest: Some(4),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        for column in [
+            Column::Sequence,
+            Column::Time,
+            Column::Channel,
+            Column::Id,
+            Column::Data,
+            Column::Count,
+            Column::Cycle,
+            Column::Format,
+        ] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                let mut trace = Trace {
+                    mode,
+                    page_anchor: SequenceAnchor::Before(1),
+                    ..Trace::default()
+                };
+                let controls = trace.controls.get_mut(mode);
+                match controls.column_filter_text_mut(column) {
+                    Some(text) => *text = "1".into(),
+                    None => controls.format = Some(CanFormat::Fd),
+                }
+                trace.refresh_unseen(false, &Snapshot::default());
+                trace.refresh_unseen(false, &live);
+                let label = trace.unseen_label.expect("paused view");
+                assert!(label.starts_with("Up to"), "{column:?} {mode:?}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn unseen_count_is_per_view_and_resets_on_jump_to_live() {
+        let mut app = App::new(false, None);
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        app.trace.refresh_unseen(false, &at(10));
+        app.comparison_trace.refresh_unseen(false, &at(10));
+        assert!(app.trace.unseen_label.is_none());
+        app.trace.controls.get_mut(app.trace.mode).follow = false;
+        app.trace.refresh_unseen(false, &at(10));
+        app.trace.refresh_unseen(false, &at(14));
+        app.comparison_trace.refresh_unseen(false, &at(14));
+        assert_eq!(app.trace.unseen_label.as_deref(), Some("4 new since pause"));
+        assert!(app.comparison_trace.unseen_label.is_none());
+        // A freeze pauses every view, including one that follows.
+        app.comparison_trace.refresh_unseen(true, &at(14));
+        app.comparison_trace.refresh_unseen(true, &at(16));
+        assert_eq!(
+            app.comparison_trace.unseen_label.as_deref(),
+            Some("2 new since pause")
+        );
+        app.jump_to_live(Panel::Trace);
+        assert!(app.trace.unseen_label.is_none());
+        app.trace.refresh_unseen(false, &at(20));
+        assert!(app.trace.unseen_label.is_none());
+        // Paging back also pauses the view.
+        app.trace.page_anchor = SequenceAnchor::Before(5);
+        app.trace.refresh_unseen(false, &at(20));
+        app.trace.refresh_unseen(false, &at(21));
+        assert_eq!(app.trace.unseen_label.as_deref(), Some("1 new since pause"));
     }
 
     #[test]
