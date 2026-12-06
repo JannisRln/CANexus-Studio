@@ -94,12 +94,17 @@ struct AliasFile {
 }
 
 /// Physical = raw * scale + offset. No quantization or write authorization.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Conversion {
-    #[default]
-    Identity,
+    Identity {},
     Linear { scale: f64, offset: f64 },
+}
+
+impl Default for Conversion {
+    fn default() -> Self {
+        Self::Identity {}
+    }
 }
 
 /// Optional semantic facts; structural properties and access rights are absent.
@@ -270,7 +275,7 @@ impl Metadata {
             && self.max.is_none_or(f64::is_finite)
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
             && match self.conversion {
-                Conversion::Identity => true,
+                Conversion::Identity {} => true,
                 Conversion::Linear { scale, offset } => scale.is_finite() && scale != 0.0 && offset.is_finite(),
             }
     }
@@ -284,7 +289,7 @@ impl Metadata {
             return Err(ConversionError::NonFinite);
         }
         let value = match self.conversion {
-            Conversion::Identity => raw,
+            Conversion::Identity {} => raw,
             Conversion::Linear { scale, offset } => raw * scale + offset,
         };
         if !value.is_finite() {
@@ -306,7 +311,7 @@ impl Metadata {
             return Err(ConversionError::OutsidePhysicalLimits);
         }
         let value = match self.conversion {
-            Conversion::Identity => physical,
+            Conversion::Identity {} => physical,
             Conversion::Linear { scale, offset } => (physical - offset) / scale,
         };
         if !value.is_finite() {
