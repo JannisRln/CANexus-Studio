@@ -35,8 +35,8 @@ element offsets use explicit counts/bounds and row/column ordering or the
 C/C++ defaults; indices are zero-based ordinals, not language indices.
 No host ABI is consulted. Dynamic locations, bitfield access, non-packed
 strides, missing/contradictory bounds and unsupported types are not guessed.
-A single DW_OP_addr in ET_EXEC is a static candidate only; other file types
-require relocation. These are not validated XCP mappings or permissions.
+A single DW_OP_addr in ET_EXEC is a static candidate only; ET_REL is
+rejected before DWARF parsing, and ET_DYN candidates require relocation. These are not validated XCP mappings or permissions.
 
 The initial supported profile does not apply ELF relocations, interpret
 general DWARF expressions, load compressed, split/supplementary DWARF or
@@ -45,7 +45,11 @@ abstract-origin/specification references. Raw enum constants and bit offsets
 are retained; signedness of fixed-width constants and bitfield normalization
 require target encoding interpretation before value access. No hardware I/O,
 write operation, type fingerprint or full qualified-name resolver yet.
-Resource limits bound retained entries and section/name input; this is not
+Both referenced string pools are validated once in linear time before gimli
+resolves any strings (including CU attributes). Every NUL-terminated run must
+fit the configured name cap, including unused compiler strings; malformed pools
+and overlong runs fail closed. Resource limits bound retained entries and
+section/name input; this is not
 a measured performance or fuzz-hardening claim. The parser library may
 allocate its own intermediate data.
 
@@ -58,7 +62,7 @@ allocate its own intermediate data.
 | REQ-XCP-ELF-004/007/009 | Checked member/packed array offsets; unsupported locations distinguished | Padding, bounds, bitfield rejection, dynamic/relocatable locations, no I/O. |
 | ADR-007 acceptance 4/5/10/17 | Partial layout and bounded parsing foundations | Malformed input, entry/depth/name budgets; GUI responsiveness and full bitfield support remain open. |
 
-`tests/xcp_dwarf.rs` contains four portable tests with a matrix of independent
+`tests/xcp_dwarf.rs` contains five portable tests with a matrix of independent
 wire fixtures and one Linux-only test compiling a small C executable using
 `cc` (the workspace CI Linux runner provides it). All existing XCP tests
 remain. No status is promoted; local Rust tooling is unavailable. Shared
