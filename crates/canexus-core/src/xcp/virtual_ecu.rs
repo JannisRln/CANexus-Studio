@@ -1,11 +1,12 @@
-//! Deterministic, read-only virtual XCP ECU and exclusive in-process link.
+//! Deterministic virtual XCP ECU and exclusive in-process link.
 //!
 //! The simulator exposes explicitly mapped fixture bytes, never host memory.
-//! It does not implement a physical transport, DAQ, seed/key or write commands.
+//! Writable fixture regions are opt-in, owned copies. No physical transport,
+//! DAQ, seed/key, programming or block-mode commands are implemented.
 
 use super::{
     AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State,
-    MAX_IDENTITY_BYTES,
+    WriteAccess, MAX_IDENTITY_BYTES, MAX_WRITE_BYTES,
 };
 use std::time::Duration;
 
@@ -58,6 +59,11 @@ pub enum ConfigError {
     UnsortedOrOverlappingRegion { index: usize },
     InvalidIdentityKind(u8),
     InvalidIdentityLength,
+    InvalidWritableRegion { index: usize },
+    DuplicateWritableRegion { index: usize },
+    WritableMemoryLimit,
+    AllocationFailed,
+    WritesAlreadyConfigured,
 }
 
 /// Bounded logical XCP response with no transport headers or padding.
@@ -100,6 +106,8 @@ pub struct VirtualEcu<'a> {
     connected: bool,
     identity: Option<(u8, &'a [u8])>,
     identity_offset: Option<usize>,
+    writable: Vec<Option<Vec<u8>>>,
+    write_mta: Option<(u8, u32)>,
 }
 
 impl<'a> VirtualEcu<'a> {
@@ -137,6 +145,8 @@ impl<'a> VirtualEcu<'a> {
             connected: false,
             identity: None,
             identity_offset: None,
+            writable: Vec::new(),
+            write_mta: None,
         })
     }
 
@@ -157,6 +167,48 @@ impl<'a> VirtualEcu<'a> {
         Ok(self)
     }
 
+    /// Enables writes only for explicitly selected regions, with an explicit
+    /// total byte budget. Writable bytes are independent owned fixture copies;
+    /// the original input slices are never modified. No implicit permissions
+    /// arise from read access or a successful identity comparison.
+    pub fn with_writable_regions(
+        mut self,
+        indices: &[usize],
+        max_bytes: usize,
+    ) -> Result<Self, ConfigError> {
+        if !self.writable.is_empty() {
+            return Err(ConfigError::WritesAlreadyConfigured);
+        }
+        if indices.is_empty() {
+            return Ok(self);
+        }
+        let mut selected = [false; MAX_REGIONS];
+        let mut remaining = max_bytes;
+        for &index in indices {
+            let region = self.regions.get(index).ok_or(ConfigError::InvalidWritableRegion { index })?;
+            if selected[index] {
+                return Err(ConfigError::DuplicateWritableRegion { index });
+            }
+            selected[index] = true;
+            remaining = remaining.checked_sub(region.data.len()).ok_or(ConfigError::WritableMemoryLimit)?;
+        }
+        let mut buffers = Vec::new();
+        buffers.try_reserve_exact(self.regions.len()).map_err(|_| ConfigError::AllocationFailed)?;
+        for (index, region) in self.regions.iter().enumerate() {
+            if selected[index] {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(region.data.len()).map_err(|_| ConfigError::AllocationFailed)?;
+                bytes.extend_from_slice(region.data);
+                buffers.push(Some(bytes));
+            } else {
+                buffers.push(None);
+            }
+        }
+        self.writable = buffers;
+        self.reset();
+        Ok(self)
+    }
+
     /// Returns whether a normal CONNECT was accepted.
     #[must_use]
     pub const fn is_connected(&self) -> bool {
@@ -167,23 +219,29 @@ impl<'a> VirtualEcu<'a> {
     pub fn reset(&mut self) {
         self.connected = false;
         self.identity_offset = None;
+        self.write_mta = None;
     }
 
     /// Processes one exact-length logical CTO.
     ///
     /// An empty packet or a non-CONNECT command while disconnected receives
-    /// no response. Connected unsupported commands are rejected, including
-    /// all write operations. Reserved request bytes are ignored.
+    /// no response. Connected unsupported commands are rejected. SET_MTA and
+    /// DOWNLOAD are available only in the opt-in write profile. Reserved
+    /// request bytes are ignored; an intervening command clears write MTA.
     pub fn process(&mut self, request: &[u8]) -> Option<Packet> {
         let &pid = request.first()?;
         if !self.connected && pid != 0xff {
             return None;
+        }
+        if pid != 0xf0 {
+            self.write_mta = None;
         }
         if pid != 0xf5 || request.len() != 2 {
             self.identity_offset = None;
         }
         if request.len() > usize::from(self.config.max_cto) {
             self.identity_offset = None;
+            self.write_mta = None;
             return Some(Packet::negative(ERR_CMD_SYNTAX));
         }
         let packet = match pid {
@@ -214,6 +272,9 @@ impl<'a> VirtualEcu<'a> {
             0xf4 if request.len() == 8 => self.short_upload(request),
             0xfa if request.len() == 2 => self.get_id(request[1]),
             0xf5 if request.len() == 2 => self.upload_identity(request[1]),
+            0xf6 if !self.writable.is_empty() && request.len() == 8 => self.set_write_mta(request),
+            0xf6 if !self.writable.is_empty() => Packet::negative(ERR_CMD_SYNTAX),
+            0xf0 if !self.writable.is_empty() => self.download(request),
             0xff | 0xfe | 0xfd | 0xf4 | 0xfa | 0xf5 => Packet::negative(ERR_CMD_SYNTAX),
             _ => Packet::negative(ERR_CMD_UNKNOWN),
         };
@@ -324,22 +385,80 @@ impl<'a> VirtualEcu<'a> {
         }
     }
 
-    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
+    fn region_span(&self, extension: u8, address: u32, count: usize) -> Option<(usize, usize)> {
         let index = self
             .regions
-            .partition_point(|region| (region.extension, region.base) <= (extension, address));
-        let region = self.regions.get(index.checked_sub(1)?)?;
+            .partition_point(|region| (region.extension, region.base) <= (extension, address))
+            .checked_sub(1)?;
+        let region = self.regions.get(index)?;
         if region.extension != extension {
             return None;
         }
         let offset = usize::try_from(address.checked_sub(region.base)?)
             .ok()?
             .checked_mul(self.config.granularity.bytes())?;
-        let data = region.data.get(offset..offset.checked_add(count)?)?;
+        region.data.get(offset..offset.checked_add(count)?)?;
+        Some((index, offset))
+    }
+
+    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
+        let (index, offset) = self.region_span(extension, address, count)?;
+        let region = &self.regions[index];
         if region.access == ReadAccess::Denied {
             return Some(Err(ERR_ACCESS_DENIED));
         }
-        Some(Ok(data))
+        let data = self.writable.get(index).and_then(Option::as_deref).unwrap_or(region.data);
+        Some(Ok(&data[offset..offset + count]))
+    }
+
+    fn set_write_mta(&mut self, request: &[u8]) -> Packet {
+        if self.config.calibration_locked {
+            return Packet::negative(ERR_ACCESS_LOCKED);
+        }
+        let extension = request[3];
+        let bytes = [request[4], request[5], request[6], request[7]];
+        let address = match self.config.byte_order {
+            ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+            ByteOrder::BigEndian => u32::from_be_bytes(bytes),
+        };
+        let Some((index, _)) = self.region_span(extension, address, self.config.granularity.bytes()) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        if self.writable[index].is_none() {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        }
+        self.write_mta = Some((extension, address));
+        Packet::new(&[0xff])
+    }
+
+    fn download(&mut self, request: &[u8]) -> Packet {
+        let mta = self.write_mta.take();
+        let width = self.config.granularity.bytes();
+        let header = width.max(2);
+        if request.len() < header {
+            return Packet::negative(ERR_CMD_SYNTAX);
+        }
+        let count = usize::from(request[1]) * width;
+        if count == 0 || count > MAX_WRITE_BYTES || count + header > usize::from(self.config.max_cto) {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        if request.len() != header + count {
+            return Packet::negative(ERR_CMD_SYNTAX);
+        }
+        if self.config.calibration_locked {
+            return Packet::negative(ERR_ACCESS_LOCKED);
+        }
+        let Some((extension, address)) = mta else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        let Some((index, offset)) = self.region_span(extension, address, count) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        let Some(data) = self.writable[index].as_mut() else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        data[offset..offset + count].copy_from_slice(&request[header..]);
+        Packet::new(&[0xff])
     }
 }
 
@@ -472,6 +591,36 @@ impl<'a> VirtualLink<'a> {
             .short_upload(address, extension, elements)
             .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
+    }
+
+    /// Stages a write with a SET_MTA exchange; no fixture bytes change yet.
+    pub fn prepare_write(
+        &mut self,
+        address: u32,
+        extension: u8,
+        data: &[u8],
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.prepare_write(address, extension, data, access).map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Exchanges the one authorized DOWNLOAD, with independent delivery.
+    pub fn download_prepared(
+        &mut self,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.download_prepared(access).map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Discards an acknowledged plan; no bytes are transmitted.
+    pub fn discard_prepared_write(&mut self) -> Result<(), LinkError> {
+        self.client.discard_prepared_write().map_err(LinkError::Protocol)
     }
 
     /// Exchanges DISCONNECT.
