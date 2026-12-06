@@ -1,4 +1,5 @@
 mod capture;
+mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
