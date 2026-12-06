@@ -1,13 +1,15 @@
-//! Explicit, diagnostic-only libusb access on Linux.
+//! Explicit experimental libusb bench access on Linux.
 //!
-//! No reset, configuration change, kernel-driver detach, firmware upload,
-//! bus activation, or CAN transmission. A claimed interface is always released.
+//! No USB reset, configuration change, kernel-driver detach or CAN TX.
+//! A claimed interface is always released. Firmware and activation require
+//! a separate opt-in entry point.
 
 use std::{ffi::c_void, path::Path, ptr};
 
 use libloading::Library;
 
 use super::{
+    bench::{self, Config, Firmware, Outcome, Transport, TransportError},
     protocol::{boot_info_request, boot_info_response, WireError, BOOT_INFO_SIZE},
     Model, UsbDevice, VECTOR_VID,
 };
@@ -61,6 +63,7 @@ pub enum ProbeError {
     InterfaceBusy,
     ShortTransfer,
     Wire(WireError),
+    Bench(bench::Fault),
 }
 
 struct Api {
@@ -174,6 +177,57 @@ fn check(status: i32) -> Result<(), ProbeError> {
 /// exact device is on an isolated bench and accept the experimental protocol.
 /// The query has not been validated on physical hardware by CANexus.
 pub unsafe fn probe_boot_info(library: &Path, selected: &UsbDevice) -> Result<Vec<u8>, ProbeError> {
+    // SAFETY: the operator accepts the experimental query and trusted library.
+    unsafe {
+        with_port(library, selected, |port| {
+            let request = boot_info_request();
+            let mut response = [0; BOOT_INFO_SIZE];
+            let count = port.exchange(&request, &mut response).map_err(map_transport)?;
+            boot_info_response(&response[..count]).map_err(ProbeError::Wire)?;
+            Ok(response[..count].to_vec())
+        })
+    }
+}
+
+/// Runs experimental firmware loading and Classic CAN RX on the current thread.
+/// Call only from an isolated bench service, with a running CaptureSession.
+/// The returned outcome includes attempted deactivation; a USB release failure
+/// is returned separately from successful protocol execution.
+///
+/// # Safety
+/// The caller must verify the exact hardware, firmware provenance and matching
+/// images, trust libusb, isolate the CAN bus, and accept unverified device
+/// behavior. A silent-mode command is not proof of electrical silence.
+/// No persistent firmware update or physical CAN TX is offered.
+pub unsafe fn run_bench(
+    library: &Path,
+    selected: &UsbDevice,
+    firmware: &Firmware<'_>,
+    config: Config,
+    input: &canexus_core::session::CaptureInput,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome, ProbeError> {
+    bench::validate(selected, firmware, config).map_err(ProbeError::Bench)?;
+    // SAFETY: caller attests the exact images and isolated hardware environment.
+    unsafe {
+        with_port(library, selected, |port| {
+            Ok(bench::run(port, selected, firmware, config, input, cancel))
+        })
+    }
+}
+
+fn map_transport(error: TransportError) -> ProbeError {
+    match error {
+        TransportError::Usb(status) => ProbeError::Usb(status),
+        TransportError::ShortTransfer => ProbeError::ShortTransfer,
+    }
+}
+
+unsafe fn with_port<T>(
+    library: &Path,
+    selected: &UsbDevice,
+    operation: impl FnOnce(&mut Port<'_>) -> Result<T, ProbeError>,
+) -> Result<T, ProbeError> {
     if selected.model != Model::Vn1640A || selected.pid != 0x1073 {
         return Err(ProbeError::UnsupportedModel(selected.model));
     }
@@ -258,44 +312,76 @@ pub unsafe fn probe_boot_info(library: &Path, selected: &UsbDevice) -> Result<Ve
         check(unsafe { (api.claim)(handle, 0) })?;
         port.claimed = true;
 
-        let mut request = boot_info_request();
-        let mut transferred = 0;
-        // SAFETY: the buffer lives for this synchronous, finite transfer.
-        check(unsafe {
-            (api.bulk)(
-                handle,
-                CMD_OUT,
-                request.as_mut_ptr(),
-                request.len() as i32,
-                &mut transferred,
-                TIMEOUT_MS,
-            )
-        })?;
-        if transferred != request.len() as i32 {
-            return Err(ProbeError::ShortTransfer);
-        }
-        let mut response = [0; BOOT_INFO_SIZE];
-        transferred = 0;
-        // SAFETY: the response buffer is valid for the advertised capacity.
-        check(unsafe {
-            (api.bulk)(
-                handle,
-                CMD_IN,
-                response.as_mut_ptr(),
-                response.len() as i32,
-                &mut transferred,
-                TIMEOUT_MS,
-            )
-        })?;
-        let response = response
-            .get(..usize::try_from(transferred).map_err(|_| ProbeError::ShortTransfer)?)
-            .ok_or(ProbeError::ShortTransfer)?;
-        boot_info_response(response).map_err(ProbeError::Wire)?;
+        let result = operation(&mut port);
         // SAFETY: release exactly once, then Port closes the live handle.
         let status = unsafe { (api.release)(handle, 0) };
         port.claimed = false;
-        check(status)?;
-        return Ok(response.to_vec());
+        match result {
+            Ok(value) => {
+                check(status)?;
+                return Ok(value);
+            }
+            Err(error) => return Err(error),
+        }
     }
     Err(ProbeError::MissingDevice)
+}
+
+impl Port<'_> {
+    fn transfer(
+        &mut self,
+        endpoint: u8,
+        buffer: &mut [u8],
+        timeout: u32,
+        allow_partial_timeout: bool,
+    ) -> Result<usize, TransportError> {
+        let length = i32::try_from(buffer.len()).map_err(|_| TransportError::ShortTransfer)?;
+        let mut transferred = 0;
+        // SAFETY: the uniquely owned handle and buffer remain valid throughout
+        // the synchronous call. The length was checked against the C ABI.
+        let status = unsafe {
+            (self.api.bulk)(
+                self.handle,
+                endpoint,
+                buffer.as_mut_ptr(),
+                length,
+                &mut transferred,
+                timeout,
+            )
+        };
+        if status != 0 && !(allow_partial_timeout && status == -7) {
+            return Err(TransportError::Usb(status));
+        }
+        let count = usize::try_from(transferred).map_err(|_| TransportError::ShortTransfer)?;
+        if count > buffer.len() {
+            return Err(TransportError::ShortTransfer);
+        }
+        Ok(count)
+    }
+}
+
+impl Transport for Port<'_> {
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> Result<usize, TransportError> {
+        let mut buffer = [0; 1000];
+        let output = buffer
+            .get_mut(..request.len())
+            .ok_or(TransportError::ShortTransfer)?;
+        output.copy_from_slice(request);
+        if self.transfer(CMD_OUT, output, TIMEOUT_MS, false)? != output.len() {
+            return Err(TransportError::ShortTransfer);
+        }
+        self.transfer(CMD_IN, response, TIMEOUT_MS, false)
+    }
+
+    fn read_events(&mut self, response: &mut [u8]) -> Result<usize, TransportError> {
+        self.transfer(0x85, response, 50, true)
+    }
+
+    fn settle(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
 }

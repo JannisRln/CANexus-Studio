@@ -2,13 +2,14 @@
 //!
 //! The reference protocol was observed on VN1640A, not on the original VN1630.
 //! Device identification is not a claim of operational compatibility.
-//! No firmware loading, bus activation or transmission is implemented here.
+//! The experimental VN1640A bench path is opt-in; no CAN TX is implemented.
 
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
+pub mod bench;
 pub mod protocol;
 
 #[cfg(target_os = "linux")]

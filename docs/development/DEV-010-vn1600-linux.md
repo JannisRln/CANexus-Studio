@@ -114,3 +114,26 @@ serial, partial request, wrong response command, error status, release
 failure, and transfer timeout. Every scenario checks that all fake resources
 were released and no USB command was sent on failed identity or busy checks.
 This is not evidence that the proprietary firmware accepts the command.
+
+## Experimental VN1640A bench implementation (next increment)
+
+The separate `bench` module implements model-bound local firmware selection,
+972-byte image chunks with explicit offsets/final markers, command-response
+validation, startup-event wait, required clock read, explicit Classic timing,
+silent-output request, activation and best-effort deactivation. Firmware
+bytes are supplied by the operator and are not distributed. Matching serial
+and bcdDevice is a guard, not proof of image authenticity. No automatic reset,
+driver detach, bootloader update or CAN TX. Original VN1630/VN1630A still
+reject active access; no shared firmware assumption.
+
+The real Linux libusb transport uses bounded synchronous command and data
+transfers on the service thread. Partial data on USB timeouts is passed to the
+fragment decoder. The candidate Classic RX path submits directly into
+CaptureInput with explicit **host** monotonic timestamps and source-local
+sequence. FD records with unknown ESI, nonselected channels, and other events
+are separately counted. Hardware error/loss/timestamp semantics are still
+unverified. Do not claim losslessness or electrical silence. The startup
+event is treated only as a readiness hint. The protocol is strict and may
+reject real response layouts until verified against reference traces.
+The caller must inspect both capture and deactivation outcomes; release
+failure is separately returned by the USB wrapper. No automatic reconnect.
