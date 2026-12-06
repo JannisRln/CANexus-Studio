@@ -271,13 +271,13 @@ impl<W: Write> PcapNgWriter<W> {
         let stamp = event.timestamp;
         write!(
             self.block,
-            "canexus-v1 sequence={} ticks={} domain={} tick_ns={}/{} origin={:?} quality={:?}",
+            "canexus-v1 sequence={} ticks={} domain={} tick_ns={}/{} origin={} quality={:?}",
             event.id.sequence,
             stamp.ticks,
             stamp.domain.get(),
             stamp.resolution.numerator_ns(),
             stamp.resolution.denominator(),
-            stamp.origin,
+            stamp.origin.as_str(),
             stamp.quality
         )?;
         let len = (self.block.len() - start - 4) as u16;
