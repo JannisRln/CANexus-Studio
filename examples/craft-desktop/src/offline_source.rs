@@ -22,12 +22,14 @@ use std::{
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant},
 };
+
+use tempfile::TempDir;
 
 use canexus_core::{
     can::CanFrame,
@@ -47,6 +49,7 @@ use canexus_core::{
 
 use crate::{
     capture::{PageRequests, Snapshot, ROW_LIMIT},
+    import,
     signal_store::SignalFeed,
 };
 
@@ -71,6 +74,27 @@ pub enum RecordingSource {
     File(FileSource<BufReader<File>>),
     /// A rolled segment directory.
     Set(SegmentReader),
+    /// A temporary PCAPNG converted from an `.asc`, `.blf` or `.mf4` log.
+    Imported(Box<ImportedSource>),
+}
+
+/// Converted log together with the temporary directory that holds it.
+///
+/// Field order matters: the reader (and its open file) drops before the
+/// directory is removed, which Windows requires.
+pub struct ImportedSource {
+    source: FileSource<BufReader<File>>,
+    _temp: TempDir,
+}
+
+impl ImportedSource {
+    /// Pairs an opened temporary PCAPNG with its owning directory.
+    pub(crate) const fn new(source: FileSource<BufReader<File>>, temp: TempDir) -> Self {
+        Self {
+            source,
+            _temp: temp,
+        }
+    }
 }
 
 impl FrameSource for RecordingSource {
@@ -78,6 +102,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.next_frame(),
             Self::Set(source) => source.next_frame(),
+            Self::Imported(source) => source.source.next_frame(),
         }
     }
 
@@ -85,6 +110,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.seek_to_time(timeline_ns),
             Self::Set(source) => source.seek_to_time(timeline_ns),
+            Self::Imported(source) => source.source.seek_to_time(timeline_ns),
         }
     }
 
@@ -92,6 +118,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.bounds(),
             Self::Set(source) => source.bounds(),
+            Self::Imported(source) => source.source.bounds(),
         }
     }
 }
@@ -131,9 +158,38 @@ impl std::fmt::Display for OpenError {
 pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
+    phase: AtomicU8,
+}
+
+/// Import phase shown next to the progress bar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Indexing a PCAPNG file or set (also the final step of an import).
+    Indexing = 0,
+    /// Import pass 1: collecting channels.
+    Scanning = 1,
+    /// Import pass 2: writing the temporary PCAPNG.
+    Converting = 2,
 }
 
 impl Progress {
+    /// Starts a new phase with `total` bytes to process.
+    pub(crate) fn begin(&self, phase: Phase, total: u64) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    /// Current phase.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => Phase::Scanning,
+            2 => Phase::Converting,
+            _ => Phase::Indexing,
+        }
+    }
+
     /// Bytes indexed so far and the total to index.
     #[must_use]
     pub fn get(&self) -> (u64, u64) {
@@ -145,9 +201,18 @@ impl Progress {
 }
 
 /// `Read` adapter counting bytes for progress.
-struct Counting<R> {
-    inner: R,
-    progress: Arc<Progress>,
+pub(crate) struct Counting<R> {
+    pub(crate) inner: R,
+    pub(crate) progress: Arc<Progress>,
+}
+
+impl<R: io::Seek> io::Seek for Counting<R> {
+    /// Seeks the inner reader; progress follows the absolute position.
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        let absolute = self.inner.seek(position)?;
+        self.progress.done.store(absolute, Ordering::Relaxed);
+        Ok(absolute)
+    }
 }
 
 impl<R: Read> Read for Counting<R> {
@@ -211,16 +276,29 @@ fn read_error(error: &IndexError) -> OpenError {
     }
 }
 
-fn io_error(path: &Path, error: &io::Error) -> OpenError {
+pub(crate) fn io_error(path: &Path, error: &io::Error) -> OpenError {
     OpenError::Failed(format!("Cannot open {}: {error}", path.display()))
 }
 
-/// Opens a `.pcapng` file or segment directory and builds its index.
+/// Opens a `.pcapng` file or segment directory and builds its index. A
+/// `.asc`, `.blf` or `.mf4` log is first converted to a temporary PCAPNG
+/// (see [`import`]).
 ///
 /// Blocking; run it on a worker thread (see [`OpenJob`]). Incomplete
 /// recordings still open: their problems are returned as warnings.
+#[cfg(test)]
 pub fn open_recording(
     path: &Path,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+) -> Result<OpenedRecording, OpenError> {
+    open_recording_in(path, &std::env::temp_dir(), cancel, progress)
+}
+
+/// Like [`open_recording`]; imported logs are converted below `temp_parent`.
+pub(crate) fn open_recording_in(
+    path: &Path,
+    temp_parent: &Path,
     cancel: &CancelToken,
     progress: &Arc<Progress>,
 ) -> Result<OpenedRecording, OpenError> {
@@ -230,6 +308,17 @@ pub fn open_recording(
         |n| n.to_string_lossy().into(),
     );
     let limits = ReaderLimits::default();
+    if let Some(format) = import::format_of(path).filter(|_| metadata.is_file()) {
+        return import::open_import_in(
+            path,
+            format,
+            &label,
+            temp_parent,
+            cancel,
+            progress,
+            &mut |_| {},
+        );
+    }
     if metadata.is_dir() {
         open_set(path, label, cancel, progress, limits)
     } else {
@@ -237,7 +326,7 @@ pub fn open_recording(
     }
 }
 
-fn open_file(
+pub(crate) fn open_file(
     path: &Path,
     label: String,
     cancel: &CancelToken,
@@ -396,6 +485,11 @@ pub struct OpenJob {
 impl OpenJob {
     /// Starts indexing `path` on a worker thread.
     pub fn start(path: PathBuf) -> io::Result<Self> {
+        Self::start_in(path, std::env::temp_dir())
+    }
+
+    /// Like [`start`](Self::start); imports are converted below `temp_parent`.
+    pub(crate) fn start_in(path: PathBuf, temp_parent: PathBuf) -> io::Result<Self> {
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
@@ -404,7 +498,8 @@ impl OpenJob {
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
-                let outcome = open_recording(&path, &worker_cancel, &worker_progress);
+                let outcome =
+                    open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
                 *lock(&slot) = Some(outcome);
             })?;
         Ok(Self {
@@ -423,6 +518,12 @@ impl OpenJob {
     #[must_use]
     pub fn progress(&self) -> (u64, u64) {
         self.progress.get()
+    }
+
+    /// Current phase (scanning, converting or indexing).
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.progress.phase()
     }
 
     /// Takes the result once finished.
@@ -758,6 +859,7 @@ pub struct OfflineSession {
     status: Arc<Mutex<PlayerStatus>>,
     label: String,
     warnings: Vec<String>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl OfflineSession {
@@ -788,7 +890,7 @@ impl OfflineSession {
         let (commands, receiver) = mpsc::channel();
         let (worker_output, worker_pages, worker_status) =
             (Arc::clone(&output), Arc::clone(&pages), Arc::clone(&status));
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("offline-replay".into())
             .spawn(move || {
                 run_worker(
@@ -808,7 +910,25 @@ impl OfflineSession {
             status,
             label,
             warnings,
+            worker: Some(worker),
         })
+    }
+
+    /// Closes the session and waits up to `timeout` for the worker to exit, so
+    /// that a temporary import directory is removed before the process ends.
+    /// Dropping alone never waits.
+    pub fn shutdown(mut self, timeout: Duration) {
+        let worker = self.worker.take();
+        drop(self);
+        if let Some(worker) = worker {
+            let deadline = Instant::now() + timeout;
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
     }
 
     /// Display name of the recording.
