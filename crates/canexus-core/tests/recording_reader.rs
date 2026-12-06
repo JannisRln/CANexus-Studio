@@ -571,12 +571,12 @@ fn rolling_config(directory: PathBuf, max_bytes: u64) -> RollingConfig {
 
 /// Records `count` frames into several segments and publishes the marker.
 fn record_segments(root: &Path, count: u64) -> PathBuf {
-    // Segment limit: headers plus roughly five of the largest packets.
+    // Segment limit: headers plus roughly thirteen of the largest packets.
     let reference = capture(count.min(12));
     let starts = block_starts(&reference);
     let headers = starts[3];
     let largest = starts[3..].windows(2).map(|w| w[1] - w[0]).max().unwrap();
-    let limit = (headers + 5 * largest) as u64;
+    let limit = (headers + 13 * largest) as u64;
     let mut recorder = RollingRecorder::start(rolling_config(root.join("rec"), limit)).unwrap();
     let all = frames(count);
     for chunk in all.chunks(8) {
