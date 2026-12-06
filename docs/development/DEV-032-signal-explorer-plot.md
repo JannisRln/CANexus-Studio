@@ -1,0 +1,29 @@
+# DEV-032 Signal Explorer and Plot (desktop vertical slice)
+
+First increment of DBC import -> decoding -> signal store -> plot in the egui desktop (`examples/craft-desktop`). Requirement statuses are unchanged; REQ-SIG-003/004/008/009 and REQ-DBC-002/003/008 stay Proposed, REQ-PLOT-002 stays Proposed.
+
+| Requirement | Implementation | Tests |
+|---|---|---|
+| REQ-DBC-002/003 | `dbc_library.rs`: background import (`DbcLoadJob`), message enumeration through a probe interpretation (the core source has no iterator), per-channel `DbcCatalog` built by `build_catalog`. | `dbc_library::tests` |
+| REQ-DBC-008 | Several DBCs, priority order (up/down), enable flag, scope "all channels" or one channel; hidden (shadowed) messages are flagged in the tree. | `priority_order_decides_collisions_per_channel` |
+| REQ-SIG-001/003/004 | `signals.rs`: DBC -> message -> signal tree, virtualised rows, incremental multi-token search over ID, names, unit and value labels, type/mux/value-table details. | `incremental_search_*`, `tree_shows_*`, `mux_info_*`, `row_cap_*` |
+| REQ-SIG-008 | DBC path shown in header and signal tooltips; files are read only. | manual |
+| REQ-SIG-009 | `signal_store.rs`: sample = time, physical, raw, label, validity; fresh/stale by data-time age (`STALE_AFTER_S` = 1 s). | `stale_and_fresh_classification`, `truncated_payload_*` |
+| REQ-PLOT-001 | `plot.rs`: shared time axis, wheel zoom, drag pan, follow-live, reset/fit, cursor with value/label readout, overlay or lanes, legend. | `zoom_*`, `follow_view_*`, `frame_for_demo_signals_*` |
+| REQ-PLOT-002 | `decimate`: first/min/max/last per pixel column (at most 4 x width points per signal). | `decimation_preserves_column_minimum_and_maximum_and_is_bounded` |
+| REQ-ARCH-013 | Acquisition threads only copy a batch into a bounded queue with `try_send` (no-op when nothing is selected); a `signal-decode` thread decodes selected signals only. | `full_queue_drops_*`, `hub_decodes_off_thread_*` |
+
+## Design
+
+- Hooks: `capture.rs` offers each delivered batch next to the recorder tap; `OfflinePlayer::poll` offers replayed frames and resets the store on seek. Only the active origin (live or replay) is decoded; switching clears samples. A new capture or replay source also resets.
+- Bounds: 16 signals, 16384 samples each, 64 queued chunks, 16 DBC files, 20000 tree rows. Counters: queue-dropped frames, ring-evicted samples, decode errors (stored as invalid samples), out-of-order frames, clock mismatches.
+- Time is seconds since the first frame of the epoch in one clock domain; other domains are counted, not plotted.
+- Channel scope: signals of an "all channels" DBC merge same-ID frames of different channels into one series. Scope a DBC to one channel to separate them.
+- Layout: `Signals` and `Plot` are new panel ids; older layout files without them still load (test), panels can be shown from the toolbar. The default layout adds a bottom row.
+- Demo DBC (`DEMO_DBC`, fabricated) matches virtual fixture IDs 0x123 (ch 0), 0x1ABCDE (extended FD, ch 1, multiplexed) and 0x456 (remote frame, never decodable). The virtual capture sends constant payloads, so demo plots are flat lines.
+
+## Limits and follow-ups
+
+- Decimation scans at most the ring capacity per signal per frame under the store lock; a block min/max pyramid would make it independent of history.
+- No history before a signal is selected; no second cursor, no per-signal axes with ticks; selection and plot state are not persisted.
+- Messages are enumerated by scanning `BO_` lines; a core iterator would remove this.

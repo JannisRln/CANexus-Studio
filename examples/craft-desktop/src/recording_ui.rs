@@ -15,6 +15,7 @@ use crate::{
     capture::{PageRequests, Snapshot},
     offline_source::{OfflineSession, OpenError, OpenJob, PlayerStatus},
     recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
+    signal_store::SignalFeed,
 };
 
 /// Speed menu entries: label and milli-units (`None` is unbounded "Max").
@@ -48,6 +49,7 @@ pub struct RecordingUi {
     open_message: Option<String>,
     offline: Option<OfflineSession>,
     seek_drag: Option<f32>,
+    signals: Option<SignalFeed>,
 }
 
 impl RecordingUi {
@@ -63,6 +65,7 @@ impl RecordingUi {
             open_message: None,
             offline: None,
             seek_drag: None,
+            signals: None,
         }
     }
 
@@ -70,6 +73,17 @@ impl RecordingUi {
     #[must_use]
     pub fn tap(&self) -> Arc<RecordingTap> {
         Arc::clone(&self.tap)
+    }
+
+    /// Delivers replayed frames to the signal decoder.
+    pub fn set_signal_feed(&mut self, feed: Option<SignalFeed>) {
+        self.signals = feed;
+    }
+
+    /// True while an offline recording is the active source.
+    #[must_use]
+    pub fn is_offline_open(&self) -> bool {
+        self.offline.is_some()
     }
 
     /// Snapshot of the open offline recording; `None` selects the live Trace.
@@ -105,7 +119,7 @@ impl RecordingUi {
         match finished {
             Some(Ok(opened)) => {
                 self.open_job = None;
-                match OfflineSession::start(opened) {
+                match OfflineSession::start_with_signals(opened, self.signals.clone()) {
                     Ok(session) => {
                         self.offline = Some(session);
                         self.open_message = None;

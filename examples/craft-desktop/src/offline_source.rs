@@ -45,7 +45,10 @@ use canexus_core::{
     trace_history::SequenceAnchor,
 };
 
-use crate::capture::{PageRequests, Snapshot, ROW_LIMIT};
+use crate::{
+    capture::{PageRequests, Snapshot, ROW_LIMIT},
+    signal_store::SignalFeed,
+};
 
 /// Frames the replay engine may emit per poll.
 pub const POLL_BATCH: usize = 512;
@@ -468,6 +471,7 @@ pub struct OfflinePlayer<S: FrameSource> {
     total_frames: u64,
     dirty: bool,
     error: Option<String>,
+    signals: Option<SignalFeed>,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -487,7 +491,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
             total_frames,
             dirty: true,
             error: None,
+            signals: None,
         })
+    }
+
+    /// Delivers every emitted frame to the signal decoder and clears its
+    /// samples whenever the position jumps.
+    pub fn set_signal_feed(&mut self, feed: Option<SignalFeed>) {
+        self.signals = feed;
     }
 
     /// Token that cancels reads and seeks of the underlying engine.
@@ -535,6 +546,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
             .first_ns
             .saturating_add(relative_ns.min(self.duration_ns));
         self.window.clear();
+        if let Some(feed) = &self.signals {
+            feed.reset();
+        }
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -555,6 +569,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         };
         if !self.scratch.is_empty() {
             self.dirty = true;
+            if let Some(feed) = &self.signals {
+                feed.submit_iter(self.scratch.iter().map(|frame| frame.observed));
+            }
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
                     self.window.pop_front();
@@ -669,7 +686,17 @@ pub struct OfflineSession {
 
 impl OfflineSession {
     /// Starts the replay worker for an opened recording (initially paused).
+    #[cfg(test)]
     pub fn start(opened: OpenedRecording) -> Result<Self, String> {
+        Self::start_with_signals(opened, None)
+    }
+
+    /// Like [`start`](Self::start), also delivering replayed frames to the
+    /// signal decoder.
+    pub fn start_with_signals(
+        opened: OpenedRecording,
+        signals: Option<SignalFeed>,
+    ) -> Result<Self, String> {
         let OpenedRecording {
             source,
             frames,
@@ -677,6 +704,7 @@ impl OfflineSession {
             warnings,
         } = opened;
         let mut player = OfflinePlayer::new(source, frames, POLL_BATCH)?;
+        player.set_signal_feed(signals);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
