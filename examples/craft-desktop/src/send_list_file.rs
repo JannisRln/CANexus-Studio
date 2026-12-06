@@ -24,6 +24,7 @@ use std::{
 };
 
 use canexus_core::trigger::condition::CompareOp;
+use serde::Serialize;
 
 use crate::{
     diagnostics::hex,
@@ -49,8 +50,6 @@ pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
 /// Longest accepted string value, in characters.
 const MAX_STRING_CHARS: usize = 256;
-/// Longest accepted line, in bytes.
-const MAX_LINE_BYTES: usize = 4096;
 /// Largest iteration/retry count accepted for loops (core default limit).
 const MAX_LOOP_COUNT: u64 = 1_000_000;
 
@@ -67,35 +66,6 @@ pub struct Loaded {
 
 // ---------------------------------------------------------------- writing
 
-fn quote(out: &mut String, text: &str) {
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn put_str(out: &mut String, key: &str, value: &str) {
-    out.push_str(key);
-    out.push_str(" = ");
-    quote(out, value);
-    out.push('\n');
-}
-
-fn put_raw(out: &mut String, key: &str, value: impl std::fmt::Display) {
-    out.push_str(&format!("{key} = {value}\n"));
-}
-
 /// Row as it is stored: DBC rows are stored as the literal frame they encode.
 fn literal(row: &SendRow) -> Result<SendRow, String> {
     let mut literal = row.clone();
@@ -111,17 +81,94 @@ fn literal(row: &SendRow) -> Result<SendRow, String> {
     Ok(literal)
 }
 
-fn frame_keys(out: &mut String, row: &SendRow) {
-    put_raw(out, "channel", row.channel);
-    put_str(out, "id", &row.id_text);
-    put_raw(out, "ext", row.extended);
-    put_raw(out, "fd", row.format == FrameFormat::Fd);
-    put_raw(out, "brs", row.brs);
-    put_raw(out, "remote", false);
-    if let Ok((_, dlc)) = row.parse_data() {
-        put_raw(out, "dlc", dlc);
-    }
-    put_str(out, "data", &row.data_text);
+/// Fields of the written file, in the order they appear.
+#[derive(Serialize)]
+struct FileOut {
+    format: &'static str,
+    version: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    row: Vec<RowOut>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sequence: Vec<SequenceOut>,
+}
+
+#[derive(Serialize)]
+struct RowOut {
+    name: String,
+    enabled: bool,
+    channel: u32,
+    id: String,
+    ext: bool,
+    fd: bool,
+    brs: bool,
+    remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dlc: Option<u8>,
+    data: String,
+    mode: &'static str,
+    period_ms: u64,
+    delay_ms: u64,
+    repetitions: u32,
+}
+
+#[derive(Serialize)]
+struct SequenceOut {
+    name: String,
+    step: Vec<StepOut>,
+}
+
+/// One step; keys that do not apply to its kind are omitted.
+#[derive(Default, Serialize)]
+struct StepOut {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    condition: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ext: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fd: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dlc: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_timeout: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_target: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u32>,
 }
 
 /// Renders rows and sequences. Fails with a message naming the first entry
@@ -148,118 +195,136 @@ pub fn render(rows: &[SendRow], sequences: &[SequenceDraft]) -> Result<String, S
         names.insert(row.id, row.name.as_str());
         stored.push(literal);
     }
-    let mut out = String::new();
-    out.push_str("# CANexus send list. Arming is never stored; loading never starts anything.\n");
-    put_str(&mut out, "format", FORMAT);
-    put_raw(&mut out, "version", VERSION);
-    for row in &stored {
-        out.push_str("\n[[row]]\n");
-        put_str(&mut out, "name", &row.name);
-        put_raw(&mut out, "enabled", row.enabled);
-        frame_keys(&mut out, row);
-        put_str(
-            &mut out,
-            "mode",
-            match row.mode {
-                SendMode::OneShot => "one-shot",
-                SendMode::Cyclic => "cyclic",
-            },
-        );
-        put_raw(&mut out, "period_ms", row.period_ms);
-        put_raw(&mut out, "delay_ms", row.delay_ms);
-        put_raw(&mut out, "repetitions", row.repetitions);
-    }
+    let mut sequence_out = Vec::with_capacity(sequences.len());
     for sequence in sequences {
         check_sequence(sequence).map_err(|e| format!("Sequence \"{}\": {e}", sequence.name))?;
-        out.push_str("\n[[sequence]]\n");
-        put_str(&mut out, "name", &sequence.name);
-        for (index, step) in sequence.steps.iter().enumerate() {
-            out.push_str("\n[[sequence.step]]\n");
-            render_step(&mut out, step, &names)
-                .map_err(|e| format!("Sequence \"{}\" step {}: {e}", sequence.name, index + 1))?;
+        let mut step = Vec::with_capacity(sequence.steps.len());
+        for (index, draft) in sequence.steps.iter().enumerate() {
+            step.push(
+                render_step(draft, &names).map_err(|e| {
+                    format!("Sequence \"{}\" step {}: {e}", sequence.name, index + 1)
+                })?,
+            );
         }
+        sequence_out.push(SequenceOut {
+            name: sequence.name.clone(),
+            step,
+        });
     }
+    let file = FileOut {
+        format: FORMAT,
+        version: VERSION,
+        row: stored
+            .iter()
+            .map(|row| RowOut {
+                name: row.name.clone(),
+                enabled: row.enabled,
+                channel: row.channel,
+                id: row.id_text.clone(),
+                ext: row.extended,
+                fd: row.format == FrameFormat::Fd,
+                brs: row.brs,
+                remote: false,
+                dlc: row.parse_data().ok().map(|(_, dlc)| dlc),
+                data: row.data_text.clone(),
+                mode: match row.mode {
+                    SendMode::OneShot => "one-shot",
+                    SendMode::Cyclic => "cyclic",
+                },
+                period_ms: row.period_ms,
+                delay_ms: row.delay_ms,
+                repetitions: row.repetitions,
+            })
+            .collect(),
+        sequence: sequence_out,
+    };
+    let body = toml::to_string(&file).map_err(|e| format!("Cannot encode the send list: {e}"))?;
+    let out = format!(
+        "# CANexus send list. Arming is never stored; loading never starts anything.\n{body}"
+    );
     if out.len() as u64 > MAX_FILE_BYTES {
         return Err("The send list is larger than 4 MiB".to_owned());
     }
     Ok(out)
 }
 
-fn render_step(
-    out: &mut String,
-    step: &StepDraft,
-    names: &HashMap<RowId, &str>,
-) -> Result<(), String> {
+fn render_step(step: &StepDraft, names: &HashMap<RowId, &str>) -> Result<StepOut, String> {
+    let mut out = StepOut::default();
     match step {
         StepDraft::Send(source) => {
-            put_str(out, "kind", "send");
+            out.kind = "send";
             match source {
                 FrameSource::Row(None) => {}
                 FrameSource::Row(Some(id)) => {
                     let name = names
                         .get(id)
                         .ok_or("it references a Send row that no longer exists")?;
-                    put_str(out, "row", name);
+                    out.row = Some((*name).to_owned());
                 }
                 FrameSource::Inline(row) => {
                     let row = literal(row)?;
                     validate_frame(&row)?;
-                    put_str(out, "name", &row.name);
-                    frame_keys(out, &row);
+                    out.name = Some(row.name.clone());
+                    out.channel = Some(row.channel);
+                    out.id = Some(row.id_text.clone());
+                    out.ext = Some(row.extended);
+                    out.fd = Some(row.format == FrameFormat::Fd);
+                    out.brs = Some(row.brs);
+                    out.remote = Some(false);
+                    out.dlc = row.parse_data().ok().map(|(_, dlc)| dlc);
+                    out.data = Some(row.data_text.clone());
                 }
             }
         }
         StepDraft::Wait { ms } => {
-            put_str(out, "kind", "wait");
-            put_raw(out, "ms", ms);
+            out.kind = "wait";
+            out.ms = Some(*ms);
         }
         StepDraft::WaitFor {
             leaf,
             timeout_ms,
             on_timeout,
         } => {
-            put_str(out, "kind", "wait_for");
-            put_raw(out, "timeout_ms", timeout_ms);
+            out.kind = "wait_for";
+            out.timeout_ms = Some(*timeout_ms);
             match on_timeout {
-                TimeoutDraft::Fail => put_str(out, "on_timeout", "fail"),
-                TimeoutDraft::Continue => put_str(out, "on_timeout", "continue"),
+                TimeoutDraft::Fail => out.on_timeout = Some("fail"),
+                TimeoutDraft::Continue => out.on_timeout = Some("continue"),
                 TimeoutDraft::Goto { target, retries } => {
-                    put_str(out, "on_timeout", "goto");
-                    put_raw(out, "timeout_target", target + 1);
-                    put_raw(out, "timeout_retries", retries);
+                    out.on_timeout = Some("goto");
+                    out.timeout_target = Some(target + 1);
+                    out.timeout_retries = Some(*retries);
                 }
             }
             match leaf {
                 LeafDraft::Frame(frame) => {
-                    put_str(out, "condition", "frame");
-                    if let Some(channel) = frame.channel {
-                        put_raw(out, "channel", channel);
-                    }
-                    put_str(out, "id", &frame.id_text);
-                    put_raw(out, "ext", frame.extended);
-                    put_str(out, "data", &frame.data_text);
-                    put_str(out, "mask", &frame.mask_text);
-                    put_str(out, "direction", direction_name(frame.direction));
+                    out.condition = Some("frame");
+                    out.channel = frame.channel;
+                    out.id = Some(frame.id_text.clone());
+                    out.ext = Some(frame.extended);
+                    out.data = Some(frame.data_text.clone());
+                    out.mask = Some(frame.mask_text.clone());
+                    out.direction = Some(direction_name(frame.direction));
                 }
                 LeafDraft::Signal(signal) => {
-                    put_str(out, "condition", "signal");
-                    put_str(out, "signal", &signal.signal);
-                    put_raw(out, "channel", signal.channel);
-                    put_str(out, "test", test_name(signal.test));
-                    put_str(out, "op", op_name(signal.op));
-                    put_str(out, "value", &signal.value_text);
+                    out.condition = Some("signal");
+                    out.signal = Some(signal.signal.clone());
+                    out.channel = Some(signal.channel);
+                    out.test = Some(test_name(signal.test));
+                    out.op = Some(op_name(signal.op));
+                    out.value = Some(signal.value_text.clone());
                 }
                 _ => return Err("only frame and signal conditions can be saved".to_owned()),
             }
         }
         StepDraft::Goto { target, count } => {
-            put_str(out, "kind", "goto");
-            put_raw(out, "target", target + 1);
-            put_raw(out, "count", count);
+            out.kind = "goto";
+            out.target = Some(target + 1);
+            out.count = Some(*count);
         }
-        StepDraft::Stop => put_str(out, "kind", "stop"),
+        StepDraft::Stop => out.kind = "stop",
     }
-    Ok(())
+    Ok(out)
 }
 
 const fn direction_name(direction: DirectionFilter) -> &'static str {
@@ -465,76 +530,6 @@ impl Entry {
     }
 }
 
-fn parse_string(text: &str) -> Result<(String, &str), String> {
-    let mut out = String::new();
-    let mut chars = text.char_indices();
-    chars.next(); // opening quote
-    while let Some((index, c)) = chars.next() {
-        match c {
-            '"' => return Ok((out, &text[index + 1..])),
-            '\\' => match chars.next().map(|(_, e)| e) {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('u') => {
-                    let digits: String = (0..4)
-                        .filter_map(|_| chars.next().map(|(_, d)| d))
-                        .collect();
-                    let code = u32::from_str_radix(&digits, 16)
-                        .ok()
-                        .filter(|_| digits.len() == 4)
-                        .and_then(char::from_u32)
-                        .ok_or("invalid \\u escape")?;
-                    out.push(code);
-                }
-                _ => return Err("invalid escape in string".to_owned()),
-            },
-            c => out.push(c),
-        }
-        if out.chars().count() > MAX_STRING_CHARS {
-            return Err(format!("string longer than {MAX_STRING_CHARS} characters"));
-        }
-    }
-    Err("unterminated string".to_owned())
-}
-
-fn parse_value(text: &str) -> Result<Val, String> {
-    let text = text.trim();
-    let (value, rest) = if text.starts_with('"') {
-        let (s, rest) = parse_string(text)?;
-        (Val::Str(s), rest)
-    } else {
-        let end = text.find('#').unwrap_or(text.len());
-        let (word, rest) = text.split_at(end);
-        let word = word.trim_end();
-        let value = match word {
-            "true" => Val::Bool(true),
-            "false" => Val::Bool(false),
-            w if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit() || b == b'-') => {
-                Val::Int(w.parse::<i64>().map_err(|_| "invalid integer".to_owned())?)
-            }
-            _ => return Err("unsupported value (expected string, integer or boolean)".to_owned()),
-        };
-        (value, rest)
-    };
-    let rest = rest.trim();
-    if rest.is_empty() || rest.starts_with('#') {
-        Ok(value)
-    } else {
-        Err("unexpected text after value".to_owned())
-    }
-}
-
-enum Cursor {
-    Top,
-    Row(usize),
-    Seq(usize),
-    Step(usize, usize),
-    Ignored,
-}
-
 #[derive(Default)]
 struct Parsed {
     top: Entry,
@@ -543,116 +538,114 @@ struct Parsed {
     diagnostics: Vec<String>,
 }
 
-fn parse_document(text: &str) -> Parsed {
-    let mut parsed = Parsed::default();
-    let mut cursor = Cursor::Top;
-    for (index, raw) in text.lines().enumerate() {
-        let number = index + 1;
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+/// Converts one TOML table into an entry. Only strings, integers and
+/// booleans are accepted as values; keys in `skip` are left out.
+fn entry_from(value: &toml::Value, ordinal: usize, skip: &[&str]) -> Entry {
+    let mut entry = Entry {
+        line: ordinal,
+        ..Entry::default()
+    };
+    let Some(table) = value.as_table() else {
+        entry.fail("it is not a table".to_owned());
+        return entry;
+    };
+    for (key, value) in table {
+        if skip.contains(&key.as_str()) {
             continue;
         }
-        if let Some(header) = line.strip_prefix("[[") {
-            let name = header
-                .split_once("]]")
-                .map(|(name, rest)| (name.trim(), rest.trim()));
-            let entry = Entry {
-                line: number,
-                ..Entry::default()
-            };
-            cursor = match name {
-                Some(("row", rest)) if rest.is_empty() || rest.starts_with('#') => {
-                    if parsed.rows.len() >= MAX_ROWS {
-                        parsed.diagnostics.push(format!(
-                            "line {number}: more than {MAX_ROWS} rows; extra row ignored"
-                        ));
-                        Cursor::Ignored
-                    } else {
-                        parsed.rows.push(entry);
-                        Cursor::Row(parsed.rows.len() - 1)
-                    }
+        match value {
+            toml::Value::String(s) => {
+                if s.chars().count() > MAX_STRING_CHARS {
+                    entry.fail(format!(
+                        "`{key}` is longer than {MAX_STRING_CHARS} characters"
+                    ));
                 }
-                Some(("sequence", rest)) if rest.is_empty() || rest.starts_with('#') => {
-                    if parsed.sequences.len() >= MAX_SEQUENCES {
-                        parsed.diagnostics.push(format!(
-                            "line {number}: more than {MAX_SEQUENCES} sequences; extra sequence ignored"
-                        ));
-                        Cursor::Ignored
-                    } else {
-                        parsed.sequences.push((entry, Vec::new()));
-                        Cursor::Seq(parsed.sequences.len() - 1)
-                    }
-                }
-                Some(("sequence.step", rest)) if rest.is_empty() || rest.starts_with('#') => {
-                    let owner_index = parsed.sequences.len().saturating_sub(1);
-                    match parsed.sequences.last_mut() {
-                        None => {
-                            parsed
-                                .diagnostics
-                                .push(format!("line {number}: step outside of a sequence ignored"));
-                            Cursor::Ignored
-                        }
-                        Some((owner, steps)) => {
-                            if steps.len() >= MAX_STEPS {
-                                owner.fail(format!("more than {MAX_STEPS} steps"));
-                                Cursor::Ignored
-                            } else {
-                                steps.push(entry);
-                                Cursor::Step(owner_index, steps.len() - 1)
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    parsed
-                        .diagnostics
-                        .push(format!("line {number}: unknown section `{line}` ignored"));
-                    Cursor::Ignored
-                }
-            };
-            continue;
-        }
-        if line.starts_with('[') {
-            parsed.diagnostics.push(format!(
-                "line {number}: unsupported section `{line}` ignored"
-            ));
-            cursor = Cursor::Ignored;
-            continue;
-        }
-        let entry = match cursor {
-            Cursor::Top => &mut parsed.top,
-            Cursor::Row(i) => &mut parsed.rows[i],
-            Cursor::Seq(i) => &mut parsed.sequences[i].0,
-            Cursor::Step(s, i) => &mut parsed.sequences[s].1[i],
-            Cursor::Ignored => continue,
-        };
-        if raw.len() > MAX_LINE_BYTES {
-            entry.fail(format!("line {number}: line too long"));
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            entry.fail(format!("line {number}: expected `key = value`"));
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            entry.fail(format!("line {number}: invalid key"));
-            continue;
-        }
-        match parse_value(value) {
-            Ok(value) => {
-                if entry.table.insert(key.to_owned(), value).is_some() {
-                    entry.fail(format!("line {number}: duplicate key `{key}`"));
-                }
+                entry.table.insert(key.clone(), Val::Str(s.clone()));
             }
-            Err(e) => entry.fail(format!("line {number}: {e}")),
+            toml::Value::Integer(i) => {
+                entry.table.insert(key.clone(), Val::Int(*i));
+            }
+            toml::Value::Boolean(b) => {
+                entry.table.insert(key.clone(), Val::Bool(*b));
+            }
+            _ => entry.fail(format!("`{key}` must be a string, integer or boolean")),
         }
     }
-    parsed
+    entry
+}
+
+/// Parses the TOML document and splits it into entries. Only a syntax error
+/// of the whole document is fatal; every row, sequence and step becomes its
+/// own entry that is converted (and may fail) individually. Standard TOML
+/// forms such as inline tables and inline arrays of tables are accepted.
+fn parse_document(text: &str) -> Result<Parsed, String> {
+    let root: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| format!("Not a valid TOML file: {e}"))?;
+    let mut parsed = Parsed::default();
+    let root_value = toml::Value::Table(root.clone());
+    parsed.top = entry_from(&root_value, 0, &["row", "sequence"]);
+    // Only format and version matter for the header; other top-level keys are
+    // reported later as unknown, whatever their type.
+    for key in root.keys() {
+        if matches!(key.as_str(), "format" | "version" | "row" | "sequence") {
+            continue;
+        }
+        parsed.top.table.remove(key);
+        parsed
+            .diagnostics
+            .push(format!("unknown top-level key `{key}` ignored"));
+    }
+    parsed.top.error = None;
+    if let Some(value) = root.get("row") {
+        match value.as_array() {
+            Some(items) => {
+                if items.len() > MAX_ROWS {
+                    parsed.diagnostics.push(format!(
+                        "more than {MAX_ROWS} rows; the extra rows are ignored"
+                    ));
+                }
+                for (index, item) in items.iter().take(MAX_ROWS).enumerate() {
+                    parsed.rows.push(entry_from(item, index + 1, &[]));
+                }
+            }
+            None => parsed
+                .diagnostics
+                .push("`row` must be an array of tables; ignored".to_owned()),
+        }
+    }
+    if let Some(value) = root.get("sequence") {
+        match value.as_array() {
+            Some(items) => {
+                if items.len() > MAX_SEQUENCES {
+                    parsed.diagnostics.push(format!(
+                        "more than {MAX_SEQUENCES} sequences; the extra sequences are ignored"
+                    ));
+                }
+                for (index, item) in items.iter().take(MAX_SEQUENCES).enumerate() {
+                    let mut head = entry_from(item, index + 1, &["step"]);
+                    let mut steps = Vec::new();
+                    match item.get("step") {
+                        None => {}
+                        Some(toml::Value::Array(list)) => {
+                            if list.len() > MAX_STEPS {
+                                head.fail(format!("more than {MAX_STEPS} steps"));
+                            }
+                            for (n, step) in list.iter().take(MAX_STEPS).enumerate() {
+                                steps.push(entry_from(step, n + 1, &[]));
+                            }
+                        }
+                        Some(_) => head.fail("`step` must be an array of tables".to_owned()),
+                    }
+                    parsed.sequences.push((head, steps));
+                }
+            }
+            None => parsed
+                .diagnostics
+                .push("`sequence` must be an array of tables; ignored".to_owned()),
+        }
+    }
+    Ok(parsed)
 }
 
 fn decode_frame(entry: &mut Entry, row: &mut SendRow) -> Result<(), String> {
@@ -827,7 +820,7 @@ pub fn parse(text: &str, first_row_id: RowId, first_seq_id: SeqId) -> Result<Loa
     if text.len() as u64 > MAX_FILE_BYTES {
         return Err("The send list is larger than 4 MiB".to_owned());
     }
-    let mut parsed = parse_document(text);
+    let mut parsed = parse_document(text)?;
     check_header(&mut parsed)?;
     let mut loaded = Loaded {
         diagnostics: std::mem::take(&mut parsed.diagnostics),
@@ -848,7 +841,7 @@ pub fn parse(text: &str, first_row_id: RowId, first_seq_id: SeqId) -> Result<Loa
         };
         match result {
             Ok(row) if ids.contains_key(&row.name) => loaded.diagnostics.push(format!(
-                "line {line}: row \"{}\" skipped: name is used twice",
+                "row #{line}: row \"{}\" skipped: name is used twice",
                 row.name
             )),
             Ok(row) => {
@@ -859,7 +852,7 @@ pub fn parse(text: &str, first_row_id: RowId, first_seq_id: SeqId) -> Result<Loa
             }
             Err(error) => loaded
                 .diagnostics
-                .push(format!("line {line}: row skipped: {error}")),
+                .push(format!("row #{line}: row skipped: {error}")),
         }
     }
     let mut next_seq = first_seq_id;
@@ -873,7 +866,7 @@ pub fn parse(text: &str, first_row_id: RowId, first_seq_id: SeqId) -> Result<Loa
             }
             Err(error) => loaded
                 .diagnostics
-                .push(format!("line {line}: sequence skipped: {error}")),
+                .push(format!("sequence #{line}: sequence skipped: {error}")),
         }
     }
     Ok(loaded)
@@ -881,7 +874,7 @@ pub fn parse(text: &str, first_row_id: RowId, first_seq_id: SeqId) -> Result<Loa
 
 fn note_unknown(diagnostics: &mut Vec<String>, line: usize, entry: &Entry) {
     for key in entry.unknown() {
-        diagnostics.push(format!("line {line}: unknown key `{key}` ignored"));
+        diagnostics.push(format!("#{line}: unknown key `{key}` ignored"));
     }
 }
 
@@ -898,17 +891,12 @@ fn decode_sequence(
     sequence.name = head.str_req("name")?;
     sequence.steps.clear();
     for (index, mut entry) in steps.into_iter().enumerate() {
-        let line = entry.line;
         if let Some(error) = entry.error.take() {
-            return Err(format!("step {} (line {line}): {error}", index + 1));
+            return Err(format!("step {}: {error}", index + 1));
         }
-        let step = decode_step(&mut entry, rows)
-            .map_err(|e| format!("step {} (line {line}): {e}", index + 1))?;
+        let step = decode_step(&mut entry, rows).map_err(|e| format!("step {}: {e}", index + 1))?;
         if let Some(key) = entry.unknown().first() {
-            return Err(format!(
-                "step {} (line {line}): unknown key `{key}`",
-                index + 1
-            ));
+            return Err(format!("step {}: unknown key `{key}`", index + 1));
         }
         sequence.steps.push(step);
     }
@@ -1094,8 +1082,7 @@ mod tests {
             [[row]]\nname = \"bad id\"\nid = \"ZZZ\"\ndata = \"01\"\n\
             [[row]]\nname = \"remote\"\nid = \"1\"\ndata = \"\"\nremote = true\n\
             [[row]]\nname = \"ok\"\nid = \"1\"\ndata = \"\"\n\
-            [[row]]\nname = \"syntax\nid = 1\n\
-            [[row]]\nname = \"wrong dlc\"\nid = \"1\"\ndata = \"01\"\ndlc = 3\n\
+                        [[row]]\nname = \"wrong dlc\"\nid = \"1\"\ndata = \"01\"\ndlc = 3\n\
             [[bogus]]\nx = 1\n\
             [[sequence]]\nname = \"good\"\n[[sequence.step]]\nkind = \"send\"\nrow = \"ok\"\n\
             [[sequence]]\nname = \"dangling\"\n[[sequence.step]]\nkind = \"send\"\nrow = \"gone\"\n\
@@ -1104,7 +1091,7 @@ mod tests {
         assert_eq!(loaded.rows.len(), 1);
         assert_eq!(loaded.sequences.len(), 1);
         assert_eq!(loaded.sequences[0].name, "good");
-        assert_eq!(loaded.diagnostics.len(), 8, "{:#?}", loaded.diagnostics);
+        assert_eq!(loaded.diagnostics.len(), 7, "{:#?}", loaded.diagnostics);
         assert!(loaded
             .diagnostics
             .iter()
@@ -1114,6 +1101,41 @@ mod tests {
             .iter()
             .any(|d| d.contains("unknown Send row")));
         assert!(loaded.diagnostics.iter().any(|d| d.contains("used twice")));
+    }
+
+    #[test]
+    fn hand_edited_files_with_inline_tables_and_arrays_load() {
+        let text = r#"
+format = "canexus-send-list"
+version = 1
+row = [
+  { name = "A", id = "123", data = "01 02" },
+  { name = "B", id = "7FF", data = "", enabled = false },
+]
+[[sequence]]
+name = "S"
+step = [
+  { kind = "send", row = "A" },
+  { kind = "wait", ms = 10 },
+  { kind = "goto", target = 1, count = 2 },
+]
+"#;
+        let loaded = parse(text, 1, 1).unwrap();
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        assert_eq!(loaded.rows.len(), 2);
+        assert!(!loaded.rows[1].enabled);
+        assert_eq!(loaded.sequences[0].steps.len(), 3);
+    }
+
+    #[test]
+    fn a_syntax_error_in_the_document_is_refused() {
+        let error = parse(
+            "format = \"canexus-send-list\"\nversion = 1\n[[row]]\nname = \"x\n",
+            1,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("Not a valid TOML"), "{error}");
     }
 
     #[test]

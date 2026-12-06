@@ -45,7 +45,7 @@ Requirement statuses are unchanged.
 
 ## Send list file (REQ-TX-002 Proposed; statuses unchanged)
 
-The **Save list** / **Load list** buttons (with a path field above the rows) write and read one standalone file; `canexus.toml` is not involved. `send_list_file.rs` is toolkit independent. The desktop has no TOML dependency, so the file is a strict TOML subset (`[[row]]`, `[[sequence]]`, `[[sequence.step]]` tables of basic strings, integers and booleans, `#` comments) that any TOML parser accepts.
+The **Save list** / **Load list** buttons (with a path field above the rows) write and read one standalone file; `canexus.toml` is not involved. `send_list_file.rs` is toolkit independent. The file is written and read with the `toml` crate (already in the workspace through `canexus-project`; the desktop uses it with `parse`, `display`, `serde`). Output uses `[[row]]`, `[[sequence]]`, `[[sequence.step]]` with fixed key order. Hand-edited files may use any standard TOML form (inline tables, inline arrays of tables); values must be strings, integers or booleans. A syntax error in the document as a whole is fatal (nothing is loaded); semantic problems are reported per entry.
 
 ```toml
 format = "canexus-send-list"
@@ -79,7 +79,7 @@ row = "Heartbeat"       # or an inline frame: name, channel, id, ext, fd, brs, r
 - DBC-bound rows are stored as the literal frame they currently encode (ID, format, payload); the signal binding is not saved.
 - Output is deterministic: list order, fixed key order, no timestamps. The file never contains arming; **loading never starts a job or sequence and never changes arming** (DEV-DEC-016).
 - Load replaces the whole list and refuses with "Stop all first" while any job or sequence runs. Row and sequence ids are reallocated; sequences reference rows by name. Trigger TX actions that pointed at replaced rows are reported by the trigger form as before.
-- Diagnostics: one bad row or sequence (syntax, bad hex, remote flag, DLC mismatch, duplicate row name, unknown row reference, bad step, over the 64 row / 16 sequence / 64 step bounds) is reported in the panel message and skipped; the others load. If nothing valid remains the current list is kept. Unknown keys are ignored with a diagnostic. A `version` above 1 is refused; so is a wrong or missing `format`.
+- Diagnostics: one bad row or sequence (wrong value type, bad hex, remote flag, DLC mismatch, duplicate row name, unknown row reference, bad step, over the 64 row / 16 sequence / 64 step bounds) is reported in the panel message and skipped; the others load. If nothing valid remains the current list is kept. Unknown keys are ignored with a diagnostic. A `version` above 1 is refused; so is a wrong or missing `format`.
 - Bounds: files up to 4 MiB (read with a hard cap), lines up to 4096 bytes, strings up to 256 characters. Save refuses duplicate or empty row names, invalid rows and sequences with dangling row references, naming the entry.
 - Overwrite safety: Save writes a temporary file in the target directory and renames it. An existing file is replaced only if it is itself a readable send list of an understood version; any other existing file (foreign, unreadable, newer) is left untouched and the user is asked to choose a new path.
 - I/O is synchronous on the UI thread: the data is a few KiB and the read/write is hard-capped at 4 MiB.
