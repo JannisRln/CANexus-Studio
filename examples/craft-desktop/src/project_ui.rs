@@ -8,7 +8,8 @@
 //! kinds are listed with their status.
 
 use std::{
-    path::{Path, PathBuf},
+    io,
+    path::{Component, Path, PathBuf},
     sync::mpsc,
     thread,
 };
@@ -28,26 +29,23 @@ struct ProjectJob {
 }
 
 impl ProjectJob {
-    /// Starts loading `path`. A relative path is completed against the
-    /// process working directory here, at the UI boundary, because the loader
-    /// requires an absolute location.
+    /// Starts loading `path`. The path is made absolute on the worker thread
+    /// (see [`absolute_argument`]) because that touches the filesystem.
     fn start(path: &str) -> Result<Self, String> {
         if path.len() > MAX_PATH_BYTES {
             return Err("Project path is too long".to_owned());
         }
-        let mut file = PathBuf::from(path);
-        if file.is_relative() {
-            let cwd = std::env::current_dir()
-                .map_err(|error| format!("Cannot resolve relative path: {error}"))?;
-            file = cwd.join(file);
-        }
-        let label = file.display().to_string();
+        let typed = PathBuf::from(path);
+        let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
         let failed = sender.clone();
         let spawned = thread::Builder::new()
             .name("project-load".into())
             .spawn(move || {
-                let _ = sender.send(load(&file).map_err(|error| error.to_string()));
+                let result = absolute_argument(&typed)
+                    .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
+                    .and_then(|file| load(&file).map_err(|error| error.to_string()));
+                let _ = sender.send(result);
             });
         if let Err(error) = spawned {
             let _ = failed.send(Err(format!("Cannot start project load: {error}")));
@@ -183,6 +181,49 @@ impl ProjectUi {
                 .show(ui, |ui| details(ui, project, dbc_notes));
         }
     }
+}
+
+/// Makes a typed project path absolute. Mirrors `absolute_argument` of
+/// `canexus-cli` (`project_cli.rs`): a relative path is joined with the
+/// process working directory, the parent directory is canonicalized (OS
+/// handling of `..` and symlinked directories) and the file name is joined
+/// back unchanged, so a symlinked project file itself is not followed. A
+/// missing parent directory is an error. Resources never depend on the CWD
+/// (REQ-PATH-001); this only completes what the user typed.
+fn absolute_argument(path: &Path) -> io::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let invalid = |text: &str| io::Error::new(io::ErrorKind::InvalidInput, text);
+    let name = match joined.components().next_back() {
+        Some(Component::Normal(name)) => name.to_owned(),
+        _ => return Err(invalid("path must end with a file name")),
+    };
+    let parent = joined
+        .parent()
+        .ok_or_else(|| invalid("path has no parent directory"))?;
+    Ok(strip_verbatim(std::fs::canonicalize(parent)?).join(name))
+}
+
+/// Removes the Windows `\\?\` verbatim prefix only for simple drive-letter
+/// paths (`\\?\C:\...`), where the plain form is equivalent. UNC and other
+/// verbatim forms are kept. Mirrors the CLI helper of the same name.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
 }
 
 /// Paths of `dbc` resources that exist, in project order.
@@ -384,5 +425,68 @@ mod tests {
         ui.request_open(&"a".repeat(MAX_PATH_BYTES + 1));
         assert!(!ui.is_loading());
         assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn dotdot_in_the_typed_path_resolves_to_the_real_project_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        write_project(dir.path(), &toml("ecu", &["a.dbc"]), &["a.dbc"]);
+        let typed = dir.path().join("sub").join("..").join("canexus.toml");
+        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &typed);
+        let project = ui.open_project().expect("project open");
+        let shown = project.instance.context().project_dir().to_path_buf();
+        assert!(!shown.components().any(|c| c == Component::ParentDir));
+        assert_eq!(shown, fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(signals.project_dbc_count(), 1);
+        // A nonexistent parent is a load error.
+        open(
+            &mut ui,
+            &mut signals,
+            &dir.path().join("nope").join("canexus.toml"),
+        );
+        assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn corrupt_dbc_is_noted_and_the_other_dbc_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &toml("ecu", &["bad.dbc", "ok.dbc"]),
+            &["ok.dbc"],
+        );
+        // A sparse file over the importer's size limit fails to import.
+        let big = fs::File::create(dir.path().join("bad.dbc")).unwrap();
+        big.set_len(64 * 1024 * 1024).unwrap();
+        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(
+            signals.project_notes().len(),
+            1,
+            "{:?}",
+            signals.project_notes()
+        );
+    }
+
+    #[test]
+    fn stale_in_flight_project_job_is_discarded_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
+        let mut signals = SignalWorkspace::new();
+        signals.apply_project_dbcs(vec![dir.path().join("x.dbc")]);
+        signals.poll(); // starts the import of the old project
+        assert!(signals.is_loading());
+        signals.apply_project_dbcs(Vec::new()); // reopen with no DBCs
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signals.is_loading() {
+            signals.poll();
+            assert!(Instant::now() < deadline, "import timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(signals.dbc_library().slots().len(), 0);
+        assert_eq!(signals.project_dbc_count(), 0);
     }
 }
