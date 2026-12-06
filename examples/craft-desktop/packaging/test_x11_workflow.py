@@ -680,6 +680,15 @@ def verify_trace_preferences(app):
     click("Stop")
     find("Stopped", "label")
 
+    # The Comparison Trace starts with its filter row collapsed.
+    assert poll(
+        lambda nodes: next(
+            (n for r, name, n in nodes
+             if r == "toggle button"
+             and re.fullmatch(r"Comparison Filters( \(\d+ active\))?", name)),
+            None),
+        "Comparison Filters toggle missing",
+    ).do_action(0), "cannot click Comparison Filters"
     enter("CAN ID", "123")
     enter("Comparison CAN ID", "1ABCDE")
     click_trace_header("primary", "CAN ID")

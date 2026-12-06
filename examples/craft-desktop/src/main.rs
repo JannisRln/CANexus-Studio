@@ -123,6 +123,13 @@ struct Trace {
     selected: Option<Observed<CanFrame>>,
     jump_to_live_pending: bool,
     page_anchor: SequenceAnchor,
+    /// Whether this view's filter row is shown. Per view and transient; the
+    /// Comparison Trace starts collapsed to leave rows visible in small windows.
+    filters_open: bool,
+    /// Matching row count of the last drawn frame, shown on the paging row.
+    matching_rows: usize,
+    /// Whether the column editor is shown; toggled from the paging row.
+    columns_open: bool,
 }
 
 impl Default for Trace {
@@ -135,6 +142,9 @@ impl Default for Trace {
             selected: None,
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
+            filters_open: true,
+            matching_rows: 0,
+            columns_open: false,
         }
     }
 }
@@ -223,6 +233,16 @@ fn apply_saved_trace_preferences(
     if let Some(preferences) = comparison_preferences {
         comparison.controls.restore_preferences(preferences);
     }
+    primary.filters_open |= has_active_filters(primary);
+    comparison.filters_open |= has_active_filters(comparison);
+}
+
+/// Whether any mode of `trace` has an active column filter, so a restored
+/// filter is never hidden behind a collapsed row.
+fn has_active_filters(trace: &Trace) -> bool {
+    [TraceMode::Chronological, TraceMode::Fixed]
+        .into_iter()
+        .any(|mode| !active_filter_columns(trace.controls.get(mode), mode).is_empty())
 }
 
 fn delete_selected_preset(
@@ -379,6 +399,30 @@ impl DockContent<Panel> for Panels<'_> {
     }
 }
 
+/// Default share of the left column given to the primary Trace.
+const DEFAULT_TRACE_SPLIT: f32 = 0.55;
+
+/// The Comparison Trace starts with its filter row collapsed so about six frame
+/// rows stay visible at the default 1260x760 window.
+const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
+
+/// Accessible name of the Comparison Trace filter toggle; it reports the active count.
+fn comparison_filters_accessible_name(active: usize) -> String {
+    match active {
+        0 => "Comparison Filters".to_owned(),
+        n => format!("Comparison Filters ({n} active)"),
+    }
+}
+
+/// Label of the filter toggle; a collapsed view reports its active filter count.
+fn filters_toggle_label(open: bool, active: usize) -> String {
+    match (open, active) {
+        (true, _) => "Filters".to_owned(),
+        (false, 0) => "Filters".to_owned(),
+        (false, n) => format!("Filters ({n} active)"),
+    }
+}
+
 impl Panels<'_> {
     /// Adds the paging controls to the caller's (wrapping) row so paging and
     /// mode switching share one line in small windows.
@@ -438,6 +482,8 @@ impl Panels<'_> {
         jump_to_live: &mut Option<Panel>,
     ) {
         ui.horizontal_wrapped(|ui| {
+            // Tighter spacing keeps paging, mode and view toggles on one line.
+            ui.spacing_mut().item_spacing.x = 2.0;
             Self::page_controls(ui, snapshot, trace, page_index, frozen);
             ui.separator();
             let chronological =
@@ -459,6 +505,36 @@ impl Panels<'_> {
             }
             if trace.mode == TraceMode::Fixed {
                 ui.label("One row per message · counts within current page");
+            }
+            ui.label(format!("Matching rows: {}", trace.matching_rows));
+            let mode = trace.mode;
+            let controls = trace.controls.get_mut(mode);
+            if !trace.filters_open {
+                // The filter row is hidden, so keep Follow reachable here.
+                ui.add_enabled(
+                    mode == TraceMode::Chronological,
+                    egui::Checkbox::new(&mut controls.follow, "Follow"),
+                );
+            }
+            let active = active_filter_columns(controls, mode).len();
+            let toggle = ui.selectable_label(
+                trace.filters_open,
+                filters_toggle_label(trace.filters_open, active),
+            );
+            if *panel == Panel::ComparisonTrace {
+                toggle
+                    .clone()
+                    .accessible_name(comparison_filters_accessible_name(active));
+            }
+            if toggle.clicked() {
+                trace.filters_open = !trace.filters_open;
+            }
+            let columns = ui.selectable_label(trace.columns_open, "Columns");
+            if *panel == Panel::ComparisonTrace {
+                columns.clone().accessible_name("Comparison Columns");
+            }
+            if columns.clicked() {
+                trace.columns_open = !trace.columns_open;
             }
         });
         let mode = trace.mode;
@@ -485,59 +561,62 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let controls = trace.controls.get_mut(mode);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("View filters");
-            ui.label("Current page");
-            for (label, value, hint) in [
-                ("CAN ID", &mut controls.id, "ID/range/mask"),
-                (
-                    "Sequence filter",
-                    &mut controls.sequence,
-                    "Value/range/list",
-                ),
-                (
-                    "Time (ms) filter",
-                    &mut controls.time_ms,
-                    "Value/range/list",
-                ),
-                ("Channel filter", &mut controls.channel, "Value/range/list"),
-            ] {
-                if *panel == Panel::ComparisonTrace && label == "CAN ID" {
-                    trace_filter_field_with_accessible_name(
-                        ui,
-                        label,
-                        value,
-                        hint,
-                        "Comparison CAN ID",
-                    );
-                } else {
-                    trace_filter_field(ui, label, value, hint);
+        if trace.filters_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("View filters");
+                ui.label("Current page");
+                for (label, value, hint) in [
+                    ("CAN ID", &mut controls.id, "ID/range/mask"),
+                    (
+                        "Sequence filter",
+                        &mut controls.sequence,
+                        "Value/range/list",
+                    ),
+                    (
+                        "Time (ms) filter",
+                        &mut controls.time_ms,
+                        "Value/range/list",
+                    ),
+                    ("Channel filter", &mut controls.channel, "Value/range/list"),
+                ] {
+                    if *panel == Panel::ComparisonTrace && label == "CAN ID" {
+                        trace_filter_field_with_accessible_name(
+                            ui,
+                            label,
+                            value,
+                            hint,
+                            "Comparison CAN ID",
+                        );
+                    } else {
+                        trace_filter_field(ui, label, value, hint);
+                    }
                 }
-            }
-            trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
-            if mode == TraceMode::Fixed {
-                trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
-                trace_filter_field(
-                    ui,
-                    "Cycle (ms) filter",
-                    &mut controls.cycle_ms,
-                    "Value/range/list",
+                trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
+                if mode == TraceMode::Fixed {
+                    trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
+                    trace_filter_field(
+                        ui,
+                        "Cycle (ms) filter",
+                        &mut controls.cycle_ms,
+                        "Value/range/list",
+                    );
+                }
+                ui.label("Frame format");
+                ui.selectable_value(&mut controls.format, None, "All");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+                ui.add_enabled(
+                    mode == TraceMode::Chronological,
+                    egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
-            }
-            ui.label("Frame format");
-            ui.selectable_value(&mut controls.format, None, "All");
-            ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-            ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-            ui.add_enabled(
-                mode == TraceMode::Chronological,
-                egui::Checkbox::new(&mut controls.follow, "Follow"),
-            );
-            if ui.button("Clear filters").clicked() {
-                controls.clear_filters();
-            }
-            active_filter_menu(ui, controls, mode);
-        });
-        let columns = ui.collapsing("Columns", |ui| {
+                if ui.button("Clear filters").clicked() {
+                    controls.clear_filters();
+                }
+                active_filter_menu(ui, controls, mode);
+            });
+        }
+        let columns_open = trace.columns_open;
+        let mut columns_body = |ui: &mut egui::Ui| {
             ui.horizontal_wrapped(|ui| {
                 let selected = if trace.selected_preset.is_empty() {
                     "Select preset"
@@ -648,11 +727,10 @@ impl Panels<'_> {
                     }
                 });
             }
-        });
-        if *panel == Panel::ComparisonTrace {
-            columns
-                .header_response
-                .accessible_name("Comparison Columns");
+        };
+        // The Columns toggle lives on the paging row; only its body is drawn here.
+        if columns_open {
+            columns_body(ui);
         }
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -766,11 +844,15 @@ impl Panels<'_> {
             let rows = match trace.rows(snapshot) {
                 Ok(rows) => rows,
                 Err(error) => {
+                    trace.matching_rows = 0;
                     ui.label(error);
                     return;
                 }
             };
-            ui.label(format!("Matching rows: {}", rows.len()));
+            if trace.matching_rows != rows.len() {
+                trace.matching_rows = rows.len();
+                ui.ctx().request_repaint();
+            }
             if rows.is_empty() {
                 ui.label("No frames match the current view.");
                 return;
@@ -870,15 +952,23 @@ impl Panels<'_> {
     }
 }
 
-fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
-    let active: Vec<_> = COLUMNS
+/// Columns with an active filter that apply in `mode` (Count and Cycle only in Fixed).
+fn active_filter_columns(
+    controls: &ModeControls,
+    mode: TraceMode,
+) -> Vec<&'static (Column, &'static str, f32)> {
+    COLUMNS
         .iter()
         .chain(OPTIONAL_COLUMNS.iter())
         .filter(|&&(column, _, _)| {
             (mode == TraceMode::Fixed || !matches!(column, Column::Count | Column::Cycle))
                 && controls.column_filter_active(column)
         })
-        .collect();
+        .collect()
+}
+
+fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+    let active = active_filter_columns(controls, mode);
     ui.menu_button(format!("Active filters: {}", active.len()), |ui| {
         if active.is_empty() {
             ui.label("No active view filters");
@@ -1306,6 +1396,7 @@ impl App {
             },
             comparison_trace: Trace {
                 columns: comparison_columns,
+                filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
@@ -1985,7 +2076,7 @@ fn default_layout() -> Layout<Panel> {
             size: SplitSize::Ratio(0.73),
             first: Box::new(Node::Split {
                 axis: SplitAxis::Vertical,
-                size: SplitSize::Ratio(0.64),
+                size: SplitSize::Ratio(DEFAULT_TRACE_SPLIT),
                 first: Box::new(tabs(Panel::Trace)),
                 // Signals and Plot share the Comparison Trace tab group so
                 // the Trace panels keep their size.
@@ -2622,6 +2713,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(presets.len(), 16);
+    }
+
+    #[test]
+    fn comparison_view_collapses_filters_by_default_without_touching_state() {
+        assert!(
+            Trace::default().filters_open,
+            "primary keeps its filters visible"
+        );
+        const { assert!(!COMPARISON_FILTERS_OPEN_BY_DEFAULT) };
+        const { assert!(DEFAULT_TRACE_SPLIT > 0.4 && DEFAULT_TRACE_SPLIT < 0.7) };
+        let mut collapsed = Trace {
+            filters_open: false,
+            ..Trace::default()
+        };
+        collapsed.controls.get_mut(TraceMode::Chronological).id = "123".to_owned();
+        // Collapsing only hides the editor: the filter stays active and counted.
+        let controls = collapsed.controls.get(TraceMode::Chronological);
+        assert_eq!(
+            active_filter_columns(controls, TraceMode::Chronological).len(),
+            1
+        );
+        assert_eq!(filters_toggle_label(false, 1), "Filters (1 active)");
+        assert_eq!(filters_toggle_label(false, 0), "Filters");
+        assert_eq!(filters_toggle_label(true, 3), "Filters");
+        // The other view and the other mode keep their own state.
+        assert!(Trace::default()
+            .controls
+            .get(TraceMode::Chronological)
+            .id
+            .is_empty());
+        let fixed = collapsed.controls.get(TraceMode::Fixed);
+        assert!(active_filter_columns(fixed, TraceMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn restored_active_filters_expand_the_filter_row_and_none_leaves_it_collapsed() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace {
+            filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
+            ..Trace::default()
+        };
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, None);
+        assert!(
+            !comparison.filters_open,
+            "no active filter keeps it collapsed"
+        );
+
+        let mut saved = trace_controls::TracePreferences::default();
+        saved.fixed.data = "12 AB".into();
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, Some(saved));
+        assert!(comparison.filters_open, "restored filter must be visible");
+        assert!(primary.filters_open);
+        assert_eq!(
+            comparison_filters_accessible_name(2),
+            "Comparison Filters (2 active)"
+        );
+        assert_eq!(comparison_filters_accessible_name(0), "Comparison Filters");
     }
 
     #[test]
