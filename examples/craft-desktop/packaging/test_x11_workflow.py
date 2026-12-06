@@ -865,6 +865,15 @@ def verify_trace_preferences(app):
         "manual comparison scroll should clear Follow",
     )
     find("Capturing", "label")
+    scrolled_sequence = poll(
+        lambda nodes: (
+            max(sequences)
+            if (sequences := trace_row_sequences(nodes, "comparison"))
+            and max(sequences) < live_sequence
+            else None
+        ),
+        "manual comparison scroll did not move the view away from the live rows",
+    )
 
     follow_x, follow_y = trace_follow_position("comparison")
     subprocess.run(
@@ -880,7 +889,7 @@ def verify_trace_preferences(app):
         lambda nodes: (
             True
             if (sequences := trace_row_sequences(nodes, "comparison"))
-            and max(sequences) >= live_sequence
+            and max(sequences) > max(live_sequence, scrolled_sequence)
             else None
         ),
         "comparison Follow did not return to the live rows",

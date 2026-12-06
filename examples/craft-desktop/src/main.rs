@@ -274,6 +274,14 @@ fn left_vertical_end(
     was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
 }
 
+/// Scroll-state salt per Trace mode, so modes never share a scroll offset.
+fn trace_scroll_id_salt(mode: TraceMode) -> &'static str {
+    match mode {
+        TraceMode::Chronological => "trace-rows-chronological",
+        TraceMode::Fixed => "trace-rows-fixed",
+    }
+}
+
 fn should_queue_follow_scroll(
     mode: TraceMode,
     follow: bool,
@@ -960,7 +968,12 @@ impl Panels<'_> {
                 && controls.sort == Column::Sequence
                 && !controls.descending;
             let row_columns = visible_columns(mode, &trace.columns);
-            let mut scroll = egui::ScrollArea::vertical().stick_to_bottom(follow);
+            // Each mode keeps its own scroll state: a Fixed offset must never be
+            // inherited by a following chronological view, where it would read as
+            // a manual scroll away from the live end and pause Follow.
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(trace_scroll_id_salt(mode))
+                .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
@@ -3139,6 +3152,14 @@ mod tests {
         assert!(!left_vertical_end(true, 300.0, 400.0, 0.0));
         // Ignore sub-point layout jitter at the end.
         assert!(!left_vertical_end(true, 1_000.0, 400.0, 599.5));
+    }
+
+    #[test]
+    fn trace_modes_use_distinct_scroll_state() {
+        assert_ne!(
+            trace_scroll_id_salt(TraceMode::Chronological),
+            trace_scroll_id_salt(TraceMode::Fixed)
+        );
     }
 
     #[test]
