@@ -68,6 +68,8 @@ fn discovery_distinguishes_models_without_opening_usb() {
         }
     }
     fs::write(root.join("1-1/serial"), "123456\n").unwrap();
+    fs::create_dir(root.join("interface-without-vendor")).unwrap();
+    #[cfg(target_os = "linux")]
     fs::create_dir(root.join("1-1:1.0")).unwrap();
     let found = canexus_hardware::vn1600::discover_at(&root).unwrap();
     assert_eq!(found.len(), 3);
