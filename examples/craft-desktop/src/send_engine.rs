@@ -1,0 +1,1509 @@
+//! Toolkit-independent transmit engine of the desktop Send panel (DEV-012).
+//!
+//! The engine wraps the sans-IO [`TxScheduler`] and owns everything the
+//! virtual capture worker needs to run it: the explicit arming state,
+//! row-to-job bookkeeping, an outbox of requests that were polled but not yet
+//! executed, per-row counters and a bounded event log. It never touches a
+//! clock, thread or channel: the worker passes monotonic `Duration` time in,
+//! executes the returned [`TxEmission`]s on the virtual adapter and reports
+//! them back through [`TxEngine::confirm`] / [`TxEngine::fail`].
+//!
+//! # Safety posture (REQ-TX-007/008/009/017; authorization defaults OPEN)
+//!
+//! The strictest behaviour is implemented. A fresh engine is disarmed and has
+//! no jobs. [`TxCommand::Start`] is refused while disarmed; the scheduler
+//! never even sees the request. Arming is per engine (per capture session),
+//! is never persisted, and disarming stops every job. Only the registered
+//! virtual channels exist, so physical targets cannot be reached from here.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags, CanId},
+    dbc::import::DbcMessage,
+    event::ChannelId,
+    time::TimestampOrigin,
+    transmit::{
+        DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
+        TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
+    },
+};
+
+/// Virtual channels the desktop capture exposes as transmit targets.
+pub const VIRTUAL_CHANNELS: [u32; 2] = [0, 1];
+/// Retained entries of the TX event log.
+pub const LOG_LIMIT: usize = 64;
+/// Retained per-row status entries; older inactive rows are forgotten first.
+pub const STATUS_ROW_LIMIT: usize = 256;
+/// Retained job-to-row mappings for completed jobs awaiting confirmations.
+const JOB_MAP_LIMIT: usize = 1024;
+/// Lateness up to this value is not counted as late (host loop granularity).
+pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
+/// Maximum scheduler events consumed per collection pass.
+const EVENT_BATCH: usize = 256;
+
+/// Identifier of one Send panel row, chosen by the UI.
+pub type RowId = u64;
+
+/// When a row transmits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Schedule {
+    /// One frame, immediately.
+    OneShot,
+    /// Periodic frames (REQ-TX-003).
+    Cyclic {
+        /// Delay before the first frame.
+        initial_delay: Duration,
+        /// Period between frames; must be non-zero.
+        period: Duration,
+        /// Number of frames, or unbounded.
+        repetitions: Option<u32>,
+    },
+}
+
+/// What a row transmits.
+#[derive(Clone, Debug)]
+pub enum RowJob {
+    /// A literal frame.
+    Frame {
+        /// Target virtual channel.
+        channel: ChannelId,
+        /// Frame to send.
+        frame: CanFrame,
+        /// Timing.
+        schedule: Schedule,
+    },
+    /// A frame encoded from DBC physical values (REQ-TX-005).
+    Dbc {
+        /// Target virtual channel.
+        channel: ChannelId,
+        /// Frame identifier.
+        id: CanId,
+        /// Frame flags (format, bit-rate switch).
+        flags: CanFrameFlags,
+        /// Message definition.
+        message: Arc<DbcMessage>,
+        /// Physical values of the active signals.
+        values: Vec<(String, f64)>,
+        /// Timing.
+        schedule: Schedule,
+    },
+}
+
+/// What the worker knows about one Send row: the data a trigger needs to
+/// start the row's job without a UI round trip.
+#[derive(Clone, Debug)]
+pub struct RowDefinition {
+    /// Row name shown in notifications.
+    pub name: String,
+    /// The job the row would start now, or why it cannot start.
+    pub job: Result<RowJob, String>,
+}
+
+/// Worker-side registry of Send row definitions, keyed by row id.
+///
+/// The UI replaces it wholesale (at most [`crate::send_model::MAX_ROWS`]
+/// entries, so it is bounded by construction); the capture worker only reads
+/// one entry at the moment a trigger fires. A row that was deleted is gone,
+/// so a trigger referencing it is refused.
+///
+/// Edits are versioned: the UI bumps the *edit generation* synchronously
+/// when a row changes ([`Self::mark_edited`]) and stores the generation it
+/// published ([`Self::replace`]). While `published < edit` the registry is
+/// [stale](Self::is_stale) and the worker refuses trigger starts instead of
+/// sending an old definition.
+#[derive(Debug, Default)]
+pub struct JobTable {
+    rows: std::sync::Mutex<BTreeMap<RowId, RowDefinition>>,
+    edit_generation: std::sync::atomic::AtomicU64,
+    published_generation: std::sync::atomic::AtomicU64,
+}
+
+impl JobTable {
+    /// Records that a row changed; returns the new edit generation.
+    pub fn mark_edited(&self) -> u64 {
+        self.edit_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Whether an edit has not been published yet.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < self
+                .edit_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Replaces the rows with the state of edit generation `generation`
+    /// without blocking. Returns `false` (nothing changed) if the worker is
+    /// reading right now; the caller retries on the next frame. The previous
+    /// map is dropped after the lock is released.
+    pub fn replace(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+        let old = match self.rows.try_lock() {
+            Ok(mut guard) => std::mem::replace(&mut *guard, rows),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::replace(&mut *poisoned.into_inner(), rows)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.published_generation
+            .fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
+        drop(old);
+        true
+    }
+
+    /// The current edit generation, for tests.
+    #[cfg(test)]
+    pub(crate) fn edit_generation(&self) -> u64 {
+        self.edit_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Holds the row lock like a reading worker, for tests.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RowId, RowDefinition>> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The definition of one row (worker side; clones a single entry).
+    #[must_use]
+    pub fn get(&self, row: RowId) -> Option<RowDefinition> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&row)
+            .cloned()
+    }
+}
+
+/// Shared handle to the [`JobTable`].
+pub type JobRegistry = std::sync::Arc<JobTable>;
+
+/// A request from the UI thread to the transmit engine.
+#[derive(Clone, Debug)]
+pub enum TxCommand {
+    /// Arms (`true`) or disarms (`false`) transmission. Disarming also stops
+    /// every job.
+    Arm(bool),
+    /// Starts the job of one row. Refused unless armed.
+    Start {
+        /// Row that owns the job.
+        row: RowId,
+        /// Job description.
+        job: RowJob,
+    },
+    /// Stops the job of one row.
+    Stop(RowId),
+    /// Central stop (REQ-TX-007).
+    StopAll,
+    /// Replaces the active signal values of a running DBC row. Same signal
+    /// set: in-place re-encode. Different set (multiplexor change): the job is
+    /// restarted, because the core cannot remove a signal from a job.
+    SetSignals {
+        /// Row.
+        row: RowId,
+        /// Physical values of the now-active signals.
+        values: Vec<(String, f64)>,
+    },
+}
+
+/// A frame the virtual adapter must emit as a Tx observation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TxEmission {
+    /// Request to confirm or fail afterwards.
+    pub request: RequestId,
+    /// Target channel.
+    pub channel: ChannelId,
+    /// Frame.
+    pub frame: CanFrame,
+    /// Scheduler time at which the request was made.
+    pub requested_at: Duration,
+}
+
+/// Lifecycle of a row's job.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RowState {
+    /// Never started in this session.
+    #[default]
+    Idle,
+    /// The job is active.
+    Running,
+    /// The job sent everything it was asked to.
+    Completed,
+    /// The job was stopped (row stop, Stop all, disarm, capture stop).
+    Stopped,
+    /// Start was refused.
+    Rejected,
+}
+
+/// Counters and state of one row (REQ-TX-003 scheduling status).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowStatus {
+    /// Job state.
+    pub state: RowState,
+    /// Frames requested from the adapter.
+    pub requested: u64,
+    /// Frames the virtual adapter confirmed.
+    pub confirmed: u64,
+    /// Requests later than [`LATE_TOLERANCE`].
+    pub late: u64,
+    /// Requests the adapter failed.
+    pub failed: u64,
+    /// Cyclic slots skipped after a stall.
+    pub missed: u64,
+    /// Last error, if any.
+    pub error: Option<String>,
+    /// Adapter time of the last confirmation.
+    pub last_confirmed: Option<Duration>,
+}
+
+/// One running job as listed in the Send panel (REQ-TX-007).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveRow {
+    /// Owning row.
+    pub row: RowId,
+    /// Job category.
+    pub kind: TxJobKind,
+    /// Frames requested so far.
+    pub frames_requested: u64,
+    /// Time remaining until the next slot (zero when due).
+    pub next_due: Duration,
+}
+
+/// One TX event for display (REQ-TX-010).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    /// Event time in the engine's time base.
+    pub at: Duration,
+    /// Whether `at` is a request time, a confirmation or a report.
+    pub timestamp: TxTimestampKind,
+    /// Row concerned, when known.
+    pub row: Option<RowId>,
+    /// Human readable text.
+    pub text: String,
+}
+
+/// Aggregate counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Totals {
+    /// Frames requested.
+    pub requested: u64,
+    /// Late requests.
+    pub late: u64,
+    /// Skipped cyclic slots.
+    pub missed_slots: u64,
+    /// Failed requests.
+    pub failed: u64,
+    /// Scheduler events dropped by its bounded queue.
+    pub events_dropped: u64,
+    /// Requests withdrawn before execution.
+    pub cancelled: u64,
+    /// Requests awaiting execution or confirmation.
+    pub pending: usize,
+}
+
+/// Snapshot published to the UI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TxStatus {
+    /// Whether transmission is currently armed.
+    pub armed: bool,
+    /// The engine was disposed (capture stopped); nothing can start.
+    pub disposed: bool,
+    /// Per-row state.
+    pub rows: BTreeMap<RowId, RowStatus>,
+    /// Running jobs.
+    pub active: Vec<ActiveRow>,
+    /// Most recent events, oldest first.
+    pub log: Vec<LogEntry>,
+    /// Last command-level message (not tied to one row).
+    pub notice: Option<String>,
+    /// Aggregate counters.
+    pub totals: Totals,
+}
+
+/// Active DBC job data needed for in-place updates and restarts.
+struct DbcRun {
+    channel: ChannelId,
+    id: CanId,
+    flags: CanFrameFlags,
+    message: Arc<DbcMessage>,
+    values: Vec<(String, f64)>,
+    schedule: Schedule,
+}
+
+struct Running {
+    job: JobId,
+    dbc: Option<DbcRun>,
+}
+
+/// The transmit engine. See the module documentation.
+pub struct TxEngine {
+    scheduler: TxScheduler,
+    armed: bool,
+    disposed: bool,
+    outbox: VecDeque<TxRequest>,
+    running: HashMap<RowId, Running>,
+    job_rows: BTreeMap<JobId, RowId>,
+    rows: BTreeMap<RowId, RowStatus>,
+    log: VecDeque<LogEntry>,
+    notice: Option<String>,
+    dirty: bool,
+    now: Duration,
+}
+
+impl Default for TxEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TxEngine {
+    /// Creates a disarmed engine with the virtual channels registered.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the fixed configuration is valid and the channel
+    /// count is below the scheduler's limit.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = TxConfig {
+            late_tolerance: LATE_TOLERANCE,
+            ..TxConfig::default()
+        };
+        let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
+        for channel in VIRTUAL_CHANNELS {
+            scheduler
+                .register_channel(ChannelId::new(channel), TargetKind::Virtual)
+                .expect("fixed virtual channels");
+        }
+        Self {
+            scheduler,
+            armed: false,
+            disposed: false,
+            outbox: VecDeque::new(),
+            running: HashMap::new(),
+            job_rows: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            log: VecDeque::new(),
+            notice: None,
+            dirty: true,
+            now: Duration::ZERO,
+        }
+    }
+
+    /// Whether transmission is currently armed (the check a manual Start and
+    /// a trigger-initiated start both rely on).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed && !self.disposed
+    }
+
+    /// Whether the row currently has a running job.
+    #[must_use]
+    pub fn is_running(&self, row: RowId) -> bool {
+        self.running.contains_key(&row)
+    }
+
+    /// Last start error of the row, if its start was refused.
+    #[must_use]
+    pub fn row_error(&self, row: RowId) -> Option<String> {
+        self.rows.get(&row).and_then(|status| status.error.clone())
+    }
+
+    /// Whether the status changed since the last [`Self::take_dirty`].
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Applies one UI command at engine time `now`.
+    pub fn apply(&mut self, command: TxCommand, now: Duration) {
+        self.dirty = true;
+        self.now = self.now.max(now);
+        match command {
+            TxCommand::Arm(true) => {
+                if self.disposed {
+                    self.notice = Some("Capture stopped; start a new capture to transmit".into());
+                } else {
+                    self.armed = true;
+                    self.notice = None;
+                }
+            }
+            TxCommand::Arm(false) => {
+                self.armed = false;
+                self.stop_every_job();
+            }
+            TxCommand::StopAll => self.stop_every_job(),
+            TxCommand::Stop(row) => self.stop_row(row),
+            TxCommand::Start { row, job } => self.start(row, job, now),
+            TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
+        }
+        self.collect_events();
+    }
+
+    /// Polls the scheduler and returns up to `budget` frames to emit now.
+    ///
+    /// Requests beyond the budget stay queued in the outbox and are dropped
+    /// if their job is stopped first (`drain_cancelled`).
+    pub fn step(&mut self, now: Duration, budget: usize) -> Vec<TxEmission> {
+        if self.disposed {
+            return Vec::new();
+        }
+        self.now = self.now.max(now);
+        match self.scheduler.poll(now) {
+            Ok(requests) => self.outbox.extend(requests),
+            Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
+        }
+        if let Err(error) = self.scheduler.expire_pending(now) {
+            self.notice = Some(format!("Scheduler: {error:?}"));
+        }
+        self.purge_cancelled();
+        let count = budget.min(self.outbox.len());
+        let emissions: Vec<TxEmission> = self
+            .outbox
+            .drain(..count)
+            .map(|request| TxEmission {
+                request: request.request,
+                channel: request.channel,
+                frame: request.frame,
+                requested_at: request.requested_at,
+            })
+            .collect();
+        self.collect_events();
+        emissions
+    }
+
+    /// Reports that the virtual adapter emitted the frame at adapter time `at`.
+    pub fn confirm(&mut self, request: RequestId, at: Duration) {
+        if let Err(error) = self
+            .scheduler
+            .confirm(request, at, TimestampOrigin::Synthetic)
+        {
+            self.notice = Some(format!("Confirmation refused: {error:?}"));
+        }
+        self.collect_events();
+    }
+
+    /// Reports that the adapter could not emit the frame.
+    pub fn fail(&mut self, request: RequestId, error: TxFailure) {
+        if let Err(error) = self.scheduler.fail(request, error) {
+            self.notice = Some(format!("Failure report refused: {error:?}"));
+        }
+        self.collect_events();
+    }
+
+    /// Time at which the engine next needs [`Self::step`], if any.
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Duration> {
+        if self.disposed {
+            None
+        } else if self.outbox.is_empty() {
+            self.scheduler.next_due()
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    /// Stops and disposes every job and refuses further starts (REQ-TX-009).
+    pub fn dispose(&mut self, reason: DisposeReason) {
+        self.scheduler.dispose(reason);
+        self.armed = false;
+        self.disposed = true;
+        self.dirty = true;
+        self.purge_cancelled();
+        self.outbox.clear();
+        self.running.clear();
+        for status in self.rows.values_mut() {
+            if status.state == RowState::Running {
+                status.state = RowState::Stopped;
+            }
+        }
+        self.collect_events();
+    }
+
+    /// Builds the snapshot for the UI.
+    #[must_use]
+    pub fn snapshot(&self) -> TxStatus {
+        let stats = self.scheduler.stats();
+        let active = self
+            .scheduler
+            .active_jobs()
+            .into_iter()
+            .filter_map(|job| {
+                let row = *self.job_rows.get(&job.id)?;
+                Some(ActiveRow {
+                    row,
+                    kind: job.kind,
+                    frames_requested: job.frames_requested,
+                    next_due: job.next_due.saturating_sub(self.now),
+                })
+            })
+            .collect();
+        TxStatus {
+            armed: self.armed,
+            disposed: self.disposed,
+            rows: self.rows.clone(),
+            active,
+            log: self.log.iter().cloned().collect(),
+            notice: self.notice.clone(),
+            totals: Totals {
+                requested: stats.requested,
+                late: stats.late,
+                missed_slots: stats.missed_slots,
+                failed: self.rows.values().map(|row| row.failed).sum(),
+                events_dropped: stats.events_dropped,
+                cancelled: stats.cancelled,
+                pending: self.scheduler.pending_requests(),
+            },
+        }
+    }
+
+    fn start(&mut self, row: RowId, job: RowJob, now: Duration) {
+        if self.disposed {
+            self.reject(row, "Capture stopped; start a new capture to transmit");
+            return;
+        }
+        if !self.armed {
+            self.reject(row, "Transmission is not armed");
+            return;
+        }
+        if self.running.contains_key(&row) {
+            self.status_mut(row).error = Some("Already running; stop it first".into());
+            return;
+        }
+        let channel = job_channel(&job);
+        let (spec, dbc) = match build_spec(job) {
+            Ok(built) => built,
+            Err(message) => {
+                self.reject(row, &message);
+                return;
+            }
+        };
+        let auth = TxAuthorization::new([channel]);
+        match self.scheduler.start(spec, &auth, now) {
+            Ok(job) => {
+                self.bind(row, job, dbc);
+                let status = self.status_mut(row);
+                *status = RowStatus {
+                    state: RowState::Running,
+                    ..RowStatus::default()
+                };
+            }
+            Err(error) => self.reject(row, &format!("Start refused: {error:?}")),
+        }
+    }
+
+    fn bind(&mut self, row: RowId, job: JobId, dbc: Option<DbcRun>) {
+        self.running.insert(row, Running { job, dbc });
+        self.job_rows.insert(job, row);
+        // Forget the oldest mappings of jobs that are no longer running.
+        while self.job_rows.len() > JOB_MAP_LIMIT {
+            let stale = self.job_rows.iter().find_map(|(job, row)| {
+                (self.running.get(row).map(|r| r.job) != Some(*job)).then_some(*job)
+            });
+            match stale {
+                Some(job) => {
+                    self.job_rows.remove(&job);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn reject(&mut self, row: RowId, message: &str) {
+        let status = self.status_mut(row);
+        status.state = RowState::Rejected;
+        status.error = Some(message.to_owned());
+        self.push_log(
+            self.now,
+            TxTimestampKind::Report,
+            Some(row),
+            format!("rejected: {message}"),
+        );
+    }
+
+    fn stop_row(&mut self, row: RowId) {
+        let Some(running) = self.running.remove(&row) else {
+            self.cancel_finished_requests(row);
+            return;
+        };
+        if let Err(error) = self.scheduler.stop(running.job) {
+            self.notice = Some(format!("Stop failed: {error:?}"));
+        }
+        self.status_mut(row).state = RowState::Stopped;
+        self.purge_cancelled();
+    }
+
+    /// A completed job can still have its final request queued in the outbox;
+    /// a Stop withdraws it. The core has no cancel for finished jobs, so the
+    /// request is failed and the resulting failure is not charged to the row.
+    fn cancel_finished_requests(&mut self, row: RowId) {
+        let jobs: Vec<JobId> = self
+            .job_rows
+            .iter()
+            .filter(|(_, owner)| **owner == row)
+            .map(|(job, _)| *job)
+            .collect();
+        let (withdrawn, kept): (Vec<_>, Vec<_>) = self
+            .outbox
+            .drain(..)
+            .partition(|request| jobs.contains(&request.job));
+        self.outbox = kept.into();
+        if withdrawn.is_empty() {
+            return;
+        }
+        for request in &withdrawn {
+            let _ = self.scheduler.fail(request.request, TxFailure::Rejected);
+        }
+        self.collect_events();
+        let count = withdrawn.len() as u64;
+        let status = self.status_mut(row);
+        status.failed = status.failed.saturating_sub(count);
+        status.error = None;
+        status.state = RowState::Stopped;
+    }
+
+    fn stop_every_job(&mut self) {
+        self.scheduler.stop_all();
+        for row in self.running.keys().copied().collect::<Vec<_>>() {
+            self.status_mut(row).state = RowState::Stopped;
+        }
+        self.running.clear();
+        self.purge_cancelled();
+    }
+
+    fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
+        let Some(running) = self.running.get_mut(&row) else {
+            return;
+        };
+        let job = running.job;
+        let Some(dbc) = running.dbc.as_mut() else {
+            self.status_mut(row).error = Some("Row is not DBC driven".into());
+            return;
+        };
+        let same_set = values.len() == dbc.values.len()
+            && values
+                .iter()
+                .all(|(name, _)| dbc.values.iter().any(|(known, _)| known == name));
+        if same_set {
+            let mut failure = None;
+            for (name, value) in &values {
+                let current = dbc.values.iter_mut().find(|(known, _)| known == name);
+                let Some(current) = current else { continue };
+                if current.1 == *value {
+                    continue;
+                }
+                match self.scheduler.update_signal(job, name, *value) {
+                    Ok(()) => current.1 = *value,
+                    Err(error) => failure = Some(format!("{name}: {error:?}")),
+                }
+            }
+            self.status_mut(row).error = failure;
+            return;
+        }
+        // A different active set cannot be expressed as signal updates.
+        let Some(Running {
+            dbc: Some(mut previous),
+            job,
+        }) = self.running.remove(&row)
+        else {
+            return;
+        };
+        // Keep the cyclic phase and the remaining count across the restart.
+        let (frames, next_due) = self
+            .scheduler
+            .active_jobs()
+            .into_iter()
+            .find(|active| active.id == job)
+            .map_or((0, now), |active| {
+                (active.frames_requested, active.next_due)
+            });
+        if let Err(error) = self.scheduler.stop(job) {
+            self.notice = Some(format!("Restart failed: {error:?}"));
+        }
+        self.purge_cancelled();
+        previous.values = values;
+        if let Schedule::Cyclic {
+            period,
+            repetitions,
+            ..
+        } = previous.schedule
+        {
+            let remaining = repetitions
+                .map(|total| u32::try_from(u64::from(total).saturating_sub(frames)).unwrap_or(0));
+            if remaining == Some(0) {
+                self.status_mut(row).state = RowState::Completed;
+                return;
+            }
+            previous.schedule = Schedule::Cyclic {
+                initial_delay: next_due.saturating_sub(now),
+                period,
+                repetitions: remaining,
+            };
+        }
+        let counters = self.rows.get(&row).cloned().unwrap_or_default();
+        self.start(
+            row,
+            RowJob::Dbc {
+                channel: previous.channel,
+                id: previous.id,
+                flags: previous.flags,
+                message: previous.message,
+                values: previous.values,
+                schedule: previous.schedule,
+            },
+            now,
+        );
+        // Counters survive the restart; the error of a failed restart stays.
+        let status = self.status_mut(row);
+        if status.state == RowState::Running {
+            status.requested = counters.requested;
+            status.confirmed = counters.confirmed;
+            status.late = counters.late;
+            status.failed = counters.failed;
+            status.missed = counters.missed;
+            status.last_confirmed = counters.last_confirmed;
+        }
+    }
+
+    fn purge_cancelled(&mut self) {
+        let cancelled: HashSet<RequestId> = self.scheduler.drain_cancelled().into_iter().collect();
+        if !cancelled.is_empty() {
+            self.outbox
+                .retain(|request| !cancelled.contains(&request.request));
+        }
+    }
+
+    fn status_mut(&mut self, row: RowId) -> &mut RowStatus {
+        self.dirty = true;
+        if !self.rows.contains_key(&row) {
+            while self.rows.len() >= STATUS_ROW_LIMIT {
+                let stale = self
+                    .rows
+                    .keys()
+                    .copied()
+                    .find(|key| !self.running.contains_key(key));
+                match stale {
+                    Some(key) => {
+                        self.rows.remove(&key);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.rows.entry(row).or_default()
+    }
+
+    fn push_log(
+        &mut self,
+        at: Duration,
+        timestamp: TxTimestampKind,
+        row: Option<RowId>,
+        text: String,
+    ) {
+        if self.log.len() >= LOG_LIMIT {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogEntry {
+            at,
+            timestamp,
+            row,
+            text,
+        });
+        self.dirty = true;
+    }
+
+    fn collect_events(&mut self) {
+        loop {
+            let events = self.scheduler.drain_events(EVENT_BATCH);
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                self.handle_event(&event);
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: &TxEvent) {
+        let row_of = |engine: &Self, job: JobId| engine.job_rows.get(&job).copied();
+        let (at, stamp) = (event.at, event.timestamp);
+        match &event.kind {
+            TxEventKind::Requested {
+                job,
+                channel,
+                late,
+                request,
+                ..
+            } => {
+                let row = row_of(self, *job);
+                if let Some(row) = row {
+                    let status = self.status_mut(row);
+                    status.requested += 1;
+                    if *late > LATE_TOLERANCE {
+                        status.late += 1;
+                    }
+                }
+                self.push_log(
+                    at,
+                    stamp,
+                    row,
+                    format!(
+                        "request #{} on CAN {} (late {:.2} ms)",
+                        request.get(),
+                        u64::from(channel.get()) + 1,
+                        late.as_secs_f64() * 1e3
+                    ),
+                );
+            }
+            TxEventKind::Confirmed {
+                job,
+                channel,
+                request,
+            } => {
+                let row = row_of(self, *job);
+                if let Some(row) = row {
+                    let status = self.status_mut(row);
+                    status.confirmed += 1;
+                    status.last_confirmed = Some(at);
+                }
+                self.push_log(
+                    at,
+                    stamp,
+                    row,
+                    format!(
+                        "confirmed #{} on CAN {}",
+                        request.get(),
+                        u64::from(channel.get()) + 1
+                    ),
+                );
+            }
+            TxEventKind::Failed {
+                job,
+                request,
+                error,
+                ..
+            } => {
+                let row = row_of(self, *job);
+                if let Some(row) = row {
+                    let status = self.status_mut(row);
+                    status.failed += 1;
+                    status.error = Some(format!("Transmission failed: {error:?}"));
+                }
+                self.push_log(
+                    at,
+                    stamp,
+                    row,
+                    format!("failed #{}: {error:?}", request.get()),
+                );
+            }
+            TxEventKind::JobCompleted { job } => {
+                if let Some(row) = row_of(self, *job) {
+                    if self.running.get(&row).map(|r| r.job) == Some(*job) {
+                        self.running.remove(&row);
+                    }
+                    self.status_mut(row).state = RowState::Completed;
+                    self.push_log(at, stamp, Some(row), "completed".into());
+                }
+            }
+            TxEventKind::JobStopped { job, reason } => {
+                if let Some(row) = row_of(self, *job) {
+                    self.push_log(at, stamp, Some(row), format!("stopped ({reason:?})"));
+                }
+            }
+            TxEventKind::SlotsSkipped { job, count } => {
+                let row = row_of(self, *job);
+                if let Some(row) = row {
+                    self.status_mut(row).missed += count;
+                }
+                self.push_log(at, stamp, row, format!("{count} cyclic slots skipped"));
+            }
+            TxEventKind::Rejected { job, error } => {
+                let row = job.and_then(|job| row_of(self, job));
+                self.push_log(at, stamp, row, format!("rejected: {error:?}"));
+            }
+            TxEventKind::Cancelled { request, job, .. } => {
+                let row = row_of(self, *job);
+                self.push_log(at, stamp, row, format!("cancelled #{}", request.get()));
+            }
+            TxEventKind::Disposed { reason } => {
+                self.push_log(at, stamp, None, format!("disposed ({reason:?})"));
+            }
+            TxEventKind::JobStarted { job } => {
+                let row = row_of(self, *job);
+                self.push_log(at, stamp, row, "started".into());
+            }
+            TxEventKind::JobTimeout { .. } | TxEventKind::SequenceResync { .. } => {}
+        }
+    }
+}
+
+fn job_channel(job: &RowJob) -> ChannelId {
+    match job {
+        RowJob::Frame { channel, .. } | RowJob::Dbc { channel, .. } => *channel,
+    }
+}
+
+/// Translates a row job into a scheduler specification.
+fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
+    match job {
+        RowJob::Frame {
+            channel,
+            frame,
+            schedule: Schedule::OneShot,
+        } => Ok((TxJobSpec::OneShot { channel, frame }, None)),
+        RowJob::Frame {
+            channel,
+            frame,
+            schedule:
+                Schedule::Cyclic {
+                    initial_delay,
+                    period,
+                    repetitions,
+                },
+        } => Ok((
+            TxJobSpec::Cyclic {
+                channel,
+                frame,
+                initial_delay,
+                period,
+                repetitions,
+            },
+            None,
+        )),
+        RowJob::Dbc {
+            channel,
+            id,
+            flags,
+            message,
+            values,
+            schedule: Schedule::OneShot,
+        } => {
+            let refs: Vec<(&str, f64)> = values.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let frame = message
+                .encode_frame(id, flags, &refs)
+                .map_err(|error| format!("Cannot encode {}: {error:?}", message.name))?;
+            Ok((TxJobSpec::OneShot { channel, frame }, None))
+        }
+        RowJob::Dbc {
+            channel,
+            id,
+            flags,
+            message,
+            values,
+            schedule:
+                schedule @ Schedule::Cyclic {
+                    initial_delay,
+                    period,
+                    repetitions,
+                },
+        } => Ok((
+            TxJobSpec::SignalDriven {
+                channel,
+                id,
+                flags,
+                message: (*message).clone(),
+                values: values.clone(),
+                initial_delay,
+                period,
+                repetitions,
+            },
+            Some(DbcRun {
+                channel,
+                id,
+                flags,
+                message,
+                values,
+                schedule,
+            }),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dbc_library::{import_text, DbcLibrary, DEMO_DBC};
+    use canexus_core::can::CanFrameFlags;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn at(ms: u64) -> Duration {
+        MS * u32::try_from(ms).unwrap()
+    }
+
+    fn frame(id: u16, data: &[u8]) -> CanFrame {
+        CanFrame::new(
+            CanId::standard(id).unwrap(),
+            CanFrameFlags::CLASSIC,
+            u8::try_from(data.len()).unwrap(),
+            data,
+        )
+        .unwrap()
+    }
+
+    fn job(channel: u32, data: &[u8], schedule: Schedule) -> RowJob {
+        RowJob::Frame {
+            channel: ChannelId::new(channel),
+            frame: frame(0x321, data),
+            schedule,
+        }
+    }
+
+    fn cyclic(delay: u64, period: u64, reps: Option<u32>) -> Schedule {
+        Schedule::Cyclic {
+            initial_delay: at(delay),
+            period: at(period),
+            repetitions: reps,
+        }
+    }
+
+    fn armed() -> TxEngine {
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), Duration::ZERO);
+        engine
+    }
+
+    /// Steps the engine in 1 ms increments and loops every frame back.
+    fn run(engine: &mut TxEngine, from: u64, to: u64) -> Vec<TxEmission> {
+        let mut out = Vec::new();
+        for ms in from..=to {
+            for emission in engine.step(at(ms), 16) {
+                engine.confirm(emission.request, at(ms));
+                out.push(emission);
+            }
+        }
+        out
+    }
+
+    fn demo_message(name: &str) -> (CanId, Arc<DbcMessage>) {
+        let entry = import_text(
+            DbcLibrary::default().allocate_id(),
+            "demo".into(),
+            None,
+            DEMO_DBC,
+            false,
+        )
+        .unwrap();
+        let message = entry
+            .messages
+            .iter()
+            .find(|m| m.message.name == name)
+            .unwrap();
+        (message.can_id, Arc::clone(&message.message))
+    }
+
+    #[test]
+    fn disarmed_engine_never_sends_and_reports_the_refusal() {
+        let mut engine = TxEngine::new();
+        assert!(!engine.snapshot().armed);
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], Schedule::OneShot),
+            },
+            Duration::ZERO,
+        );
+        assert!(run(&mut engine, 0, 50).is_empty());
+        let status = engine.snapshot();
+        let row = &status.rows[&1];
+        assert_eq!(row.state, RowState::Rejected);
+        assert!(row.error.as_deref().unwrap().contains("not armed"));
+        assert_eq!(status.totals.requested, 0);
+        assert!(status.active.is_empty());
+    }
+
+    #[test]
+    fn armed_one_shot_emits_exactly_one_frame_and_completes() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 7,
+                job: job(1, &[0xde, 0xad], Schedule::OneShot),
+            },
+            Duration::ZERO,
+        );
+        let sent = run(&mut engine, 0, 100);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].channel, ChannelId::new(1));
+        assert_eq!(sent[0].frame.data(), &[0xde, 0xad]);
+        let status = engine.snapshot();
+        let row = &status.rows[&7];
+        assert_eq!(
+            (row.state, row.requested, row.confirmed),
+            (RowState::Completed, 1, 1)
+        );
+        assert!(status.active.is_empty());
+        assert_eq!(status.totals.pending, 0);
+        // The log distinguishes request time from confirmation time.
+        assert!(status
+            .log
+            .iter()
+            .any(|e| e.timestamp == TxTimestampKind::Request));
+        assert!(status.log.iter().any(|e| matches!(
+            e.timestamp,
+            TxTimestampKind::Confirmation(TimestampOrigin::Synthetic)
+        )));
+    }
+
+    #[test]
+    fn cyclic_job_honours_delay_period_and_repetitions_in_virtual_time() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[9], cyclic(20, 10, Some(5))),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(engine.snapshot().active.len(), 1);
+        let times: Vec<Duration> = run(&mut engine, 0, 300)
+            .iter()
+            .map(|e| e.requested_at)
+            .collect();
+        assert_eq!(times, [at(20), at(30), at(40), at(50), at(60)]);
+        let status = engine.snapshot();
+        assert_eq!(status.rows[&1].state, RowState::Completed);
+        assert_eq!(status.rows[&1].late, 0);
+        assert!(status.active.is_empty());
+    }
+
+    #[test]
+    fn stop_all_cancels_requests_that_were_not_emitted_yet() {
+        let mut engine = armed();
+        for row in 1..=3 {
+            engine.apply(
+                TxCommand::Start {
+                    row,
+                    job: job(0, &[row as u8], cyclic(0, 10, None)),
+                },
+                Duration::ZERO,
+            );
+        }
+        // Budget zero leaves the due requests queued in the outbox.
+        assert!(engine.step(Duration::ZERO, 0).is_empty());
+        assert_eq!(engine.snapshot().totals.pending, 3);
+        assert_eq!(engine.next_wake(), Some(Duration::ZERO));
+        engine.apply(TxCommand::StopAll, at(1));
+        assert!(run(&mut engine, 1, 100).is_empty());
+        let status = engine.snapshot();
+        assert_eq!(status.totals.cancelled, 3);
+        assert_eq!(status.totals.pending, 0);
+        assert!(status.active.is_empty());
+        assert!(status
+            .rows
+            .values()
+            .all(|row| row.state == RowState::Stopped));
+    }
+
+    #[test]
+    fn single_row_stop_leaves_other_jobs_running() {
+        let mut engine = armed();
+        for row in 1..=2 {
+            engine.apply(
+                TxCommand::Start {
+                    row,
+                    job: job(0, &[row as u8], cyclic(0, 10, None)),
+                },
+                Duration::ZERO,
+            );
+        }
+        engine.apply(TxCommand::Stop(1), Duration::ZERO);
+        let sent = run(&mut engine, 0, 35);
+        assert!(sent.iter().all(|e| e.frame.data() == [2]));
+        assert_eq!(sent.len(), 4);
+        let status = engine.snapshot();
+        assert_eq!(status.rows[&1].state, RowState::Stopped);
+        assert_eq!(status.rows[&2].state, RowState::Running);
+        assert_eq!(status.active.len(), 1);
+    }
+
+    #[test]
+    fn disarming_stops_all_jobs_and_requires_rearming() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], cyclic(0, 10, None)),
+            },
+            Duration::ZERO,
+        );
+        assert!(!run(&mut engine, 0, 25).is_empty());
+        engine.apply(TxCommand::Arm(false), at(26));
+        assert!(run(&mut engine, 26, 100).is_empty());
+        assert!(!engine.snapshot().armed);
+        engine.apply(
+            TxCommand::Start {
+                row: 2,
+                job: job(0, &[1], Schedule::OneShot),
+            },
+            at(101),
+        );
+        assert!(run(&mut engine, 101, 150).is_empty());
+        assert_eq!(engine.snapshot().rows[&2].state, RowState::Rejected);
+    }
+
+    #[test]
+    fn dispose_ends_jobs_refuses_new_ones_and_cannot_be_rearmed() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], cyclic(0, 10, None)),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(engine.step(Duration::ZERO, 0).len(), 0);
+        engine.dispose(DisposeReason::AdapterDisconnected);
+        let status = engine.snapshot();
+        assert!(status.disposed && !status.armed);
+        assert_eq!(status.rows[&1].state, RowState::Stopped);
+        assert!(status.active.is_empty());
+        assert!(engine.step(at(50), 16).is_empty());
+        assert_eq!(engine.next_wake(), None);
+        engine.apply(TxCommand::Arm(true), at(60));
+        assert!(!engine.snapshot().armed);
+        assert!(engine.snapshot().notice.is_some());
+    }
+
+    #[test]
+    fn unknown_channels_and_double_starts_are_refused() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(9, &[1], Schedule::OneShot),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Rejected);
+        let running = job(0, &[1], cyclic(0, 10, None));
+        engine.apply(
+            TxCommand::Start {
+                row: 2,
+                job: running.clone(),
+            },
+            Duration::ZERO,
+        );
+        engine.apply(
+            TxCommand::Start {
+                row: 2,
+                job: running,
+            },
+            Duration::ZERO,
+        );
+        let status = engine.snapshot();
+        assert_eq!(status.rows[&2].state, RowState::Running);
+        assert!(status.rows[&2]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Already"));
+        assert_eq!(status.active.len(), 1);
+    }
+
+    #[test]
+    fn signal_driven_rows_re_encode_in_place_and_restart_on_multiplexor_change() {
+        let (id, message) = demo_message("EngineStatus");
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: RowJob::Dbc {
+                    channel: ChannelId::new(0),
+                    id,
+                    flags: CanFrameFlags::CLASSIC,
+                    message,
+                    values: vec![("Throttle".into(), 50.0), ("DriveMode".into(), 0.0)],
+                    schedule: cyclic(0, 10, None),
+                },
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(run(&mut engine, 0, 5)[0].frame.data(), &[100, 0]);
+        engine.apply(
+            TxCommand::SetSignals {
+                row: 1,
+                values: vec![("Throttle".into(), 25.0), ("DriveMode".into(), 52.0)],
+            },
+            at(6),
+        );
+        let next = run(&mut engine, 6, 15);
+        assert_eq!(next[0].frame.data(), &[50, 52]);
+        assert!(engine.snapshot().rows[&1].error.is_none());
+        // An unrepresentable value keeps the last good frame and reports.
+        engine.apply(
+            TxCommand::SetSignals {
+                row: 1,
+                values: vec![("Throttle".into(), 900.0), ("DriveMode".into(), 52.0)],
+            },
+            at(16),
+        );
+        assert!(engine.snapshot().rows[&1].error.is_some());
+        assert_eq!(run(&mut engine, 16, 25)[0].frame.data(), &[50, 52]);
+
+        // Multiplexor change: the active signal set differs, the job restarts.
+        let (id, message) = demo_message("FdSensorBlock");
+        engine.apply(
+            TxCommand::Start {
+                row: 2,
+                job: RowJob::Dbc {
+                    channel: ChannelId::new(1),
+                    id,
+                    flags: CanFrameFlags::FD,
+                    message,
+                    values: vec![("FdMuxSel".into(), 165.0), ("FdTemp".into(), 25.0)],
+                    schedule: cyclic(0, 10, None),
+                },
+            },
+            at(26),
+        );
+        let sent = run(&mut engine, 26, 30);
+        let first = sent.iter().find(|e| e.frame.data()[0] == 165).unwrap();
+        assert_eq!(first.frame.data()[1], 65);
+        let before = engine.snapshot().rows[&2].clone();
+        engine.apply(
+            TxCommand::SetSignals {
+                row: 2,
+                values: vec![("FdMuxSel".into(), 3.0), ("FdOther".into(), 7.0)],
+            },
+            at(31),
+        );
+        let sent = run(&mut engine, 31, 40);
+        let restarted = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
+        assert_eq!(restarted.frame.data()[1], 7);
+        let after = engine.snapshot().rows[&2].clone();
+        assert_eq!(after.state, RowState::Running);
+        assert!(after.confirmed >= before.confirmed);
+    }
+
+    #[test]
+    fn dbc_one_shot_row_sends_the_core_encoder_frame() {
+        let (id, message) = demo_message("EngineStatus");
+        let expected = message
+            .encode_frame(
+                id,
+                CanFrameFlags::CLASSIC,
+                &[("Throttle", 12.5), ("DriveMode", 1.0)],
+            )
+            .unwrap();
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: RowJob::Dbc {
+                    channel: ChannelId::new(0),
+                    id,
+                    flags: CanFrameFlags::CLASSIC,
+                    message,
+                    values: vec![("Throttle".into(), 12.5), ("DriveMode".into(), 1.0)],
+                    schedule: Schedule::OneShot,
+                },
+            },
+            Duration::ZERO,
+        );
+        let sent = run(&mut engine, 0, 10);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].frame, expected);
+    }
+
+    #[test]
+    fn log_and_row_status_stay_bounded() {
+        let mut engine = armed();
+        for round in 0..(STATUS_ROW_LIMIT as u64 + 40) {
+            engine.apply(
+                TxCommand::Start {
+                    row: round,
+                    job: job(0, &[1], Schedule::OneShot),
+                },
+                at(round),
+            );
+            run(&mut engine, round, round);
+        }
+        let status = engine.snapshot();
+        assert!(status.log.len() <= LOG_LIMIT);
+        assert!(status.rows.len() <= STATUS_ROW_LIMIT);
+    }
+
+    #[test]
+    fn multiplexor_restart_keeps_phase_and_remaining_repetitions() {
+        let (id, message) = demo_message("FdSensorBlock");
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: RowJob::Dbc {
+                    channel: ChannelId::new(0),
+                    id,
+                    flags: CanFrameFlags::FD,
+                    message,
+                    values: vec![("FdMuxSel".into(), 165.0), ("FdTemp".into(), 25.0)],
+                    schedule: cyclic(0, 10, Some(5)),
+                },
+            },
+            Duration::ZERO,
+        );
+        // Frames at 0, 10 and 20 ms; the restart at 24 ms precedes slot 30.
+        assert_eq!(run(&mut engine, 0, 24).len(), 3);
+        engine.apply(
+            TxCommand::SetSignals {
+                row: 1,
+                values: vec![("FdMuxSel".into(), 3.0), ("FdOther".into(), 7.0)],
+            },
+            at(24),
+        );
+        let times: Vec<Duration> = run(&mut engine, 25, 200)
+            .iter()
+            .map(|e| e.requested_at)
+            .collect();
+        // Two repetitions remain, on the original 10 ms grid, no extra frame.
+        assert_eq!(times, [at(30), at(40)]);
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Completed);
+    }
+
+    #[test]
+    fn active_job_listing_shows_time_remaining_not_absolute_time() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], cyclic(0, 100, None)),
+            },
+            at(5000),
+        );
+        run(&mut engine, 5000, 5030);
+        let status = engine.snapshot();
+        assert_eq!(status.active.len(), 1);
+        assert_eq!(status.active[0].next_due, at(70));
+    }
+
+    #[test]
+    fn stop_after_completion_withdraws_the_unemitted_final_request() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], Schedule::OneShot),
+            },
+            Duration::ZERO,
+        );
+        // Polled but not emitted; the one-shot job has already completed.
+        assert!(engine.step(Duration::ZERO, 0).is_empty());
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Completed);
+        engine.apply(TxCommand::Stop(1), at(1));
+        assert!(run(&mut engine, 1, 50).is_empty());
+        let status = engine.snapshot();
+        assert_eq!(status.totals.pending, 0);
+        assert_eq!(status.rows[&1].state, RowState::Stopped);
+        assert_eq!(status.rows[&1].failed, 0);
+        assert!(status.rows[&1].error.is_none());
+    }
+}

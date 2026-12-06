@@ -1,0 +1,513 @@
+//! "Open project" control and status for `canexus.toml` (DEV-029).
+//!
+//! The project file is parsed by `canexus-project` on a background thread;
+//! the UI thread only polls the result. Loading is read-only: nothing is
+//! written into the project directory and the project path is not persisted
+//! (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
+//! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
+//! kinds are listed with their status.
+
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+use canexus_project::{
+    load, Diagnostic, LoadedProject, ResolvedResource, ResourceKind, ResourceStatus, Severity,
+};
+use eframe::egui;
+
+use crate::channel_map_ui::ChannelMapUi;
+
+/// Longest path accepted from the text field.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// A project load running on its own thread.
+struct ProjectJob {
+    receiver: mpsc::Receiver<Result<LoadedProject, String>>,
+    label: String,
+}
+
+impl ProjectJob {
+    /// Starts loading `path`. The path is made absolute on the worker thread
+    /// (see [`absolute_argument`]) because that touches the filesystem.
+    fn start(path: &str) -> Result<Self, String> {
+        if path.len() > MAX_PATH_BYTES {
+            return Err("Project path is too long".to_owned());
+        }
+        let typed = PathBuf::from(path);
+        let label = typed.display().to_string();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let failed = sender.clone();
+        let spawned = thread::Builder::new()
+            .name("project-load".into())
+            .spawn(move || {
+                let result = absolute_argument(&typed)
+                    .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
+                    .and_then(|file| load(&file).map_err(|error| error.to_string()));
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawned {
+            let _ = failed.send(Err(format!("Cannot start project load: {error}")));
+        }
+        Ok(Self { receiver, label })
+    }
+
+    fn poll(&self) -> Option<Result<LoadedProject, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Project load worker stopped unexpectedly".to_owned()))
+            }
+        }
+    }
+}
+
+/// State of the project control.
+pub struct ProjectUi {
+    path_text: String,
+    job: Option<ProjectJob>,
+    open: Option<LoadedProject>,
+    error: Option<String>,
+    channels: ChannelMapUi,
+}
+
+impl ProjectUi {
+    /// Creates an empty control using the per-user channel-map store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_store_path(crate::channel_map_ui::default_store_path())
+    }
+
+    /// Creates an empty control with an explicit channel-map store path.
+    #[must_use]
+    pub fn with_store_path(store_path: Option<PathBuf>) -> Self {
+        Self {
+            path_text: String::new(),
+            job: None,
+            open: None,
+            error: None,
+            channels: ChannelMapUi::new(store_path),
+        }
+    }
+
+    /// True while a project file or the mapping store is being read or written
+    /// (repaint hint).
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.job.is_some() || self.channels.is_busy()
+    }
+
+    /// Currently open project, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn open_project(&self) -> Option<&LoadedProject> {
+        self.open.as_ref()
+    }
+
+    /// Last open error. A failed open leaves the previous project in place.
+    #[cfg(test)]
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Starts opening `path` unless a load is already running.
+    pub fn request_open(&mut self, path: &str) {
+        let path = path.trim();
+        if self.job.is_some() || path.is_empty() {
+            return;
+        }
+        self.error = None;
+        match ProjectJob::start(path) {
+            Ok(job) => self.job = Some(job),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// Polls the background load. Returns the present DBC files of a newly
+    /// opened project; a failed load changes no state except the error text.
+    pub fn poll(&mut self) -> Option<Vec<PathBuf>> {
+        self.channels.poll(self.open.as_ref());
+        let result = self.job.as_ref()?.poll()?;
+        self.job = None;
+        match result {
+            Ok(project) => {
+                let dbcs = present_dbcs(&project.resources);
+                self.channels.start_load(&project);
+                self.open = Some(project);
+                Some(dbcs)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Draws the project row. `dbc_notes` are per-file DBC import failures.
+    pub fn toolbar(&mut self, ui: &mut egui::Ui, dbc_notes: &[String], project_dbcs: usize) {
+        let mut open = false;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Project file");
+            let edit = ui.add_enabled(
+                self.job.is_none(),
+                egui::TextEdit::singleline(&mut self.path_text)
+                    .desired_width(300.0)
+                    .hint_text("path/to/canexus.toml"),
+            );
+            let edit = edit.labelled_by(label.id).on_hover_text(
+                "Project configuration file. It is only read; nothing is written next to it.",
+            );
+            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                open = true;
+            }
+            let can_open = self.job.is_none() && !self.path_text.trim().is_empty();
+            if ui
+                .add_enabled(can_open, egui::Button::new("Open project"))
+                .on_disabled_hover_text("Enter the path of a canexus.toml first")
+                .clicked()
+            {
+                open = true;
+            }
+            if let Some(job) = &self.job {
+                ui.spinner();
+                ui.label(format!("Opening {}", job.label));
+            } else if let Some(project) = &self.open {
+                ui.strong(&project.definition.name);
+                ui.label(format!(
+                    "{}  {} diagnostics  {project_dbcs} DBC loaded",
+                    project.instance.context().project_dir().display(),
+                    project.diagnostics.len(),
+                ));
+            }
+        });
+        if open {
+            let path = self.path_text.clone();
+            self.request_open(&path);
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
+        }
+        if let Some(project) = &self.open {
+            egui::CollapsingHeader::new("Project details")
+                .id_salt("project-details")
+                .show(ui, |ui| details(ui, project, dbc_notes));
+            egui::CollapsingHeader::new("Channel mappings")
+                .id_salt("project-channel-map")
+                .show(ui, |ui| self.channels.ui(ui));
+        }
+    }
+}
+
+/// Makes a typed project path absolute. Mirrors `absolute_argument` of
+/// `canexus-cli` (`project_cli.rs`): a relative path is joined with the
+/// process working directory, the parent directory is canonicalized (OS
+/// handling of `..` and symlinked directories) and the file name is joined
+/// back unchanged, so a symlinked project file itself is not followed. A
+/// missing parent directory is an error. Resources never depend on the CWD
+/// (REQ-PATH-001); this only completes what the user typed.
+fn absolute_argument(path: &Path) -> io::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let invalid = |text: &str| io::Error::new(io::ErrorKind::InvalidInput, text);
+    let name = match joined.components().next_back() {
+        Some(Component::Normal(name)) => name.to_owned(),
+        _ => return Err(invalid("path must end with a file name")),
+    };
+    let parent = joined
+        .parent()
+        .ok_or_else(|| invalid("path has no parent directory"))?;
+    Ok(strip_verbatim(std::fs::canonicalize(parent)?).join(name))
+}
+
+/// Removes the Windows `\\?\` verbatim prefix only for simple drive-letter
+/// paths (`\\?\C:\...`), where the plain form is equivalent. UNC and other
+/// verbatim forms are kept. Mirrors the CLI helper of the same name.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Paths of `dbc` resources that exist, in project order.
+fn present_dbcs(resources: &[ResolvedResource]) -> Vec<PathBuf> {
+    resources
+        .iter()
+        .filter(|r| r.kind == ResourceKind::Dbc && r.status == ResourceStatus::Present)
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Warning => "warning",
+        Severity::Error => "error",
+    }
+}
+
+fn status_label(status: ResourceStatus) -> &'static str {
+    match status {
+        ResourceStatus::Present => "present",
+        ResourceStatus::Missing => "missing",
+        ResourceStatus::NotAFile => "not a file",
+        ResourceStatus::Unreadable => "unreadable",
+    }
+}
+
+/// One-line description of a diagnostic.
+fn diagnostic_line(diagnostic: &Diagnostic) -> String {
+    format!(
+        "{} {:?} {}: {}",
+        severity_label(diagnostic.severity),
+        diagnostic.code,
+        diagnostic.key_path,
+        diagnostic.message
+    )
+}
+
+fn resource_line(resource: &ResolvedResource, project_dir: &Path) -> String {
+    let shown = resource
+        .path
+        .strip_prefix(project_dir)
+        .unwrap_or(&resource.path);
+    let applied = if resource.kind == ResourceKind::Dbc {
+        ""
+    } else {
+        " (listed, not applied yet)"
+    };
+    format!(
+        "{} {}: {} [{}]{applied}",
+        resource.kind.key(),
+        resource.index,
+        shown.display(),
+        status_label(resource.status)
+    )
+}
+
+fn details(ui: &mut egui::Ui, project: &LoadedProject, dbc_notes: &[String]) {
+    let dir = project.instance.context().project_dir();
+    ui.label(format!(
+        "Project file: {}",
+        project.instance.project_file().display()
+    ));
+    ui.strong(format!("Diagnostics ({})", project.diagnostics.len()));
+    if project.diagnostics.is_empty() {
+        ui.label("None");
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("project-diagnostics")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for diagnostic in &project.diagnostics {
+                let text = diagnostic_line(diagnostic);
+                if diagnostic.severity == Severity::Error {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                } else {
+                    ui.label(text);
+                }
+            }
+            for note in dbc_notes {
+                ui.colored_label(ui.visuals().error_fg_color, format!("DBC import: {note}"));
+            }
+        });
+    ui.strong(format!("Resources ({})", project.resources.len()));
+    egui::ScrollArea::vertical()
+        .id_salt("project-resources")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for resource in &project.resources {
+                ui.label(resource_line(resource, dir));
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dbc_library::DEMO_DBC, signals::SignalWorkspace};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn write_project(dir: &Path, toml: &str, dbcs: &[&str]) -> PathBuf {
+        for name in dbcs {
+            fs::write(dir.join(name), DEMO_DBC).unwrap();
+        }
+        let file = dir.join("canexus.toml");
+        fs::write(&file, toml).unwrap();
+        file
+    }
+
+    fn toml(name: &str, dbcs: &[&str]) -> String {
+        let list: Vec<String> = dbcs
+            .iter()
+            .map(|d| format!("\"${{workspaceFolder}}/{d}\""))
+            .collect();
+        format!(
+            "schema_version = 1\n[project]\nname = \"{name}\"\n[resources]\ndbc = [{}]\n",
+            list.join(", ")
+        )
+    }
+
+    /// Opens `file` and drives the polling loop like the UI would.
+    fn open(ui: &mut ProjectUi, signals: &mut SignalWorkspace, file: &Path) {
+        ui.request_open(&file.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() || signals.is_loading() {
+            if let Some(dbcs) = ui.poll() {
+                signals.apply_project_dbcs(dbcs);
+            }
+            signals.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn missing_dbc_is_diagnosed_and_the_other_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &["a.dbc", "gone.dbc"]), &["a.dbc"]);
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let project = ui.open_project().expect("project open");
+        assert_eq!(project.definition.name, "ecu");
+        assert_eq!(project.diagnostics.len(), 1);
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(signals.dbc_library().slots().len(), 1);
+        assert!(ui.error().is_none());
+        // Nothing but the files we created exists in the project directory.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn reopening_replaces_project_dbcs_and_keeps_manual_ones() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let fa = write_project(
+            a.path(),
+            &toml("a", &["x.dbc", "y.dbc"]),
+            &["x.dbc", "y.dbc"],
+        );
+        let fb = write_project(b.path(), &toml("b", &["z.dbc"]), &["z.dbc"]);
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        signals.load_demo_blocking(); // manual DBC
+        open(&mut ui, &mut signals, &fa);
+        assert_eq!(signals.dbc_library().slots().len(), 3);
+        open(&mut ui, &mut signals, &fb);
+        let labels: Vec<_> = signals
+            .dbc_library()
+            .slots()
+            .iter()
+            .map(|slot| slot.entry.label.clone())
+            .collect();
+        assert_eq!(labels, ["demo", "z.dbc"]);
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(ui.open_project().unwrap().definition.name, "b");
+    }
+
+    #[test]
+    fn malformed_project_reports_an_error_and_changes_nothing() {
+        let (a, bad) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let fa = write_project(a.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
+        let fbad = write_project(bad.path(), "this is [not toml", &[]);
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &fa);
+        open(&mut ui, &mut signals, &fbad);
+        assert!(ui.error().is_some());
+        assert_eq!(ui.open_project().unwrap().definition.name, "a");
+        assert_eq!(signals.project_dbc_count(), 1);
+        // A missing file fails the same way.
+        open(&mut ui, &mut signals, &bad.path().join("nope.toml"));
+        assert!(ui.error().is_some());
+        assert_eq!(signals.dbc_library().slots().len(), 1);
+    }
+
+    #[test]
+    fn overlong_path_is_rejected_without_a_thread() {
+        let mut ui = ProjectUi::with_store_path(None);
+        ui.request_open(&"a".repeat(MAX_PATH_BYTES + 1));
+        assert!(!ui.is_loading());
+        assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn dotdot_in_the_typed_path_resolves_to_the_real_project_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        write_project(dir.path(), &toml("ecu", &["a.dbc"]), &["a.dbc"]);
+        let typed = dir.path().join("sub").join("..").join("canexus.toml");
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &typed);
+        let project = ui.open_project().expect("project open");
+        let shown = project.instance.context().project_dir().to_path_buf();
+        assert!(!shown.components().any(|c| c == Component::ParentDir));
+        // Same normalization as the code under test (no `\\?\` on Windows).
+        assert_eq!(shown, strip_verbatim(fs::canonicalize(dir.path()).unwrap()));
+        assert_eq!(signals.project_dbc_count(), 1);
+        // A nonexistent parent is a load error.
+        open(
+            &mut ui,
+            &mut signals,
+            &dir.path().join("nope").join("canexus.toml"),
+        );
+        assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn corrupt_dbc_is_noted_and_the_other_dbc_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &toml("ecu", &["bad.dbc", "ok.dbc"]),
+            &["ok.dbc"],
+        );
+        // A sparse file over the importer's size limit fails to import.
+        let big = fs::File::create(dir.path().join("bad.dbc")).unwrap();
+        big.set_len(64 * 1024 * 1024).unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(
+            signals.project_notes().len(),
+            1,
+            "{:?}",
+            signals.project_notes()
+        );
+    }
+
+    #[test]
+    fn stale_in_flight_project_job_is_discarded_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
+        let mut signals = SignalWorkspace::new();
+        signals.apply_project_dbcs(vec![dir.path().join("x.dbc")]);
+        signals.poll(); // starts the import of the old project
+        assert!(signals.is_loading());
+        signals.apply_project_dbcs(Vec::new()); // reopen with no DBCs
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signals.is_loading() {
+            signals.poll();
+            assert!(Instant::now() < deadline, "import timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(signals.dbc_library().slots().len(), 0);
+        assert_eq!(signals.project_dbc_count(), 0);
+    }
+}

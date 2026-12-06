@@ -3,6 +3,12 @@
 //! Enable only on explicitly selected CANopen heartbeat-based channels. This
 //! module does not transmit, infer device configuration, or implement guarding.
 
+/// Passive SDO transfer reconstruction.
+pub mod sdo;
+
+/// Explicit authorized NMT command planning.
+pub mod nmt;
+
 use crate::{
     can::{CanFormat, CanFrame},
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -406,3 +412,10 @@ impl NetworkMonitor {
         }
     }
 }
+
+/// Immutable scalar Object Dictionary metadata and wire values.
+pub mod dictionary;
+/// Read-only CANopen EDS/DCF resource import.
+pub mod eds;
+/// Compiled passive PDO mapping.
+pub mod pdo;

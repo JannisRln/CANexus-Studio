@@ -1,0 +1,72 @@
+//! Headless offline recording inspection and recovery commands.
+
+use std::{path::Path, sync::atomic::AtomicBool};
+
+use canexus_core::recording::recovery::{self, RunState, ScanReport};
+
+pub(crate) fn inspect(path: &str) -> Result<(), String> {
+    let report = recovery::inspect_file(Path::new(path), &AtomicBool::new(false))
+        .map_err(|error| format!("cannot inspect recording `{path}`: {error}"))?;
+    print_scan("inspection", report);
+    if report.clean_eof() {
+        Ok(())
+    } else {
+        Err(format!(
+            "recording `{path}` has no clean native PCAPNG structure"
+        ))
+    }
+}
+
+pub(crate) fn inspect_run(directory: &str) -> Result<(), String> {
+    let report = recovery::inspect_run(Path::new(directory), &AtomicBool::new(false))
+        .map_err(|error| format!("cannot inspect run `{directory}`: {error}"))?;
+    println!(
+        "run\tstate={:?}\tsealed_segments={}\tsealed_packets={}\tsealed_valid_bytes={}\thighest_sealed_index={}\tmissing_sealed_segments={}\tdamaged_segments={}\tpending_segments={}\tpending_packets={}\tpending_valid_bytes={}\tdamaged_pending_segments={}\tunexpected_entries={}\tpending_marker={}",
+        report.state,
+        report.sealed_segments,
+        report.sealed_packets,
+        report.sealed_valid_bytes,
+        report.highest_sealed_index,
+        report.missing_sealed_segments,
+        report.damaged_segments,
+        report.pending_segments,
+        report.pending_packets,
+        report.pending_valid_bytes,
+        report.damaged_pending_segments,
+        report.unexpected_entries,
+        report.pending_marker
+    );
+    if let Some(marker) = report.marker {
+        println!(
+            "marker\tsegments={}\trecorded={}\tfiltered={}\tbytes={}",
+            marker.segments, marker.recorded, marker.filtered, marker.bytes
+        );
+    }
+    if report.state == RunState::Committed {
+        Ok(())
+    } else {
+        Err(format!("recording run `{directory}` is {:?}", report.state))
+    }
+}
+
+pub(crate) fn recover(source: &str, destination: &str) -> Result<(), String> {
+    let report = recovery::recover_file(
+        Path::new(source),
+        Path::new(destination),
+        &AtomicBool::new(false),
+    )
+    .map_err(|error| format!("cannot recover recording `{source}` to `{destination}`: {error}"))?;
+    print_scan("recovered", report);
+    Ok(())
+}
+
+fn print_scan(label: &str, report: ScanReport) {
+    println!(
+        "{label}\tend={:?}\treadable={}\tvalid_bytes={}\tpackets={}\tinterfaces={}",
+        report.end,
+        report.readable(),
+        report.valid_bytes,
+        report.packets,
+        report.interfaces
+    );
+}

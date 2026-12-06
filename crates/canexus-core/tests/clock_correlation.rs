@@ -277,3 +277,18 @@ fn bounds_match_signed_euclidean_reference_for_small_rational_rates() {
         }
     }
 }
+
+#[test]
+fn imported_origin_is_rejected_without_explicit_imported_calibration() {
+    let c = calibration();
+    let plain = ClockCorrelation::new(c.clone()).unwrap();
+    let raw = timestamp(100, &c, TimestampOrigin::Imported);
+    assert_eq!(
+        plain.map(c.source, raw),
+        Err(CorrelationError::ImportedOrigin)
+    );
+
+    let explicit = ClockCorrelation::new_for_imported(c.clone()).unwrap();
+    let mapped = explicit.map(c.source, raw).unwrap();
+    assert_eq!(mapped.original(), raw);
+}

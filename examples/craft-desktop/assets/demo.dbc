@@ -1,0 +1,29 @@
+VERSION "demo"
+
+NS_ :
+
+BS_:
+
+BU_: ECU
+
+BO_ 291 EngineStatus: 2 ECU
+ SG_ Throttle : 0|8@1+ (0.5,0) [0|127.5] "%" Vector__XXX
+ SG_ DriveMode : 8|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 1110 BrakeStatus: 8 ECU
+ SG_ BrakePressure : 0|16@1+ (0.1,0) [0|200] "bar" Vector__XXX
+ SG_ BrakeActive : 16|1@1+ (1,0) [0|1] "" Vector__XXX
+
+BO_ 2149235934 FdSensorBlock: 64 ECU
+ SG_ FdMuxSel M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ FdTemp m165 : 8|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+ SG_ FdOther m3 : 8|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ FdWord : 16|16@1+ (0.1,0) [0|6553.5] "V" Vector__XXX
+ SG_ FdCounter : 32|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ FdFlag : 40|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ FdTriangle : 48|8@1+ (1,0) [0|255] "" Vector__XXX
+
+VAL_ 291 DriveMode 0 "Eco" 1 "Comfort" 52 "Sport" ;
+VAL_ 1110 BrakeActive 0 "Off" 1 "On" ;
+VAL_ 2149235934 FdMuxSel 165 "Block A" 3 "Block B" ;
+VAL_ 2149235934 FdFlag 0 "Off" 1 "On" ;

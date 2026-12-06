@@ -7,7 +7,7 @@
 | ID | Proposed priority | Status | Requirement |
 |---|---|---|---|
 | REQ-XCP-006 | P2 | Accepted | Provide automated XCP calibration workflows in addition to a professional interactive calibration workspace. |
-| REQ-XCP-007 | P1 | Accepted | Manage multiple ELF/DWARF artifacts and XCP ECU sessions with automatic ELF-build-to-ECU identity compatibility checking. Optional versionable metadata supplies semantic/protocol facts; A2L is supported optionally, never required for ELF-based sessions (owner clarification 2026-12-05). |
+| REQ-XCP-007 | P1 | Accepted | Manage multiple XCP ECU sessions, ELF/DWARF artifacts and optional A2L descriptions. ELF-based sessions use automatic ELF-build-to-ECU identity compatibility checking and can run without A2L. Optional versionable metadata supplies semantic and protocol facts. Multiple independently configured A2L-only sessions remain supported (owner clarification 2026-12-05). |
 | REQ-OPEN-006 | P2 | Accepted | Provide a graphical CANopen network-management workspace for discovering, monitoring and configuring nodes. |
 
 ## Proposed requirements

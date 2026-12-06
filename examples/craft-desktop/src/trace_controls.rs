@@ -302,6 +302,23 @@ impl ModeControls {
         !text.trim().is_empty()
     }
 
+    /// Whether any filter narrows this mode's rows, including columns whose
+    /// filter row is hidden in the mode. Backs the unseen-count upper-bound label.
+    pub(crate) fn any_filter_active(&self) -> bool {
+        [
+            Column::Sequence,
+            Column::Time,
+            Column::Channel,
+            Column::Id,
+            Column::Format,
+            Column::Data,
+            Column::Count,
+            Column::Cycle,
+        ]
+        .into_iter()
+        .any(|column| self.column_filter_active(column))
+    }
+
     pub(crate) fn column_filter_text_mut(&mut self, column: Column) -> Option<&mut String> {
         Some(match column {
             Column::Sequence => &mut self.sequence,

@@ -285,14 +285,17 @@ fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
 #[test]
 fn relocatable_or_dynamic_artifacts_do_not_claim_absolute_locations() {
     let (info, ab) = fixture_sections(4, false);
-    for file_type in [1, 3] {
-        let bytes = elf(&info, &ab, false, false, file_type);
-        let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-        assert_eq!(
-            cat.variables(b"motor").next().unwrap().location,
-            Location::RelocationRequired(0x2000)
-        );
-    }
+    let bytes = elf(&info, &ab, false, false, 1);
+    assert_eq!(
+        Catalog::parse(&bytes, Limits::default()).unwrap_err(),
+        Error::RelocatableElf
+    );
+    let bytes = elf(&info, &ab, false, false, 3);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    assert_eq!(
+        cat.variables(b"motor").next().unwrap().location,
+        Location::RelocationRequired(0x2000)
+    );
 }
 
 #[test]
@@ -660,4 +663,37 @@ fn indexed_variable_lookup_preserves_all_matches_across_many_units() {
         catalog.variables(temporary.as_bytes()).next().unwrap()
     };
     assert_eq!(node.name, Some(&b"active"[..]));
+}
+
+#[test]
+fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
+    // Replace the empty .debug_abbrev section by a string pool. No unit
+    // needs to be parsed to validate the input, including unused strings.
+    for name in [b".debug_str".as_slice(), b".debug_line_str".as_slice()] {
+        for (pool, expected) in [
+            (b"abcdefghij\0".as_slice(), Some(Error::LimitExceeded)),
+            (b"abc".as_slice(), Some(Error::UnterminatedStringPool)),
+            (b"\0abc\0defg\0".as_slice(), None),
+        ] {
+            let mut bytes = elf(&[], pool, true, false, 2);
+            let name_offset = bytes.len() as u64;
+            let mut names = b"\0.shstrtab\0.debug_info\0".to_vec();
+            names.extend_from_slice(name);
+            names.push(0);
+            let names_len = names.len() as u64;
+            bytes.extend_from_slice(&names);
+            put(&mut bytes, 64 + 64 + 24, name_offset, 8, false);
+            put(&mut bytes, 64 + 64 + 32, names_len, 8, false);
+            let limits = Limits {
+                max_name_bytes: 4,
+                ..Limits::default()
+            };
+            match expected {
+                Some(error) => {
+                    assert_eq!(Catalog::parse(&bytes, limits).unwrap_err(), error);
+                }
+                None => assert!(Catalog::parse(&bytes, limits).unwrap().nodes().is_empty()),
+            }
+        }
+    }
 }
