@@ -611,8 +611,6 @@ fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
     )
 }
 
-/// One-line recording status: state, frames, bytes, segments and loss.
-#[must_use]
 /// Progress-bar prefix for an open or import phase.
 const fn phase_text(phase: Phase) -> &'static str {
     match phase {
@@ -622,6 +620,8 @@ const fn phase_text(phase: Phase) -> &'static str {
     }
 }
 
+/// One-line recording status: state, frames, bytes, segments and loss.
+#[must_use]
 pub fn recording_status_text(view: &RecordingView) -> String {
     let state = match view.phase {
         RecordingPhaseView::Idle => "Not recording",
