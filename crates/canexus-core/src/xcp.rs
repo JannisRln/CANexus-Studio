@@ -4,6 +4,9 @@
 //! transmission, deadlines and recovery. This module never performs I/O.
 //! A session is not an ECU identity or a permission to access target memory.
 
+/// DWARF type and location catalog.
+pub mod dwarf;
+
 /// Build identity comparison independent of artifact and metadata file formats.
 pub mod identity;
 
