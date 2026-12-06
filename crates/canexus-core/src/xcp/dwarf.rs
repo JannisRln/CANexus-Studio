@@ -1,0 +1,515 @@
+//! Bounded DWARF DIE catalog, with target layout facts and explicit unknowns.
+//!
+//! The catalog never evaluates arbitrary location expressions or reads ECU
+//! memory. DIE identities are artifact-local, not persistent symbol keys.
+
+use super::identity::{parse_elf, Class, ElfIdentityError, ElfHeader};
+use super::symbols::{section, CatalogError};
+use super::ByteOrder;
+use gimli::{self, AttributeValue, Dwarf, EndianSlice, RunTimeEndian, UnitType};
+
+type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
+type Entry<'a, 'b, 'c> = gimli::DebuggingInformationEntry<'a, 'b, Slice<'c>>;
+
+/// Maximum parser work and retained index size, configurable by the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub max_debug_bytes: usize,
+    pub max_units: usize,
+    pub max_entries: usize,
+    pub max_depth: usize,
+    pub max_name_bytes: usize,
+    pub max_total_name_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_debug_bytes: 128 * 1024 * 1024,
+            max_units: 8192,
+            max_entries: 500_000,
+            max_depth: 128,
+            max_name_bytes: 4096,
+            max_total_name_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// Parsing never returns a partially constructed catalog on failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Elf(ElfIdentityError),
+    Section(CatalogError),
+    Dwarf(gimli::Error),
+    InvalidSectionNames,
+    DuplicateDebugSection,
+    CompressedDebugSection,
+    UnsupportedUnit,
+    InvalidTree,
+    LimitExceeded,
+    AllocationFailed,
+}
+
+impl From<ElfIdentityError> for Error {
+    fn from(value: ElfIdentityError) -> Self {
+        Self::Elf(value)
+    }
+}
+
+impl From<CatalogError> for Error {
+    fn from(value: CatalogError) -> Self {
+        Self::Section(value)
+    }
+}
+
+impl From<gimli::Error> for Error {
+    fn from(value: gimli::Error) -> Self {
+        Self::Dwarf(value)
+    }
+}
+
+/// Distinguishes absent facts from present but unsupported representations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fact<T> {
+    Missing,
+    Unsupported,
+    Value(T),
+}
+
+/// Offset in the artifact's .debug_info section.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DieId(pub usize);
+
+/// Preserves signed bounds and unsigned target sizes without host casts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Number {
+    Signed(i64),
+    Unsigned(u64),
+}
+
+impl Number {
+    /// Converts only nonnegative values.
+    #[must_use]
+    pub fn nonnegative(self) -> Option<u64> {
+        match self {
+            Self::Signed(value) => u64::try_from(value).ok(),
+            Self::Unsigned(value) => Some(value),
+        }
+    }
+}
+
+/// Supported DIE categories; other tags remain discoverable as raw numbers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    CompilationUnit,
+    Variable,
+    BaseType,
+    Structure,
+    Class,
+    Union,
+    Array,
+    Subrange,
+    Enumeration,
+    Enumerator,
+    Pointer,
+    Reference,
+    Typedef,
+    Const,
+    Volatile,
+    Restrict,
+    Member,
+    Other(u16),
+}
+
+fn kind(tag: gimli::DwTag) -> Kind {
+    match tag {
+        gimli::DW_TAG_compile_unit => Kind::CompilationUnit,
+        gimli::DW_TAG_variable => Kind::Variable,
+        gimli::DW_TAG_base_type => Kind::BaseType,
+        gimli::DW_TAG_structure_type => Kind::Structure,
+        gimli::DW_TAG_class_type => Kind::Class,
+        gimli::DW_TAG_union_type => Kind::Union,
+        gimli::DW_TAG_array_type => Kind::Array,
+        gimli::DW_TAG_subrange_type => Kind::Subrange,
+        gimli::DW_TAG_enumeration_type => Kind::Enumeration,
+        gimli::DW_TAG_enumerator => Kind::Enumerator,
+        gimli::DW_TAG_pointer_type => Kind::Pointer,
+        gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type => Kind::Reference,
+        gimli::DW_TAG_typedef => Kind::Typedef,
+        gimli::DW_TAG_const_type => Kind::Const,
+        gimli::DW_TAG_volatile_type => Kind::Volatile,
+        gimli::DW_TAG_restrict_type => Kind::Restrict,
+        gimli::DW_TAG_member => Kind::Member,
+        other => Kind::Other(other.0),
+    }
+}
+
+/// A location candidate is not an XCP address or permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Location {
+    Missing,
+    StaticCandidate(u64),
+    RelocationRequired(u64),
+    DynamicOrUnsupported,
+}
+
+/// Raw target layout facts. A missing attribute is not a guessed value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Node<'a> {
+    pub id: DieId,
+    pub parent: Option<DieId>,
+    pub kind: Kind,
+    pub name: Option<&'a [u8]>,
+    pub type_ref: Fact<DieId>,
+    pub byte_size: Fact<Number>,
+    pub member_offset: Fact<Number>,
+    pub bit_size: Fact<Number>,
+    pub data_bit_offset: Fact<Number>,
+    pub legacy_bit_offset: Fact<Number>,
+    pub lower_bound: Fact<Number>,
+    pub upper_bound: Fact<Number>,
+    pub count: Fact<Number>,
+    pub byte_stride: Fact<Number>,
+    pub bit_stride: Fact<Number>,
+    pub constant: Fact<Number>,
+    pub encoding: Fact<u16>,
+    pub declaration: bool,
+    pub address_size: u8,
+    pub location: Location,
+    subtree_end: usize,
+}
+
+/// Failure to obtain a unique, supported static layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolveError {
+    Missing,
+    Ambiguous,
+    Unsupported,
+    ReferenceCycleOrLimit,
+    InvalidBounds,
+}
+
+/// A byte-addressable member relative to its containing object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemberLayout {
+    pub member: DieId,
+    pub type_id: DieId,
+    pub byte_offset: u64,
+    pub byte_size: u64,
+}
+
+/// All parsed entries, including scopes and unresolved types, in DIE order.
+#[derive(Debug)]
+pub struct Catalog<'a> {
+    nodes: Vec<Node<'a>>,
+    byte_order: ByteOrder,
+}
+
+fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, Error> {
+    Ok(match entry.attr_value(attr)? {
+        None => Fact::Missing,
+        Some(AttributeValue::Sdata(value)) => Fact::Value(Number::Signed(value)),
+        Some(value) => value
+            .udata_value()
+            .map_or(Fact::Unsupported, |value| Fact::Value(Number::Unsigned(value))),
+    })
+}
+
+fn type_ref(
+    entry: &Entry<'_, '_, '_>,
+    unit: &gimli::Unit<Slice<'_>>,
+) -> Result<Fact<DieId>, Error> {
+    Ok(match entry.attr_value(gimli::DW_AT_type)? {
+        None => Fact::Missing,
+        Some(AttributeValue::UnitRef(offset)) => offset
+            .to_debug_info_offset(&unit.header)
+            .map_or(Fact::Unsupported, |offset| Fact::Value(DieId(offset.0))),
+        Some(AttributeValue::DebugInfoRef(offset)) => Fact::Value(DieId(offset.0)),
+        Some(_) => Fact::Unsupported,
+    })
+}
+
+fn location(
+    entry: &Entry<'_, '_, '_>,
+    unit: &gimli::Unit<Slice<'_>>,
+    absolute: bool,
+) -> Result<Location, Error> {
+    let Some(value) = entry.attr_value(gimli::DW_AT_location)? else {
+        return Ok(Location::Missing);
+    };
+    let Some(expression) = value.exprloc_value() else {
+        return Ok(Location::DynamicOrUnsupported);
+    };
+    let mut ops = expression.operations(unit.encoding());
+    let Some(gimli::Operation::Address { address }) = ops.next()? else {
+        return Ok(Location::DynamicOrUnsupported);
+    };
+    if ops.next()?.is_some() {
+        return Ok(Location::DynamicOrUnsupported);
+    }
+    Ok(if absolute {
+        Location::StaticCandidate(address)
+    } else {
+        Location::RelocationRequired(address)
+    })
+}
+
+fn section_name<'a>(names: &'a [u8], offset: usize) -> Result<&'a [u8], Error> {
+    let tail = names.get(offset..).ok_or(Error::InvalidSectionNames)?;
+    let len = tail.iter().position(|&b| b == 0).ok_or(Error::InvalidSectionNames)?;
+    Ok(&tail[..len])
+}
+
+fn debug_sections<'a>(
+    elf: &ElfHeader<'a>,
+    limits: Limits,
+) -> Result<Vec<(&'a [u8], &'a [u8])>, Error> {
+    let mut sections = Vec::new();
+    if elf.sh_count == 0 {
+        return Ok(sections);
+    }
+    let names_index = elf.reader.u16(match elf.reader.class {
+        Class::Elf32 => 50,
+        Class::Elf64 => 62,
+    })?;
+    if names_index == 0 || names_index == 0xffff {
+        return Err(Error::InvalidSectionNames);
+    }
+    let names = section(elf, u64::from(names_index))?;
+    if names.kind != 3 {
+        return Err(Error::InvalidSectionNames);
+    }
+    let names = elf.reader.range(names.offset, names.size)?;
+    if names.first() != Some(&0) || names.last() != Some(&0) {
+        return Err(Error::InvalidSectionNames);
+    }
+    let mut bytes_left = limits.max_debug_bytes;
+    for index in 1..elf.sh_count {
+        let header = elf.sh_offset + index * elf.sh_size;
+        let name = section_name(names, elf.reader.u32(header)? as usize)?;
+        if name.starts_with(b".zdebug_") {
+            return Err(Error::CompressedDebugSection);
+        }
+        if !name.starts_with(b".debug_") {
+            continue;
+        }
+        let info = section(elf, index)?;
+        if info.flags & 0x800 != 0 {
+            return Err(Error::CompressedDebugSection);
+        }
+        if info.kind != 1 {
+            return Err(Error::InvalidSectionNames);
+        }
+        let data = elf.reader.range(info.offset, info.size)?;
+        bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error::LimitExceeded)?;
+        if sections.iter().any(|(previous, _)| *previous == name) {
+            return Err(Error::DuplicateDebugSection);
+        }
+        sections.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+        sections.push((name, data));
+    }
+    Ok(sections)
+}
+
+impl<'a> Catalog<'a> {
+    /// Parses linked, uncompressed DWARF 2–5 compilation units from ELF.
+    /// No split/supplementary units, relocations or expression evaluation.
+    pub fn parse(bytes: &'a [u8], limits: Limits) -> Result<Self, Error> {
+        let elf = parse_elf(bytes)?;
+        let sections = debug_sections(&elf, limits)?;
+        let endian = match elf.reader.order {
+            ByteOrder::LittleEndian => RunTimeEndian::Little,
+            ByteOrder::BigEndian => RunTimeEndian::Big,
+        };
+        let dwarf = Dwarf::load(|id| {
+            let data = sections
+                .iter()
+                .find(|(name, _)| *name == id.name().as_bytes())
+                .map_or(&[][..], |(_, data)| *data);
+            Ok::<_, Error>(EndianSlice::new(data, endian))
+        })?;
+        let mut catalog = Self {
+            nodes: Vec::new(),
+            byte_order: elf.reader.order,
+        };
+        let mut units = dwarf.units();
+        let mut units_left = limits.max_units;
+        let mut names_left = limits.max_total_name_bytes;
+        while let Some(header) = units.next()? {
+            units_left = units_left.checked_sub(1).ok_or(Error::LimitExceeded)?;
+            if !matches!(header.type_(), UnitType::Compilation | UnitType::Partial | UnitType::Type { .. }) {
+                return Err(Error::UnsupportedUnit);
+            }
+            let unit = dwarf.unit(header)?;
+            let mut entries = unit.entries();
+            let mut stack: Vec<usize> = Vec::new();
+            let mut depth = 0isize;
+            while let Some((delta, entry)) = entries.next_dfs()? {
+                depth = depth.checked_add(delta).ok_or(Error::InvalidTree)?;
+                let level = usize::try_from(depth).map_err(|_| Error::InvalidTree)?;
+                if level > limits.max_depth || catalog.nodes.len() >= limits.max_entries {
+                    return Err(Error::LimitExceeded);
+                }
+                if level > stack.len() || (level == 0 && !stack.is_empty()) {
+                    return Err(Error::InvalidTree);
+                }
+                while stack.len() > level {
+                    let index = stack.pop().ok_or(Error::InvalidTree)?;
+                    catalog.nodes[index].subtree_end = catalog.nodes.len();
+                }
+                let id = DieId(entry.offset().to_debug_info_offset(&unit.header).ok_or(Error::UnsupportedUnit)?.0);
+                if catalog.nodes.last().is_some_and(|node| node.id >= id) {
+                    return Err(Error::InvalidTree);
+                }
+                let parent = stack.last().map(|&index| catalog.nodes[index].id);
+                let name = if let Some(value) = entry.attr_value(gimli::DW_AT_name)? {
+                    let value = dwarf.attr_string(&unit, value)?.slice();
+                    if value.len() > limits.max_name_bytes {
+                        return Err(Error::LimitExceeded);
+                    }
+                    names_left = names_left.checked_sub(value.len()).ok_or(Error::LimitExceeded)?;
+                    Some(value)
+                } else {
+                    None
+                };
+                let encoding = match entry.attr_value(gimli::DW_AT_encoding)? {
+                    None => Fact::Missing,
+                    Some(AttributeValue::Encoding(value)) => Fact::Value(u16::from(value.0)),
+                    Some(_) => Fact::Unsupported,
+                };
+                let node = Node {
+                    id,
+                    parent,
+                    kind: kind(entry.tag()),
+                    name,
+                    type_ref: type_ref(entry, &unit)?,
+                    byte_size: number(entry, gimli::DW_AT_byte_size)?,
+                    member_offset: number(entry, gimli::DW_AT_data_member_location)?,
+                    bit_size: number(entry, gimli::DW_AT_bit_size)?,
+                    data_bit_offset: number(entry, gimli::DW_AT_data_bit_offset)?,
+                    legacy_bit_offset: number(entry, gimli::DW_AT_bit_offset)?,
+                    lower_bound: number(entry, gimli::DW_AT_lower_bound)?,
+                    upper_bound: number(entry, gimli::DW_AT_upper_bound)?,
+                    count: number(entry, gimli::DW_AT_count)?,
+                    byte_stride: number(entry, gimli::DW_AT_byte_stride)?,
+                    bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
+                    constant: number(entry, gimli::DW_AT_const_value)?,
+                    encoding,
+                    declaration: matches!(entry.attr_value(gimli::DW_AT_declaration)?, Some(AttributeValue::Flag(true))),
+                    address_size: unit.encoding().address_size,
+                    location: location(entry, &unit, elf.file_type == 2)?,
+                    subtree_end: 0,
+                };
+                catalog.nodes.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                stack.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                stack.push(catalog.nodes.len());
+                catalog.nodes.push(node);
+            }
+            while let Some(index) = stack.pop() {
+                catalog.nodes[index].subtree_end = catalog.nodes.len();
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Target byte order, not the host byte order.
+    #[must_use]
+    pub const fn byte_order(&self) -> ByteOrder {
+        self.byte_order
+    }
+
+    /// An empty result means no supported .debug_info entries were present.
+    #[must_use]
+    pub fn nodes(&self) -> &[Node<'a>] {
+        &self.nodes
+    }
+
+    /// O(log n) artifact-local DIE lookup.
+    #[must_use]
+    pub fn get(&self, id: DieId) -> Option<&Node<'a>> {
+        self.nodes.binary_search_by_key(&id, |node| node.id).ok().map(|index| &self.nodes[index])
+    }
+
+    /// Lazy direct children; descendants are skipped without expanding arrays.
+    pub fn children(&self, id: DieId) -> impl Iterator<Item = &Node<'a>> {
+        let index = self.nodes.binary_search_by_key(&id, |node| node.id).ok();
+        let (mut next, end) = index.map_or((0, 0), |index| (index + 1, self.nodes[index].subtree_end));
+        std::iter::from_fn(move || {
+            if next >= end {
+                return None;
+            }
+            let node = &self.nodes[next];
+            next = node.subtree_end;
+            Some(node)
+        })
+    }
+
+    /// Returns all named variable DIEs, including ambiguous or unavailable ones.
+    pub fn variables<'b>(&'b self, name: &'b [u8]) -> impl Iterator<Item = &'b Node<'a>> {
+        self.nodes.iter().filter(move |node| node.kind == Kind::Variable && node.name == Some(name))
+    }
+
+    /// Unwraps only aliases and qualifiers, never a pointer or reference.
+    pub fn underlying_type(&self, id: DieId) -> Result<&Node<'a>, ResolveError> {
+        let mut current = id;
+        for _ in 0..64 {
+            let node = self.get(current).ok_or(ResolveError::Missing)?;
+            match node.kind {
+                Kind::Typedef | Kind::Const | Kind::Volatile | Kind::Restrict => {
+                    let Fact::Value(next) = node.type_ref else {
+                        return Err(ResolveError::Unsupported);
+                    };
+                    current = next;
+                }
+                _ => return Ok(node),
+            }
+        }
+        Err(ResolveError::ReferenceCycleOrLimit)
+    }
+
+    /// Computes a non-bitfield member's byte range from explicit target layout.
+    /// No union offset, dynamic expression, missing size, or type is guessed.
+    pub fn member_layout(&self, owner: DieId, name: &[u8]) -> Result<MemberLayout, ResolveError> {
+        let owner = self.underlying_type(owner)?;
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union) || owner.declaration {
+            return Err(ResolveError::Unsupported);
+        }
+        let owner_size = size(owner)?;
+        let mut members = self.children(owner.id).filter(|node| node.kind == Kind::Member && node.name == Some(name));
+        let member = members.next().ok_or(ResolveError::Missing)?;
+        if members.next().is_some() {
+            return Err(ResolveError::Ambiguous);
+        }
+        if member.declaration || member.bit_size != Fact::Missing || member.data_bit_offset != Fact::Missing || member.legacy_bit_offset != Fact::Missing {
+            return Err(ResolveError::Unsupported);
+        }
+        let Fact::Value(type_id) = member.type_ref else {
+            return Err(ResolveError::Unsupported);
+        };
+        let byte_size = size(self.underlying_type(type_id)?)?;
+        let byte_offset = match member.member_offset {
+            Fact::Value(value) => value.nonnegative().ok_or(ResolveError::InvalidBounds)?,
+            _ => return Err(ResolveError::Unsupported),
+        };
+        if !byte_offset.checked_add(byte_size).is_some_and(|end| end <= owner_size) {
+            return Err(ResolveError::InvalidBounds);
+        }
+        Ok(MemberLayout {
+            member: member.id,
+            type_id,
+            byte_offset,
+            byte_size,
+        })
+    }
+}
+
+fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
+    if node.declaration {
+        return Err(ResolveError::Unsupported);
+    }
+    match node.byte_size {
+        Fact::Value(value) => value.nonnegative().filter(|&value| value != 0).ok_or(ResolveError::InvalidBounds),
+        Fact::Missing if matches!(node.kind, Kind::Pointer | Kind::Reference) && matches!(node.address_size, 1 | 2 | 4 | 8) => Ok(u64::from(node.address_size)),
+        _ => Err(ResolveError::Unsupported),
+    }
+}
