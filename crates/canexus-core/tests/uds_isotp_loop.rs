@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
 use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
-use canexus_core::can::isotp::{Addressing, SeparationTime};
+use canexus_core::can::isotp::{decode, Addressing, Pci, SeparationTime};
 use canexus_core::can::{CanFrameFlags, CanId};
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DidAccess, DidEntry, DtcRecord, Nrc, ReadDtc, Request,
@@ -171,6 +171,99 @@ fn multi_frame_did_response_round_trip() {
     assert_eq!(records[0].did, 0xf190);
     assert_eq!(records[0].data, (0..200u8).collect::<Vec<_>>());
     assert_eq!(done.request_bytes, [0x22, 0xf1, 0x90]);
+}
+
+#[test]
+fn segmented_response_start_allows_completion_after_p2() {
+    let mut bench = Bench::new(vec![]);
+    bench.client = Client::new(
+        ClientConfig {
+            p2: ms(5),
+            ..ClientConfig::default()
+        },
+        ms(0),
+    )
+    .unwrap();
+    let proposal = bench
+        .client
+        .begin(
+            &Authorization::read_only(),
+            Request::ReadDataByIdentifier { dids: vec![0xf190] },
+            bench.now,
+        )
+        .unwrap();
+    let (request, request_end) = transfer(TESTER, ECU, &proposal.bytes, bench.now);
+    bench.now = request_end;
+    bench.client.confirm_sent(bench.now).unwrap();
+    let response = bench.server.handle(&request).remove(0);
+    assert!(response.len() > 7);
+
+    let mut sender = Sender::new(
+        TxConfig {
+            link: link(ECU),
+            flow_id: id(TESTER),
+            flow_addressing: Addressing::Normal,
+            max_payload: 4095,
+            flow_timeout: ms(100),
+            confirmation_timeout: ms(50),
+            max_wait_frames: 2,
+        },
+        &response,
+        bench.now,
+    )
+    .unwrap();
+    let mut buffer = vec![0u8; 4095];
+    let mut receiver = ActiveReceiver::new(
+        RxConfig {
+            data_id: id(ECU),
+            data_addressing: Addressing::Normal,
+            flow_link: link(TESTER),
+            block_size: 4,
+            separation_time: SeparationTime::Milliseconds(0),
+            flow_timeout: ms(100),
+            consecutive_timeout: ms(100),
+        },
+        &mut buffer,
+        bench.now,
+    )
+    .unwrap();
+    let mut saw_first = false;
+    let mut completed = None;
+    for _ in 0..10_000 {
+        bench.now += ms(1);
+        if let Poll::Frame { index, frame } = sender.poll(bench.now).unwrap() {
+            let event = receiver.on_frame(&frame, bench.now).unwrap();
+            sender.confirm_sent(index, bench.now).unwrap();
+            if matches!(event, RxEvent::InProgress(_)) && !saw_first {
+                if let Pci::First { data, .. } = decode(&frame, Addressing::Normal).unwrap() {
+                    assert!(bench.now < request_end + ms(5));
+                    assert!(bench
+                        .client
+                        .on_response_start(data, bench.now, ms(100))
+                        .unwrap());
+                    saw_first = true;
+                }
+            }
+            if let RxEvent::Complete(data) = event {
+                completed = Some(data.to_vec());
+                break;
+            }
+        }
+        if let FlowPoll::Frame { index, frame } = receiver.poll_flow(bench.now).unwrap() {
+            receiver.confirm_flow(index, bench.now).unwrap();
+            assert!(sender.on_flow_control(&frame, bench.now).unwrap());
+        }
+    }
+    assert!(saw_first, "ISO-TP First Frame was not observed");
+    assert!(bench.now > request_end + ms(5), "response did not cross P2");
+    let complete = completed.expect("segmented response completes");
+    let done = bench
+        .client
+        .on_message(&complete, bench.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.response_bytes, response);
+    assert_eq!(done.elapsed, bench.now - request_end);
 }
 
 #[test]
