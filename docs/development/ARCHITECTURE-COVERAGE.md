@@ -48,6 +48,30 @@ Checkpoint: [`3a7540c`](https://github.com/JannisRln/CANexus-Studio/commit/3a754
 
 **Unmerged increments:** [integration status](STATUS.md#integration-checkpoint-2026-12-04) records exact branch heads and pending checks for variable payload budget, recorder, ISO-TP and CANopen. They do not change the main maturity or canonical requirement status. REQ-NET-014, REQ-LOG-001/006 and the diagnostic/calibration/network-management product gates remain open.
 
+## DEV-008 per-view unseen-event counts
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| REQ-TRACE-050/051/054 (Proposed), ADR-009 | [#189](https://github.com/JannisRln/CANexus-Studio/pull/189) adds a separate pause reference per Trace panel. [Tracker tests](../../examples/craft-desktop/src/trace_unseen.rs) cover loss, eviction, filter upper bounds and capture epochs. [Application tests](../../examples/craft-desktop/src/main.rs) cover independent references and resets on source switches, replay seeks and Jump to Live. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725658) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725736) CI passed on the PR head for Windows and Linux. | Partial. Exact matching counts with filters, independent freeze, automatic pause on manual interaction and end-to-end recording continuity are open. |
+
+## DEV-008 manual-sort Follow pause
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| ADR-009; proposed REQ-TRACE-051/054 | [#194](https://github.com/JannisRln/CANexus-Studio/pull/194) pauses Follow only in the selected chronological Trace after manual header sorting; Fixed mode and the other Trace retain independent state, and Jump to Live restores sequence order and following. Six focused sort tests passed. Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672518827) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672518814) checks passed after the saved-preferences X11 fixture correction. Exact-main `933dc2c` workspace [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223297) passed; desktop [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223270) remains in progress as of 2026-12-06. | Partial. The dependent [#197](https://github.com/JannisRln/CANexus-Studio/pull/197) adds pause on manual vertical scroll-away and one-shot resume-to-end; 11 focused tests passed locally, native acceptance and CI pending. Production-wide manual interaction behavior, freeze independence and recording continuity remain open. |
+
+## DEV-033 registered CLI provider path
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| REQ-NET-014 (Accepted, partial) | [#195](https://github.com/JannisRln/CANexus-Studio/pull/195) adds `canexus-cli capture-providers`, listing virtual CAN by default and synthetic Ethernet on explicit opt-in, without starting sessions or probing devices. Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671703447) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671703449) passed; exact-main `6d228c6` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672419964) passed. [#198](https://github.com/JannisRln/CANexus-Studio/pull/198) routes actual normal CLI virtual-trace/signals/record capture through the same registry with synthetic Ethernet disabled. Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672717919) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672717925) passed. Exact-main `9745b96` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673094282) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673094343) passed. Latest `933dc2c` workspace [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223297) passed; native desktop [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223270) remains in progress. | Partial. CLI capture and discovery now use the built-in provider catalog, but common cross-transport session identity, DEV-017 command authorization, the recording-contract sink, and remaining REQ-NET-014 acceptance remain open. No physical Ethernet or transmission capability is implied. |
+
+## DEV-029 CLI project copy isolation
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| REQ-PATH-001/003/004 (Proposed) | [CLI integration test](../../crates/canexus-cli/tests/project_check.rs) opens two identical project definitions from a third directory and confirms each resolves its own resource. Removing one resource produces a missing-file diagnostic for only that copy. The fixture uses no Git metadata. [#191 workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671087153) passed on Windows and Linux. | Partial. Concurrent desktop project lifecycles and native worktree acceptance remain open. |
+
 ## Contracts for the first integrated analyzer
 
 1. **Session and time.** The runtime owns start, timed sparse flush, subscription changes, stop/drain and generation invalidation. Every asynchronous result carries a generation. Reconnect creates a fresh generation even for the same adapter. Publication and subscription changes have a defined ordering. On stop, fence intake, flush accepted events, drain or report the recorder incomplete, then invalidate remaining work. Bound drain time. Queues may fill, so final health and known loss ranges must remain readable outside data queues.

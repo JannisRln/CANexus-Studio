@@ -167,6 +167,18 @@ impl Trace {
         self.page_anchor = SequenceAnchor::Latest;
     }
 
+    /// Applies a header sort. Manual chronological sorting pauses only this
+    /// Trace's live following; Fixed row ordering remains independent.
+    fn set_sort(&mut self, column: Column) {
+        let controls = self.controls.get_mut(self.mode);
+        controls.descending = controls.sort == column && !controls.descending;
+        controls.sort = column;
+        if self.mode == TraceMode::Chronological {
+            controls.follow = false;
+        }
+        self.jump_to_live_pending = false;
+    }
+
     /// Whether this view is away from the live end: frozen, paged back, or
     /// (chronological only) Follow off. Fixed rows update in place, so Follow
     /// does not apply there.
@@ -596,8 +608,8 @@ impl Panels<'_> {
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
-        let controls = trace.controls.get_mut(mode);
         if trace.filters_open {
+            let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 ui.label("Current page");
@@ -771,7 +783,6 @@ impl Panels<'_> {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let controls = trace.controls.get_mut(mode);
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -779,8 +790,12 @@ impl Panels<'_> {
                     } else {
                         label.to_owned()
                     };
-                    let label = if controls.sort == column {
-                        format!("{label} {}", if controls.descending { "↓" } else { "↑" })
+                    let (sort, descending) = {
+                        let controls = trace.controls.get(mode);
+                        (controls.sort, controls.descending)
+                    };
+                    let label = if sort == column {
+                        format!("{label} {}", if descending { "↓" } else { "↑" })
                     } else {
                         label
                     };
@@ -790,8 +805,7 @@ impl Panels<'_> {
                     );
                     header.clone().on_hover_text("Shift+F10 to open column filter");
                     if header.clicked() {
-                        controls.descending = controls.sort == column && !controls.descending;
-                        controls.sort = column;
+                        trace.set_sort(column);
                     }
                     header.dnd_set_drag_payload(TraceColumnDrag {
                         panel: *panel,
@@ -848,7 +862,7 @@ impl Panels<'_> {
                             });
                             column_filter_menu(
                                 ui,
-                                controls,
+                                trace.controls.get_mut(mode),
                                 column,
                                 filter_label,
                                 focus_editor,
@@ -867,7 +881,15 @@ impl Panels<'_> {
                     } else {
                         egui::Popup::context_menu(&header)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| column_filter_menu(ui, controls, column, filter_label, false));
+                            .show(|ui| {
+                                column_filter_menu(
+                                    ui,
+                                    trace.controls.get_mut(mode),
+                                    column,
+                                    filter_label,
+                                    false,
+                                )
+                            });
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
@@ -3028,6 +3050,54 @@ mod tests {
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
         assert_eq!(app.comparison_trace.selected, Some(snapshot.rows[0]));
         assert!(!app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
+    fn chronological_manual_sort_pauses_only_that_trace() {
+        let mut primary = Trace::default();
+        let comparison = Trace::default();
+        primary.set_sort(Column::Id);
+
+        assert_eq!(
+            primary.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+        assert!(comparison.controls.get(TraceMode::Chronological).follow);
+
+        // Toggling direction remains a manual sort and keeps following paused.
+        primary.set_sort(Column::Id);
+        assert!(primary.controls.get(TraceMode::Chronological).descending);
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+    }
+
+    #[test]
+    fn fixed_manual_sort_does_not_change_follow_state() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.set_sort(Column::Data);
+        assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
+        assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn manual_sort_then_jump_to_live_resumes_latest_sequence_follow() {
+        let mut trace = Trace::default();
+        trace.set_sort(Column::Time);
+        assert!(!trace.controls.get(TraceMode::Chronological).follow);
+
+        trace.jump_to_live();
+        assert_eq!(trace.mode, TraceMode::Chronological);
+        assert_eq!(
+            trace.controls.get(TraceMode::Chronological).sort,
+            Column::Sequence
+        );
+        assert!(!trace.controls.get(TraceMode::Chronological).descending);
+        assert!(trace.controls.get(TraceMode::Chronological).follow);
+        assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
+        assert!(trace.jump_to_live_pending);
     }
 
     #[test]

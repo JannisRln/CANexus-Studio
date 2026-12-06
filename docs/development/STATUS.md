@@ -1,15 +1,38 @@
 # Implementation status
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
-**Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b). See [orchestrated integration](#orchestrated-integration--2026-12-05) and [capture burst reserve](#capture-burst-reserve) for the latest recorded increments.
+**Active tasks:** DEV-024 platform acceptance, DEV-025 desktop cutover, DEV-008 production Trace and DEV-009 benchmark acceptance are In Progress.
 
-**Verified baselines:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b) passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637960898) on Windows and Linux. The preceding desktop merge [`b39db0e`](https://github.com/JannisRln/CANexus-Studio/commit/b39db0e) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290851) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290900) CI on both platforms.
+**Integrated `main` checkpoint:** [`933dc2c`](https://github.com/JannisRln/CANexus-Studio/commit/933dc2c). Exact-main [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223297) and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673223270) passed on Windows and Linux. See the [integration checkpoint](#windowslinux-integration-checkpoint) for exact revisions and remaining gates.
+
+**Verified baseline:** [`75a092b`](https://github.com/JannisRln/CANexus-Studio/commit/75a092b) passed exact-main [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671538777). [`8b47dae`](https://github.com/JannisRln/CANexus-Studio/commit/8b47dae) passed exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671302058) and [recording format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671302059) CI. The preceding Trace merge [`25e3ca4`](https://github.com/JannisRln/CANexus-Studio/commit/25e3ca4) passed exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723611) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723663) CI on Windows and Linux.
+
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-06
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
+
+## Windows/Linux integration checkpoint
+
+| PR and merge | Scope | Evidence |
+|---|---|---|
+| [#189](https://github.com/JannisRln/CANexus-Studio/pull/189) · `25e3ca4` | DEV-008 per-view Trace unseen counts | Exact-main workspace and native desktop passed. [Partial coverage and remaining gates](ARCHITECTURE-COVERAGE.md#dev-008-per-view-unseen-event-counts). |
+| [#188](https://github.com/JannisRln/CANexus-Studio/pull/188) · `8b47dae` | DEV-040 ASC import/export interoperability against python-can 4.6.1 | Local and CI bidirectional ASC fixture passed. The [format evidence](DEV-040-asc-csv-interchange.md) records the zero-length CAN FD interpretation difference. |
+| [#190](https://github.com/JannisRln/CANexus-Studio/pull/190) · `75a092b` | Claude Code defaults Sonnet medium. Haiku low for routine agent profiles. | Head workspace CI passed on Windows and Linux after rerunning a Windows recording-fixture timeout. Exact-main CI passed on both platforms. Runtime Claude execution was unavailable in the Codex environment. |
+| [#193](https://github.com/JannisRln/CANexus-Studio/pull/193) · `64199dd` | DEV-031 reduces fixture segment-publication I/O while preserving the recorder timeout and completion assertion. | Two focused tests passed locally and exact-head workspace CI passed on Windows and Linux; exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671722223) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671722219). |
+| [#191](https://github.com/JannisRln/CANexus-Studio/pull/191) · `1960395` | DEV-029 checks independent CLI resource resolution from an unrelated current directory. | Focused CLI fixture and exact-head Windows/Linux workspace CI passed; [exact-main CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671821650). [Partial coverage](ARCHITECTURE-COVERAGE.md#dev-029-cli-project-copy-isolation). |
+| [#195](https://github.com/JannisRln/CANexus-Studio/pull/195) · `1692f2f` | DEV-033 adds read-only CLI discovery of virtual CAN and opt-in synthetic Ethernet fixture capabilities. | Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671703447) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671703449) checks passed; exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672236625) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672236638) checks passed. Partial REQ-NET-014. |
+| [#198](https://github.com/JannisRln/CANexus-Studio/pull/198) · `9745b96` | DEV-033 routes normal CLI virtual capture through the registered CAN provider, leaving synthetic Ethernet disabled. | Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672717919) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672717925) checks passed. Exact-main `9745b96` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673094282) and [recording-format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47673094343) checks passed. Partial REQ-NET-014. |
+| [#194](https://github.com/JannisRln/CANexus-Studio/pull/194) · `933dc2c` | DEV-008 pauses Follow only in the selected chronological Trace after manual header sorting. | Exact-head [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672518827) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47672518814) checks passed after correcting the saved-preferences X11 fixture. Exact-main workspace and native desktop checks also passed. Partial ADR-009 / proposed REQ-TRACE-051/054. |
+
+Active branches at this checkpoint:
+
+| DEV task | Branch | Scope and next action |
+|---|---|---|
+| DEV-008 [#197](https://github.com/JannisRln/CANexus-Studio/pull/197) | `feat/DEV-008-pause-follow-on-scroll` | Draft follow-up to #194. Eleven focused tests passed locally. In the native X11 harness, wheel input over a visible comparison row left Follow enabled while capture continued. Determine whether the widget receives input and whether the viewport offset moves, then verify scroll-away pause, explicit resume-to-end and independent views. |
+
+The critical desktop dependency path remains DEV-024 → DEV-025 → DEV-008 → DEV-009. The project graph is generated by `python3 scripts/check_project_state.py --dependency-graph`.
 
 ## Orchestrated integration — 2026-12-05
 
