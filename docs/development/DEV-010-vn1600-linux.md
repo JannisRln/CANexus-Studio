@@ -137,3 +137,21 @@ event is treated only as a readiness hint. The protocol is strict and may
 reject real response layouts until verified against reference traces.
 The caller must inspect both capture and deactivation outcomes; release
 failure is separately returned by the USB wrapper. No automatic reconnect.
+
+The `vn1640a_bench` example is an explicit isolated-bench-only executable
+requiring the libusb path, exact USB location, serial, revision, local main
+and FPGA images and explicit timing. It captures for five seconds after
+activation and prints frames from a real CaptureSession subscriber plus
+the final health outcome. Run it without arguments to see its required
+parameters; do not invoke the physical operation without validating the
+image provenance, channel mapping and isolation of the bus. The normal
+application does not enable this path.
+
+Tests include exact image chunk/padding checks, command ordering, invalid
+model/image/identity/timing, clock failure, firmware rejection, cancellation,
+activation/cleanup failures, and live CaptureSession publication through a
+synthetic transport. A second Linux fake libusb mode exercises the actual
+runtime ABI, partial timeout bytes, disconnect and ambiguous activation
+failure. It cannot reach physical USB. The source protocol still needs
+comparison against actual captures; VN1630 firmware and channel protocol
+remain a separate evidence requirement.

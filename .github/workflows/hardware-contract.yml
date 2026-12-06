@@ -52,3 +52,4 @@ jobs:
         run: |
           export CANEXUS_TEST_LIBUSB="$PWD/build/native-contract/libcanexus_mock_libusb.so"
           cargo test --locked -p canexus-hardware --test vn1600 -- --ignored
+          cargo test --locked -p canexus-hardware --test vn1600_bench -- --ignored

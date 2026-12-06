@@ -329,3 +329,76 @@ fn rejected_firmware_clock_and_activation_are_fail_closed() {
     assert_eq!(result.fault.unwrap().fault, Fault::Cancelled);
     assert!(mock.commands.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the CMake-built libusb test fixture"]
+fn actual_libusb_abi_preserves_partial_timeout_and_deactivates_on_failure() {
+    use canexus_hardware::vn1600::usb::run_bench;
+    use libloading::Library;
+
+    let path =
+        PathBuf::from(std::env::var_os("CANEXUS_TEST_LIBUSB").expect("fixture library path"));
+    // SAFETY: this exact fixture is built in CI; it cannot access hardware.
+    let library = unsafe { Library::new(&path) }.unwrap();
+    // SAFETY: all three function signatures match the test fixture.
+    let (mode, state, commands) = unsafe {
+        (
+            library
+                .get::<unsafe extern "C" fn(u32)>(b"cx_mock_mode\0")
+                .unwrap(),
+            library
+                .get::<unsafe extern "C" fn() -> u32>(b"cx_mock_state\0")
+                .unwrap(),
+            library
+                .get::<unsafe extern "C" fn() -> u32>(b"cx_mock_commands\0")
+                .unwrap(),
+        )
+    };
+    let firmware = Firmware {
+        serial: "123456",
+        bcd_device: 0x0101,
+        main: &[1],
+        fpga: &[2],
+    };
+    for scenario in [20, 21] {
+        let session = session();
+        let receiver = session.subscribe(SOURCE, 4).unwrap();
+        // SAFETY: only this test process accesses its fixture state.
+        unsafe { mode(scenario) };
+        let stop = AtomicBool::new(false);
+        // SAFETY: this is an isolated fake USB library, not physical hardware.
+        let result = unsafe {
+            run_bench(
+                &path,
+                &device(),
+                &firmware,
+                config(),
+                &session.input(),
+                &stop,
+            )
+        }
+        .unwrap();
+        assert_eq!(result.deactivate_fault, None);
+        if scenario == 20 {
+            assert_eq!(result.stats.submitted, 1);
+            let batch = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(batch.batch.events()[0].value.data(), &[0xab, 0xcd]);
+            assert_eq!(
+                result.fault.unwrap().fault,
+                Fault::Transport(TransportError::Usb(-4))
+            );
+        } else {
+            assert_eq!(result.stats.submitted, 0);
+            assert_eq!(
+                result.fault.unwrap().fault,
+                Fault::Transport(TransportError::Usb(-7))
+            );
+        }
+        // SAFETY: library remains loaded and these are read-only fixture counters.
+        assert_eq!(unsafe { state() }, 0);
+        // SAFETY: library remains loaded.
+        assert_eq!(unsafe { commands() }, 15);
+        session.stop();
+    }
+}
