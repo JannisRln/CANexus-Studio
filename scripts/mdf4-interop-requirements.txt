@@ -1,0 +1,61 @@
+# Pinned, hash-checked dependencies of scripts/mdf4_interop.py (asammdf 8.8.35
+# and everything it imports on Linux x86_64).
+# Install: pip install --require-hashes --no-deps -r scripts/mdf4-interop-requirements.txt
+# Hashes cover the pure-Python wheels and the manylinux x86_64 wheels for
+# CPython 3.12 and 3.13 (abi3 wheels included), taken from the PyPI file
+# metadata of each exact version; other platforms are not supported by this file.
+asammdf==8.8.35 \
+    --hash=sha256:fde3945f29193c44148bf747fb1a91af47ed569ffe6db6cfa7a9ecb34d1488bf
+attrs==26.1.0 \
+    --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+canmatrix==1.2 \
+    --hash=sha256:9fbb03c58404489f7d2832ec31b8b10f3e7d5525f15456f60f852b89e721ebf9
+chardet==7.7.0 \
+    --hash=sha256:feb66c96264e3e6a9ff0c7318ce0028800b6c18ad07c8000d2404a108d1ef767 \
+    --hash=sha256:c519c10c315a675bcfd4b55c0e0de1859ca5a39881d8f69750500102c2fc5d2f \
+    --hash=sha256:11cf9b719ea3675a2a7d8a3071bbe4d7ea24b26bfe39a51588d515ddd05cacad
+click==8.5.1 \
+    --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+deflate==0.9.0 \
+    --hash=sha256:cfca14731727716ca0a112e26911a5a94998d31bb04eb5cc4bc268a5a308ba8a
+isal==1.9.1 \
+    --hash=sha256:98cc2ca8a16fbdb5d088df3496e3fe3fd1780635f51fe15774e6712c69b9bfe8 \
+    --hash=sha256:5ba6b5c13fb97e7c3c04677725177c40283fbd6c620c169070b231c4cb0cf4b3
+lxml==6.2.1 \
+    --hash=sha256:dbddc40890ba9aa021709f81f74ece3af741cdcc49c2e385822c455695ad37d8 \
+    --hash=sha256:0871dd64bfd2e230a8ed6d05edcd94add024f8449f973a19dfec53708917ffc8 \
+    --hash=sha256:e4f933b8cd9364790f72a2492e67d3b72eb41ec551d2833ba08b3d6473b28f71 \
+    --hash=sha256:81307344fdc473cb0755f9162dde016dee27eb33de29066b87c35a2c4b6cc169
+lz4==4.4.5 \
+    --hash=sha256:24092635f47538b392c4eaeff14c7270d2c8e806bf4be2a6446a378591c5e69e \
+    --hash=sha256:451039b609b9a88a934800b5fc6ee401c89ad9c175abf2f4d9f8b2e4ef1afc64 \
+    --hash=sha256:a2af2897333b421360fdcce895c6f6281dc3fab018d19d341cf64d043fc8d90d
+numexpr==2.14.2 \
+    --hash=sha256:d6a5d8fc7016bf6f6e1808b011510aa7c3bd75ec1407f7650874ec591db59f5e \
+    --hash=sha256:fd2f5882a66a7792aa6614c68831aa20085b499d41422aedd001080624ebb14c
+numpy==2.5.5 \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507 \
+    --hash=sha256:824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4
+pandas==3.1.2 \
+    --hash=sha256:fd9db4e343bdea7949c1daa8c532839ebf3ab00176b435b51cd8528af1e3d045 \
+    --hash=sha256:8b019b0f4875226840cd5ccaed037214f3498f11a28429b62e0d484686ca194f
+python-dateutil==4.0.0 \
+    --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+tzdata==2026.6 \
+    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec
+zstd==1.5.7.2 \
+    --hash=sha256:ac7bdfedda51b1fcdcf0ab69267d01256fc97ddf666ce894fde0fae9f3630eac \
+    --hash=sha256:53948be45f286a1b25c07a6aa2aca5c902208eb3df9fe36cf891efa0394c8b71 \
+    --hash=sha256:1d71f9f92b3abe18b06b5f0aefa5b9c42112beef3bff27e36028d147cb4426a6
+# python-can (and its dependencies) because scripts/asc_interop.py, which
+# provides the shared deterministic frame set, imports it at module level.
+# Same pins and hashes as scripts/asc-interop-requirements.txt.
+python-can==4.6.1 \
+    --hash=sha256:17f95255868a95108dcfcb90565a684dad32d5a3ebb35afd14f739e18c84ff6c
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+wrapt==1.17.3 \
+    --hash=sha256:042ec3bb8f319c147b1301f2393bc19dba6e176b7da446853406d041c36c7828 \
+    --hash=sha256:6fd1ad24dc235e4ab88cda009e19bf347aabb975e44fd5c2fb22a3f6e4141277

@@ -342,3 +342,154 @@ fn bad_or_truncated_blf_fails_and_leaves_no_output() {
         let _ = fs::remove_file(path);
     }
 }
+
+#[test]
+fn pcapng_converts_to_mf4_and_back_losslessly() {
+    let pcapng = temp("pcapng");
+    let record = cli(&["virtual-record", pcapng.to_str().unwrap()]);
+    assert!(record.status.success(), "{}", stderr(&record));
+
+    let mf4 = temp("mf4");
+    let output = cli(&["convert", pcapng.to_str().unwrap(), mf4.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let bytes = fs::read(&mf4).unwrap();
+    assert_eq!(&bytes[..8], b"MDF     ");
+    assert_eq!(&bytes[8..16], b"4.10    ");
+    assert_eq!(
+        u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
+        0,
+        "file is finalized"
+    );
+
+    // PCAPNG -> CSV directly and PCAPNG -> MF4 -> CSV must agree exactly.
+    let direct = temp("csv");
+    let via = temp("csv");
+    assert!(cli(&[
+        "convert",
+        pcapng.to_str().unwrap(),
+        direct.to_str().unwrap()
+    ])
+    .status
+    .success());
+    let output = cli(&["convert", mf4.to_str().unwrap(), via.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("mf4 data_groups=1 channel_groups="),
+        "{}",
+        stderr(&output)
+    );
+    let direct_rows = fs::read_to_string(&direct).unwrap();
+    assert!(direct_rows.lines().count() > 1);
+    assert_eq!(direct_rows, fs::read_to_string(&via).unwrap());
+    for path in [pcapng, mf4, direct, via] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn asc_to_mf4_to_asc_round_trips_including_remote_frames() {
+    let asc = temp("asc");
+    fs::write(
+        &asc,
+        "date x\nbase hex  timestamps absolute\n0.5 1 123 Rx d 2 AA BB\n0.7 CANFD 2 Tx 18FF0001x 1 1 9 12 1 2 3 4 5 6 7 8 9 A B C 0 0 0 0\n0.8 3 7FF Tx r 4\n0.9 2 18FF0002x Rx r 0\n",
+    )
+    .unwrap();
+    let mf4 = temp("mf4");
+    let output = cli(&["convert", asc.to_str().unwrap(), mf4.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let back = temp("asc");
+    let output = cli(&["convert", mf4.to_str().unwrap(), back.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("channel_groups=2"),
+        "{}",
+        stderr(&output)
+    );
+    let lines: Vec<String> = fs::read_to_string(&back)
+        .unwrap()
+        .lines()
+        .skip(3)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines[0], "0.500000 1 123 Rx d 2 AA BB");
+    assert_eq!(
+        lines[1],
+        "0.700000 CANFD 2 Tx 18FF0001x 1 1 9 12 01 02 03 04 05 06 07 08 09 0A 0B 0C 0 0 0 0"
+    );
+    assert_eq!(lines[2], "0.800000 3 7FF Tx r 4");
+    assert_eq!(lines[3], "0.900000 2 18FF0002x Rx r 0");
+    // MF4 -> MF4 keeps times (no rebasing) and is stable.
+    let again = temp("mf4");
+    let output = cli(&["convert", mf4.to_str().unwrap(), again.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(&mf4).unwrap(), fs::read(&again).unwrap());
+    for path in [asc, mf4, back, again] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn bad_or_truncated_mf4_fails_and_leaves_no_output() {
+    let csv = temp("csv");
+    let garbage = temp("mf4");
+    fs::write(&garbage, b"this is not an MDF file").unwrap();
+    let output = cli(&["convert", garbage.to_str().unwrap(), csv.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("MDF4 offset"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!csv.exists());
+
+    let source = temp("asc");
+    fs::write(
+        &source,
+        "date x\nbase hex  timestamps absolute\n0.5 1 123 Rx d 2 AA BB\n0.6 1 124 Rx d 1 AA\n",
+    )
+    .unwrap();
+    let good = temp("mf4");
+    assert!(
+        cli(&["convert", source.to_str().unwrap(), good.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let bytes = fs::read(&good).unwrap();
+
+    let truncated = temp("mf4");
+    fs::write(&truncated, &bytes[..bytes.len() - 10]).unwrap();
+    let output = cli(&[
+        "convert",
+        truncated.to_str().unwrap(),
+        csv.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("truncated"), "{}", stderr(&output));
+    assert!(!csv.exists(), "partial output is removed");
+
+    // A file that was never finalized (as after a crashed writer).
+    let mut unfinalized = bytes.clone();
+    unfinalized[60] = 3;
+    let unfinalized_path = temp("mf4");
+    fs::write(&unfinalized_path, &unfinalized).unwrap();
+    let output = cli(&[
+        "convert",
+        unfinalized_path.to_str().unwrap(),
+        csv.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not finalized"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!csv.exists());
+
+    // Existing outputs and the input itself are never overwritten.
+    let output = cli(&["convert", good.to_str().unwrap(), good.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&good).unwrap(), bytes);
+    for path in [garbage, source, good, truncated, unfinalized_path] {
+        let _ = fs::remove_file(path);
+    }
+}
