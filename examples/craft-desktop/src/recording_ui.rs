@@ -3,7 +3,7 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use canexus_core::{
     ingest::BatchBudget,
@@ -13,7 +13,7 @@ use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
-    offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, PlayerStatus},
+    offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
@@ -243,11 +243,10 @@ impl RecordingUi {
             }
             ui.separator();
             ui.label("Recording");
-            ui.add_enabled(
-                self.open_job.is_none(),
+            ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
-                    .hint_text("segment directory or .pcapng file"),
+                    .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
             );
             if let Some(job) = &self.open_job {
                 let (done, total) = job.progress();
@@ -260,7 +259,8 @@ impl RecordingUi {
                     egui::ProgressBar::new(percent.clamp(0.0, 1.0))
                         .desired_width(120.0)
                         .text(format!(
-                            "Indexing {:.1}/{:.1} MiB",
+                            "{} {:.1}/{:.1} MiB",
+                            phase_text(job.phase()),
                             done as f64 / 1_048_576.0,
                             total as f64 / 1_048_576.0
                         )),
@@ -268,7 +268,9 @@ impl RecordingUi {
                 if ui.button("Cancel").clicked() {
                     job.cancel();
                 }
-            } else if ui
+            }
+            // Opening another recording cancels a running open or import.
+            if ui
                 .add_enabled(
                     !self.open_path.trim().is_empty(),
                     egui::Button::new("Open recording…"),
@@ -292,8 +294,11 @@ impl RecordingUi {
         self.pending_loop = None;
     }
 
+    /// Starts opening `open_path`. A running open or import is cancelled first
+    /// (dropping the job cancels it and removes its temporary output).
     fn begin_open(&mut self) {
         self.open_message = None;
+        self.open_job = None;
         match OpenJob::start(PathBuf::from(self.open_path.trim())) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
@@ -488,6 +493,16 @@ impl RecordingUi {
     }
 }
 
+impl Drop for RecordingUi {
+    /// Waits briefly for the replay worker so imported temp files are removed.
+    fn drop(&mut self) {
+        self.open_job = None;
+        if let Some(session) = self.offline.take() {
+            session.shutdown(Duration::from_millis(500));
+        }
+    }
+}
+
 impl Default for RecordingUi {
     fn default() -> Self {
         Self::new()
@@ -594,6 +609,15 @@ fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
             _ => "",
         }
     )
+}
+
+/// Progress-bar prefix for an open or import phase.
+const fn phase_text(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Indexing => "Indexing",
+        Phase::Scanning => "Import: scanning",
+        Phase::Converting => "Import: converting",
+    }
 }
 
 /// One-line recording status: state, frames, bytes, segments and loss.

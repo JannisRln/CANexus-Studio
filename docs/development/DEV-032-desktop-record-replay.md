@@ -41,6 +41,32 @@ reader/replay engine, Trace panels.
 
   Replay is virtual only; nothing is transmitted.
 
+## Import of ASC, BLF and MF4 logs (REQ-TX-018, Proposed; status unchanged)
+
+"Open recording…" also accepts `.asc`, `.blf` and `.mf4` (extension, case-insensitive) next to `.pcapng` and segment
+directories (`import.rs`).
+
+- **Approach (a), temporary PCAPNG.** The log is converted on the background open job into
+  `<OS temp>/canexus-import-*/import.pcapng` and then opened through the unchanged PCAPNG index/seek/replay path, so
+  range, loop, Trace, Signals and Plot work without new code. Chosen over a bespoke seekable `FrameSource` adapter
+  because the core interchange readers are forward-only: seeking needs a second index implementation and every replay
+  feature would depend on it. Cost: temporary disk (about 100-130 bytes per frame) and one extra conversion pass.
+- **Two passes, bounded memory.** Pass 1 streams the file to collect (source, channel) pairs, because the PCAPNG
+  interface table must precede the first packet (more than 1024 channels is rejected). Pass 2 streams again and writes
+  256-frame batches through `PcapNgWriter`. Memory is one reader buffer, one batch and the channel list.
+- **Timestamps.** Readers produce `Imported` origin, clock domain 0, 1 ns ticks; the PCAPNG packet comment preserves
+  origin, ticks and sequence, so replayed frames keep the source times (not rebased).
+- **Progress, cancel, errors.** The progress bar shows "Import: scanning", "Import: converting", then "Indexing".
+  Cancel, or opening another recording (the Open button stays enabled while a job runs), cancels the job; cancellation is
+  checked every 256 frames. Fatal reader errors show the reader's own position ("ASC line 2: ...", "BLF offset N: ...",
+  "MDF4 offset N: ..."). Skipped records appear as warnings, e.g. "ASC: 12 lines skipped (line 5: ...; ... more not
+  listed)", also for BLF objects and MF4 groups/records. A file without CAN frames is an error.
+- **Temp lifetime.** The `TempDir` is owned by the replay source and dropped after its file is closed, so Close, opening
+  another recording, cancel, failure and app exit (`RecordingUi` drop waits up to 500 ms for the replay worker) remove it.
+  A hard kill or crash can leave a `canexus-import-*` directory in the OS temp directory. Nothing is ever written next to
+  the source file or into a project.
+- **Limits.** MF4 follows the core reader (ASAM MDF 4.1 bus logging, no compression). No GUI run was performed.
+
 ## Traceability
 
 | Requirement | Implementation | Tests |
@@ -49,6 +75,7 @@ reader/replay engine, Trace panels.
 | REQ-LOG-001/003/005 | Rolling PCAPNG writer, completion marker, reader | reopen test (identical frames/order/timestamps, complete set, >= 2 segments) |
 | REQ-TRACE-046/047/048 | Index, seek, speed, pause, bounded pages | `replay_controller_state_transitions`, `paging_and_window_stay_bounded`, `worker_session_plays_seeks_and_closes` |
 | REQ-ARCH-013 | Non-blocking tap, background index/replay/finalize | failure tests keep capture running |
+| REQ-TX-018 (Proposed) | `import.rs`, `OpenJob` dispatch by extension | `each_format_imports_...`, `asc_skipped_lines_...`, `corrupt_files_fail_...`, `cancel_mid_conversion_...`, `dropping_a_job_cancels_...`, `replay_session_plays_an_import_...` |
 | Explicit failure | Warnings and error text | `missing_marker_and_segments...`, `truncated_file_shows_partial_data...`, `bad_input_fails_explicitly...`, `recording_requires_a_running_capture...` |
 
 ## Limitations
