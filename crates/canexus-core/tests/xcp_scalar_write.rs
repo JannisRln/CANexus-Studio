@@ -830,3 +830,78 @@ fn typed_virtual_exchange_keeps_rejection_and_failed_replacement_distinct() {
         Ok(RawValue::Unsigned(0x1234))
     );
 }
+
+#[test]
+fn writable_fixtures_are_isolated_and_read_permissions_remain_independent() {
+    let source = [1, 2];
+    let fixture = [
+        MemoryRegion {
+            extension: 0,
+            base: 0,
+            data: &source,
+            access: ReadAccess::Allowed,
+        },
+        MemoryRegion {
+            extension: 1,
+            base: 0,
+            data: &source,
+            access: ReadAccess::Denied,
+        },
+    ];
+    let cfg = config(ByteOrder::LittleEndian, AddressGranularity::Byte, false);
+    let build = || {
+        VirtualLink::new(
+            VirtualEcu::new(cfg, &fixture)
+                .unwrap()
+                .with_writable_regions(&[0, 1], 4)
+                .unwrap(),
+        )
+    };
+    let mut first = build();
+    let mut second = build();
+    first.connect(NOW, TIMEOUT).unwrap();
+    second.connect(NOW, TIMEOUT).unwrap();
+    let codec = Codec::new(ScalarType::Unsigned(Width::Two), ByteOrder::LittleEndian);
+    let mapped = ElementMap::new(0, 2, 0, 0, AddressGranularity::Byte)
+        .unwrap()
+        .map(0, codec)
+        .unwrap();
+    let denied = ElementMap::new(0, 2, 1, 0, AddressGranularity::Byte)
+        .unwrap()
+        .map(0, codec)
+        .unwrap();
+    first
+        .prepare_scalar_write(mapped, RawValue::Unsigned(0x5678), MATCH, NOW, TIMEOUT)
+        .unwrap();
+    first.commit_scalar_write(MATCH, NOW, TIMEOUT).unwrap();
+    assert_eq!(
+        first.read_scalar(mapped, NOW, TIMEOUT),
+        Ok(RawValue::Unsigned(0x5678))
+    );
+    assert_eq!(
+        second.read_scalar(mapped, NOW, TIMEOUT),
+        Ok(RawValue::Unsigned(0x0201))
+    );
+    first
+        .prepare_scalar_write(denied, RawValue::Unsigned(0xabcd), MATCH, NOW, TIMEOUT)
+        .unwrap();
+    first.commit_scalar_write(MATCH, NOW, TIMEOUT).unwrap();
+    assert_eq!(
+        first.read_scalar(denied, NOW, TIMEOUT),
+        Err(ScalarLinkError::Rejected {
+            command: CommandKind::ShortUpload,
+            code: 0x24,
+        })
+    );
+    assert_eq!(source, [1, 2]);
+    assert_eq!(
+        first.read_scalar(mapped, Delivery::DropResponse, TIMEOUT),
+        Err(ScalarLinkError::Link(LinkError::Timeout))
+    );
+    assert_eq!(
+        first.read_scalar(mapped, NOW, TIMEOUT),
+        Err(ScalarLinkError::Mapping(MapError::Protocol(
+            Error::RecoveryRequired
+        )))
+    );
+}
