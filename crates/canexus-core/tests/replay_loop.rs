@@ -468,3 +468,46 @@ fn loop_across_a_segment_boundary_replays_every_frame_once() {
     assert_ne!(last_in_iteration, 0);
     assert_eq!(e.state(), ReplayState::Playing);
 }
+
+#[test]
+fn degenerate_bounds_do_not_panic_when_looping() {
+    let mut e = ReplayEngine::new(VecSource::new(&[5, 5]), 8).unwrap();
+    assert_eq!(e.set_loop(at(0), true), Err(ReplayError::InvalidRange));
+    assert!(!e.looping());
+    e.play(at(0)).unwrap();
+    assert_eq!(poll(&mut e, at(0)), vec![0, 1]);
+    assert_eq!(poll(&mut e, at(10)), Vec::<u64>::new());
+    assert_eq!(e.state(), ReplayState::Finished);
+}
+
+#[test]
+fn pause_after_lagging_past_a_period_folds_the_position() {
+    let mut e = looped(16);
+    e.set_loop(at(0), true).unwrap();
+    e.play(at(0)).unwrap();
+    assert_eq!(poll(&mut e, at(0)), vec![1]);
+    // No poll for 25 ms (period 20 ms): pause must report the folded value.
+    let shown = e.position(at(25));
+    e.pause(at(25));
+    assert_eq!(e.position(at(25)), shown);
+    assert_eq!(shown, (BASE + 15) * MS);
+    assert_eq!(e.position(at(900)), shown);
+}
+
+#[test]
+fn unbounded_loop_over_empty_range_finishes_instead_of_spinning() {
+    let mut e = ReplayEngine::new(VecSource::new(&[1000, 1100]), 8).unwrap();
+    e.set_range(at(0), Some((1010 * MS, 1020 * MS))).unwrap();
+    e.set_loop(at(0), true).unwrap();
+    e.set_speed(at(0), Speed::Unbounded).unwrap();
+    e.play(at(0)).unwrap();
+    let mut out = Vec::new();
+    let status = e.poll(at(0), &mut out).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(status.state, ReplayState::Finished);
+    assert_eq!(status.next_due_in, None);
+    assert!(e.loop_iterations() <= 1);
+    let before = e.loop_iterations();
+    e.poll(at(1), &mut out).unwrap();
+    assert_eq!(e.loop_iterations(), before);
+}
