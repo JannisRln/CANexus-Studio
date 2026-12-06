@@ -637,6 +637,50 @@ def trace_header_position(panel, column):
     return poll(position, f"no visible {column!r} sort header in {panel} Trace")
 
 
+def trace_row_sequences(nodes, panel):
+    sequences = []
+    for role, name, node in nodes:
+        if role != "toggle button" or not name.isdigit():
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
+            sequences.append(int(name))
+    return sequences
+
+
+def trace_follow_node(nodes, panel):
+    for role, name, node in nodes:
+        if name != "Follow":
+            continue
+        try:
+            if node.get_role() != Atspi.Role.CHECK_BOX:
+                continue
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
+                return node
+        except (AttributeError, GLib.Error):
+            continue
+
+
+def trace_follow_checked(nodes, panel):
+    node = trace_follow_node(nodes, panel)
+    if node is not None:
+        return node.get_state_set().contains(Atspi.StateType.CHECKED)
+
+
+def trace_follow_position(panel):
+    def position(nodes):
+        node = trace_follow_node(nodes, panel)
+        if node is not None:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            return rect.x + rect.width // 2, rect.y + rect.height // 2
+
+    return poll(position, f"no visible Follow checkbox in {panel} Trace")
+
+
 def click_trace_header(panel, column, times=1):
     for _ in range(times):
         before = poll(
@@ -771,9 +815,80 @@ def verify_trace_preferences(app):
         return None
 
     poll(comparison_near_live, "comparison Trace did not jump near the live end")
+
+    live_sequence = poll(
+        lambda nodes: (
+            max(sequences)
+            if (sequences := trace_row_sequences(nodes, "comparison"))
+            and max(sequences) >= 48
+            else None
+        ),
+        "no comparison rows near the live end",
+    )
+    poll(
+        lambda nodes: True if trace_follow_checked(nodes, "comparison") is True else None,
+        "comparison Trace should initially follow live",
+    )
+
+    comparison_sequence_x, comparison_header_y = trace_header_position(
+        "comparison", "Sequence",
+    )
+
+    def comparison_row_position(nodes):
+        for role, name, node in nodes:
+            if role != "toggle button" or not name.isdigit():
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            row_y = rect.y + rect.height // 2
+            if (
+                rect.width > 0
+                and rect.height > 0
+                and trace_panel_contains_y("comparison", row_y)
+                and row_y >= comparison_header_y + 25
+            ):
+                return comparison_sequence_x, row_y
+
+    scroll_x, scroll_y = poll(
+        comparison_row_position,
+        "no visible comparison row for manual scroll",
+    )
+    subprocess.run(
+        ["xdotool", "mousemove", str(scroll_x), str(scroll_y),
+         "click", "--repeat", "6", "--delay", "80", "4"],
+        check=True, timeout=5,
+    )
+    poll(
+        lambda nodes: True if trace_follow_checked(nodes, "comparison") is False else None,
+        "manual comparison scroll should clear Follow",
+    )
+    find("Capturing", "label")
+
+    follow_x, follow_y = trace_follow_position("comparison")
+    subprocess.run(
+        ["xdotool", "mousemove", str(follow_x), str(follow_y), "click", "1"],
+        check=True, timeout=5,
+    )
+    poll(
+        lambda nodes: True if trace_follow_checked(nodes, "comparison") is True else None,
+        "comparison Follow checkbox did not re-enable",
+    )
+    find("Capturing", "label")
+    poll(
+        lambda nodes: (
+            True
+            if (sequences := trace_row_sequences(nodes, "comparison"))
+            and max(sequences) >= live_sequence
+            else None
+        ),
+        "comparison Follow did not return to the live rows",
+    )
+
     click("Stop")
     find("Stopped", "label")
-    print("Passed keyboard Jump to Live, capture isolation and independent Trace preferences")
+    print("Passed keyboard Jump to Live, scroll Follow, and capture isolation")
 
 
 def verify_trace_preferences_restart():
