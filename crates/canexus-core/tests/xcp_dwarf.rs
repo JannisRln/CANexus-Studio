@@ -646,7 +646,10 @@ fn indexed_variable_lookup_preserves_all_matches_across_many_units() {
     }
     let bytes = elf(&info, &ab, true, false, 2);
     let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let matches: Vec<_> = catalog.variables(b"duplicate").map(|node| node.id).collect();
+    let matches: Vec<_> = catalog
+        .variables(b"duplicate")
+        .map(|node| node.id)
+        .collect();
     assert_eq!(matches.len(), 2048);
     assert!(matches.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(catalog.variables(b"motor").count(), 1024);
