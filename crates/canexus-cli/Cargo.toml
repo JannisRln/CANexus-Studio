@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
+canexus-project = { path = "../canexus-project" }
 
 [lints]
 workspace = true
