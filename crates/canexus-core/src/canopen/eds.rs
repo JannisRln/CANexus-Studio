@@ -154,6 +154,15 @@ impl Section {
 
 fn number(text: &str) -> Option<u64> {
     let text = text.trim();
+    // `from_str_radix` and `parse` accept a leading sign; CiA 306 digits never
+    // carry one, so reject it here (callers handle signs explicitly).
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else if text.len() > 1 && text.starts_with('0') {
@@ -949,5 +958,55 @@ impl Description {
                 Problem::Mapping(problem),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    //! Pins the CiA 306 number notation: `0x` prefix is hexadecimal, a
+    //! leading zero on a multi-digit value is octal, everything else is
+    //! decimal. Invalid octal digits are rejected rather than reinterpreted.
+
+    use super::{integer, number};
+    use crate::canopen::NodeId;
+
+    #[test]
+    fn decimal_hex_and_single_zero() {
+        assert_eq!(number("0"), Some(0));
+        assert_eq!(number("10"), Some(10));
+        assert_eq!(number("0x1F"), Some(31));
+        assert_eq!(number("0X1f"), Some(31));
+        assert_eq!(number("  42  "), Some(42));
+    }
+
+    #[test]
+    fn leading_zero_is_octal() {
+        assert_eq!(number("010"), Some(8));
+        assert_eq!(number("0777"), Some(511));
+        assert_eq!(number("00"), Some(0));
+    }
+
+    #[test]
+    fn invalid_octal_digits_are_rejected() {
+        assert_eq!(number("08"), None);
+        assert_eq!(number("0129"), None);
+    }
+
+    #[test]
+    fn sign_inside_digits_is_rejected() {
+        assert_eq!(number("0x+1F"), None);
+        assert_eq!(number("+5"), None);
+        assert_eq!(integer("-+5", None), None);
+        assert_eq!(integer("+010", None), Some(8));
+        assert_eq!(integer("-0", None), Some(0));
+    }
+
+    #[test]
+    fn node_id_expression_uses_octal_terms() {
+        let node = NodeId::new(5);
+        assert_eq!(integer("$NODEID+010", node), Some(13));
+        assert_eq!(integer("$NODEID+0x10", node), Some(21));
+        assert_eq!(integer("$NODEID+09", node), None);
+        assert_eq!(integer("-010", None), Some(-8));
     }
 }

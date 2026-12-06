@@ -256,9 +256,7 @@ fn stale_or_unknown_session_does_not_consume_fixture() {
     assert_eq!(eth.now_ticks(), 0);
     assert_eq!(budget.peak_bytes(), 0);
 
-    assert!(input
-        .poll_virtual(input.generation(), &mut eth, 1)
-        .unwrap());
+    assert!(input.poll_virtual(input.generation(), &mut eth, 1).unwrap());
     assert_eq!(eth.remaining(), 0);
     assert_eq!(
         input.poll_virtual(input.generation(), &mut eth, 0),
