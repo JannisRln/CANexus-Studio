@@ -318,13 +318,9 @@ unsafe fn with_port<T>(
         // SAFETY: release exactly once, then Port closes the live handle.
         let status = unsafe { (api.release)(handle, 0) };
         port.claimed = false;
-        match result {
-            Ok(value) => {
-                check(status)?;
-                return Ok(value);
-            }
-            Err(error) => return Err(error),
-        }
+        let value = result?;
+        check(status)?;
+        return Ok(value);
     }
     Err(ProbeError::MissingDevice)
 }
