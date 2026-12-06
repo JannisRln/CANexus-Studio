@@ -11,6 +11,7 @@ use std::{
 
 pub mod bench;
 pub mod protocol;
+pub mod tx;
 
 #[cfg(target_os = "linux")]
 pub mod usb;

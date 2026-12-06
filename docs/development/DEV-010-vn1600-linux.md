@@ -155,3 +155,16 @@ runtime ABI, partial timeout bytes, disconnect and ambiguous activation
 failure. It cannot reach physical USB. The source protocol still needs
 comparison against actual captures; VN1630 firmware and channel protocol
 remain a separate evidence requirement.
+
+## Offline transmit preparation
+
+`vn1600::tx` implements a fixed-capacity candidate TX packet from the pinned
+jcan reference, including standard/extended identifiers, Classic RTR,
+all FD DLC lengths, BRS and alignment. ESI TX is refused. The scheduler
+preparation function checks the local channel mapping and both levels of
+explicit physical authorization. It performs no USB I/O and cannot confirm
+a bus transmission. The reference TX handle contains only the channel;
+the fields needed to correlate an asynchronous bus confirmation with an
+individual pending request and interpret flow control still need traces.
+The active physical path stays receive-only. No scheduler or core API
+changes are made.
