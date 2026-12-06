@@ -73,6 +73,9 @@ fn put32(bytes: &mut [u8], offset: usize, value: u32) {
 struct Mock<'a> {
     commands: Vec<Vec<u8>>,
     fail_command: Option<u32>,
+    fail_activate_channel: Option<u8>,
+    fail_deactivate_channel: Option<u8>,
+    lifecycle: Vec<&'static str>,
     reject_command: Option<u32>,
     bad_clock: bool,
     reads: usize,
@@ -84,6 +87,9 @@ impl<'a> Mock<'a> {
         Self {
             commands: Vec::new(),
             fail_command: None,
+            fail_activate_channel: None,
+            fail_deactivate_channel: None,
+            lifecycle: Vec::new(),
             reject_command: None,
             bad_clock: false,
             reads: 0,
@@ -114,7 +120,10 @@ impl Transport for Mock<'_> {
         assert_eq!(request.len(), response.len());
         let id = get32(request, 4);
         self.commands.push(request.to_vec());
-        if self.fail_command == Some(id) {
+        if self.fail_command == Some(id)
+            || (id == 0x30001 && self.fail_activate_channel == Some(request[16]))
+            || (id == 0x30002 && self.fail_deactivate_channel == Some(request[16]))
+        {
             return Err(TransportError::Usb(-7));
         }
         let count = if id == 0x30013 { 20 } else { 16 };
@@ -136,6 +145,11 @@ impl Transport for Mock<'_> {
         bytes.extend(frame(2, (1 << 29) | 1, &[7]));
         bytes.extend(frame(1, 1, &[8]));
         bytes.extend([4, 0, 4, 4]);
+        let mut status = [0; 24];
+        status[0] = 24;
+        status[2..4].copy_from_slice(&0x0402u16.to_le_bytes());
+        status[13] = 1;
+        bytes.extend(status);
         let chunk = match self.reads {
             1 => &[4, 0, 8, 0][..],
             2 => &bytes[..3],
@@ -150,6 +164,16 @@ impl Transport for Mock<'_> {
     }
 
     fn settle(&mut self, _: Duration) {}
+
+    fn begin_capture(&mut self) -> Result<(), TransportError> {
+        self.lifecycle.push("begin");
+        Ok(())
+    }
+
+    fn finish_capture(&mut self) -> bench::DrainReport {
+        self.lifecycle.push("finish");
+        bench::DrainReport::default()
+    }
 }
 
 #[test]
@@ -210,8 +234,8 @@ fn firmware_chunks_silent_configuration_and_capture_are_ordered() {
     assert_eq!(result.stats.submitted, 1);
     assert_eq!(result.stats.unverified_fd, 1);
     assert_eq!(result.stats.other_channels, 1);
-    assert_eq!(result.stats.other_events, 1);
-    assert_eq!(result.stats.last_other_tag, Some(0x0404));
+    assert_eq!(result.stats.other_events, 2);
+    assert_eq!(result.stats.last_other_tag, Some(0x0402));
     let batch = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
     let event = batch.batch.events()[0];
     assert_eq!(event.value.data(), &[0xab, 0xcd]);
@@ -401,4 +425,147 @@ fn actual_libusb_abi_preserves_partial_timeout_and_deactivates_on_failure() {
         assert_eq!(unsafe { commands() }, 15);
         session.stop();
     }
+}
+
+#[test]
+fn multi_channel_routes_in_wire_order_and_configures_firmware_once() {
+    let stop = AtomicBool::new(false);
+    let mut mock = Mock::new(&stop);
+    let session = session();
+    let receiver = session.subscribe(SOURCE, 4).unwrap();
+    let firmware = Firmware {
+        serial: "123456",
+        bcd_device: 0x0101,
+        main: &[1],
+        fpga: &[2],
+    };
+    let first = config().channel_config();
+    let second = bench::ChannelConfig {
+        physical_channel: 1,
+        channel: ChannelId::new(8),
+        timing: ClassicTiming {
+            bitrate: 250_000,
+            brp: 4,
+            ..first.timing
+        },
+    };
+    let channels = [first, second];
+    let result = bench::run_multi(
+        &mut mock,
+        &device(),
+        &firmware,
+        config().multi(&channels),
+        &session.input(),
+        &stop,
+    );
+    assert_eq!(result.fault, None);
+    assert_eq!(result.deactivate_faults, [None; 4]);
+    assert_eq!(result.activation_attempted, 0b110);
+    assert_eq!(result.activation_confirmed, 0b110);
+    assert_eq!(mock.lifecycle, ["begin", "finish"]);
+    assert_eq!(mock.ids().iter().filter(|id| **id == 0x10040).count(), 1);
+    assert_eq!(mock.ids().iter().filter(|id| **id == 0x20001).count(), 1);
+    let timings = mock.commands.iter().filter(|c| get32(c, 4) == 0x30010)
+        .map(|c| (get32(c, 16), get32(c, 20))).collect::<Vec<_>>();
+    assert_eq!(timings, [(2, 500_000), (1, 250_000)]);
+    let operations = mock.commands.iter().filter_map(|c| {
+        let id = get32(c, 4);
+        matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
+    }).collect::<Vec<_>>();
+    assert_eq!(operations, [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]);
+    assert_eq!(result.stats.submitted, 2);
+    assert_eq!(result.stats.other_channels, 0);
+    assert_eq!(result.stats.channels[2].submitted, 1);
+    assert_eq!(result.stats.channels[2].unverified_fd, 1);
+    assert_eq!(result.stats.channels[1].submitted, 1);
+    assert_eq!(result.stats.channels[1].rx_errors, 1);
+    let a = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+    let b = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+    let first = a.batch.events()[0];
+    let second = b.batch.events()[0];
+    assert_eq!((first.id.sequence, first.channel), (0, ChannelId::new(7)));
+    assert_eq!((second.id.sequence, second.channel), (1, ChannelId::new(8)));
+    assert_eq!(first.timestamp.domain, second.timestamp.domain);
+    assert_eq!(session.stop().sources[0].ingest.accepted_events, 2);
+}
+
+#[test]
+fn multi_channel_activation_failure_cleans_attempted_channels_only() {
+    let stop = AtomicBool::new(false);
+    let mut mock = Mock::new(&stop);
+    mock.fail_activate_channel = Some(1);
+    mock.fail_deactivate_channel = Some(1);
+    let session = session();
+    let firmware = Firmware {
+        serial: "123456",
+        bcd_device: 0x0101,
+        main: &[1],
+        fpga: &[2],
+    };
+    let first = config().channel_config();
+    let second = bench::ChannelConfig {
+        physical_channel: 1,
+        channel: ChannelId::new(8),
+        ..first
+    };
+    let third = bench::ChannelConfig {
+        physical_channel: 3,
+        channel: ChannelId::new(9),
+        ..first
+    };
+    let result = bench::run_multi(
+        &mut mock, &device(), &firmware, config().multi(&[first, second, third]),
+        &session.input(), &stop,
+    );
+    assert_eq!(result.fault.unwrap().command, 0x30001);
+    assert_eq!(result.activation_attempted, 0b110);
+    assert_eq!(result.activation_confirmed, 0b100);
+    assert_eq!(result.deactivate_faults[1].unwrap().command, 0x30002);
+    assert_eq!(result.deactivate_faults[2], None);
+    assert_eq!(result.deactivate_faults[3], None);
+    assert_eq!(result.deactivate_fault, result.deactivate_faults[1]);
+    assert_eq!(mock.reads, 1);
+    assert_eq!(mock.lifecycle, ["begin", "finish"]);
+    let operations = mock.commands.iter().filter_map(|c| {
+        let id = get32(c, 4);
+        matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
+    }).collect::<Vec<_>>();
+    assert_eq!(operations, [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]);
+}
+
+#[test]
+fn duplicate_mappings_and_invalid_clock_timing_cannot_activate() {
+    let stop = AtomicBool::new(false);
+    let session = session();
+    let input = session.input();
+    let firmware = Firmware {
+        serial: "123456",
+        bcd_device: 0x0101,
+        main: &[1],
+        fpga: &[2],
+    };
+    let first = config().channel_config();
+    let logical_duplicate = bench::ChannelConfig { physical_channel: 1, ..first };
+    let physical_duplicate = bench::ChannelConfig { channel: ChannelId::new(8), ..first };
+    for channels in [&[][..], &[first, logical_duplicate], &[first, physical_duplicate]] {
+        let mut mock = Mock::new(&stop);
+        let result = bench::run_multi(
+            &mut mock, &device(), &firmware, config().multi(channels), &input, &stop,
+        );
+        assert_eq!(result.fault.unwrap().fault, Fault::InvalidConfig);
+        assert!(mock.commands.is_empty());
+    }
+    let wrong = bench::ChannelConfig {
+        physical_channel: 1,
+        channel: ChannelId::new(8),
+        timing: ClassicTiming { brp: 3, ..first.timing },
+    };
+    let mut mock = Mock::new(&stop);
+    let result = bench::run_multi(
+        &mut mock, &device(), &firmware, config().multi(&[first, wrong]), &input, &stop,
+    );
+    assert_eq!(result.fault.unwrap().fault, Fault::InvalidConfig);
+    assert_eq!(mock.ids().last(), Some(&0x30013));
+    assert_eq!(result.activation_attempted, 0);
+    assert_eq!(mock.lifecycle, ["finish"]);
 }
