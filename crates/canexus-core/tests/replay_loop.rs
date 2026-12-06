@@ -460,7 +460,7 @@ fn loop_across_a_segment_boundary_replays_every_frame_once() {
         e.poll(at(ms), &mut out).unwrap();
         seen.extend(rel(&out));
         let p = e.position(at(ms));
-        assert!(p >= SEG_BASE + 20 * MS && p <= SEG_BASE + 40 * MS);
+        assert!((SEG_BASE + 20 * MS..=SEG_BASE + 40 * MS).contains(&p));
         last_in_iteration = p;
     }
     assert_eq!(seen, vec![20, 30, 40, 20, 30, 40, 20, 30]);
