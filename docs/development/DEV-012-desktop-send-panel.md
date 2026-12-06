@@ -35,6 +35,14 @@ TX authorization defaults are an open decision (`10-transmission-trigger-replay.
 
 Requirement statuses are unchanged.
 
+## Review follow-ups
+
+- Disarm and Stop all are atomic flags on the link that the worker checks every loop, so a full command queue cannot lose them; queued Start commands are discarded when a flag is seen. Row Stop still uses the queue, so Delete keeps the row until its Stop was queued.
+- A multiplexor restart keeps the cyclic phase (next due time) and only the remaining repetitions. The active job list shows time remaining until the next slot, as of the last published snapshot.
+- Stop on a row whose job already completed withdraws its final queued request.
+- "Confirmed" means the observation was accepted into ingest. It does not guarantee retention in the Trace, which is bounded and evicts old rows.
+- While cyclic traffic is active the worker publishes the Trace snapshot about every 20 ms (instead of every 75 ms); this costs one bounded page projection per publish and is accepted for the preview.
+
 ## Known limits and follow-ups
 
 - The frame list is session state and is not persisted (layout files are unchanged apart from the new `send` panel id).

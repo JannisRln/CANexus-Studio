@@ -1012,6 +1012,16 @@ fn payload(bytes: &[u8]) -> String {
     payload
 }
 
+/// REQ-TX-010: what the timestamp of a transmitted frame means.
+fn tx_timestamp_note(event: &Observed<CanFrame>) -> Option<String> {
+    (event.direction == EventDirection::Tx).then(|| {
+        format!(
+            "Tx timestamp: {:?} clock of the adapter's transmit observation, not a bus measurement",
+            event.timestamp.origin
+        )
+    })
+}
+
 fn inspector(
     ui: &mut egui::Ui,
     trace_name: &str,
@@ -1039,12 +1049,8 @@ fn inspector(
         event.direction,
         format_name(event.value.flags().format)
     ));
-    if event.direction == EventDirection::Tx {
-        // REQ-TX-010: say what the timestamp of a transmitted frame means.
-        ui.label(format!(
-            "Tx timestamp: {:?} clock of the adapter's transmit observation, not a bus measurement",
-            event.timestamp.origin
-        ));
+    if let Some(note) = tx_timestamp_note(event) {
+        ui.label(note);
     }
     ui.label(if event.value.id().is_extended() {
         "Extended identifier"
@@ -2222,6 +2228,10 @@ mod tests {
         run_ui_frame(&context, egui::RawInput::default(), |ui| {
             assert!(!inspector(ui, "Trace", true, Some(tx)));
         });
+        assert!(tx_timestamp_note(tx)
+            .unwrap()
+            .contains("Synthetic clock of the adapter's transmit observation"));
+        assert_eq!(tx_timestamp_note(rx), None);
     }
 
     #[test]

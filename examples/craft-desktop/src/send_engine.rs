@@ -181,7 +181,7 @@ pub struct ActiveRow {
     pub kind: TxJobKind,
     /// Frames requested so far.
     pub frames_requested: u64,
-    /// Engine time of the next slot.
+    /// Time remaining until the next slot (zero when due).
     pub next_due: Duration,
 }
 
@@ -430,7 +430,7 @@ impl TxEngine {
                     row,
                     kind: job.kind,
                     frames_requested: job.frames_requested,
-                    next_due: job.next_due,
+                    next_due: job.next_due.saturating_sub(self.now),
                 })
             })
             .collect();
@@ -519,6 +519,7 @@ impl TxEngine {
 
     fn stop_row(&mut self, row: RowId) {
         let Some(running) = self.running.remove(&row) else {
+            self.cancel_finished_requests(row);
             return;
         };
         if let Err(error) = self.scheduler.stop(running.job) {
@@ -526,6 +527,35 @@ impl TxEngine {
         }
         self.status_mut(row).state = RowState::Stopped;
         self.purge_cancelled();
+    }
+
+    /// A completed job can still have its final request queued in the outbox;
+    /// a Stop withdraws it. The core has no cancel for finished jobs, so the
+    /// request is failed and the resulting failure is not charged to the row.
+    fn cancel_finished_requests(&mut self, row: RowId) {
+        let jobs: Vec<JobId> = self
+            .job_rows
+            .iter()
+            .filter(|(_, owner)| **owner == row)
+            .map(|(job, _)| *job)
+            .collect();
+        let (withdrawn, kept): (Vec<_>, Vec<_>) = self
+            .outbox
+            .drain(..)
+            .partition(|request| jobs.contains(&request.job));
+        self.outbox = kept.into();
+        if withdrawn.is_empty() {
+            return;
+        }
+        for request in &withdrawn {
+            let _ = self.scheduler.fail(request.request, TxFailure::Rejected);
+        }
+        self.collect_events();
+        let count = withdrawn.len() as u64;
+        let status = self.status_mut(row);
+        status.failed = status.failed.saturating_sub(count);
+        status.error = None;
+        status.state = RowState::Stopped;
     }
 
     fn stop_every_job(&mut self) {
@@ -574,6 +604,15 @@ impl TxEngine {
         else {
             return;
         };
+        // Keep the cyclic phase and the remaining count across the restart.
+        let (frames, next_due) = self
+            .scheduler
+            .active_jobs()
+            .into_iter()
+            .find(|active| active.id == job)
+            .map_or((0, now), |active| {
+                (active.frames_requested, active.next_due)
+            });
         if let Err(error) = self.scheduler.stop(job) {
             self.notice = Some(format!("Restart failed: {error:?}"));
         }
@@ -585,10 +624,16 @@ impl TxEngine {
             ..
         } = previous.schedule
         {
+            let remaining = repetitions
+                .map(|total| u32::try_from(u64::from(total).saturating_sub(frames)).unwrap_or(0));
+            if remaining == Some(0) {
+                self.status_mut(row).state = RowState::Completed;
+                return;
+            }
             previous.schedule = Schedule::Cyclic {
-                initial_delay: Duration::ZERO,
+                initial_delay: next_due.saturating_sub(now),
                 period,
-                repetitions,
+                repetitions: remaining,
             };
         }
         let counters = self.rows.get(&row).cloned().unwrap_or_default();
@@ -1219,7 +1264,7 @@ mod tests {
             },
             at(31),
         );
-        let sent = run(&mut engine, 31, 35);
+        let sent = run(&mut engine, 31, 40);
         let restarted = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
         assert_eq!(restarted.frame.data()[1], 7);
         let after = engine.snapshot().rows[&2].clone();
@@ -1273,5 +1318,79 @@ mod tests {
         let status = engine.snapshot();
         assert!(status.log.len() <= LOG_LIMIT);
         assert!(status.rows.len() <= STATUS_ROW_LIMIT);
+    }
+
+    #[test]
+    fn multiplexor_restart_keeps_phase_and_remaining_repetitions() {
+        let (id, message) = demo_message("FdSensorBlock");
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: RowJob::Dbc {
+                    channel: ChannelId::new(0),
+                    id,
+                    flags: CanFrameFlags::FD,
+                    message,
+                    values: vec![("FdMuxSel".into(), 165.0), ("FdTemp".into(), 25.0)],
+                    schedule: cyclic(0, 10, Some(5)),
+                },
+            },
+            Duration::ZERO,
+        );
+        // Frames at 0, 10 and 20 ms; the restart at 24 ms precedes slot 30.
+        assert_eq!(run(&mut engine, 0, 24).len(), 3);
+        engine.apply(
+            TxCommand::SetSignals {
+                row: 1,
+                values: vec![("FdMuxSel".into(), 3.0), ("FdOther".into(), 7.0)],
+            },
+            at(24),
+        );
+        let times: Vec<Duration> = run(&mut engine, 25, 200)
+            .iter()
+            .map(|e| e.requested_at)
+            .collect();
+        // Two repetitions remain, on the original 10 ms grid, no extra frame.
+        assert_eq!(times, [at(30), at(40)]);
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Completed);
+    }
+
+    #[test]
+    fn active_job_listing_shows_time_remaining_not_absolute_time() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], cyclic(0, 100, None)),
+            },
+            at(5000),
+        );
+        run(&mut engine, 5000, 5030);
+        let status = engine.snapshot();
+        assert_eq!(status.active.len(), 1);
+        assert_eq!(status.active[0].next_due, at(70));
+    }
+
+    #[test]
+    fn stop_after_completion_withdraws_the_unemitted_final_request() {
+        let mut engine = armed();
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job(0, &[1], Schedule::OneShot),
+            },
+            Duration::ZERO,
+        );
+        // Polled but not emitted; the one-shot job has already completed.
+        assert!(engine.step(Duration::ZERO, 0).is_empty());
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Completed);
+        engine.apply(TxCommand::Stop(1), at(1));
+        assert!(run(&mut engine, 1, 50).is_empty());
+        let status = engine.snapshot();
+        assert_eq!(status.totals.pending, 0);
+        assert_eq!(status.rows[&1].state, RowState::Stopped);
+        assert_eq!(status.rows[&1].failed, 0);
+        assert!(status.rows[&1].error.is_none());
     }
 }

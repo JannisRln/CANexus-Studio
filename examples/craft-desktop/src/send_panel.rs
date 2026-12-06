@@ -134,10 +134,14 @@ impl SendPanel {
         if index >= self.rows.len() {
             return;
         }
-        let row = self.rows.remove(index);
+        // Keep the row until its Stop is queued, so no job is orphaned.
         if let Some(link) = link {
-            self.send(link, TxCommand::Stop(row.id));
+            let id = self.rows[index].id;
+            if !self.send(link, TxCommand::Stop(id)) {
+                return;
+            }
         }
+        self.rows.remove(index);
     }
 
     fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
@@ -161,8 +165,16 @@ impl SendPanel {
             self.armed = false;
             return;
         };
-        if self.send(link, TxCommand::Arm(armed)) {
-            self.armed = armed;
+        if armed {
+            if self.send(link, TxCommand::Arm(true)) {
+                self.armed = true;
+                self.message = None;
+            }
+        } else {
+            // Disarming is a flag the worker always sees, even if the
+            // command queue is full.
+            link.request_disarm();
+            self.armed = false;
             self.message = None;
         }
     }
@@ -170,7 +182,7 @@ impl SendPanel {
     /// Central stop (REQ-TX-007).
     pub fn stop_all(&mut self, link: Option<&TxLink>) {
         if let Some(link) = link {
-            self.send(link, TxCommand::StopAll);
+            link.request_stop_all();
         }
     }
 
@@ -871,14 +883,14 @@ mod tests {
         assert_eq!(panel.rows.len(), 2);
         assert_ne!(panel.rows[0].id, panel.rows[second].id);
         panel.stop_all(Some(&link));
+        assert_eq!(link.pending_safety(), 1);
         panel.stop_row(1, Some(&link));
         let id = panel.rows[1].id;
         panel.delete(1, Some(&link));
         assert_eq!(panel.rows.len(), 1);
         let commands = queued(&receiver);
-        assert!(matches!(commands[0], TxCommand::StopAll));
+        assert!(matches!(commands[0], TxCommand::Stop(row) if row == id));
         assert!(matches!(commands[1], TxCommand::Stop(row) if row == id));
-        assert!(matches!(commands[2], TxCommand::Stop(row) if row == id));
         panel.stop_all(None);
         assert!(queued(&receiver).is_empty());
     }
@@ -891,12 +903,22 @@ mod tests {
         assert!(panel.duplicate(0).is_none());
         let (link, _receiver) = TxLink::detached();
         for _ in 0..200 {
-            panel.stop_all(Some(&link));
+            panel.stop_row(0, Some(&link));
         }
         assert_eq!(
             panel.message.as_deref(),
             Some("Command queue is full; try again")
         );
+        // A full queue never orphans a job: the row stays until Stop is queued.
+        let before = panel.rows.len();
+        panel.delete(0, Some(&link));
+        assert_eq!(panel.rows.len(), before);
+        // Disarm and Stop all still get through as flags.
+        panel.armed = true;
+        panel.set_armed(Some(&link), false);
+        panel.stop_all(Some(&link));
+        assert!(!panel.armed);
+        assert_eq!(link.pending_safety(), 3);
         let (closed, receiver) = TxLink::detached();
         drop(receiver);
         panel.set_armed(Some(&closed), true);

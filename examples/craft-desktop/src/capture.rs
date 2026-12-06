@@ -19,7 +19,10 @@ use canexus_core::{
 use std::{
     io,
     num::NonZeroUsize,
-    sync::{mpsc, Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc, Arc, Mutex, PoisonError,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -262,7 +265,14 @@ pub enum TxSendError {
 pub struct TxLink {
     commands: mpsc::SyncSender<TxCommand>,
     status: Arc<Mutex<TxStatus>>,
+    /// Safety requests that must never be lost to a full command queue.
+    safety: Arc<AtomicU8>,
 }
+
+/// Safety flag: stop every job.
+const SAFETY_STOP_ALL: u8 = 1;
+/// Safety flag: disarm (which also stops every job).
+const SAFETY_DISARM: u8 = 2;
 
 impl TxLink {
     /// Queues a command without blocking.
@@ -275,6 +285,24 @@ impl TxLink {
             })
     }
 
+    /// Requests the central stop. Never lost: it is a flag the worker checks
+    /// every loop, independent of the bounded command queue.
+    pub fn request_stop_all(&self) {
+        self.safety.fetch_or(SAFETY_STOP_ALL, Ordering::SeqCst);
+    }
+
+    /// Requests disarming (and stopping every job). Never lost, see
+    /// [`Self::request_stop_all`].
+    pub fn request_disarm(&self) {
+        self.safety.fetch_or(SAFETY_DISARM, Ordering::SeqCst);
+    }
+
+    /// Pending safety flags of a detached link, for tests.
+    #[cfg(test)]
+    pub(crate) fn pending_safety(&self) -> u8 {
+        self.safety.load(Ordering::SeqCst)
+    }
+
     /// A link without a worker, for tests: returns the command receiver.
     #[cfg(test)]
     pub(crate) fn detached() -> (Self, mpsc::Receiver<TxCommand>) {
@@ -282,6 +310,7 @@ impl TxLink {
         let link = Self {
             commands,
             status: Arc::new(Mutex::new(TxStatus::default())),
+            safety: Arc::new(AtomicU8::new(0)),
         };
         (link, receiver)
     }
@@ -314,6 +343,8 @@ impl Capture {
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
         let worker_status = Arc::clone(&tx_status);
+        let safety = Arc::new(AtomicU8::new(0));
+        let worker_safety = Arc::clone(&safety);
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
@@ -321,6 +352,7 @@ impl Capture {
                 let tx = TxPort {
                     commands: &tx_receiver,
                     status: &worker_status,
+                    safety: &worker_safety,
                 };
                 let result = run(
                     &command,
@@ -342,6 +374,7 @@ impl Capture {
             tx: TxLink {
                 commands: tx_commands,
                 status: tx_status,
+                safety,
             },
         })
     }
@@ -377,6 +410,7 @@ impl Drop for Capture {
 struct TxPort<'a> {
     commands: &'a mpsc::Receiver<TxCommand>,
     status: &'a Mutex<TxStatus>,
+    safety: &'a AtomicU8,
 }
 
 /// Owns the engine for the worker's lifetime. Dropping it, on every exit
@@ -521,6 +555,22 @@ fn run(
                 .checked_mul(u32::try_from(rx_index).unwrap_or(u32::MAX))
                 .unwrap_or(Duration::MAX);
             publish_at.get_or_insert(now + PUBLISH_DELAY);
+        }
+        // Safety requests first: they cannot be lost to a full queue. Queued
+        // starts are discarded so nothing restarts after a central stop.
+        let flags = tx.safety.swap(0, Ordering::SeqCst);
+        if flags != 0 {
+            while let Ok(request) = tx.commands.try_recv() {
+                if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
+                    runtime.engine.apply(request, now);
+                }
+            }
+            if flags & SAFETY_DISARM != 0 {
+                runtime.engine.apply(TxCommand::Arm(false), now);
+            }
+            if flags & SAFETY_STOP_ALL != 0 {
+                runtime.engine.apply(TxCommand::StopAll, now);
+            }
         }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
@@ -1205,6 +1255,31 @@ mod tests {
         let settled = harness.test_frames().len();
         thread::sleep(Duration::from_millis(250));
         assert_eq!(harness.test_frames().len(), settled);
+        harness.finish();
+    }
+
+    #[test]
+    fn safety_flags_stop_and_disarm_without_using_the_command_queue() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(15),
+                    repetitions: None,
+                }),
+            })
+            .unwrap();
+        harness.wait_for("traffic", |h| h.test_frames().len() >= 2);
+        harness.tx.request_disarm();
+        harness.wait_for("disarm", |h| {
+            let status = h.tx.status();
+            !status.armed && status.active.is_empty()
+        });
+        harness.tx.request_stop_all();
         harness.finish();
     }
 }
