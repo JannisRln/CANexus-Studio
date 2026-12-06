@@ -347,6 +347,12 @@ impl TxLink {
         self.safety.load(Ordering::SeqCst)
     }
 
+    /// The job registry, for tests.
+    #[cfg(test)]
+    pub(crate) fn job_table(&self) -> &crate::send_engine::JobTable {
+        &self.jobs
+    }
+
     /// The registered definition of a row, for tests.
     #[cfg(test)]
     pub(crate) fn registered_job(&self, row: RowId) -> Option<RowDefinition> {

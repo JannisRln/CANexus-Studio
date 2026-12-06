@@ -57,6 +57,20 @@ pub struct SendPanel {
     /// The rows as last published to the worker; any difference from the
     /// live rows is an unpublished edit.
     published_rows: Vec<SendRow>,
+    /// Edit generation bumped synchronously by [`SendPanel::mark_rows_edited`]
+    /// and not yet consumed by a publish.
+    bumped_generation: Option<u64>,
+    /// Rows and generation already built, waiting for a successful
+    /// non-blocking `try_lock` (retry without rebuilding or re-bumping).
+    pending: Option<PendingPublish>,
+}
+
+/// Already built registry contents of one edit generation.
+struct PendingPublish {
+    rows: BTreeMap<RowId, RowDefinition>,
+    generation: u64,
+    /// The live rows the map was built from.
+    snapshot: Vec<SendRow>,
 }
 
 impl Default for SendPanel {
@@ -77,6 +91,8 @@ impl SendPanel {
             picker_filter: String::new(),
             status: TxStatus::default(),
             published_rows: Vec::new(),
+            bumped_generation: None,
+            pending: None,
         };
         panel.add_frame();
         panel
@@ -93,6 +109,24 @@ impl SendPanel {
         self.armed = false;
         self.status = TxStatus::default();
         self.published_rows.clear();
+        self.bumped_generation = None;
+        self.pending = None;
+    }
+
+    /// Marks the Send rows as edited: bumps the registry's edit generation
+    /// synchronously, so the capture worker refuses trigger starts from this
+    /// moment on (fail-safe) instead of one draw pass later. Call it from
+    /// every mutation site (widget change, add, delete, duplicate, DBC value
+    /// edit) before the rest of the frame is drawn. Any built pending publish
+    /// is dropped because it no longer matches the rows.
+    ///
+    /// During a continuous drag the registry stays stale and trigger starts
+    /// stay refused, but [`Self::publish_jobs`] runs every frame, so the
+    /// staleness ends at most one frame after the last change.
+    pub fn mark_rows_edited(&mut self, link: Option<&TxLink>) {
+        let Some(link) = link else { return };
+        self.bumped_generation = Some(link.mark_rows_edited());
+        self.pending = None;
     }
 
     /// Row ids and names, for the trigger form's TX action picker.
@@ -117,25 +151,49 @@ impl SendPanel {
     /// published while the rows are unchanged. This never arms transmission.
     pub fn publish_jobs(&mut self, link: Option<&TxLink>) {
         let Some(link) = link else { return };
-        if self.rows == self.published_rows {
-            return;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.snapshot != self.rows)
+        {
+            // The rows changed again after the pending map was built.
+            self.pending = None;
         }
-        let generation = link.mark_rows_edited();
-        let rows: BTreeMap<RowId, RowDefinition> = self
-            .rows
-            .iter()
-            .map(|row| {
-                (
-                    row.id,
-                    RowDefinition {
-                        name: row.name.clone(),
-                        job: row.build_job(),
-                    },
-                )
-            })
-            .collect();
-        if link.publish_jobs_at(rows, generation) {
+        if self.pending.is_none() {
+            if self.rows == self.published_rows && self.bumped_generation.is_none() {
+                return;
+            }
+            // Safety net: an edit no mutation site reported bumps here.
+            let generation = self
+                .bumped_generation
+                .take()
+                .unwrap_or_else(|| link.mark_rows_edited());
+            let rows: BTreeMap<RowId, RowDefinition> = self
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.id,
+                        RowDefinition {
+                            name: row.name.clone(),
+                            job: row.build_job(),
+                        },
+                    )
+                })
+                .collect();
+            self.pending = Some(PendingPublish {
+                rows,
+                generation,
+                snapshot: self.rows.clone(),
+            });
+        }
+        let published = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| link.publish_jobs_at(pending.rows.clone(), pending.generation));
+        if published {
             self.published_rows = self.rows.clone();
+            self.pending = None;
         }
     }
 
@@ -332,15 +390,23 @@ impl SendPanel {
             .id_salt("send-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let before = (self.rows.len(), self.next_id);
                 self.toolbar(ui, library);
+                if before != (self.rows.len(), self.next_id) {
+                    self.mark_rows_edited(link);
+                }
                 let mut action: Option<(usize, RowAction)> = None;
                 for index in 0..self.rows.len() {
                     let row_id = self.rows[index].id;
+                    let before = self.rows[index].clone();
                     ui.push_id(row_id, |ui| {
                         if let Some(found) = self.row_ui(ui, index, link) {
                             action = Some((index, found));
                         }
                     });
+                    if self.rows[index] != before {
+                        self.mark_rows_edited(link);
+                    }
                 }
                 if let Some((index, action)) = action {
                     match action {
@@ -350,8 +416,12 @@ impl SendPanel {
                         RowAction::Stop => self.stop_row(index, link),
                         RowAction::Duplicate => {
                             self.duplicate(index);
+                            self.mark_rows_edited(link);
                         }
-                        RowAction::Delete => self.delete(index, link),
+                        RowAction::Delete => {
+                            self.delete(index, link);
+                            self.mark_rows_edited(link);
+                        }
                     }
                 }
                 ui.separator();
@@ -1072,5 +1142,62 @@ mod tests {
         panel.rows.clear();
         panel.publish_jobs(Some(&link));
         assert!(link.registered_job(id).is_none());
+    }
+
+    #[test]
+    fn marking_an_edit_bumps_the_generation_before_publish() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let settled = link.job_table().edit_generation();
+        assert!(!link.job_table().is_stale());
+        panel.rows[0].data_text = "01".into();
+        panel.mark_rows_edited(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(link.job_table().is_stale(), "stale before any publish");
+        panel.publish_jobs(Some(&link));
+        assert_eq!(
+            link.job_table().edit_generation(),
+            settled + 1,
+            "publish consumes the bumped generation"
+        );
+        assert!(!link.job_table().is_stale());
+    }
+
+    #[test]
+    fn a_failed_try_lock_retries_without_a_second_bump() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "AA".into();
+        panel.mark_rows_edited(Some(&link));
+        {
+            let _reading = link.job_table().hold_lock();
+            panel.publish_jobs(Some(&link));
+            panel.publish_jobs(Some(&link));
+            assert!(link.job_table().is_stale());
+        }
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(!link.job_table().is_stale());
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xAA]);
+    }
+
+    #[test]
+    fn an_unreported_edit_is_caught_by_the_post_draw_comparison() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "CC".into();
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(!link.job_table().is_stale());
     }
 }
