@@ -199,9 +199,12 @@ def main():
     for theme in ("System theme", "Dark theme", "Light theme"):
         find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    # Pin the primary Trace view to its first page so Follow cannot scroll row 1
+    # out of the small Xvfb window before the click (CI race).
+    click_app("Follow", pyatspi.ROLE_CHECK_BOX)
     click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Capturing", pyatspi.ROLE_LABEL)
-    # Select the first FD row before capture scrolls it out of the visible window.
+    # Select the first FD row; Follow is off, so it stays visible.
     click_app("1")
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
     live_peak = verify_capture_pressure(find_app)
