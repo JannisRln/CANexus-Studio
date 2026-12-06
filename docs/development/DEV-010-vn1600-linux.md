@@ -237,3 +237,9 @@ discovery-only identities are authorized to send protocol commands or
 receive firmware. Only 1073 is enabled in the experimental bench protocol;
 even that still needs direct hardware/revision evidence. Do not fetch
 or run binaries from unofficial driver listings.
+
+If command transport becomes ambiguous during activation, the nusb path
+will only permit the exact deactivation OUT command (and only if the
+previous OUT transfer has been reaped). Its result is explicitly
+`UnconfirmedDeactivation`; stale replies are never used as confirmation.
+This is best-effort cleanup, not a claim that the hardware is inactive.

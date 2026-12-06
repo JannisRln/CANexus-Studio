@@ -106,6 +106,7 @@ pub enum AsyncError {
     Unknown(u32),
     PendingTransfer,
     UnreapedTransfer,
+    UnconfirmedDeactivation,
 }
 
 /// Transfer completions discarded or unresolved when the receive queue stops.

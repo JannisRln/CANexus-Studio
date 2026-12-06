@@ -91,13 +91,18 @@ struct Port {
     command_poisoned: bool,
 }
 
+fn is_deactivate(request: &[u8]) -> bool {
+    request.len() == 24
+        && request[..4] == 24u32.to_le_bytes()
+        && request[4..8] == 0x30002u32.to_le_bytes()
+        && request[8..16] == [0; 8]
+        && u32::from_le_bytes(request[16..20].try_into().unwrap()) < 4
+        && request[20..24] == [0; 4]
+}
+
 impl Port {
-    fn exchange_once(
-        &mut self,
-        request: &[u8],
-        response: &mut [u8],
-    ) -> Result<usize, TransportError> {
-        if self.command_out.pending() != 0 || self.command_in.pending() != 0 {
+    fn send_out(&mut self, request: &[u8]) -> Result<(), TransportError> {
+        if self.command_out.pending() != 0 {
             return Err(TransportError::Async(AsyncError::PendingTransfer));
         }
         self.command_out.submit(request.into());
@@ -115,6 +120,18 @@ impl Port {
         if sent.actual_len != request.len() {
             return Err(TransportError::ShortTransfer);
         }
+        Ok(())
+    }
+
+    fn exchange_once(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> Result<usize, TransportError> {
+        if self.command_in.pending() != 0 {
+            return Err(TransportError::Async(AsyncError::PendingTransfer));
+        }
+        self.send_out(request)?;
 
         // nusb requires IN sizes aligned to the endpoint's USB max packet.
         // Device response length still must fit the protocol's expected buffer.
@@ -146,6 +163,13 @@ impl Port {
 impl Transport for Port {
     fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError> {
         if self.command_poisoned {
+            // A stale reply cannot confirm a later command. On shutdown only,
+            // attempt the exact deactivation OUT if no earlier OUT is pending.
+            // Never report successful deactivation without a validated reply.
+            if is_deactivate(request) {
+                self.send_out(request)?;
+                return Err(TransportError::Async(AsyncError::UnconfirmedDeactivation));
+            }
             return Err(TransportError::Async(AsyncError::PendingTransfer));
         }
         let result = self.exchange_once(request, response);
@@ -257,4 +281,27 @@ pub unsafe fn run_bench(
         outcome,
         release_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_deactivate;
+
+    #[test]
+    fn only_exact_deactivation_can_pass_poisoned_command_stream() {
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&24u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x30002u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
+        assert!(is_deactivate(&bytes));
+        assert!(!is_deactivate(&bytes[..23]));
+        bytes[16] = 4;
+        assert!(!is_deactivate(&bytes));
+        bytes[16] = 0;
+        bytes[4..8].copy_from_slice(&0x30001u32.to_le_bytes());
+        assert!(!is_deactivate(&bytes));
+        bytes[4..8].copy_from_slice(&0x30002u32.to_le_bytes());
+        bytes[20] = 1;
+        assert!(!is_deactivate(&bytes));
+    }
 }
