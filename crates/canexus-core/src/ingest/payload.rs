@@ -246,7 +246,7 @@ mod tests {
         let budget = BatchBudget::new(0);
         let payload = BudgetedBytes::try_from_slice(&budget, &[]).unwrap();
         assert!(payload.is_empty());
-        assert_eq!(payload.as_slice(), &[]);
+        assert!(payload.as_slice().is_empty());
         assert_eq!(budget.live_bytes(), 0);
         assert!(matches!(
             BudgetedBytes::try_from_slice(&budget, &[0]),
