@@ -19,9 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = fs::canonicalize(&args[0])?;
     // SAFETY: the operator explicitly supplies a trusted CANexus ABI library.
     let adapter = unsafe { Adapter::load(&path) }.map_err(|error| format!("{error:?}"))?;
-    let devices = adapter
-        .discover()
-        .map_err(|error| format!("{error:?}"))?;
+    let devices = adapter.discover().map_err(|error| format!("{error:?}"))?;
     if args.len() == 1 {
         println!("{:?}: {devices:#?}", adapter.vendor());
         return Ok(());

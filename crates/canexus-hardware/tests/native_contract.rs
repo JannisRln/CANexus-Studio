@@ -63,3 +63,61 @@ fn dynamic_driver_lifecycle() {
     port.close().unwrap();
     assert!(matches!(port.poll(), Err(Error::Closed)));
 }
+
+#[test]
+#[ignore = "requires the CMake-built hardware-free fixture; run in native contract CI"]
+fn worker_routes_frames_and_reports_driver_loss_out_of_band() {
+    use std::time::Duration;
+
+    use canexus_core::{
+        can::CanFrame,
+        ingest::{BatchBudget, BoundedIngest, IngestConfig},
+        session::{CaptureSession, FlushClock, SessionConfig},
+    };
+    use canexus_hardware::worker::{CaptureWorker, Fault, Phase, WorkerConfig};
+
+    let path = PathBuf::from(std::env::var_os("CANEXUS_TEST_SHIM").expect("fixture library path"));
+    // SAFETY: CI builds this exact library from the repository's mock.cpp.
+    let adapter = unsafe { Adapter::load(&path) }.unwrap();
+    let device = adapter.discover().unwrap()[0];
+    let source = SourceId::new(5);
+    let config = SessionConfig {
+        ingest: IngestConfig::new(1, 4, 1).unwrap(),
+        flush_after: Duration::from_millis(10),
+        stop_grace: Duration::ZERO,
+        clock: FlushClock::Manual,
+    };
+    let budget = BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap() * 4);
+    let session = CaptureSession::start(config, budget, &[source]).unwrap();
+    let receiver = session.subscribe(source, 4).unwrap();
+    let mut worker = CaptureWorker::start(
+        adapter,
+        WorkerConfig {
+            device,
+            timing: Timing {
+                nominal_bitrate: 500_000,
+                ..Timing::default()
+            },
+            source,
+            channel: ChannelId::new(1),
+            domain: ClockDomainId::new(1),
+        },
+        session.input(),
+    )
+    .unwrap();
+    // The deterministic fixture ends with a fatal driver error.
+    for sequence in 0..3 {
+        let batch = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(batch.batch.events()[0].id.sequence, sequence);
+    }
+    worker.join().unwrap();
+    let health = worker.health();
+    assert_eq!(health.phase, Phase::Faulted);
+    assert_eq!(health.received_frames, 3);
+    assert_eq!(health.submitted_frames, 3);
+    assert_eq!(health.driver_overflow_reports, 1);
+    assert_eq!(health.bus_status_reports, 1);
+    assert_eq!(health.fault, Some(Fault::Driver(99)));
+    assert_eq!(health.close_fault, None);
+    assert_eq!(session.stop().sources[0].ingest.accepted_events, 3);
+}

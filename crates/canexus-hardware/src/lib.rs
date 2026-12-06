@@ -12,6 +12,8 @@ use canexus_core::{
 };
 use libloading::Library;
 
+pub mod worker;
+
 const ABI: u32 = 1;
 const MAX_CHANNELS: usize = 256;
 
@@ -175,9 +177,15 @@ impl Adapter {
         // SAFETY: symbols are copied while the owning library remains alive.
         let (version, vendor, discover, open, read, close) = unsafe {
             (
-                *library.get::<Version>(b"cx_version\0").map_err(Error::Load)?,
-                *library.get::<Version>(b"cx_vendor\0").map_err(Error::Load)?,
-                *library.get::<Discover>(b"cx_discover\0").map_err(Error::Load)?,
+                *library
+                    .get::<Version>(b"cx_version\0")
+                    .map_err(Error::Load)?,
+                *library
+                    .get::<Version>(b"cx_vendor\0")
+                    .map_err(Error::Load)?,
+                *library
+                    .get::<Discover>(b"cx_discover\0")
+                    .map_err(Error::Load)?,
                 *library.get::<Open>(b"cx_open\0").map_err(Error::Load)?,
                 *library.get::<Read>(b"cx_read\0").map_err(Error::Load)?,
                 *library.get::<Close>(b"cx_close\0").map_err(Error::Load)?,

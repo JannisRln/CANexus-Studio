@@ -25,7 +25,9 @@ not an isolation/security boundary. No Python or IPC in the receive path.
   from frame data; deterministic shutdown with explicit close status.
 - Construct and poll on the capture worker, supplying a new source and clock
   domain per lifetime. Use `poll_into` to submit to existing CaptureInput.
-  The host must separately retain driver health and stop on fatal status.
+  The included capture worker retains independent fixed-size driver health,
+  drains bounded work per iteration, reports failed session admission and stops
+  on fatal status.
   Driver-reported overflow has unknown count; if a frame arrives with a Vector
   overflow flag it is discarded conservatively and not reported as a frame.
 - No physical TX API is exposed: DEV-017/012 permission/scheduler integration
@@ -67,11 +69,11 @@ No blanket Vector Linux claim.
 | Requirement | Implementation | Evidence / remaining |
 |---|---|---|
 | REQ-HAL-001/003/007 | Native discovery, RX, lifecycle, two vendors | Partial; SDK compilation, physical validation, TX and SocketCAN pending |
-| REQ-HAL-004/005 | Native status, timing, timestamps, silent mode | Partial; status propagation into session health and fault testing pending |
+| REQ-HAL-004/005 | Native status, timing, timestamps, silent mode | Partial; dedicated hardware health snapshot, vendor fault testing pending |
 | REQ-HAL-006 | Listen-only, init permission, explicit close | Partial; hardware TX authorization remains absent |
 | REQ-HAL-008 | Device identity rechecked, logical channel supplied by caller | Partial; local mapping persistence DEV-029 |
 | REQ-CORE-004 / REQ-TIME-001 | Raw clock ticks, domain, direction, typed ID | Partial; decode tests added, physical clock evidence pending |
-| REQ-CORE-002/003 | Existing bounded CaptureInput | Partial; worker and driver health integration, performance evidence pending |
+| REQ-CORE-002/003 | Existing bounded CaptureInput | Partial; dedicated worker and separate health, performance evidence pending |
 
 No shared BACKLOG/STATUS changes while this feature branch is unmerged.
 
@@ -92,3 +94,10 @@ For a finite Classic receive-only test, append the exact discovered channel,
 device ID, controller number, nominal bitrate and seconds to that command.
 FD capture is available through the explicit Timing API, not this CLI probe.
 No automatic channel selection, TX or physical bus confirmation is implied.
+
+The worker owns the driver on a dedicated thread, checks stop between each
+receive operation, publishes counters outside the subscriber queues and
+continues after budget rejection. Stop the worker from the session service
+before stopping the capture session. A hung in-process vendor driver cannot
+be forcibly cancelled; GUI/service wiring and physical latency evidence remain
+open. The mock verifies typed publication through the real CaptureSession.
