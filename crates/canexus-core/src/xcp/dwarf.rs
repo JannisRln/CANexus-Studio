@@ -46,6 +46,8 @@ pub enum Error {
     DuplicateDebugSection,
     CompressedDebugSection,
     UnsupportedUnit,
+    RelocatableElf,
+    UnterminatedStringPool,
     InvalidTree,
     LimitExceeded,
     AllocationFailed,
@@ -275,6 +277,26 @@ fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
     Ok(&tail[..len])
 }
 
+// Validate referenced string pools in one linear pass before gimli can scan
+// any suffix (including compilation-unit names and compilation directories).
+fn validate_string_pool(data: &[u8], limit: usize) -> Result<(), Error> {
+    let mut run = 0usize;
+    for &byte in data {
+        if byte == 0 {
+            run = 0;
+        } else {
+            run += 1;
+            if run > limit {
+                return Err(Error::LimitExceeded);
+            }
+        }
+    }
+    if run != 0 {
+        return Err(Error::UnterminatedStringPool);
+    }
+    Ok(())
+}
+
 fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSections<'a>, Error> {
     let mut sections = Vec::new();
     if elf.sh_count == 0 {
@@ -316,6 +338,9 @@ fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSectio
         bytes_left = bytes_left
             .checked_sub(data.len())
             .ok_or(Error::LimitExceeded)?;
+        if matches!(name, b".debug_str" | b".debug_line_str") {
+            validate_string_pool(data, limits.max_name_bytes)?;
+        }
         if sections.len() >= 128 {
             return Err(Error::LimitExceeded);
         }
@@ -335,6 +360,9 @@ impl<'a> Catalog<'a> {
     /// No split/supplementary units, relocations or expression evaluation.
     pub fn parse(bytes: &'a [u8], limits: Limits) -> Result<Self, Error> {
         let elf = parse_elf(bytes)?;
+        if elf.file_type == 1 {
+            return Err(Error::RelocatableElf);
+        }
         let sections = debug_sections(&elf, limits)?;
         let endian = match elf.reader.order {
             ByteOrder::LittleEndian => RunTimeEndian::Little,
@@ -621,6 +649,9 @@ impl<'a> Catalog<'a> {
                     gimli::DW_LANG_C_plus_plus_03.0,
                     gimli::DW_LANG_C_plus_plus_11.0,
                     gimli::DW_LANG_C_plus_plus_14.0,
+                    gimli::DW_LANG_C_plus_plus_17.0,
+                    gimli::DW_LANG_C_plus_plus_20.0,
+                    gimli::DW_LANG_C17.0,
                 ]
                 .contains(&language));
             }
