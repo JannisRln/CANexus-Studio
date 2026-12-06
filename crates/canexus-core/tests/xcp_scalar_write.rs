@@ -6,16 +6,19 @@ use std::time::Duration;
 
 const MATCH: WriteAccess = WriteAccess {
     transmit_armed: true,
+    context_revision: 1,
     compatibility: Compatibility::Match,
     mismatch_acknowledged: false,
 };
 const UNKNOWN: WriteAccess = WriteAccess {
     transmit_armed: true,
+    context_revision: 1,
     compatibility: Compatibility::Unknown(UnknownReason::MissingEcuIdentity),
     mismatch_acknowledged: false,
 };
 const MISMATCH: WriteAccess = WriteAccess {
     transmit_armed: true,
+    context_revision: 1,
     compatibility: Compatibility::Mismatch,
     mismatch_acknowledged: false,
 };
@@ -215,6 +218,11 @@ fn write_authorization_is_rechecked_and_any_intervening_command_discards_plan() 
     s.prepare_write(0, 0, &[1], MATCH).unwrap();
     s.receive(&[0xff]).unwrap();
     assert_eq!(s.download_prepared(UNKNOWN), Err(Error::WriteContextChanged));
+    s.prepare_write(0, 0, &[1], MATCH).unwrap();
+    s.receive(&[0xff]).unwrap();
+    let replaced = WriteAccess { context_revision: 2, ..MATCH };
+    assert_eq!(s.download_prepared(replaced), Err(Error::WriteContextChanged));
+    assert_eq!(s.download_prepared(MATCH), Err(Error::NoPreparedWrite));
     s.prepare_write(0, 0, &[1], UNKNOWN).unwrap();
     s.receive(&[0xff]).unwrap();
     s.get_status().unwrap();
