@@ -1,0 +1,136 @@
+//! Explicit experimental Classic CAN receive probe for an isolated VN1640A.
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        env,
+        fs::{self, File},
+        io::Read,
+        path::Path,
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    use canexus_core::{
+        can::CanFrame,
+        event::ChannelId,
+        ingest::{BatchBudget, BoundedIngest, IngestConfig},
+        session::{CaptureSession, FlushClock, SessionConfig},
+        time::ClockDomainId,
+        SourceId,
+    };
+    use canexus_hardware::vn1600::{
+        bench::{ClassicTiming, Config, Firmware, MAX_IMAGE},
+        discover,
+        usb::run_bench,
+    };
+
+    fn read_image(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take((MAX_IMAGE + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE {
+            return Err("invalid firmware image length".into());
+        }
+        Ok(bytes)
+    }
+
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.len() != 14 || args[0] != "--isolated-bench-confirmed" {
+        return Err(
+            concat!(
+                "usage: vn1640a_bench --isolated-bench-confirmed ",
+                "<libusb> <bus> <address> <serial> <bcd-device-hex> ",
+                "<main-image> <fpga-image> <physical-channel> ",
+                "<bitrate> <brp> <tseg1> <tseg2> <sjw>\n",
+                "Only use verified model/revision-matching images and an isolated CAN bench. ",
+                "The example captures for 5 seconds after activation."
+            )
+            .into(),
+        );
+    }
+    let bus = args[2].parse::<u8>()?;
+    let address = args[3].parse::<u8>()?;
+    let devices = discover().map_err(|error| format!("{error:?}"))?;
+    let device = devices
+        .iter()
+        .find(|device| (device.bus, device.address) == (bus, address))
+        .ok_or("selected USB device not found")?;
+    let main = read_image(Path::new(&args[6]))?;
+    let fpga = read_image(Path::new(&args[7]))?;
+    let firmware = Firmware {
+        serial: &args[4],
+        bcd_device: u16::from_str_radix(&args[5], 16)?,
+        main: &main,
+        fpga: &fpga,
+    };
+    let source = SourceId::new(1);
+    let config = Config {
+        physical_channel: args[8].parse()?,
+        timing: ClassicTiming {
+            bitrate: args[9].parse()?,
+            brp: args[10].parse()?,
+            tseg1: args[11].parse()?,
+            tseg2: args[12].parse()?,
+            sjw: args[13].parse()?,
+        },
+        source,
+        channel: ChannelId::new(1),
+        domain: ClockDomainId::new(1),
+        duration: Duration::from_secs(5),
+    };
+    let session_config = SessionConfig {
+        ingest: IngestConfig::new(256, 64, 1).map_err(|error| format!("{error:?}"))?,
+        flush_after: Duration::from_millis(1),
+        stop_grace: Duration::from_millis(100),
+        clock: FlushClock::RealTime,
+    };
+    let batch_bytes =
+        BoundedIngest::<CanFrame>::batch_bytes(session_config.ingest).map_err(|e| format!("{e:?}"))?;
+    let session = CaptureSession::start(
+        session_config,
+        BatchBudget::new(batch_bytes * 66),
+        &[source],
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let receiver = session.subscribe(source, 64).map_err(|error| format!("{error:?}"))?;
+    let path = fs::canonicalize(&args[1])?;
+    let reader = std::thread::spawn(move || loop {
+        match receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(batch) => {
+                for event in batch.batch.events() {
+                    println!("{event:?}");
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    });
+    // SAFETY: explicit operator opt-in, exact selected device, isolated bench
+    // and locally supplied images. Electrical silence is not yet verified.
+    let outcome = unsafe {
+        run_bench(
+            &path,
+            device,
+            &firmware,
+            config,
+            &session.input(),
+            &AtomicBool::new(false),
+        )
+    };
+    let status = session.stop();
+    reader.join().map_err(|_| "reader panicked")?;
+    let outcome = outcome.map_err(|error| format!("{error:?}"))?;
+    eprintln!("{outcome:#?}\nSession: {status:#?}");
+    if outcome.fault.is_some() || outcome.deactivate_fault.is_some() {
+        return Err("bench protocol or deactivation failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("This experimental VN1640A probe requires Linux.");
+    std::process::exit(1);
+}

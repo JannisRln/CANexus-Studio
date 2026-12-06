@@ -44,6 +44,7 @@ pub const MAX_IMAGE: usize = 16 * 1024 * 1024;
 
 /// Operator-provided model-specific images. The caller must establish their
 /// provenance and suitability; matching metadata does not authenticate bytes.
+#[derive(Clone, Copy)]
 pub struct Firmware<'a> {
     pub serial: &'a str,
     pub bcd_device: u16,
