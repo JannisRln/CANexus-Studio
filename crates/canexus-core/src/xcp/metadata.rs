@@ -659,7 +659,7 @@ fn const_qualified(catalog: &Catalog<'_>, mut id: DieId) -> Result<bool, Resolut
     let mut read_only = false;
     for _ in 0..64 {
         let node = catalog.get(id).ok_or(ResolveError::Missing)?;
-        if node.address_class != Fact::Missing {
+        if node.address_class != Fact::Missing || node.endianity != Fact::Missing {
             return Err(ResolutionError::UnavailableLocation);
         }
         match node.kind {
@@ -691,6 +691,10 @@ pub fn resolve<'catalog, 'elf>(
     }
     if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported)
         || root.address_class != Fact::Missing
+        || root.endianity != Fact::Missing
+        || root.bit_size != Fact::Missing
+        || root.data_bit_offset != Fact::Missing
+        || root.legacy_bit_offset != Fact::Missing
     {
         return Err(ResolutionError::UnavailableLocation);
     }
