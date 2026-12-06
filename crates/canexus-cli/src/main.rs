@@ -21,6 +21,7 @@ use canexus_core::{
         asc::{AscReader, AscWriter, AscWriterOptions},
         blf::{BlfReader, BlfWriter, BlfWriterOptions},
         csv::CsvWriter,
+        mdf4::{Mdf4Reader, Mdf4Writer, Mdf4WriterOptions},
         TimeOrigin,
     },
     recording::{
@@ -50,7 +51,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc or .blf.\n    Output: .asc, .blf or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC and BLF input keep their own times.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc, .blf or .mf4.\n    Output: .asc, .blf, .mf4 or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC, BLF and MF4 input keep their own times.\n    MF4 is ASAM MDF 4.1 with the CAN_DataFrame bus-logging convention (no compression).\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
@@ -642,6 +643,7 @@ enum LogFormat {
     Pcapng,
     Asc,
     Blf,
+    Mdf4,
     Csv,
 }
 
@@ -651,6 +653,7 @@ fn log_format(path: &str) -> Option<LogFormat> {
         "pcapng" => Some(LogFormat::Pcapng),
         "asc" => Some(LogFormat::Asc),
         "blf" => Some(LogFormat::Blf),
+        "mf4" => Some(LogFormat::Mdf4),
         "csv" => Some(LogFormat::Csv),
         _ => None,
     }
@@ -660,6 +663,7 @@ enum FrameSource {
     Pcapng(Box<PcapNgReader<BufReader<File>>>, u64),
     Asc(Box<AscReader<BufReader<File>>>),
     Blf(Box<BlfReader<BufReader<File>>>),
+    Mdf4(Box<Mdf4Reader<BufReader<File>>>),
 }
 
 impl FrameSource {
@@ -674,6 +678,7 @@ impl FrameSource {
             },
             Self::Asc(reader) => reader.next_frame().map_err(|error| error.to_string()),
             Self::Blf(reader) => reader.next_frame().map_err(|error| error.to_string()),
+            Self::Mdf4(reader) => reader.next_frame().map_err(|error| error.to_string()),
         }
     }
 
@@ -721,6 +726,40 @@ impl FrameSource {
                     );
                 }
             }
+            Self::Mdf4(reader) => {
+                let stats = reader.stats();
+                eprintln!(
+                    "convert: mf4 data_groups={} channel_groups={} skipped_groups={} skipped_records={}",
+                    stats.data_groups,
+                    stats.channel_groups,
+                    stats.skipped_groups,
+                    stats.skipped_records
+                );
+                for skipped in &stats.group_diagnostics {
+                    eprintln!(
+                        "convert: skipped channel group at offset {} ({} records): {}",
+                        skipped.offset, skipped.records, skipped.reason
+                    );
+                }
+                for skipped in &stats.record_diagnostics {
+                    eprintln!(
+                        "convert: skipped record {} (channel group at offset {}): {}",
+                        skipped.index, skipped.offset, skipped.reason
+                    );
+                }
+                if stats.skipped_groups > stats.group_diagnostics.len() as u64 {
+                    eprintln!(
+                        "convert: {} further skipped groups not listed",
+                        stats.skipped_groups - stats.group_diagnostics.len() as u64
+                    );
+                }
+                if stats.skipped_records > stats.record_diagnostics.len() as u64 {
+                    eprintln!(
+                        "convert: {} further skipped records not listed",
+                        stats.skipped_records - stats.record_diagnostics.len() as u64
+                    );
+                }
+            }
         }
     }
 }
@@ -728,6 +767,7 @@ impl FrameSource {
 enum FrameSink {
     Asc(AscWriter<BufWriter<File>>),
     Blf(BlfWriter<BufWriter<File>>),
+    Mdf4(Mdf4Writer<BufWriter<File>>),
     Csv(CsvWriter<BufWriter<File>>),
 }
 
@@ -736,6 +776,7 @@ impl FrameSink {
         match self {
             Self::Asc(writer) => writer.write_frame(event),
             Self::Blf(writer) => writer.write_frame(event),
+            Self::Mdf4(writer) => writer.write_frame(event),
             Self::Csv(writer) => writer.write_frame(event),
         }
     }
@@ -744,6 +785,7 @@ impl FrameSink {
         match self {
             Self::Asc(writer) => writer.finish()?,
             Self::Blf(writer) => writer.finish()?,
+            Self::Mdf4(writer) => writer.finish()?,
             Self::Csv(writer) => writer.finish()?,
         }
         .into_inner()
@@ -754,15 +796,19 @@ impl FrameSink {
 
 fn convert(input: &str, output: &str) -> Result<(), String> {
     let input_format = match log_format(input) {
-        Some(format @ (LogFormat::Pcapng | LogFormat::Asc | LogFormat::Blf)) => format,
+        Some(format @ (LogFormat::Pcapng | LogFormat::Asc | LogFormat::Blf | LogFormat::Mdf4)) => {
+            format
+        }
         _ => {
             return Err(format!(
-                "unsupported input `{input}`: expected .pcapng, .asc or .blf"
+                "unsupported input `{input}`: expected .pcapng, .asc, .blf or .mf4"
             ))
         }
     };
     let output_format = match log_format(output) {
-        Some(format @ (LogFormat::Asc | LogFormat::Blf | LogFormat::Csv)) => format,
+        Some(format @ (LogFormat::Asc | LogFormat::Blf | LogFormat::Mdf4 | LogFormat::Csv)) => {
+            format
+        }
         Some(LogFormat::Pcapng) => {
             return Err(format!(
                 "unsupported output `{output}`: PCAPNG output is not available for convert"
@@ -770,7 +816,7 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
         }
         None => {
             return Err(format!(
-                "unsupported output `{output}`: expected .asc, .blf or .csv"
+                "unsupported output `{output}`: expected .asc, .blf, .mf4 or .csv"
             ))
         }
     };
@@ -781,6 +827,9 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
         LogFormat::Pcapng => FrameSource::Pcapng(Box::new(PcapNgReader::new(reader)), 0),
         LogFormat::Blf => FrameSource::Blf(Box::new(
             BlfReader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
+        )),
+        LogFormat::Mdf4 => FrameSource::Mdf4(Box::new(
+            Mdf4Reader::new(reader).map_err(|error| format!("cannot read `{input}`: {error}"))?,
         )),
         _ => FrameSource::Asc(Box::new(AscReader::new(reader))),
     };
@@ -827,6 +876,16 @@ fn convert_frames(
                 &BlfWriterOptions {
                     origin,
                     ..BlfWriterOptions::default()
+                },
+            )
+            .map_err(io_error)?,
+        ),
+        LogFormat::Mdf4 => FrameSink::Mdf4(
+            Mdf4Writer::new(
+                out,
+                &Mdf4WriterOptions {
+                    origin,
+                    ..Mdf4WriterOptions::default()
                 },
             )
             .map_err(io_error)?,

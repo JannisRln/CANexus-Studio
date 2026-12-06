@@ -12,6 +12,8 @@ on:
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
+      - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   push:
@@ -26,6 +28,8 @@ on:
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
+      - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   workflow_dispatch:
@@ -40,6 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          components: rustfmt, clippy
       - name: Install independent PCAPNG reader
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -76,6 +81,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          components: rustfmt, clippy
       - name: Install pinned independent BLF implementation (python-can)
         run: |
           python3 -m venv "$RUNNER_TEMP/blf-venv"
@@ -84,3 +90,20 @@ jobs:
         run: cargo build --locked -p canexus-cli
       - name: Verify BLF interoperability with python-can
         run: '"$RUNNER_TEMP/blf-venv/bin/python" scripts/blf_interop.py --cli target/debug/canexus-cli'
+  mdf4-third-party-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt, clippy
+      - name: Install pinned independent MDF4 implementation (asammdf)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mdf4-venv"
+          "$RUNNER_TEMP/mdf4-venv/bin/pip" install --require-hashes --no-deps -r scripts/mdf4-interop-requirements.txt
+      - name: Build canexus-cli
+        run: cargo build --locked -p canexus-cli
+      - name: Verify MDF4 interoperability with asammdf
+        run: '"$RUNNER_TEMP/mdf4-venv/bin/python" scripts/mdf4_interop.py --cli target/debug/canexus-cli'
