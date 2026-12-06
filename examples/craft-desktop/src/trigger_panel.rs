@@ -29,14 +29,16 @@ use crate::{
     capture::{TriggerLink, TriggerSendError},
     dbc_library::DbcLibrary,
     diagnostics::hex,
+    send_engine::RowId,
     trigger_host::{
-        TriggerCommand, TriggerRowStatus, TriggerStatus, MAX_BOOKMARKS, MAX_DEFINITIONS,
-        MAX_NOTIFICATIONS, MAX_SNAPSHOTS,
+        LoggingOutcome, LoggingRequest, TriggerCommand, TriggerRowStatus, TriggerStatus,
+        MAX_BOOKMARKS, MAX_DEFINITIONS, MAX_NOTIFICATIONS, MAX_SNAPSHOTS,
     },
     trigger_model::{
         buffer_bound, engine_buffer_limit, engine_slot_limit, Combine, DirectionFilter, FrameDraft,
         LeafDraft, LeafKind, RearmKind, SignalDraft, SignalSource, SignalTestKind, TriggerDraft,
-        COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES, MAX_WINDOW_MS,
+        TxActionDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES, MAX_TX_ACTIONS,
+        MAX_WINDOW_MS,
     },
 };
 
@@ -140,6 +142,12 @@ impl TriggerPanel {
             return;
         }
         self.outbox.push_back(command);
+    }
+
+    /// Reports what the UI did with a forwarded logging request, so the
+    /// worker counts it and notifies. Dropped when no session is live.
+    pub fn report_logging(&mut self, request: LoggingRequest, outcome: LoggingOutcome) {
+        self.enqueue(TriggerCommand::LoggingOutcome { request, outcome });
     }
 
     /// Engine slots and buffer frames in use: the live session's totals, or
@@ -382,6 +390,7 @@ impl TriggerPanel {
         link: Option<&TriggerLink>,
         last: Option<&TriggerLink>,
         library: &DbcLibrary,
+        send_rows: &[(RowId, String)],
     ) -> Option<u64> {
         self.sync(link, last);
         if link.is_some() {
@@ -396,7 +405,7 @@ impl TriggerPanel {
                 self.header(ui, link.is_some());
                 if self.editor.is_some() {
                     ui.separator();
-                    self.editor_ui(ui, library);
+                    self.editor_ui(ui, library, send_rows);
                 }
                 ui.separator();
                 self.list_ui(ui);
@@ -543,7 +552,12 @@ impl TriggerPanel {
         }
     }
 
-    fn editor_ui(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+    fn editor_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &DbcLibrary,
+        send_rows: &[(RowId, String)],
+    ) {
         let Some(mut editor) = self.editor.take() else {
             return;
         };
@@ -657,6 +671,18 @@ impl TriggerPanel {
                 );
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Logging actions");
+            ui.checkbox(&mut editor.draft.start_logging, "Start logging")
+                .on_hover_text(
+                    "Starts the recorder (output directory in the toolbar) on the next UI \
+                     frame. Frames before the trigger are not recorded. Ignored if already \
+                     recording.",
+                );
+            ui.checkbox(&mut editor.draft.stop_logging, "Stop logging")
+                .on_hover_text("Stops the recorder; ignored if nothing is recording.");
+        });
+        tx_actions_ui(ui, &mut editor.draft.tx_actions, send_rows);
         if let Some(error) = &editor.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -784,9 +810,48 @@ impl TriggerPanel {
 
     fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
         ui.label(
-            "Not available in this increment: Start TX, Stop TX, Start logging, Stop logging, \
-             Invoke script. Triggers never transmit.",
+            "Not available: Invoke script. Start TX runs only while transmission is armed \
+             in the Send panel; a trigger never arms it. Stop TX is always allowed. Start \
+             logging applies on the next UI frame and does not record earlier frames.",
         );
+        let stats = &status.actions;
+        let total = stats.tx_started
+            + stats.tx_refused_disarmed
+            + stats.tx_refused_missing_row
+            + stats.tx_rejected
+            + stats.tx_stopped
+            + stats.tx_stop_not_running
+            + stats.logging_forwarded
+            + stats.dropped;
+        if total > 0 {
+            ui.label(format!(
+                "TX: started {}, refused (disarmed) {}, refused (missing row) {}, rejected {}, \
+                 stopped {}, stop found nothing running {}",
+                stats.tx_started,
+                stats.tx_refused_disarmed,
+                stats.tx_refused_missing_row,
+                stats.tx_rejected,
+                stats.tx_stopped,
+                stats.tx_stop_not_running
+            ));
+            ui.label(format!(
+                "Logging: forwarded {}, started {}, stopped {}, ignored {}; dropped actions {}",
+                stats.logging_forwarded,
+                stats.logging_started,
+                stats.logging_stopped,
+                stats.logging_ignored,
+                stats.dropped
+            ));
+        }
+        if stats.tx_refused_disarmed > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "{} Start TX action(s) were refused because transmission is not armed",
+                    stats.tx_refused_disarmed
+                ),
+            );
+        }
         if status.undispatched_actions > 0 {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -806,6 +871,62 @@ impl TriggerPanel {
                 || format!("Trigger (removed) {}", id.0),
                 |def| def.draft.name.clone(),
             )
+    }
+}
+
+/// Editor rows for Start/Stop TX actions on Send rows.
+fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(RowId, String)]) {
+    let mut remove = None;
+    for (index, action) in actions.iter_mut().enumerate() {
+        ui.push_id(("tx-action", index), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("tx-kind")
+                    .selected_text(if action.start { "Start TX" } else { "Stop TX" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut action.start, true, "Start TX");
+                        ui.selectable_value(&mut action.start, false, "Stop TX");
+                    });
+                let selected = match action.row {
+                    None => "Choose Send row".to_owned(),
+                    Some(id) => rows.iter().find(|(row, _)| *row == id).map_or_else(
+                        || format!("row #{id} (deleted)"),
+                        |(row, name)| format!("{name} (#{row})"),
+                    ),
+                };
+                egui::ComboBox::from_id_salt("tx-row")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (row, name) in rows {
+                            ui.selectable_value(
+                                &mut action.row,
+                                Some(*row),
+                                format!("{name} (#{row})"),
+                            );
+                        }
+                    });
+                if action.start {
+                    ui.weak("needs armed transmission");
+                }
+                if ui.button("Remove TX action").clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        actions.remove(index);
+    }
+    if ui
+        .add_enabled(
+            actions.len() < MAX_TX_ACTIONS,
+            egui::Button::new("Add TX action"),
+        )
+        .clicked()
+    {
+        actions.push(TxActionDraft {
+            start: true,
+            row: rows.first().map(|(row, _)| *row),
+        });
     }
 }
 
@@ -1387,5 +1508,32 @@ mod tests {
         let (link2, _receiver2) = TriggerLink::detached(2);
         panel.sync(Some(&link2), Some(&link2));
         assert_eq!(panel.status().undispatched_actions, 0);
+    }
+
+    #[test]
+    fn logging_outcomes_are_queued_for_the_worker_only_in_a_live_session() {
+        use crate::trigger_host::{ActionOrigin, LoggingKind};
+        let request = LoggingRequest {
+            origin: ActionOrigin {
+                trigger: TriggerId(1),
+                firing: 1,
+                at: std::time::Duration::ZERO,
+            },
+            kind: LoggingKind::Start,
+        };
+        let mut panel = TriggerPanel::new();
+        panel.report_logging(request, LoggingOutcome::Started);
+        let (link, receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link), Some(&link));
+        assert!(receiver.try_recv().is_err(), "no session: nothing queued");
+        panel.report_logging(request, LoggingOutcome::NoDirectory);
+        panel.sync(Some(&link), Some(&link));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(TriggerCommand::LoggingOutcome {
+                outcome: LoggingOutcome::NoDirectory,
+                ..
+            })
+        ));
     }
 }

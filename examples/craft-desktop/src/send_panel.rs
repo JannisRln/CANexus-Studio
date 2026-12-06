@@ -9,7 +9,10 @@
 //! capture ends or restarts, and the engine refuses starts while disarmed even
 //! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -22,7 +25,8 @@ use crate::{
     dbc_library::DbcLibrary,
     diagnostics::hex,
     send_engine::{
-        RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE, VIRTUAL_CHANNELS,
+        RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE,
+        VIRTUAL_CHANNELS,
     },
     send_model::{
         active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
@@ -32,6 +36,8 @@ use crate::{
 
 /// Maximum DBC messages offered in the picker at once.
 const PICKER_LIMIT: usize = 200;
+/// Minimum spacing of Send row definition publications to the worker.
+const REGISTRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum TX log lines drawn.
 const LOG_LINES: usize = 24;
 
@@ -53,6 +59,8 @@ pub struct SendPanel {
     message: Option<String>,
     picker_filter: String,
     status: TxStatus,
+    /// When the row definitions were last published to the worker.
+    registry_sync: Option<Instant>,
 }
 
 impl Default for SendPanel {
@@ -72,6 +80,7 @@ impl SendPanel {
             message: None,
             picker_filter: String::new(),
             status: TxStatus::default(),
+            registry_sync: None,
         };
         panel.add_frame();
         panel
@@ -87,6 +96,50 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.status = TxStatus::default();
+        self.registry_sync = None;
+    }
+
+    /// Row ids and names, for the trigger form's TX action picker.
+    #[must_use]
+    pub fn row_names(&self) -> Vec<(RowId, String)> {
+        self.rows
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect()
+    }
+
+    /// Publishes the current row definitions to the capture worker so that
+    /// trigger actions can start a row's job without a UI round trip.
+    ///
+    /// Call once per frame, whether or not the panel is visible. It is
+    /// throttled to [`REGISTRY_INTERVAL`], builds at most
+    /// [`MAX_ROWS`] small jobs, and never blocks (a contended registry is
+    /// retried next frame). Deleted rows disappear from the registry, so a
+    /// trigger referencing them is refused. This never arms transmission.
+    pub fn publish_jobs(&mut self, link: Option<&TxLink>) {
+        let Some(link) = link else { return };
+        if self
+            .registry_sync
+            .is_some_and(|last| last.elapsed() < REGISTRY_INTERVAL)
+        {
+            return;
+        }
+        let rows: BTreeMap<RowId, RowDefinition> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id,
+                    RowDefinition {
+                        name: row.name.clone(),
+                        job: row.build_job(),
+                    },
+                )
+            })
+            .collect();
+        if link.publish_jobs(rows) {
+            self.registry_sync = Some(Instant::now());
+        }
     }
 
     fn allocate_id(&mut self) -> RowId {

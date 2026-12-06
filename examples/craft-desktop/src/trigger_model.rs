@@ -20,7 +20,10 @@ use canexus_core::{
     },
 };
 
-use crate::diagnostics::parse_hex_bytes;
+use crate::{
+    diagnostics::parse_hex_bytes, send_engine::RowId, trigger_actions::job_ref_of,
+    trigger_host::LOGGING_TARGET,
+};
 
 /// Largest number of conditions combined by one AND/OR (one level only).
 pub const MAX_GROUP_LEAVES: usize = 4;
@@ -499,6 +502,23 @@ impl RearmKind {
     }
 }
 
+/// Most TX actions (Start/Stop of a Send row) one trigger may carry.
+pub const MAX_TX_ACTIONS: usize = 4;
+
+/// A StartTx or StopTx action on a Send panel row.
+///
+/// The row is referenced by its Send panel row id, which is the
+/// [`TxJobRef`] the engine carries (the Send panel is the host that assigns
+/// references). Starting is refused at run time unless transmission is armed
+/// in the session (DEV-DEC-016); stopping is never gated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxActionDraft {
+    /// Start (`true`) or stop (`false`) the row's job.
+    pub start: bool,
+    /// Send panel row; must be chosen before the trigger can be applied.
+    pub row: Option<RowId>,
+}
+
 /// The editable definition of one trigger.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerDraft {
@@ -524,6 +544,12 @@ pub struct TriggerDraft {
     pub notify: bool,
     /// Notification text.
     pub notify_text: String,
+    /// Start/Stop TX actions on Send rows, at most [`MAX_TX_ACTIONS`].
+    pub tx_actions: Vec<TxActionDraft>,
+    /// Start the recorder on each firing (ignored if already recording).
+    pub start_logging: bool,
+    /// Stop the recorder on each firing (ignored if not recording).
+    pub stop_logging: bool,
 }
 
 impl TriggerDraft {
@@ -544,6 +570,9 @@ impl TriggerDraft {
             bookmark: true,
             notify: false,
             notify_text: "Trigger fired".to_owned(),
+            tx_actions: Vec::new(),
+            start_logging: false,
+            stop_logging: false,
         }
     }
 
@@ -665,6 +694,28 @@ impl TriggerDraft {
                 &self.notify_text,
                 &self.name,
             )?));
+        }
+        if self.tx_actions.len() > MAX_TX_ACTIONS {
+            return Err(format!("At most {MAX_TX_ACTIONS} TX actions per trigger"));
+        }
+        for action in &self.tx_actions {
+            let row = action.row.ok_or("Choose a Send row for each TX action")?;
+            let job = job_ref_of(row).ok_or("The Send row reference is out of range")?;
+            builder = builder.action(if action.start {
+                TriggerAction::start_tx(job)
+            } else {
+                TriggerAction::StopTx { job }
+            });
+        }
+        if self.start_logging {
+            builder = builder.action(TriggerAction::StartLogging {
+                target: LOGGING_TARGET,
+            });
+        }
+        if self.stop_logging {
+            builder = builder.action(TriggerAction::StopLogging {
+                target: LOGGING_TARGET,
+            });
         }
         Ok(builder.build())
     }
@@ -913,5 +964,50 @@ mod tests {
             draft.condition_summary(),
             "ANY OF (Frame any ch ID 0x1 OR 50 ms after start)"
         );
+    }
+
+    #[test]
+    fn tx_and_logging_actions_build_typed_actions_and_need_a_row() {
+        use canexus_core::trigger::TxJobRef;
+        let mut draft = TriggerDraft::new("T");
+        draft.start_logging = true;
+        draft.stop_logging = true;
+        draft.tx_actions = vec![
+            TxActionDraft {
+                start: true,
+                row: Some(3),
+            },
+            TxActionDraft {
+                start: false,
+                row: Some(4),
+            },
+        ];
+        let config = draft.build(TriggerId(1)).unwrap();
+        assert!(config
+            .actions
+            .contains(&TriggerAction::start_tx(TxJobRef(3))));
+        assert!(config
+            .actions
+            .contains(&TriggerAction::StopTx { job: TxJobRef(4) }));
+        assert!(config
+            .actions
+            .iter()
+            .any(|a| matches!(a, TriggerAction::StartLogging { .. })));
+        assert!(config
+            .actions
+            .iter()
+            .any(|a| matches!(a, TriggerAction::StopLogging { .. })));
+        draft.tx_actions[0].row = None;
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.tx_actions[0].row = Some(u64::from(u32::MAX) + 1);
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.tx_actions = vec![
+            TxActionDraft {
+                start: false,
+                row: Some(1)
+            };
+            MAX_TX_ACTIONS + 1
+        ];
+        assert!(draft.build(TriggerId(1)).is_err());
     }
 }

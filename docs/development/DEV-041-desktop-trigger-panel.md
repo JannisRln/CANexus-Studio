@@ -11,6 +11,7 @@ A dockable **Trigger** tab (default layout: Inspector / Diagnostics / Send / Tri
 | `trigger_model.rs` | Toolkit-independent form model (`TriggerDraft`) that builds a `TriggerConfig` with `TriggerBuilder` only. No text syntax (open decision). |
 | `trigger_host.rs` | Toolkit-independent host of `TriggerEngine`: bounded commands, action dispatch, published `TriggerStatus` snapshot. |
 | `trigger_panel.rs` | egui panel: editable list, editor form, bookmarks, notifications, snapshots. |
+| `trigger_actions.rs` | Worker-side dispatch of TX effects onto the `TxEngine` and bounded forwarding of logging requests. |
 | `capture.rs` | `TriggerLink` (UI handle, like `TxLink`) and `TriggerRuntime` inside the capture worker. |
 
 ### Conditions offered (REQ-TX-011)
@@ -23,7 +24,25 @@ The `TriggerEngine` runs on the capture worker thread, never on the UI thread. I
 
 ### Actions (REQ-TX-012)
 
-Dispatched: **Bookmark** (marker list, at most 256; clicking one pages the primary Trace to `AtOrAfter(sequence)`, time-driven firings have no sequence and are not clickable) and **Notify** (log of at most 64). **Not available in this increment:** StartTx, StopTx, StartLogging, StopLogging, InvokeScript. The form does not offer them; if one ever reaches the host it is counted in `undispatched_actions` and shown, and never executed. Triggers never transmit.
+Dispatched: **Bookmark** (marker list, at most 256; clicking one pages the primary Trace to `AtOrAfter(sequence)`, time-driven firings have no sequence and are not clickable), **Notify** (log of at most 64), **StartTx / StopTx** and **StartLogging / StopLogging** (below). **Not available:** InvokeScript. The form does not offer it; if one reaches the host it is counted in `undispatched_actions` and never executed.
+
+#### Trigger-initiated TX (DEV-DEC-016)
+
+The host turns the action into a bounded `Effect` (at most 64 pending; more are dropped and counted). The capture worker applies it in the same loop iteration, after the UI safety flags (so a disarm or Stop all requested by the UI always wins), on the thread that owns the `TxEngine`: no UI round trip, no queueing delay beyond the worker iteration.
+
+- A `TxJobRef` is the **Send row id** (the Send panel is the host that assigns references; ids that do not fit `u32` cannot be referenced). The form picks a row by name.
+- **StartTx** uses the engine's own armed check, the same one a manual Start relies on. If the session is **disarmed** the action is refused, counted as `tx_refused_disarmed` and a notification is shown. A trigger never arms transmission, and arming stays per session and unpersisted. A missing, deleted or invalid row is refused (`tx_refused_missing_row`); a start the engine rejects, for example "already running", is `tx_rejected`.
+- **StopTx** is always allowed (also while disarmed) and counted as `tx_stopped` or `tx_stop_not_running`.
+- Disarm, Stop all and capture stop end trigger-started jobs exactly like manual ones.
+- **Row registry.** The worker needs a row's current job, but the Send panel only sends `Start{row, job}` on a click. A bounded `JobRegistry` (`BTreeMap<RowId, RowDefinition>`, at most 64 rows, the Send panel's row limit) lives in the `TxLink`. Once per UI frame (throttled to 100 ms, also while the Send tab is hidden) the panel builds every row's job and replaces the whole map with a non-blocking `try_lock`; a contended frame simply retries. Replacing wholesale means edits and deletions are visible within about 100 ms and a deleted row disappears (so it is refused). The worker only locks to clone one entry when a trigger fires. Each session starts with an empty registry.
+
+#### Logging
+
+The recorder lives on the UI side and uses background threads, so the worker forwards `LoggingRequest`s through a bounded queue (8, the oldest requests stay, newer ones are dropped and counted). The App takes them once per frame and applies them to the `RecordingController`; the outcome goes back as `TriggerCommand::LoggingOutcome` and is counted and notified. **Latency: one UI frame** (plus the recorder's own background start). **Frames before the trigger are not recorded retroactively**; the recording starts when the request is applied. StartLogging is ignored with a note if a recording is active or finalizing, no output directory is set, or no live capture or RAM profile is available. StopLogging is ignored if nothing is recording. The logging target is the single desktop recorder (`LoggingTargetId(0)`).
+
+#### Counters and notifications
+
+`TriggerStatus::actions` (`ActionStats`): `tx_started`, `tx_refused_disarmed`, `tx_refused_missing_row`, `tx_rejected`, `tx_stopped`, `tx_stop_not_running`, `logging_forwarded`, `logging_started`, `logging_stopped`, `logging_ignored`, `dropped`, `notes_coalesced`. Every outcome adds a notification; a consecutive identical text of the same trigger is merged (counted in `notes_coalesced`) so a trigger firing on every frame cannot flush the log; the counters stay exact. The panel shows the counters and a warning when starts were refused for lack of arming.
 
 ### Snapshots (REQ-TX-013)
 
@@ -58,12 +77,12 @@ The last 16 completed `TriggerSnapshot`s are kept (`Arc`-shared, oldest dropped,
 
 ## Verification
 
-Headless tests: `trigger_model` (form validation, bounds, AND rule), `trigger_host` (dispatch, Once/Holdoff, disabled, snapshots/flags, bounds, no TX dispatch), `trigger_panel` (outbox, session re-sync), `capture` worker tests (frame trigger fires on the virtual stream through the worker with bookmark, notify and snapshots; Once/Holdoff visible in status; disabled does not fire; capture restart resets counts and keeps definitions; capture stop flushes `post_incomplete`), layout compatibility, and Trace paging from a bookmark.
+Headless tests: `trigger_model` (form validation, bounds, AND rule), `trigger_host` (dispatch, effects bound, outcome counters, Once/Holdoff, disabled, snapshots/flags, bounds), `trigger_actions` (disarmed refusal, armed start, ungated stop, missing row, logging bound), capture worker tests for trigger actions (disarmed refusal sends nothing, armed start shows Tx frames, StopTx stops, disarm stops a trigger-started job, missing row, StartLogging starts a recording in a temp dir), `trigger_panel` (outbox, session re-sync), `capture` worker tests (frame trigger fires on the virtual stream through the worker with bookmark, notify and snapshots; Once/Holdoff visible in status; disabled does not fire; capture restart resets counts and keeps definitions; capture stop flushes `post_incomplete`), layout compatibility, and Trace paging from a bookmark.
 
 | Requirement | Status |
 |---|---|
 | REQ-TX-011 | partial: UI for frame, signal, time, count, AND/OR; no text syntax, no bus error |
-| REQ-TX-012 | partial: Bookmark and Notify dispatched; other actions not available |
+| REQ-TX-012 | partial: Bookmark, Notify, StartTx/StopTx (armed sessions only) and StartLogging/StopLogging dispatched; InvokeScript not available |
 | REQ-TX-013 | partial: snapshots with flags shown, bounded |
 
 Requirement statuses are unchanged.

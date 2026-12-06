@@ -16,6 +16,7 @@ use crate::{
     offline_source::{OfflineSession, OpenError, OpenJob, PlayerStatus},
     recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
     signal_store::SignalFeed,
+    trigger_host::LoggingOutcome,
 };
 
 /// Speed menu entries: label and milli-units (`None` is unbounded "Max").
@@ -140,6 +141,52 @@ impl RecordingUi {
             None => {}
         }
         change
+    }
+
+    /// Applies a trigger-forwarded StartLogging on this UI frame. Never
+    /// blocks (the recorder starts on its own thread). Ignored with a reason
+    /// when a recording is active or finalizing, or no directory is set.
+    /// Frames before the call are not recorded retroactively.
+    pub fn trigger_start(
+        &mut self,
+        capture_running: bool,
+        recorder_budget: Option<BatchBudget>,
+    ) -> LoggingOutcome {
+        if self.controller.is_busy() {
+            return LoggingOutcome::AlreadyRecording;
+        }
+        if self.controller.directory_text.trim().is_empty() {
+            return LoggingOutcome::NoDirectory;
+        }
+        match recorder_budget {
+            Some(budget) if capture_running => {
+                self.controller.start(budget);
+                LoggingOutcome::Started
+            }
+            _ => LoggingOutcome::Unavailable,
+        }
+    }
+
+    /// Applies a trigger-forwarded StopLogging; ignored unless recording.
+    pub fn trigger_stop(&mut self) -> LoggingOutcome {
+        if self.controller.is_recording() {
+            self.controller.stop();
+            LoggingOutcome::Stopped
+        } else {
+            LoggingOutcome::NotRecording
+        }
+    }
+
+    /// Output directory text, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_directory(&mut self, text: &str) {
+        self.controller.directory_text = text.to_owned();
+    }
+
+    /// Recorder state, for tests.
+    #[cfg(test)]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.controller.is_recording()
     }
 
     /// Row with the output directory, "Record…" toggle and "Open recording…".

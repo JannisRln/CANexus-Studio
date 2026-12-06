@@ -94,6 +94,24 @@ pub enum RowJob {
     },
 }
 
+/// What the worker knows about one Send row: the data a trigger needs to
+/// start the row's job without a UI round trip.
+#[derive(Clone, Debug)]
+pub struct RowDefinition {
+    /// Row name shown in notifications.
+    pub name: String,
+    /// The job the row would start now, or why it cannot start.
+    pub job: Result<RowJob, String>,
+}
+
+/// Worker-side registry of Send row definitions, keyed by row id.
+///
+/// The UI replaces it wholesale (at most [`crate::send_model::MAX_ROWS`]
+/// entries, so it is bounded by construction); the capture worker only reads
+/// one entry at the moment a trigger fires. A row that was deleted is gone,
+/// so a trigger referencing it is refused.
+pub type JobRegistry = std::sync::Arc<std::sync::Mutex<BTreeMap<RowId, RowDefinition>>>;
+
 /// A request from the UI thread to the transmit engine.
 #[derive(Clone, Debug)]
 pub enum TxCommand {
@@ -304,6 +322,25 @@ impl TxEngine {
             dirty: true,
             now: Duration::ZERO,
         }
+    }
+
+    /// Whether transmission is currently armed (the check a manual Start and
+    /// a trigger-initiated start both rely on).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed && !self.disposed
+    }
+
+    /// Whether the row currently has a running job.
+    #[must_use]
+    pub fn is_running(&self, row: RowId) -> bool {
+        self.running.contains_key(&row)
+    }
+
+    /// Last start error of the row, if its start was refused.
+    #[must_use]
+    pub fn row_error(&self, row: RowId) -> Option<String> {
+        self.rows.get(&row).and_then(|status| status.error.clone())
     }
 
     /// Whether the status changed since the last [`Self::take_dirty`].
