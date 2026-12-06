@@ -227,3 +227,77 @@ fn missing_or_corrupt_input_exits_one_without_temp_files() {
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), before);
     fs::remove_dir_all(scratch).unwrap();
 }
+
+#[test]
+fn recording_directory_replays_with_marker() {
+    let dir = std::env::temp_dir().join(format!("canexus-replay-dir-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let segment = dir.join("segment-00000000000000000001.pcapng");
+    assert!(cli(&["virtual-record", segment.to_str().unwrap()])
+        .status
+        .success());
+    let bytes = fs::metadata(&segment).unwrap().len();
+    fs::write(
+        dir.join("recording.complete"),
+        format!("canexus-recording-v1\nsegments=1\nrecorded=4\nfiltered=0\nbytes={bytes}\n"),
+    )
+    .unwrap();
+    let json = replay_json(&["replay", dir.to_str().unwrap(), "--max", "--json"]);
+    assert_eq!(field(&json, "frames_emitted"), 4, "{json}");
+    assert!(json.contains("\"issues\":[]"), "{json}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Data lines of an ASC log: `time channel id dir ...`.
+fn asc_frames(path: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(" Rx ") || l.contains(" Tx "))
+        .map(|l| l.split_whitespace().map(str::to_owned).collect())
+        .collect()
+}
+
+#[test]
+fn output_file_matches_input_frames_for_range_and_loop() {
+    let asc = write_asc();
+    let out = temp("asc");
+    let json = replay_json(&[
+        "replay",
+        asc.to_str().unwrap(),
+        "--max",
+        "--range",
+        "0.1",
+        "0.2",
+        "--loop",
+        "3",
+        "--output",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(field(&json, "frames_emitted"), 6);
+    let input = asc_frames(&asc);
+    let expected: Vec<_> = input[1..3].to_vec();
+    let written = asc_frames(&out);
+    assert_eq!(written.len(), 6);
+    for (i, frame) in written.iter().enumerate() {
+        // Looped iterations repeat the source timestamps unchanged.
+        assert_eq!(frame, &expected[i % 2], "frame {i}");
+    }
+    // Existing outputs are never overwritten; the file is left untouched.
+    let again = cli(&[
+        "replay",
+        asc.to_str().unwrap(),
+        "--max",
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(asc_frames(&out).len(), 6);
+    // Unsupported output extension is a usage error.
+    let bad = cli(&["replay", asc.to_str().unwrap(), "--output", "x.pcapng"]);
+    assert_eq!(bad.status.code(), Some(2));
+    for p in [asc, out] {
+        fs::remove_file(p).unwrap();
+    }
+}

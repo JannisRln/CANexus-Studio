@@ -52,7 +52,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc, .blf or .mf4.\n    Output: .asc, .blf, .mf4 or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC, BLF and MF4 input keep their own times.\n    MF4 is ASAM MDF 4.1 with the CAN_DataFrame bus-logging convention (no compression).\n  canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N]\n    [--channel-map FILE_CH=VIRT_CH ...] [--json]\n    Replay a .pcapng file, recording directory, .asc, .blf or .mf4 onto the virtual CAN adapter\n    only (no hardware). Speed 0.1..100 (default 1); --max is unthrottled. Range seconds are\n    relative to the first frame; --loop N plays N iterations. Summary on stderr, --json on stdout.\n    Exit 0: ok; 1: runtime error; 2: usage error.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng, .asc, .blf or .mf4.\n    Output: .asc, .blf, .mf4 or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC, BLF and MF4 input keep their own times.\n    MF4 is ASAM MDF 4.1 with the CAN_DataFrame bus-logging convention (no compression).\n  canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N]\n    [--channel-map FILE_CH=VIRT_CH ...] [--output FILE] [--json]\n    Replay a .pcapng file, recording directory, .asc, .blf or .mf4 as a paced virtual stream.\n    No bus or hardware transmission. --output FILE (.asc/.csv/.blf/.mf4, never overwritten)\n    receives the paced frames with source timestamps unchanged (loops repeat them). Speed 0.1..100 (default 1); --max is unthrottled. Range seconds are\n    relative to the first frame; --loop N plays N iterations. Summary on stderr, --json on stdout.\n    Exit 0: ok; 1: runtime error; 2: usage error.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
@@ -877,16 +877,10 @@ fn convert(input: &str, output: &str) -> Result<(), String> {
     }
 }
 
-fn convert_frames(
-    source: &mut FrameSource,
-    file: File,
-    format: LogFormat,
-    origin: TimeOrigin,
-    input: &str,
-) -> Result<u64, String> {
+fn make_sink(file: File, format: LogFormat, origin: TimeOrigin) -> Result<FrameSink, String> {
     let io_error = |error: std::io::Error| format!("write failed: {error}");
     let out = BufWriter::new(file);
-    let mut sink = match format {
+    Ok(match format {
         LogFormat::Asc => FrameSink::Asc(
             AscWriter::new(out, &AscWriterOptions { origin, date: None }).map_err(io_error)?,
         ),
@@ -911,7 +905,18 @@ fn convert_frames(
             .map_err(io_error)?,
         ),
         _ => FrameSink::Csv(CsvWriter::new(out, origin).map_err(io_error)?),
-    };
+    })
+}
+
+fn convert_frames(
+    source: &mut FrameSource,
+    file: File,
+    format: LogFormat,
+    origin: TimeOrigin,
+    input: &str,
+) -> Result<u64, String> {
+    let io_error = |error: std::io::Error| format!("write failed: {error}");
+    let mut sink = make_sink(file, format, origin)?;
     let mut frames = 0_u64;
     while let Some(event) = source.next()? {
         sink.write(&event).map_err(io_error)?;

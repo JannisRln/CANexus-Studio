@@ -1,7 +1,9 @@
 //! Headless virtual replay command (`canexus-cli replay`).
 //!
-//! Drives the sans-IO `ReplayEngine` with a real monotonic clock and emits
-//! the frames onto the deterministic virtual CAN adapter. Nothing here can
+//! Drives the sans-IO `ReplayEngine` with a real monotonic clock and delivers
+//! the frames as a paced in-process virtual output stream (counted and, with
+//! `--output`, written to a log file). No bus or hardware transmission exists
+//! here: nothing here can
 //! reach physical hardware (REQ-TX-017: that needs a separate, explicitly
 //! confirmed action which this command does not offer).
 //!
@@ -16,13 +18,13 @@ use std::{
     io::{BufReader, Write},
     path::Path,
     process::ExitCode,
-    slice,
     time::{Duration, Instant},
 };
 
 use canexus_core::{
     can::CanFrame,
     event::{ChannelId, Observed},
+    interchange::TimeOrigin,
     recording::{
         reader::{
             build_index, CancelToken, FileSource, IndexConfig, PcapNgReader, ReadError,
@@ -31,12 +33,9 @@ use canexus_core::{
         replay::{FrameSource as CoreFrameSource, ReplayEngine, ReplayState, Speed},
         segments::{SegmentReader, SegmentSet},
     },
-    time::{ClockDomainId, TimestampResolution},
-    virtual_can::{VirtualCanAdapter, VirtualCanFixture},
-    SourceId,
 };
 
-use crate::{log_format, open_frame_source, LogFormat};
+use crate::{log_format, make_sink, open_frame_source, FrameSink, LogFormat};
 
 /// A frame emitted later than its due time by more than this is "late" (DEV-DEC-018).
 const LATE_THRESHOLD: Duration = Duration::from_millis(5);
@@ -61,6 +60,7 @@ struct Options {
     loops: u64,
     map: BTreeMap<u32, u32>,
     json: bool,
+    output: Option<(String, LogFormat)>,
 }
 
 pub(crate) fn run(arguments: &[std::ffi::OsString]) -> ExitCode {
@@ -94,6 +94,7 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
     let mut loops = 1_u64;
     let mut map = BTreeMap::new();
     let mut json = false;
+    let mut output = None;
     let mut iter = args.iter().peekable();
     let number = |value: Option<&String>, what: &str| -> Result<f64, Failure> {
         let value = value.ok_or_else(|| Usage(format!("{what} needs a value")))?;
@@ -106,6 +107,24 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--output" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| Usage("--output needs a file".into()))?;
+                let format = match log_format(path) {
+                    Some(
+                        f @ (LogFormat::Asc | LogFormat::Csv | LogFormat::Blf | LogFormat::Mdf4),
+                    ) => f,
+                    _ => {
+                        return Err(Usage(format!(
+                            "unsupported --output `{path}`: expected .asc, .csv, .blf or .mf4"
+                        )))
+                    }
+                };
+                if output.replace((path.clone(), format)).is_some() {
+                    return Err(Usage("--output given twice".into()));
+                }
+            }
             "--max" => {
                 if speed.replace(Speed::Unbounded).is_some() {
                     return Err(Usage("--speed and --max are mutually exclusive".into()));
@@ -183,6 +202,7 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
         loops,
         map,
         json,
+        output,
     })
 }
 
@@ -414,6 +434,17 @@ fn to_ns(seconds: f64) -> u64 {
 }
 
 fn replay(options: &Options) -> Result<(), Failure> {
+    let mut created = false;
+    let result = replay_inner(options, &mut created);
+    if result.is_err() && created {
+        if let Some((path, _)) = &options.output {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    result
+}
+
+fn replay_inner(options: &Options, created: &mut bool) -> Result<(), Failure> {
     let (source, diagnostics) = open_source(&options.input).map_err(Runtime)?;
     let mut engine = ReplayEngine::new(source, BATCH).map_err(|e| Runtime(format!("{e:?}")))?;
     let (first, last) = engine
@@ -452,6 +483,18 @@ fn replay(options: &Options) -> Result<(), Failure> {
         engine.set_range(now(), Some((start, end))).map_err(setup)?;
     }
     let runtime = |e: canexus_core::recording::replay::ReplayError| Runtime(replay_error(&e));
+    let mut sink = match &options.output {
+        Some((path, format)) => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| Runtime(format!("cannot create `{path}`: {e}")))?;
+            *created = true;
+            Some(make_sink(file, *format, TimeOrigin::Raw).map_err(Runtime)?)
+        }
+        None => None,
+    };
     let mut anchor_wall = now();
     engine.seek(anchor_wall, start).map_err(runtime)?;
     engine.play(anchor_wall).map_err(runtime)?;
@@ -465,7 +508,14 @@ fn replay(options: &Options) -> Result<(), Failure> {
         let status = engine
             .poll(polled, &mut out)
             .map_err(|e| Runtime(source_error(&engine, &e)))?;
-        emit(&out, options, anchor_wall, start, polled, &mut totals).map_err(Runtime)?;
+        emit(
+            &out,
+            options,
+            (anchor_wall, start, polled),
+            &mut sink,
+            &mut totals,
+        )
+        .map_err(Runtime)?;
         match status.state {
             ReplayState::Finished => {
                 iteration += 1;
@@ -495,6 +545,10 @@ fn replay(options: &Options) -> Result<(), Failure> {
         }
     }
     let wall = clock.elapsed();
+    if let Some(sink) = sink {
+        sink.finish()
+            .map_err(|e| Runtime(format!("write failed: {e}")))?;
+    }
     finish(options, &engine, &diagnostics, &totals, iteration, wall).map_err(Runtime)
 }
 
@@ -519,45 +573,25 @@ fn scaled_wall(timeline_ns: u64, milli: u32) -> Duration {
     Duration::from_nanos(u64::try_from(wall).unwrap_or(u64::MAX))
 }
 
-/// Pushes one polled batch through the virtual adapter and updates totals.
+/// Delivers one polled batch to the paced virtual output stream: counts it
+/// and, with `--output`, writes it with its source timestamps unchanged.
 fn emit(
     batch: &[RecordedFrame],
     options: &Options,
-    anchor_wall: Duration,
-    anchor_ns: u64,
-    now: Duration,
+    pace: (Duration, u64, Duration),
+    sink: &mut Option<FrameSink>,
     totals: &mut Totals,
 ) -> Result<(), String> {
+    let (anchor_wall, anchor_ns, now) = pace;
     for frame in batch {
-        let mut observed = frame.observed;
-        if let Some(to) = options.map.get(&observed.channel.get()) {
-            observed.channel = ChannelId::new(*to);
+        let mut emitted = frame.observed;
+        if let Some(to) = options.map.get(&emitted.channel.get()) {
+            emitted.channel = ChannelId::new(*to);
         }
-        // One-element fixture on the stack: the adapter emits the frame at its
-        // source timeline tick (1 ns resolution) without heap allocation.
-        let fixture = VirtualCanFixture {
-            at_tick: frame.timeline_ns,
-            channel: observed.channel,
-            direction: observed.direction,
-            frame: observed.value,
-        };
-        let resolution = TimestampResolution::new(1, 1).ok_or("invalid resolution")?;
-        let mut adapter = VirtualCanAdapter::new(
-            SourceId::new(1),
-            ClockDomainId::new(1),
-            resolution,
-            slice::from_ref(&fixture),
-        )
-        .map_err(|e| format!("virtual adapter: {e:?}"))?;
-        adapter
-            .start()
-            .and_then(|()| adapter.advance_to(frame.timeline_ns))
-            .map_err(|e| format!("virtual adapter: {e:?}"))?;
-        let emitted = adapter
-            .next_due()
-            .map_err(|e| format!("virtual adapter: {e:?}"))?
-            .ok_or("virtual adapter did not emit a due frame")?;
-        debug_assert_eq!(emitted.timestamp.ticks, frame.timeline_ns);
+        if let Some(sink) = sink.as_mut() {
+            sink.write(&emitted)
+                .map_err(|e| format!("write failed: {e}"))?;
+        }
         totals.frames += 1;
         if let Some(count) = totals.per_channel.get_mut(&emitted.channel.get()) {
             *count += 1;
@@ -610,8 +644,12 @@ fn finish(
     };
     let _ = write!(
         json,
-        "{{\"input\":{},\"speed\":{speed},\"frames_emitted\":{},\"per_channel\":{{",
+        "{{\"input\":{},\"output\":{},\"speed\":{speed},\"frames_emitted\":{},\"per_channel\":{{",
         json_string(&options.input),
+        options
+            .output
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |(p, _)| json_string(p)),
         totals.frames
     );
     for (i, (channel, count)) in totals.per_channel.iter().enumerate() {
