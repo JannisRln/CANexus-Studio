@@ -1,0 +1,337 @@
+//! Headless portable project loader for `canexus.toml` (DEV-029).
+//!
+//! Separates the portable [`ProjectDefinition`] from the [`ProjectInstance`]
+//! (one opened file location, per ADR-006). Loading is read-only: it never
+//! writes into the project directory, never consults the process working
+//! directory and needs no Git metadata. Resource paths are resolved lexically
+//! against the project file's directory; symlink and permission checks remain
+//! the job of whoever eventually opens a resource.
+
+mod definition;
+mod diagnostic;
+mod expression;
+mod parse;
+
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use canexus_core::project_path::{ProjectPathContext, ProjectPathError};
+
+pub use definition::{
+    ChannelDefinition, ChannelKind, ProjectDefinition, ResourceKind, MAX_CHANNELS,
+    MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
+};
+pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
+pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
+
+/// Largest accepted project file in bytes (1 MiB).
+pub const MAX_PROJECT_FILE_BYTES: u64 = 1_048_576;
+
+/// Hard failure: the project cannot be opened at all.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoadError {
+    /// The project file location is not absolute or is ambiguous.
+    InvalidLocation(ProjectPathError),
+    /// Reading the file failed.
+    Io {
+        /// Underlying error class.
+        kind: io::ErrorKind,
+        /// Operating-system message.
+        message: String,
+    },
+    /// The file exceeds [`MAX_PROJECT_FILE_BYTES`].
+    TooLarge {
+        /// The enforced limit in bytes.
+        limit: u64,
+    },
+    /// The file is not valid UTF-8.
+    NotUtf8,
+    /// TOML syntax error; line and column are 1-based.
+    Parse {
+        /// 1-based line.
+        line: usize,
+        /// 1-based column in characters.
+        column: usize,
+        /// Parser message.
+        message: String,
+    },
+    /// The file was written by a newer schema; refused, never rewritten.
+    NewerSchema {
+        /// Version found in the file.
+        found: i64,
+        /// Newest version this build supports.
+        supported: u32,
+    },
+    /// Structurally invalid document (missing or mistyped required key).
+    Schema {
+        /// Dotted key path.
+        key_path: String,
+        /// English explanation.
+        message: String,
+    },
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLocation(error) => write!(f, "invalid project file location: {error:?}"),
+            Self::Io { message, .. } => write!(f, "cannot read project file: {message}"),
+            Self::TooLarge { limit } => write!(f, "project file exceeds {limit} bytes"),
+            Self::NotUtf8 => f.write_str("project file is not valid UTF-8"),
+            Self::Parse {
+                line,
+                column,
+                message,
+            } => write!(f, "TOML error at line {line}, column {column}: {message}"),
+            Self::NewerSchema { found, supported } => write!(
+                f,
+                "schema_version {found} is newer than the supported {supported}; refusing to open"
+            ),
+            Self::Schema { key_path, message } => write!(f, "{key_path}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Runtime identity of one opened project file location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectInstance {
+    project_file: PathBuf,
+    context: ProjectPathContext,
+}
+
+impl ProjectInstance {
+    /// Creates an instance for an absolute project file location. Performs no
+    /// filesystem access.
+    pub fn new(project_file: &Path) -> Result<Self, LoadError> {
+        let context = ProjectPathContext::new(project_file).map_err(LoadError::InvalidLocation)?;
+        Ok(Self {
+            project_file: project_file.to_path_buf(),
+            context,
+        })
+    }
+
+    /// Absolute location of the opened project file.
+    #[must_use]
+    pub fn project_file(&self) -> &Path {
+        &self.project_file
+    }
+
+    /// Path context used for all resource resolution of this instance.
+    #[must_use]
+    pub fn context(&self) -> &ProjectPathContext {
+        &self.context
+    }
+}
+
+/// Result of inspecting a resolved path on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceStatus {
+    /// A regular file exists.
+    Present,
+    /// Nothing exists at the path.
+    Missing,
+    /// The path exists but is not a regular file.
+    NotAFile,
+    /// The path could not be inspected.
+    Unreadable,
+}
+
+/// A resource whose expression resolved inside the project directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedResource {
+    /// Resource kind.
+    pub kind: ResourceKind,
+    /// Index within the kind's list in the project file.
+    pub index: usize,
+    /// Expression as saved in the file.
+    pub expression: String,
+    /// Absolute, lexically normalized path.
+    pub path: PathBuf,
+    /// Existence check result at load time.
+    pub status: ResourceStatus,
+}
+
+/// A successfully opened project. May still carry diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedProject {
+    /// The opened file location and its path context.
+    pub instance: ProjectInstance,
+    /// The portable configuration as written.
+    pub definition: ProjectDefinition,
+    /// Resources that resolved; failures appear only in `diagnostics`.
+    pub resources: Vec<ResolvedResource>,
+    /// All findings, in deterministic order.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl LoadedProject {
+    /// True only if saving [`ProjectDefinition::to_toml_string`] over the
+    /// loaded file would drop no data: no unknown key, rejected channel or
+    /// skipped/invalid entry was dropped while parsing. Missing files or bad
+    /// resource paths do not matter: their expressions are kept verbatim.
+    ///
+    /// This does NOT mean the file stays byte-identical: comments and manual
+    /// formatting are rewritten into the canonical layout. Use
+    /// [`Self::is_canonical`] to decide whether a no-op save may be skipped
+    /// (REQ-PATH-010).
+    /// True if `original_text` (the loaded file content) is exactly what the
+    /// serializer would write, so saving an unchanged project produces no diff.
+    /// Callers should skip writing when the definition is unchanged and this
+    /// is false, instead of reformatting a hand-written file (REQ-PATH-010).
+    #[must_use]
+    pub fn is_canonical(&self, original_text: &str) -> bool {
+        self.definition.to_toml_string() == original_text
+    }
+
+    #[must_use]
+    pub fn can_save_without_dropping_data(&self) -> bool {
+        !self.diagnostics.iter().any(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::UnknownKey
+                    | DiagnosticCode::UnsupportedChannelType
+                    | DiagnosticCode::InvalidBitrate
+                    | DiagnosticCode::InvalidValue
+            )
+        })
+    }
+
+    /// True when no diagnostic has [`Severity::Error`].
+    #[must_use]
+    pub fn is_clean_of_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error)
+    }
+}
+
+fn check_status(path: &Path) -> ResourceStatus {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => ResourceStatus::Present,
+        Ok(_) => ResourceStatus::NotAFile,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ResourceStatus::Missing,
+        Err(_) => ResourceStatus::Unreadable,
+    }
+}
+
+/// Resolves every resource independently; one failure never blocks the rest
+/// (REQ-PATH-012). Read-only.
+#[must_use]
+pub fn resolve_resources(
+    instance: &ProjectInstance,
+    definition: &ProjectDefinition,
+) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
+    let mut resolved = Vec::new();
+    let mut diagnostics = Vec::new();
+    for kind in ResourceKind::ALL {
+        let Some(list) = definition.resources.get(&kind) else {
+            continue;
+        };
+        for (index, expression) in list.iter().enumerate() {
+            let key_path = format!("resources.{}[{index}]", kind.key());
+            let path = match expression::resolve(instance.context(), expression) {
+                Ok(path) => path,
+                Err(error) => {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        error.code,
+                        key_path,
+                        format!("`{expression}`: {}", error.message),
+                    ));
+                    continue;
+                }
+            };
+            let status = check_status(&path);
+            let (code, text) = match status {
+                ResourceStatus::Present => (None, ""),
+                ResourceStatus::Missing => {
+                    (Some(DiagnosticCode::MissingResource), "file not found")
+                }
+                ResourceStatus::NotAFile => (Some(DiagnosticCode::NotAFile), "not a regular file"),
+                ResourceStatus::Unreadable => {
+                    (Some(DiagnosticCode::Unreadable), "cannot inspect file")
+                }
+            };
+            if let Some(code) = code {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    code,
+                    key_path,
+                    format!("`{expression}`: {text}"),
+                ));
+            }
+            resolved.push(ResolvedResource {
+                kind,
+                index,
+                expression: expression.clone(),
+                path,
+                status,
+            });
+        }
+    }
+    (resolved, diagnostics)
+}
+
+/// Opens the project file at the absolute location `path`.
+///
+/// Read-only; bounded by [`MAX_PROJECT_FILE_BYTES`]. A relative `path` is
+/// rejected instead of being completed from the process working directory.
+/// Only regular files are read (no blocking on FIFOs or devices).
+pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
+    ProjectInstance::new(path)?;
+    let io_error = |error: io::Error| LoadError::Io {
+        kind: error.kind(),
+        message: error.to_string(),
+    };
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(LoadError::Io {
+            kind: io::ErrorKind::InvalidInput,
+            message: "project file is not a regular file".to_owned(),
+        });
+    }
+    if metadata.len() > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROJECT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)?;
+    load_str(path, &text)
+}
+
+/// Loads project text already obtained by the caller (for example an
+/// unsaved editor buffer) as if it were the file at `project_file`.
+///
+/// Shares all parsing and resolution with [`load`]; the text size is bounded
+/// by [`MAX_PROJECT_FILE_BYTES`] as well.
+pub fn load_str(project_file: &Path, text: &str) -> Result<LoadedProject, LoadError> {
+    let instance = ProjectInstance::new(project_file)?;
+    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    let (definition, mut diagnostics) = parse_definition(text)?;
+    let (resources, resource_diagnostics) = resolve_resources(&instance, &definition);
+    diagnostics.extend(resource_diagnostics);
+    Ok(LoadedProject {
+        instance,
+        definition,
+        resources,
+        diagnostics,
+    })
+}
