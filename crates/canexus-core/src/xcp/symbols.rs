@@ -139,17 +139,17 @@ pub enum LookupError {
 }
 
 #[derive(Clone, Copy)]
-struct Section {
-    kind: u32,
-    flags: u64,
+pub(super) struct Section {
+    pub(super) kind: u32,
+    pub(super) flags: u64,
     address: u64,
-    offset: u64,
-    size: u64,
+    pub(super) offset: u64,
+    pub(super) size: u64,
     link: u32,
     entry_size: u64,
 }
 
-fn section(elf: &ElfHeader<'_>, index: u64) -> Result<Section, CatalogError> {
+pub(super) fn section(elf: &ElfHeader<'_>, index: u64) -> Result<Section, CatalogError> {
     if index >= elf.sh_count {
         return Err(CatalogError::InvalidSectionIndex);
     }
