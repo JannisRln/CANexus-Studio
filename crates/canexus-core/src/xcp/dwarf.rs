@@ -176,6 +176,7 @@ pub struct Node<'a> {
     pub bit_stride: Fact<Number>,
     pub constant: Fact<Number>,
     pub encoding: Fact<u16>,
+    pub endianity: Fact<u16>,
     pub declaration: Fact<bool>,
     pub address_class: Fact<Number>,
     pub ordering: Fact<u16>,
@@ -440,6 +441,11 @@ impl<'a> Catalog<'a> {
                     Some(AttributeValue::Encoding(value)) => Fact::Value(u16::from(value.0)),
                     Some(_) => Fact::Unsupported,
                 };
+                let endianity = match entry.attr_value(gimli::DW_AT_endianity)? {
+                    None => Fact::Missing,
+                    Some(AttributeValue::Endianity(value)) => Fact::Value(u16::from(value.0)),
+                    Some(_) => Fact::Unsupported,
+                };
                 let declaration = match entry.attr_value(gimli::DW_AT_declaration)? {
                     None => Fact::Missing,
                     Some(AttributeValue::Flag(value)) => Fact::Value(value),
@@ -473,6 +479,7 @@ impl<'a> Catalog<'a> {
                     bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
                     constant: number(entry, gimli::DW_AT_const_value)?,
                     encoding,
+                    endianity,
                     declaration,
                     address_class: number(entry, gimli::DW_AT_address_class)?,
                     ordering,
@@ -769,6 +776,8 @@ impl<'a> Catalog<'a> {
             || member.bit_size != Fact::Missing
             || member.data_bit_offset != Fact::Missing
             || member.legacy_bit_offset != Fact::Missing
+            || member.address_class != Fact::Missing
+            || member.endianity != Fact::Missing
         {
             return Err(ResolveError::Unsupported);
         }
