@@ -43,6 +43,9 @@ pub struct Config<'a> {
     pub max_dto: u16,
     pub padding: Padding,
     pub dwarf_limits: dwarf::Limits,
+    /// Target ABI profile explicitly permits IEEE-754 floats and 0/1 bools.
+    /// If false, only supported signed/unsigned integers are accessible.
+    pub ieee754_and_canonical_bool: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,7 +217,7 @@ impl<'a> CalibrationSession<'a> {
     }
 
     #[must_use]
-    pub const fn pending_command(&self) -> Option<CommandKind> {
+    pub fn pending_command(&self) -> Option<CommandKind> {
         self.session.pending_command()
     }
 
@@ -226,6 +229,23 @@ impl<'a> CalibrationSession<'a> {
         } else {
             UnknownReason::MissingEcuIdentity
         });
+    }
+
+    fn begin_identity_refresh(&mut self) {
+        let mismatch = self.compatibility == Compatibility::Mismatch;
+        self.reset_identity();
+        if mismatch {
+            self.compatibility = Compatibility::Mismatch;
+        }
+    }
+
+    fn complete_identity(&mut self, kind: u8, data: &[u8]) -> Compatibility {
+        let observed = self.compare_identity(kind, data);
+        // A failed refresh must not erase a known mismatch in this connection.
+        if self.compatibility != Compatibility::Mismatch || !matches!(observed, Compatibility::Unknown(_)) {
+            self.compatibility = observed;
+        }
+        self.compatibility
     }
 
     fn authorize(&self, context: TxContext) -> Result<(), Error> {
@@ -270,7 +290,7 @@ impl<'a> CalibrationSession<'a> {
         self.ensure_no_identity()?;
         let contract = self.config.identity_contract.ok_or(Error::NoIdentityContract)?;
         let command = self.session.get_id(contract.kind())?;
-        self.reset_identity();
+        self.begin_identity_refresh();
         Ok(command)
     }
 
@@ -285,6 +305,10 @@ impl<'a> CalibrationSession<'a> {
     /// Explicit acknowledgement is valid only for a currently confirmed
     /// mismatch. It never grants TX or ECU memory permission.
     pub fn acknowledge_mismatch(&mut self) -> Result<(), Error> {
+        self.ensure_no_identity()?;
+        if self.session.pending_command().is_some() {
+            return Err(super::Error::Busy.into());
+        }
         if !matches!(self.session.state(), State::Connected(_))
             || self.compatibility != Compatibility::Mismatch
         {
@@ -306,12 +330,21 @@ impl<'a> CalibrationSession<'a> {
             return Err(Error::WriteDenied);
         }
         let ty = resolved.ty();
-        if ty.kind != Kind::BaseType || ty.address_class != Fact::Missing {
+        if ty.kind != Kind::BaseType
+            || ty.address_class != Fact::Missing
+            || ty.bit_size != Fact::Missing
+            || ty.data_bit_offset != Fact::Missing
+            || ty.legacy_bit_offset != Fact::Missing
+            || ty.endianity != Fact::Missing
+        {
             return Err(Error::UnsupportedType);
         }
         let Fact::Value(encoding) = ty.encoding else {
             return Err(Error::UnsupportedType);
         };
+        if !self.config.ieee754_and_canonical_bool && matches!(encoding, 2 | 4) {
+            return Err(Error::UnsupportedType);
+        }
         let codec = Codec::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())?;
         // IEEE float/canonical bool support is an explicit initial target
         // profile, not a generic inference for arbitrary processor ABIs.
@@ -414,7 +447,7 @@ impl<'a> CalibrationSession<'a> {
     pub fn disconnect(&mut self, context: TxContext) -> Result<Command, Error> {
         self.authorize(context)?;
         let command = self.session.disconnect()?;
-        self.reset_identity();
+        self.identity_transfer = None;
         Ok(command)
     }
 
@@ -466,13 +499,11 @@ impl<'a> CalibrationSession<'a> {
             }
             Response::Status(status) => Event::Status(status),
             Response::Identification { kind, data: Identification::Inline(data) } => {
-                self.compatibility = self.compare_identity(kind, data);
-                Event::IdentityComplete(self.compatibility)
+                Event::IdentityComplete(self.complete_identity(kind, data))
             }
             Response::Identification { kind, data: Identification::Deferred { bytes } } => {
                 if bytes == 0 {
-                    self.compatibility = self.compare_identity(kind, &[]);
-                    Event::IdentityComplete(self.compatibility)
+                    Event::IdentityComplete(self.complete_identity(kind, &[]))
                 } else {
                     self.identity_transfer = Some(IdentityTransfer::new(bytes));
                     Event::IdentityProgress { remaining: bytes }
@@ -483,8 +514,7 @@ impl<'a> CalibrationSession<'a> {
                 transfer.append(data, remaining)?;
                 if remaining == 0 {
                     let kind = self.config.identity_contract.ok_or(Error::UnexpectedResponse)?.kind();
-                    self.compatibility = self.compare_identity(kind, &transfer.bytes[..transfer.received]);
-                    Event::IdentityComplete(self.compatibility)
+                    Event::IdentityComplete(self.complete_identity(kind, &transfer.bytes[..transfer.received]))
                 } else {
                     self.identity_transfer = Some(transfer);
                     Event::IdentityProgress { remaining }
@@ -502,7 +532,7 @@ impl<'a> CalibrationSession<'a> {
             Response::Rejected { command, code } => {
                 self.read_plan = None;
                 if matches!(command, CommandKind::GetId | CommandKind::IdentityUpload) {
-                    self.reset_identity();
+                    self.begin_identity_refresh();
                 }
                 Event::Rejected { command, code }
             }
