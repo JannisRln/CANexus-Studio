@@ -546,6 +546,7 @@ name = "canexus-studio"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "canexus-project",
  "craft-ui",
  "eframe",
  "serde",

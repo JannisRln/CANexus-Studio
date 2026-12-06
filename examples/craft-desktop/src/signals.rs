@@ -10,7 +10,7 @@
 //! module only reads small per-frame snapshots from it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -241,6 +241,16 @@ pub struct SignalWorkspace {
     startup_error: Option<String>,
     library: DbcLibrary,
     load_job: Option<DbcLoadJob>,
+    /// DBC identities that came from the open project (DEV-029).
+    project_ids: HashSet<u64>,
+    /// Project DBC files still to be imported, in project order.
+    project_queue: VecDeque<PathBuf>,
+    /// Incremented per project application; stale project jobs are dropped.
+    project_generation: u64,
+    /// Project generation of the running job, `None` for a manual load.
+    job_generation: Option<u64>,
+    /// Per-file failures of the current project's DBC imports.
+    project_notes: Vec<String>,
     path_text: String,
     load_scope: ChannelScope,
     message: Option<String>,
@@ -274,6 +284,11 @@ impl SignalWorkspace {
             startup_error,
             library: DbcLibrary::default(),
             load_job: None,
+            project_ids: HashSet::new(),
+            project_queue: VecDeque::new(),
+            project_generation: 0,
+            job_generation: None,
+            project_notes: Vec::new(),
             path_text: String::new(),
             load_scope: ChannelScope::All,
             message: None,
@@ -320,21 +335,67 @@ impl SignalWorkspace {
         self.plot.reset_view();
     }
 
-    /// True while a DBC import runs (repaint hint).
+    /// True while a DBC import runs or project DBCs are queued (repaint hint).
     #[must_use]
     pub fn is_loading(&self) -> bool {
-        self.load_job.is_some()
+        self.load_job.is_some() || !self.project_queue.is_empty()
+    }
+
+    /// Replaces the DBCs of a previously opened project with `paths`
+    /// (DEV-029). DBCs loaded manually are kept. Files are imported one at a
+    /// time through the normal [`DbcLoadJob`] path from [`Self::poll`]; a
+    /// failing file is reported in [`Self::project_notes`] and does not stop
+    /// the others (REQ-PATH-012).
+    pub fn apply_project_dbcs(&mut self, paths: Vec<PathBuf>) {
+        let old = std::mem::take(&mut self.project_ids);
+        for id in &old {
+            self.library.remove(DbcSourceId::new(*id));
+        }
+        if !old.is_empty() {
+            self.publish();
+        }
+        self.project_generation += 1;
+        self.project_notes.clear();
+        self.project_queue = paths.into();
+    }
+
+    /// Failures of the current project's DBC imports.
+    #[must_use]
+    pub fn project_notes(&self) -> &[String] {
+        &self.project_notes
+    }
+
+    /// Number of loaded DBCs that came from the open project.
+    #[must_use]
+    pub fn project_dbc_count(&self) -> usize {
+        self.library
+            .slots()
+            .iter()
+            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
+            .count()
     }
 
     /// Polls the background import. Call once per UI frame.
     pub fn poll(&mut self) {
-        let Some(result) = self.load_job.as_ref().and_then(DbcLoadJob::poll) else {
-            return;
-        };
-        let scope = self
-            .load_job
-            .take()
-            .map_or(ChannelScope::All, |job| job.scope);
+        if let Some(result) = self.load_job.as_ref().and_then(DbcLoadJob::poll) {
+            let scope = self
+                .load_job
+                .take()
+                .map_or(ChannelScope::All, |job| job.scope);
+            match self.job_generation.take() {
+                Some(generation) if generation != self.project_generation => {}
+                Some(_) => self.finish_project_job(result, scope),
+                None => self.finish_manual_job(result, scope),
+            }
+        }
+        self.start_next_project_job();
+    }
+
+    fn finish_manual_job(
+        &mut self,
+        result: crate::dbc_library::DbcLoadResult,
+        scope: ChannelScope,
+    ) {
         match result {
             Ok(entry) => {
                 let label = entry.label.clone();
@@ -353,6 +414,45 @@ impl SignalWorkspace {
         }
     }
 
+    fn finish_project_job(
+        &mut self,
+        result: crate::dbc_library::DbcLoadResult,
+        scope: ChannelScope,
+    ) {
+        match result {
+            Ok(entry) => {
+                let (id, label) = (entry.id.get(), entry.label.clone());
+                match self.library.add(entry, scope) {
+                    Ok(()) => {
+                        self.project_ids.insert(id);
+                        self.publish();
+                    }
+                    Err(error) => self.project_notes.push(format!("{label}: {error}")),
+                }
+            }
+            Err(error) => self.project_notes.push(error),
+        }
+    }
+
+    fn start_next_project_job(&mut self) {
+        if self.load_job.is_some() {
+            return;
+        }
+        let Some(path) = self.project_queue.pop_front() else {
+            return;
+        };
+        if self.library.slots().len() >= MAX_DBC_FILES {
+            self.project_notes.push(format!(
+                "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
+                path.display()
+            ));
+            return;
+        }
+        let id = self.library.allocate_id();
+        self.job_generation = Some(self.project_generation);
+        self.load_job = Some(DbcLoadJob::start_file(id, path, self.load_scope));
+    }
+
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
         if self.load_job.is_some() {
             return;
@@ -363,6 +463,7 @@ impl SignalWorkspace {
         }
         let id = self.library.allocate_id();
         self.message = None;
+        self.job_generation = None;
         self.load_job = Some(job(id, self.load_scope));
     }
 
