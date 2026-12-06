@@ -91,9 +91,14 @@ pub struct ChannelDefinition {
     pub data_bitrate: Option<u32>,
 }
 
-/// Parsed `canexus.toml` schema v1. Resource entries are kept exactly as
+/// Parsed `canexus.toml` schema v1.
+///
+/// Holds only the validated v1 model: unknown keys and rejected channels are
+/// not retained. See [`ProjectDefinition::to_toml_string`] for the saving
+/// consequences. Resource entries are kept exactly as
 /// written (the portable form); it never contains absolute instance paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ProjectDefinition {
     /// Human-readable project name.
     pub name: String,
@@ -122,9 +127,28 @@ fn quote(out: &mut String, text: &str) {
 }
 
 impl ProjectDefinition {
+    /// Creates a definition from validated parts.
+    #[must_use]
+    pub fn new(
+        name: String,
+        resources: BTreeMap<ResourceKind, Vec<String>>,
+        channels: BTreeMap<String, ChannelDefinition>,
+    ) -> Self {
+        Self {
+            name,
+            resources,
+            channels,
+        }
+    }
+
     /// Serializes to canonical TOML: fixed key order, LF line endings, no
     /// timestamps and no instance-specific data (REQ-PATH-005/010). Output
     /// parsed again and re-serialized is byte-identical.
+    ///
+    /// This writes only the validated v1 model. Unknown keys, rejected
+    /// channels and skipped resource entries are NOT written, and comments and
+    /// hand formatting are lost. Never use it to overwrite a loaded file
+    /// unless [`crate::LoadedProject::can_save_losslessly`] is true.
     #[must_use]
     pub fn to_toml_string(&self) -> String {
         let mut out = String::new();
@@ -149,9 +173,19 @@ impl ProjectDefinition {
             }
         }
         for (name, channel) in &self.channels {
+            out.push_str("\n[channels.");
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                out.push_str(name);
+            } else {
+                quote(&mut out, name);
+            }
             let _ = writeln!(
                 out,
-                "\n[channels.{name}]\ntype = \"{}\"\nbitrate = {}",
+                "]\ntype = \"{}\"\nbitrate = {}",
                 channel.kind.key(),
                 channel.bitrate
             );

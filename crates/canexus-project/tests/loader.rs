@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use canexus_project::{
-    load, DiagnosticCode, LoadError, LoadedProject, ProjectDefinition, ResourceKind,
+    load, load_str, DiagnosticCode, LoadError, LoadedProject, ProjectDefinition, ResourceKind,
     ResourceStatus, Severity, MAX_PROJECT_FILE_BYTES,
 };
 
@@ -285,11 +285,16 @@ fn structural_errors_are_hard_failures() {
     for (text, key) in [
         ("[project]\nname = \"p\"\n", "schema_version"),
         ("schema_version = \"1\"\n", "schema_version"),
-        ("schema_version = 0\n[project]\nname = \"p\"\n", "schema_version"),
+        (
+            "schema_version = 0\n[project]\nname = \"p\"\n",
+            "schema_version",
+        ),
         ("schema_version = 1\n", "project"),
         ("schema_version = 1\n[project]\n", "project.name"),
-        ("schema_version = 1\n[project]\nname = \"p\"\nresources = 3\n[resources]\ndbc = \"a\"\n", "resources.dbc"),
-        ("schema_version = 1\n[project]\nname = \"p\"\n[resources]\ndbc = [1]\n", "resources.dbc[0]"),
+        (
+            "schema_version = 1\n[project]\nname = \"a\\nb\"\n",
+            "project.name",
+        ),
     ] {
         let (_dir, result) = project_with(text);
         match result {
@@ -418,7 +423,7 @@ fn serialization_is_deterministic_portable_and_round_trips_byte_identically() {
 #[test]
 fn serializer_escapes_and_empty_definition_round_trip() {
     let (definition, _) = canexus_project::parse_definition(
-        "schema_version = 1\n[project]\nname = \"q\\\"uote\\\\ \\t\\u0001\"\n",
+        "schema_version = 1\n[project]\nname = \"q\\\"uote\\\\ end\"\n",
     )
     .unwrap();
     let text = definition.to_toml_string();
@@ -454,4 +459,141 @@ fn loading_writes_nothing_into_the_project_directory() {
     let _ = load(&file).unwrap();
     assert_eq!(list(dir.path()), before);
     assert_eq!(fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn bad_resource_entries_never_block_valid_ones() {
+    // REQ-PATH-012.
+    let mut many = String::from("[");
+    for i in 0..300 {
+        many.push_str(&format!("\"f{i}.dbc\","));
+    }
+    many.push(']');
+    let long = "x".repeat(2000);
+    let text = format!(
+        "schema_version = 1\n[project]\nname = \"p\"\n[resources]\n\
+         dbc = [\"a.dbc\", 7, \"{long}\", \"b.dbc\"]\neds = \"oops\"\na2l = {many}\n"
+    );
+    let (_dir, result) = project_with(&text);
+    let project = result.unwrap();
+    let dbc: Vec<_> = project.definition.resources[&ResourceKind::Dbc].clone();
+    assert_eq!(dbc, ["a.dbc", "b.dbc"]);
+    assert_eq!(project.definition.resources[&ResourceKind::A2l].len(), 256);
+    assert!(!project
+        .definition
+        .resources
+        .contains_key(&ResourceKind::Eds));
+    let paths: Vec<_> = project
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::InvalidValue)
+        .map(|d| d.key_path.as_str())
+        .collect();
+    assert!(paths.contains(&"resources.dbc[1]"));
+    assert!(paths.contains(&"resources.dbc[2]"));
+    assert!(paths.contains(&"resources.eds"));
+    assert!(paths.contains(&"resources.a2l"));
+    assert!(!project.can_save_losslessly());
+}
+
+#[test]
+fn lossless_save_check_flags_dropped_content() {
+    let (_dir, result) = project_with(ECU);
+    assert!(result.unwrap().can_save_losslessly());
+    // Missing files lose nothing.
+    let (_dir, result) = project_with(
+        "schema_version = 1\n[project]\nname = \"p\"\n[resources]\ndbc = [\"../x.dbc\"]\n",
+    );
+    let project = result.unwrap();
+    assert!(!project.is_clean_of_errors() && project.can_save_losslessly());
+    for text in [
+        "schema_version = 1\nextra = 1\n[project]\nname = \"p\"\n",
+        "schema_version = 1\n[project]\nname = \"p\"\n[resources]\nmatlab = []\n",
+        "schema_version = 1\n[project]\nname = \"p\"\n[channels.X]\ntype = \"eth\"\nbitrate = 1\n",
+        "schema_version = 1\n[project]\nname = \"p\"\n[channels.X]\ntype = \"can\"\nbitrate = 1\n",
+    ] {
+        let (_dir, result) = project_with(text);
+        assert!(!result.unwrap().can_save_losslessly(), "{text}");
+    }
+}
+
+#[test]
+fn serializer_quotes_hostile_channel_names() {
+    let mut channels = std::collections::BTreeMap::new();
+    channels.insert(
+        "a]\nevil = 1\n[x".to_owned(),
+        canexus_project::ChannelDefinition {
+            kind: canexus_project::ChannelKind::Can,
+            bitrate: 500_000,
+            data_bitrate: None,
+        },
+    );
+    let definition = ProjectDefinition::new("p".into(), Default::default(), channels);
+    let text = definition.to_toml_string();
+    let table: toml_check::Probe = toml_check::probe(&text);
+    assert!(table.parses && !table.has_evil_key, "{text}");
+}
+
+mod toml_check {
+    pub struct Probe {
+        pub parses: bool,
+        pub has_evil_key: bool,
+    }
+    /// Re-loading must either reject the hostile name as a channel (diagnostic)
+    /// without any injected top-level content.
+    pub fn probe(text: &str) -> Probe {
+        let path = std::env::temp_dir().join("canexus-probe-unused");
+        match canexus_project::load_str(&path, text) {
+            Ok(project) => Probe {
+                parses: true,
+                has_evil_key: project
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.key_path == "evil" || d.key_path == "x"),
+            },
+            Err(_) => Probe {
+                parses: false,
+                has_evil_key: false,
+            },
+        }
+    }
+}
+
+#[test]
+fn load_str_matches_load_and_rejects_relative_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = ecu(dir.path(), "x");
+    let from_disk = load(&file).unwrap();
+    assert_eq!(load_str(&file, ECU).unwrap(), from_disk);
+    assert!(matches!(
+        load_str(Path::new("canexus.toml"), ECU),
+        Err(LoadError::InvalidLocation(_))
+    ));
+}
+
+#[test]
+fn non_regular_project_file_is_refused_without_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(load(dir.path()), Err(LoadError::Io { .. })));
+}
+
+#[test]
+fn resolution_depends_only_on_the_project_directory() {
+    // Scenario 3 (partial): the process CWD is not changed here because tests
+    // run in parallel. Instead, an identical project at two locations gives
+    // results that differ only by the project directory prefix, and a
+    // relative location (the only way the CWD could matter) is rejected.
+    let base = tempfile::tempdir().unwrap();
+    let (a, b) = (base.path().join("a"), base.path().join("b"));
+    let pa = load(&ecu(&a, "x")).unwrap();
+    let pb = load(&ecu(&b, "x")).unwrap();
+    for (ra, rb) in pa.resources.iter().zip(&pb.resources) {
+        assert_eq!(ra.path.strip_prefix(&a), rb.path.strip_prefix(&b));
+    }
+    assert!(!std::env::current_dir()
+        .map(|cwd| pa
+            .resources
+            .iter()
+            .any(|r| r.path.starts_with(&cwd) && !r.path.starts_with(base.path())))
+        .unwrap_or(false));
 }

@@ -169,6 +169,24 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// True only if saving [`ProjectDefinition::to_toml_string`] over the
+    /// loaded file would lose no data: no unknown key, rejected channel or
+    /// skipped/invalid entry was dropped while parsing. (Comments and manual
+    /// formatting are still not preserved.) Missing files or bad resource
+    /// paths do not matter: their expressions are kept verbatim.
+    #[must_use]
+    pub fn can_save_losslessly(&self) -> bool {
+        !self.diagnostics.iter().any(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::UnknownKey
+                    | DiagnosticCode::UnsupportedChannelType
+                    | DiagnosticCode::InvalidBitrate
+                    | DiagnosticCode::InvalidValue
+            )
+        })
+    }
+
     /// True when no diagnostic has [`Severity::Error`].
     #[must_use]
     pub fn is_clean_of_errors(&self) -> bool {
@@ -249,12 +267,25 @@ pub fn resolve_resources(
 ///
 /// Read-only; bounded by [`MAX_PROJECT_FILE_BYTES`]. A relative `path` is
 /// rejected instead of being completed from the process working directory.
+/// Only regular files are read (no blocking on FIFOs or devices).
 pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
-    let instance = ProjectInstance::new(path)?;
+    ProjectInstance::new(path)?;
     let io_error = |error: io::Error| LoadError::Io {
         kind: error.kind(),
         message: error.to_string(),
     };
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(LoadError::Io {
+            kind: io::ErrorKind::InvalidInput,
+            message: "project file is not a regular file".to_owned(),
+        });
+    }
+    if metadata.len() > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
     let file = fs::File::open(path).map_err(io_error)?;
     let mut bytes = Vec::new();
     file.take(MAX_PROJECT_FILE_BYTES + 1)
@@ -266,7 +297,22 @@ pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
         });
     }
     let text = String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)?;
-    let (definition, mut diagnostics) = parse_definition(&text)?;
+    load_str(path, &text)
+}
+
+/// Loads project text already obtained by the caller (for example an
+/// unsaved editor buffer) as if it were the file at `project_file`.
+///
+/// Shares all parsing and resolution with [`load`]; the text size is bounded
+/// by [`MAX_PROJECT_FILE_BYTES`] as well.
+pub fn load_str(project_file: &Path, text: &str) -> Result<LoadedProject, LoadError> {
+    let instance = ProjectInstance::new(project_file)?;
+    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    let (definition, mut diagnostics) = parse_definition(text)?;
     let (resources, resource_diagnostics) = resolve_resources(&instance, &definition);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {

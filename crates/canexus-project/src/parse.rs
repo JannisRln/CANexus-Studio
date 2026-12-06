@@ -99,13 +99,17 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     };
     warn_unknown(project, &["name"], "project", &mut diagnostics);
     let name = match project.get("name") {
-        Some(Value::String(name)) if !name.trim().is_empty() && name.len() <= MAX_NAME_LEN => {
+        Some(Value::String(name))
+            if !name.trim().is_empty()
+                && name.len() <= MAX_NAME_LEN
+                && !name.chars().any(char::is_control) =>
+        {
             name.clone()
         }
         Some(_) => {
             return Err(schema_error(
                 "project.name",
-                "must be a non-empty string of at most 256 bytes",
+                "must be a non-empty string of at most 256 bytes without control characters",
             ))
         }
         None => return Err(schema_error("project.name", "required key is missing")),
@@ -123,23 +127,34 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
                     continue;
                 };
                 let Value::Array(items) = value else {
-                    return Err(schema_error(&path, "must be an array of strings"));
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        DiagnosticCode::InvalidValue,
+                        path,
+                        "must be an array of strings; ignored",
+                    ));
+                    continue;
                 };
                 if items.len() > MAX_RESOURCES_PER_KIND {
-                    return Err(schema_error(&path, "too many entries (maximum 256)"));
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        DiagnosticCode::InvalidValue,
+                        path.clone(),
+                        "too many entries (maximum 256); the excess is ignored",
+                    ));
                 }
-                let mut list = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
+                let mut list = Vec::with_capacity(items.len().min(MAX_RESOURCES_PER_KIND));
+                for (index, item) in items.iter().take(MAX_RESOURCES_PER_KIND).enumerate() {
                     match item {
                         Value::String(entry) if entry.len() <= MAX_RESOURCE_LEN => {
                             list.push(entry.clone());
                         }
-                        _ => {
-                            return Err(schema_error(
-                                &format!("{path}[{index}]"),
-                                "must be a string of at most 1024 bytes",
-                            ))
-                        }
+                        _ => diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            DiagnosticCode::InvalidValue,
+                            format!("{path}[{index}]"),
+                            "must be a string of at most 1024 bytes; entry ignored",
+                        )),
                     }
                 }
                 if !list.is_empty() {
