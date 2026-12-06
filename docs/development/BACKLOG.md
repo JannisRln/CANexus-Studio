@@ -44,7 +44,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-038 | M2 | P2 | In Progress | #128, #131, #136 reviews | Review follow-ups: #128 visible "waiting for memory release" capture state and #134 Ethernet payload copy outside the session lock (done in #140); #131 pin CiA 306 octal/leading-zero number behavior with tests (done in #152); #136 authorized SDO abort proposal on client protocol errors before merge. |
 | DEV-040 | M2 | P2 | Done | DEV-031 reader | REQ-CAN-014 increment: ASC import/export, CSV export and `canexus-cli convert` with bounded streaming, typed line errors and safe output handling (#148). BLF/MDF4 remain open. |
 | DEV-039 | M2 | P1 | In Progress | DEV-037 | REQ-DIAG-007 desktop Diagnostics panel: forms and raw mode on one request model, authorization, virtual ECU over ISO-TP, bounded history with transport frames (#143 integrated). Remaining: real adapter transport on a worker thread, SecurityAccess UI, manual accessibility checks. |
-| DEV-041 | M2 | P1 | In Progress | DEV-011, DEV-031 | Trigger engine: headless typed conditions, pre/post-trigger capture and bounded actions merged (#151); GUI, logging/TX actions and text syntax open. |
+| DEV-041 | M2 | P1 | In Progress | DEV-011, DEV-031 | Trigger engine: headless typed conditions, pre/post-trigger capture and bounded actions merged (#151); desktop Trigger panel with Bookmark/Notify dispatch merged (#160). Logging/TX/script action dispatch, text syntax, engine remove in core and replay triggers open. |
 
 ## Integration evidence checkpoint — 2026-12-04
 
