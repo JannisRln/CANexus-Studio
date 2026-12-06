@@ -9,7 +9,9 @@ use std::{
 use canexus_hardware::vn1600::protocol::{Decoder, Event};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = env::args_os().nth(1).ok_or("usage: vn1600_decode <event-stream.bin>")?;
+    let path = env::args_os()
+        .nth(1)
+        .ok_or("usage: vn1600_decode <event-stream.bin>")?;
     let mut input = BufReader::new(File::open(path)?);
     let mut decoder = Decoder::default();
     let mut buffer = [0; 16 * 1024];

@@ -143,7 +143,13 @@ fn can_fd_all_dlc_and_explicit_esi_validation() {
         assert!(frame.brs());
         assert_eq!(frame.data().len(), usize::from(length));
         assert_eq!(frame.to_core(None), Err(WireError::UnverifiedEsi));
-        assert!(frame.to_core(Some(true)).unwrap().flags().error_state_indicator);
+        assert!(
+            frame
+                .to_core(Some(true))
+                .unwrap()
+                .flags()
+                .error_state_indicator
+        );
     }
 }
 
@@ -173,7 +179,10 @@ fn remote_frames_status_and_corruption_are_not_fabricated() {
         Ok(Event::Other { tag: 0x0402, .. })
     ));
     let mut decoder = Decoder::default();
-    assert_eq!(decoder.feed(&[3, 0, 1, 0], |_, _| {}), Err(WireError::InvalidSize));
+    assert_eq!(
+        decoder.feed(&[3, 0, 1, 0], |_, _| {}),
+        Err(WireError::InvalidSize)
+    );
     assert_eq!(decoder.feed(&remote, |_, _| {}), Err(WireError::Poisoned));
     let mut decoder = Decoder::default();
     decoder.feed(&remote[..3], |_, _| {}).unwrap();
@@ -184,19 +193,31 @@ fn remote_frames_status_and_corruption_are_not_fabricated() {
 fn boot_response_requires_matching_length_command_and_success_status() {
     let mut response = boot_info_request();
     assert_eq!(response.len(), BOOT_INFO_SIZE);
-    assert_eq!(boot_info_response(&response).unwrap().len(), BOOT_INFO_SIZE - 16);
-    assert_eq!(boot_info_response(&response[..15]), Err(WireError::InvalidSize));
+    assert_eq!(
+        boot_info_response(&response).unwrap().len(),
+        BOOT_INFO_SIZE - 16
+    );
+    assert_eq!(
+        boot_info_response(&response[..15]),
+        Err(WireError::InvalidSize)
+    );
     response[4] ^= 1;
     assert_eq!(boot_info_response(&response), Err(WireError::WrongCommand));
     response[4] ^= 1;
     response[12] = 7;
-    assert_eq!(boot_info_response(&response), Err(WireError::DeviceStatus(7)));
+    assert_eq!(
+        boot_info_response(&response),
+        Err(WireError::DeviceStatus(7))
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn probe_rejects_vn1630_before_loading_any_library() {
-    use canexus_hardware::vn1600::{usb::{probe_boot_info, ProbeError}, UsbDevice};
+    use canexus_hardware::vn1600::{
+        usb::{probe_boot_info, ProbeError},
+        UsbDevice,
+    };
 
     let device = UsbDevice {
         model: Model::Vn1630,
@@ -210,7 +231,10 @@ fn probe_rejects_vn1630_before_loading_any_library() {
     };
     // SAFETY: the unsupported model is rejected before loading or USB access.
     let result = unsafe { probe_boot_info(std::path::Path::new("/missing.so"), &device) };
-    assert!(matches!(result, Err(ProbeError::UnsupportedModel(Model::Vn1630))));
+    assert!(matches!(
+        result,
+        Err(ProbeError::UnsupportedModel(Model::Vn1630))
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -225,7 +249,8 @@ fn libusb_probe_validates_identity_transfers_status_and_cleanup() {
     };
     use libloading::Library;
 
-    let path = PathBuf::from(std::env::var_os("CANEXUS_TEST_LIBUSB").expect("fixture library path"));
+    let path =
+        PathBuf::from(std::env::var_os("CANEXUS_TEST_LIBUSB").expect("fixture library path"));
     let device = UsbDevice {
         model: Model::Vn1640A,
         pid: 0x1073,
@@ -279,7 +304,11 @@ fn libusb_probe_validates_identity_transfers_status_and_cleanup() {
             _ => unreachable!(),
         }
         // SAFETY: fixture is live; counters have no side effects.
-        assert_eq!(unsafe { state() }, 0, "scenario {scenario} leaked a USB resource");
+        assert_eq!(
+            unsafe { state() },
+            0,
+            "scenario {scenario} leaked a USB resource"
+        );
         let expected = match scenario {
             1..=3 => 0,
             4 => 1,

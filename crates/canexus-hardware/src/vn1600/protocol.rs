@@ -182,9 +182,13 @@ pub fn decode(record: &[u8]) -> Result<Event, WireError> {
         remote: raw_control & (1 << 4) != 0,
     };
     let dlc = (raw_control & 0xf) as u8;
-    let wire_len = payload_len_from_dlc(format, dlc)
-        .ok_or(WireError::Frame(CanFrameError::InvalidDlc))?;
-    let length = if flags.remote { 0 } else { usize::from(wire_len) };
+    let wire_len =
+        payload_len_from_dlc(format, dlc).ok_or(WireError::Frame(CanFrameError::InvalidDlc))?;
+    let length = if flags.remote {
+        0
+    } else {
+        usize::from(wire_len)
+    };
     let payload = record
         .get(0x30..0x30 + length)
         .ok_or(WireError::Truncated)?;
