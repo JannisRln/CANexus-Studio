@@ -27,7 +27,10 @@ use canexus_core::{
         reader::PcapNgReader,
         Recorder, RecordingPhase,
     },
-    session::{CaptureSession, FlushClock, SessionConfig},
+    session::{
+        provider::{CaptureProviders, ProviderDescriptor, ProviderId, Transport},
+        CaptureSession, FlushClock, SessionConfig,
+    },
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
     virtual_can::{fixtures, VirtualCanAdapter},
@@ -43,7 +46,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng or .asc.\n    Output: .asc or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC input keeps its own times.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli capture-providers [--include-synthetic-ethernet]\n    List built-in capture fixture capabilities without starting a provider or probing devices.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng or .asc.\n    Output: .asc or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC input keeps its own times.\n  canexus-cli recording-inspect <PCAPNG_FILE>\n    Check a native CANexus PCAPNG file; clean structure is not proof of finalization.\n  canexus-cli recording-inspect-run <DIRECTORY>\n    Reconcile a stopped rolling recording directory and its completion marker.\n  canexus-cli recording-recover <SOURCE_FILE> <NEW_FILE>\n    Recover a validated packet prefix without altering the source or overwriting files.\n  canexus-cli project check <PATH_TO_CANEXUS_TOML>\n    Load a project file and report diagnostics and resolved resources on stdout.\n    A relative path is resolved against the current directory (only the argument;\n    project resources are always resolved against the project file). Exit 0: no error\n    diagnostics; 1: error diagnostics present; 2: load failure or usage error.\n  canexus-cli project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n    Print local channel mapping states (mapped, unmapped, stale-mapping, ambiguous) from the\n    per-user store. Read-only; no device is ever chosen for an unmapped channel.\n    Exit 0: all channels mapped; 1: any unmapped, stale or ambiguous; 2: load failure.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
@@ -79,6 +82,15 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
         [command, options @ ..] if command == "virtual-trace" => {
             virtual_trace(TraceFilter::parse(options)?)
         }
+        [command] if command == "capture-providers" => capture_providers(false),
+        [command, option]
+            if command == "capture-providers" && option == "--include-synthetic-ethernet" =>
+        {
+            capture_providers(true)
+        }
+        [command, ..] if command == "capture-providers" => Err(format!(
+            "invalid arguments for `capture-providers`\n\n{HELP}"
+        )),
         [command, path, channel] if command == "virtual-signals" => {
             let channel = channel
                 .parse::<u32>()
@@ -113,6 +125,43 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
             Err(format!("unexpected argument `{}`\n\n{HELP}", trailing[0]))
         }
         [command, ..] => Err(format!("unknown command `{command}`\n\n{HELP}")),
+    }
+}
+
+fn capture_providers(include_synthetic_ethernet: bool) -> Result<(), String> {
+    let providers = CaptureProviders::new(include_synthetic_ethernet);
+    println!("provider\ttransport\tcontract_version\tcapture\tphysical_transmit\tphysical_device\tsynthetic_timestamps\tloss_reporting");
+    for descriptor in providers.discover() {
+        print_provider(descriptor);
+    }
+    Ok(())
+}
+
+fn print_provider(descriptor: ProviderDescriptor) {
+    println!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        provider_name(descriptor.id),
+        transport_name(descriptor.transport),
+        descriptor.contract_version,
+        descriptor.capture,
+        descriptor.transmit,
+        descriptor.physical_device,
+        descriptor.synthetic_timestamps,
+        descriptor.loss_reporting,
+    );
+}
+
+const fn provider_name(id: ProviderId) -> &'static str {
+    match id {
+        ProviderId::VirtualCan => "virtual-can",
+        ProviderId::SyntheticEthernet => "synthetic-ethernet",
+    }
+}
+
+const fn transport_name(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Can => "can",
+        Transport::Ethernet => "ethernet",
     }
 }
 
