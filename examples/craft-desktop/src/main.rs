@@ -9,6 +9,9 @@ mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
 mod recording_ui;
+mod send_engine;
+mod send_model;
+mod send_panel;
 mod signal_store;
 mod signals;
 mod trace_controls;
@@ -17,11 +20,11 @@ mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    event::Observed,
+    event::{EventDirection, Observed},
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
-use capture::{Capture, CapturePressure, PageRequests, Snapshot, ROW_LIMIT};
+use capture::{Capture, CapturePressure, PageRequests, Snapshot, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -45,6 +48,7 @@ enum Panel {
     Diagnostics,
     Signals,
     Plot,
+    Send,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -55,6 +59,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Diagnostics => "Diagnostics",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
+        Panel::Send => "Send",
     }
 }
 
@@ -241,6 +246,8 @@ struct Panels<'a> {
     jump_to_live: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
     signals: &'a mut signals::SignalWorkspace,
+    send: &'a mut send_panel::SendPanel,
+    tx: Option<TxLink>,
 }
 
 struct PresetUi<'a> {
@@ -307,6 +314,9 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Diagnostics => self.diagnostics.show(ui),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => self.signals.show_plot(ui),
+            Panel::Send => self
+                .send
+                .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -339,6 +349,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Diagnostics => "Diagnostics",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
+            Panel::Send => "Send",
         }
         .into()
     }
@@ -916,7 +927,13 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
     match column {
         Column::Sequence => row.first_sequence.to_string(),
         Column::Time => event.timestamp.ticks.to_string(),
-        Column::Channel => format!("CAN {}", u64::from(event.channel.get()) + 1),
+        Column::Channel => {
+            let channel = u64::from(event.channel.get()) + 1;
+            match event.direction {
+                EventDirection::Rx => format!("CAN {channel}"),
+                EventDirection::Tx => format!("CAN {channel} Tx"),
+            }
+        }
         Column::Id => format!("{:X}", event.value.id().raw()),
         Column::Format => format_name(event.value.flags().format).to_owned(),
         Column::Data => payload(event.value.data()),
@@ -1022,6 +1039,13 @@ fn inspector(
         event.direction,
         format_name(event.value.flags().format)
     ));
+    if event.direction == EventDirection::Tx {
+        // REQ-TX-010: say what the timestamp of a transmitted frame means.
+        ui.label(format!(
+            "Tx timestamp: {:?} clock of the adapter's transmit observation, not a bus measurement",
+            event.timestamp.origin
+        ));
+    }
     ui.label(if event.value.id().is_extended() {
         "Extended identifier"
     } else {
@@ -1056,6 +1080,7 @@ struct App {
     inspector_source: Panel,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     signals: signals::SignalWorkspace,
+    send: send_panel::SendPanel,
     recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1251,6 +1276,7 @@ impl App {
             inspector_source: Panel::Trace,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             signals: signals::SignalWorkspace::new(),
+            send: send_panel::SendPanel::new(),
             recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1309,6 +1335,7 @@ impl App {
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
+            (Panel::Send, "Hide Send", "Show Send"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1345,6 +1372,8 @@ impl App {
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.reset_session_view();
         self.signals.reset_session();
+        // A new session never inherits armed transmission (REQ-TX-008).
+        self.send.reset_session();
         self.error = None;
         match Capture::start(
             Arc::clone(&self.output),
@@ -1567,7 +1596,9 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector | Panel::Diagnostics | Panel::Signals | Panel::Plot => return,
+            Panel::Inspector | Panel::Diagnostics | Panel::Signals | Panel::Plot | Panel::Send => {
+                return
+            }
         };
         trace.jump_to_live();
         self.frozen = None;
@@ -1737,6 +1768,15 @@ impl eframe::App for App {
         }
         ui.separator();
         let style = DockStyle::from_ui(ui);
+        // Only a running, not yet stopping capture can transmit.
+        let tx = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::tx);
+        if tx.is_none() {
+            self.send.reset_session();
+        }
         let mut jump_to_live = None;
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
         let comparison_snapshot = shown.comparison_view();
@@ -1758,6 +1798,8 @@ impl eframe::App for App {
                     jump_to_live: &mut jump_to_live,
                     diagnostics: &mut self.diagnostics,
                     signals: &mut self.signals,
+                    send: &mut self.send,
+                    tx,
                 },
             )
             .actions;
@@ -1854,7 +1896,7 @@ fn default_layout() -> Layout<Panel> {
                 }),
             }),
             second: Box::new(Node::Tabs {
-                panels: vec![Panel::Inspector, Panel::Diagnostics],
+                panels: vec![Panel::Inspector, Panel::Diagnostics, Panel::Send],
                 active: 0,
             }),
         }),
@@ -2148,6 +2190,45 @@ mod tests {
             rows,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn trace_marks_transmitted_frames_and_inspector_explains_their_timestamp() {
+        let snapshot = captured_fixture();
+        let rx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Rx)
+            .unwrap();
+        let tx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Tx)
+            .unwrap();
+        let cell = |event| {
+            trace_cell(
+                &TraceRow {
+                    event,
+                    first_sequence: event.id.sequence,
+                    count: 1,
+                    cycle_ticks: None,
+                },
+                Column::Channel,
+            )
+        };
+        assert_eq!(cell(rx), "CAN 1");
+        assert_eq!(cell(tx), "CAN 1 Tx");
+        let context = egui::Context::default();
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            assert!(!inspector(ui, "Trace", true, Some(tx)));
+        });
+    }
+
+    #[test]
+    fn app_starts_disarmed_with_send_in_the_right_hand_group() {
+        let app = App::new(true, None);
+        assert!(!app.send.is_armed());
+        assert!(app.layout.contains(&Panel::Send));
     }
 
     #[test]

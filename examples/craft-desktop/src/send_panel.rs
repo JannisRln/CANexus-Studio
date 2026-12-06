@@ -1,0 +1,982 @@
+//! egui rendering and command logic of the Send panel (DEV-012).
+//!
+//! The panel owns the editable frame list and talks to the transmit engine of
+//! the running virtual capture through a [`TxLink`]. It never blocks: commands
+//! go through a bounded queue and the status is a published snapshot.
+//!
+//! Nothing is sent until the user arms transmission in this panel. The armed
+//! flag is session state: it is not persisted, it is cleared whenever the
+//! capture ends or restarts, and the engine refuses starts while disarmed even
+//! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
+
+use std::collections::HashMap;
+
+use canexus_core::{
+    can::CanFrame,
+    transmit::{TxJobKind, TxTimestampKind},
+};
+use eframe::egui;
+
+use crate::{
+    capture::{TxLink, TxSendError},
+    dbc_library::DbcLibrary,
+    diagnostics::hex,
+    send_engine::{
+        RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE, VIRTUAL_CHANNELS,
+    },
+    send_model::{
+        active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
+        SendMode, SendRow, MAX_DATA_BYTES, MAX_DELAY_MS, MAX_PERIOD_MS, MAX_ROWS,
+    },
+};
+
+/// Maximum DBC messages offered in the picker at once.
+const PICKER_LIMIT: usize = 200;
+/// Maximum TX log lines drawn.
+const LOG_LINES: usize = 24;
+
+/// What a row button asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowAction {
+    Send,
+    Start,
+    Stop,
+    Duplicate,
+    Delete,
+}
+
+/// State of the Send panel.
+pub struct SendPanel {
+    rows: Vec<SendRow>,
+    next_id: RowId,
+    armed: bool,
+    message: Option<String>,
+    picker_filter: String,
+    status: TxStatus,
+}
+
+impl Default for SendPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SendPanel {
+    /// Creates a panel with one example frame row; nothing is armed.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut panel = Self {
+            rows: Vec::new(),
+            next_id: 1,
+            armed: false,
+            message: None,
+            picker_filter: String::new(),
+            status: TxStatus::default(),
+        };
+        panel.add_frame();
+        panel
+    }
+
+    /// Whether the user armed transmission for the current session.
+    #[cfg(test)]
+    pub(crate) const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Forgets the session: transmission is disarmed (REQ-TX-008).
+    pub fn reset_session(&mut self) {
+        self.armed = false;
+        self.status = TxStatus::default();
+    }
+
+    fn allocate_id(&mut self) -> RowId {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Appends a literal frame row; returns its index.
+    pub fn add_frame(&mut self) -> Option<usize> {
+        if self.rows.len() >= MAX_ROWS {
+            self.message = Some(format!("At most {MAX_ROWS} rows"));
+            return None;
+        }
+        let id = self.allocate_id();
+        self.rows.push(SendRow::new_frame(id));
+        Some(self.rows.len() - 1)
+    }
+
+    /// Appends a row bound to a DBC message; returns its index.
+    pub fn add_dbc(&mut self, binding: DbcBinding) -> Option<usize> {
+        if self.rows.len() >= MAX_ROWS {
+            self.message = Some(format!("At most {MAX_ROWS} rows"));
+            return None;
+        }
+        let id = self.allocate_id();
+        self.rows.push(SendRow::from_dbc(id, binding));
+        Some(self.rows.len() - 1)
+    }
+
+    /// Duplicates a row below itself; returns the new index.
+    pub fn duplicate(&mut self, index: usize) -> Option<usize> {
+        if self.rows.len() >= MAX_ROWS {
+            self.message = Some(format!("At most {MAX_ROWS} rows"));
+            return None;
+        }
+        let id = self.allocate_id();
+        let copy = self.rows.get(index)?.duplicate(id);
+        self.rows.insert(index + 1, copy);
+        Some(index + 1)
+    }
+
+    /// Removes a row and stops its job.
+    pub fn delete(&mut self, index: usize, link: Option<&TxLink>) {
+        if index >= self.rows.len() {
+            return;
+        }
+        let row = self.rows.remove(index);
+        if let Some(link) = link {
+            self.send(link, TxCommand::Stop(row.id));
+        }
+    }
+
+    fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
+        match link.send(command) {
+            Ok(()) => true,
+            Err(TxSendError::QueueFull) => {
+                self.message = Some("Command queue is full; try again".into());
+                false
+            }
+            Err(TxSendError::Closed) => {
+                self.message = Some("Capture ended; transmission is unavailable".into());
+                self.armed = false;
+                false
+            }
+        }
+    }
+
+    /// Arms or disarms transmission. Disarming also stops every job.
+    pub fn set_armed(&mut self, link: Option<&TxLink>, armed: bool) {
+        let Some(link) = link else {
+            self.armed = false;
+            return;
+        };
+        if self.send(link, TxCommand::Arm(armed)) {
+            self.armed = armed;
+            self.message = None;
+        }
+    }
+
+    /// Central stop (REQ-TX-007).
+    pub fn stop_all(&mut self, link: Option<&TxLink>) {
+        if let Some(link) = link {
+            self.send(link, TxCommand::StopAll);
+        }
+    }
+
+    /// Why the row cannot start now, if it cannot.
+    #[must_use]
+    pub fn start_blocker(&self, index: usize, link: Option<&TxLink>) -> Option<String> {
+        let row = self.rows.get(index)?;
+        if link.is_none() {
+            return Some("Start the virtual capture first".into());
+        }
+        if !self.armed {
+            return Some("Arm transmission first".into());
+        }
+        row.build_job().err()
+    }
+
+    /// Starts a row's job (Send for one-shot rows, Start for cyclic rows).
+    ///
+    /// Nothing is queued unless transmission is armed and the row is valid.
+    pub fn start_row(&mut self, index: usize, link: Option<&TxLink>) -> bool {
+        if let Some(reason) = self.start_blocker(index, link) {
+            self.message = Some(reason);
+            return false;
+        }
+        let (Some(link), Some(row)) = (link, self.rows.get(index)) else {
+            return false;
+        };
+        let (id, job) = match row.build_job() {
+            Ok(job) => (row.id, job),
+            Err(error) => {
+                self.message = Some(error);
+                return false;
+            }
+        };
+        self.send(link, TxCommand::Start { row: id, job })
+    }
+
+    /// Stops a row's job.
+    pub fn stop_row(&mut self, index: usize, link: Option<&TxLink>) {
+        if let (Some(link), Some(row)) = (link, self.rows.get(index)) {
+            let id = row.id;
+            self.send(link, TxCommand::Stop(id));
+        }
+    }
+
+    /// Re-encodes a running DBC row after its signal values changed
+    /// (SignalDriven jobs update in place).
+    pub fn push_signals(&mut self, index: usize, link: Option<&TxLink>) {
+        let (Some(link), Some(row)) = (link, self.rows.get(index)) else {
+            return;
+        };
+        let Some(binding) = &row.dbc else { return };
+        let running = self
+            .status
+            .rows
+            .get(&row.id)
+            .is_some_and(|status| status.state == RowState::Running);
+        if !running || row.mode != SendMode::Cyclic {
+            return;
+        }
+        let values = active_values(&binding.message, &binding.values);
+        let command = TxCommand::SetSignals {
+            row: row.id,
+            values,
+        };
+        self.send(link, command);
+    }
+
+    /// Adopts a status snapshot (normally fetched from the link each frame).
+    pub fn set_status(&mut self, status: TxStatus) {
+        if status.disposed {
+            self.armed = false;
+        }
+        self.status = status;
+    }
+
+    fn row_name(&self, id: RowId) -> String {
+        self.rows
+            .iter()
+            .find(|row| row.id == id)
+            .map_or_else(|| format!("row {id}"), |row| row.name.clone())
+    }
+
+    /// Draws the panel.
+    pub fn show(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
+        match link {
+            Some(link) => self.set_status(link.status()),
+            None => self.reset_session(),
+        }
+        if link.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        self.controls(ui, link);
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("send-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.toolbar(ui, library);
+                let mut action: Option<(usize, RowAction)> = None;
+                for index in 0..self.rows.len() {
+                    let row_id = self.rows[index].id;
+                    ui.push_id(row_id, |ui| {
+                        if let Some(found) = self.row_ui(ui, index, link) {
+                            action = Some((index, found));
+                        }
+                    });
+                }
+                if let Some((index, action)) = action {
+                    match action {
+                        RowAction::Send | RowAction::Start => {
+                            self.start_row(index, link);
+                        }
+                        RowAction::Stop => self.stop_row(index, link),
+                        RowAction::Duplicate => {
+                            self.duplicate(index);
+                        }
+                        RowAction::Delete => self.delete(index, link),
+                    }
+                }
+                ui.separator();
+                self.active_jobs(ui);
+                self.event_log(ui);
+            });
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
+        ui.horizontal_wrapped(|ui| {
+            let mut armed = self.armed;
+            let toggle = ui
+                .add_enabled(
+                    link.is_some(),
+                    egui::Checkbox::new(&mut armed, "Arm transmission"),
+                )
+                .on_hover_text(
+                    "Nothing is sent until you arm transmission. Arming applies to this \
+                     capture session only and is never saved. Virtual channels only.",
+                );
+            if toggle.changed() {
+                self.set_armed(link, armed);
+            }
+            let stop = ui
+                .add_enabled(link.is_some(), egui::Button::new("Stop all"))
+                .on_hover_text("Stops every transmit job at once");
+            if stop.clicked() {
+                self.stop_all(link);
+            }
+            let text = if link.is_none() {
+                "Start the virtual capture to transmit".to_owned()
+            } else if self.armed && self.status.armed {
+                format!(
+                    "ARMED (virtual channels only) · {} active job(s)",
+                    self.status.active.len()
+                )
+            } else if self.armed {
+                "Arming...".to_owned()
+            } else {
+                "Disarmed: nothing is sent".to_owned()
+            };
+            if self.armed {
+                ui.colored_label(ui.visuals().warn_fg_color, text);
+            } else {
+                ui.label(text);
+            }
+        });
+        if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.rows.len() < MAX_ROWS, egui::Button::new("Add frame"))
+                .clicked()
+            {
+                self.add_frame();
+            }
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("send-dbc-picker")
+                .selected_text("Add DBC message")
+                .height(260.0)
+                .show_ui(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.picker_filter)
+                            .hint_text("Filter messages")
+                            .desired_width(180.0),
+                    );
+                    chosen = self.picker(ui, library);
+                });
+            if let Some(binding) = chosen {
+                self.add_dbc(binding);
+            }
+        });
+    }
+
+    fn picker(&self, ui: &mut egui::Ui, library: &DbcLibrary) -> Option<DbcBinding> {
+        let needle = self.picker_filter.trim().to_lowercase();
+        let mut shown = 0_usize;
+        let mut chosen = None;
+        let mut any = false;
+        for slot in library.slots().iter().filter(|slot| slot.enabled) {
+            for message in &slot.entry.messages {
+                any = true;
+                let label = format!(
+                    "{} · {} (0x{:X})",
+                    slot.entry.label,
+                    message.message.name,
+                    message.can_id.raw()
+                );
+                if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                if shown >= PICKER_LIMIT {
+                    ui.label(format!(
+                        "More than {PICKER_LIMIT} matches; refine the filter"
+                    ));
+                    return chosen;
+                }
+                shown += 1;
+                if ui.selectable_label(false, label).clicked() {
+                    chosen = Some(DbcBinding::new(
+                        slot.entry.label.clone(),
+                        message.can_id,
+                        std::sync::Arc::clone(&message.message),
+                    ));
+                }
+            }
+        }
+        if !any {
+            ui.label("Load a DBC in the Signals panel first");
+        }
+        chosen
+    }
+
+    fn row_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        link: Option<&TxLink>,
+    ) -> Option<RowAction> {
+        let blocker = self.start_blocker(index, link);
+        let status = self.status.rows.get(&self.rows[index].id).cloned();
+        let mut action = None;
+        let mut signals_changed = false;
+        let row = &mut self.rows[index];
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut row.enabled, "On")
+                    .on_hover_text("Disabled rows cannot send or start");
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.name)
+                        .desired_width(110.0)
+                        .char_limit(48),
+                )
+                .on_hover_text("Name");
+                egui::ComboBox::from_id_salt("channel")
+                    .selected_text(format!("CAN {}", row.channel + 1))
+                    .width(70.0)
+                    .show_ui(ui, |ui| {
+                        for channel in VIRTUAL_CHANNELS {
+                            ui.selectable_value(
+                                &mut row.channel,
+                                channel,
+                                format!("CAN {}", channel + 1),
+                            );
+                        }
+                    });
+                if row.dbc.is_none() {
+                    ui.label("ID");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut row.id_text)
+                            .desired_width(70.0)
+                            .char_limit(10)
+                            .font(egui::TextStyle::Monospace),
+                    )
+                    .on_hover_text("Hexadecimal CAN identifier");
+                    ui.checkbox(&mut row.extended, "Ext");
+                } else if let Some(binding) = &row.dbc {
+                    ui.label(format!(
+                        "0x{:X}{} ({})",
+                        binding.can_id.raw(),
+                        if binding.can_id.is_extended() {
+                            " ext"
+                        } else {
+                            ""
+                        },
+                        binding.source
+                    ));
+                }
+                let mut format = row.format;
+                egui::ComboBox::from_id_salt("format")
+                    .selected_text(match format {
+                        FrameFormat::Classic => "CAN",
+                        FrameFormat::Fd => "CAN FD",
+                    })
+                    .width(70.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut format, FrameFormat::Classic, "CAN");
+                        ui.selectable_value(&mut format, FrameFormat::Fd, "CAN FD");
+                    });
+                if format != row.format {
+                    row.set_format(format);
+                }
+                ui.add_enabled(
+                    row.format == FrameFormat::Fd,
+                    egui::Checkbox::new(&mut row.brs, "BRS"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if row.dbc.is_none() {
+                    ui.label("Data");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut row.data_text)
+                            .desired_width(220.0)
+                            .char_limit(MAX_DATA_BYTES * 3)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("hex bytes, e.g. 12 AB"),
+                    );
+                }
+                match row.build_frame() {
+                    Ok(frame) => {
+                        if row.dbc.is_some() {
+                            ui.monospace(hex(frame.data()));
+                        }
+                        ui.label(format!("DLC {} · {} B", frame.dlc(), frame.data_len()));
+                    }
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut row.mode, SendMode::OneShot, "One-shot");
+                ui.selectable_value(&mut row.mode, SendMode::Cyclic, "Cyclic");
+                if row.mode == SendMode::Cyclic {
+                    ui.label("Period");
+                    ui.add(
+                        egui::DragValue::new(&mut row.period_ms)
+                            .range(1..=MAX_PERIOD_MS)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Delay");
+                    ui.add(
+                        egui::DragValue::new(&mut row.delay_ms)
+                            .range(0..=MAX_DELAY_MS)
+                            .suffix(" ms"),
+                    );
+                    ui.label("Count");
+                    ui.add(egui::DragValue::new(&mut row.repetitions).custom_formatter(
+                        |value, _| {
+                            if value == 0.0 {
+                                "unlimited".to_owned()
+                            } else {
+                                format!("{value}")
+                            }
+                        },
+                    ));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let running = status
+                    .as_ref()
+                    .is_some_and(|status| status.state == RowState::Running);
+                let startable = blocker.is_none();
+                let label = if row.mode == SendMode::OneShot {
+                    "Send"
+                } else {
+                    "Start"
+                };
+                let mut button = ui.add_enabled(startable && !running, egui::Button::new(label));
+                if let Some(reason) = &blocker {
+                    button = button.on_disabled_hover_text(reason);
+                }
+                if button.clicked() {
+                    action = Some(if row.mode == SendMode::OneShot {
+                        RowAction::Send
+                    } else {
+                        RowAction::Start
+                    });
+                }
+                if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                    action = Some(RowAction::Stop);
+                }
+                if ui.button("Duplicate").clicked() {
+                    action = Some(RowAction::Duplicate);
+                }
+                if ui.button("Delete").clicked() {
+                    action = Some(RowAction::Delete);
+                }
+                if let Some(status) = &status {
+                    ui.label(status_text(status));
+                }
+            });
+            if let Some(error) = status.as_ref().and_then(|status| status.error.as_ref()) {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            let format = row.flags();
+            if let Some(binding) = &mut row.dbc {
+                signals_changed = signal_editor(ui, binding, format);
+            }
+        });
+        if signals_changed {
+            self.push_signals(index, link);
+        }
+        action
+    }
+
+    fn active_jobs(&self, ui: &mut egui::Ui) {
+        ui.strong(format!("Active jobs ({})", self.status.active.len()));
+        if self.status.active.is_empty() {
+            ui.label("None");
+        }
+        let names: HashMap<RowId, String> = self
+            .status
+            .active
+            .iter()
+            .map(|job| (job.row, self.row_name(job.row)))
+            .collect();
+        for job in &self.status.active {
+            let row = self.status.rows.get(&job.row);
+            let kind = match job.kind {
+                TxJobKind::OneShot => "one-shot",
+                TxJobKind::Cyclic => "cyclic",
+                TxJobKind::Sequence => "sequence",
+                TxJobKind::SignalDriven => "signal-driven",
+            };
+            ui.label(format!(
+                "{} · {kind} · {} frames · next in {:.0} ms{}",
+                names.get(&job.row).map_or("?", String::as_str),
+                job.frames_requested,
+                job.next_due.as_secs_f64() * 1e3,
+                row.map_or_else(String::new, |row| format!(
+                    " · late {} · missed {} · failed {}",
+                    row.late, row.missed, row.failed
+                ))
+            ));
+        }
+        let totals = self.status.totals;
+        ui.label(format!(
+            "Totals: requested {} · late (> {} ms) {} · skipped slots {} · failed {} · cancelled {} · events dropped {}",
+            totals.requested,
+            LATE_TOLERANCE.as_millis(),
+            totals.late,
+            totals.missed_slots,
+            totals.failed,
+            totals.cancelled,
+            totals.events_dropped
+        ));
+    }
+
+    fn event_log(&self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("TX events")
+            .id_salt("send-log")
+            .show(ui, |ui| {
+                ui.label(
+                    "Request times are scheduler times, not proof of transmission. \
+                     Confirmed times come from the virtual adapter (synthetic clock).",
+                );
+                for entry in self.status.log.iter().rev().take(LOG_LINES) {
+                    let kind = match entry.timestamp {
+                        TxTimestampKind::Request => "request time".to_owned(),
+                        TxTimestampKind::Confirmation(origin) => {
+                            format!("confirmed ({origin:?})")
+                        }
+                        TxTimestampKind::Report => "report".to_owned(),
+                    };
+                    let who = entry
+                        .row
+                        .map_or_else(String::new, |row| format!("{} · ", self.row_name(row)));
+                    ui.monospace(format!(
+                        "{:>10.3} ms [{kind}] {who}{}",
+                        entry.at.as_secs_f64() * 1e3,
+                        entry.text
+                    ));
+                }
+            });
+    }
+}
+
+fn status_text(status: &RowStatus) -> String {
+    let state = match status.state {
+        RowState::Idle => "idle",
+        RowState::Running => "running",
+        RowState::Completed => "completed",
+        RowState::Stopped => "stopped",
+        RowState::Rejected => "rejected",
+    };
+    format!(
+        "{state} · sent {}/{} · late {} · failed {}",
+        status.confirmed, status.requested, status.late, status.failed
+    )
+}
+
+/// Edits the signal values of a DBC row; returns whether any value changed.
+fn signal_editor(
+    ui: &mut egui::Ui,
+    binding: &mut DbcBinding,
+    flags: canexus_core::can::CanFrameFlags,
+) -> bool {
+    let mut changed = false;
+    let before = preview(binding, flags);
+    egui::CollapsingHeader::new(format!("Signals of {}", binding.message.name))
+        .id_salt("signals")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.checkbox(&mut binding.raw_entry, "Edit raw values");
+            let mut inactive = 0;
+            let message = std::sync::Arc::clone(&binding.message);
+            for (index, signal) in message.signals.iter().enumerate() {
+                let item = &before.signals[index];
+                if !item.active {
+                    inactive += 1;
+                    continue;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&signal.name);
+                    let Some((_, physical)) = binding.values.get_mut(index) else {
+                        return;
+                    };
+                    let edit = if binding.raw_entry {
+                        let mut raw = physical_to_raw_f64(signal, *physical).unwrap_or(0.0);
+                        let response = ui.add(egui::DragValue::new(&mut raw).speed(1.0));
+                        if response.changed() {
+                            *physical = raw_to_physical(signal, raw);
+                        }
+                        response.changed()
+                    } else {
+                        let response = ui.add(
+                            egui::DragValue::new(physical)
+                                .speed(0.1)
+                                .max_decimals(6)
+                                .suffix(if signal.unit.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" {}", signal.unit)
+                                }),
+                        );
+                        response.changed()
+                    };
+                    changed |= edit;
+                    if let Some(raw) = &item.raw {
+                        ui.weak(format!("raw {raw}"));
+                    }
+                    if let Some(label) = &item.label {
+                        ui.weak(format!("= {label}"));
+                    }
+                    if let Some(warning) = &item.range_warning {
+                        ui.colored_label(ui.visuals().warn_fg_color, warning);
+                    }
+                    if let Some(error) = &item.error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                });
+            }
+            if inactive > 0 {
+                ui.weak(format!(
+                    "{inactive} signal(s) hidden: not selected by the multiplexor value"
+                ));
+            }
+        });
+    // Show the result of the edit made in this very frame.
+    let after = if changed {
+        preview(binding, flags)
+    } else {
+        before
+    };
+    match &after.frame {
+        Ok(frame) => payload_line(ui, frame),
+        Err(error) => {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Cannot encode: {error}"),
+            );
+        }
+    }
+    for warning in &after.round_trip {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
+    changed
+}
+
+fn payload_line(ui: &mut egui::Ui, frame: &CanFrame) {
+    ui.monospace(format!(
+        "Payload ({} bytes, DLC {}, id 0x{:X}): {}",
+        frame.data_len(),
+        frame.dlc(),
+        frame.id().raw(),
+        hex(frame.data())
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dbc_library::{import_text, ChannelScope, DEMO_DBC},
+        send_engine::{RowJob, Schedule},
+    };
+    use std::sync::mpsc::Receiver;
+
+    fn queued(receiver: &Receiver<TxCommand>) -> Vec<TxCommand> {
+        receiver.try_iter().collect()
+    }
+
+    fn demo_library() -> DbcLibrary {
+        let mut library = DbcLibrary::default();
+        let entry =
+            import_text(library.allocate_id(), "demo".into(), None, DEMO_DBC, false).unwrap();
+        library.add(entry, ChannelScope::All).unwrap();
+        library
+    }
+
+    fn binding(library: &DbcLibrary, name: &str) -> DbcBinding {
+        let entry = &library.slots()[0].entry;
+        let message = entry
+            .messages
+            .iter()
+            .find(|m| m.message.name == name)
+            .unwrap();
+        DbcBinding::new(
+            entry.label.clone(),
+            message.can_id,
+            std::sync::Arc::clone(&message.message),
+        )
+    }
+
+    #[test]
+    fn nothing_is_queued_until_the_user_arms() {
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        assert!(!panel.armed);
+        assert!(!panel.start_row(0, Some(&link)));
+        assert_eq!(panel.message.as_deref(), Some("Arm transmission first"));
+        assert!(queued(&receiver).is_empty());
+        // Without a running capture there is no link and arming is impossible.
+        panel.set_armed(None, true);
+        assert!(!panel.armed);
+        assert!(!panel.start_row(0, None));
+        panel.set_armed(Some(&link), true);
+        assert!(panel.armed);
+        assert!(panel.start_row(0, Some(&link)));
+        let commands = queued(&receiver);
+        assert!(matches!(commands[0], TxCommand::Arm(true)));
+        let TxCommand::Start { row, job } = &commands[1] else {
+            panic!("expected a start command");
+        };
+        assert_eq!(*row, panel.rows[0].id);
+        let RowJob::Frame {
+            frame, schedule, ..
+        } = job
+        else {
+            panic!("expected a literal frame");
+        };
+        assert_eq!(frame.id().raw(), 0x123);
+        assert_eq!(frame.data(), &[0, 0]);
+        assert_eq!(*schedule, Schedule::OneShot);
+    }
+
+    #[test]
+    fn a_new_session_or_ended_capture_disarms_without_persisting() {
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.set_armed(Some(&link), true);
+        assert!(panel.armed);
+        panel.reset_session();
+        assert!(!panel.armed);
+        assert!(!panel.start_row(0, Some(&link)));
+        assert_eq!(queued(&receiver).len(), 1);
+        // Arming is not part of any saved state: the panel has no serializer
+        // and a freshly created panel is disarmed.
+        assert!(!SendPanel::new().armed);
+    }
+
+    #[test]
+    fn invalid_rows_cannot_start_and_report_why() {
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.set_armed(Some(&link), true);
+        panel.rows[0].data_text = "12 zz".into();
+        assert!(panel
+            .start_blocker(0, Some(&link))
+            .unwrap()
+            .contains("hexadecimal"));
+        assert!(!panel.start_row(0, Some(&link)));
+        panel.rows[0].data_text = "12 34".into();
+        panel.rows[0].enabled = false;
+        assert!(!panel.start_row(0, Some(&link)));
+        assert_eq!(queued(&receiver).len(), 1, "only the arm command");
+    }
+
+    #[test]
+    fn stop_all_stop_row_and_delete_send_commands() {
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        let second = panel.duplicate(0).unwrap();
+        assert_eq!(panel.rows.len(), 2);
+        assert_ne!(panel.rows[0].id, panel.rows[second].id);
+        panel.stop_all(Some(&link));
+        panel.stop_row(1, Some(&link));
+        let id = panel.rows[1].id;
+        panel.delete(1, Some(&link));
+        assert_eq!(panel.rows.len(), 1);
+        let commands = queued(&receiver);
+        assert!(matches!(commands[0], TxCommand::StopAll));
+        assert!(matches!(commands[1], TxCommand::Stop(row) if row == id));
+        assert!(matches!(commands[2], TxCommand::Stop(row) if row == id));
+        panel.stop_all(None);
+        assert!(queued(&receiver).is_empty());
+    }
+
+    #[test]
+    fn rows_are_bounded_and_full_command_queue_is_reported() {
+        let mut panel = SendPanel::new();
+        while panel.add_frame().is_some() {}
+        assert_eq!(panel.rows.len(), MAX_ROWS);
+        assert!(panel.duplicate(0).is_none());
+        let (link, _receiver) = TxLink::detached();
+        for _ in 0..200 {
+            panel.stop_all(Some(&link));
+        }
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Command queue is full; try again")
+        );
+        let (closed, receiver) = TxLink::detached();
+        drop(receiver);
+        panel.set_armed(Some(&closed), true);
+        assert!(!panel.armed);
+    }
+
+    #[test]
+    fn dbc_rows_send_encoded_frames_and_update_running_jobs() {
+        let library = demo_library();
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        let mut engine_binding = binding(&library, "EngineStatus");
+        engine_binding.values[0].1 = 50.0;
+        let index = panel.add_dbc(engine_binding).unwrap();
+        panel.rows[index].mode = SendMode::Cyclic;
+        panel.rows[index].period_ms = 20;
+        panel.set_armed(Some(&link), true);
+        assert!(panel.start_row(index, Some(&link)));
+        let id = panel.rows[index].id;
+        let commands = queued(&receiver);
+        let TxCommand::Start {
+            job: RowJob::Dbc {
+                values, id: can_id, ..
+            },
+            ..
+        } = &commands[1]
+        else {
+            panic!("expected a DBC job");
+        };
+        assert_eq!(can_id.raw(), 291);
+        assert_eq!(values[0], ("Throttle".to_owned(), 50.0));
+        // An edit of a row that is not running queues nothing.
+        panel.push_signals(index, Some(&link));
+        assert!(queued(&receiver).is_empty());
+        let mut status = TxStatus::default();
+        status.rows.insert(
+            id,
+            RowStatus {
+                state: RowState::Running,
+                ..RowStatus::default()
+            },
+        );
+        panel.set_status(status);
+        panel.rows[index].dbc.as_mut().unwrap().values[0].1 = 25.0;
+        panel.push_signals(index, Some(&link));
+        let commands = queued(&receiver);
+        let TxCommand::SetSignals { row, values } = &commands[0] else {
+            panic!("expected a signal update");
+        };
+        assert_eq!(*row, id);
+        assert_eq!(values[0], ("Throttle".to_owned(), 25.0));
+    }
+
+    #[test]
+    fn panel_renders_empty_dbc_running_and_error_states() {
+        let library = demo_library();
+        let (link, _receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        let mut fd = binding(&library, "FdSensorBlock");
+        fd.values[0].1 = 165.0;
+        fd.values[1].1 = 25.0;
+        panel.add_dbc(fd).unwrap();
+        panel.add_dbc(binding(&library, "BrakeStatus")).unwrap();
+        panel.rows[0].data_text = "bad".into();
+        panel.set_armed(Some(&link), true);
+        let context = egui::Context::default();
+        for link in [None, Some(&link), None] {
+            for _ in 0..2 {
+                let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_min_size(egui::vec2(420.0, 700.0));
+                    panel.show(ui, link, &library);
+                });
+                output.textures_delta.clear();
+            }
+        }
+        assert!(!panel.armed, "rendering without a link disarms the panel");
+        let empty = DbcLibrary::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            panel.show(ui, None, &empty);
+        });
+        output.textures_delta.clear();
+    }
+}

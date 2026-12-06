@@ -1,28 +1,43 @@
-use crate::{recording_controller::RecordingTap, signal_store::SignalFeed};
+use crate::{
+    recording_controller::RecordingTap,
+    send_engine::{TxCommand, TxEngine, TxStatus},
+    signal_store::SignalFeed,
+};
 use canexus_core::{
     can::CanFrame,
-    event::Observed,
+    event::{EventDirection, Observed},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
-    virtual_can::{fixtures, VirtualCanAdapter},
+    transmit::{DisposeReason, TxFailure},
+    virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
 use std::{
     io,
     num::NonZeroUsize,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, PoisonError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// Commands the UI may queue for the transmit engine; the UI never blocks.
+const TX_COMMAND_QUEUE: usize = 64;
+/// Longest idle wait of the worker, bounding stop and command latency.
+const MAX_WAIT: Duration = Duration::from_millis(10);
+/// Delay between a new observation and the next Trace publication.
+const PUBLISH_DELAY: Duration = Duration::from_millis(20);
+/// Transmit frames emitted per worker iteration.
+const TX_BATCH: usize = 16;
+/// Minimum spacing of published transmit status snapshots.
+const STATUS_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for waiting on the previous archive before reporting an error.
 const RELEASE_WAIT: Duration = Duration::from_secs(30);
 const MIB: usize = 1024 * 1024;
@@ -231,9 +246,60 @@ pub struct CapturePressure {
     pub shared_batch_peak_bytes: usize,
 }
 
+/// Why a transmit command could not be queued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxSendError {
+    /// The bounded command queue is full; try again.
+    QueueFull,
+    /// The capture worker has ended.
+    Closed,
+}
+
+/// UI-side handle to the transmit engine of one capture session.
+///
+/// Sending never blocks; the status is a snapshot published by the worker.
+#[derive(Clone)]
+pub struct TxLink {
+    commands: mpsc::SyncSender<TxCommand>,
+    status: Arc<Mutex<TxStatus>>,
+}
+
+impl TxLink {
+    /// Queues a command without blocking.
+    pub fn send(&self, command: TxCommand) -> Result<(), TxSendError> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => TxSendError::QueueFull,
+                mpsc::TrySendError::Disconnected(_) => TxSendError::Closed,
+            })
+    }
+
+    /// A link without a worker, for tests: returns the command receiver.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, mpsc::Receiver<TxCommand>) {
+        let (commands, receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
+        let link = Self {
+            commands,
+            status: Arc::new(Mutex::new(TxStatus::default())),
+        };
+        (link, receiver)
+    }
+
+    /// Latest published transmit status.
+    #[must_use]
+    pub fn status(&self) -> TxStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 pub struct Capture {
     stop: Option<mpsc::SyncSender<()>>,
     thread: JoinHandle<()>,
+    tx: TxLink,
 }
 
 impl Capture {
@@ -245,11 +311,26 @@ impl Capture {
         signals: Option<SignalFeed>,
     ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
+        let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
+        let tx_status = Arc::new(Mutex::new(TxStatus::default()));
+        let worker_status = Arc::clone(&tx_status);
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
             .spawn(move || {
-                let result = run(&command, &output, &manager, &pages, &tap, signals.as_ref());
+                let tx = TxPort {
+                    commands: &tx_receiver,
+                    status: &worker_status,
+                };
+                let result = run(
+                    &command,
+                    &output,
+                    &manager,
+                    &pages,
+                    &tap,
+                    signals.as_ref(),
+                    &tx,
+                );
                 tap.reset_epoch();
                 if let Err(error) = result {
                     output.lock().expect("trace snapshot").error = Some(error);
@@ -258,7 +339,17 @@ impl Capture {
         Ok(Self {
             stop: Some(stop),
             thread,
+            tx: TxLink {
+                commands: tx_commands,
+                status: tx_status,
+            },
         })
+    }
+
+    /// Handle for driving the transmit engine of this session.
+    #[must_use]
+    pub fn tx(&self) -> TxLink {
+        self.tx.clone()
     }
 
     pub fn stop(&mut self) {
@@ -282,6 +373,70 @@ impl Drop for Capture {
     }
 }
 
+/// Worker-side ends of the transmit channel and status slot.
+struct TxPort<'a> {
+    commands: &'a mpsc::Receiver<TxCommand>,
+    status: &'a Mutex<TxStatus>,
+}
+
+/// Owns the engine for the worker's lifetime. Dropping it, on every exit
+/// path, disposes all jobs and publishes the final disarmed status
+/// (REQ-TX-009).
+struct TxRuntime<'a> {
+    engine: TxEngine,
+    status: &'a Mutex<TxStatus>,
+    last_status: Duration,
+}
+
+impl TxRuntime<'_> {
+    /// Publishes a snapshot when the engine changed, at most once per
+    /// [`STATUS_INTERVAL`] unless `force` is set.
+    fn publish(&mut self, now: Duration, force: bool) {
+        if !force && now < self.last_status + STATUS_INTERVAL {
+            return;
+        }
+        if !self.engine.take_dirty() && !force {
+            return;
+        }
+        self.last_status = now;
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = self.engine.snapshot();
+    }
+}
+
+impl Drop for TxRuntime<'_> {
+    fn drop(&mut self) {
+        self.engine.dispose(DisposeReason::AdapterDisconnected);
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = self.engine.snapshot();
+    }
+}
+
+/// Builds one observation through the virtual adapter, as fixtures do.
+fn virtual_event(fixture: VirtualCanFixture, sequence: u64) -> Result<Observed<CanFrame>, String> {
+    let resolution =
+        TimestampResolution::new(1_000_000, 1).ok_or("Invalid virtual timestamp resolution")?;
+    let mut adapter = VirtualCanAdapter::new(
+        SOURCE,
+        ClockDomainId::new(1),
+        resolution,
+        std::slice::from_ref(&fixture),
+    )
+    .map_err(|error| format!("Virtual adapter: {error:?}"))?;
+    adapter
+        .start()
+        .and_then(|()| adapter.advance_to(fixture.at_tick))
+        .map_err(|error| format!("Virtual adapter: {error:?}"))?;
+    let mut event = adapter
+        .next_due()
+        .map_err(|error| format!("Virtual adapter: {error:?}"))?
+        .ok_or("Virtual adapter produced no event")?;
+    event.id.sequence = sequence;
+    Ok(event)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn run(
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
@@ -289,6 +444,7 @@ fn run(
     pages: &Mutex<PageRequests>,
     tap: &RecordingTap,
     signals: Option<&SignalFeed>,
+    tx: &TxPort<'_>,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -323,56 +479,118 @@ fn run(
     let mut history = TraceHistory::new(SOURCE, limits);
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
+    let mut runtime = TxRuntime {
+        engine: TxEngine::new(),
+        status: tx.status,
+        last_status: Duration::ZERO,
+    };
+    runtime.publish(Duration::ZERO, true);
+    let mut commands_open = true;
     let mut sequence = 0_u64;
+    let mut rx_index = 0_u64;
+    // Millisecond ticks of the synthetic domain never move backwards, so
+    // transmit observations interleave with the fixture traffic in order.
+    let mut last_tick = 0_u64;
+    let mut next_rx = Duration::ZERO;
+    let mut publish_at: Option<Duration> = None;
+    // The worker clock drives the fixture cadence and the TX scheduler.
+    let clock = Instant::now();
     // Tick 0 of the synthetic clock maps to this instant in recordings.
     tap.mark_epoch_now();
     loop {
-        let mut fixture = fixtures[(sequence % fixtures.len() as u64) as usize];
-        // Millisecond ticks in the synthetic domain are independent of OS scheduling.
-        fixture.at_tick = sequence
-            .checked_mul(PERIOD.as_millis() as u64)
-            .ok_or("Virtual clock exhausted")?;
-        let mut adapter = VirtualCanAdapter::new(
-            SOURCE,
-            ClockDomainId::new(1),
-            TimestampResolution::new(1_000_000, 1).expect("millisecond resolution"),
-            std::slice::from_ref(&fixture),
-        )
-        .expect("single fixture");
-        adapter.start().expect("new adapter");
-        adapter.advance_to(fixture.at_tick).expect("monotonic tick");
-        let mut event = adapter
-            .next_due()
-            .expect("running adapter")
-            .expect("due event");
-        event.id.sequence = sequence;
-        match input.submit(input.generation(), event) {
-            Ok(()) | Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {}
-            Err(error) => return Err(format!("Capture input failed: {error:?}")),
-        }
-        sequence = sequence
-            .checked_add(1)
-            .ok_or("Virtual sequence exhausted")?;
-        match command.recv_timeout(PERIOD) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
-                    tap.submit(&delivery.batch);
-                    submit_signals(signals, &delivery.batch);
-                    append(&mut history, delivery.batch)?;
-                }
-                tap.note_loss(upstream_loss(&session, &receiver));
-                history
-                    .trim_for_headroom(
-                        &budget,
-                        headroom,
-                        NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
-                    )
-                    .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
-                publish(output, &history, &session, &receiver, &budget, pages)?;
+        let now = clock.elapsed();
+        if now >= next_rx {
+            let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
+            let scheduled = rx_index
+                .checked_mul(PERIOD.as_millis() as u64)
+                .ok_or("Virtual clock exhausted")?;
+            last_tick = last_tick.max(scheduled);
+            fixture.at_tick = last_tick;
+            let event = virtual_event(fixture, sequence)?;
+            match input.submit(input.generation(), event) {
+                Ok(()) | Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {}
+                Err(error) => return Err(format!("Capture input failed: {error:?}")),
             }
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            sequence = sequence
+                .checked_add(1)
+                .ok_or("Virtual sequence exhausted")?;
+            rx_index = rx_index
+                .checked_add(1)
+                .ok_or("Virtual sequence exhausted")?;
+            next_rx = PERIOD
+                .checked_mul(u32::try_from(rx_index).unwrap_or(u32::MAX))
+                .unwrap_or(Duration::MAX);
+            publish_at.get_or_insert(now + PUBLISH_DELAY);
+        }
+        // Execute due transmit requests on the virtual adapter and loop them
+        // back as Tx observations through the same ingest path.
+        for emission in runtime.engine.step(now, TX_BATCH) {
+            last_tick = last_tick.max(millis(now));
+            let fixture = VirtualCanFixture {
+                at_tick: last_tick,
+                channel: emission.channel,
+                direction: EventDirection::Tx,
+                frame: emission.frame,
+            };
+            let event = virtual_event(fixture, sequence)?;
+            match input.submit(input.generation(), event) {
+                Ok(()) => {
+                    sequence = sequence
+                        .checked_add(1)
+                        .ok_or("Virtual sequence exhausted")?;
+                    runtime.engine.confirm(emission.request, now);
+                    publish_at.get_or_insert(now + PUBLISH_DELAY);
+                }
+                Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {
+                    runtime.engine.fail(emission.request, TxFailure::Rejected);
+                }
+                Err(error) => return Err(format!("Capture input failed: {error:?}")),
+            }
+        }
+        runtime.publish(now, false);
+        if publish_at.is_some_and(|due| now >= due) {
+            publish_at = None;
+            while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
+                tap.submit(&delivery.batch);
+                submit_signals(signals, &delivery.batch);
+                append(&mut history, delivery.batch)?;
+            }
+            tap.note_loss(upstream_loss(&session, &receiver));
+            history
+                .trim_for_headroom(
+                    &budget,
+                    headroom,
+                    NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
+                )
+                .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
+            publish(output, &history, &session, &receiver, &budget, pages)?;
+        }
+        match command.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+        let mut wake = next_rx.min(now + MAX_WAIT);
+        if let Some(due) = publish_at {
+            wake = wake.min(due);
+        }
+        if let Some(due) = runtime.engine.next_wake() {
+            wake = wake.min(due);
+        }
+        let wait = wake.saturating_sub(clock.elapsed());
+        if commands_open {
+            match tx.commands.recv_timeout(wait) {
+                Ok(request) => runtime.engine.apply(request, clock.elapsed()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    commands_open = false;
+                }
+            }
+        } else {
+            thread::sleep(wait);
         }
     }
+    // Capture stop ends every transmit job before the session drains.
+    drop(runtime);
     thread::scope(|scope| {
         scope.spawn(|| session.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
@@ -742,5 +960,251 @@ mod tests {
         assert_eq!(profile.capture_reserve_bytes(), 64 * MIB);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(manual_profile(65536).unwrap().total_bytes(), 65536 * MIB);
+    }
+
+    // ---- Transmit path (DEV-012 Send panel) ----
+
+    use crate::send_engine::{RowJob, RowState, Schedule};
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        event::{ChannelId, EventDirection},
+        time::TimestampOrigin,
+    };
+
+    const TEST_ID: u16 = 0x7a5;
+
+    fn test_job(schedule: Schedule) -> RowJob {
+        RowJob::Frame {
+            channel: ChannelId::new(1),
+            frame: CanFrame::new(
+                CanId::standard(TEST_ID).unwrap(),
+                CanFrameFlags::CLASSIC,
+                3,
+                &[1, 2, 3],
+            )
+            .unwrap(),
+            schedule,
+        }
+    }
+
+    struct Harness {
+        capture: Capture,
+        snapshot: Arc<Mutex<Snapshot>>,
+        tx: TxLink,
+    }
+
+    impl Harness {
+        fn start() -> Self {
+            let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+            let capture = Capture::start(
+                Arc::clone(&snapshot),
+                ResourceManager::new(manual_profile(16).unwrap()),
+                Arc::new(Mutex::new(PageRequests::default())),
+                RecordingTap::new(),
+                None,
+            )
+            .unwrap();
+            let tx = capture.tx();
+            Self {
+                capture,
+                snapshot,
+                tx,
+            }
+        }
+
+        fn test_frames(&self) -> Vec<Observed<CanFrame>> {
+            self.snapshot
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .filter(|row| row.value.id().raw() == u32::from(TEST_ID))
+                .copied()
+                .collect()
+        }
+
+        fn wait_for(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition(self) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn finish(&mut self) {
+            self.capture.stop();
+            self.wait_for("capture end", |h| h.capture.is_finished());
+        }
+    }
+
+    #[test]
+    fn disarmed_capture_sends_nothing_even_when_a_start_is_queued() {
+        let mut harness = Harness::start();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::OneShot),
+            })
+            .unwrap();
+        harness.wait_for("refusal", |h| {
+            h.tx.status().rows.get(&1).map(|r| r.state) == Some(RowState::Rejected)
+        });
+        // Several fixture periods pass without any transmit observation.
+        thread::sleep(Duration::from_millis(300));
+        assert!(harness.test_frames().is_empty());
+        assert!(!harness.tx.status().armed);
+        harness.finish();
+        assert!(harness
+            .snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| row.value.id().raw() != u32::from(TEST_ID)));
+    }
+
+    #[test]
+    fn armed_one_shot_appears_exactly_once_as_a_confirmed_tx_observation() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::OneShot),
+            })
+            .unwrap();
+        harness.wait_for("tx frame", |h| !h.test_frames().is_empty());
+        harness.wait_for("completion", |h| {
+            h.tx.status().rows.get(&1).map(|r| r.state) == Some(RowState::Completed)
+        });
+        // Let more fixture traffic pass; there must still be a single frame.
+        thread::sleep(Duration::from_millis(300));
+        let frames = harness.test_frames();
+        assert_eq!(frames.len(), 1);
+        let frame = frames[0];
+        assert_eq!(frame.direction, EventDirection::Tx);
+        assert_eq!(frame.channel, ChannelId::new(1));
+        assert_eq!(frame.value.data(), &[1, 2, 3]);
+        assert_eq!(frame.timestamp.origin, TimestampOrigin::Synthetic);
+        let status = harness.tx.status();
+        assert!(status.armed);
+        assert_eq!(status.rows[&1].confirmed, 1);
+        assert_eq!(status.rows[&1].requested, 1);
+        harness.finish();
+    }
+
+    #[test]
+    fn tx_observations_interleave_in_order_with_consecutive_sequences() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(20),
+                    repetitions: Some(6),
+                }),
+            })
+            .unwrap();
+        harness.wait_for("six frames", |h| h.test_frames().len() == 6);
+        harness.finish();
+        let result = harness.snapshot.lock().unwrap();
+        assert!(result
+            .rows
+            .windows(2)
+            .all(|pair| pair[0].id.sequence + 1 == pair[1].id.sequence
+                && pair[0].timestamp.ticks <= pair[1].timestamp.ticks));
+        assert_eq!(result.rejected, 0);
+    }
+
+    #[test]
+    fn capture_stop_disposes_running_jobs_and_closes_the_link() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(15),
+                    repetitions: None,
+                }),
+            })
+            .unwrap();
+        harness.wait_for("cyclic traffic", |h| h.test_frames().len() >= 2);
+        assert_eq!(harness.tx.status().active.len(), 1);
+        harness.finish();
+        let status = harness.tx.status();
+        assert!(status.disposed && !status.armed);
+        assert!(status.active.is_empty());
+        assert_eq!(status.rows[&1].state, RowState::Stopped);
+        assert_eq!(status.totals.pending, 0);
+        let sent = harness.test_frames().len();
+        assert!(sent >= 2);
+        // No job survives the session and no command is accepted any more.
+        assert!(harness.tx.send(TxCommand::Arm(true)).is_err());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(harness.test_frames().len(), sent);
+    }
+
+    #[test]
+    fn dropping_the_capture_stops_jobs_like_closing_the_app() {
+        let harness = Harness::start();
+        let Harness {
+            capture,
+            snapshot: _snapshot,
+            tx,
+        } = harness;
+        tx.send(TxCommand::Arm(true)).unwrap();
+        tx.send(TxCommand::Start {
+            row: 1,
+            job: test_job(Schedule::Cyclic {
+                initial_delay: Duration::ZERO,
+                period: Duration::from_millis(15),
+                repetitions: None,
+            }),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tx.status().active.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(capture);
+        while !tx.status().disposed {
+            assert!(Instant::now() < deadline, "jobs outlived the capture");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tx.status().active.is_empty());
+    }
+
+    #[test]
+    fn stop_all_command_ends_cyclic_traffic() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(15),
+                    repetitions: None,
+                }),
+            })
+            .unwrap();
+        harness.wait_for("traffic", |h| h.test_frames().len() >= 2);
+        harness.tx.send(TxCommand::StopAll).unwrap();
+        harness.wait_for("stop", |h| h.tx.status().active.is_empty());
+        thread::sleep(Duration::from_millis(250));
+        let settled = harness.test_frames().len();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(harness.test_frames().len(), settled);
+        harness.finish();
     }
 }

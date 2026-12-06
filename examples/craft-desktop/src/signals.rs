@@ -295,6 +295,12 @@ impl SignalWorkspace {
         self.hub.as_ref().map(|hub| hub.feed(origin))
     }
 
+    /// Loaded DBCs, for panels that bind to messages (Send).
+    #[must_use]
+    pub fn dbc_library(&self) -> &DbcLibrary {
+        &self.library
+    }
+
     /// Selects which acquisition path is decoded (live capture or replay).
     pub fn set_active_origin(&mut self, origin: FeedOrigin) {
         if self
