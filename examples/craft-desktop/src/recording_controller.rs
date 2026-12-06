@@ -562,7 +562,7 @@ mod tests {
             replay::{ReplayState, Speed},
         },
     };
-    use std::time::Instant;
+    use std::{io, time::Instant};
 
     const LIMIT: Duration = Duration::from_secs(15);
 
@@ -771,8 +771,17 @@ mod tests {
         let mut rig = rig();
         let mut controller = controller(&rig, dir.path(), 4096);
         start_recording(&mut controller, &rig);
-        // Removing the run directory makes the first segment open fail.
-        fs::remove_dir_all(controller.view().directory.unwrap()).unwrap();
+        // Removing the run directory makes the next segment open fail. The
+        // recorder may create a segment while the tree is being removed
+        // (ENOTEMPTY), so retry; with 4 KiB rollover a later segment open
+        // still fails even if one segment was already open.
+        let run = controller.view().directory.unwrap();
+        wait_until("run directory removed", || match fs::remove_dir_all(&run) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => false,
+            Err(error) => panic!("cannot remove {}: {error}", run.display()),
+        });
         wait_until("failure reported", || {
             controller.poll();
             controller.view().phase == RecordingPhaseView::Failed
