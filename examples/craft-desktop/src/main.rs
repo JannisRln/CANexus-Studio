@@ -284,10 +284,9 @@ impl DockContent<Panel> for Panels<'_> {
                             .id_salt(*panel)
                             .accessibility_label("Comparison Trace"),
                         |ui| {
-                            Self::page_controls(ui, self.comparison_snapshot, trace, 1, frozen);
                             Self::trace(
                                 ui,
-                                self.comparison_snapshot,
+                                (self.comparison_snapshot, 1, frozen),
                                 trace,
                                 panel,
                                 inspector_source,
@@ -298,10 +297,9 @@ impl DockContent<Panel> for Panels<'_> {
                     );
                 } else {
                     ui.push_id(*panel, |ui| {
-                        Self::page_controls(ui, self.snapshot, trace, 0, frozen);
                         Self::trace(
                             ui,
-                            self.snapshot,
+                            (self.snapshot, 0, frozen),
                             trace,
                             panel,
                             inspector_source,
@@ -356,6 +354,8 @@ impl DockContent<Panel> for Panels<'_> {
 }
 
 impl Panels<'_> {
+    /// Adds the paging controls to the caller's (wrapping) row so paging and
+    /// mode switching share one line in small windows.
     fn page_controls(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -366,54 +366,54 @@ impl Panels<'_> {
         let pending = snapshot.anchors[index] != trace.page_anchor;
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
-        ui.horizontal_wrapped(|ui| {
-            let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
-            if ui
-                .add_enabled(
-                    !frozen && !pending && older.is_some(),
-                    egui::Button::new("Older page"),
-                )
-                .clicked()
-            {
-                trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
-                trace.controls.get_mut(trace.mode).follow = false;
-            }
-            let newer = last
-                .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
-                .and_then(|last| last.checked_add(1));
-            if ui
-                .add_enabled(
-                    !frozen && !pending && newer.is_some(),
-                    egui::Button::new("Newer page"),
-                )
-                .clicked()
-            {
-                trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
-                trace.controls.get_mut(trace.mode).follow = false;
-            }
-            if pending {
-                ui.label("Loading Trace page");
-            } else if let (Some(first), Some(last)) = (first, last) {
-                ui.label(format!(
-                    "Page {first}–{last} · {} retained",
-                    snapshot.retained
-                ));
-            } else if snapshot.retained != 0 {
-                ui.label("Requested range unavailable; Jump to Live");
-            }
-        });
+        let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
+        if ui
+            .add_enabled(
+                !frozen && !pending && older.is_some(),
+                egui::Button::new("Older page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        let newer = last
+            .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
+            .and_then(|last| last.checked_add(1));
+        if ui
+            .add_enabled(
+                !frozen && !pending && newer.is_some(),
+                egui::Button::new("Newer page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        if pending {
+            ui.label("Loading Trace page");
+        } else if let (Some(first), Some(last)) = (first, last) {
+            ui.label(format!(
+                "Page {first}–{last} · {} retained",
+                snapshot.retained
+            ));
+        } else if snapshot.retained != 0 {
+            ui.label("Requested range unavailable; Jump to Live");
+        }
     }
 
     fn trace(
         ui: &mut egui::Ui,
-        snapshot: &Snapshot,
+        (snapshot, page_index, frozen): (&Snapshot, usize, bool),
         trace: &mut Trace,
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
         jump_to_live: &mut Option<Panel>,
     ) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
             let fixed = ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
@@ -488,8 +488,6 @@ impl Panels<'_> {
                     trace_filter_field(ui, label, value, hint);
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
             trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
             if mode == TraceMode::Fixed {
                 trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
@@ -630,7 +628,7 @@ impl Panels<'_> {
                 .header_response
                 .accessible_name("Comparison Columns");
         }
-        ui.add_space(8.0);
+        ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
@@ -1892,7 +1890,7 @@ fn default_layout() -> Layout<Panel> {
             size: SplitSize::Ratio(0.73),
             first: Box::new(Node::Split {
                 axis: SplitAxis::Vertical,
-                size: SplitSize::Ratio(0.5),
+                size: SplitSize::Ratio(0.64),
                 first: Box::new(tabs(Panel::Trace)),
                 // Signals and Plot share the Comparison Trace tab group so
                 // the Trace panels keep their size.
