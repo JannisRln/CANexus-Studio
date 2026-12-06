@@ -1,4 +1,4 @@
-use crate::recording_controller::RecordingTap;
+use crate::{recording_controller::RecordingTap, signal_store::SignalFeed};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
@@ -242,13 +242,14 @@ impl Capture {
         manager: ResourceManager,
         pages: Arc<Mutex<PageRequests>>,
         tap: Arc<RecordingTap>,
+        signals: Option<SignalFeed>,
     ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
             .spawn(move || {
-                let result = run(&command, &output, &manager, &pages, &tap);
+                let result = run(&command, &output, &manager, &pages, &tap, signals.as_ref());
                 tap.reset_epoch();
                 if let Err(error) = result {
                     output.lock().expect("trace snapshot").error = Some(error);
@@ -287,6 +288,7 @@ fn run(
     manager: &ResourceManager,
     pages: &Mutex<PageRequests>,
     tap: &RecordingTap,
+    signals: Option<&SignalFeed>,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -355,6 +357,7 @@ fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                     tap.submit(&delivery.batch);
+                    submit_signals(signals, &delivery.batch);
                     append(&mut history, delivery.batch)?;
                 }
                 tap.note_loss(upstream_loss(&session, &receiver));
@@ -374,6 +377,7 @@ fn run(
         scope.spawn(|| session.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
             tap.submit(&delivery.batch);
+            submit_signals(signals, &delivery.batch);
             append(&mut history, delivery.batch)?;
         }
         Ok::<(), String>(())
@@ -383,6 +387,16 @@ fn run(
         history: Some(history),
     }));
     Ok(())
+}
+
+/// Offers a delivered batch to the signal decoder without ever blocking.
+fn submit_signals(
+    signals: Option<&SignalFeed>,
+    batch: &canexus_core::ingest::SharedBatch<CanFrame>,
+) {
+    if let Some(feed) = signals {
+        feed.submit(batch.events());
+    }
 }
 
 /// Events lost before they reached a recorder: ingest rejections plus
@@ -651,6 +665,7 @@ mod tests {
             manager.clone(),
             Arc::clone(&pages),
             RecordingTap::new(),
+            None,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);

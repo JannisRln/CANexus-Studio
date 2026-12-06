@@ -269,6 +269,8 @@ enum PanelId {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Signals,
+    Plot,
 }
 
 impl From<Panel> for PanelId {
@@ -278,6 +280,8 @@ impl From<Panel> for PanelId {
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
             Panel::Diagnostics => Self::Diagnostics,
+            Panel::Signals => Self::Signals,
+            Panel::Plot => Self::Plot,
         }
     }
 }
@@ -289,6 +293,8 @@ impl From<PanelId> for Panel {
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
             PanelId::Diagnostics => Self::Diagnostics,
+            PanelId::Signals => Self::Signals,
+            PanelId::Plot => Self::Plot,
         }
     }
 }
@@ -674,6 +680,29 @@ mod tests {
         assert!(saved.column_presets.is_empty());
         assert_eq!(saved.trace_preferences, None);
         assert_eq!(saved.comparison_preferences, None);
+    }
+
+    #[test]
+    fn layouts_saved_before_signals_and_plot_still_load_and_new_panels_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: no Signals or Plot panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Signals) && !old.contains(&Panel::Plot));
+        assert!(old.contains(&Panel::Diagnostics));
+        assert!(load(&path).unwrap().is_some());
+
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Signals) && current.contains(&Panel::Plot));
+        save_layout(&path, &current).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"signals\"") && text.contains("\"plot\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
     }
 
     #[test]
