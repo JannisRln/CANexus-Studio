@@ -162,7 +162,9 @@ def packets(
         raise CaptureError("expected PCAP or PCAPNG file")
 
 
-def command_metadata(payload: bytes, phase: str, endpoint: int) -> dict:
+def command_metadata(
+    payload: bytes, phase: str, endpoint: int, timing_words: bool = False
+) -> dict:
     """Candidate VN1640A header only, not a VN1630 protocol assertion."""
     if endpoint not in (0x01, 0x82) or len(payload) < 16:
         return {}
@@ -176,6 +178,21 @@ def command_metadata(payload: bytes, phase: str, endpoint: int) -> dict:
     result = {"candidate_command": f"0x{command:08x}"}
     if endpoint == 0x82:
         result["candidate_device_status"] = f"0x{status:08x}"
+    if timing_words and command == 0x30010 and endpoint == 0x01 and len(payload) == 104:
+        words = struct.unpack("<26I", payload)
+        # Only the reference's nominal timing fields are named. The other
+        # words, including potential FD data-phase parameters, are not.
+        result["candidate_nominal_timing"] = {
+            "channel": words[4],
+            "bitrate": words[5],
+            "sjw": words[6],
+            "tseg1": words[7],
+            "tseg2": words[8],
+        }
+        result["timing_words"] = {
+            f"0x{index * 4:02x}": f"0x{word:08x}"
+            for index, word in enumerate(words[4:], start=4)
+        }
     return result
 
 
@@ -189,12 +206,15 @@ def analyze(
     interface: int = 0,
     event_endpoint: int | None = None,
     event_output: BinaryIO | None = None,
+    timing_words: bool = False,
 ) -> dict:
     """Emit bounded metadata records and optionally extract one IN endpoint.
 
     OUT payload belongs to submit; IN payload belongs to completion. Both
     stages are listed, but only the payload-bearing stage is interpreted.
-    No packet bytes are put in the JSON report. Extraction preserves packet
+    No packet bytes are put in the JSON report by default. Optional timing
+    words are restricted to exact 104-byte candidate configuration requests.
+    Extraction preserves packet
     order and rejects truncated or failed selected endpoint completions.
     """
     if (event_endpoint is None) != (event_output is None):
@@ -249,7 +269,7 @@ def analyze(
             "truncated": truncated,
         }
         if carries_data and not truncated and not bad_status:
-            record.update(command_metadata(payload, phase, endpoint))
+            record.update(command_metadata(payload, phase, endpoint, timing_words))
         report(record)
         if endpoint == event_endpoint and phase == "complete":
             if truncated or bad_status:
@@ -277,6 +297,8 @@ def main() -> int:
     parser.add_argument("--interface", type=int, default=0)
     parser.add_argument("--event-endpoint", type=lambda value: int(value, 0))
     parser.add_argument("--events", type=Path, help="new raw event output file")
+    parser.add_argument("--timing-words", action="store_true",
+                        help="include raw 0x30010 timing configuration words; review before sharing")
     args = parser.parse_args()
     if not 0 <= args.bus <= 65535 or not 1 <= args.address <= 127:
         parser.error("invalid USB bus/address")
@@ -293,6 +315,7 @@ def main() -> int:
                 section=args.section,
                 interface=args.interface,
                 event_endpoint=args.event_endpoint,
+                timing_words=args.timing_words,
             )
             report = lambda record: print(json.dumps(record, sort_keys=True))
             if args.events is not None:

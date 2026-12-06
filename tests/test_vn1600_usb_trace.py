@@ -110,6 +110,27 @@ class UsbTraceTests(unittest.TestCase):
         self.assertTrue(records[0]["truncated"])
         self.assertEqual(summary["incomplete_records"], 1)
 
+    def test_timing_words_are_opt_in_and_only_from_complete_nominal_requests(self):
+        words = [104, 0x30010, 0, 0, 2, 500000, 16, 127, 32] + [0] * 17
+        words[10] = 2000000
+        timing = struct.pack("<26I", *words)
+        firmware = struct.pack("<26I", 104, 0x10040, *([123] * 24))
+        records, _, _ = self.analyze(pcap([usb(0x01, 0, timing)]))
+        self.assertNotIn("timing_words", records[0])
+        records, _, _ = self.analyze(
+            pcap([
+                usb(0x01, 0, timing),
+                usb(0x01, 0, firmware),
+                usb(0x01, 0, timing, declared=108),
+                usb(0x82, 1, timing),
+            ]),
+            timing_words=True,
+        )
+        self.assertEqual(records[0]["candidate_nominal_timing"]["bitrate"], 500000)
+        self.assertEqual(records[0]["timing_words"]["0x28"], "0x001e8480")
+        for record in records[1:]:
+            self.assertNotIn("timing_words", record)
+
     def test_bad_container_and_absent_location_fail(self):
         with self.assertRaisesRegex(trace.CaptureError, "no bulk traffic"):
             self.analyze(pcap([usb(0x85, 1, b"x", address=8)]))

@@ -260,3 +260,25 @@ channel is deactivated in reverse order and each failure is retained.
 A device with failed cleanup is not presumed inactive. The single-channel
 API remains as a compatibility wrapper. Multi-channel operation is still
 experimental and needs physical verification including piggyback capabilities.
+
+The bench executable keeps its original first-channel arguments (logical
+channel 1); append up to three
+`--channel <physical> <logical> <bitrate> <brp> <tseg1> <tseg2> <sjw>`
+groups for additional mappings. Use only physically isolated CAN channels
+with known transceivers and correct measured timing. Startup readiness
+requires a complete parsed event boundary; partial startup events are
+not silently discarded. Any valid complete event is still only a
+readiness hint, not proof of transceiver capabilities.
+
+For the FD data-phase investigation, the USBPcap analyzer now accepts
+`--timing-words`. It exports the words of exactly 104-byte candidate
+0x30010 OUT submissions, identifies only the known nominal fields and
+leaves other offsets unlabeled. It never exports firmware chunks. Capture
+separate original-driver runs for Classic 500 kbit/s, FD 500 kbit/s /
+2 Mbit/s, and FD 500 kbit/s / 4 Mbit/s, with all other timing settings
+held constant where possible; compare the exported offset/value pairs.
+Repeat with one varied data SJW or sample-point setting at a time.
+Compare matching successful driver responses, not just USB OUT submissions.
+Review metadata before sharing; synthetic parser tests are not proof of
+the real FD configuration. Do not write inferred words to physical hardware
+until the layout and bounds have been independently established.

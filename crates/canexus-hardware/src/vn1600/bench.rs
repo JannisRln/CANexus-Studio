@@ -415,6 +415,7 @@ fn initialize(
     command(transport, cancel, RX_MODE, 24, |buf| put32(buf, 16, 1))?;
     command(transport, cancel, TRANSCEIVERS, 16, |_| {})?;
     let mut startup = [0; 4096];
+    let mut startup_decoder = Decoder::default();
     let mut seen = false;
     for _ in 0..100 {
         cancelled(cancel, TRANSCEIVERS)?;
@@ -427,11 +428,18 @@ fn initialize(
                 Fault::Transport(TransportError::ShortTransfer),
             ));
         }
-        if count != 0 {
-            seen = true;
+        startup_decoder
+            .feed(&startup[..count], |_, _| seen = true)
+            .map_err(|error| fail(TRANSCEIVERS, Fault::Protocol(error)))?;
+        // Never discard an incomplete record and start a fresh decoder at
+        // an arbitrary USB transfer boundary.
+        if seen && startup_decoder.finish().is_ok() {
             break;
         }
     }
+    startup_decoder
+        .finish()
+        .map_err(|error| fail(TRANSCEIVERS, Fault::Protocol(error)))?;
     if !seen {
         return Err(fail(TRANSCEIVERS, Fault::StartupEventMissing));
     }

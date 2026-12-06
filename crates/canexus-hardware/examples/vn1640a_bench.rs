@@ -20,9 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SourceId,
     };
     use canexus_hardware::vn1600::{
-        bench::{ClassicTiming, Config, Firmware, MAX_IMAGE},
+        bench::{ChannelConfig, ClassicTiming, Firmware, MultiConfig, MAX_IMAGE},
         discover, native_usb,
-        usb::run_bench,
+        usb::run_multi_bench,
     };
 
     fn read_image(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -37,12 +37,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.len() != 14 || args[0] != "--isolated-bench-confirmed" {
+    if args.len() < 14 || args[0] != "--isolated-bench-confirmed" || !(args.len() - 14).is_multiple_of(8) || args.len() > 38 {
         return Err(concat!(
             "usage: vn1640a_bench --isolated-bench-confirmed ",
             "<nusb|libusb-path> <bus> <address> <serial> <bcd-device-hex> ",
             "<main-image> <fpga-image> <physical-channel> ",
-            "<bitrate> <brp> <tseg1> <tseg2> <sjw>\n",
+            "<bitrate> <brp> <tseg1> <tseg2> <sjw> ",
+            "[--channel <physical> <logical> <bitrate> <brp> <tseg1> <tseg2> <sjw>]...\n",
             "Only use verified model/revision-matching images and an isolated CAN bench. ",
             "The example captures for 5 seconds after activation."
         )
@@ -64,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fpga: &fpga,
     };
     let source = SourceId::new(1);
-    let config = Config {
+    let first = ChannelConfig {
         physical_channel: args[8].parse()?,
         timing: ClassicTiming {
             bitrate: args[9].parse()?,
@@ -73,11 +74,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tseg2: args[12].parse()?,
             sjw: args[13].parse()?,
         },
-        source,
         channel: ChannelId::new(1),
+    };
+    let mut channels = Vec::with_capacity(4);
+    channels.push(first);
+    for group in args[14..].chunks_exact(8) {
+        if group[0] != "--channel" {
+            return Err("expected --channel".into());
+        }
+        channels.push(ChannelConfig {
+            physical_channel: group[1].parse()?,
+            channel: ChannelId::new(group[2].parse()?),
+            timing: ClassicTiming {
+                bitrate: group[3].parse()?,
+                brp: group[4].parse()?,
+                tseg1: group[5].parse()?,
+                tseg2: group[6].parse()?,
+                sjw: group[7].parse()?,
+            },
+        });
+    }
+    let config = MultiConfig {
+        channels: &channels,
+        source,
         domain: ClockDomainId::new(1),
         duration: Duration::from_secs(5),
     };
+    canexus_hardware::vn1600::bench::validate_multi(device, &firmware, config)
+        .map_err(|error| format!("{error:?}"))?;
     let session_config = SessionConfig {
         ingest: IngestConfig::new(256, 64, 1).map_err(|error| format!("{error:?}"))?,
         flush_after: Duration::from_millis(1),
@@ -117,11 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = session.input();
     let result = unsafe {
         if let Some(path) = path {
-            run_bench(&path, device, &firmware, config, &input, &cancel)
+            run_multi_bench(&path, device, &firmware, config, &input, &cancel)
                 .map(|outcome| (outcome, None))
                 .map_err(|error| format!("{error:?}"))
         } else {
-            native_usb::run_bench(device, &firmware, config, &input, &cancel)
+            native_usb::run_multi_bench(device, &firmware, config, &input, &cancel)
                 .map(|report| (report.outcome, report.release_error))
                 .map_err(|error| format!("{error:?}"))
         }
