@@ -493,19 +493,19 @@ fn bad_resource_entries_never_block_valid_ones() {
     assert!(paths.contains(&"resources.dbc[2]"));
     assert!(paths.contains(&"resources.eds"));
     assert!(paths.contains(&"resources.a2l"));
-    assert!(!project.can_save_losslessly());
+    assert!(!project.can_save_without_dropping_data());
 }
 
 #[test]
 fn lossless_save_check_flags_dropped_content() {
     let (_dir, result) = project_with(ECU);
-    assert!(result.unwrap().can_save_losslessly());
+    assert!(result.unwrap().can_save_without_dropping_data());
     // Missing files lose nothing.
     let (_dir, result) = project_with(
         "schema_version = 1\n[project]\nname = \"p\"\n[resources]\ndbc = [\"../x.dbc\"]\n",
     );
     let project = result.unwrap();
-    assert!(!project.is_clean_of_errors() && project.can_save_losslessly());
+    assert!(!project.is_clean_of_errors() && project.can_save_without_dropping_data());
     for text in [
         "schema_version = 1\nextra = 1\n[project]\nname = \"p\"\n",
         "schema_version = 1\n[project]\nname = \"p\"\n[resources]\nmatlab = []\n",
@@ -513,7 +513,7 @@ fn lossless_save_check_flags_dropped_content() {
         "schema_version = 1\n[project]\nname = \"p\"\n[channels.X]\ntype = \"can\"\nbitrate = 1\n",
     ] {
         let (_dir, result) = project_with(text);
-        assert!(!result.unwrap().can_save_losslessly(), "{text}");
+        assert!(!result.unwrap().can_save_without_dropping_data(), "{text}");
     }
 }
 
@@ -596,4 +596,20 @@ fn resolution_depends_only_on_the_project_directory() {
             .iter()
             .any(|r| r.path.starts_with(&cwd) && !r.path.starts_with(base.path())))
         .unwrap_or(false));
+}
+
+#[test]
+fn canonical_check_distinguishes_hand_formatted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("canexus.toml");
+    let hand = "# comment\nschema_version = 1\n[project]\nname = \"A\"\n";
+    let project = canexus_project::load_str(&file, hand).unwrap();
+    assert!(project.can_save_without_dropping_data());
+    assert!(
+        !project.is_canonical(hand),
+        "comments make the file non-canonical"
+    );
+    let canonical = project.definition.to_toml_string();
+    let reloaded = canexus_project::load_str(&file, &canonical).unwrap();
+    assert!(reloaded.is_canonical(&canonical));
 }

@@ -148,7 +148,7 @@ impl ProjectDefinition {
     /// This writes only the validated v1 model. Unknown keys, rejected
     /// channels and skipped resource entries are NOT written, and comments and
     /// hand formatting are lost. Never use it to overwrite a loaded file
-    /// unless [`crate::LoadedProject::can_save_losslessly`] is true.
+    /// unless [`crate::LoadedProject::can_save_without_dropping_data`] is true.
     #[must_use]
     pub fn to_toml_string(&self) -> String {
         let mut out = String::new();

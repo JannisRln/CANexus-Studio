@@ -170,12 +170,25 @@ pub struct LoadedProject {
 
 impl LoadedProject {
     /// True only if saving [`ProjectDefinition::to_toml_string`] over the
-    /// loaded file would lose no data: no unknown key, rejected channel or
-    /// skipped/invalid entry was dropped while parsing. (Comments and manual
-    /// formatting are still not preserved.) Missing files or bad resource
-    /// paths do not matter: their expressions are kept verbatim.
+    /// loaded file would drop no data: no unknown key, rejected channel or
+    /// skipped/invalid entry was dropped while parsing. Missing files or bad
+    /// resource paths do not matter: their expressions are kept verbatim.
+    ///
+    /// This does NOT mean the file stays byte-identical: comments and manual
+    /// formatting are rewritten into the canonical layout. Use
+    /// [`Self::is_canonical`] to decide whether a no-op save may be skipped
+    /// (REQ-PATH-010).
+    /// True if `original_text` (the loaded file content) is exactly what the
+    /// serializer would write, so saving an unchanged project produces no diff.
+    /// Callers should skip writing when the definition is unchanged and this
+    /// is false, instead of reformatting a hand-written file (REQ-PATH-010).
     #[must_use]
-    pub fn can_save_losslessly(&self) -> bool {
+    pub fn is_canonical(&self, original_text: &str) -> bool {
+        self.definition.to_toml_string() == original_text
+    }
+
+    #[must_use]
+    pub fn can_save_without_dropping_data(&self) -> bool {
         !self.diagnostics.iter().any(|d| {
             matches!(
                 d.code,
