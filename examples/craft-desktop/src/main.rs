@@ -274,6 +274,15 @@ fn left_vertical_end(
     was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
 }
 
+fn should_queue_follow_scroll(
+    mode: TraceMode,
+    follow: bool,
+    sort: Column,
+    descending: bool,
+) -> bool {
+    follow && mode == TraceMode::Chronological && sort == Column::Sequence && !descending
+}
+
 fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
     trace.columns = preset.columns.clone();
     trace.selected_preset = preset.name.clone();
@@ -569,14 +578,23 @@ impl Panels<'_> {
                 ui.label(text);
             }
             let mode = trace.mode;
-            let controls = trace.controls.get_mut(mode);
             if !trace.filters_open {
                 // The filter row is hidden, so keep Follow reachable here.
-                ui.add_enabled(
+                let controls = trace.controls.get_mut(mode);
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
             }
+            let controls = trace.controls.get_mut(mode);
             let active = active_filter_columns(controls, mode).len();
             let toggle = ui.selectable_label(
                 trace.filters_open,
@@ -666,10 +684,18 @@ impl Panels<'_> {
                 ui.selectable_value(&mut controls.format, None, "All");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                ui.add_enabled(
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
                 if ui.button("Clear filters").clicked() {
                     controls.clear_filters();
                 }
@@ -3113,6 +3139,40 @@ mod tests {
         assert!(!left_vertical_end(true, 300.0, 400.0, 0.0));
         // Ignore sub-point layout jitter at the end.
         assert!(!left_vertical_end(true, 1_000.0, 400.0, 599.5));
+    }
+
+    #[test]
+    fn explicit_follow_queues_end_scroll_only_for_live_chronological_order() {
+        assert!(should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Id,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            true,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Fixed,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            false,
+            Column::Sequence,
+            false,
+        ));
     }
 
     #[test]
