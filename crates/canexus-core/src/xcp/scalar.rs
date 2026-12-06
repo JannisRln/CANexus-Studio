@@ -237,7 +237,7 @@ impl Codec {
         }
         let raw = match self.kind {
             ScalarType::Unsigned(_) => {
-                if number < 0.0 || number >= 18446744073709551616.0 {
+                if !(0.0..18446744073709551616.0).contains(&number) {
                     return Err(CodecError::OutOfRange);
                 }
                 if number.fract() != 0.0 {
