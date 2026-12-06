@@ -38,7 +38,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          components: rustfmt
       - name: Install independent PCAPNG reader
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -58,6 +57,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          components: rustfmt, clippy
       - name: Install pinned independent ASC implementation (python-can)
         run: |
           python3 -m venv "$RUNNER_TEMP/asc-venv"
