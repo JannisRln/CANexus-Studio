@@ -2266,6 +2266,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     configure_renderer(&mut options);
+    // Leftovers of crashed imports are swept off the UI thread; failures are ignored.
+    let _ = std::thread::Builder::new()
+        .name("import-sweep".into())
+        .spawn(|| {
+            import::sweep_stale_imports(&std::env::temp_dir(), std::time::SystemTime::now());
+        });
     eframe::run_native(
         "CANexus Studio",
         options,
