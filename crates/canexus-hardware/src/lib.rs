@@ -12,6 +12,7 @@ use canexus_core::{
 };
 use libloading::Library;
 
+pub mod vn1600;
 pub mod worker;
 
 const ABI: u32 = 1;

@@ -1,0 +1,97 @@
+# DEV-010 — Linux VN1640A and VN1630 interoperability increment
+
+Owner request: support VN1640A and VN1630 on Linux. Independent, stacked on
+PR #165, commit 21e5b2f2307437c74985373910c264755de03c00. No changes to
+the vendor SDK adapters, shared Core APIs, Cargo dependency graph or shared
+status files. DEV-009/029 and TX authorization gates remain open.
+
+## Evidence and distinctions
+
+- User-supplied Vector Linux driver package 26.40.16.0 archive lists base,
+  VN1670, VN5650 and hardware-service Debian packages, not VN1640A/VN1630.
+  This does not prove that no future or separately supplied driver exists.
+- MIT-licensed [jcan reference](https://github.com/ImArjunJ/jcan/blob/6c3a87f1c23b1ddb5b4d4b2acfd2d86f339a5eeb/src/hardware_vector.hpp)
+  uses USB VID 1248, PID 1073 for VN1640A, PID 1072 for VN1630A.
+  Its README identifies VN1640A as supported and now marks TX debugging done.
+  No physical TX evidence was independently reproduced here.
+- The original VN1630 appears as PID 1060 in historical Windows driver
+  metadata ([reference](https://www.driveridentifier.com/scan/vector-vn1630-driver/download/2042900744/DE4372FE999F4D00AFD6F376D74E70C4/USB%5CVID_1248%26PID_1060)).
+  Confirm with a physical descriptor. PID 1072 is not treated as VN1630.
+  USB IDs identify candidates only, not operational capabilities.
+- The reference performs a main-firmware download and FPGA transfer at
+  initialization, using VN1640A-specific blobs. Their independent distribution
+  rights and compatibility with other devices are unverified. No firmware
+  or vendor binaries are copied or included. Do not reuse VN1640A images on
+  either VN1630 model. No bootloader update or flash command is implemented.
+
+## Implemented
+
+- Read-only sysfs discovery, explicit model separation, USB location and
+  optional serial/version descriptors. No device claim or driver changes.
+- Linux runtime-loaded libusb diagnostic: exact selected bus/address,
+  VID/PID/revision and optional serial recheck; refuse kernel-owned interface,
+  claim interface 0 without reset or detach; one bounded boot-info command,
+  strict response envelope checks, release and close. Only enabled for PID
+  1073. Requires explicit bench-only invocation. Response is preserved raw.
+- Fixed-size incremental USB event parser for the reference VN1640A RX wire
+  layout, including fragmented headers/payloads, multiple records per transfer,
+  Classic/FD DLC, RTR, BRS, ID validation, unknown event classification, raw
+  event callback, malformed stream fencing. No per-event allocations.
+- ESI and hardware clock layout are not established in the reference. The
+  candidate frame retains raw control/identifier; FD normalization requires
+  explicit ESI evidence. No hardware timestamps or fabricated synchronization.
+- The decoder is not yet attached to a live CaptureWorker. There is no live
+  bus activation, firmware loading, data-endpoint read or transmission in
+  this increment. Hardware remains unavailable, not a virtual substitute.
+
+## Bench procedure
+
+On Linux, build the existing workspace and list USB descriptors:
+
+```sh
+cargo run --locked -p canexus-hardware --example vn1600_probe
+```
+
+Discovery needs no access to the USB data endpoint. Confirm the printed
+model, PID, serial, bus and address. On an isolated VN1640A bench only,
+with no active measurement or competing driver, select the locally installed
+libusb library and capture the boot response to a new file:
+
+```sh
+cargo run --locked -p canexus-hardware --example vn1600_probe -- \
+  --bench-boot-info /usr/lib/x86_64-linux-gnu/libusb-1.0.so.0 \
+  1 7 boot-info.bin
+```
+
+Replace the example bus/address with the actual discovery result. USB access
+may require a narrowly scoped local udev policy. No automated privilege
+escalation, kernel unbinding or permissions changes are provided.
+This command is not validated on physical hardware and must not be run on a
+production bus. Original VN1630 and VN1630A are rejected before USB access.
+
+For each model obtain device descriptors, hardware/firmware revisions,
+and a reference Windows driver trace from power-on through initialization,
+silent capture, controlled Classic/FD (where supported), and shutdown.
+Record USB endpoints, command and response sizes/status, channel mapping,
+time counter semantics, ESI and error/loss reports. Do not capture unrelated
+devices or vehicle traffic. Preserve trace provenance and keep vendor
+firmware out of the source tree. Add sanitized protocol fixtures only.
+
+## Requirement traceability
+
+| Requirement | Increment | Status |
+|---|---|---|
+| REQ-HAL-001/007 | model-aware discovery, raw boot-info diagnostic, wire decoder | Partial; live channel lifecycle and RX/TX not implemented |
+| REQ-HAL-004/006 | bounded USB timeouts, exclusive claim, release, fail-closed malformed input | Partial; real driver error/loss and shutdown evidence missing |
+| REQ-HAL-005 / REQ-TIME-001 | raw control and original event bytes, no guessed timestamps/ESI | Partial; clock and hardware capability evidence missing |
+| REQ-HAL-008 | transient bus/address plus serial/version recheck | Partial; portable mapping integration open |
+| REQ-CORE-004 | typed ID and validated wire payload | Partial; no actual CaptureSession publication yet |
+
+## Verification
+
+Run cargo fmt, locked Clippy, workspace build/test, and targeted
+`cargo test --locked -p canexus-hardware --test vn1600`. No local Rust toolchain
+available at authoring time. Synthetic records are not real capture fixtures;
+the boot-info probe has not been executed against either physical device.
+DEV-010 remains incomplete, with native vendor SDK builds and real hardware
+acceptance still required.
