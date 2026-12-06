@@ -13,6 +13,13 @@ Sans-IO: the host passes monotonic `Duration` time to `start`, `poll` and `on_rx
 - Events: `TxEvent { seq, at, timestamp, kind }`. `timestamp` is `Request` (scheduler time, not bus proof), `Confirmation(origin)` (adapter time, hardware/host/synthetic) or `Report`. Queue overflow drops the newest event, increments `events_dropped`, and the `seq` gap exposes it.
 - `on_rx` precondition: call `poll(now)` for the same instant first. Frames before the wait began, or after its deadline, never match.
 
+## Cancellation, expiry, resync, safety events
+
+- `stop`, `stop_all` and `dispose` cancel requests already returned by `poll` (ids via `drain_cancelled()` and `Cancelled` events). Adapters must discard unexecuted cancelled requests; `confirm`/`fail` of a cancelled or unknown id is rejected with a `Rejected` event.
+- `expire_pending(now)` fails requests unreported for `max_pending_age` (`Failed{AdapterTimeout}`), so backpressure cannot stall forever.
+- A sequence behind its timeline by more than `max_sequence_lag` is re-anchored to now (`SequenceResync`), not replayed in a burst.
+- `safety_reserve` queue slots are usable only by JobStopped, Cancelled, Rejected and Disposed events. Durations saturate at u64 nanoseconds.
+
 ## Authorization (OPEN decision, conservative default)
 
 TX authorization defaults are an open decision in `10-transmission-trigger-replay.md`. Implemented behaviour: no jobs exist on load; `start(spec, &TxAuthorization, now)` is the only way to run one; every transmit channel must be registered (`Virtual`/`Physical`), covered by the token, and physical channels need `with_allow_physical(true)`. A denied job is not created and emits `Rejected`. A channel kind cannot change after registration. Making defaults configurable (for example an authorization policy provider, project-level pre-approval) is deferred until the decision is made; the check is isolated in `TxScheduler::start`.

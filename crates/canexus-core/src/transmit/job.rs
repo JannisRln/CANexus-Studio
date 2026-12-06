@@ -237,6 +237,8 @@ pub(crate) struct StepOutcome {
     pub completed: bool,
     /// Job ended because of a failing timeout.
     pub failed: bool,
+    /// A sequence was re-anchored; the lag in ns.
+    pub resync_lag: Option<u64>,
 }
 
 pub(crate) struct SignalState {
@@ -373,10 +375,10 @@ impl Runtime {
     }
 
     /// Advances by one action; requires `next_due() <= now`.
-    pub(crate) fn step(&mut self, now: u64, max_catch_up: u64) -> StepOutcome {
+    pub(crate) fn step(&mut self, now: u64, max_catch_up: u64, max_lag: u64) -> StepOutcome {
         match self {
             Self::Periodic(p) => p.step(now, max_catch_up),
-            Self::Sequence(s) => s.step(now),
+            Self::Sequence(s) => s.step(now, max_lag),
         }
     }
 
@@ -482,8 +484,12 @@ impl Sequence {
         }
     }
 
-    fn step(&mut self, now: u64) -> StepOutcome {
+    fn step(&mut self, now: u64, max_lag: u64) -> StepOutcome {
         let mut out = StepOutcome::default();
+        if self.deadline.is_none() && now - self.cursor > max_lag {
+            out.resync_lag = Some(now - self.cursor);
+            self.cursor = now;
+        }
         if let Some(deadline) = self.deadline {
             // Only reached when `deadline <= now`.
             let index = self.pos;

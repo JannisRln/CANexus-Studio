@@ -479,20 +479,23 @@ fn dispose_stops_jobs_emits_events_and_refuses_new_starts() {
     assert_eq!(s.dispose(DisposeReason::ProjectClosed), 0);
     assert_eq!(s.start(oneshot(1), &auth(), ms(1)), Err(TxError::Disposed));
     assert!(s.poll(ms(100)).unwrap().is_empty());
-    // In-flight requests can still be resolved after disposal.
-    s.fail(req, TxFailure::Disconnected).unwrap();
+    // Unreported requests were cancelled by disposal and cannot be resolved.
+    assert_eq!(s.drain_cancelled(), vec![req]);
+    assert_eq!(
+        s.fail(req, TxFailure::Disconnected),
+        Err(TxError::UnknownRequest(req))
+    );
     let events = kinds(&mut s);
     assert!(events.contains(&TxEventKind::JobStopped {
         job,
         reason: StopReason::Dispose(DisposeReason::AdapterDisconnected)
     }));
-    assert!(events.iter().any(|k| matches!(
-        k,
-        TxEventKind::Failed {
-            error: TxFailure::Disconnected,
-            ..
-        }
-    )));
+    assert!(events.contains(&TxEventKind::Disposed {
+        reason: DisposeReason::AdapterDisconnected
+    }));
+    assert!(events
+        .iter()
+        .any(|k| matches!(k, TxEventKind::Cancelled { request, .. } if *request == req)));
 }
 
 #[test]
@@ -623,6 +626,7 @@ fn channel_registry_and_clock_are_bounded_and_monotonic() {
 fn event_queue_is_bounded_and_overflow_is_counted_with_sequence_gaps() {
     let mut s = scheduler_with(TxConfig {
         max_events: 3,
+        safety_reserve: 0,
         ..TxConfig::default()
     });
     for i in 0..4 {
@@ -654,4 +658,150 @@ fn pending_table_applies_backpressure_until_adapter_reports() {
     s.confirm(first[0].request, ms(20), TimestampOrigin::Synthetic)
         .unwrap();
     assert_eq!(s.poll(ms(20)).unwrap().len(), 1);
+}
+
+#[test]
+fn stop_after_poll_cancels_unexecuted_requests_and_rejects_late_confirmation() {
+    let mut s = scheduler();
+    let a = s.start(cyclic(0xd0, 0, 10, None), &auth(), ms(0)).unwrap();
+    let b = s.start(cyclic(0xd1, 0, 10, None), &auth(), ms(0)).unwrap();
+    let out = s.poll(ms(0)).unwrap();
+    assert_eq!(s.pending_requests(), 2);
+    s.stop(a).unwrap();
+    let cancelled = s.drain_cancelled();
+    assert_eq!(cancelled, vec![out[0].request]);
+    assert_eq!(s.pending_requests(), 1);
+    assert_eq!(
+        s.confirm(out[0].request, ms(1), TimestampOrigin::Host),
+        Err(TxError::UnknownRequest(out[0].request))
+    );
+    s.confirm(out[1].request, ms(1), TimestampOrigin::Host)
+        .unwrap();
+    let events = kinds(&mut s);
+    assert!(events
+        .iter()
+        .any(|k| matches!(k, TxEventKind::Cancelled { job, .. } if *job == a)));
+    assert!(events.iter().any(|k| matches!(
+        k,
+        TxEventKind::Rejected {
+            error: TxError::UnknownRequest(_),
+            ..
+        }
+    )));
+    assert!(s.active_jobs().iter().all(|j| j.id == b));
+}
+
+#[test]
+fn never_confirmed_pending_cannot_stall_polling_after_stop_all_or_expiry() {
+    let mut s = scheduler_with(TxConfig {
+        max_pending: 1,
+        max_pending_age: ms(100),
+        ..TxConfig::default()
+    });
+    s.start(cyclic(0xe0, 0, 10, None), &auth(), ms(0)).unwrap();
+    assert_eq!(s.poll(ms(0)).unwrap().len(), 1);
+    assert!(s.poll(ms(10)).unwrap().is_empty());
+    // Expiry frees the slot and reports a timeout failure.
+    assert_eq!(s.expire_pending(ms(50)).unwrap(), 0);
+    assert_eq!(s.expire_pending(ms(101)).unwrap(), 1);
+    assert_eq!(s.stats().expired, 1);
+    assert!(kinds(&mut s).iter().any(|k| matches!(
+        k,
+        TxEventKind::Failed {
+            error: TxFailure::AdapterTimeout,
+            ..
+        }
+    )));
+    assert_eq!(s.poll(ms(101)).unwrap().len(), 1);
+    // stop_all clears the never-confirmed request too.
+    s.stop_all();
+    assert_eq!(s.pending_requests(), 0);
+    assert_eq!(s.drain_cancelled().len(), 1);
+    s.start(oneshot(0xe1), &auth(), ms(102)).unwrap();
+    assert_eq!(s.poll(ms(102)).unwrap().len(), 1);
+}
+
+#[test]
+fn long_stall_re_anchors_a_sequence_instead_of_bursting_its_timeline() {
+    let mut s = scheduler_with(TxConfig {
+        max_sequence_lag: ms(50),
+        ..TxConfig::default()
+    });
+    let send = |id| TxStep::SendFrame {
+        channel: CH0,
+        frame: frame(id, &[]),
+    };
+    let job = s
+        .start(
+            TxJobSpec::Sequence {
+                steps: vec![
+                    send(1),
+                    TxStep::Wait(ms(10)),
+                    send(2),
+                    TxStep::Wait(ms(10)),
+                    send(3),
+                ],
+            },
+            &auth(),
+            ms(0),
+        )
+        .unwrap();
+    assert_eq!(s.poll(ms(0)).unwrap().len(), 1);
+    let out = s.poll(ms(10_000)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].scheduled, ms(10_000));
+    assert_eq!(s.stats().sequence_resyncs, 1);
+    assert!(kinds(&mut s)
+        .iter()
+        .any(|k| matches!(k, TxEventKind::SequenceResync { job: j, .. } if *j == job)));
+    assert_eq!(s.poll(ms(10_010)).unwrap().len(), 1);
+}
+
+#[test]
+fn safety_events_use_reserved_queue_capacity() {
+    let mut s = scheduler_with(TxConfig {
+        max_events: 4,
+        safety_reserve: 2,
+        ..TxConfig::default()
+    });
+    for i in 0..4 {
+        s.start(oneshot(0xf0 + i), &auth(), ms(0)).unwrap();
+    }
+    assert_eq!(s.stats().events_dropped, 2);
+    assert_eq!(s.stop_all(), 4);
+    let events = kinds(&mut s);
+    let stopped = events
+        .iter()
+        .filter(|k| matches!(k, TxEventKind::JobStopped { .. }))
+        .count();
+    assert_eq!(stopped, 2);
+    assert_eq!(events.len(), 4);
+}
+
+#[test]
+fn huge_durations_saturate_instead_of_overflowing() {
+    let mut s = scheduler();
+    let spec = TxJobSpec::Cyclic {
+        channel: CH0,
+        frame: frame(0x99, &[]),
+        initial_delay: Duration::MAX,
+        period: Duration::MAX,
+        repetitions: None,
+    };
+    let job = s.start(spec, &auth(), ms(5)).unwrap();
+    assert!(s.poll(ms(1_000_000)).unwrap().is_empty());
+    let listed = s.active_jobs();
+    assert_eq!(listed[0].next_due, Duration::from_nanos(u64::MAX));
+    s.stop(job).unwrap();
+    let seq = TxJobSpec::Sequence {
+        steps: vec![
+            TxStep::Wait(Duration::MAX),
+            TxStep::SendFrame {
+                channel: CH0,
+                frame: frame(1, &[]),
+            },
+        ],
+    };
+    s.start(seq, &auth(), ms(2_000_000)).unwrap();
+    assert!(s.poll(ms(2_000_001)).unwrap().is_empty());
 }

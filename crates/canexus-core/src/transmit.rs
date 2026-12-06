@@ -194,6 +194,15 @@ pub struct TxConfig {
     pub max_batch: usize,
     /// Maximum queued events; further events are counted as dropped.
     pub max_events: usize,
+    /// Queue slots only safety events (stopped, cancelled, rejected,
+    /// disposed) may use once ordinary events fill the rest. Must be smaller
+    /// than `max_events`.
+    pub safety_reserve: usize,
+    /// Pending requests older than this are expired by `expire_pending`.
+    pub max_pending_age: Duration,
+    /// A sequence more than this far behind its timeline is re-anchored to
+    /// the current time instead of replaying its waits in a burst.
+    pub max_sequence_lag: Duration,
     /// Maximum requests awaiting confirmation; polling stalls when full.
     pub max_pending: usize,
     /// Maximum registered channels.
@@ -212,6 +221,9 @@ impl Default for TxConfig {
             max_sequence_steps: 64,
             max_batch: 16,
             max_events: 1024,
+            safety_reserve: 64,
+            max_pending_age: Duration::from_secs(5),
+            max_sequence_lag: Duration::from_secs(1),
             max_pending: 256,
             max_channels: 16,
             max_catch_up: 1,
@@ -226,6 +238,7 @@ impl TxConfig {
             && self.max_sequence_steps > 0
             && self.max_batch > 0
             && self.max_events > 0
+            && self.safety_reserve < self.max_events
             && self.max_pending > 0
             && self.max_channels > 0
     }

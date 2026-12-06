@@ -111,6 +111,28 @@ pub enum TxEventKind {
         /// Configured reaction.
         action: TimeoutAction,
     },
+    /// A request was withdrawn because its job was stopped. Adapters must
+    /// discard it if not yet executed; a later `confirm` is rejected.
+    Cancelled {
+        /// Request id.
+        request: RequestId,
+        /// Owning job.
+        job: JobId,
+        /// Target channel.
+        channel: ChannelId,
+    },
+    /// The scheduler was disposed.
+    Disposed {
+        /// Lifecycle reason.
+        reason: DisposeReason,
+    },
+    /// A sequence fell too far behind and was re-anchored to current time.
+    SequenceResync {
+        /// Job.
+        job: JobId,
+        /// How far behind the timeline was.
+        lag: Duration,
+    },
     /// Cyclic slots were skipped after a stall instead of burst-sent.
     SlotsSkipped {
         /// Job.
@@ -131,4 +153,18 @@ pub struct TxEvent {
     pub timestamp: TxTimestampKind,
     /// Payload.
     pub kind: TxEventKind,
+}
+
+impl TxEventKind {
+    /// Safety events may use the reserved queue capacity.
+    #[must_use]
+    pub const fn is_safety(&self) -> bool {
+        matches!(
+            self,
+            Self::JobStopped { .. }
+                | Self::Cancelled { .. }
+                | Self::Rejected { .. }
+                | Self::Disposed { .. }
+        )
+    }
 }

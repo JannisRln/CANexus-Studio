@@ -60,6 +60,14 @@ pub struct TxStats {
     pub events_dropped: u64,
     /// Polls that stopped early because the pending table was full.
     pub backpressure_polls: u64,
+    /// Requests withdrawn because their job was stopped.
+    pub cancelled: u64,
+    /// Cancellation ids dropped because `drain_cancelled` was not called.
+    pub cancellations_dropped: u64,
+    /// Pending requests expired without adapter report.
+    pub expired: u64,
+    /// Sequences re-anchored after a long stall.
+    pub sequence_resyncs: u64,
 }
 
 struct JobEntry {
@@ -73,6 +81,7 @@ struct JobEntry {
 struct Pending {
     job: JobId,
     channel: ChannelId,
+    requested_at: u64,
 }
 
 /// Deterministic transmission scheduler. See the module docs of
@@ -83,6 +92,7 @@ pub struct TxScheduler {
     jobs: BTreeMap<JobId, JobEntry>,
     pending: BTreeMap<RequestId, Pending>,
     events: VecDeque<TxEvent>,
+    cancelled: VecDeque<RequestId>,
     stats: TxStats,
     next_job: u64,
     next_request: u64,
@@ -103,6 +113,7 @@ impl TxScheduler {
             jobs: BTreeMap::new(),
             pending: BTreeMap::new(),
             events: VecDeque::new(),
+            cancelled: VecDeque::new(),
             stats: TxStats::default(),
             next_job: 1,
             next_request: 1,
@@ -233,10 +244,22 @@ impl TxScheduler {
         out: &mut Vec<TxRequest>,
     ) -> Result<(), TxError> {
         let max_catch_up = self.config.max_catch_up;
+        let max_lag = ns(self.config.max_sequence_lag);
         let outcome = match self.jobs.get_mut(&id) {
-            Some(entry) => entry.runtime.step(now_ns, max_catch_up),
+            Some(entry) => entry.runtime.step(now_ns, max_catch_up, max_lag),
             None => return Ok(()),
         };
+        if let Some(lag) = outcome.resync_lag {
+            self.stats.sequence_resyncs += 1;
+            self.emit(
+                TxTimestampKind::Report,
+                now_ns,
+                TxEventKind::SequenceResync {
+                    job: id,
+                    lag: Duration::from_nanos(lag),
+                },
+            );
+        }
         if outcome.skipped > 0 {
             self.stats.missed_slots += outcome.skipped;
             self.emit(
@@ -263,7 +286,14 @@ impl TxScheduler {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.frames += 1;
             }
-            self.pending.insert(request, Pending { job: id, channel });
+            self.pending.insert(
+                request,
+                Pending {
+                    job: id,
+                    channel,
+                    requested_at: now_ns,
+                },
+            );
             self.emit(
                 TxTimestampKind::Request,
                 now_ns,
@@ -368,6 +398,13 @@ impl TxScheduler {
                 reason: StopReason::User,
             },
         );
+        let ids: Vec<RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.job == job)
+            .map(|(id, _)| *id)
+            .collect();
+        self.cancel(&ids);
         Ok(())
     }
 
@@ -377,9 +414,16 @@ impl TxScheduler {
     }
 
     /// Stops all jobs for a lifecycle reason and refuses further starts
-    /// (REQ-TX-009). Idempotent. In-flight requests can still be reported.
+    /// (REQ-TX-009). Idempotent. Unreported requests are cancelled.
     pub fn dispose(&mut self, reason: DisposeReason) -> usize {
-        self.disposed = true;
+        if !self.disposed {
+            self.disposed = true;
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::Disposed { reason },
+            );
+        }
         self.stop_every(StopReason::Dispose(reason))
     }
 
@@ -393,7 +437,71 @@ impl TxScheduler {
                 TxEventKind::JobStopped { job: *job, reason },
             );
         }
+        let all: Vec<RequestId> = self.pending.keys().copied().collect();
+        self.cancel(&all);
         ids.len()
+    }
+
+    /// Withdraws pending requests. Adapters must discard cancelled requests
+    /// they have not executed yet (see `drain_cancelled`).
+    fn cancel(&mut self, ids: &[RequestId]) {
+        for id in ids {
+            let Some(p) = self.pending.remove(id) else {
+                continue;
+            };
+            self.stats.cancelled += 1;
+            if self.cancelled.len() >= self.config.max_pending {
+                self.cancelled.pop_front();
+                self.stats.cancellations_dropped += 1;
+            }
+            self.cancelled.push_back(*id);
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::Cancelled {
+                    request: *id,
+                    job: p.job,
+                    channel: p.channel,
+                },
+            );
+        }
+    }
+
+    /// Removes and returns ids of requests cancelled by stop, stop-all or
+    /// dispose since the last call. The adapter must drop any of them it has
+    /// not transmitted yet; a later `confirm`/`fail` of such an id is rejected.
+    pub fn drain_cancelled(&mut self) -> Vec<RequestId> {
+        self.cancelled.drain(..).collect()
+    }
+
+    /// Expires requests the adapter never reported within `max_pending_age`,
+    /// emitting a `Failed` event with `AdapterTimeout` for each, so polling
+    /// cannot stall forever. Returns the number expired.
+    pub fn expire_pending(&mut self, now: Duration) -> Result<usize, TxError> {
+        self.advance(now)?;
+        let age = ns(self.config.max_pending_age);
+        let expired: Vec<RequestId> = self
+            .pending
+            .iter()
+            .take_while(|(_, p)| self.now - p.requested_at > age)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            if let Some(p) = self.pending.remove(id) {
+                self.stats.expired += 1;
+                self.emit(
+                    TxTimestampKind::Report,
+                    self.now,
+                    TxEventKind::Failed {
+                        request: *id,
+                        job: p.job,
+                        channel: p.channel,
+                        error: TxFailure::AdapterTimeout,
+                    },
+                );
+            }
+        }
+        Ok(expired.len())
     }
 
     /// Reports adapter confirmation of a request. `at` is the adapter's
@@ -404,10 +512,7 @@ impl TxScheduler {
         at: Duration,
         origin: TimestampOrigin,
     ) -> Result<(), TxError> {
-        let pending = self
-            .pending
-            .remove(&request)
-            .ok_or(TxError::UnknownRequest(request))?;
+        let pending = self.take_pending(request)?;
         self.emit(
             TxTimestampKind::Confirmation(origin),
             ns(at),
@@ -422,10 +527,7 @@ impl TxScheduler {
 
     /// Reports an adapter failure for a request.
     pub fn fail(&mut self, request: RequestId, error: TxFailure) -> Result<(), TxError> {
-        let pending = self
-            .pending
-            .remove(&request)
-            .ok_or(TxError::UnknownRequest(request))?;
+        let pending = self.take_pending(request)?;
         self.emit(
             TxTimestampKind::Report,
             self.now,
@@ -437,6 +539,21 @@ impl TxScheduler {
             },
         );
         Ok(())
+    }
+
+    fn take_pending(&mut self, request: RequestId) -> Result<Pending, TxError> {
+        self.pending.remove(&request).ok_or_else(|| {
+            let error = TxError::UnknownRequest(request);
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::Rejected {
+                    job: None,
+                    error: error.clone(),
+                },
+            );
+            error
+        })
     }
 
     /// Lists running jobs in id order.
@@ -504,7 +621,12 @@ impl TxScheduler {
     fn emit(&mut self, timestamp: TxTimestampKind, at_ns: u64, kind: TxEventKind) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        if self.events.len() >= self.config.max_events {
+        let limit = if kind.is_safety() {
+            self.config.max_events
+        } else {
+            self.config.max_events - self.config.safety_reserve
+        };
+        if self.events.len() >= limit {
             self.stats.events_dropped += 1;
             return;
         }
