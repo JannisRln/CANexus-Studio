@@ -91,9 +91,32 @@ pub struct Config {
 pub enum TransportError {
     Usb(i32),
     ShortTransfer,
+    Async(AsyncError),
 }
 
-/// Synchronous bounded transport on a dedicated service thread, never the UI.
+/// Async USB errors preserve the distinction between timeout and device loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsyncError {
+    Timeout,
+    Cancelled,
+    Stall,
+    Disconnected,
+    Fault,
+    InvalidArgument,
+    Unknown(u32),
+    PendingTransfer,
+    UnreapedTransfer,
+}
+
+/// Transfer completions discarded or unresolved when the receive queue stops.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DrainReport {
+    pub discarded_bytes: u64,
+    pub failed_completions: u64,
+    pub unreaped_transfers: usize,
+}
+
+/// Bounded transport on a dedicated service thread, never the UI.
 pub trait Transport {
     fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError>;
 
@@ -102,6 +125,16 @@ pub trait Transport {
     fn read_events(&mut self, response: &mut [u8]) -> Result<usize, TransportError>;
 
     fn settle(&mut self, duration: Duration);
+
+    /// Prequeue RX requests before activation when the transport supports it.
+    fn begin_capture(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Cancel/reap outstanding requests after deactivation or startup failure.
+    fn finish_capture(&mut self) -> DrainReport {
+        DrainReport::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +178,7 @@ pub struct Outcome {
     pub stats: Stats,
     pub fault: Option<Failure>,
     pub deactivate_fault: Option<Failure>,
+    pub rx_cleanup: DrainReport,
 }
 
 /// Validates all local prerequisites before opening a native device.
@@ -478,10 +512,17 @@ pub fn run(
     }
     if let Err(error) = initialize(transport, cancel, firmware, config, &mut outcome.stats) {
         outcome.fault = Some(error);
+        outcome.rx_cleanup = transport.finish_capture();
         return outcome;
     }
     if let Err(error) = cancelled(cancel, ACTIVATE) {
         outcome.fault = Some(error);
+        outcome.rx_cleanup = transport.finish_capture();
+        return outcome;
+    }
+    if let Err(error) = transport.begin_capture() {
+        outcome.fault = Some(fail(0, Fault::Transport(error)));
+        outcome.rx_cleanup = transport.finish_capture();
         return outcome;
     }
     let channel = u32::from(config.physical_channel);
@@ -496,5 +537,6 @@ pub fn run(
         put32(buf, 16, channel)
     })
     .err();
+    outcome.rx_cleanup = transport.finish_capture();
     outcome
 }

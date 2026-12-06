@@ -14,6 +14,10 @@ pub mod protocol;
 pub mod tx;
 
 #[cfg(target_os = "linux")]
+mod async_rx;
+#[cfg(target_os = "linux")]
+pub mod native_usb;
+#[cfg(target_os = "linux")]
 pub mod usb;
 
 /// USB vendor ID assigned to Vector Informatik.

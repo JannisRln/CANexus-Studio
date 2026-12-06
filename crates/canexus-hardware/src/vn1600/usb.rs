@@ -222,6 +222,7 @@ fn map_transport(error: TransportError) -> ProbeError {
     match error {
         TransportError::Usb(status) => ProbeError::Usb(status),
         TransportError::ShortTransfer => ProbeError::ShortTransfer,
+        TransportError::Async(_) => ProbeError::Bench(bench::Fault::Transport(error)),
     }
 }
 

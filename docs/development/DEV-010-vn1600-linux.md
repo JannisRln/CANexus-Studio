@@ -195,3 +195,28 @@ The extractor rejects failed/truncated selected IN completions, unsupported
 packet blocks and malformed container lengths; it does not reconstruct
 missing bytes or guess record alignment. The tool does not authenticate
 device identity, validate timestamps or infer TX acknowledgements.
+
+## Native asynchronous USB transport
+
+The optional bench executable now accepts `nusb` in place of its libusb
+library path. The Linux-only nusb 0.2.7 dependency provides safe ownership
+of USB endpoints and kernel transfer buffers. Discovery and direct serial
+recheck precede the device-specific protocol. Four reusable 16 KiB bulk-IN
+requests (64 KiB payload buffers) are queued before channel activation.
+Completion order follows nusb's endpoint contract; waiting for a completion
+for 50 ms does not cancel the underlying request. Completed buffers are
+resubmitted before the decoder processes the copied bytes. No additional
+per-event heap allocation is introduced. Command endpoints use finite
+waits and strict responses; ambiguous command transfers poison that stream
+instead of permitting stale replies to match later commands.
+
+Stop/deactivation requests are attempted before bounded RX cancellation
+and drain. Any remaining completions, discarded bytes and failed/unreaped
+requests are reported explicitly. nusb retains ownership during deferred
+cancellation; an interface-release error is reported alongside the outcome.
+The existing synchronous libusb backend remains available and unchanged
+at the physical protocol level. Native asynchronous USB is compiled in
+Linux CI and its queue policy is exercised through deterministic fake
+completions; actual hardware throughput, cancellation timing and DMA use
+remain unmeasured. The normal application still does not activate the
+experimental device.

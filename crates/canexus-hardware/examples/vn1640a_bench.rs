@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use canexus_hardware::vn1600::{
         bench::{ClassicTiming, Config, Firmware, MAX_IMAGE},
-        discover,
+        discover, native_usb,
         usb::run_bench,
     };
 
@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 14 || args[0] != "--isolated-bench-confirmed" {
         return Err(concat!(
             "usage: vn1640a_bench --isolated-bench-confirmed ",
-            "<libusb> <bus> <address> <serial> <bcd-device-hex> ",
+            "<nusb|libusb-path> <bus> <address> <serial> <bcd-device-hex> ",
             "<main-image> <fpga-image> <physical-channel> ",
             "<bitrate> <brp> <tseg1> <tseg2> <sjw>\n",
             "Only use verified model/revision-matching images and an isolated CAN bench. ",
@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receiver = session
         .subscribe(source, 64)
         .map_err(|error| format!("{error:?}"))?;
-    let path = fs::canonicalize(&args[1])?;
+    let path = if args[1] == "nusb" { None } else { Some(fs::canonicalize(&args[1])?) };
     let reader = std::thread::spawn(move || loop {
         match receiver.recv_timeout(Duration::from_secs(1)) {
             Ok(batch) => {
@@ -109,21 +109,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     // SAFETY: explicit operator opt-in, exact selected device, isolated bench
     // and locally supplied images. Electrical silence is not yet verified.
-    let outcome = unsafe {
-        run_bench(
-            &path,
-            device,
-            &firmware,
-            config,
-            &session.input(),
-            &AtomicBool::new(false),
-        )
+    let cancel = AtomicBool::new(false);
+    let input = session.input();
+    let result = unsafe {
+        if let Some(path) = path {
+            run_bench(&path, device, &firmware, config, &input, &cancel)
+                .map(|outcome| (outcome, None))
+                .map_err(|error| format!("{error:?}"))
+        } else {
+            native_usb::run_bench(device, &firmware, config, &input, &cancel)
+                .map(|report| (report.outcome, report.release_error))
+                .map_err(|error| format!("{error:?}"))
+        }
     };
+    drop(input);
     let status = session.stop();
     reader.join().map_err(|_| "reader panicked")?;
-    let outcome = outcome.map_err(|error| format!("{error:?}"))?;
+    let (outcome, release_error) = result?;
     eprintln!("{outcome:#?}\nSession: {status:#?}");
-    if outcome.fault.is_some() || outcome.deactivate_fault.is_some() {
+    if let Some(error) = &release_error {
+        eprintln!("USB interface release: {error}");
+    }
+    if outcome.fault.is_some() || outcome.deactivate_fault.is_some() || outcome.rx_cleanup.failed_completions != 0 || outcome.rx_cleanup.unreaped_transfers != 0 || release_error.is_some() {
         return Err("bench protocol or deactivation failed".into());
     }
     Ok(())
