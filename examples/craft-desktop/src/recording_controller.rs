@@ -590,6 +590,7 @@ mod tests {
             manager.clone(),
             Arc::new(Mutex::new(PageRequests::default())),
             Arc::clone(&tap),
+            None,
         )
         .unwrap();
         wait_until("capture epoch", || tap.epoch().is_some());

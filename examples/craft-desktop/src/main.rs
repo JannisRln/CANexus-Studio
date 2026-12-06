@@ -1,12 +1,16 @@
 mod capture;
+mod dbc_library;
 mod diagnostics;
 mod diagnostics_panel;
 mod native_renderer;
 mod offline_source;
+mod plot;
 mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
 mod recording_ui;
+mod signal_store;
+mod signals;
 mod trace_controls;
 mod trace_projection;
 mod workspace_layout;
@@ -39,6 +43,8 @@ enum Panel {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Signals,
+    Plot,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -47,6 +53,8 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
         Panel::Diagnostics => "Diagnostics",
+        Panel::Signals => "Signals",
+        Panel::Plot => "Plot",
     }
 }
 
@@ -232,6 +240,7 @@ struct Panels<'a> {
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    signals: &'a mut signals::SignalWorkspace,
 }
 
 struct PresetUi<'a> {
@@ -296,6 +305,8 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Signals => self.signals.show_explorer(ui),
+            Panel::Plot => self.signals.show_plot(ui),
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -326,6 +337,8 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
             Panel::Diagnostics => "Diagnostics",
+            Panel::Signals => "Signals",
+            Panel::Plot => "Plot",
         }
         .into()
     }
@@ -1042,6 +1055,7 @@ struct App {
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
+    signals: signals::SignalWorkspace,
     recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1236,6 +1250,7 @@ impl App {
             },
             inspector_source: Panel::Trace,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            signals: signals::SignalWorkspace::new(),
             recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1255,6 +1270,8 @@ impl App {
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
         };
+        app.recording
+            .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
         apply_saved_trace_preferences(
             &mut app.trace,
             &mut app.comparison_trace,
@@ -1290,6 +1307,8 @@ impl App {
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Signals, "Hide Signals", "Show Signals"),
+            (Panel::Plot, "Hide Plot", "Show Plot"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1325,12 +1344,14 @@ impl App {
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.reset_session_view();
+        self.signals.reset_session();
         self.error = None;
         match Capture::start(
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
             self.recording.tap(),
+            self.signals.feed(signal_store::FeedOrigin::Live),
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1546,7 +1567,7 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector | Panel::Diagnostics => return,
+            Panel::Inspector | Panel::Diagnostics | Panel::Signals | Panel::Plot => return,
         };
         trace.jump_to_live();
         self.frozen = None;
@@ -1554,7 +1575,10 @@ impl App {
 
     fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
         match change {
-            recording_ui::ViewChange::SourceSwitched => self.reset_session_view(),
+            recording_ui::ViewChange::SourceSwitched => {
+                self.reset_session_view();
+                self.signals.reset_session();
+            }
             // A seek clears the replay window: old page anchors would be empty.
             recording_ui::ViewChange::Seeked => {
                 self.trace.page_anchor = SequenceAnchor::Latest;
@@ -1585,6 +1609,14 @@ impl eframe::App for App {
         if let Some(change) = self.recording.tick(self.capture.is_some()) {
             self.apply_view_change(change);
         }
+        // Decode either the live capture or the open replay, never both.
+        self.signals.poll();
+        self.signals
+            .set_active_origin(if self.recording.is_offline_open() {
+                signal_store::FeedOrigin::Replay
+            } else {
+                signal_store::FeedOrigin::Live
+            });
         // An open offline recording replaces the live snapshot as the Trace source.
         let offline = self.recording.offline_snapshot();
         let mut snapshot = offline
@@ -1725,6 +1757,7 @@ impl eframe::App for App {
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
                     diagnostics: &mut self.diagnostics,
+                    signals: &mut self.signals,
                 },
             )
             .actions;
@@ -1747,7 +1780,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
         }
-        if self.capture.is_some() || self.recording.is_active() {
+        if self.capture.is_some() || self.recording.is_active() || self.signals.is_loading() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         if preview_frame && self.capture.is_none() {
@@ -1813,7 +1846,12 @@ fn default_layout() -> Layout<Panel> {
                 axis: SplitAxis::Vertical,
                 size: SplitSize::Ratio(0.5),
                 first: Box::new(tabs(Panel::Trace)),
-                second: Box::new(tabs(Panel::ComparisonTrace)),
+                // Signals and Plot share the Comparison Trace tab group so
+                // the Trace panels keep their size.
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::ComparisonTrace, Panel::Signals, Panel::Plot],
+                    active: 0,
+                }),
             }),
             second: Box::new(Node::Tabs {
                 panels: vec![Panel::Inspector, Panel::Diagnostics],
@@ -1888,6 +1926,31 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn signal_panels_render_with_the_demo_dbc_and_a_selection() {
+        use crate::signal_store::FeedOrigin;
+        let mut workspace = signals::SignalWorkspace::new();
+        assert!(workspace.feed(FeedOrigin::Live).is_some());
+        let context = egui::Context::default();
+        // Empty state: no DBC, no selection.
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            workspace.show_explorer(ui);
+            workspace.show_plot(ui);
+        });
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("FdTemp");
+        workspace.inject_virtual_frames(6);
+        for _ in 0..3 {
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(800.0, 500.0));
+                workspace.show_explorer(ui);
+                workspace.show_plot(ui);
+            });
+        }
+        assert_eq!(workspace.selected_count(), 2);
     }
 
     #[test]

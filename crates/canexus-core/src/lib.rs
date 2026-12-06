@@ -16,6 +16,8 @@ pub mod session;
 pub mod statistics;
 pub mod time;
 pub mod trace_history;
+pub mod transmit;
+pub mod trigger;
 pub mod uds;
 pub mod virtual_can;
 

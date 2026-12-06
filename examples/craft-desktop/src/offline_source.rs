@@ -45,7 +45,10 @@ use canexus_core::{
     trace_history::SequenceAnchor,
 };
 
-use crate::capture::{PageRequests, Snapshot, ROW_LIMIT};
+use crate::{
+    capture::{PageRequests, Snapshot, ROW_LIMIT},
+    signal_store::SignalFeed,
+};
 
 /// Frames the replay engine may emit per poll.
 pub const POLL_BATCH: usize = 512;
@@ -468,6 +471,7 @@ pub struct OfflinePlayer<S: FrameSource> {
     total_frames: u64,
     dirty: bool,
     error: Option<String>,
+    signals: Option<SignalFeed>,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -487,7 +491,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
             total_frames,
             dirty: true,
             error: None,
+            signals: None,
         })
+    }
+
+    /// Delivers every emitted frame to the signal decoder and clears its
+    /// samples whenever the position jumps.
+    pub fn set_signal_feed(&mut self, feed: Option<SignalFeed>) {
+        self.signals = feed;
     }
 
     /// Token that cancels reads and seeks of the underlying engine.
@@ -535,6 +546,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
             .first_ns
             .saturating_add(relative_ns.min(self.duration_ns));
         self.window.clear();
+        if let Some(feed) = &self.signals {
+            feed.reset();
+        }
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -555,6 +569,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
         };
         if !self.scratch.is_empty() {
             self.dirty = true;
+            if let Some(feed) = &self.signals {
+                let first = self.first_ns;
+                feed.submit_timeline(
+                    self.scratch
+                        .iter()
+                        .map(|frame| (frame.observed, frame.timeline_ns.saturating_sub(first))),
+                );
+            }
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
                     self.window.pop_front();
@@ -669,7 +691,17 @@ pub struct OfflineSession {
 
 impl OfflineSession {
     /// Starts the replay worker for an opened recording (initially paused).
+    #[cfg(test)]
     pub fn start(opened: OpenedRecording) -> Result<Self, String> {
+        Self::start_with_signals(opened, None)
+    }
+
+    /// Like [`start`](Self::start), also delivering replayed frames to the
+    /// signal decoder.
+    pub fn start_with_signals(
+        opened: OpenedRecording,
+        signals: Option<SignalFeed>,
+    ) -> Result<Self, String> {
         let OpenedRecording {
             source,
             frames,
@@ -677,6 +709,7 @@ impl OfflineSession {
             warnings,
         } = opened;
         let mut player = OfflinePlayer::new(source, frames, POLL_BATCH)?;
+        player.set_signal_feed(signals);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
@@ -1058,6 +1091,65 @@ mod tests {
     }
 
     #[test]
+    fn replay_signal_times_stay_recording_relative_across_a_seek() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        use canexus_core::can::CanId;
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let mut player = player(open(&set).unwrap());
+        // Frame i has ID 0x100 + i and first payload byte i; frame 100 is
+        // the first one after the seek and sits on channel 0.
+        let dbc = "BO_ 356 M: 3 X\n SG_ V : 0|8@1+ (1,0) [0|255] \"\" X\n";
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "t".into(), None, dbc, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        hub.set_active_origin(FeedOrigin::Replay);
+        let slots = library.snapshot();
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&slots));
+            let can_id = CanId::standard(356).unwrap();
+            let message = slots[0].entry.message(can_id).unwrap();
+            state
+                .select(SeriesMeta::new(
+                    id.get(),
+                    can_id,
+                    &message.message,
+                    &message.message.signals[0],
+                ))
+                .unwrap();
+        });
+        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player.seek(Duration::ZERO, 100 * STEP_NS);
+        drain(&mut player);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            let first = hub.with_state(|state| {
+                state
+                    .series()
+                    .first()
+                    .and_then(|series| series.samples().front().copied())
+            });
+            if let Some(first) = first {
+                break first;
+            }
+            assert!(Instant::now() < deadline, "no decoded sample");
+            thread::sleep(Duration::from_millis(5));
+        };
+        // 100 ms into the recording, not 0 s after the reset.
+        assert_eq!(first.t, 0.1);
+        assert_eq!(first.value, 100.0);
+    }
+
+    #[test]
     fn worker_session_plays_seeks_and_closes() {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 200, 4096);
@@ -1083,7 +1175,9 @@ mod tests {
         session.seek(100 * STEP_NS);
         session.pause();
         wait_until("seek clears", &|| session.snapshot().rows.is_empty());
-        assert_eq!(session.status().position_ns, 100 * STEP_NS);
+        wait_until("position", &|| {
+            session.status().position_ns == 100 * STEP_NS
+        });
         drop(session);
     }
 }

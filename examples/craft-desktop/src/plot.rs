@@ -1,0 +1,932 @@
+//! Signal plot: one shared time axis, zoom/pan, cursor readout and
+//! min/max decimation (REQ-PLOT-001, REQ-PLOT-002, REQ-SIG-009).
+//!
+//! The pure parts ([`decimate`], [`build_frame`], [`zoom`], [`pan`]) are
+//! headless and unit-tested. Per frame the plot copies at most
+//! `4 * width` points per signal out of the store (min/max/first/last per
+//! pixel column), so drawing cost is bounded by `width * signals` regardless
+//! of the retained history; the scan that finds those extrema is bounded by
+//! the ring capacity of each signal.
+
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
+
+use crate::signal_store::{
+    classify, Freshness, Sample, Series, SignalHub, SignalKey, StoreState, STALE_AFTER_S,
+};
+
+/// Shortest and longest visible time span in seconds.
+const MIN_SPAN_S: f64 = 1e-3;
+const MAX_SPAN_S: f64 = 1e6;
+const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
+const LEFT_MARGIN: f32 = 58.0;
+const BOTTOM_MARGIN: f32 = 20.0;
+const MIN_PLOT_HEIGHT: f32 = 120.0;
+
+/// One point of a decimated trace.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    /// Seconds.
+    pub t: f64,
+    /// Physical value.
+    pub v: f64,
+}
+
+/// Whether a sample can be drawn (decoded and finite).
+fn plottable(sample: &Sample) -> bool {
+    sample.valid && sample.value.is_finite()
+}
+
+/// Gap marker: a point with a `NaN` value breaks the line.
+#[must_use]
+pub fn is_gap(point: &Point) -> bool {
+    point.v.is_nan()
+}
+
+fn push_gap(out: &mut Vec<Point>, t: f64) {
+    if out.last().is_some_and(|last| !is_gap(last)) {
+        out.push(Point { t, v: f64::NAN });
+    }
+}
+
+/// Reduces the samples of `[t0, t1]` to at most `5 * columns` points.
+///
+/// If the window holds no more than `2 * columns` samples they are returned
+/// unchanged (plus one neighbour on each side so lines reach the edges).
+/// Otherwise every pixel column keeps its first, minimum, maximum and last
+/// plottable sample in time order, so spikes inside a column are never lost.
+/// Invalid and non-finite samples are gaps: they appear as a marker point
+/// with `NaN` value ([`is_gap`]) and never take part in the extrema.
+#[must_use]
+pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Point> {
+    if columns == 0
+        || t1.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater)
+        || samples.is_empty()
+    {
+        return Vec::new();
+    }
+    let first = samples.partition_point(|sample| sample.t < t0);
+    let last = samples.partition_point(|sample| sample.t <= t1);
+    let count = last.saturating_sub(first);
+    if count <= columns.saturating_mul(2) {
+        let start = first.saturating_sub(1);
+        let end = (last + 1).min(samples.len());
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        for sample in &samples[start..end] {
+            if plottable(sample) {
+                out.push(Point {
+                    t: sample.t,
+                    v: sample.value,
+                });
+            } else {
+                push_gap(&mut out, sample.t);
+            }
+        }
+        return out;
+    }
+    let scale = columns as f64 / (t1 - t0);
+    let mut out = Vec::with_capacity(columns.saturating_mul(5).min(count));
+    // Column, first/min/max/last, and whether a gap follows the last sample.
+    let mut bucket: Option<(usize, [Point; 4], bool)> = None;
+    for sample in &samples[first..last] {
+        if !plottable(sample) {
+            if let Some((_, _, gap)) = &mut bucket {
+                *gap = true;
+            }
+            continue;
+        }
+        let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
+        let point = Point {
+            t: sample.t,
+            v: sample.value,
+        };
+        match &mut bucket {
+            Some((current, extrema, gap)) if *current == column => {
+                if point.v < extrema[1].v {
+                    extrema[1] = point;
+                }
+                if point.v > extrema[2].v {
+                    extrema[2] = point;
+                }
+                extrema[3] = point;
+                *gap = false;
+            }
+            _ => {
+                if let Some((_, extrema, gap)) = bucket.take() {
+                    flush(&mut out, extrema, gap);
+                }
+                bucket = Some((column, [point; 4], false));
+            }
+        }
+    }
+    if let Some((_, extrema, gap)) = bucket {
+        flush(&mut out, extrema, gap);
+    }
+    out
+}
+
+fn flush(out: &mut Vec<Point>, mut extrema: [Point; 4], gap_after: bool) {
+    extrema.sort_by(|a, b| a.t.total_cmp(&b.t));
+    for point in extrema {
+        if out.last() != Some(&point) {
+            out.push(point);
+        }
+    }
+    if gap_after {
+        push_gap(out, extrema[3].t);
+    }
+}
+
+/// New follow-mode window after a wheel step; the right edge stays live.
+#[must_use]
+pub fn zoom_follow_window(window: f64, scroll_y: f32) -> f64 {
+    let view = zoom((0.0, window), 1.0, scroll_y);
+    view.1 - view.0
+}
+
+/// Zooms `view` around the time at `anchor` (0 = left edge, 1 = right edge).
+///
+/// Positive `scroll_y` (wheel up) zooms in. The anchored time stays put.
+#[must_use]
+pub fn zoom(view: (f64, f64), anchor: f64, scroll_y: f32) -> (f64, f64) {
+    let span = view.1 - view.0;
+    let new_span = (span * (-f64::from(scroll_y) * 0.0015).exp()).clamp(MIN_SPAN_S, MAX_SPAN_S);
+    let anchor = anchor.clamp(0.0, 1.0);
+    let at = view.0 + span * anchor;
+    let start = at - new_span * anchor;
+    (start, start + new_span)
+}
+
+/// Shifts `view` by a fraction of its span (positive moves later in time).
+#[must_use]
+pub fn pan(view: (f64, f64), fraction: f64) -> (f64, f64) {
+    let shift = (view.1 - view.0) * fraction;
+    (view.0 + shift, view.1 + shift)
+}
+
+/// How several signals share the plot area.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneMode {
+    /// One frame; every signal is scaled to its own min/max.
+    Overlay,
+    /// One lane per signal, each normalised to its own min/max.
+    Lanes,
+}
+
+/// User-controlled plot view state.
+#[derive(Debug)]
+pub struct PlotState {
+    /// Vertical arrangement.
+    pub lanes: LaneMode,
+    /// Keep the right edge at the newest data.
+    pub follow: bool,
+    /// Visible span while following, in seconds.
+    pub follow_window: f64,
+    /// Explicit view when not following; `None` fits all data.
+    pub view: Option<(f64, f64)>,
+    cursor_t: Option<f64>,
+}
+
+impl Default for PlotState {
+    fn default() -> Self {
+        Self {
+            lanes: LaneMode::Overlay,
+            follow: true,
+            follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            view: None,
+            cursor_t: None,
+        }
+    }
+}
+
+impl PlotState {
+    /// Restores follow mode with the default window.
+    pub fn reset_view(&mut self) {
+        self.follow = true;
+        self.follow_window = DEFAULT_FOLLOW_WINDOW_S;
+        self.view = None;
+    }
+
+    /// Fits all retained data and stops following.
+    pub fn fit(&mut self) {
+        self.follow = false;
+        self.view = None;
+    }
+
+    /// Visible time range for the given data extent.
+    #[must_use]
+    pub fn resolve_view(&self, data: Option<(f64, f64)>) -> (f64, f64) {
+        let (min, max) = data.unwrap_or((0.0, 1.0));
+        if self.follow {
+            let end = max.max(min + self.follow_window);
+            return (end - self.follow_window, end);
+        }
+        match self.view {
+            Some(view) => view,
+            None if max > min => (min, max),
+            None => (min - 0.5, min + 0.5),
+        }
+    }
+}
+
+/// A decimated signal ready to draw.
+#[derive(Debug)]
+pub struct Trace {
+    /// Palette slot.
+    pub color: usize,
+    /// Decimated valid points inside the view.
+    pub points: Vec<Point>,
+    /// Value range of the decimated points (equal to the true visible range).
+    pub y: Option<(f64, f64)>,
+}
+
+/// Legend line of one signal.
+#[derive(Debug)]
+pub struct LegendEntry {
+    /// Signal identity.
+    pub key: SignalKey,
+    /// Palette slot.
+    pub color: usize,
+    /// `Message.Signal [unit]`.
+    pub title: String,
+    /// Value (and label) at the cursor, or the latest value.
+    pub readout: String,
+    /// Samples currently retained.
+    pub samples: usize,
+    /// Invalid samples retained.
+    pub invalid: u64,
+    /// Samples evicted from the ring.
+    pub evicted: u64,
+    /// Latest value freshness.
+    pub freshness: Freshness,
+}
+
+/// Everything the painter needs for one frame.
+#[derive(Debug)]
+pub struct Frame {
+    /// One trace per selected signal, in selection order.
+    pub traces: Vec<Trace>,
+    /// One legend entry per selected signal.
+    pub legend: Vec<LegendEntry>,
+    /// Visible time range.
+    pub view: (f64, f64),
+}
+
+/// Formats a physical value compactly.
+#[must_use]
+pub fn format_value(value: f64) -> String {
+    if !value.is_finite() {
+        return "n/a".to_owned();
+    }
+    let magnitude = value.abs();
+    if magnitude == 0.0 {
+        "0".to_owned()
+    } else if !(1e-4..1e7).contains(&magnitude) {
+        format!("{value:.4e}")
+    } else {
+        let text = format!("{value:.4}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn readout(series: &Series, sample: Option<&Sample>) -> String {
+    let Some(sample) = sample else {
+        return "no data".to_owned();
+    };
+    if !sample.valid {
+        return "invalid".to_owned();
+    }
+    let mut text = format_value(sample.value);
+    if !series.meta.unit.is_empty() {
+        text.push(' ');
+        text.push_str(&series.meta.unit);
+    }
+    if let Some(label) = series.label_of(sample) {
+        text.push_str(&format!(" ({label})"));
+    }
+    text
+}
+
+/// Store data copied out under the lock, before decimation.
+#[derive(Debug)]
+pub struct Capture {
+    view: (f64, f64),
+    legend: Vec<LegendEntry>,
+    windows: Vec<(usize, Vec<Sample>)>,
+}
+
+/// Copies the visible window (plus one neighbour per side) of every series
+/// and builds the legend. Cheap: bounded by the ring capacity, no decimation.
+#[must_use]
+pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
+    let extent = state.series().iter().filter_map(Series::time_range).fold(
+        None,
+        |acc: Option<(f64, f64)>, (lo, hi)| {
+            Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
+        },
+    );
+    let extent = match (extent, state.newest_time()) {
+        (Some((lo, hi)), Some(newest)) => Some((lo, hi.max(newest))),
+        (None, Some(newest)) => Some((0.0, newest)),
+        (extent, None) => extent,
+    };
+    let view = plot.resolve_view(extent);
+    let mut windows = Vec::new();
+    let mut legend = Vec::new();
+    for series in state.series() {
+        let samples = series.samples();
+        let first = samples.partition_point(|sample| sample.t < view.0);
+        let last = samples.partition_point(|sample| sample.t <= view.1);
+        let range = first.saturating_sub(1)..(last + 1).min(samples.len());
+        windows.push((series.meta.color, samples.range(range).copied().collect()));
+        let shown = match cursor {
+            Some(t) => series.sample_at(t),
+            None => series.latest.as_ref(),
+        };
+        let unit = if series.meta.unit.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", series.meta.unit)
+        };
+        let shared = state
+            .series()
+            .iter()
+            .filter(|other| other.meta.key == series.meta.key)
+            .count()
+            > 1;
+        let bus = if shared {
+            format!(" @{}", series.bus.label())
+        } else {
+            String::new()
+        };
+        legend.push(LegendEntry {
+            key: series.meta.key.clone(),
+            color: series.meta.color,
+            title: format!(
+                "{}.{}{}{}",
+                series.meta.message_name, series.meta.key.signal, unit, bus
+            ),
+            readout: readout(series, shown),
+            samples: series.len(),
+            invalid: series.invalid,
+            evicted: series.evicted,
+            freshness: classify(state.effective_age(series), STALE_AFTER_S),
+        });
+    }
+    Capture {
+        view,
+        legend,
+        windows,
+    }
+}
+
+impl Capture {
+    /// Decimates the copied windows to `columns` pixel columns.
+    #[must_use]
+    pub fn into_frame(self, columns: usize) -> Frame {
+        let view = self.view;
+        let traces = self
+            .windows
+            .into_iter()
+            .map(|(color, samples)| {
+                let points = decimate(&samples, view.0, view.1, columns);
+                let y = points.iter().filter(|point| !is_gap(point)).fold(
+                    None,
+                    |acc: Option<(f64, f64)>, point| {
+                        Some(acc.map_or((point.v, point.v), |(lo, hi)| {
+                            (lo.min(point.v), hi.max(point.v))
+                        }))
+                    },
+                );
+                Trace { color, points, y }
+            })
+            .collect();
+        Frame {
+            traces,
+            legend: self.legend,
+            view,
+        }
+    }
+}
+
+#[cfg(test)]
+/// Builds the decimated traces and legend from the store.
+///
+/// `columns` is the plot width in pixels; `cursor` the hovered time, if any.
+#[must_use]
+pub fn build_frame(
+    state: &StoreState,
+    plot: &PlotState,
+    columns: usize,
+    cursor: Option<f64>,
+) -> Frame {
+    capture(state, plot, cursor).into_frame(columns)
+}
+
+/// Palette color for a slot (Okabe-Ito base, lighter variants beyond 8).
+#[must_use]
+pub fn palette(slot: usize) -> Color32 {
+    const BASE: [(u8, u8, u8); 8] = [
+        (0, 114, 178),
+        (230, 159, 0),
+        (0, 158, 115),
+        (204, 121, 167),
+        (86, 180, 233),
+        (213, 94, 0),
+        (240, 228, 66),
+        (160, 160, 160),
+    ];
+    let (r, g, b) = BASE[slot % 8];
+    if slot % 16 < 8 {
+        Color32::from_rgb(r, g, b)
+    } else {
+        let lift = |c: u8| c + ((255 - u16::from(c)) * 2 / 5) as u8;
+        Color32::from_rgb(lift(r), lift(g), lift(b))
+    }
+}
+
+/// Rounds `raw` up to 1, 2 or 5 times a power of ten.
+#[must_use]
+pub fn nice_step(raw: f64) -> f64 {
+    if !(raw.is_finite() && raw > 0.0) {
+        return 1.0;
+    }
+    let exponent = raw.log10().floor();
+    let base = 10f64.powf(exponent);
+    let fraction = raw / base;
+    let nice = if fraction <= 1.0 {
+        1.0
+    } else if fraction <= 2.0 {
+        2.0
+    } else if fraction <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * base
+}
+
+impl PlotState {
+    /// Draws the plot and returns signals the user removed via the legend.
+    pub fn show(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
+        let mut removed = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.follow, "Follow live").on_hover_text(
+                "Keep the right edge at the newest data. Dragging the plot stops following.",
+            );
+            ui.selectable_value(&mut self.lanes, LaneMode::Overlay, "Overlay")
+                .on_hover_text("One frame; each signal auto-scaled to its own range");
+            ui.selectable_value(&mut self.lanes, LaneMode::Lanes, "Lanes")
+                .on_hover_text("One normalised lane per signal");
+            if ui.button("Fit all").clicked() {
+                self.fit();
+            }
+            if ui.button("Reset view").clicked() {
+                self.reset_view();
+            }
+            ui.weak("Wheel: zoom   Drag: pan   Double-click: reset");
+        });
+        let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
+        let cursor = self.cursor_t;
+        let captured = hub.with_state(|state| capture(state, self, cursor));
+        let frame = captured.into_frame(width as usize);
+        if frame.legend.is_empty() {
+            ui.add_space(8.0);
+            ui.label("No signals selected. Tick signals in the Signals panel to plot them.");
+            return removed;
+        }
+        for entry in &frame.legend {
+            ui.horizontal(|ui| {
+                let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(swatch, 2.0, palette(entry.color));
+                ui.label(&entry.title);
+                ui.monospace(&entry.readout)
+                    .on_hover_text(format!("{} samples retained", entry.samples));
+                if entry.freshness == Freshness::Stale {
+                    ui.weak("stale");
+                }
+                if entry.invalid > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} invalid", entry.invalid),
+                    );
+                }
+                if entry.evicted > 0 {
+                    ui.weak(format!("{} older samples dropped", entry.evicted));
+                }
+                if ui
+                    .small_button("x")
+                    .on_hover_text("Remove from plot")
+                    .clicked()
+                {
+                    removed.push(entry.key.clone());
+                }
+            });
+        }
+        let size = egui::vec2(
+            ui.available_width().max(1.0),
+            ui.available_height().max(MIN_PLOT_HEIGHT),
+        );
+        let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let plot = Rect::from_min_max(
+            Pos2::new(outer.left() + LEFT_MARGIN, outer.top() + 2.0),
+            Pos2::new(outer.right() - 4.0, outer.bottom() - BOTTOM_MARGIN),
+        );
+        self.interact(ui, &response, plot, frame.view);
+        paint(ui, plot, outer, &frame, self.lanes, self.cursor_t);
+        removed
+    }
+
+    fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, plot: Rect, view: (f64, f64)) {
+        let span = view.1 - view.0;
+        if response.double_clicked() {
+            self.reset_view();
+            return;
+        }
+        let hover = response.hover_pos().filter(|pos| plot.contains(*pos));
+        self.cursor_t = hover
+            .map(|pos| view.0 + span * f64::from((pos.x - plot.left()) / plot.width().max(1.0)));
+        if let Some(pos) = hover {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let anchor = f64::from((pos.x - plot.left()) / plot.width().max(1.0));
+                if self.follow {
+                    // The right edge stays live; only the window changes.
+                    self.follow_window = zoom_follow_window(self.follow_window, scroll);
+                } else {
+                    self.view = Some(zoom(view, anchor, scroll));
+                }
+            }
+        }
+        if response.dragged() {
+            let dx = response.drag_delta().x;
+            if dx != 0.0 {
+                self.follow = false;
+                let fraction = -f64::from(dx / plot.width().max(1.0));
+                self.view = Some(pan(self.view.unwrap_or(view), fraction));
+            }
+        }
+    }
+}
+
+fn paint(
+    ui: &egui::Ui,
+    plot: Rect,
+    outer: Rect,
+    frame: &Frame,
+    lanes: LaneMode,
+    cursor: Option<f64>,
+) {
+    let painter = ui.painter_at(outer);
+    let visuals = ui.visuals();
+    let grid = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+    let text_color = visuals.weak_text_color();
+    let font = FontId::monospace(10.0);
+    painter.rect_filled(plot, 2.0, visuals.extreme_bg_color);
+
+    let (t0, t1) = frame.view;
+    let span = t1 - t0;
+    let x_of = |t: f64| plot.left() + (((t - t0) / span) as f32) * plot.width();
+    // Time axis: nice ticks, about one per 90 px.
+    let step = nice_step(span / (f64::from(plot.width()) / 90.0).max(1.0));
+    let decimals = (-step.log10().floor()).max(0.0) as usize;
+    let mut tick = (t0 / step).ceil() * step;
+    let mut guard = 0;
+    while tick <= t1 && guard < 200 {
+        let x = x_of(tick);
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            grid,
+        );
+        painter.text(
+            Pos2::new(x, plot.bottom() + 3.0),
+            Align2::CENTER_TOP,
+            format!("{tick:.decimals$}s"),
+            font.clone(),
+            text_color,
+        );
+        tick += step;
+        guard += 1;
+    }
+    painter.rect_stroke(plot, 2.0, grid, egui::StrokeKind::Inside);
+
+    let count = frame.traces.len().max(1);
+    let gap = 3.0;
+    let lane_height = (plot.height() - gap * (count as f32 - 1.0)) / count as f32;
+    for (index, trace) in frame.traces.iter().enumerate() {
+        let area = match lanes {
+            LaneMode::Overlay => plot,
+            LaneMode::Lanes => {
+                let top = plot.top() + index as f32 * (lane_height + gap);
+                let lane = Rect::from_min_size(
+                    Pos2::new(plot.left(), top),
+                    egui::vec2(plot.width(), lane_height),
+                );
+                if index > 0 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(lane.left(), top - gap / 2.0),
+                            Pos2::new(lane.right(), top - gap / 2.0),
+                        ],
+                        grid,
+                    );
+                }
+                lane
+            }
+        };
+        let Some((mut lo, mut hi)) = trace.y else {
+            continue;
+        };
+        if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
+            let pad = (lo.abs() * 0.05).max(0.5);
+            lo -= pad;
+            hi += pad;
+        }
+        let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
+        let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
+        let color = palette(trace.color);
+        if lanes == LaneMode::Lanes {
+            painter.text(
+                Pos2::new(outer.left() + 2.0, inner.top()),
+                Align2::LEFT_TOP,
+                format_value(hi),
+                font.clone(),
+                color,
+            );
+            painter.text(
+                Pos2::new(outer.left() + 2.0, inner.bottom()),
+                Align2::LEFT_BOTTOM,
+                format_value(lo),
+                font.clone(),
+                color,
+            );
+        }
+        let clipped = painter.with_clip_rect(area.intersect(plot));
+        // Gap markers split the polyline into segments.
+        for segment in trace.points.split(is_gap) {
+            let points: Vec<Pos2> = segment
+                .iter()
+                .map(|point| Pos2::new(x_of(point.t), y_of(point.v)))
+                .collect();
+            match points.len() {
+                0 => {}
+                1 => {
+                    clipped.circle_filled(points[0], 2.5, color);
+                }
+                _ => {
+                    clipped.add(Shape::line(points, Stroke::new(1.5, color)));
+                }
+            }
+        }
+    }
+    if lanes == LaneMode::Overlay {
+        painter.text(
+            Pos2::new(outer.left() + 2.0, plot.top()),
+            Align2::LEFT_TOP,
+            "each signal\nauto-scaled",
+            font.clone(),
+            text_color,
+        );
+    }
+    if let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) {
+        let x = x_of(t);
+        let stroke = Stroke::new(1.0, visuals.text_color());
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            stroke,
+        );
+        painter.text(
+            Pos2::new(x + 4.0, plot.top() + 2.0),
+            Align2::LEFT_TOP,
+            format!("t = {t:.3} s"),
+            font,
+            visuals.text_color(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal_store::{StoredRaw, NO_LABEL};
+
+    fn sample(t: f64, value: f64) -> Sample {
+        Sample {
+            t,
+            value,
+            raw: StoredRaw::Unsigned(0),
+            label: NO_LABEL,
+            valid: true,
+        }
+    }
+
+    fn ring(values: impl Iterator<Item = (f64, f64)>) -> Vec<Sample> {
+        values.map(|(t, v)| sample(t, v)).collect()
+    }
+
+    #[test]
+    fn small_windows_are_returned_unchanged_with_edge_neighbours() {
+        let samples = ring((0..10).map(|i| (f64::from(i), f64::from(i) * 2.0)));
+        let points = decimate(&samples, 3.0, 6.0, 100);
+        // Samples 2..=7 (one neighbour each side), no reduction.
+        assert_eq!(points.len(), 6);
+        assert_eq!(points[0].t, 2.0);
+        assert_eq!(points[5].t, 7.0);
+    }
+
+    #[test]
+    fn decimation_preserves_column_minimum_and_maximum_and_is_bounded() {
+        // 100k samples, a single spike and a single dip in the middle of
+        // otherwise smooth data, drawn into 100 columns.
+        let n = 100_000;
+        let mut values: Vec<(f64, f64)> = (0..n)
+            .map(|i| (f64::from(i) * 1e-3, (f64::from(i) * 0.01).sin()))
+            .collect();
+        values[40_321].1 = 50.0;
+        values[77_777].1 = -50.0;
+        let samples = ring(values.iter().copied());
+        let columns = 100;
+        let points = decimate(&samples, 0.0, 100.0, columns);
+        assert!(points.len() <= columns * 5, "{}", points.len());
+        assert!(points.windows(2).all(|w| w[0].t <= w[1].t));
+        let max = points.iter().map(|p| p.v).fold(f64::MIN, f64::max);
+        let min = points.iter().map(|p| p.v).fold(f64::MAX, f64::min);
+        assert_eq!(max, 50.0);
+        assert_eq!(min, -50.0);
+        // Every column's true extrema are present.
+        for column in 0..columns {
+            let lo_t = column as f64;
+            let in_column = |p: &&(f64, f64)| p.0 >= lo_t && p.0 < lo_t + 1.0;
+            let true_max = values
+                .iter()
+                .filter(in_column)
+                .map(|p| p.1)
+                .fold(f64::MIN, f64::max);
+            let true_min = values
+                .iter()
+                .filter(in_column)
+                .map(|p| p.1)
+                .fold(f64::MAX, f64::min);
+            let got: Vec<f64> = points
+                .iter()
+                .filter(|p| p.t >= lo_t && p.t < lo_t + 1.0)
+                .map(|p| p.v)
+                .collect();
+            assert!(got.contains(&true_max), "column {column} lost its maximum");
+            assert!(got.contains(&true_min), "column {column} lost its minimum");
+        }
+    }
+
+    #[test]
+    fn invalid_samples_are_gaps_and_empty_inputs_are_safe() {
+        let mut samples = ring((0..4).map(|i| (f64::from(i), 1.0)));
+        samples[1].valid = false;
+        samples[1].value = f64::NAN;
+        let points = decimate(&samples, 0.0, 3.0, 10);
+        let values: Vec<bool> = points.iter().map(is_gap).collect();
+        assert_eq!(values, [false, true, false, false]);
+        assert!(decimate(&samples, 0.0, 3.0, 0).is_empty());
+        assert!(decimate(&samples, 3.0, 3.0, 10).is_empty());
+        assert!(decimate(&[], 0.0, 1.0, 10).is_empty());
+    }
+
+    #[test]
+    fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
+        // Raw path.
+        let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
+        samples[2].value = f64::INFINITY;
+        samples[4].value = f64::NAN;
+        let points = decimate(&samples, 0.0, 5.0, 50);
+        assert_eq!(points.iter().filter(|p| is_gap(p)).count(), 2);
+        assert!(points.iter().all(|p| is_gap(p) || p.v.is_finite()));
+        // Decimated path: many samples, infinities scattered.
+        let mut many = ring((0..10_000).map(|i| (f64::from(i) * 1e-3, f64::from(i % 7))));
+        for index in (0..10_000).step_by(97) {
+            many[index].value = if index % 2 == 0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            };
+        }
+        let points = decimate(&many, 0.0, 10.0, 20);
+        assert!(points.len() <= 20 * 5);
+        assert!(points.iter().any(is_gap));
+        assert!(points
+            .iter()
+            .filter(|p| !is_gap(p))
+            .all(|p| p.v.is_finite() && (0.0..=6.0).contains(&p.v)));
+        // The y range only covers finite points.
+        let trace = Capture {
+            view: (0.0, 10.0),
+            legend: Vec::new(),
+            windows: vec![(0, many)],
+        }
+        .into_frame(20)
+        .traces
+        .remove(0);
+        assert_eq!(trace.y, Some((0.0, 6.0)));
+    }
+
+    #[test]
+    fn follow_mode_zoom_changes_the_window() {
+        let window = DEFAULT_FOLLOW_WINDOW_S;
+        assert!(zoom_follow_window(window, 200.0) < window);
+        assert!(zoom_follow_window(window, -200.0) > window);
+        assert_eq!(zoom_follow_window(window, 0.0), window);
+        assert!((zoom_follow_window(1e9, -1e3) - MAX_SPAN_S).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchored_time_and_clamps_the_span() {
+        let view = (10.0, 20.0);
+        let zoomed = zoom(view, 0.25, 200.0);
+        let before = view.0 + 10.0 * 0.25;
+        let after = zoomed.0 + (zoomed.1 - zoomed.0) * 0.25;
+        assert!((before - after).abs() < 1e-9);
+        assert!(zoomed.1 - zoomed.0 < 10.0);
+        let tiny = zoom((0.0, 0.002), 0.5, 1e6);
+        assert!((tiny.1 - tiny.0 - MIN_SPAN_S).abs() < 1e-12);
+        let huge = zoom((0.0, 1e5), 0.5, -1e6);
+        assert!((huge.1 - huge.0 - MAX_SPAN_S).abs() < 1e-6);
+        assert_eq!(pan((0.0, 10.0), 0.5), (5.0, 15.0));
+    }
+
+    #[test]
+    fn follow_view_tracks_newest_data_and_fit_covers_all() {
+        let mut plot = PlotState::default();
+        // Not yet a full window: starts at the first sample.
+        assert_eq!(plot.resolve_view(Some((0.0, 5.0))), (0.0, 30.0));
+        assert_eq!(plot.resolve_view(Some((0.0, 100.0))), (70.0, 100.0));
+        plot.fit();
+        assert_eq!(plot.resolve_view(Some((2.0, 8.0))), (2.0, 8.0));
+        plot.view = Some((3.0, 4.0));
+        assert_eq!(plot.resolve_view(Some((2.0, 8.0))), (3.0, 4.0));
+        plot.reset_view();
+        assert!(plot.follow && plot.view.is_none());
+    }
+
+    #[test]
+    fn frame_for_demo_signals_has_bounded_traces_legend_and_cursor_readout() {
+        use crate::dbc_library::{import_text, ChannelScope, DbcLibrary, DEMO_DBC};
+        use crate::signal_store::{test_support::virtual_frames, Decoder, SeriesMeta, StoreState};
+        use canexus_core::can::CanId;
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let snapshot = library.snapshot();
+        let mut state = StoreState::new(4096);
+        state.set_dbc(snapshot.clone());
+        let message_id = CanId::standard(0x123).unwrap();
+        let message = snapshot[0].entry.message(message_id).unwrap();
+        for index in 0..2 {
+            state
+                .select(SeriesMeta::new(
+                    id.get(),
+                    message_id,
+                    &message.message,
+                    &message.message.signals[index],
+                ))
+                .unwrap();
+        }
+        Decoder::default().process(&mut state, &virtual_frames(500));
+        let mut plot = PlotState::default();
+        plot.fit();
+        let frame = build_frame(&state, &plot, 50, Some(1.0));
+        assert_eq!(frame.traces.len(), 2);
+        assert_eq!(frame.legend.len(), 2);
+        for trace in &frame.traces {
+            assert!(trace.points.len() <= 50 * 4);
+            assert_eq!(trace.y, Some((trace.points[0].v, trace.points[0].v)));
+        }
+        assert_eq!(frame.legend[0].readout, "9 %");
+        assert_eq!(frame.legend[1].readout, "52 (Sport)");
+        assert!(frame.legend[0].title.starts_with("EngineStatus.Throttle"));
+        // Without a cursor the latest value is shown; fresh data is not stale.
+        let frame = build_frame(&state, &plot, 50, None);
+        assert_eq!(frame.legend[0].readout, "9 %");
+        assert_eq!(frame.legend[0].freshness, Freshness::Fresh);
+        assert_eq!(frame.view.0, 0.0);
+    }
+
+    #[test]
+    fn nice_steps_and_value_formatting() {
+        assert_eq!(nice_step(0.7), 1.0);
+        assert_eq!(nice_step(1.5), 2.0);
+        assert_eq!(nice_step(33.0), 50.0);
+        assert_eq!(nice_step(-1.0), 1.0);
+        assert_eq!(format_value(9.0), "9");
+        assert_eq!(format_value(4240.5), "4240.5");
+        assert_eq!(format_value(f64::NAN), "n/a");
+        assert!(format_value(1.0e9).contains('e'));
+    }
+
+    #[test]
+    fn palette_slots_are_distinct_within_the_selection_limit() {
+        let colors: std::collections::HashSet<_> = (0..16).map(palette).collect();
+        assert_eq!(colors.len(), 16);
+    }
+}
