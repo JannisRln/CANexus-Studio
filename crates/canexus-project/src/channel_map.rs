@@ -506,12 +506,14 @@ impl LocalChannelMap {
                 "more than {MAX_CHANNELS} channels"
             )));
         }
+        let previous_label = entry.label.clone();
         if let Some(label) = label.filter(|l| l.len() <= 256 && !l.chars().any(char::is_control)) {
             entry.label = Some(label.to_owned());
         }
         let previous = entry.channels.insert(channel.to_owned(), selector);
         if self.render().len() as u64 > MAX_MAP_FILE_BYTES {
             let entry = self.projects.entry(project.clone()).or_default();
+            entry.label = previous_label;
             match previous {
                 Some(old) => entry.channels.insert(channel.to_owned(), old),
                 None => entry.channels.remove(channel),

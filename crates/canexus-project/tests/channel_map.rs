@@ -222,20 +222,31 @@ fn whole_device_selector_overlaps_channel_selector() {
     assert!(matches!(state(&rows, "CAN2"), ChannelState::Mapped(_)));
 }
 
-#[test]
-fn hostile_key_and_names_round_trip() {
+fn hostile_round_trip(dir_name: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("we\"ird.dir [x]");
+    let dir = tmp.path().join(dir_name);
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("canexus.toml");
     fs::write(&file, ECU).unwrap();
     let key = ProjectKey::from_project_file(&file).unwrap();
     let mut map = LocalChannelMap::new();
-    map.set_mapping(&key, Some("a\\b\"c"), "CAN1", sel("virtual", "v\"0"))
+    map.set_mapping(&key, Some("a\\b\"c"), "CAN\"1\\", sel("virtual", "v\"0"))
         .unwrap();
     let store = tmp.path().join("m.toml");
     map.save(&store).unwrap();
     assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
+}
+
+#[test]
+fn hostile_key_and_names_round_trip() {
+    // Legal on every platform, but needs care in TOML keys.
+    hostile_round_trip("we.ird dir [x] #1 'q'");
+}
+
+#[cfg(unix)]
+#[test]
+fn hostile_key_with_quote_and_backslash_round_trips() {
+    hostile_round_trip("we\"ird\\dir.[x]");
 }
 
 #[test]
@@ -244,14 +255,17 @@ fn set_mapping_fails_early_when_store_would_be_too_large() {
     let mut map = LocalChannelMap::new();
     let long = "d".repeat(128);
     let mut failed = false;
+    let mut last = None;
     for i in 0..1024 {
         let key =
             ProjectKey::from_project_file(&tmp.path().join(format!("p{i}-{}", "x".repeat(900))))
                 .unwrap();
         for c in 0..32 {
-            let r = map.set_mapping(&key, None, &format!("C{c}"), sel("virtual", &long));
+            let name = format!("C{c}");
+            let r = map.set_mapping(&key, Some("orig"), &name, sel("virtual", &long));
             if r == Err(MapError::TooLarge) {
                 failed = true;
+                last = Some((key.clone(), name));
                 break;
             }
             r.unwrap();
@@ -261,6 +275,12 @@ fn set_mapping_fails_early_when_store_would_be_too_large() {
         }
     }
     assert!(failed);
+    // A failed call must also roll back a changed label.
+    let before = map.clone();
+    let (key, name) = last.unwrap();
+    let r = map.set_mapping(&key, Some("changed"), &name, sel("virtual", &long));
+    assert_eq!(r, Err(MapError::TooLarge));
+    assert_eq!(map, before);
     let store = tmp.path().join("m.toml");
     map.save(&store).unwrap();
     assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
@@ -271,16 +291,19 @@ fn concurrent_saves_leave_a_valid_store_and_no_temp_files() {
     let tmp = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(tmp.path().join("cfg").join("m.toml"));
     let key = ProjectKey::from_project_file(&project_in(tmp.path(), "p")).unwrap();
+    let saved = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handles: Vec<_> = (0..4)
         .map(|n| {
-            let (store, key) = (store.clone(), key.clone());
+            let (store, key, saved) = (store.clone(), key.clone(), saved.clone());
             std::thread::spawn(move || {
                 for i in 0..25 {
                     let mut map = LocalChannelMap::new();
                     map.set_mapping(&key, None, "CAN1", sel("virtual", &format!("v{n}-{i}")))
                         .unwrap();
                     // Cleanly succeeds or fails; never corrupts.
-                    let _ = map.save(&store);
+                    if map.save(&store).is_ok() {
+                        saved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             })
         })
@@ -288,6 +311,7 @@ fn concurrent_saves_leave_a_valid_store_and_no_temp_files() {
     for h in handles {
         h.join().unwrap();
     }
+    assert!(saved.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(LocalChannelMap::load(&store).is_ok());
     let names: Vec<_> = fs::read_dir(store.parent().unwrap()).unwrap().collect();
     assert_eq!(names.len(), 1);
