@@ -154,25 +154,34 @@ enum Op {
     },
 }
 
-type JobResult = Result<LocalChannelMap, MapError>;
+/// Worker outcome: the project key (built off the UI thread) and the map.
+type JobResult = Result<(ProjectKey, LocalChannelMap), MapError>;
 
-/// Runs `op` against the store at `path` and returns the resulting map.
-/// Set/remove re-read the file first, so a concurrent edit by another
-/// instance is not lost wholesale (last writer wins per operation).
-fn run_op(path: &Path, key: &ProjectKey, label: &str, op: &Op) -> JobResult {
+/// One queued store operation for the project file `project_file`.
+struct Request {
+    project_file: PathBuf,
+    label: String,
+    op: Op,
+}
+
+/// Builds the project key (touches the filesystem) and runs `op` against the
+/// store at `path`. Set/remove re-read the file first, so a concurrent edit by
+/// another instance is not lost wholesale (last writer wins per operation).
+fn run_op(path: &Path, request: &Request) -> JobResult {
+    let key = ProjectKey::from_project_file(&request.project_file)?;
     let mut map = LocalChannelMap::load(path)?;
-    match op {
+    match &request.op {
         Op::Load => {}
         Op::Set { channel, selector } => {
-            map.set_mapping(key, Some(label), channel, selector.clone())?;
+            map.set_mapping(&key, Some(&request.label), channel, selector.clone())?;
             map.save(path)?;
         }
         Op::Remove { channel } => {
-            map.remove_mapping(key, channel);
+            map.remove_mapping(&key, channel);
             map.save(path)?;
         }
     }
-    Ok(map)
+    Ok((key, map))
 }
 
 /// Editable text of one channel row.
@@ -210,15 +219,21 @@ impl Draft {
 }
 
 /// State of the mapping editor for the currently open project.
+///
+/// At most one worker thread runs at a time. A newer request replaces a queued
+/// one; a result whose generation is outdated (another project was opened in
+/// the meantime) is discarded.
 #[derive(Default)]
 pub(crate) struct ChannelMapUi {
     store_path: Option<PathBuf>,
-    key: Option<ProjectKey>,
+    project_file: Option<PathBuf>,
     label: String,
+    generation: u64,
+    worker: Option<(u64, mpsc::Receiver<JobResult>)>,
+    queued: Option<Request>,
     map: Option<LocalChannelMap>,
     rows: Vec<DisplayRow>,
     drafts: BTreeMap<String, Draft>,
-    receiver: Option<mpsc::Receiver<JobResult>>,
     message: Option<String>,
     error: Option<String>,
 }
@@ -233,9 +248,9 @@ impl ChannelMapUi {
         }
     }
 
-    /// True while a store operation runs (repaint hint).
+    /// True while a store operation runs or is queued (repaint hint).
     pub(crate) fn is_busy(&self) -> bool {
-        self.receiver.is_some()
+        self.worker.is_some() || self.queued.is_some()
     }
 
     /// Current display rows.
@@ -250,70 +265,86 @@ impl ChannelMapUi {
         self.error.as_deref()
     }
 
-    /// Resets the editor for a newly opened project and loads the store in
-    /// the background.
+    /// Mutable draft of one channel (the same data the text fields edit).
+    #[cfg(test)]
+    pub(crate) fn draft_mut(&mut self, channel: &str) -> Option<&mut Draft> {
+        self.drafts.get_mut(channel)
+    }
+
+    /// Resets the editor for a newly opened project and queues the store load.
+    /// Nothing here touches the filesystem; the key is built on the worker.
     pub(crate) fn start_load(&mut self, project: &LoadedProject) {
+        self.generation += 1;
         self.map = None;
         self.rows.clear();
         self.drafts.clear();
         self.message = None;
         self.error = None;
-        self.receiver = None;
         self.label = project.definition.name.clone();
-        match ProjectKey::from_project(project) {
-            Ok(key) => {
-                self.key = Some(key);
-                self.spawn(Op::Load);
-            }
-            Err(error) => {
-                self.key = None;
-                self.error = Some(format!("Cannot identify the project: {error}"));
-            }
-        }
+        let file = project.instance.project_file().to_path_buf();
+        self.project_file = Some(file.clone());
+        self.queued = Some(Request {
+            project_file: file,
+            label: self.label.clone(),
+            op: Op::Load,
+        });
+        self.pump();
     }
 
-    fn spawn(&mut self, op: Op) {
-        let (Some(path), Some(key)) = (self.store_path.clone(), self.key.clone()) else {
+    /// Starts the queued request if no worker is running.
+    fn pump(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let Some(request) = self.queued.take() else {
+            return;
+        };
+        let Some(path) = self.store_path.clone() else {
             self.error = Some("No per-user state directory is available".to_owned());
             return;
         };
-        let label = self.label.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let failed = sender.clone();
         let spawned = thread::Builder::new()
             .name("channel-map".into())
             .spawn(move || {
-                let _ = sender.send(run_op(&path, &key, &label, &op));
+                let _ = sender.send(run_op(&path, &request));
             });
-        match spawned {
-            Ok(_) => self.receiver = Some(receiver),
-            Err(error) => {
-                let _ = failed.send(Err(MapError::Io {
-                    kind: error.kind(),
-                    message: format!("cannot start worker: {error}"),
-                }));
-                self.receiver = Some(receiver);
-            }
+        if let Err(error) = spawned {
+            let _ = failed.send(Err(MapError::Io {
+                kind: error.kind(),
+                message: format!("cannot start worker: {error}"),
+            }));
         }
+        self.worker = Some((self.generation, receiver));
     }
 
     /// Polls the worker and re-resolves against `project`.
     pub(crate) fn poll(&mut self, project: Option<&LoadedProject>) {
-        let Some(receiver) = &self.receiver else {
-            return;
-        };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(MapError::Io {
-                kind: std::io::ErrorKind::Other,
-                message: "mapping worker stopped unexpectedly".to_owned(),
-            }),
-        };
-        self.receiver = None;
+        if let Some((generation, receiver)) = &self.worker {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(MapError::Io {
+                    kind: std::io::ErrorKind::Other,
+                    message: "mapping worker stopped unexpectedly".to_owned(),
+                })),
+            };
+            if let Some(result) = result {
+                let current = *generation == self.generation;
+                self.worker = None;
+                if current {
+                    self.apply(result, project);
+                }
+            }
+        }
+        self.pump();
+    }
+
+    fn apply(&mut self, result: JobResult, project: Option<&LoadedProject>) {
         let path = self.store_path.clone().unwrap_or_default();
         match result {
-            Ok(map) => {
+            Ok((_key, map)) => {
                 self.map = Some(map);
                 self.error = None;
                 self.reresolve(project);
@@ -322,18 +353,29 @@ impl ChannelMapUi {
         }
     }
 
+    /// Rebuilds rows. A row whose mapping did not change keeps its draft, so
+    /// unsaved edits of other channels survive a save.
     fn reresolve(&mut self, project: Option<&LoadedProject>) {
         let (Some(map), Some(project)) = (&self.map, project) else {
             return;
         };
         match map.resolve(project) {
             Ok(rows) => {
-                self.rows = display_rows(&rows);
-                self.drafts = self
+                let previous: BTreeMap<String, Option<DeviceSelector>> = self
                     .rows
                     .iter()
-                    .map(|r| (r.name.clone(), Draft::from_selector(r.selector.as_ref())))
+                    .map(|r| (r.name.clone(), r.selector.clone()))
                     .collect();
+                let mut old_drafts = std::mem::take(&mut self.drafts);
+                self.rows = display_rows(&rows);
+                for row in &self.rows {
+                    let unchanged = previous.get(&row.name) == Some(&row.selector);
+                    let draft = match old_drafts.remove(&row.name) {
+                        Some(draft) if unchanged => draft,
+                        _ => Draft::from_selector(row.selector.as_ref()),
+                    };
+                    self.drafts.insert(row.name.clone(), draft);
+                }
             }
             Err(error) => {
                 self.rows.clear();
@@ -342,7 +384,20 @@ impl ChannelMapUi {
         }
     }
 
+    fn submit(&mut self, op: Op) {
+        let Some(project_file) = self.project_file.clone() else {
+            return;
+        };
+        self.queued = Some(Request {
+            project_file,
+            label: self.label.clone(),
+            op,
+        });
+        self.pump();
+    }
+
     /// Validates the draft of `channel` and saves it in the background.
+    /// Ignored while another operation is in flight.
     pub(crate) fn save_mapping(&mut self, channel: &str) {
         if self.is_busy() {
             return;
@@ -354,7 +409,7 @@ impl ChannelMapUi {
             Ok(selector) => {
                 self.message = Some(format!("Saving mapping of {channel}"));
                 self.error = None;
-                self.spawn(Op::Set {
+                self.submit(Op::Set {
                     channel: channel.to_owned(),
                     selector,
                 });
@@ -363,14 +418,15 @@ impl ChannelMapUi {
         }
     }
 
-    /// Removes the mapping of `channel` in the background.
+    /// Removes the mapping of `channel` in the background. Ignored while
+    /// another operation is in flight.
     pub(crate) fn remove_mapping(&mut self, channel: &str) {
         if self.is_busy() {
             return;
         }
         self.message = Some(format!("Removing mapping of {channel}"));
         self.error = None;
-        self.spawn(Op::Remove {
+        self.submit(Op::Remove {
             channel: channel.to_owned(),
         });
     }
@@ -423,14 +479,20 @@ impl ChannelMapUi {
                         egui::TextEdit::singleline(&mut draft.device)
                             .desired_width(110.0)
                             .hint_text("device id"),
-                    );
+                    )
+                    .on_hover_text(format!("Device id for logical channel {}", row.name));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.channel)
                             .desired_width(80.0)
                             .hint_text("channel"),
-                    );
+                    )
+                    .on_hover_text(format!(
+                        "Optional channel on the device for logical channel {}",
+                        row.name
+                    ));
                     if ui
                         .add_enabled(editable, egui::Button::new("Save mapping"))
+                        .on_hover_text(format!("Save the mapping of {}", row.name))
                         .clicked()
                     {
                         save = Some(row.name.clone());
@@ -441,6 +503,7 @@ impl ChannelMapUi {
                         editable && row.selector.is_some(),
                         egui::Button::new("Remove mapping"),
                     )
+                    .on_hover_text(format!("Remove the mapping of {}", row.name))
                     .clicked()
                 {
                     remove = Some(row.name.clone());
@@ -467,7 +530,9 @@ fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
                 let current = backend.clone();
                 ui.selectable_value(backend, current.clone(), current);
             }
-        });
+        })
+        .response
+        .on_hover_text(format!("Backend for logical channel {channel}"));
 }
 
 #[cfg(test)]
@@ -498,19 +563,18 @@ mod tests {
     }
 
     fn fill(ui: &mut ChannelMapUi, channel: &str, backend: &str, device: &str) {
-        let draft = ui.drafts.get_mut(channel).unwrap();
+        let draft = ui.draft_mut(channel).unwrap();
         draft.backend = backend.to_owned();
         draft.device = device.to_owned();
     }
 
     #[test]
     fn store_path_is_in_state_dir_and_not_in_a_project() {
-        if let Some(path) = default_store_path() {
+        let dir = crate::workspace_layout::state_dir();
+        let path = default_store_path();
+        assert_eq!(path, dir.as_ref().map(|d| d.join(STORE_FILE)));
+        if let Some(path) = path {
             assert_eq!(path.file_name().unwrap(), STORE_FILE);
-            assert_eq!(
-                path.parent(),
-                crate::workspace_layout::state_dir().as_deref()
-            );
         }
     }
 
@@ -614,13 +678,20 @@ mod tests {
             assert!(error.contains("was not overwritten"), "{error}");
             assert!(error.contains(&store.display().to_string()), "{error}");
             assert!(ui.rows().is_empty());
-            // A save attempt fails the same way and leaves the bytes alone.
-            ui.drafts.insert("CAN1".into(), Draft::from_selector(None));
+            // Editing after a good load, then the file turning bad: the save
+            // fails the same way and leaves the bytes alone.
+            let good = sdir.path().join("good.toml");
+            let _ = fs::remove_file(&good);
+            let mut ui = ChannelMapUi::new(Some(good.clone()));
+            ui.start_load(&project);
+            settle(&mut ui, &project);
+            assert!(ui.error().is_none());
+            fs::write(&good, text).unwrap();
             fill(&mut ui, "CAN1", "virtual", "v0");
             ui.save_mapping("CAN1");
             settle(&mut ui, &project);
             assert!(ui.error().unwrap().contains("was not overwritten"));
-            assert_eq!(fs::read_to_string(&store).unwrap(), text);
+            assert_eq!(fs::read_to_string(&good).unwrap(), text);
         }
     }
 
@@ -675,5 +746,49 @@ mod tests {
         ui.start_load(&project);
         assert!(!ui.is_busy());
         assert!(ui.error().is_some());
+    }
+
+    #[test]
+    fn saving_one_channel_keeps_unsaved_edits_of_another() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
+        ui.start_load(&project);
+        settle(&mut ui, &project);
+        fill(&mut ui, "CAN2", "pcan", "unsaved");
+        fill(&mut ui, "CAN1", "virtual", "v0");
+        ui.save_mapping("CAN1");
+        settle(&mut ui, &project);
+        assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
+        let draft = ui.draft_mut("CAN2").unwrap();
+        assert_eq!(
+            (draft.backend.as_str(), draft.device.as_str()),
+            ("pcan", "unsaved")
+        );
+    }
+
+    #[test]
+    fn result_of_a_previous_project_is_not_applied_after_reopen() {
+        let (a, b, sdir) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let project_a = project(a.path());
+        let file_b = b.path().join("canexus.toml");
+        fs::write(
+            &file_b,
+            "schema_version = 1\n[project]\nname = \"b\"\n\
+             [channels.OnlyB]\ntype = \"can\"\nbitrate = 500000\n",
+        )
+        .unwrap();
+        let project_b = canexus_project::load(&file_b).unwrap();
+        let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
+        ui.start_load(&project_a); // worker for A is in flight
+        ui.start_load(&project_b); // B is queued behind it, never two workers
+        assert!(ui.is_busy());
+        settle(&mut ui, &project_b);
+        let names: Vec<_> = ui.rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["OnlyB"]);
     }
 }
