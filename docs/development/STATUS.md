@@ -2,14 +2,25 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b). See [orchestrated integration](#orchestrated-integration--2026-12-05) and [capture burst reserve](#capture-burst-reserve) for the latest recorded increments.
+**Integrated `main` checkpoint:** [`38c1b37`](https://github.com/JannisRln/CANexus-Studio/commit/38c1b3760c0b945c8476c746853e5b358722878e). See [December 6 integration](#orchestrated-integration--2026-12-06) and [capture burst reserve](#capture-burst-reserve).
 
-**Verified baselines:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b) passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637960898) on Windows and Linux. The preceding desktop merge [`b39db0e`](https://github.com/JannisRln/CANexus-Studio/commit/b39db0e) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290851) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290900) CI on both platforms.
+**Verified baselines:** [`38c1b37`](https://github.com/JannisRln/CANexus-Studio/commit/38c1b3760c0b945c8476c746853e5b358722878e) passed the [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919930), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919959) and [TShark reader](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919969) workflows.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-06
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
+
+## Orchestrated integration — 2026-12-06
+
+| PR and merge | Partial requirements and tests | Exact-main checks |
+| --- | --- | --- |
+| [#127](https://github.com/JannisRln/CANexus-Studio/pull/127) · `32a95d6` | Reconciled capture burst and 10M-frame retention measurements with current main and preserved earlier integration notes. | Passed Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641547052). |
+| [#139](https://github.com/JannisRln/CANexus-Studio/pull/139) · `38c1b37` | REQ-LOG-003/006. The CLI inspects interrupted PCAPNG files or recording directories and copies the validated prefix to an exclusive destination. Tests cover a killed recorder, truncation, cancellation, unchanged input and no overwrite. [Implementation and evidence](DEV-013-pcapng-recovery.md) | Passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919930), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919959), and [TShark](https://github.com/JannisRln/CANexus-Studio/actions/runs/47641919969). |
+
+A [current-main short diagnostic](DEV-009-ingest-benchmark.md#current-main-60-second-follow-up-2026-12-06)
+delivered 3.24 million frames with no observed loss at 51,377 events/s and a
+queue peak of 48 batches. Sustained reference throughput remains open.
 
 ## Orchestrated integration — 2026-12-05
 
