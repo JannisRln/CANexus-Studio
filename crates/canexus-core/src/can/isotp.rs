@@ -5,6 +5,7 @@
 
 use super::{CanFormat, CanFrame, CanId};
 
+pub mod receive;
 pub mod transmit;
 
 /// PCI placement for an already selected CAN identifier.
