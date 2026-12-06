@@ -4,6 +4,9 @@
 //! transmission, deadlines and recovery. This module never performs I/O.
 //! A session is not an ECU identity or a permission to access target memory.
 
+/// Artifact-scoped typed calibration owner.
+pub mod calibration;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 
