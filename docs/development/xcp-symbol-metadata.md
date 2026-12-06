@@ -97,6 +97,10 @@ write-time target validation remain separate. Metadata never grants access.
   count limits; bounded selector paths, string lengths and dimensions.
   Load returns no partial definition set on failure. JSON's parser owns
   intermediate allocations; no hostile-input fuzz/performance guarantee.
+- Named DWARF variables are indexed once by raw name and DIE ID. Exact-name
+  lookup uses binary searches and only scans matching candidates for scope
+  qualification; a 1024-unit fixture checks ordering and complete matches.
+  This is an algorithmic bound, not a measured latency claim.
 - Definitions are instance-local immutable maps. References to absent
   aliases/symbols survive loading. Each resolution borrows the current
   DWARF catalog, repeats exact lookup, checks explicit type expectations,
@@ -116,7 +120,7 @@ write-time target validation remain separate. Metadata never grants access.
 |---|---|---|
 | REQ-ELF-003/005, REQ-SYM-001/002/003 | Logical selectors, stable aliases, exact matching and limited expected type contract | Rebuild, explicit rename, duplicate names in different units, wrong scope and changed size. |
 | REQ-META-009/010/011 | Separate optional JSON metadata, deterministic validation and provenance | Six portable JSON tests: separate inputs, conflicts, schema, semantic validation, limits, conversions. |
-| REQ-ELF-004, REQ-XCP-ELF-002/004/007/009 | Nested static member/array resolution with bounds; no implicit pointer dereference | Three new DWARF integration tests and extended Linux compiled C fixture. |
+| REQ-ELF-004, REQ-XCP-ELF-002/004/007/009 | Nested static member/array resolution with bounds; no implicit pointer dereference | Four new DWARF integration tests and extended Linux compiled C fixture. |
 | REQ-XCP-ELF-005 | Identity/linear raw/physical numerical conversion | Negative scale, physical bounds, nonfinite values; target representation still open. |
 
 No A2L implementation, GUI, ECU I/O, project-relative file loader,
