@@ -14,6 +14,7 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod send_engine;
+mod send_list_file;
 mod send_model;
 mod send_panel;
 mod sequence_host;

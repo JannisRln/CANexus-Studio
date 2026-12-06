@@ -77,6 +77,50 @@ impl SequencePanel {
         self.log.clone_from(&status.sequence_log);
     }
 
+    /// The sequence drafts, for saving a send list file.
+    #[must_use]
+    pub fn drafts(&self) -> &[SequenceDraft] {
+        &self.sequences
+    }
+
+    /// The id the next new sequence receives.
+    #[must_use]
+    pub const fn next_id(&self) -> SeqId {
+        self.next_id
+    }
+
+    /// Whether any sequence is executing according to the last status.
+    #[must_use]
+    pub fn any_active(&self) -> bool {
+        self.status.values().any(|status| !status.state.is_final())
+    }
+
+    /// Replaces all drafts by loaded ones (never starts anything). The caller
+    /// guarantees that no sequence is running.
+    pub fn replace_drafts(&mut self, sequences: Vec<SequenceDraft>) {
+        let next = sequences.iter().map(|s| s.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(next.saturating_add(1)).max(1);
+        self.sequences = sequences;
+        self.status.clear();
+        self.message = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sequences_mut_for_test(&mut self) -> &mut Vec<SequenceDraft> {
+        &mut self.sequences
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running_for_test(&mut self, id: SeqId) {
+        self.status.insert(
+            id,
+            SeqStatus {
+                state: crate::sequence_host::SeqState::Running,
+                ..SeqStatus::default()
+            },
+        );
+    }
+
     /// Adds a sequence; `None` at the bound.
     pub fn add_sequence(&mut self) -> Option<usize> {
         if self.sequences.len() >= MAX_SEQUENCES {
@@ -218,7 +262,7 @@ impl SequencePanel {
                 ui.label(
                     "Ordered steps that send, wait and react to frames. Sequences use the \
                      same arming as the Send rows; disarming or Stop all cancels them at \
-                     once. Session only: sequences are not saved yet.",
+                     once. Sequences are saved with the Send list (Save list / Load list).",
                 );
                 if ui
                     .add_enabled(
