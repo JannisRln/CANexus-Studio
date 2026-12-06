@@ -154,6 +154,15 @@ impl Section {
 
 fn number(text: &str) -> Option<u64> {
     let text = text.trim();
+    // `from_str_radix` and `parse` accept a leading sign; CiA 306 digits never
+    // carry one, so reject it here (callers handle signs explicitly).
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else if text.len() > 1 && text.starts_with('0') {
@@ -981,6 +990,15 @@ mod number_tests {
     fn invalid_octal_digits_are_rejected() {
         assert_eq!(number("08"), None);
         assert_eq!(number("0129"), None);
+    }
+
+    #[test]
+    fn sign_inside_digits_is_rejected() {
+        assert_eq!(number("0x+1F"), None);
+        assert_eq!(number("+5"), None);
+        assert_eq!(integer("-+5", None), None);
+        assert_eq!(integer("+010", None), Some(8));
+        assert_eq!(integer("-0", None), Some(0));
     }
 
     #[test]
