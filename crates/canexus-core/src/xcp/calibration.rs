@@ -444,8 +444,12 @@ impl<'a> CalibrationSession<'a> {
         self.ensure_no_identity()?;
         let target = self.target(symbol, true)?;
         let raw_number = target.metadata.raw(physical)?;
-        let raw = target.mapped.codec().from_exact_number(raw_number)?;
+        let codec = target.mapped.codec();
+        let raw = codec.from_exact_number(raw_number)?;
         validate_raw(&target, raw)?;
+        if target.metadata.physical(codec.exact_number(raw)?)? != physical {
+            return Err(CodecError::Inexact.into());
+        }
         let access = self.write_access(context);
         Ok(target
             .mapped
