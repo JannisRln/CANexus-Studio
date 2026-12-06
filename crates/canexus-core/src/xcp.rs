@@ -10,6 +10,9 @@ pub mod dwarf;
 /// Build identity comparison independent of artifact and metadata file formats.
 pub mod identity;
 
+/// Stable logical symbol aliases and optional JSON semantic metadata.
+pub mod metadata;
+
 /// ELF symbol-table discovery without an A2L dependency.
 pub mod symbols;
 
