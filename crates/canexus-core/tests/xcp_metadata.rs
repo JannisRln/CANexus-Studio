@@ -121,6 +121,7 @@ fn schema_rejects_addresses_permissions_and_duplicate_fields() {
     }
     for bytes in [
         &br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"alias","id":"m.x"},"metadata":{"writable":true}}]}"#[..],
+        &br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"alias","id":"m.x"},"metadata":{"conversion":{"kind":"identity","address":123}}}]}"#[..],
         &br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"alias","id":"m.x"},"metadata":{"byte_size":4}}]}"#[..],
         &br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"alias","id":"m.x"},"metadata":{"conversion":{"kind":"linear","scale":1,"offset":0,"offset":1}}}]}"#[..],
     ] {
