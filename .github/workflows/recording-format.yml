@@ -6,6 +6,7 @@ on:
       - 'crates/canexus-core/src/recording.rs'
       - 'crates/canexus-core/src/recording/**'
       - 'crates/canexus-core/tests/pcapng_recording.rs'
+      - 'crates/canexus-core/tests/pcapng_recovery.rs'
       - '.github/workflows/recording-format.yml'
   push:
     branches: [main]
@@ -13,6 +14,7 @@ on:
       - 'crates/canexus-core/src/recording.rs'
       - 'crates/canexus-core/src/recording/**'
       - 'crates/canexus-core/tests/pcapng_recording.rs'
+      - 'crates/canexus-core/tests/pcapng_recovery.rs'
       - '.github/workflows/recording-format.yml'
   workflow_dispatch:
 permissions:
@@ -35,3 +37,5 @@ jobs:
           tshark --version
       - name: Validate generated capture with TShark
         run: cargo test --locked -p canexus-core --test pcapng_recording third_party_reader -- --ignored --nocapture
+      - name: Validate recovered capture with TShark
+        run: cargo test --locked -p canexus-core --test pcapng_recovery third_party_reader -- --ignored --nocapture
