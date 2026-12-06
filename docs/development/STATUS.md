@@ -22,6 +22,12 @@ A [current-main short diagnostic](DEV-009-ingest-benchmark.md#current-main-60-se
 delivered 3.24 million frames with no observed loss at 51,377 events/s and a
 queue peak of 48 batches. Sustained reference throughput remains open.
 
+The first Windows native run for [#138](https://github.com/JannisRln/CANexus-Studio/pull/138)
+reached the required keyboard focus targets through Jump to Live. The hosted
+step exhausted its three-minute budget before completing the rest of the
+workflow. The source revision and assertions were retained for the rerun.
+[Native attempt 1](https://github.com/JannisRln/CANexus-Studio/actions/runs/47642155216/attempts/1)
+
 ## Orchestrated integration — 2026-12-05
 
 **Verified `main`:** `694de34` passed exact-main workspace, desktop and project-state CI on Windows and Linux; `7c5940d` additionally passed the PCAPNG third-party reader check. Later merges are listed below with their exact-head CI.
