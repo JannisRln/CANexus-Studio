@@ -1,6 +1,9 @@
 //! Bounded reusable asynchronous bulk receive queue; no raw USB pointers.
 
-use std::{ops::Deref, time::{Duration, Instant}};
+use std::{
+    ops::Deref,
+    time::{Duration, Instant},
+};
 
 use super::bench::{AsyncError, DrainReport, TransportError};
 
@@ -53,7 +56,10 @@ impl<Q: Queue> Stream<Q> {
 
     fn discarded(&mut self, bytes: usize, failed: bool) {
         self.report.discarded_bytes = self.report.discarded_bytes.saturating_add(bytes as u64);
-        self.report.failed_completions = self.report.failed_completions.saturating_add(u64::from(failed));
+        self.report.failed_completions = self
+            .report
+            .failed_completions
+            .saturating_add(u64::from(failed));
     }
 
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError> {
@@ -67,7 +73,9 @@ impl<Q: Queue> Stream<Q> {
                 Some(completion) => completion,
                 None => {
                     self.queue.cancel();
-                    self.queue.wait(DRAIN_TIMEOUT).ok_or(TransportError::Async(AsyncError::UnreapedTransfer))?
+                    self.queue
+                        .wait(DRAIN_TIMEOUT)
+                        .ok_or(TransportError::Async(AsyncError::UnreapedTransfer))?
                 }
             };
             let count = completion.buffer.len();
@@ -138,7 +146,7 @@ impl<Q: Queue> Stream<Q> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, cell::Cell};
+    use std::{cell::Cell, collections::VecDeque};
 
     use super::*;
 
@@ -196,7 +204,10 @@ mod tests {
     }
 
     fn ok(data: &[u8]) -> Option<Completion<Vec<u8>>> {
-        Some(Completion { buffer: data.to_vec(), status: Ok(()) })
+        Some(Completion {
+            buffer: data.to_vec(),
+            status: Ok(()),
+        })
     }
 
     #[test]
@@ -227,9 +238,13 @@ mod tests {
     fn disconnect_and_unreaped_transfers_report_discarded_bytes() {
         let queue = Fake {
             replies: [
-                Some(Completion { buffer: vec![1, 2, 3], status: Err(AsyncError::Disconnected) }),
+                Some(Completion {
+                    buffer: vec![1, 2, 3],
+                    status: Err(AsyncError::Disconnected),
+                }),
                 ok(&[4, 5]),
-            ].into(),
+            ]
+            .into(),
             stall_cancellation: true,
             ..Fake::default()
         };
@@ -248,7 +263,14 @@ mod tests {
     #[test]
     fn startup_timeout_preserves_partial_cancelled_bytes() {
         let queue = Fake {
-            replies: [None, Some(Completion { buffer: vec![7, 8], status: Err(AsyncError::Cancelled) })].into(),
+            replies: [
+                None,
+                Some(Completion {
+                    buffer: vec![7, 8],
+                    status: Err(AsyncError::Cancelled),
+                }),
+            ]
+            .into(),
             ..Fake::default()
         };
         let mut stream = Stream::new(queue);

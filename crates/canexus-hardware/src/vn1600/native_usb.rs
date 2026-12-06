@@ -67,10 +67,12 @@ impl Queue for RxQueue {
     }
 
     fn wait(&mut self, timeout: Duration) -> Option<Completion<Self::Buffer>> {
-        self.0.wait_next_complete(timeout).map(|completion| Completion {
-            buffer: completion.buffer,
-            status: completion.status.map_err(async_error),
-        })
+        self.0
+            .wait_next_complete(timeout)
+            .map(|completion| Completion {
+                buffer: completion.buffer,
+                status: completion.status.map_err(async_error),
+            })
     }
 
     fn cancel(&mut self) {
@@ -90,7 +92,11 @@ struct Port {
 }
 
 impl Port {
-    fn exchange_once(&mut self, request: &[u8], response: &mut [u8]) -> Result<usize, TransportError> {
+    fn exchange_once(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> Result<usize, TransportError> {
         if self.command_out.pending() != 0 || self.command_in.pending() != 0 {
             return Err(TransportError::Async(AsyncError::PendingTransfer));
         }
@@ -98,23 +104,36 @@ impl Port {
         let Some(sent) = self.command_out.wait_next_complete(COMMAND_TIMEOUT) else {
             self.command_out.cancel_all();
             let reaped = self.command_out.wait_next_complete(DRAIN_TIMEOUT).is_some();
-            return Err(TransportError::Async(if reaped { AsyncError::Timeout } else { AsyncError::UnreapedTransfer }));
+            return Err(TransportError::Async(if reaped {
+                AsyncError::Timeout
+            } else {
+                AsyncError::UnreapedTransfer
+            }));
         };
-        sent.status.map_err(|error| TransportError::Async(async_error(error)))?;
+        sent.status
+            .map_err(|error| TransportError::Async(async_error(error)))?;
         if sent.actual_len != request.len() {
             return Err(TransportError::ShortTransfer);
         }
 
         // nusb requires IN sizes aligned to the endpoint's USB max packet.
         // Device response length still must fit the protocol's expected buffer.
-        let size = response.len().next_multiple_of(self.command_in.max_packet_size());
+        let size = response
+            .len()
+            .next_multiple_of(self.command_in.max_packet_size());
         self.command_in.submit(Buffer::new(size));
         let Some(received) = self.command_in.wait_next_complete(COMMAND_TIMEOUT) else {
             self.command_in.cancel_all();
             let reaped = self.command_in.wait_next_complete(DRAIN_TIMEOUT).is_some();
-            return Err(TransportError::Async(if reaped { AsyncError::Timeout } else { AsyncError::UnreapedTransfer }));
+            return Err(TransportError::Async(if reaped {
+                AsyncError::Timeout
+            } else {
+                AsyncError::UnreapedTransfer
+            }));
         };
-        received.status.map_err(|error| TransportError::Async(async_error(error)))?;
+        received
+            .status
+            .map_err(|error| TransportError::Async(async_error(error)))?;
         let count = received.actual_len;
         if count > response.len() || count != received.buffer.len() {
             return Err(TransportError::ShortTransfer);
@@ -191,11 +210,19 @@ pub unsafe fn run_bench(
     }
     // Claim without detach; a kernel-owned or otherwise busy interface fails.
     let interface = device.claim_interface(0).wait().map_err(setup_error)?;
-    let index = descriptor.serial_number_string_index().ok_or(OpenError::IdentityChanged)?;
-    let language = device.get_string_descriptor_supported_languages(COMMAND_TIMEOUT)
-        .wait().map_err(setup_error)?.next().ok_or(OpenError::IdentityChanged)?;
-    let serial = device.get_string_descriptor(index, language, COMMAND_TIMEOUT)
-        .wait().map_err(setup_error)?;
+    let index = descriptor
+        .serial_number_string_index()
+        .ok_or(OpenError::IdentityChanged)?;
+    let language = device
+        .get_string_descriptor_supported_languages(COMMAND_TIMEOUT)
+        .wait()
+        .map_err(setup_error)?
+        .next()
+        .ok_or(OpenError::IdentityChanged)?;
+    let serial = device
+        .get_string_descriptor(index, language, COMMAND_TIMEOUT)
+        .wait()
+        .map_err(setup_error)?;
     if Some(serial.as_str()) != selected.serial.as_deref() {
         return Err(OpenError::IdentityChanged);
     }
@@ -221,6 +248,13 @@ pub unsafe fn run_bench(
     // Drop endpoints before explicit release. If a request cannot be reaped
     // promptly, nusb owns its buffer until kernel cancellation completes.
     drop(port);
-    let release_error = interface.release().wait().err().map(|error| error.to_string());
-    Ok(RunReport { outcome, release_error })
+    let release_error = interface
+        .release()
+        .wait()
+        .err()
+        .map(|error| error.to_string());
+    Ok(RunReport {
+        outcome,
+        release_error,
+    })
 }

@@ -95,7 +95,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receiver = session
         .subscribe(source, 64)
         .map_err(|error| format!("{error:?}"))?;
-    let path = if args[1] == "nusb" { None } else { Some(fs::canonicalize(&args[1])?) };
+    let path = if args[1] == "nusb" {
+        None
+    } else {
+        Some(fs::canonicalize(&args[1])?)
+    };
     let reader = std::thread::spawn(move || loop {
         match receiver.recv_timeout(Duration::from_secs(1)) {
             Ok(batch) => {
@@ -130,7 +134,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(error) = &release_error {
         eprintln!("USB interface release: {error}");
     }
-    if outcome.fault.is_some() || outcome.deactivate_fault.is_some() || outcome.rx_cleanup.failed_completions != 0 || outcome.rx_cleanup.unreaped_transfers != 0 || release_error.is_some() {
+    if outcome.fault.is_some()
+        || outcome.deactivate_fault.is_some()
+        || outcome.rx_cleanup.failed_completions != 0
+        || outcome.rx_cleanup.unreaped_transfers != 0
+        || release_error.is_some()
+    {
         return Err("bench protocol or deactivation failed".into());
     }
     Ok(())
