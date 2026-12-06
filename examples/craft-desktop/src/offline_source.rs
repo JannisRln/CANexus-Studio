@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+        mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -480,6 +480,8 @@ pub struct OpenJob {
     cancel: CancelToken,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<OpenedRecording, OpenError>>>>,
+    /// Set by the worker after it has stored its outcome (see [`wait_finished`](Self::wait_finished)).
+    finished: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl OpenJob {
@@ -493,25 +495,55 @@ impl OpenJob {
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
-        let (worker_cancel, worker_progress, slot) =
-            (cancel.clone(), Arc::clone(&progress), Arc::clone(&result));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let (worker_cancel, worker_progress, slot, done) = (
+            cancel.clone(),
+            Arc::clone(&progress),
+            Arc::clone(&result),
+            Arc::clone(&finished),
+        );
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
                 let outcome =
                     open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
                 *lock(&slot) = Some(outcome);
+                let (flag, signal) = &*done;
+                *lock(flag) = true;
+                signal.notify_all();
             })?;
         Ok(Self {
             cancel,
             progress,
             result,
+            finished,
         })
     }
 
     /// Requests cancellation; the result then becomes `OpenError::Cancelled`.
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// Waits at most `timeout` until the worker has finished. A cancelled
+    /// import has removed its temporary output by then. Returns `true` when
+    /// the worker finished. Intended for the exit path only.
+    #[must_use]
+    pub fn wait_finished(&self, timeout: Duration) -> bool {
+        let (flag, signal) = &*self.finished;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock(flag);
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            done = match signal.wait_timeout(done, remaining) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
     }
 
     /// Bytes indexed and total bytes.
