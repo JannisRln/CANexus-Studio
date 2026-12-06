@@ -15,7 +15,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-009 | M1 | P0 | Planned | DEV-008 | End-to-end smoke test and repeatable benchmark harness |
 | DEV-010 | M2 | P1 | Planned | DEV-009, DEV-029 | First hardware adapter behind HAL, documented platform support |
 | DEV-011 | M2 | P1 | Planned | DEV-009 | DBC import and signal decoding with fixtures |
-| DEV-012 | M2 | P1 | In Progress | DEV-010, DEV-017 | Authorized manual transmission through shared scheduler. Headless scheduler merged (#149); desktop Send panel in progress. |
+| DEV-012 | M2 | P1 | In Progress | DEV-010, DEV-017 | Authorized manual transmission through shared scheduler. Headless scheduler (#149) and desktop Send panel on virtual channels (#154) merged; real-adapter TX, persisted send lists and sequences open. |
 | DEV-013 | M2 | P1 | Planned | DEV-009 | Recording format decision and failure-tested recorder prototype |
 | DEV-014 | Later | P2 | Planned | DEV-011, DEV-012 | CAN Signal Generator, not v1 |
 | DEV-015 | Later | P2 | Planned | XCP prerequisites | XCP-driven signal generation, not v1 |
