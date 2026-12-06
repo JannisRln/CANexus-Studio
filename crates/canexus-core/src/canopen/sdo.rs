@@ -720,3 +720,11 @@ impl Monitor {
         result
     }
 }
+
+/// Confirmed-transmission SDO client planning.
+pub mod client;
+/// Bounded virtual SDO and NMT node.
+pub mod virtual_node;
+
+/// Phase-aware SDO block wire codec and transfer engines.
+pub mod block;
