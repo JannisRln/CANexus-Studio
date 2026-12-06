@@ -547,3 +547,60 @@ fn indexes_real_rust_test_executable_without_assuming_load_bias() {
         .iter()
         .any(|symbol| symbol.kind == SymbolKind::Function));
 }
+
+
+#[test]
+fn resolved_elf_object_can_be_calibrated_with_explicit_type_and_mapping_without_a2l() {
+    use canexus_core::xcp::identity::{Compatibility, UnknownReason};
+    use canexus_core::xcp::scalar::{Codec, ElementMap, RawValue, ScalarType, Width};
+    use canexus_core::xcp::WriteAccess;
+
+    let elf = static_fixture(false, true, 2);
+    let catalog = Catalog::parse(&elf.bytes, Limits::default()).unwrap();
+    let Location::StaticObject { address, size } = catalog.resolve(b"motor_speed").unwrap().location else {
+        panic!("expected addressable object");
+    };
+    // A symbol-table size alone is not a type. This fixture explicitly declares
+    // an unsigned 32-bit target representation; DWARF will supply that fact
+    // for the production resolver.
+    assert_eq!(size, 4);
+    let codec = Codec::new(ScalarType::Unsigned(Width::Four), catalog.byte_order());
+    let bytes = 1234u32.to_be_bytes();
+    let mapping = ElementMap::new(address, size, 2, 0x100, AddressGranularity::Byte).unwrap();
+    let mapped = mapping.map(address, codec).unwrap();
+    let regions = [MemoryRegion {
+        extension: 2,
+        base: 0x100,
+        data: &bytes,
+        access: ReadAccess::Allowed,
+    }];
+    let ecu = VirtualEcu::new(
+        Config {
+            byte_order: ByteOrder::LittleEndian,
+            granularity: AddressGranularity::Byte,
+            max_cto: 8,
+            max_dto: 8,
+            calibration_locked: false,
+        },
+        &regions,
+    )
+    .unwrap()
+    .with_writable_regions(&[0], 4)
+    .unwrap();
+    let mut link = VirtualLink::new(ecu);
+    let immediate = Delivery::ReplyAfter(Duration::ZERO);
+    let timeout = Duration::from_millis(10);
+    // This fixture has no ECU identity evidence; preserve the unknown state.
+    let access = WriteAccess {
+        transmit_armed: true,
+        context_revision: 1,
+        compatibility: Compatibility::Unknown(UnknownReason::MissingEcuIdentity),
+        mismatch_acknowledged: false,
+    };
+    link.connect(immediate, timeout).unwrap();
+    assert_eq!(link.read_scalar(mapped, immediate, timeout), Ok(RawValue::Unsigned(1234)));
+    link.prepare_scalar_write(mapped, RawValue::Unsigned(4321), access, immediate, timeout).unwrap();
+    link.commit_scalar_write(access, immediate, timeout).unwrap();
+    assert_eq!(link.read_scalar(mapped, immediate, timeout), Ok(RawValue::Unsigned(4321)));
+    assert_eq!(bytes, 1234u32.to_be_bytes());
+}
