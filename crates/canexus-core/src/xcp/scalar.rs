@@ -407,7 +407,8 @@ impl MappedScalar {
         match session.state() {
             State::Connected(info) if info.granularity == self.granularity => Ok(()),
             State::Connected(_) => Err(MapError::GranularityChanged),
-            _ => Err(MapError::NotConnected),
+            State::Disconnected => Err(MapError::NotConnected),
+            State::RecoveryRequired => Err(MapError::Protocol(super::Error::RecoveryRequired)),
         }
     }
 
