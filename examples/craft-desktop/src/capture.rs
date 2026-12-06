@@ -18,6 +18,7 @@ use canexus_core::{
     SourceId,
 };
 use std::{
+    collections::VecDeque,
     io,
     num::NonZeroUsize,
     sync::{
@@ -38,6 +39,12 @@ const TX_COMMAND_QUEUE: usize = 64;
 const TRIGGER_COMMAND_QUEUE: usize = 64;
 /// Trigger commands applied per worker iteration.
 const TRIGGER_COMMAND_BATCH: usize = 64;
+/// Delivered batches the trigger host evaluates per worker iteration.
+const TRIGGER_BATCHES_PER_PASS: usize = 64;
+/// Time budget of the trigger evaluation per worker iteration.
+const TRIGGER_TIME_BUDGET: Duration = Duration::from_millis(2);
+/// Batches waiting for trigger evaluation before the oldest are shed.
+const TRIGGER_BACKLOG_LIMIT: usize = 512;
 /// Longest idle wait of the worker, bounding stop and command latency.
 const MAX_WAIT: Duration = Duration::from_millis(10);
 /// Delay between a new observation and the next Trace publication.
@@ -517,6 +524,9 @@ struct TriggerRuntime<'a> {
     host: TriggerHost,
     port: &'a TriggerPort<'a>,
     last_status: Option<Duration>,
+    /// Delivered batches not yet evaluated, in order. Evaluation is bounded
+    /// per worker iteration so a busy trigger cannot delay transmit polling.
+    backlog: VecDeque<canexus_core::ingest::SharedBatch<CanFrame>>,
 }
 
 impl TriggerRuntime<'_> {
@@ -529,11 +539,35 @@ impl TriggerRuntime<'_> {
                 Err(_) => break,
             }
         }
+        let began = Instant::now();
+        for _ in 0..TRIGGER_BATCHES_PER_PASS {
+            let Some(batch) = self.backlog.pop_front() else {
+                break;
+            };
+            self.host.feed(batch.events(), now);
+            if began.elapsed() >= TRIGGER_TIME_BUDGET {
+                break;
+            }
+        }
+        // Time conditions advance between frames only when no frame waits.
+        if self.backlog.is_empty() {
+            self.host.tick(now);
+        }
         self.publish(now, false);
     }
 
+    /// Queues a delivered batch for evaluation. The rest is deferred, not
+    /// dropped; only a backlog beyond [`TRIGGER_BACKLOG_LIMIT`] sheds its
+    /// oldest batches, which the engine then sees as sequence gaps.
     fn feed(&mut self, batch: &canexus_core::ingest::SharedBatch<CanFrame>) {
-        self.host.feed(batch.events());
+        if self.backlog.len() >= TRIGGER_BACKLOG_LIMIT {
+            self.backlog.pop_front();
+            self.host.note(
+                "Trigger evaluation fell behind the capture; some frames were skipped \
+                 (counted as missing events)",
+            );
+        }
+        self.backlog.push_back(batch.clone());
     }
 
     fn publish(&mut self, now: Duration, force: bool) {
@@ -558,6 +592,10 @@ impl TriggerRuntime<'_> {
 
 impl Drop for TriggerRuntime<'_> {
     fn drop(&mut self) {
+        // Shutdown: evaluate everything still queued before the final flush.
+        while let Some(batch) = self.backlog.pop_front() {
+            self.host.feed(batch.events(), Duration::ZERO);
+        }
         self.host.flush();
         *self
             .port
@@ -680,7 +718,9 @@ fn run(
         host: TriggerHost::new(),
         port: triggers,
         last_status: None,
+        backlog: VecDeque::new(),
     };
+    trigger_runtime.host.start();
     trigger_runtime.publish(Duration::ZERO, true);
     let mut commands_open = true;
     let mut sequence = 0_u64;
@@ -1621,12 +1661,12 @@ mod tests {
         let link = first.triggers();
         let mut old_fires = 0;
         wait_until("three firings", || {
-            panel.sync(Some(&link));
+            panel.sync(Some(&link), Some(&link));
             old_fires = panel.status().rows.first().map_or(0, |row| row.stats.fires);
             old_fires >= 3
         });
         stop_and_wait(&mut first);
-        panel.sync(None);
+        panel.sync(None, Some(&link));
         assert_eq!(
             panel.status().rows[0].stats.fires,
             old_fires.max(panel.status().rows[0].stats.fires),
@@ -1636,17 +1676,56 @@ mod tests {
         let (mut second, _snapshot) = start_capture();
         let link = second.triggers();
         assert_ne!(link.session(), first.triggers().session());
-        panel.sync(Some(&link));
+        panel.sync(Some(&link), Some(&link));
         assert!(panel.status().rows.is_empty(), "counters start from zero");
         assert!(panel.status().bookmarks.is_empty());
         assert_eq!(panel.definition_count(), 1, "definitions are kept");
         let mut new_fires = 0;
         wait_until("the restarted engine fires", || {
-            panel.sync(Some(&link));
+            panel.sync(Some(&link), Some(&link));
             new_fires = panel.status().rows.first().map_or(0, |row| row.stats.fires);
             new_fires >= 1
         });
         assert!(new_fires < old_fires, "{new_fires} < {old_fires}");
         stop_and_wait(&mut second);
+    }
+
+    #[test]
+    fn the_final_status_reaches_the_panel_after_the_capture_ended() {
+        let mut panel = TriggerPanel::new();
+        let mut draft = TriggerDraft::new("T");
+        draft.leaves = vec![crate::trigger_model::LeafDraft::Frame(
+            crate::trigger_model::FrameDraft {
+                id_text: "123".to_owned(),
+                ..Default::default()
+            },
+        )];
+        // The snapshot never fills (1000 post frames): only the stop flush
+        // can complete it, as incomplete.
+        draft.pre_frames = 0;
+        draft.post_frames = 1000;
+        panel.add_definition(draft).unwrap();
+        let (mut capture, _snapshot) = start_capture();
+        let live = capture.triggers();
+        wait_until("a firing", || {
+            panel.sync(Some(&live), Some(&live));
+            panel
+                .status()
+                .rows
+                .first()
+                .is_some_and(|r| r.stats.fires >= 1)
+        });
+        assert!(
+            panel.status().snapshots.is_empty(),
+            "nothing completed while running"
+        );
+        stop_and_wait(&mut capture);
+        // The App drops the capture and keeps only the last link.
+        drop(capture);
+        panel.sync(None, Some(&live));
+        let status = panel.status();
+        let flushed = status.snapshots.back().expect("flushed snapshot is shown");
+        assert!(flushed.flags.post_incomplete);
+        assert!(status.rows[0].stats.snapshots_completed >= 1);
     }
 }

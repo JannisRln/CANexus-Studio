@@ -55,6 +55,16 @@ pub enum TriggerCommand {
         /// Initial enabled state.
         enabled: bool,
     },
+    /// Adds `config`, and only if the engine accepted it disables and hides
+    /// `old`. A rejected replacement leaves `old` running.
+    Replace {
+        /// Slot to retire once the new trigger is accepted.
+        old: TriggerId,
+        /// New definition.
+        config: TriggerConfig,
+        /// Initial enabled state of the new trigger.
+        enabled: bool,
+    },
     /// Disables and hides a trigger (the engine cannot remove it).
     Remove(TriggerId),
     /// Enables or disables a trigger.
@@ -155,6 +165,8 @@ pub struct TriggerHost {
     undispatched: u64,
     notice: Option<String>,
     dirty: bool,
+    /// Domain time of the newest frame and the worker wall time it was fed.
+    last_frame: Option<(Duration, Duration)>,
 }
 
 impl Default for TriggerHost {
@@ -179,7 +191,20 @@ impl TriggerHost {
             undispatched: 0,
             notice: None,
             dirty: true,
+            last_frame: None,
         }
+    }
+
+    /// Starts the session clock: after-start conditions count from zero,
+    /// which is tick 0 of the capture's clock domain.
+    pub fn start(&mut self) {
+        self.engine.start(Duration::ZERO);
+    }
+
+    /// Records a host-level problem for the UI.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.notice = Some(text.into());
+        self.dirty = true;
     }
 
     /// Applies one UI command.
@@ -187,6 +212,17 @@ impl TriggerHost {
         self.dirty = true;
         match command {
             TriggerCommand::Add { config, enabled } => self.add(config, enabled),
+            TriggerCommand::Replace {
+                old,
+                config,
+                enabled,
+            } => {
+                let new = config.id;
+                self.add(config, enabled);
+                if self.rows.get(&new.0).is_some_and(|row| row.error.is_none()) {
+                    self.apply(TriggerCommand::Remove(old));
+                }
+            }
             TriggerCommand::Remove(id) => {
                 let Some(row) = self.rows.get_mut(&id.0) else {
                     return;
@@ -267,16 +303,36 @@ impl TriggerHost {
         }
     }
 
-    /// Feeds observed frames, in capture order and unfiltered.
-    pub fn feed(&mut self, frames: &[Observed<CanFrame>]) {
+    /// Feeds observed frames, in capture order and unfiltered. `wall` is the
+    /// worker's monotonic time, used only to extrapolate the frame clock in
+    /// [`Self::tick`].
+    pub fn feed(&mut self, frames: &[Observed<CanFrame>], wall: Duration) {
         if frames.is_empty() {
             return;
         }
         self.dirty = true;
         for frame in frames {
+            if let Some(ns) = frame.timestamp.elapsed_ns() {
+                self.last_frame = Some((Duration::from_nanos(ns), wall));
+            }
             for output in self.engine.on_frame(frame) {
                 self.handle(output);
             }
+        }
+    }
+
+    /// Drives time conditions between frames: engine time is the newest
+    /// frame's domain time plus the wall time elapsed since it was fed (the
+    /// adapter's synthetic clock is never mixed with raw wall time). Time
+    /// triggers therefore wait for the first frame of the session.
+    pub fn tick(&mut self, wall: Duration) {
+        let Some((domain, fed)) = self.last_frame else {
+            return;
+        };
+        let now = domain.saturating_add(wall.saturating_sub(fed));
+        for output in self.engine.on_time(now) {
+            self.dirty = true;
+            self.handle(output);
         }
     }
 
@@ -443,7 +499,10 @@ mod tests {
             .action(TriggerAction::notify("hello"))
             .build();
         add(&mut host, config, true);
-        host.feed(&[frame(0, 0, 1), frame(1, 10, 0x123), frame(2, 20, 2)]);
+        host.feed(
+            &[frame(0, 0, 1), frame(1, 10, 0x123), frame(2, 20, 2)],
+            Duration::ZERO,
+        );
         let status = host.status();
         assert_eq!(status.rows[0].stats.fires, 1);
         assert_eq!(status.rows[0].last_fire, Some(Duration::from_millis(10)));
@@ -464,7 +523,7 @@ mod tests {
             .action(TriggerAction::StopTx { job: TxJobRef(7) })
             .build();
         add(&mut host, config, true);
-        host.feed(&[frame(0, 0, 1)]);
+        host.feed(&[frame(0, 0, 1)], Duration::ZERO);
         let status = host.status();
         assert_eq!(status.rows[0].stats.fires, 1);
         assert_eq!(status.undispatched_actions, 2);
@@ -480,13 +539,16 @@ mod tests {
             on_id(2, RearmPolicy::Holdoff(Duration::from_millis(100))).build(),
             true,
         );
-        host.feed(&[
-            frame(0, 0, 1),
-            frame(1, 10, 2),
-            frame(2, 20, 1),
-            frame(3, 50, 2),
-        ]);
-        host.feed(&[frame(4, 200, 2)]);
+        host.feed(
+            &[
+                frame(0, 0, 1),
+                frame(1, 10, 2),
+                frame(2, 20, 1),
+                frame(3, 50, 2),
+            ],
+            Duration::ZERO,
+        );
+        host.feed(&[frame(4, 200, 2)], Duration::ZERO);
         let status = host.status();
         let once = &status.rows[0];
         assert_eq!(once.stats.fires, 1);
@@ -503,14 +565,14 @@ mod tests {
     fn disabled_triggers_do_not_fire_and_enabling_resumes() {
         let mut host = TriggerHost::new();
         add(&mut host, on_id(1, RearmPolicy::Every).build(), false);
-        host.feed(&[frame(0, 0, 1), frame(1, 10, 1)]);
+        host.feed(&[frame(0, 0, 1), frame(1, 10, 1)], Duration::ZERO);
         assert_eq!(host.status().rows[0].stats.fires, 0);
         assert!(!host.status().rows[0].enabled);
         host.apply(TriggerCommand::SetEnabled(TriggerId(1), true));
-        host.feed(&[frame(2, 20, 1)]);
+        host.feed(&[frame(2, 20, 1)], Duration::ZERO);
         assert_eq!(host.status().rows[0].stats.fires, 1);
         host.apply(TriggerCommand::SetEnabled(TriggerId(1), false));
-        host.feed(&[frame(3, 30, 1)]);
+        host.feed(&[frame(3, 30, 1)], Duration::ZERO);
         assert_eq!(host.status().rows[0].stats.fires, 1);
     }
 
@@ -522,14 +584,17 @@ mod tests {
             .build();
         add(&mut host, config, true);
         // Only one frame precedes the trigger: pre history is short.
-        host.feed(&[
-            frame(0, 0, 1),
-            frame(1, 10, 9),
-            frame(2, 20, 2),
-            frame(3, 30, 3),
-        ]);
+        host.feed(
+            &[
+                frame(0, 0, 1),
+                frame(1, 10, 9),
+                frame(2, 20, 2),
+                frame(3, 30, 3),
+            ],
+            Duration::ZERO,
+        );
         // Sequence 5 is missing (4 never reached the engine).
-        host.feed(&[frame(5, 40, 9)]);
+        host.feed(&[frame(5, 40, 9)], Duration::ZERO);
         host.flush();
         let status = host.status();
         assert_eq!(status.snapshots.len(), 2);
@@ -553,7 +618,7 @@ mod tests {
         add(&mut host, config, true);
         let total = (MAX_BOOKMARKS + 10) as u64;
         let frames: Vec<_> = (0..total).map(|i| frame(i, i, 1)).collect();
-        host.feed(&frames);
+        host.feed(&frames, Duration::ZERO);
         let status = host.status();
         assert_eq!(status.bookmarks.len(), MAX_BOOKMARKS);
         assert_eq!(status.bookmarks_dropped, 10);
@@ -577,12 +642,64 @@ mod tests {
         assert!(host.status().rows.is_empty());
         add(&mut host, on_id(2, RearmPolicy::Every).build(), true);
         host.apply(TriggerCommand::Remove(TriggerId(2)));
-        host.feed(&[frame(0, 0, 2)]);
+        host.feed(&[frame(0, 0, 2)], Duration::ZERO);
         assert!(host.status().rows.is_empty(), "removed triggers are hidden");
         host.apply(TriggerCommand::Remove(TriggerId(99)));
         host.apply(TriggerCommand::SetEnabled(TriggerId(99), true));
         // Re-adding a used identifier is refused instead of overwriting.
         add(&mut host, on_id(2, RearmPolicy::Every).build(), true);
         assert!(host.status().notice.is_some());
+    }
+
+    #[test]
+    fn time_triggers_are_driven_between_frames_after_the_first_frame() {
+        use canexus_core::trigger::TimeCondition;
+        let mut host = TriggerHost::new();
+        host.start();
+        let config = TriggerBuilder::new(
+            TriggerId(1),
+            Condition::Time(TimeCondition::AfterStart(Duration::from_secs(1))),
+        )
+        .action(TriggerAction::bookmark("late"))
+        .build();
+        add(&mut host, config, true);
+        // Without any frame the domain clock is unknown: nothing fires.
+        host.tick(Duration::from_secs(5));
+        assert_eq!(host.status().rows[0].stats.fires, 0);
+        host.feed(&[frame(0, 0, 1)], Duration::from_millis(10));
+        host.tick(Duration::from_millis(500));
+        assert_eq!(host.status().rows[0].stats.fires, 0);
+        // No further traffic: wall time since the frame advances the clock.
+        host.tick(Duration::from_millis(1_100));
+        let status = host.status();
+        assert_eq!(status.rows[0].stats.fires, 1);
+        assert_eq!(status.bookmarks[0].sequence, None, "time-driven firing");
+    }
+
+    #[test]
+    fn a_rejected_replacement_keeps_the_old_trigger() {
+        let mut host = TriggerHost::new();
+        add(&mut host, on_id(1, RearmPolicy::Every).build(), true);
+        let bad = on_id(2, RearmPolicy::Holdoff(Duration::ZERO)).build();
+        host.apply(TriggerCommand::Replace {
+            old: TriggerId(1),
+            config: bad,
+            enabled: true,
+        });
+        host.feed(&[frame(0, 0, 1)], Duration::ZERO);
+        let status = host.status();
+        assert_eq!(status.rows.len(), 2);
+        assert_eq!(status.rows[0].stats.fires, 1, "old trigger still runs");
+        assert!(status.rows[1].error.is_some());
+        host.apply(TriggerCommand::Replace {
+            old: TriggerId(1),
+            config: on_id(3, RearmPolicy::Every).build(),
+            enabled: true,
+        });
+        let status = host.status();
+        assert!(
+            status.rows.iter().all(|r| r.id != TriggerId(1)),
+            "old retired"
+        );
     }
 }

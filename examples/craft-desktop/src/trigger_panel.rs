@@ -21,7 +21,7 @@ use std::{collections::VecDeque, sync::Arc};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
-    trigger::{SnapshotFlags, TriggerId, TriggerSnapshot},
+    trigger::{SnapshotFlags, TriggerConfig, TriggerId, TriggerSnapshot},
 };
 use eframe::egui;
 
@@ -34,9 +34,9 @@ use crate::{
         MAX_NOTIFICATIONS, MAX_SNAPSHOTS,
     },
     trigger_model::{
-        Combine, DirectionFilter, FrameDraft, LeafDraft, LeafKind, RearmKind, SignalDraft,
-        SignalSource, SignalTestKind, TriggerDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES,
-        MAX_GROUP_LEAVES, MAX_WINDOW_MS,
+        buffer_bound, engine_buffer_limit, engine_slot_limit, Combine, DirectionFilter, FrameDraft,
+        LeafDraft, LeafKind, RearmKind, SignalDraft, SignalSource, SignalTestKind, TriggerDraft,
+        COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES, MAX_WINDOW_MS,
     },
 };
 
@@ -79,6 +79,13 @@ pub struct TriggerPanel {
     status: Arc<TriggerStatus>,
     selected_snapshot: Option<(TriggerId, u64)>,
     message: Option<String>,
+    /// Engine slots consumed in the live session (edits and deletions never
+    /// free one before the session ends).
+    session_slots: usize,
+    /// Worst-case buffered frames reserved in the live session.
+    session_buffer: usize,
+    /// A command was lost; the engine no longer matches the definitions.
+    out_of_sync: bool,
 }
 
 impl Default for TriggerPanel {
@@ -101,6 +108,9 @@ impl TriggerPanel {
             status: Arc::new(TriggerStatus::default()),
             selected_snapshot: None,
             message: None,
+            session_slots: 0,
+            session_buffer: 0,
+            out_of_sync: false,
         }
     }
 
@@ -121,10 +131,55 @@ impl TriggerPanel {
             return;
         }
         if self.outbox.len() >= OUTBOX_LIMIT {
-            self.message = Some("Too many pending trigger commands; restart capture".to_owned());
+            self.out_of_sync = true;
             return;
         }
         self.outbox.push_back(command);
+    }
+
+    /// Engine slots and buffer frames in use: the live session's totals, or
+    /// what the definitions would use, leaving out `exclude`.
+    fn budget(&self, exclude: Option<u64>) -> (usize, usize) {
+        if self.session.is_some() {
+            return (self.session_slots, self.session_buffer);
+        }
+        self.defs
+            .iter()
+            .filter(|def| Some(def.key) != exclude)
+            .filter_map(|def| def.draft.build(def.engine_id).ok())
+            .fold((0, 0), |(slots, frames), config| {
+                (slots + 1, frames + buffer_bound(&config))
+            })
+    }
+
+    /// Refuses a new engine slot that would exceed the slot or buffer limit.
+    fn check_budget(&self, config: &TriggerConfig, exclude: Option<u64>) -> Result<(), String> {
+        let (slots, frames) = self.budget(exclude);
+        if slots >= engine_slot_limit() {
+            return Err(format!(
+                "All {} engine trigger slots of this session are used (edits and deletions \
+                 keep theirs); restart capture to reclaim slots",
+                engine_slot_limit()
+            ));
+        }
+        let bound = buffer_bound(config);
+        if frames.saturating_add(bound) > engine_buffer_limit() {
+            return Err(format!(
+                "Pre/post capture buffers would exceed the engine budget ({} of {} frames \
+                 reserved, this trigger needs {bound}); lower the frame counts or restart \
+                 capture to reclaim buffers",
+                frames,
+                engine_buffer_limit()
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, config: &TriggerConfig) {
+        if self.session.is_some() {
+            self.session_slots += 1;
+            self.session_buffer = self.session_buffer.saturating_add(buffer_bound(config));
+        }
     }
 
     /// Adds a trigger from a draft (enabled), validating it first.
@@ -134,6 +189,8 @@ impl TriggerPanel {
         }
         let engine_id = self.allocate_engine_id();
         let config = draft.build(engine_id)?;
+        self.check_budget(&config, None)?;
+        self.reserve(&config);
         let key = self.next_key;
         self.next_key += 1;
         self.defs.push(Definition {
@@ -160,13 +217,20 @@ impl TriggerPanel {
             .iter()
             .position(|def| def.key == key)
             .ok_or("The trigger no longer exists")?;
+        self.check_budget(&config, Some(key))?;
+        self.reserve(&config);
         self.next_engine_id = self.next_engine_id.saturating_add(1);
         let old_id = self.defs[index].engine_id;
         let enabled = self.defs[index].enabled;
         self.defs[index].engine_id = new_id;
         self.defs[index].draft = draft;
-        self.enqueue(TriggerCommand::Remove(old_id));
-        self.enqueue(TriggerCommand::Add { config, enabled });
+        // One command: the host retires the old slot only after the engine
+        // accepted the new definition.
+        self.enqueue(TriggerCommand::Replace {
+            old: old_id,
+            config,
+            enabled,
+        });
         Ok(())
     }
 
@@ -195,14 +259,19 @@ impl TriggerPanel {
         }
     }
 
-    /// Follows the capture link: detects a new session (re-sending all
-    /// definitions to the fresh engine), flushes the outbox without blocking
-    /// and takes the latest status.
-    pub fn sync(&mut self, link: Option<&TriggerLink>) {
-        let Some(link) = link else {
-            // No live capture: keep the last status, queue nothing.
+    /// Follows the capture links: `live` is the running capture's link and
+    /// `last` the link of the most recent capture, which stays readable after
+    /// the capture ended so its final status (flushed snapshots, last
+    /// counters) is still shown. A new live session is detected here and gets
+    /// every definition re-sent to its fresh engine. Never blocks.
+    pub fn sync(&mut self, live: Option<&TriggerLink>, last: Option<&TriggerLink>) {
+        let Some(link) = live else {
+            // No live capture: queue nothing, keep showing the last status.
             self.session = None;
             self.outbox.clear();
+            if let Some(last) = last {
+                self.status = last.status();
+            }
             return;
         };
         if self.session != Some(link.session()) {
@@ -210,6 +279,7 @@ impl TriggerPanel {
             self.outbox.clear();
             self.status = Arc::new(TriggerStatus::default());
             self.selected_snapshot = None;
+            self.out_of_sync = false;
             let commands: Vec<TriggerCommand> = self
                 .defs
                 .iter()
@@ -223,6 +293,14 @@ impl TriggerPanel {
                         })
                 })
                 .collect();
+            self.session_slots = commands.len();
+            self.session_buffer = commands
+                .iter()
+                .map(|command| match command {
+                    TriggerCommand::Add { config, .. } => buffer_bound(config),
+                    _ => 0,
+                })
+                .sum();
             self.outbox.extend(commands);
         }
         while let Some(command) = self.outbox.pop_front() {
@@ -253,9 +331,10 @@ impl TriggerPanel {
         &mut self,
         ui: &mut egui::Ui,
         link: Option<&TriggerLink>,
+        last: Option<&TriggerLink>,
         library: &DbcLibrary,
     ) -> Option<u64> {
-        self.sync(link);
+        self.sync(link, last);
         if link.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
@@ -311,6 +390,20 @@ impl TriggerPanel {
             "Triggers apply per capture session and are not saved. Starting capture again \
              keeps the definitions and resets counters, bookmarks and snapshots.",
         );
+        let (slots, frames) = self.budget(None);
+        ui.label(format!(
+            "Engine slots {slots}/{} · capture buffers {frames}/{} frames (edits and deletions \
+             keep their slot until capture restarts)",
+            engine_slot_limit(),
+            engine_buffer_limit()
+        ));
+        if self.out_of_sync {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Trigger commands were lost: the running engine is out of sync with these \
+                 definitions. Restart capture.",
+            );
+        }
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
             ui.colored_label(ui.visuals().warn_fg_color, message);
         }
@@ -1032,7 +1125,7 @@ mod tests {
         assert!(panel.outbox.is_empty(), "nothing is queued without capture");
 
         let (link, receiver) = TriggerLink::detached(1);
-        panel.sync(Some(&link));
+        panel.sync(Some(&link), Some(&link));
         let commands: Vec<_> = receiver.try_iter().collect();
         assert_eq!(commands.len(), 2);
         assert!(matches!(
@@ -1042,12 +1135,12 @@ mod tests {
 
         // A restarted capture is a new session: definitions are re-sent.
         let (link2, receiver2) = TriggerLink::detached(2);
-        panel.sync(Some(&link2));
+        panel.sync(Some(&link2), Some(&link2));
         assert_eq!(receiver2.try_iter().count(), 2);
         assert_eq!(panel.definition_count(), 2);
 
         // No more commands without changes.
-        panel.sync(Some(&link2));
+        panel.sync(Some(&link2), Some(&link2));
         assert_eq!(receiver2.try_iter().count(), 0);
     }
 
@@ -1055,27 +1148,96 @@ mod tests {
     fn full_queue_keeps_commands_in_the_outbox_without_blocking() {
         let mut panel = TriggerPanel::new();
         let (link, receiver) = TriggerLink::detached(1);
-        panel.sync(Some(&link));
+        panel.sync(Some(&link), Some(&link));
         for index in 0..MAX_DEFINITIONS {
             panel
                 .add_definition(frame_draft(&format!("T{index}"), "1"))
                 .unwrap();
-            panel.sync(Some(&link));
+            panel.sync(Some(&link), Some(&link));
         }
-        // Edits (remove + add) exceed the 64 slot queue while nothing drains it.
-        for key in 1..=24_u64 {
-            panel.update_definition(key, frame_draft("E", "2")).unwrap();
-            panel.sync(Some(&link));
+        // Toggles exceed the 64 slot queue while nothing drains it.
+        for index in 0..40_u64 {
+            panel.set_enabled(1 + index % 32, index % 2 == 0);
+            panel.sync(Some(&link), Some(&link));
         }
         assert!(!panel.outbox.is_empty(), "queue limit reached");
-        let first: Vec<_> = receiver.try_iter().collect();
-        assert_eq!(first.len(), 64);
-        panel.sync(Some(&link));
+        assert!(!panel.out_of_sync, "nothing was lost");
+        assert_eq!(receiver.try_iter().count(), 64);
+        panel.sync(Some(&link), Some(&link));
         assert!(
             panel.outbox.is_empty(),
             "the outbox drains once there is room"
         );
-        assert_eq!(receiver.try_iter().count(), 16);
+        assert_eq!(receiver.try_iter().count(), 8);
+    }
+
+    #[test]
+    fn a_lost_command_marks_the_panel_out_of_sync_until_a_new_session() {
+        let mut panel = TriggerPanel::new();
+        let (link, _receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link), Some(&link));
+        panel.add_definition(frame_draft("A", "1")).unwrap();
+        for index in 0..400_u64 {
+            panel.set_enabled(1, index % 2 == 0);
+            panel.sync(Some(&link), Some(&link));
+        }
+        assert!(panel.out_of_sync);
+        let (link2, _receiver2) = TriggerLink::detached(2);
+        panel.sync(Some(&link2), Some(&link2));
+        assert!(!panel.out_of_sync);
+    }
+
+    #[test]
+    fn an_edit_is_one_replace_command_so_the_old_trigger_survives_a_rejection() {
+        let mut panel = TriggerPanel::new();
+        let (link, receiver) = TriggerLink::detached(1);
+        let key = panel.add_definition(frame_draft("A", "1")).unwrap();
+        panel.sync(Some(&link), Some(&link));
+        panel.update_definition(key, frame_draft("A", "2")).unwrap();
+        panel.sync(Some(&link), Some(&link));
+        let commands: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            &commands[1],
+            TriggerCommand::Replace { old, config, .. } if old.0 == 1 && config.id.0 == 2
+        ));
+    }
+
+    #[test]
+    fn engine_slots_and_buffer_budget_are_enforced_with_a_clear_message() {
+        let mut panel = TriggerPanel::new();
+        let (link, _receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link), Some(&link));
+        let key = panel.add_definition(frame_draft("A", "1")).unwrap();
+        let mut slots = 1;
+        loop {
+            match panel.update_definition(key, frame_draft("A", "1")) {
+                Ok(()) => slots += 1,
+                Err(error) => {
+                    assert!(error.contains("restart capture"), "{error}");
+                    break;
+                }
+            }
+            panel.sync(Some(&link), Some(&link));
+        }
+        assert_eq!(slots, engine_slot_limit(), "every slot is used, none lost");
+        assert!(panel.add_definition(frame_draft("B", "1")).is_err());
+
+        // Buffer budget: large pre/post counts run out before the slots do.
+        let mut panel = TriggerPanel::new();
+        panel.sync(Some(&link), Some(&link));
+        let mut big = frame_draft("big", "1");
+        big.pre_frames = crate::trigger_model::MAX_CAPTURE_FRAMES;
+        big.post_frames = crate::trigger_model::MAX_CAPTURE_FRAMES;
+        let key = panel.add_definition(big.clone()).unwrap();
+        let mut accepted = 1;
+        while panel.update_definition(key, big.clone()).is_ok() {
+            accepted += 1;
+        }
+        assert!(accepted < engine_slot_limit(), "{accepted}");
+        let error = panel.update_definition(key, big).unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+        assert!(panel.add_definition(frame_draft("small", "1")).is_ok());
     }
 
     #[test]
@@ -1099,18 +1261,18 @@ mod tests {
     fn a_new_session_clears_the_previous_status() {
         let mut panel = TriggerPanel::new();
         let (link, _receiver) = TriggerLink::detached(1);
-        panel.sync(Some(&link));
+        panel.sync(Some(&link), Some(&link));
         link.publish_for_test(TriggerStatus {
             undispatched_actions: 3,
             ..TriggerStatus::default()
         });
-        panel.sync(Some(&link));
+        panel.sync(Some(&link), Some(&link));
         assert_eq!(panel.status().undispatched_actions, 3);
         // Capture stopped: the last status stays visible.
-        panel.sync(None);
+        panel.sync(None, Some(&link));
         assert_eq!(panel.status().undispatched_actions, 3);
         let (link2, _receiver2) = TriggerLink::detached(2);
-        panel.sync(Some(&link2));
+        panel.sync(Some(&link2), Some(&link2));
         assert_eq!(panel.status().undispatched_actions, 0);
     }
 }

@@ -14,9 +14,9 @@ use canexus_core::{
     dbc::import::DbcMessage,
     event::{ChannelId, EventDirection},
     trigger::{
-        CaptureConfig, CompareOp, Condition, DataMatch, FrameCondition, IdMatch, RearmPolicy,
-        SignalCondition, SignalTest, TriggerAction, TriggerBuilder, TriggerConfig, TriggerId,
-        MAX_COUNT, MAX_DATA_MATCH_BYTES,
+        CaptureConfig, CompareOp, Condition, DataMatch, EngineLimits, FrameCondition, IdMatch,
+        RearmPolicy, SignalCondition, SignalTest, TriggerAction, TriggerBuilder, TriggerConfig,
+        TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
     },
 };
 
@@ -30,7 +30,7 @@ pub const MIN_GROUP_LEAVES: usize = 2;
 ///
 /// Bounds the retained snapshot memory: the desktop keeps a few snapshots and
 /// each holds at most `pre + post` frames.
-pub const MAX_CAPTURE_FRAMES: usize = 2_000;
+pub const MAX_CAPTURE_FRAMES: usize = 1_000;
 /// Longest time, window and holdoff the form accepts (one hour).
 pub const MAX_WINDOW_MS: u64 = 3_600_000;
 /// Longest "after start" delay (one day).
@@ -40,6 +40,30 @@ pub const MAX_AFTER_START_MS: u64 = 86_400_000;
 pub const MAX_TEXT_CHARS: usize = 64;
 /// Concurrently collecting snapshots per trigger.
 pub const SNAPSHOT_PENDING: usize = 2;
+
+/// Frames the engine may buffer across all of its trigger slots, hidden ones
+/// included (the engine cannot free a slot before the session ends).
+#[must_use]
+pub fn engine_buffer_limit() -> usize {
+    EngineLimits::default().max_total_buffered_frames
+}
+
+/// Trigger slots of one engine (a session's triggers, edits and deletions).
+#[must_use]
+pub fn engine_slot_limit() -> usize {
+    EngineLimits::default().max_triggers
+}
+
+/// Worst-case buffered frames of a configuration, by the engine's formula:
+/// `pre * (max_pending + 1) + post * max_pending`.
+#[must_use]
+pub fn buffer_bound(config: &TriggerConfig) -> usize {
+    config.capture.map_or(0, |c| {
+        c.pre_frames
+            .saturating_mul(c.max_pending.saturating_add(1))
+            .saturating_add(c.post_frames.saturating_mul(c.max_pending))
+    })
+}
 
 /// Direction restriction of a frame condition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -862,6 +886,20 @@ mod tests {
         assert!(draft.build(TriggerId(1)).is_err());
         draft.leaves = vec![LeafDraft::Signal(SignalDraft::default())];
         assert!(draft.build(TriggerId(1)).is_err());
+    }
+
+    #[test]
+    fn buffer_bound_follows_the_engine_formula_and_the_default_fits_many_triggers() {
+        let mut draft = TriggerDraft::new("T");
+        draft.pre_frames = MAX_CAPTURE_FRAMES;
+        draft.post_frames = MAX_CAPTURE_FRAMES;
+        let bound = buffer_bound(&draft.build(TriggerId(1)).unwrap());
+        assert_eq!(bound, 1_000 * 3 + 1_000 * 2);
+        assert!(engine_buffer_limit() / bound >= 50);
+        let mut engine = TriggerEngine::new(Default::default());
+        for id in 0..50 {
+            engine.add(draft.build(TriggerId(id)).unwrap()).unwrap();
+        }
     }
 
     #[test]

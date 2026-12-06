@@ -255,6 +255,7 @@ struct Panels<'a> {
     tx: Option<TxLink>,
     trigger: &'a mut trigger_panel::TriggerPanel,
     trigger_link: Option<TriggerLink>,
+    trigger_last: Option<TriggerLink>,
     trigger_jump: &'a mut Option<u64>,
 }
 
@@ -324,10 +325,12 @@ impl DockContent<Panel> for Panels<'_> {
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
             Panel::Trigger => {
-                if let Some(sequence) =
-                    self.trigger
-                        .show(ui, self.trigger_link.as_ref(), self.signals.dbc_library())
-                {
+                if let Some(sequence) = self.trigger.show(
+                    ui,
+                    self.trigger_link.as_ref(),
+                    self.trigger_last.as_ref(),
+                    self.signals.dbc_library(),
+                ) {
                     *self.trigger_jump = Some(sequence);
                 }
             }
@@ -1103,6 +1106,9 @@ struct App {
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
+    /// Link of the most recent capture; readable after it ended so the final
+    /// trigger status still reaches the panel.
+    trigger_last: Option<TriggerLink>,
     recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1300,6 +1306,7 @@ impl App {
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
+            trigger_last: None,
             recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1816,6 +1823,9 @@ impl eframe::App for App {
             .as_ref()
             .filter(|capture| !capture.is_stopping())
             .map(Capture::triggers);
+        if let Some(capture) = &self.capture {
+            self.trigger_last = Some(capture.triggers());
+        }
         let mut trigger_jump = None;
         let mut jump_to_live = None;
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
@@ -1842,6 +1852,7 @@ impl eframe::App for App {
                     tx,
                     trigger: &mut self.trigger,
                     trigger_link,
+                    trigger_last: self.trigger_last.clone(),
                     trigger_jump: &mut trigger_jump,
                 },
             )
