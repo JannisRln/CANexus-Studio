@@ -106,5 +106,11 @@ The ISO-TP integration test confirms a First Frame within a 5 ms P2 window
 and completes a 200-byte DID response after that window. The client test
 covers unrelated and short prefixes, repeated notifications and the
 inclusive transfer deadline. This extends proposed REQ-DIAG-002/004 in the
-headless client. Transport-owner wiring in the desktop and an independent
-end-to-end transaction timeout remain open.
+headless client. Transport-owner wiring in the desktop remains open.
+
+The optional `Client::begin_with_timeout` also sets a request-wide ceiling
+from proposal time. It covers TX confirmation, P2/P2* and segmented transfer.
+The earliest applicable deadline is reported to timer callers. The ceiling
+wins at an equal phase deadline, including a suppressed-positive wait.
+Tests cover timeout after a pending NRC and a second segmented start,
+suppression and confirmation ties, and successful reuse after timeout.
