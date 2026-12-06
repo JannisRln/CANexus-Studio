@@ -1,12 +1,14 @@
 # ADR-007 — ELF/DWARF Symbols, Metadata, Dashboards and Direct XCP Access
 
-**Decision status:** Accepted direction (2026-11-08)  
-**Detailed requirements status:** Proposed · **Revision:** 1.2  
+**Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05
+
+**Detailed requirements status:** Proposed · **Revision:** 1.4
+
 **Related:** [Project Model](01-project-model.md), [Signal Explorer](07-signal-workspace.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-006 Paths](18-project-configuration-path-resolution.md)
 
 ## Context and decision
 
-A2L-first workflows can generate noisy, build-dependent diffs. CANexus-Studio adopts an **ELF/DWARF-first, A2L-compatible** approach. The ELF provides build-specific symbol/type/location facts; user-authored files describe *logical identity*, *semantic metadata*, and *dashboard configuration* independently. All discoverable ELF/DWARF symbols remain available in the explorer even without explicit configuration. The architecture must not generate and commit extensive symbol/address lists on every build.
+A2L-first workflows can generate noisy, build-dependent diffs. CANexus-Studio adopts an **ELF/DWARF-first workflow with optional versionable text metadata and optional A2L interoperability**. The ELF provides build-specific symbol/type/location facts; user-authored files describe *logical identity*, *semantic metadata*, and *dashboard configuration* independently. All discoverable ELF/DWARF symbols remain available in the explorer even without explicit configuration. The architecture must not generate and commit extensive symbol/address lists on every build.
 
 The ECU checkout needs only one **mandatory** CANexus file (provisionally `canexus.toml`). Additional **optional** symbol, metadata and dashboard files can be referenced from that manifest, anywhere within permitted project-relative locations; no folder layout is mandatory. These user-maintained files are individually versionable by external Git tooling. CANexus itself does not manage Git, branches, commits or worktrees.
 
@@ -14,7 +16,7 @@ The ECU checkout needs only one **mandatory** CANexus file (provisionally `canex
 
 | Kind | Responsibility | Must not contain |
 |---|---|---|
-| Main project manifest | References ELF/A2L, symbol files, metadata files, dashboard files, logical channels | Absolute build-address caches, local user state |
+| Main project manifest | References ELF, optional A2L, symbol files, metadata files, dashboard files, logical channels | Absolute build-address caches, local user state |
 | Symbol definition | Stable aliases, qualified selectors, disambiguation/expected structural contracts | Display units, conversions, UI layout |
 | Metadata definition | Units, conversion, format, limits, descriptions, calibration semantics | Build-specific addresses, dashboard layouts |
 | Dashboard definition | One dashboard per file: stable dashboard ID, panels, bindings, layout | ELF addresses, authority to perform ECU writes |
@@ -121,7 +123,7 @@ columns = 2
 
 Symbol definitions, semantic metadata and dashboard layout are *not* duplicated across files. Dashboards refer to logical IDs, inherit applicable unit/conversion metadata and can override view-only presentation options. Missing symbols persist as unresolved references, not deleted entries. App-wide docking/personal layout is user-local by default.
 
-Configuration merge is deterministic: artifact structural facts are immutable; imported A2L may contribute protocol/semantic facts; explicit user metadata can override *semantic* fields, but cannot silently alter ELF structural facts or grant hardware permissions. Conflicting aliases/duplicate metadata definitions are diagnosed with file/field provenance, not resolved by filesystem enumeration order. No-op saves must be byte-identical; stable serialization should minimize Git diffs.
+Configuration merge is deterministic: artifact structural facts are immutable; optional imported A2L may contribute semantic/protocol facts; explicit user metadata supplies or overrides *semantic* and missing protocol facts, but cannot silently alter ELF structural facts or grant hardware permissions. Conflicting aliases/duplicate metadata definitions are diagnosed with file/field provenance, not resolved by filesystem enumeration order. No-op saves must be byte-identical; stable serialization should minimize Git diffs.
 
 ## XCP access: direct and straightforward
 
@@ -133,18 +135,18 @@ The symbol resolver must provide a usable static target address (or an explicitl
 
 Eligibility distinguishes `SymbolResolved`, `AddressResolved`, `Readable`, `DaqEligible`, `DaqConfigured`, `Writable` and `Unavailable`; these are independent capabilities, not one Boolean. DAQ configuration also depends on target event and resource information absent from ELF alone. Runtime bindings are scoped to one ECU/session/artifact and invalidated when a relevant artifact, session, memory map or target configuration changes.
 
-A2L remains an optional input/output interoperability source; ELF and A2L may be used independently or compared. A2L-only use is supported by existing product scope. Conflicting source facts are reported rather than silently overwritten. A2L export is limited to information genuinely available in the chosen supported subset.
+**Owner clarification, 2026-12-05:** A2L is optional, not excluded. This supersedes the earlier same-day ELF-only decision; the ELF/DWARF plus versionable metadata workflow must be fully usable without any A2L file. Optional A2L import/export and standalone A2L sessions remain supported product goals, with supported subsets and interoperability tests defined separately. Never generate A2L implicitly during a firmware build or project load. When ELF is available, ELF/DWARF is authoritative for build-specific symbol/type/location facts; report conflicting A2L facts instead of silently overriding them. An explicitly selected A2L-only session uses its own description and compatibility evidence, not guessed ELF bindings. Optional human-authored versionable metadata supplies units, conversions, calibration limits, logical aliases, transport endpoints, event definitions and identity contracts. No per-build address list is generated into the checkout. The existing TOML examples remain illustrative; exact schema/serialization is a separate decision and JSON or another diff-friendly format is not ruled out. Missing ECU protocol facts must be reported, not inferred from ELF.
 
 ## API boundaries
 
 Proposed reusable services / crates:
 - `canexus-debug-info`: ELF/DWARF parsing and location interpretation.
+- `canexus-a2l`: optional import/export and reconciliation; no dependency of the mandatory ELF workflow.
 - `canexus-symbols`: catalog, alias/identity resolution, type graph and structural comparison.
 - `canexus-metadata`: file loading, semantic overlays, deterministic merge and provenance.
 - `canexus-project`: manifest and file references under ADR-006.
 - `canexus-measurement`: object selection and eligibility.
 - `canexus-xcp`: transport/session, XCP read/write, DAQ, address translation and ECU errors.
-- `canexus-a2l`: optional A2L import/export and reconciliation.
 - Dashboard UI uses typed symbol references and view models, never raw DWARF or addresses directly.
 
 External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use bounded, invalidatable caches outside checkout and lazy views.
@@ -182,7 +184,7 @@ External plugins consume versioned services, not unstable internal Rust types. E
 | REQ-PROJ-013 | P0 | One manifest remains mandatory; optional symbol/metadata/dashboard files follow ADR-006 relative-path rules. |
 | REQ-PROJ-014 | P1 | No-op project load/save produces no generated files or unexpected Git diffs. |
 
-IDs above are new for this ADR; preserve already accepted IDs in earlier specifications. The previously discussed development-authorization requirements are **not adopted**. Existing A2L-only and advanced calibration requirements remain in scope; they are not implicitly deleted.
+IDs above are new for this ADR; preserve already accepted IDs in earlier specifications. The previously discussed development-authorization requirements are **not adopted**. Advanced calibration and optional A2L interoperability remain in scope; A2L is not a prerequisite for ELF-based sessions.
 
 ## Acceptance tests
 
@@ -201,14 +203,14 @@ IDs above are new for this ADR; preserve already accepted IDs in earlier specifi
 13. Two dashboards stored in separate files can be edited independently without unrelated file rewrites.
 14. Opening/closing without edits leaves the ECU checkout unchanged; cache and personal layouts remain outside.
 15. Invalid or duplicate alias/metadata definitions emit source-located diagnostics.
-16. A2L-only session continues to work; ELF/A2L conflicts are shown rather than silently merged.
+16. Open and use two ELF sessions with different metadata without any A2L file. Open two independent A2L-only ECU sessions with distinct A2L descriptions and verify each retains its own bindings and compatibility status. In a combined ELF/A2L session, report conflicting structural facts and retain the ELF values.
 17. Large symbol fixtures and malformed DWARF do not freeze UI/acquisition or cause unbounded indexing.
 
 ## Risks and non-goals
 
 ELF/DWARF does not guarantee that optimized or dynamic variables are addressable; XCP-specific event/configuration and target mapping may still be needed. Compiler-specific debug information needs coverage tests. Static pointer type exploration is not permission to read arbitrary addresses. Firmware mismatch warnings reduce but do not eliminate address risk.
 
-No mandatory generated A2L, generated per-symbol Git changes, custom Git implementation, automatic pointer graph traversal, special XCP development mode or guarantee of ECU rollback is required.
+No mandatory A2L workflow or generated per-symbol Git changes, custom Git implementation, automatic pointer graph traversal, special XCP development mode or guarantee of ECU rollback is required.
 
 ## Follow-up decisions
 

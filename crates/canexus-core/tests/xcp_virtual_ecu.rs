@@ -216,6 +216,8 @@ fn malformed_and_unsupported_commands_cannot_modify_state_or_memory() {
         &[0xff][..],
         &[0xfe, 0][..],
         &[0xfd, 0][..],
+        &[0xf5][..],
+        &[0xfa][..],
         &[0xf4, 1, 0, 0, 0, 0, 0][..],
         &[0xf4, 1, 0, 0, 0, 0, 0, 0, 0][..],
     ] {
@@ -230,7 +232,7 @@ fn malformed_and_unsupported_commands_cannot_modify_state_or_memory() {
             &[0xfe, 0x22]
         );
     }
-    for pid in [0xf0, 0xef, 0xf6, 0xf5, 0xf8, 0x00] {
+    for pid in [0xf0, 0xef, 0xf6, 0xf8, 0x00] {
         assert_eq!(ecu.process(&[pid]).unwrap().as_bytes(), &[0xfe, 0x20]);
     }
     assert_eq!(

@@ -3,7 +3,10 @@
 //! The simulator exposes explicitly mapped fixture bytes, never host memory.
 //! It does not implement a physical transport, DAQ, seed/key or write commands.
 
-use super::{AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State};
+use super::{
+    AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State,
+    MAX_IDENTITY_BYTES,
+};
 use std::time::Duration;
 
 const MAX_REGIONS: usize = 256;
@@ -53,6 +56,8 @@ pub enum ConfigError {
     EmptyOrMisalignedRegion { index: usize },
     AddressOverflow { index: usize },
     UnsortedOrOverlappingRegion { index: usize },
+    InvalidIdentityKind(u8),
+    InvalidIdentityLength,
 }
 
 /// Bounded logical XCP response with no transport headers or padding.
@@ -93,6 +98,8 @@ pub struct VirtualEcu<'a> {
     config: Config,
     regions: &'a [MemoryRegion<'a>],
     connected: bool,
+    identity: Option<(u8, &'a [u8])>,
+    identity_offset: Option<usize>,
 }
 
 impl<'a> VirtualEcu<'a> {
@@ -128,7 +135,26 @@ impl<'a> VirtualEcu<'a> {
             config,
             regions,
             connected: false,
+            identity: None,
+            identity_offset: None,
         })
+    }
+
+    /// Configures one immutable descriptive or vendor-specific identity fixture.
+    /// A vendor-specific contract may define bytes derived from an ELF build ID.
+    pub fn with_identity(mut self, kind: u8, bytes: &'a [u8]) -> Result<Self, ConfigError> {
+        if kind != 0 && kind < 128 {
+            return Err(ConfigError::InvalidIdentityKind(kind));
+        }
+        if bytes.len() > MAX_IDENTITY_BYTES
+            || (bytes.len() + 8 > usize::from(self.config.max_cto)
+                && !bytes.len().is_multiple_of(self.config.granularity.bytes()))
+        {
+            return Err(ConfigError::InvalidIdentityLength);
+        }
+        self.identity = Some((kind, bytes));
+        self.reset();
+        Ok(self)
     }
 
     /// Returns whether a normal CONNECT was accepted.
@@ -140,6 +166,7 @@ impl<'a> VirtualEcu<'a> {
     /// Resets the virtual ECU connection; fixture memory is unchanged.
     pub fn reset(&mut self) {
         self.connected = false;
+        self.identity_offset = None;
     }
 
     /// Processes one exact-length logical CTO.
@@ -152,7 +179,11 @@ impl<'a> VirtualEcu<'a> {
         if !self.connected && pid != 0xff {
             return None;
         }
+        if pid != 0xf5 || request.len() != 2 {
+            self.identity_offset = None;
+        }
         if request.len() > usize::from(self.config.max_cto) {
+            self.identity_offset = None;
             return Some(Packet::negative(ERR_CMD_SYNTAX));
         }
         let packet = match pid {
@@ -181,7 +212,9 @@ impl<'a> VirtualEcu<'a> {
                 0,
             ]),
             0xf4 if request.len() == 8 => self.short_upload(request),
-            0xff | 0xfe | 0xfd | 0xf4 => Packet::negative(ERR_CMD_SYNTAX),
+            0xfa if request.len() == 2 => self.get_id(request[1]),
+            0xf5 if request.len() == 2 => self.upload_identity(request[1]),
+            0xff | 0xfe | 0xfd | 0xf4 | 0xfa | 0xf5 => Packet::negative(ERR_CMD_SYNTAX),
             _ => Packet::negative(ERR_CMD_UNKNOWN),
         };
         Some(packet)
@@ -207,6 +240,59 @@ impl<'a> VirtualEcu<'a> {
             1,
             1,
         ])
+    }
+
+    fn get_id(&mut self, kind: u8) -> Packet {
+        let Some((configured, bytes)) = self.identity else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        if kind != configured {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let length = bytes.len() as u32;
+        let length = match self.config.byte_order {
+            ByteOrder::LittleEndian => length.to_le_bytes(),
+            ByteOrder::BigEndian => length.to_be_bytes(),
+        };
+        let inline = bytes.len() + 8 <= usize::from(self.config.max_cto);
+        let mut packet = Packet::new(&[
+            0xff,
+            u8::from(inline),
+            0,
+            0,
+            length[0],
+            length[1],
+            length[2],
+            length[3],
+        ]);
+        if inline {
+            packet.bytes[8..8 + bytes.len()].copy_from_slice(bytes);
+            packet.len = 8 + bytes.len();
+        } else {
+            self.identity_offset = Some(0);
+        }
+        packet
+    }
+
+    fn upload_identity(&mut self, elements: u8) -> Packet {
+        let (Some((_, bytes)), Some(offset)) = (self.identity, self.identity_offset.take()) else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        let width = self.config.granularity.bytes();
+        let count = usize::from(elements) * width;
+        if count == 0 || count + width > usize::from(self.config.max_cto) {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let Some(data) = bytes.get(offset..offset + count) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        let mut packet = Packet::new(&[0xff]);
+        packet.bytes[width..width + count].copy_from_slice(data);
+        packet.len = width + count;
+        if offset + count < bytes.len() {
+            self.identity_offset = Some(offset + count);
+        }
+        packet
     }
 
     fn short_upload(&self, request: &[u8]) -> Packet {
@@ -345,6 +431,30 @@ impl<'a> VirtualLink<'a> {
         timeout: Duration,
     ) -> Result<Response<'_>, LinkError> {
         let command = self.client.get_status().map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Requests the configured ECU identification.
+    pub fn get_id(
+        &mut self,
+        kind: u8,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.get_id(kind).map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Reads the next chunk of an active identification transfer.
+    pub fn upload_identity_chunk(
+        &mut self,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self
+            .client
+            .upload_identity_chunk()
+            .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
     }
 
