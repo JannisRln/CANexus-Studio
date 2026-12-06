@@ -16,6 +16,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{LoadedProject, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN};
 
@@ -32,10 +33,16 @@ pub const MAX_BACKEND_LEN: usize = 32;
 /// Longest accepted device or channel identifier.
 pub const MAX_DEVICE_ID_LEN: usize = 128;
 
+/// Distinguishes temp files of concurrent saves within one process.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Identity of one project location: its canonical absolute `canexus.toml` path.
 ///
 /// A moved or cloned project has a different key and is therefore unmapped
-/// until mapped again (DEV-DEC-020).
+/// until mapped again (DEV-DEC-020). The key is case-sensitive, also on
+/// case-insensitive file systems: a differently cased path is a new identity
+/// and stays unmapped (fail-safe). Paths that are not valid UTF-8 cannot be
+/// mapped and yield [`MapError::InvalidKey`].
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ProjectKey(String);
 
@@ -107,6 +114,9 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 ///
 /// `backend` is a lowercase identifier such as `socketcan`, `pcan`, `vector`
 /// or `virtual`; unknown backends are accepted so plugins can add their own.
+/// Device and channel identifiers are compared case-sensitively. A selector
+/// without a channel covers the whole device and therefore overlaps every
+/// selector with the same backend and device.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DeviceSelector {
     backend: String,
@@ -145,6 +155,14 @@ impl DeviceSelector {
             device: device.to_owned(),
             channel: channel.map(str::to_owned),
         })
+    }
+
+    /// True if both selectors could claim the same physical channel.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.backend == other.backend
+            && self.device == other.device
+            && (self.channel.is_none() || other.channel.is_none() || self.channel == other.channel)
     }
 
     /// Backend identifier.
@@ -238,6 +256,7 @@ fn io_error(error: &io::Error) -> MapError {
 
 /// Resolution state of one logical channel (or stale entry).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ChannelState {
     /// Exactly one mapping, not shared with another channel of this project.
     Mapped(DeviceSelector),
@@ -410,10 +429,17 @@ impl LocalChannelMap {
     }
 
     /// Writes the store atomically: temp file in the same directory, flush,
-    /// then rename over the target. Parent directories are created.
+    /// rename over the target, then a best-effort directory sync on Unix.
+    /// Parent directories are created.
     ///
     /// An existing store that is unreadable, corrupt or from a newer schema is
     /// never overwritten: the corresponding error is returned instead.
+    ///
+    /// The temp name is unique per call (process id, counter and clock), and a
+    /// call only ever removes a temp file it created itself. Concurrent saves
+    /// never corrupt the file, but read-modify-write cycles are last-writer-wins:
+    /// there is no cross-process lock (DEV-DEC-020). A symlinked store path is
+    /// replaced by the new file, not followed.
     pub fn save(&self, path: &Path) -> Result<(), MapError> {
         Self::load(path)?;
         let text = self.render();
@@ -429,12 +455,22 @@ impl LocalChannelMap {
             _ => Path::new("."),
         };
         fs::create_dir_all(dir).map_err(|e| io_error(&e))?;
-        let temp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp = dir.join(format!(
+            ".{file_name}.{}.{}.{nonce:x}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create_new` fails if the name exists, so a temp is removed only if
+        // this call created it.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| io_error(&e))?;
         let written = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -443,6 +479,10 @@ impl LocalChannelMap {
         if let Err(error) = written {
             let _ = fs::remove_file(&temp);
             return Err(io_error(&error));
+        }
+        #[cfg(unix)]
+        if let Ok(directory) = fs::File::open(dir) {
+            let _ = directory.sync_all();
         }
         Ok(())
     }
@@ -469,7 +509,18 @@ impl LocalChannelMap {
         if let Some(label) = label.filter(|l| l.len() <= 256 && !l.chars().any(char::is_control)) {
             entry.label = Some(label.to_owned());
         }
-        entry.channels.insert(channel.to_owned(), selector);
+        let previous = entry.channels.insert(channel.to_owned(), selector);
+        if self.render().len() as u64 > MAX_MAP_FILE_BYTES {
+            let entry = self.projects.entry(project.clone()).or_default();
+            match previous {
+                Some(old) => entry.channels.insert(channel.to_owned(), old),
+                None => entry.channels.remove(channel),
+            };
+            if entry.channels.is_empty() {
+                self.projects.remove(project);
+            }
+            return Err(MapError::TooLarge);
+        }
         Ok(())
     }
 
@@ -487,32 +538,37 @@ impl LocalChannelMap {
 
     /// Resolves the declared logical channels of `project`.
     ///
-    /// Declared channels come first in name order, then stale entries. Only an
-    /// explicit mapping ever yields a device; an unmapped channel stays
-    /// [`ChannelState::Unmapped`] even if exactly one device exists (CR-007).
+    /// The key is derived from the project's own file path, so a mismatched
+    /// key and project cannot be passed. Declared channels come first in name
+    /// order, then stale entries. Only an explicit mapping ever yields a
+    /// device; an unmapped channel stays [`ChannelState::Unmapped`] even if
+    /// exactly one device exists (CR-007).
+    ///
+    /// Two channels are [`ChannelState::Ambiguous`] if their selectors overlap
+    /// (see [`DeviceSelector::overlaps`]).
     ///
     /// A mapping is not a transmit authorization: TX needs the per-session
     /// arming and confirmation of DEV-DEC-016 regardless of this result.
-    #[must_use]
-    pub fn resolve(&self, key: &ProjectKey, project: &LoadedProject) -> Vec<ResolvedChannel> {
+    pub fn resolve(&self, project: &LoadedProject) -> Result<Vec<ResolvedChannel>, MapError> {
+        let key = ProjectKey::from_project(project)?;
         let empty = ChannelEntries::new();
-        let entries = self.projects.get(key).map_or(&empty, |p| &p.channels);
-        let mut users: BTreeMap<&DeviceSelector, Vec<&String>> = BTreeMap::new();
-        for name in project.definition.channels.keys() {
-            if let Some(selector) = entries.get(name) {
-                users.entry(selector).or_default().push(name);
-            }
-        }
+        let entries = self.projects.get(&key).map_or(&empty, |p| &p.channels);
+        let declared = &project.definition.channels;
         let mut rows = Vec::new();
-        for name in project.definition.channels.keys() {
+        for name in declared.keys() {
             let state = match entries.get(name) {
                 None => ChannelState::Unmapped,
                 Some(selector) => {
-                    let sharing = &users[selector];
-                    if sharing.len() > 1 {
+                    let mut channels: Vec<String> = entries
+                        .iter()
+                        .filter(|(other, s)| declared.contains_key(*other) && selector.overlaps(s))
+                        .map(|(other, _)| other.clone())
+                        .collect();
+                    channels.sort();
+                    if channels.len() > 1 {
                         ChannelState::Ambiguous {
                             selector: selector.clone(),
-                            channels: sharing.iter().map(|s| (*s).clone()).collect(),
+                            channels,
                         }
                     } else {
                         ChannelState::Mapped(selector.clone())
@@ -525,14 +581,14 @@ impl LocalChannelMap {
             });
         }
         for (name, selector) in entries {
-            if !project.definition.channels.contains_key(name) {
+            if !declared.contains_key(name) {
                 rows.push(ResolvedChannel {
                     name: name.clone(),
                     state: ChannelState::MappingRefersToUnknownChannel(selector.clone()),
                 });
             }
         }
-        rows
+        Ok(rows)
     }
 }
 

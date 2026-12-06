@@ -39,8 +39,8 @@ fn distinct_projects_resolve_independently() {
     let mut map = LocalChannelMap::new();
     map.set_mapping(&ka, Some("ECU"), "CAN1", sel("socketcan", "can0"))
         .unwrap();
-    let ra = map.resolve(&ka, &pa);
-    let rb = map.resolve(&kb, &pb);
+    let ra = map.resolve(&pa).unwrap();
+    let rb = map.resolve(&pb).unwrap();
     assert_eq!(
         state(&ra, "CAN1"),
         &ChannelState::Mapped(sel("socketcan", "can0"))
@@ -60,8 +60,7 @@ fn relocated_project_is_unmapped() {
     let new_dir = tmp.path().join("new");
     fs::rename(tmp.path().join("old"), &new_dir).unwrap();
     let moved = load(&new_dir.join("canexus.toml")).unwrap();
-    let new_key = ProjectKey::from_project(&moved).unwrap();
-    let rows = map.resolve(&new_key, &moved);
+    let rows = map.resolve(&moved).unwrap();
     assert!(rows.iter().all(|r| r.state == ChannelState::Unmapped));
 }
 
@@ -78,7 +77,7 @@ fn stale_and_ambiguous_entries_are_reported_not_deleted() {
         .unwrap();
     map.set_mapping(&key, None, "CAN2", sel("socketcan", "can0"))
         .unwrap();
-    let rows = map.resolve(&key, &project);
+    let rows = map.resolve(&project).unwrap();
     assert_eq!(
         state(&rows, "GONE"),
         &ChannelState::MappingRefersToUnknownChannel(sel("virtual", "v0"))
@@ -90,7 +89,7 @@ fn stale_and_ambiguous_entries_are_reported_not_deleted() {
         }
     }
     // Reporting must not delete the stale entry.
-    assert_eq!(map.resolve(&key, &project).len(), 3);
+    assert_eq!(map.resolve(&project).unwrap().len(), 3);
 }
 
 #[test]
@@ -170,7 +169,7 @@ fn nothing_is_written_inside_the_project_directory() {
     map.set_mapping(&key, None, "CAN1", sel("socketcan", "can0"))
         .unwrap();
     map.save(&store).unwrap();
-    let _ = map.resolve(&key, &project);
+    let _ = map.resolve(&project).unwrap();
     assert_eq!(listing(dir), before);
     assert_eq!(fs::read(&file).unwrap(), content);
 }
@@ -181,4 +180,115 @@ fn invalid_inputs_are_rejected() {
     assert!(DeviceSelector::new("Bad Backend", "d", None).is_err());
     assert!(DeviceSelector::new("pcan", "", None).is_err());
     assert!(ProjectKey::from_project_file(Path::new("relative/canexus.toml")).is_err());
+}
+
+#[test]
+fn whole_device_selector_overlaps_channel_selector() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = load(&project_in(tmp.path(), "p")).unwrap();
+    let key = ProjectKey::from_project(&project).unwrap();
+    let mut map = LocalChannelMap::new();
+    map.set_mapping(&key, None, "CAN1", sel("vector", "VN1610"))
+        .unwrap();
+    map.set_mapping(
+        &key,
+        None,
+        "CAN2",
+        DeviceSelector::new("vector", "VN1610", Some("2")).unwrap(),
+    )
+    .unwrap();
+    let rows = map.resolve(&project).unwrap();
+    assert!(matches!(
+        state(&rows, "CAN1"),
+        ChannelState::Ambiguous { .. }
+    ));
+    assert!(matches!(
+        state(&rows, "CAN2"),
+        ChannelState::Ambiguous { .. }
+    ));
+    // Different channels on one device, and different device case, do not overlap.
+    map.set_mapping(
+        &key,
+        None,
+        "CAN1",
+        DeviceSelector::new("vector", "VN1610", Some("1")).unwrap(),
+    )
+    .unwrap();
+    let rows = map.resolve(&project).unwrap();
+    assert!(matches!(state(&rows, "CAN1"), ChannelState::Mapped(_)));
+    map.set_mapping(&key, None, "CAN2", sel("vector", "vn1610"))
+        .unwrap();
+    let rows = map.resolve(&project).unwrap();
+    assert!(matches!(state(&rows, "CAN2"), ChannelState::Mapped(_)));
+}
+
+#[test]
+fn hostile_key_and_names_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("we\"ird.dir [x]");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("canexus.toml");
+    fs::write(&file, ECU).unwrap();
+    let key = ProjectKey::from_project_file(&file).unwrap();
+    let mut map = LocalChannelMap::new();
+    map.set_mapping(&key, Some("a\\b\"c"), "CAN1", sel("virtual", "v\"0"))
+        .unwrap();
+    let store = tmp.path().join("m.toml");
+    map.save(&store).unwrap();
+    assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
+}
+
+#[test]
+fn set_mapping_fails_early_when_store_would_be_too_large() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = LocalChannelMap::new();
+    let long = "d".repeat(128);
+    let mut failed = false;
+    for i in 0..1024 {
+        let key =
+            ProjectKey::from_project_file(&tmp.path().join(format!("p{i}-{}", "x".repeat(900))))
+                .unwrap();
+        for c in 0..32 {
+            let r = map.set_mapping(&key, None, &format!("C{c}"), sel("virtual", &long));
+            if r == Err(MapError::TooLarge) {
+                failed = true;
+                break;
+            }
+            r.unwrap();
+        }
+        if failed {
+            break;
+        }
+    }
+    assert!(failed);
+    let store = tmp.path().join("m.toml");
+    map.save(&store).unwrap();
+    assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
+}
+
+#[test]
+fn concurrent_saves_leave_a_valid_store_and_no_temp_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(tmp.path().join("cfg").join("m.toml"));
+    let key = ProjectKey::from_project_file(&project_in(tmp.path(), "p")).unwrap();
+    let handles: Vec<_> = (0..4)
+        .map(|n| {
+            let (store, key) = (store.clone(), key.clone());
+            std::thread::spawn(move || {
+                for i in 0..25 {
+                    let mut map = LocalChannelMap::new();
+                    map.set_mapping(&key, None, "CAN1", sel("virtual", &format!("v{n}-{i}")))
+                        .unwrap();
+                    // Cleanly succeeds or fails; never corrupts.
+                    let _ = map.save(&store);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(LocalChannelMap::load(&store).is_ok());
+    let names: Vec<_> = fs::read_dir(store.parent().unwrap()).unwrap().collect();
+    assert_eq!(names.len(), 1);
 }

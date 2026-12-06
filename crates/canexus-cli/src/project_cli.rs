@@ -133,14 +133,13 @@ fn check(path: &Path) -> ExitCode {
 
 /// Prints the local channel mapping state of every logical channel (read-only).
 fn channels(path: &Path, store: &Path) -> ExitCode {
-    use canexus_project::{ChannelState, LocalChannelMap, ProjectKey};
+    use canexus_project::{ChannelState, LocalChannelMap};
     let result = absolute_argument(path)
         .map_err(|e| e.to_string())
         .and_then(|abs| load(&abs).map_err(|e| e.to_string()))
         .and_then(|project| {
-            let key = ProjectKey::from_project(&project).map_err(|e| e.to_string())?;
             let map = LocalChannelMap::load(store).map_err(|e| e.to_string())?;
-            Ok(map.resolve(&key, &project))
+            map.resolve(&project).map_err(|e| e.to_string())
         });
     let rows = match result {
         Ok(rows) => rows,
@@ -149,7 +148,14 @@ fn channels(path: &Path, store: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !store.exists() {
+        eprintln!(
+            "canexus-cli: note: map store `{}` does not exist; all channels are unmapped",
+            store.display()
+        );
+    }
     let mut report = String::new();
+    let mut all_mapped = true;
     for row in &rows {
         let text = match &row.state {
             ChannelState::Mapped(s) => format!("mapped {s}"),
@@ -158,16 +164,23 @@ fn channels(path: &Path, store: &Path) -> ExitCode {
                 format!("stale-mapping {s} (channel not declared in project)")
             }
             ChannelState::Ambiguous { selector, channels } => {
-                format!("ambiguous {selector} shared by {}", channels.join(","))
+                format!("ambiguous {selector} shared by {channels:?}")
             }
+            _ => "unknown-state".to_owned(),
         };
-        let _ = writeln!(report, "{} {}", row.name, text);
+        all_mapped &= matches!(row.state, ChannelState::Mapped(_));
+        // Debug formatting quotes and escapes hostile names.
+        let _ = writeln!(report, "{:?} {}", row.name, text);
     }
     if let Err(error) = std::io::stdout().lock().write_all(report.as_bytes()) {
         eprintln!("canexus-cli: cannot write report: {error}");
         return ExitCode::from(2);
     }
-    ExitCode::SUCCESS
+    if all_mapped {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn resource_line(resource: &ResolvedResource) -> String {
