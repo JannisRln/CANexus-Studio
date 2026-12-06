@@ -31,6 +31,14 @@ reader/replay engine, Trace panels.
   Max, seek slider, `position / duration`, frames emitted, Close; status line with recording state, frames, bytes,
   segments, lost and error text. While an offline source is open it replaces the live snapshot in all Trace panels;
   live capture continues underneath and returns on Close. With no recording or offline source, capture is unchanged.
+  A second row adds range and loop controls (REQ-TX-016, Proposed): a Loop checkbox, range start/end inputs in seconds
+  relative to the recording start with "Set start/end from position", Apply range and Clear range, and a summary of
+  the active range and completed loop iterations. Commands travel over the worker command channel; typed engine
+  errors (`InvalidRange`, `RangeOutOfBounds`, `LoopNeedsBounds`) appear as readable messages while the previous range
+  stays active. Replayed frames keep their source timestamps. Accessible names: "Replay Loop", "Replay range start
+  seconds", "Replay range end seconds", "Replay set range start from position", "Replay set range end from position",
+  "Replay apply range", "Replay clear range".
+
   Replay is virtual only; nothing is transmitted.
 
 ## Traceability
