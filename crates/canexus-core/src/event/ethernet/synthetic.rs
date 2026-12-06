@@ -164,6 +164,17 @@ impl<'a> VirtualEthernetAdapter<'a> {
         self.fixtures.len() - self.next
     }
 
+    /// Captures the scheduler cursor for session admission rollback.
+    pub(crate) const fn checkpoint(&self) -> (usize, u64) {
+        (self.next, self.now)
+    }
+
+    /// Restores only fixture progress after session shutdown rejects admission.
+    pub(crate) fn restore_checkpoint(&mut self, checkpoint: (usize, u64)) {
+        self.next = checkpoint.0;
+        self.now = checkpoint.1;
+    }
+
     /// Starts this single-use source.
     pub fn start(&mut self) -> Result<(), IngestError> {
         match self.state {

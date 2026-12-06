@@ -571,9 +571,20 @@ impl EthernetCaptureInput {
         adapter: &mut VirtualEthernetAdapter<'_>,
         ticks: u64,
     ) -> Result<bool, SessionError> {
+        self.poll_virtual_with_hook(generation, adapter, ticks, || {})
+    }
+
+    fn poll_virtual_with_hook(
+        &self,
+        generation: Generation,
+        adapter: &mut VirtualEthernetAdapter<'_>,
+        ticks: u64,
+        after_alloc: impl FnOnce(),
+    ) -> Result<bool, SessionError> {
         #[cfg(feature = "publication-benchmark")]
         let received_at = Instant::now();
         let shared = self.resolve(generation)?;
+        let checkpoint = adapter.checkpoint();
         let event = {
             let state = shared.state.lock().expect("capture state");
             state.require_running()?;
@@ -587,12 +598,16 @@ impl EthernetCaptureInput {
         };
         // Fixture advancement is fenced atomically above; parsing and payload
         // backing are shared with direct admission and run outside the lock.
-        shared.admit_ethernet_event(
+        let admission = shared.admit_ethernet_event(
             event,
-            || {},
+            after_alloc,
             #[cfg(feature = "publication-benchmark")]
             received_at,
-        )?;
+        );
+        if matches!(admission, Err(SessionError::Stopped)) {
+            adapter.restore_checkpoint(checkpoint);
+        }
+        admission?;
         Ok(true)
     }
 }
@@ -1184,6 +1199,73 @@ mod tests {
         drop(receiver);
         assert!(budget.live_bytes() <= baseline);
         assert_eq!(budget.live_bytes(), 0);
+    }
+
+    #[test]
+    fn ethernet_fixture_stop_before_admission_restores_cursor_and_refunds() {
+        use crate::event::{ethernet::synthetic::EthernetFixture, ChannelId, EventDirection};
+
+        let source = SourceId::new(8);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 2, 1).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+        let budget = BatchBudget::new(inline * 2 + 4096);
+        let session = EthernetCaptureSession::start(config, budget.clone(), &[source]).unwrap();
+        let input = session.input();
+        let generation = input.generation();
+        let mut bytes = [0x5a_u8; 60];
+        bytes[..6].fill(0xff);
+        bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let fixtures = [EthernetFixture {
+            at_tick: 5,
+            channel: ChannelId::new(1),
+            direction: EventDirection::Rx,
+            bytes: &bytes,
+        }];
+        let mut adapter = VirtualEthernetAdapter::new(
+            source,
+            ClockDomainId::new(9),
+            TimestampResolution::new(1, 1).unwrap(),
+            &fixtures,
+        )
+        .unwrap();
+        adapter.start().unwrap();
+
+        let mut allocated_bytes = 0;
+        let mut stopped_status = None;
+        assert_eq!(
+            input.poll_virtual_with_hook(generation, &mut adapter, 5, || {
+                allocated_bytes = budget.live_bytes();
+                stopped_status = Some(session.stop());
+            }),
+            Err(SessionError::Stopped)
+        );
+
+        assert!(allocated_bytes > 0);
+        assert_eq!(budget.live_bytes(), 0, "rejected payload must be refunded");
+        assert_eq!(
+            adapter.now_ticks(),
+            0,
+            "stopped admission restores the clock"
+        );
+        assert_eq!(
+            adapter.remaining(),
+            1,
+            "stopped admission restores the fixture"
+        );
+        let status = stopped_status.expect("the hook stopped the session");
+        assert_eq!(status.sources[0].ingest.accepted_events, 0);
+        assert_eq!(status.sources[0].payload_rejections, 0);
+        assert_eq!(status.sources[0].budget_rejections, 0);
+
+        let still_due = adapter.poll(5).unwrap().unwrap();
+        assert_eq!(still_due.id.sequence, 0);
+        assert_eq!(still_due.value, &bytes);
     }
 
     #[test]
