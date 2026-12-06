@@ -303,27 +303,30 @@ impl TxLink {
             })
     }
 
-    /// Replaces the worker-side registry of Send row definitions that
-    /// trigger actions start from. At most [`MAX_JOB_ROWS`] rows are kept.
-    ///
-    /// Never blocks: if the worker is reading the registry at this very
-    /// moment the call returns `false` and the caller retries next frame.
-    pub fn publish_jobs(&self, rows: BTreeMap<RowId, RowDefinition>) -> bool {
+    /// Marks the Send rows as edited and returns the new edit generation.
+    /// Until [`Self::publish_jobs_at`] stores that generation the worker
+    /// refuses trigger-initiated starts (registry stale).
+    pub fn mark_rows_edited(&self) -> u64 {
+        self.jobs.mark_edited()
+    }
+
+    /// Publishes the Send row definitions of edit generation `generation`
+    /// (at most [`MAX_JOB_ROWS`] rows). Never blocks: `false` means the
+    /// worker was reading at that moment and the caller retries next frame.
+    pub fn publish_jobs_at(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
         let mut rows = rows;
         while rows.len() > MAX_JOB_ROWS {
             rows.pop_last();
         }
-        match self.jobs.try_lock() {
-            Ok(mut jobs) => {
-                *jobs = rows;
-                true
-            }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                *poisoned.into_inner() = rows;
-                true
-            }
-            Err(std::sync::TryLockError::WouldBlock) => false,
-        }
+        self.jobs.replace(rows, generation)
+    }
+
+    /// Marks an edit and publishes `rows` in one step (tests and callers
+    /// that have no pending retry).
+    #[cfg(test)]
+    pub fn publish_jobs(&self, rows: BTreeMap<RowId, RowDefinition>) -> bool {
+        let generation = self.mark_rows_edited();
+        self.publish_jobs_at(rows, generation)
     }
 
     /// Requests the central stop. Never lost: it is a flag the worker checks
@@ -342,6 +345,12 @@ impl TxLink {
     #[cfg(test)]
     pub(crate) fn pending_safety(&self) -> u8 {
         self.safety.load(Ordering::SeqCst)
+    }
+
+    /// The registered definition of a row, for tests.
+    #[cfg(test)]
+    pub(crate) fn registered_job(&self, row: RowId) -> Option<RowDefinition> {
+        self.jobs.get(row)
     }
 
     /// A link without a worker, for tests: returns the command receiver.
@@ -818,20 +827,7 @@ fn run(
         }
         // Safety requests first: they cannot be lost to a full queue. Queued
         // starts are discarded so nothing restarts after a central stop.
-        let flags = tx.safety.swap(0, Ordering::SeqCst);
-        if flags != 0 {
-            while let Ok(request) = tx.commands.try_recv() {
-                if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
-                    runtime.engine.apply(request, now);
-                }
-            }
-            if flags & SAFETY_DISARM != 0 {
-                runtime.engine.apply(TxCommand::Arm(false), now);
-            }
-            if flags & SAFETY_STOP_ALL != 0 {
-                runtime.engine.apply(TxCommand::StopAll, now);
-            }
-        }
+        let stop_requested = apply_safety_flags(tx, &mut runtime.engine, now);
         // Evaluate triggers and dispatch their TX and logging actions on this
         // thread, after the safety flags above, so a disarm or Stop all
         // requested by the UI always wins over a start in the same pass.
@@ -844,6 +840,7 @@ fn run(
                 &mut runtime.engine,
                 tx.jobs,
                 triggers.logging,
+                stop_requested,
                 now,
             );
         }
@@ -933,6 +930,30 @@ fn run(
         history: Some(history),
     }));
     Ok(())
+}
+
+/// Applies the UI's never-lost safety requests (Stop all, disarm) to the TX
+/// engine and discards queued starts. The worker runs this before trigger
+/// actions are dispatched in the same pass, so a pending disarm or Stop all
+/// always wins over a trigger-initiated start. Returns whether a safety
+/// request was handled; the caller then blocks trigger starts for this pass.
+fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> bool {
+    let flags = tx.safety.swap(0, Ordering::SeqCst);
+    if flags == 0 {
+        return false;
+    }
+    while let Ok(request) = tx.commands.try_recv() {
+        if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
+            engine.apply(request, now);
+        }
+    }
+    if flags & SAFETY_DISARM != 0 {
+        engine.apply(TxCommand::Arm(false), now);
+    }
+    if flags & SAFETY_STOP_ALL != 0 {
+        engine.apply(TxCommand::StopAll, now);
+    }
+    true
 }
 
 /// Offers a delivered batch to the signal decoder without ever blocking.
@@ -2026,15 +2047,15 @@ mod tests {
             let _ = recording.tick(true);
             link.status().actions.logging_ignored >= 1
         });
-        assert_eq!(applied[0], LoggingOutcome::Started);
+        assert_eq!(applied[0], LoggingOutcome::StartRequested);
         assert!(applied[1..]
             .iter()
             .all(|outcome| *outcome == LoggingOutcome::AlreadyRecording));
         let stats = link.status().actions;
-        assert_eq!(stats.logging_started, 1);
+        assert_eq!(stats.logging_start_requested, 1);
         assert!(recording.is_recording());
         // StopLogging is applied by the same path and ignored when idle.
-        assert_eq!(recording.trigger_stop(), LoggingOutcome::Stopped);
+        assert_eq!(recording.trigger_stop(), LoggingOutcome::StopRequested);
         stop_and_wait(&mut capture);
         for _ in 0..200 {
             let _ = recording.tick(false);
@@ -2048,5 +2069,85 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().next().is_some(),
             "a recording directory was created"
         );
+    }
+
+    #[test]
+    fn a_pending_disarm_or_stop_all_wins_over_a_trigger_start_in_the_same_pass() {
+        use crate::trigger_actions::dispatch;
+        for flag in [SAFETY_DISARM, SAFETY_STOP_ALL] {
+            let (link, receiver) = TxLink::detached();
+            let status = Mutex::new(TxStatus::default());
+            let port = TxPort {
+                commands: &receiver,
+                status: &status,
+                safety: &link.safety,
+                jobs: &link.jobs,
+            };
+            publish_test_row(&link, Schedule::OneShot);
+            let mut engine = TxEngine::new();
+            engine.apply(TxCommand::Arm(true), Duration::ZERO);
+            // A running job and a firing that wants to (re)start another one.
+            link.safety.fetch_or(flag, Ordering::SeqCst);
+            let mut host = TriggerHost::new();
+            let origin = crate::trigger_host::ActionOrigin {
+                trigger: TriggerId(1),
+                firing: 1,
+                at: Duration::ZERO,
+            };
+            let effect = crate::trigger_host::Effect {
+                origin,
+                kind: crate::trigger_host::EffectKind::StartTx(TxJobRef(1)),
+            };
+            // The worker's order inside one pass: safety flags, then dispatch.
+            let blocked = apply_safety_flags(&port, &mut engine, Duration::ZERO);
+            assert!(blocked);
+            dispatch(
+                &mut host,
+                vec![effect],
+                &mut engine,
+                &link.jobs,
+                &LoggingQueue::default(),
+                blocked,
+                Duration::ZERO,
+            );
+            assert!(!engine.is_running(1));
+            assert!(engine.step(Duration::from_secs(1), 16).is_empty());
+            if flag == SAFETY_DISARM {
+                assert_eq!(host.status().actions.tx_refused_disarmed, 1);
+            } else {
+                // Stop all keeps the session armed, yet nothing starts.
+                assert!(engine.is_armed());
+                assert_eq!(host.status().actions.tx_rejected, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_logging_during_the_recorder_start_ends_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recording = RecordingUi::new();
+        recording.set_directory(&dir.path().display().to_string());
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start(
+            Arc::new(Mutex::new(Snapshot::default())),
+            manager.clone(),
+            Arc::new(Mutex::new(PageRequests::default())),
+            recording.tap(),
+            None,
+        )
+        .unwrap();
+        wait_until("capture epoch", || recording.tap().epoch().is_some());
+        assert_eq!(
+            recording.trigger_start(true, Some(manager.recorder_budget())),
+            LoggingOutcome::StartRequested
+        );
+        // No tick yet: the recorder is still starting.
+        assert_eq!(recording.trigger_stop(), LoggingOutcome::StopRequested);
+        wait_until("the recording to finish", || {
+            let _ = recording.tick(true);
+            !recording.is_active() && !recording.is_recording()
+        });
+        assert!(!recording.is_recording(), "the recording did not run on");
+        stop_and_wait(&mut capture);
     }
 }

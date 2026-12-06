@@ -110,7 +110,68 @@ pub struct RowDefinition {
 /// entries, so it is bounded by construction); the capture worker only reads
 /// one entry at the moment a trigger fires. A row that was deleted is gone,
 /// so a trigger referencing it is refused.
-pub type JobRegistry = std::sync::Arc<std::sync::Mutex<BTreeMap<RowId, RowDefinition>>>;
+///
+/// Edits are versioned: the UI bumps the *edit generation* synchronously
+/// when a row changes ([`Self::mark_edited`]) and stores the generation it
+/// published ([`Self::replace`]). While `published < edit` the registry is
+/// [stale](Self::is_stale) and the worker refuses trigger starts instead of
+/// sending an old definition.
+#[derive(Debug, Default)]
+pub struct JobTable {
+    rows: std::sync::Mutex<BTreeMap<RowId, RowDefinition>>,
+    edit_generation: std::sync::atomic::AtomicU64,
+    published_generation: std::sync::atomic::AtomicU64,
+}
+
+impl JobTable {
+    /// Records that a row changed; returns the new edit generation.
+    pub fn mark_edited(&self) -> u64 {
+        self.edit_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Whether an edit has not been published yet.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < self
+                .edit_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Replaces the rows with the state of edit generation `generation`
+    /// without blocking. Returns `false` (nothing changed) if the worker is
+    /// reading right now; the caller retries on the next frame. The previous
+    /// map is dropped after the lock is released.
+    pub fn replace(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+        let old = match self.rows.try_lock() {
+            Ok(mut guard) => std::mem::replace(&mut *guard, rows),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::replace(&mut *poisoned.into_inner(), rows)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.published_generation
+            .fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
+        drop(old);
+        true
+    }
+
+    /// The definition of one row (worker side; clones a single entry).
+    #[must_use]
+    pub fn get(&self, row: RowId) -> Option<RowDefinition> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&row)
+            .cloned()
+    }
+}
+
+/// Shared handle to the [`JobTable`].
+pub type JobRegistry = std::sync::Arc<JobTable>;
 
 /// A request from the UI thread to the transmit engine.
 #[derive(Clone, Debug)]

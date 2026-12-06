@@ -18,6 +18,10 @@
 //! in [`TriggerStatus::undispatched_actions`] and never executed. The host
 //! never arms transmission (DEV-DEC-016).
 //!
+//! A `Once` trigger is spent when it fires, even if its StartTx was refused
+//! (disarmed, stale or missing row) or its logging request was ignored; it
+//! needs a re-arm to fire again.
+//!
 //! # Core limitation
 //!
 //! The engine has no remove operation. A removed or edited trigger is
@@ -110,10 +114,12 @@ pub struct LoggingRequest {
 /// What the UI thread did with a logging request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoggingOutcome {
-    /// The recorder is starting (its own status shows later failures).
-    Started,
-    /// The recorder was told to finalize.
-    Stopped,
+    /// A recorder start was requested; the recorder starts on a background
+    /// thread and its own status shows a later failure.
+    StartRequested,
+    /// A recorder stop was requested (finalizing is asynchronous; a stop
+    /// during the recorder's start is deferred until it is up).
+    StopRequested,
     /// Ignored: a recording is already active or finalizing.
     AlreadyRecording,
     /// Ignored: no output directory is set.
@@ -131,6 +137,8 @@ pub enum TxOutcome {
     Started,
     /// Refused because transmission is not armed. The host never arms.
     RefusedDisarmed,
+    /// Refused because a Send row edit was not yet published to the worker.
+    RefusedStale,
     /// Refused because the Send row is missing, deleted or invalid.
     RefusedMissingRow(String),
     /// The TX engine refused the start (for example already running).
@@ -148,6 +156,8 @@ pub struct ActionStats {
     pub tx_started: u64,
     /// StartTx actions refused because transmission was disarmed.
     pub tx_refused_disarmed: u64,
+    /// StartTx actions refused because a row edit was not published yet.
+    pub tx_refused_stale: u64,
     /// StartTx actions refused because the row was missing or invalid.
     pub tx_refused_missing_row: u64,
     /// StartTx actions the TX engine rejected (for example already running).
@@ -158,10 +168,10 @@ pub struct ActionStats {
     pub tx_stop_not_running: u64,
     /// Logging requests handed to the UI thread.
     pub logging_forwarded: u64,
-    /// StartLogging requests that started the recorder.
-    pub logging_started: u64,
-    /// StopLogging requests that stopped the recorder.
-    pub logging_stopped: u64,
+    /// StartLogging requests applied (recorder start requested).
+    pub logging_start_requested: u64,
+    /// StopLogging requests applied (recorder stop requested).
+    pub logging_stop_requested: u64,
     /// Logging requests the UI ignored (already recording, no directory,
     /// not recording, unavailable).
     pub logging_ignored: u64,
@@ -631,6 +641,10 @@ impl TriggerHost {
                     "Start TX refused: transmission is not armed ({row}); arm it in the Send panel"
                 )
             }
+            TxOutcome::RefusedStale => {
+                self.actions.tx_refused_stale += 1;
+                format!("Start TX refused: {row}: Send rows were just edited; the new definition is not published yet")
+            }
             TxOutcome::RefusedMissingRow(reason) => {
                 self.actions.tx_refused_missing_row += 1;
                 format!("Start TX refused: {row}: {reason}")
@@ -668,13 +682,13 @@ impl TriggerHost {
 
     fn logging_outcome(&mut self, request: LoggingRequest, outcome: LoggingOutcome) {
         let text = match outcome {
-            LoggingOutcome::Started => {
-                self.actions.logging_started += 1;
-                "Start logging: recording started (frames before the trigger are not recorded)"
+            LoggingOutcome::StartRequested => {
+                self.actions.logging_start_requested += 1;
+                "Start logging: recording start requested (frames before the trigger are not recorded)"
             }
-            LoggingOutcome::Stopped => {
-                self.actions.logging_stopped += 1;
-                "Stop logging: recording stopped"
+            LoggingOutcome::StopRequested => {
+                self.actions.logging_stop_requested += 1;
+                "Stop logging: recording stop requested"
             }
             LoggingOutcome::AlreadyRecording => {
                 self.actions.logging_ignored += 1;

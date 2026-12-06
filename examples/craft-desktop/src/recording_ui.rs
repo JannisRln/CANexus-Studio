@@ -161,17 +161,19 @@ impl RecordingUi {
         match recorder_budget {
             Some(budget) if capture_running => {
                 self.controller.start(budget);
-                LoggingOutcome::Started
+                LoggingOutcome::StartRequested
             }
             _ => LoggingOutcome::Unavailable,
         }
     }
 
-    /// Applies a trigger-forwarded StopLogging; ignored unless recording.
+    /// Applies a trigger-forwarded StopLogging; ignored unless recording or
+    /// starting. A stop while the recorder is still starting is deferred and
+    /// applied as soon as it is up, so the recording does not run on.
     pub fn trigger_stop(&mut self) -> LoggingOutcome {
-        if self.controller.is_recording() {
+        if self.controller.is_recording() || self.controller.is_starting() {
             self.controller.stop();
-            LoggingOutcome::Stopped
+            LoggingOutcome::StopRequested
         } else {
             LoggingOutcome::NotRecording
         }

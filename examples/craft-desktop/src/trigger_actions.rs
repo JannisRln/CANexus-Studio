@@ -6,7 +6,9 @@
 //! - **TX** runs on the capture worker, which also hosts the [`TxEngine`], so
 //!   there is no UI round trip and the start happens in the same worker
 //!   iteration as the firing. The job comes from a worker-side
-//!   [`JobRegistry`] of Send row definitions that the UI refreshes. A start
+//!   [`JobRegistry`] of Send row definitions that the UI refreshes. While an
+//!   edit is not published yet the registry is stale and starts are refused.
+//!   A start
 //!   uses the engine's own armed check (the one a manual Start uses). If the
 //!   engine is disarmed the action is refused and counted; nothing here ever
 //!   arms transmission (DEV-DEC-016). Stopping is never gated.
@@ -50,17 +52,24 @@ pub fn job_ref_of(row: RowId) -> Option<TxJobRef> {
 }
 
 /// Applies the drained effects: TX on `engine`, logging into `logging`.
+///
+/// With `starts_blocked` (a Stop all or disarm was requested in this worker
+/// pass) StartTx effects are rejected, so nothing transmits after a central
+/// stop request.
 pub fn dispatch(
     host: &mut TriggerHost,
     effects: Vec<Effect>,
     engine: &mut TxEngine,
     registry: &JobRegistry,
     logging: &LoggingQueue,
+    starts_blocked: bool,
     now: Duration,
 ) {
     for effect in effects {
         match effect.kind {
-            EffectKind::StartTx(job) => start_tx(host, effect, job, engine, registry, now),
+            EffectKind::StartTx(job) => {
+                start_tx(host, effect, job, engine, registry, starts_blocked, now)
+            }
             EffectKind::StopTx(job) => stop_tx(host, effect, job, engine, registry, now),
             EffectKind::StartLogging => forward(host, effect, LoggingKind::Start, logging),
             EffectKind::StopLogging => forward(host, effect, LoggingKind::Stop, logging),
@@ -84,24 +93,24 @@ fn forward(host: &mut TriggerHost, effect: Effect, kind: LoggingKind, logging: &
     }
 }
 
-fn definition(registry: &JobRegistry, row: RowId) -> Option<crate::send_engine::RowDefinition> {
-    registry
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&row)
-        .cloned()
-}
-
 fn start_tx(
     host: &mut TriggerHost,
     effect: Effect,
     job: TxJobRef,
     engine: &mut TxEngine,
     registry: &JobRegistry,
+    starts_blocked: bool,
     now: Duration,
 ) {
     let row = row_of(job);
-    let Some(definition) = definition(registry, row) else {
+    // An edit that is not published yet means the registry may hold an old
+    // definition: refuse rather than transmit it.
+    if registry.is_stale() {
+        let label = format!("Send row #{row}");
+        host.report_tx(effect.origin, &label, &TxOutcome::RefusedStale);
+        return;
+    }
+    let Some(definition) = registry.get(row) else {
         let label = format!("Send row #{row}");
         let outcome = TxOutcome::RefusedMissingRow("the row no longer exists".to_owned());
         host.report_tx(effect.origin, &label, &outcome);
@@ -111,6 +120,11 @@ fn start_tx(
     // The same gate as a manual Start. Never auto-arm.
     if !engine.is_armed() {
         host.report_tx(effect.origin, &label, &TxOutcome::RefusedDisarmed);
+        return;
+    }
+    if starts_blocked {
+        let outcome = TxOutcome::Rejected("Stop all was requested in this pass".to_owned());
+        host.report_tx(effect.origin, &label, &outcome);
         return;
     }
     let job = match definition.job {
@@ -148,7 +162,7 @@ fn stop_tx(
     now: Duration,
 ) {
     let row = row_of(job);
-    let label = definition(registry, row).map_or_else(
+    let label = registry.get(row).map_or_else(
         || format!("Send row #{row}"),
         |definition| format!("Send row \"{}\"", definition.name),
     );
@@ -167,7 +181,7 @@ fn stop_tx(
 mod tests {
     use super::*;
     use crate::{
-        send_engine::{RowDefinition, RowJob},
+        send_engine::{JobTable, RowDefinition, RowJob},
         send_model::SendRow,
         trigger_host::ActionOrigin,
     };
@@ -200,7 +214,9 @@ mod tests {
                 job: Ok(job),
             },
         );
-        Arc::new(Mutex::new(map))
+        let table = JobTable::default();
+        assert!(table.replace(map, table.mark_edited()));
+        Arc::new(table)
     }
 
     fn logging() -> LoggingQueue {
@@ -219,6 +235,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            false,
             Duration::ZERO,
         );
         assert!(!engine.is_armed() && !engine.is_running(1));
@@ -239,6 +256,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            false,
             Duration::ZERO,
         );
         assert!(engine.is_running(1));
@@ -252,6 +270,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            false,
             Duration::ZERO,
         );
         assert!(!engine.is_running(1));
@@ -273,6 +292,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            false,
             Duration::ZERO,
         );
         assert_eq!(host.status().actions.tx_refused_missing_row, 1);
@@ -294,6 +314,7 @@ mod tests {
             &mut engine,
             &registry,
             &queue,
+            false,
             Duration::ZERO,
         );
         assert_eq!(queue.lock().unwrap().len(), LOGGING_QUEUE_LIMIT);
@@ -307,5 +328,32 @@ mod tests {
         assert_eq!(row_of(TxJobRef(7)), 7);
         assert_eq!(job_ref_of(7), Some(TxJobRef(7)));
         assert_eq!(job_ref_of(u64::from(u32::MAX) + 1), None);
+    }
+
+    #[test]
+    fn an_unpublished_edit_makes_the_registry_stale_and_starts_are_refused() {
+        let mut host = TriggerHost::new();
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), Duration::ZERO);
+        let registry = registry_with_row(1);
+        registry.mark_edited();
+        assert!(registry.is_stale());
+        let effects = vec![effect(EffectKind::StartTx(TxJobRef(1)))];
+        dispatch(
+            &mut host,
+            effects,
+            &mut engine,
+            &registry,
+            &logging(),
+            false,
+            Duration::ZERO,
+        );
+        assert!(!engine.is_running(1));
+        assert!(engine.step(Duration::from_secs(1), 16).is_empty());
+        assert_eq!(host.status().actions.tx_refused_stale, 1);
+        // Publishing the current generation clears the condition.
+        let generation = registry.mark_edited();
+        assert!(registry.replace(BTreeMap::new(), generation));
+        assert!(!registry.is_stale());
     }
 }

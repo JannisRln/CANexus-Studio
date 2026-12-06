@@ -683,6 +683,14 @@ impl TriggerPanel {
                 .on_hover_text("Stops the recorder; ignored if nothing is recording.");
         });
         tx_actions_ui(ui, &mut editor.draft.tx_actions, send_rows);
+        if editor.draft.rearm == RearmKind::Once
+            && (editor.draft.start_logging || editor.draft.tx_actions.iter().any(|a| a.start))
+        {
+            ui.weak(
+                "A Once trigger is spent when it fires, even if its Start TX was refused \
+                 (not armed) or its Start logging was ignored.",
+            );
+        }
         if let Some(error) = &editor.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -818,6 +826,7 @@ impl TriggerPanel {
         let total = stats.tx_started
             + stats.tx_refused_disarmed
             + stats.tx_refused_missing_row
+            + stats.tx_refused_stale
             + stats.tx_rejected
             + stats.tx_stopped
             + stats.tx_stop_not_running
@@ -825,20 +834,22 @@ impl TriggerPanel {
             + stats.dropped;
         if total > 0 {
             ui.label(format!(
-                "TX: started {}, refused (disarmed) {}, refused (missing row) {}, rejected {}, \
-                 stopped {}, stop found nothing running {}",
+                "TX: started {}, refused (disarmed) {}, refused (missing row) {}, refused \
+                 (rows just edited) {}, rejected {}, stopped {}, stop found nothing running {}",
                 stats.tx_started,
                 stats.tx_refused_disarmed,
                 stats.tx_refused_missing_row,
+                stats.tx_refused_stale,
                 stats.tx_rejected,
                 stats.tx_stopped,
                 stats.tx_stop_not_running
             ));
             ui.label(format!(
-                "Logging: forwarded {}, started {}, stopped {}, ignored {}; dropped actions {}",
+                "Logging: forwarded {}, start requested {}, stop requested {}, ignored {}; \
+                 dropped actions {}",
                 stats.logging_forwarded,
-                stats.logging_started,
-                stats.logging_stopped,
+                stats.logging_start_requested,
+                stats.logging_stop_requested,
                 stats.logging_ignored,
                 stats.dropped
             ));
@@ -1522,7 +1533,7 @@ mod tests {
             kind: LoggingKind::Start,
         };
         let mut panel = TriggerPanel::new();
-        panel.report_logging(request, LoggingOutcome::Started);
+        panel.report_logging(request, LoggingOutcome::StartRequested);
         let (link, receiver) = TriggerLink::detached(1);
         panel.sync(Some(&link), Some(&link));
         assert!(receiver.try_recv().is_err(), "no session: nothing queued");

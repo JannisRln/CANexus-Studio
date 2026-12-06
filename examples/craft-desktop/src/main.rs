@@ -1845,6 +1845,7 @@ impl eframe::App for App {
         // Trigger actions reach the worker and the recorder even while the
         // Send and Trigger tabs are hidden.
         self.send.publish_jobs(tx.as_ref());
+        let tx_after = tx.clone();
         self.trigger
             .sync(trigger_link.as_ref(), self.trigger_last.as_ref());
         if let Some(link) = &trigger_link {
@@ -1889,6 +1890,9 @@ impl eframe::App for App {
                 },
             )
             .actions;
+        // Register Send row edits made in this pass before the worker can
+        // act on an old definition.
+        self.send.publish_jobs(tx_after.as_ref());
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
         }

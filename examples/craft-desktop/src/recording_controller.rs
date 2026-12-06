@@ -280,6 +280,9 @@ pub struct RecordingController {
     settings: RecordingSettings,
     state: State,
     runs: u32,
+    /// A stop arrived while the recorder was still starting: applied as soon
+    /// as it is up.
+    stop_when_started: bool,
 }
 
 /// Default output base: the OS temp directory, never inside a project.
@@ -304,6 +307,7 @@ impl RecordingController {
             settings,
             state: State::Idle,
             runs: 0,
+            stop_when_started: false,
         }
     }
 
@@ -311,6 +315,12 @@ impl RecordingController {
     #[must_use]
     pub fn is_recording(&self) -> bool {
         matches!(self.state, State::Recording { .. })
+    }
+
+    /// True while the recorder is starting on its background thread.
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        matches!(self.state, State::Starting { .. })
     }
 
     /// True while a run is active or finalizing (the text field is locked).
@@ -396,7 +406,14 @@ impl RecordingController {
     }
 
     /// Fences input and finalizes on a background thread; never blocks.
+    ///
+    /// A stop while the recorder is still starting is remembered and applied
+    /// by [`Self::poll`] as soon as the recorder is up, so it is never lost.
     pub fn stop(&mut self) {
+        if self.is_starting() {
+            self.stop_when_started = true;
+            return;
+        }
         let State::Recording { directory } = &self.state else {
             return;
         };
@@ -451,8 +468,12 @@ impl RecordingController {
                         let directory = directory.clone();
                         self.tap.install(recorder);
                         self.state = State::Recording { directory };
+                        if std::mem::take(&mut self.stop_when_started) {
+                            self.stop();
+                        }
                     }
                     Some(Err(message)) => {
+                        self.stop_when_started = false;
                         self.state = State::Done {
                             directory: None,
                             counters: Counters::default(),
