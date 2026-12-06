@@ -316,7 +316,14 @@ pub struct TraceHistory<T> {
     stats: HistoryStats,
     last_sequence: Option<u64>,
     version: u64,
+    eviction_sink: Option<EvictionSink<T>>,
 }
+
+/// Receiver of complete batches removed from RAM retention.
+///
+/// The sink runs on the thread that mutates the history and must not block
+/// or perform disk I/O; hand the batch to a bounded queue instead.
+pub type EvictionSink<T> = Box<dyn FnMut(SharedBatch<T>) + Send + Sync>;
 
 impl<T> TraceHistory<T> {
     /// Initializes an empty source-local history without allocating event storage.
@@ -344,7 +351,17 @@ impl<T> TraceHistory<T> {
             stats: HistoryStats::default(),
             last_sequence: None,
             version: 0,
+            eviction_sink: None,
         }
+    }
+
+    /// Installs or removes the receiver of batches evicted from RAM.
+    ///
+    /// Every complete batch removed by `append`, `trim_to` or
+    /// `trim_for_headroom` is moved to the sink after counters are updated.
+    /// Without a sink, evicted batches are simply released.
+    pub fn set_eviction_sink(&mut self, sink: Option<EvictionSink<T>>) {
+        self.eviction_sink = sink;
     }
 
     /// Identifies the source whose events this history accepts.
@@ -508,6 +525,9 @@ impl<T> TraceHistory<T> {
             removed.evicted_events += events.len();
             self.stats.retained_events -= events.len();
             self.stats.retained_event_bytes -= std::mem::size_of_val(events);
+            if let Some(sink) = self.eviction_sink.as_mut() {
+                sink(oldest);
+            }
         }
 
         if let (Some(first_sequence), Some(last_sequence)) = (first_evicted, last_evicted) {

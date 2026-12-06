@@ -1,0 +1,571 @@
+//! REQ-LOG-006 verification of the four Trace-history / file-logging modes.
+//!
+//! Every test uses an isolated cache directory and an isolated recording
+//! directory under one temporary root, a fixture far larger than the RAM
+//! retention limit, and an inventory of files, captured IDs and recorded IDs.
+
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io,
+    mem::size_of,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags, CanId},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    ingest::{BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
+    recording::{
+        pcapng::{
+            rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
+            PcapNgClock, PcapNgInterface,
+        },
+        reader::PcapNgReader,
+        Recorder, RecordingFailure, RecordingPhase, RecordingWriter,
+    },
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
+    trace_spill::{GapReason, SpillConfig, SpillGap, SpillQuery, SpilledPage, TraceSpill},
+    SourceId,
+};
+
+const SOURCE: SourceId = SourceId::new(7);
+const DOMAIN: ClockDomainId = ClockDomainId::new(9);
+const WAIT: Duration = Duration::from_secs(10);
+const IDS: [u32; 4] = [0x100, 0x200, 0x300, 0x400];
+const BATCH_EVENTS: usize = 8;
+const BATCHES: u64 = 400;
+const RAM_BATCHES: usize = 4;
+
+fn clock() -> PcapNgClock {
+    PcapNgClock {
+        domain: DOMAIN,
+        resolution: TimestampResolution::new(125, 2).unwrap(),
+        anchor_ticks: 0,
+        anchor_unix_ns: 1_700_000_000_000_000_000,
+    }
+}
+
+fn interfaces() -> Vec<PcapNgInterface> {
+    vec![PcapNgInterface {
+        source: SOURCE,
+        channel: ChannelId::new(0),
+        clock: clock(),
+    }]
+}
+
+fn id_of(sequence: u64) -> u32 {
+    IDS[(sequence % IDS.len() as u64) as usize]
+}
+
+fn event(sequence: u64) -> Observed<CanFrame> {
+    Observed {
+        id: RawEventId {
+            source: SOURCE,
+            sequence,
+        },
+        channel: ChannelId::new(0),
+        timestamp: EventTimestamp::new(
+            sequence,
+            DOMAIN,
+            clock().resolution,
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: CanFrame::new(
+            CanId::standard(id_of(sequence) as u16).unwrap(),
+            CanFrameFlags::CLASSIC,
+            2,
+            &[sequence as u8, (sequence >> 8) as u8],
+        )
+        .unwrap(),
+    }
+}
+
+fn batch(index: u64) -> SharedBatch<CanFrame> {
+    let config = IngestConfig::new(BATCH_EVENTS, 1, 1).unwrap();
+    let mut ingest = BoundedIngest::new(SOURCE, config);
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+    ingest.start().unwrap();
+    for offset in 0..BATCH_EVENTS as u64 {
+        ingest
+            .push(event(index * BATCH_EVENTS as u64 + offset))
+            .unwrap();
+    }
+    receiver.recv_timeout(WAIT).unwrap()
+}
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "canexus-storage-modes-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.0.join("cache")
+    }
+
+    fn recording(&self) -> PathBuf {
+        self.0.join("recording")
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn files(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+    files.sort();
+    files
+}
+
+fn pcapng_files(directory: &Path) -> Vec<PathBuf> {
+    files(directory)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pcapng"))
+        .collect()
+}
+
+/// Reads every observation of every finalized segment through the public
+/// reader, as an independent consumer would.
+fn read_recording(directory: &Path) -> Vec<Observed<CanFrame>> {
+    let mut rows = Vec::new();
+    for path in pcapng_files(directory) {
+        let mut reader = PcapNgReader::new(File::open(path).unwrap());
+        while let Some(frame) = reader.next_frame().unwrap() {
+            rows.push(frame.observed);
+        }
+    }
+    rows
+}
+
+fn ids(rows: &[Observed<CanFrame>]) -> BTreeSet<u32> {
+    rows.iter().map(|row| row.value.id().raw()).collect()
+}
+
+fn history_limits() -> HistoryLimits {
+    let batch_bytes = BATCH_EVENTS * size_of::<Observed<CanFrame>>();
+    HistoryLimits::new(batch_bytes * RAM_BATCHES, RAM_BATCHES, 128).unwrap()
+}
+
+fn spill_config(root: &TempRoot, quota: u64) -> SpillConfig {
+    SpillConfig {
+        directory: root.cache(),
+        source: SOURCE,
+        interfaces: interfaces(),
+        quota_bytes: quota,
+        segment_bytes: 8 * 1024,
+        queue_batches: 1024,
+        max_page_rows: 256,
+    }
+}
+
+fn recorder(root: &TempRoot, filter: CanRecordingFilter) -> RollingRecorder {
+    RollingRecorder::start(RollingConfig {
+        directory: root.recording(),
+        interfaces: interfaces(),
+        filter,
+        rollover: RolloverPolicy {
+            max_bytes: Some(16 * 1024),
+            max_duration: None,
+        },
+        buffer_budget: canexus_core::ingest::BatchBudget::new(64 * 1024 + 512),
+        queue_batches: 1024,
+        max_events_per_batch: BATCH_EVENTS,
+    })
+    .unwrap()
+}
+
+/// RAM history plus optional spill: the Trace data path under test.
+struct Trace {
+    history: TraceHistory<CanFrame>,
+    spill: Option<TraceSpill>,
+}
+
+impl Trace {
+    fn new(spill: Option<TraceSpill>) -> Self {
+        let mut history = TraceHistory::new(SOURCE, history_limits());
+        if let Some(spill) = &spill {
+            history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
+        }
+        Self { history, spill }
+    }
+
+    fn append(&mut self, batch: &SharedBatch<CanFrame>) {
+        self.history.append(batch.clone()).unwrap();
+    }
+
+    fn ram_rows(&self) -> Vec<Observed<CanFrame>> {
+        self.history
+            .sequence_page(SequenceAnchor::AtOrAfter(0), 128)
+            .unwrap()
+            .into_iter()
+            .copied()
+            .collect()
+    }
+
+    /// Pages the whole spilled range below the RAM window.
+    fn spilled_rows(&self) -> (Vec<Observed<CanFrame>>, Vec<SpillGap>) {
+        let spill = self.spill.as_ref().unwrap();
+        let ram_oldest = self.history.oldest().unwrap().sequence;
+        let mut rows = Vec::new();
+        let mut gaps = Vec::new();
+        let mut next = Some(0);
+        while let Some(first) = next {
+            if ram_oldest == 0 {
+                break;
+            }
+            let page: SpilledPage = spill
+                .query(&SpillQuery {
+                    first_sequence: first,
+                    last_sequence: ram_oldest - 1,
+                    limit: 100,
+                    filter: None,
+                    cancel: None,
+                })
+                .unwrap();
+            assert!(page.rows.len() <= 100);
+            rows.extend(page.rows);
+            gaps.extend(page.gaps);
+            next = page.next_sequence.filter(|next| *next < ram_oldest);
+        }
+        gaps.sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
+        gaps.dedup();
+        (rows, gaps)
+    }
+}
+
+fn all_batches() -> impl Iterator<Item = SharedBatch<CanFrame>> {
+    (0..BATCHES).map(batch)
+}
+
+fn total_events() -> u64 {
+    BATCHES * BATCH_EVENTS as u64
+}
+
+fn assert_contiguous(rows: &[Observed<CanFrame>], from: u64) {
+    for (offset, row) in rows.iter().enumerate() {
+        assert_eq!(row.id.sequence, from + offset as u64);
+    }
+}
+
+#[test]
+fn off_off_leaves_no_files_and_expires_old_events() {
+    let root = TempRoot::new();
+    let mut trace = Trace::new(None);
+    for data in all_batches() {
+        trace.append(&data);
+    }
+    let stats = trace.history.stats();
+    assert_eq!(stats.admitted_events, total_events());
+    assert!(stats.evicted_events > 0);
+    assert_eq!(stats.retained_batches, RAM_BATCHES);
+    assert!(files(&root.cache()).is_empty());
+    assert!(files(&root.recording()).is_empty());
+    assert!(files(&root.0).is_empty());
+}
+
+#[test]
+fn on_off_spills_older_pages_and_writes_no_recording() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    for data in all_batches() {
+        trace.append(&data);
+    }
+    let evicted = trace.history.stats().evicted_events;
+    assert!(evicted > 0);
+    let stopped = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert!(!stopped.stop_timed_out);
+    assert_eq!(stopped.written_events, evicted);
+    assert_eq!(stopped.dropped_batches + stopped.failed_batches, 0);
+    assert!(stopped.segments > 1);
+    assert!(stopped.bytes <= stopped.quota_bytes);
+
+    // Inventory: spill files only; no recording directory exists.
+    assert!(!pcapng_files(&root.cache()).is_empty());
+    assert!(files(&root.recording()).is_empty());
+    assert!(!root.recording().exists());
+
+    // Older pages are readable from spill; RAM + spill is the full capture.
+    let (spilled, gaps) = trace.spilled_rows();
+    assert!(gaps.is_empty());
+    assert_eq!(spilled.len() as u64, evicted);
+    assert_contiguous(&spilled, 0);
+    let ram = trace.ram_rows();
+    assert_contiguous(&ram, evicted);
+    assert_eq!(ram.len() as u64 + evicted, total_events());
+    let mut all = spilled;
+    all.extend(ram);
+    assert_eq!(ids(&all), IDS.into_iter().collect());
+    for row in &all {
+        assert_eq!(*row, event(row.id.sequence));
+    }
+}
+
+#[test]
+fn off_on_writes_only_the_recording_and_ram_keeps_recent_trace() {
+    let root = TempRoot::new();
+    let mut trace = Trace::new(None);
+    let mut recorder = recorder(&root, CanRecordingFilter::default());
+    for data in all_batches() {
+        recorder.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+
+    assert!(!root.cache().exists());
+    let recorded = read_recording(&root.recording());
+    assert_eq!(recorded.len() as u64, total_events());
+    assert_contiguous(&recorded, 0);
+    assert_eq!(ids(&recorded), IDS.into_iter().collect());
+    // Only recording segments and the completion marker exist.
+    for path in files(&root.recording()) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("segment-") && name.ends_with(".pcapng")
+                || name == "recording.complete"
+                || name == "recording.complete.partial",
+            "unexpected file {name}"
+        );
+    }
+    let ram = trace.ram_rows();
+    assert_eq!(ram.len(), RAM_BATCHES * BATCH_EVENTS);
+    assert!(trace.history.stats().evicted_events > 0);
+}
+
+#[test]
+fn on_on_recording_filter_does_not_filter_trace_and_cache_clear_keeps_recording() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let filter = CanRecordingFilter {
+        id: Some(CanId::standard(0x100).unwrap()),
+        ..CanRecordingFilter::default()
+    };
+    let mut recorder = recorder(&root, filter);
+
+    // First half: both destinations active. Then the recorder is stopped
+    // during capture while Trace spilling continues.
+    let half = BATCHES / 2;
+    for index in 0..half {
+        let data = batch(index);
+        recorder.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    for index in half..BATCHES {
+        trace.append(&batch(index));
+    }
+
+    // The recording holds only the selected ID and only the first half.
+    let recorded = read_recording(&root.recording());
+    assert_eq!(recorded.len() as u64, half * BATCH_EVENTS as u64 / 4);
+    assert_eq!(ids(&recorded), BTreeSet::from([0x100]));
+    assert!(recorded.iter().all(|row| row.id.sequence < half * 8));
+
+    // The Trace (spill + RAM) still contains every other ID.
+    let stopped = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert_eq!(stopped.written_events, trace.history.stats().evicted_events);
+    let (spilled, gaps) = trace.spilled_rows();
+    assert!(gaps.is_empty());
+    let mut trace_rows = spilled;
+    trace_rows.extend(trace.ram_rows());
+    assert_eq!(trace_rows.len() as u64, total_events());
+    assert_eq!(ids(&trace_rows), IDS.into_iter().collect());
+
+    // Clearing the cache removes spill data only; the finalized recording
+    // remains readable and unchanged.
+    let recording_before = files(&root.recording());
+    trace.spill.as_ref().unwrap().clear(WAIT).unwrap();
+    assert!(pcapng_files(&root.cache()).is_empty());
+    assert_eq!(files(&root.recording()), recording_before);
+    assert_eq!(read_recording(&root.recording()), recorded);
+    let after = trace.spill.as_ref().unwrap().stats();
+    assert_eq!((after.segments, after.bytes), (0, 0));
+    // A cleared range is reported, not silently empty.
+    let (spilled, gaps) = trace.spilled_rows();
+    assert!(spilled.is_empty());
+    assert!(gaps.iter().any(|gap| gap.reason == GapReason::Cleared));
+}
+
+#[test]
+fn quota_eviction_is_bounded_and_reported_as_gaps() {
+    let root = TempRoot::new();
+    let quota = 32 * 1024;
+    let spill = TraceSpill::start(spill_config(&root, quota)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    for data in all_batches() {
+        trace.append(&data);
+    }
+    let evicted = trace.history.stats().evicted_events;
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert!(stats.bytes <= quota);
+    assert!(stats.quota_evicted_segments > 0);
+    let on_disk: u64 = pcapng_files(&root.cache())
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .sum();
+    assert!(on_disk <= quota + 8 * 1024, "disk bytes {on_disk}");
+
+    let (rows, gaps) = trace.spilled_rows();
+    assert!(!rows.is_empty() && (rows.len() as u64) < evicted);
+    let quota_gap: Vec<_> = gaps
+        .iter()
+        .filter(|gap| matches!(gap.reason, GapReason::QuotaEvicted | GapReason::Merged))
+        .collect();
+    assert!(!quota_gap.is_empty());
+    // Every evicted sequence is either served or inside a reported gap.
+    let served: BTreeSet<u64> = rows.iter().map(|row| row.id.sequence).collect();
+    for sequence in 0..evicted {
+        let covered = gaps
+            .iter()
+            .any(|gap| gap.first_sequence <= sequence && sequence <= gap.last_sequence);
+        assert!(served.contains(&sequence) || covered, "sequence {sequence}");
+    }
+    for row in &rows {
+        assert_eq!(*row, event(row.id.sequence));
+    }
+}
+
+#[test]
+fn spill_destination_failure_is_counted_and_recording_is_unaffected() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    // The cache destination disappears before any segment can be created.
+    fs::remove_dir_all(root.cache()).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let mut recorder = recorder(&root, CanRecordingFilter::default());
+    for data in all_batches() {
+        recorder.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+
+    // Spill service reports its own failure; capture was never blocked.
+    assert_eq!(stats.failed_events, trace.history.stats().evicted_events);
+    assert!(stats.write_errors > 0);
+    assert_eq!(stats.written_events, 0);
+    assert_eq!(stats.first_error, Some(io::ErrorKind::NotFound));
+    assert!(trace
+        .spill
+        .as_ref()
+        .unwrap()
+        .gaps()
+        .iter()
+        .all(|gap| matches!(gap.reason, GapReason::WriteFailed | GapReason::Merged)));
+    // The recording is complete and exact.
+    let recorded = read_recording(&root.recording());
+    assert_eq!(recorded.len() as u64, total_events());
+    assert_contiguous(&recorded, 0);
+}
+
+struct FailingWriter;
+
+impl RecordingWriter<CanFrame> for FailingWriter {
+    fn write_batch(&mut self, _batch: &SharedBatch<CanFrame>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::StorageFull, "injected"))
+    }
+
+    fn finalize(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn recording_destination_failure_is_reported_and_spill_is_unaffected() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let mut failing = Recorder::start(FailingWriter, 1024, BATCH_EVENTS).unwrap();
+    for data in all_batches() {
+        // Admission may be refused once the failure is sticky; Trace goes on.
+        let _ = failing.try_submit(data.clone());
+        trace.append(&data);
+    }
+    let status = failing.finish(WAIT);
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
+    );
+    let evicted = trace.history.stats().evicted_events;
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert_eq!(stats.written_events, evicted);
+    assert_eq!((stats.write_errors, stats.failed_batches), (0, 0));
+    let (rows, gaps) = trace.spilled_rows();
+    assert!(gaps.is_empty());
+    assert_eq!(rows.len() as u64, evicted);
+    assert_contiguous(&rows, 0);
+    assert!(files(&root.recording()).is_empty());
+}
+
+#[test]
+fn full_queue_drops_without_blocking_and_reports_loss() {
+    let root = TempRoot::new();
+    let mut config = spill_config(&root, 4 << 20);
+    config.queue_batches = 1;
+    let spill = TraceSpill::start(config).unwrap();
+    let sink = spill.sink();
+    let mut accepted = 0_u64;
+    let mut refused = 0_u64;
+    // A tight loop outruns the worker, so some submissions must be refused.
+    for index in 0..BATCHES {
+        match sink.submit(batch(index)) {
+            Ok(()) => accepted += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    let stats = spill.stop(WAIT);
+    assert_eq!(accepted + refused, BATCHES);
+    assert_eq!(stats.accepted_batches, accepted);
+    assert_eq!(stats.dropped_batches, refused);
+    assert_eq!(stats.written_batches, accepted);
+    // Late submissions after stop are counted as stopped, not queued.
+    assert!(sink.submit(batch(BATCHES)).is_err());
+    let late = spill.gaps();
+    assert!(late.iter().any(|gap| gap.reason == GapReason::Stopped));
+}
+
+#[test]
+fn invalid_input_is_rejected_and_stale_cache_files_are_removed() {
+    let root = TempRoot::new();
+    fs::create_dir_all(root.cache()).unwrap();
+    fs::write(root.cache().join("canexus-spill-000000000099.pcapng"), b"x").unwrap();
+    fs::write(root.cache().join("notes.txt"), b"keep").unwrap();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    assert!(!root
+        .cache()
+        .join("canexus-spill-000000000099.pcapng")
+        .exists());
+    assert!(root.cache().join("notes.txt").exists());
+    let sink = spill.sink();
+    sink.submit(batch(5)).unwrap();
+    // Not strictly increasing against the previous accepted batch.
+    assert!(sink.submit(batch(2)).is_err());
+    assert_eq!(spill.stats().rejected_batches, 1);
+    let mut bad = spill_config(&root, 1024);
+    bad.segment_bytes = 8 * 1024;
+    assert!(TraceSpill::start(bad).is_err());
+}
