@@ -698,7 +698,6 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
     }
 }
 
-
 mod calibration_tests {
     use super::{elf, fixture_sections, put, Limits};
     use canexus_core::xcp::calibration::{
@@ -726,7 +725,10 @@ mod calibration_tests {
     fn firmware(build_id: [u8; 4], constant: bool) -> Vec<u8> {
         let (info, mut ab) = fixture_sections(4, false);
         if constant {
-            let at = ab.windows(3).position(|bytes| bytes == [11, 0x16, 0]).unwrap();
+            let at = ab
+                .windows(3)
+                .position(|bytes| bytes == [11, 0x16, 0])
+                .unwrap();
             ab[at + 1] = 0x26; // DW_TAG_const_type
         }
         let mut bytes = elf(&info, &ab, true, false, 2);
@@ -848,7 +850,8 @@ mod calibration_tests {
             access: ReadAccess::Allowed,
         }];
         let mut ecu = ecu(&regions, b"abcdef01");
-        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let mut owner =
+            CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
         let alias = symbol();
         assert_eq!(
             owner.connect(TxContext { armed: false, ..TX }),
@@ -857,14 +860,29 @@ mod calibration_tests {
         connect(&mut owner, &mut ecu, TX);
         let unknown = Compatibility::Unknown(UnknownReason::MissingEcuIdentity);
         assert_eq!(owner.compatibility(), unknown);
-        exchange!(owner, ecu, TX, owner.identify(TX), Event::IdentityProgress { remaining: 8 });
-        assert_eq!(
-            owner.read(&alias, TX),
-            Err(Error::IdentityTransferPending)
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.identify(TX),
+            Event::IdentityProgress { remaining: 8 }
         );
-        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityProgress { remaining: 1 });
+        assert_eq!(owner.read(&alias, TX), Err(Error::IdentityTransferPending));
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.continue_identity(TX),
+            Event::IdentityProgress { remaining: 1 }
+        );
         assert_eq!(owner.compatibility(), unknown);
-        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityComplete(Compatibility::Match));
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.continue_identity(TX),
+            Event::IdentityComplete(Compatibility::Match)
+        );
         assert_eq!(owner.compatibility(), Compatibility::Match);
         assert_eq!(
             owner.prepare_physical_write(&alias, 1000.5, TX),
@@ -881,14 +899,23 @@ mod calibration_tests {
         let command = owner.prepare_physical_write(&alias, 125.0, TX).unwrap();
         assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 4, 1, 0, 0]);
         let reply = ecu.process(command.as_bytes()).unwrap();
-        assert_eq!(owner.receive(TX.endpoint, reply.as_bytes()), Ok(Event::WritePrepared));
+        assert_eq!(
+            owner.receive(TX.endpoint, reply.as_bytes()),
+            Ok(Event::WritePrepared)
+        );
         let command = owner.commit_write(TX).unwrap();
         assert_eq!(command.as_bytes(), &[0xf0, 4, 250, 0, 0, 0]);
         let reply = ecu.process(command.as_bytes()).unwrap();
-        assert_eq!(owner.receive(TX.endpoint, reply.as_bytes()), Ok(Event::Written));
+        assert_eq!(
+            owner.receive(TX.endpoint, reply.as_bytes()),
+            Ok(Event::Written)
+        );
         let command = owner.read(&alias, TX).unwrap();
         let reply = ecu.process(command.as_bytes()).unwrap();
-        assert_eq!(owner.receive(99, reply.as_bytes()), Err(Error::WrongEndpoint));
+        assert_eq!(
+            owner.receive(99, reply.as_bytes()),
+            Err(Error::WrongEndpoint)
+        );
         assert_eq!(owner.pending_command(), Some(CommandKind::ShortUpload));
         assert_eq!(
             owner.receive(TX.endpoint, reply.as_bytes()),
@@ -913,40 +940,87 @@ mod calibration_tests {
             access: ReadAccess::Allowed,
         }];
         let mut ecu = ecu(&regions, b"abcdef02");
-        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let mut owner =
+            CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
         let alias = symbol();
         connect(&mut owner, &mut ecu, TX);
-        exchange!(owner, ecu, TX, owner.identify(TX), Event::IdentityProgress { remaining: 8 });
-        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityProgress { remaining: 1 });
-        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityComplete(Compatibility::Mismatch));
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.identify(TX),
+            Event::IdentityProgress { remaining: 8 }
+        );
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.continue_identity(TX),
+            Event::IdentityProgress { remaining: 1 }
+        );
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.continue_identity(TX),
+            Event::IdentityComplete(Compatibility::Mismatch)
+        );
         assert_eq!(
             owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX),
-            Err(Error::Mapping(canexus_core::xcp::scalar::MapError::Protocol(
-                ProtocolError::MismatchNotAcknowledged
-            )))
+            Err(Error::Mapping(
+                canexus_core::xcp::scalar::MapError::Protocol(
+                    ProtocolError::MismatchNotAcknowledged
+                )
+            ))
         );
         owner.acknowledge_mismatch().unwrap();
-        exchange!(owner, ecu, TX, owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX), Event::WritePrepared);
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX),
+            Event::WritePrepared
+        );
         let changed = TxContext { revision: 2, ..TX };
-        assert_eq!(owner.commit_write(changed), Err(Error::Protocol(ProtocolError::WriteContextChanged)));
-        assert_eq!(owner.commit_write(TX), Err(Error::Protocol(ProtocolError::NoPreparedWrite)));
+        assert_eq!(
+            owner.commit_write(changed),
+            Err(Error::Protocol(ProtocolError::WriteContextChanged))
+        );
+        assert_eq!(
+            owner.commit_write(TX),
+            Err(Error::Protocol(ProtocolError::NoPreparedWrite))
+        );
         owner.identify(TX).unwrap();
         assert_eq!(
             owner.receive(TX.endpoint, &[0xfe, 0x20]),
-            Ok(Event::Rejected { command: CommandKind::GetId, code: 0x20 })
+            Ok(Event::Rejected {
+                command: CommandKind::GetId,
+                code: 0x20
+            })
         );
         assert_eq!(owner.compatibility(), Compatibility::Mismatch);
         assert!(matches!(
             owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX),
-            Err(Error::Mapping(canexus_core::xcp::scalar::MapError::Protocol(
-                ProtocolError::MismatchNotAcknowledged
-            )))
+            Err(Error::Mapping(
+                canexus_core::xcp::scalar::MapError::Protocol(
+                    ProtocolError::MismatchNotAcknowledged
+                )
+            ))
         ));
         owner.acknowledge_mismatch().unwrap();
-        exchange!(owner, ecu, TX, owner.prepare_raw_write(&alias, RawValue::Unsigned(2), TX), Event::WritePrepared);
+        exchange!(
+            owner,
+            ecu,
+            TX,
+            owner.prepare_raw_write(&alias, RawValue::Unsigned(2), TX),
+            Event::WritePrepared
+        );
         exchange!(owner, ecu, TX, owner.commit_write(TX), Event::Written);
         exchange!(owner, ecu, TX, owner.disconnect(TX), Event::Disconnected);
-        assert_eq!(owner.compatibility(), Compatibility::Unknown(UnknownReason::MissingEcuIdentity));
+        assert_eq!(
+            owner.compatibility(),
+            Compatibility::Unknown(UnknownReason::MissingEcuIdentity)
+        );
         assert_eq!(owner.acknowledge_mismatch(), Err(Error::MismatchNotPresent));
     }
 
@@ -964,37 +1038,73 @@ mod calibration_tests {
         }];
         let mut first_ecu = ecu(&regions, b"abcdef01");
         let mut second_ecu = ecu(&regions, b"abcdef02");
-        let mut first = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let mut first =
+            CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
         let other_tx = TxContext { endpoint: 22, ..TX };
-        let mut second = CalibrationSession::new(&constant, definitions(), config(&maps, other_tx.endpoint)).unwrap();
+        let mut second =
+            CalibrationSession::new(&constant, definitions(), config(&maps, other_tx.endpoint))
+                .unwrap();
         assert_eq!(second.connect(TX), Err(Error::WrongEndpoint));
         connect(&mut first, &mut first_ecu, TX);
         connect(&mut second, &mut second_ecu, other_tx);
         let alias = symbol();
         let unknown = Compatibility::Unknown(UnknownReason::MissingEcuIdentity);
-        exchange!(first, first_ecu, TX, first.prepare_raw_write(&alias, RawValue::Unsigned(20), TX), Event::WritePrepared);
+        exchange!(
+            first,
+            first_ecu,
+            TX,
+            first.prepare_raw_write(&alias, RawValue::Unsigned(20), TX),
+            Event::WritePrepared
+        );
         exchange!(first, first_ecu, TX, first.commit_write(TX), Event::Written);
-        exchange!(second, second_ecu, other_tx, second.read(&alias, other_tx), Event::Read(Observation {
-            raw: RawValue::Unsigned(0),
-            physical: Ok(0.0),
-            compatibility: unknown,
-        }));
+        exchange!(
+            second,
+            second_ecu,
+            other_tx,
+            second.read(&alias, other_tx),
+            Event::Read(Observation {
+                raw: RawValue::Unsigned(0),
+                physical: Ok(0.0),
+                compatibility: unknown,
+            })
+        );
         assert_eq!(
             second.prepare_raw_write(&alias, RawValue::Unsigned(20), other_tx),
             Err(Error::WriteDenied)
         );
-        let pointer = SymbolRef::Direct { selector: SymbolKey {
-            root: "active".into(), unit: None, scope: None, steps: vec![],
-        }};
+        let pointer = SymbolRef::Direct {
+            selector: SymbolKey {
+                root: "active".into(),
+                unit: None,
+                scope: None,
+                steps: vec![],
+            },
+        };
         assert_eq!(first.read(&pointer, TX), Err(Error::UnsupportedType));
-        let nested = SymbolRef::Direct { selector: SymbolKey {
-            root: "active".into(), unit: None, scope: None, steps: vec![Step::Member { name: "speed".into() }],
-        }};
+        let nested = SymbolRef::Direct {
+            selector: SymbolKey {
+                root: "active".into(),
+                unit: None,
+                scope: None,
+                steps: vec![Step::Member {
+                    name: "speed".into(),
+                }],
+            },
+        };
         assert!(matches!(first.read(&nested, TX), Err(Error::Resolve(_))));
-        exchange!(first, first_ecu, TX, first.prepare_raw_write(&alias, RawValue::Unsigned(30), TX), Event::WritePrepared);
+        exchange!(
+            first,
+            first_ecu,
+            TX,
+            first.prepare_raw_write(&alias, RawValue::Unsigned(30), TX),
+            Event::WritePrepared
+        );
         first.invalidate();
         assert_eq!(first.state(), State::RecoveryRequired);
-        assert_eq!(first.commit_write(TX), Err(Error::Protocol(ProtocolError::RecoveryRequired)));
+        assert_eq!(
+            first.commit_write(TX),
+            Err(Error::Protocol(ProtocolError::RecoveryRequired))
+        );
         assert!(matches!(second.state(), State::Connected(_)));
         assert_eq!(second.compatibility(), unknown);
     }
@@ -1016,7 +1126,8 @@ mod calibration_tests {
             access: ReadAccess::Allowed,
         }];
         let mut ecu = ecu(&regions, b"01020304");
-        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let mut owner =
+            CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
         connect(&mut owner, &mut ecu, TX);
         assert_eq!(
             owner.prepare_raw_write(&symbol(), RawValue::Unsigned(10), TX),
