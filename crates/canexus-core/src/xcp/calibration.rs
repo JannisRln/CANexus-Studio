@@ -109,13 +109,21 @@ pub enum Event<'a> {
     Connected(ConnectionInfo),
     Disconnected,
     Status(Status),
-    IdentityProgress { remaining: usize },
+    IdentityProgress {
+        remaining: usize,
+    },
     IdentityComplete(Compatibility),
     Read(Observation),
     WritePrepared,
     Written,
-    Rejected { command: CommandKind, code: u8 },
-    Unsolicited { kind: UnsolicitedKind, packet: &'a [u8] },
+    Rejected {
+        command: CommandKind,
+        code: u8,
+    },
+    Unsolicited {
+        kind: UnsolicitedKind,
+        packet: &'a [u8],
+    },
 }
 
 #[derive(Debug)]
@@ -135,11 +143,17 @@ impl IdentityTransfer {
     }
 
     fn append(&mut self, data: &[u8], remaining: usize) -> Result<(), Error> {
-        let end = self.received.checked_add(data.len()).ok_or(Error::UnexpectedResponse)?;
+        let end = self
+            .received
+            .checked_add(data.len())
+            .ok_or(Error::UnexpectedResponse)?;
         if data.is_empty() || end.checked_add(remaining) != Some(self.expected) {
             return Err(Error::UnexpectedResponse);
         }
-        let target = self.bytes.get_mut(self.received..end).ok_or(Error::UnexpectedResponse)?;
+        let target = self
+            .bytes
+            .get_mut(self.received..end)
+            .ok_or(Error::UnexpectedResponse)?;
         target.copy_from_slice(data);
         self.received = end;
         Ok(())
@@ -183,7 +197,9 @@ impl<'a> CalibrationSession<'a> {
         if config.maps.len() > MAX_MAPS
             || config.maps.iter().enumerate().any(|(i, map)| {
                 (!map.readable && !map.writable)
-                    || config.maps[..i].iter().any(|other| map.mapping.overlaps(other.mapping))
+                    || config.maps[..i]
+                        .iter()
+                        .any(|other| map.mapping.overlaps(other.mapping))
             })
         {
             return Err(Error::InvalidMaps);
@@ -242,7 +258,9 @@ impl<'a> CalibrationSession<'a> {
     fn complete_identity(&mut self, kind: u8, data: &[u8]) -> Compatibility {
         let observed = self.compare_identity(kind, data);
         // A failed refresh must not erase a known mismatch in this connection.
-        if self.compatibility != Compatibility::Mismatch || !matches!(observed, Compatibility::Unknown(_)) {
+        if self.compatibility != Compatibility::Mismatch
+            || !matches!(observed, Compatibility::Unknown(_))
+        {
             self.compatibility = observed;
         }
         self.compatibility
@@ -288,7 +306,10 @@ impl<'a> CalibrationSession<'a> {
     pub fn identify(&mut self, context: TxContext) -> Result<Command, Error> {
         self.authorize(context)?;
         self.ensure_no_identity()?;
-        let contract = self.config.identity_contract.ok_or(Error::NoIdentityContract)?;
+        let contract = self
+            .config
+            .identity_contract
+            .ok_or(Error::NoIdentityContract)?;
         let command = self.session.get_id(contract.kind())?;
         self.begin_identity_refresh();
         Ok(command)
@@ -325,7 +346,10 @@ impl<'a> CalibrationSession<'a> {
     }
 
     fn target(&self, symbol: &SymbolRef, write: bool) -> Result<Target, Error> {
-        let resolved = self.definitions.resolve(&self.catalog, symbol).map_err(Error::Resolve)?;
+        let resolved = self
+            .definitions
+            .resolve(&self.catalog, symbol)
+            .map_err(Error::Resolve)?;
         if write && resolved.read_only() {
             return Err(Error::WriteDenied);
         }
@@ -376,11 +400,7 @@ impl<'a> CalibrationSession<'a> {
         Err(last_error.into())
     }
 
-    pub fn read(
-        &mut self,
-        symbol: &SymbolRef,
-        context: TxContext,
-    ) -> Result<Command, Error> {
+    pub fn read(&mut self, symbol: &SymbolRef, context: TxContext) -> Result<Command, Error> {
         self.authorize(context)?;
         self.ensure_no_identity()?;
         let target = self.target(symbol, false)?;
@@ -407,7 +427,9 @@ impl<'a> CalibrationSession<'a> {
         let target = self.target(symbol, true)?;
         validate_raw(&target, raw)?;
         let access = self.write_access(context);
-        Ok(target.mapped.prepare_write(&mut self.session, raw, access)?)
+        Ok(target
+            .mapped
+            .prepare_write(&mut self.session, raw, access)?)
     }
 
     /// Stage an exact physical write. No implicit rounding or clipping.
@@ -425,7 +447,9 @@ impl<'a> CalibrationSession<'a> {
         let raw = target.mapped.codec().from_exact_number(raw_number)?;
         validate_raw(&target, raw)?;
         let access = self.write_access(context);
-        Ok(target.mapped.prepare_write(&mut self.session, raw, access)?)
+        Ok(target
+            .mapped
+            .prepare_write(&mut self.session, raw, access)?)
     }
 
     /// Complete SET_MTA/DOWNLOAD with current authorization, never a retry.
@@ -463,7 +487,12 @@ impl<'a> CalibrationSession<'a> {
     fn compare_identity(&self, kind: u8, data: &[u8]) -> Compatibility {
         self.config.identity_contract.map_or(
             Compatibility::Unknown(UnknownReason::DifferentIdentityKind),
-            |contract| contract.compare(self.artifact_id, Some(CompleteIdentity { kind, bytes: data })),
+            |contract| {
+                contract.compare(
+                    self.artifact_id,
+                    Some(CompleteIdentity { kind, bytes: data }),
+                )
+            },
         )
     }
 
@@ -498,10 +527,14 @@ impl<'a> CalibrationSession<'a> {
                 Event::Disconnected
             }
             Response::Status(status) => Event::Status(status),
-            Response::Identification { kind, data: Identification::Inline(data) } => {
-                Event::IdentityComplete(self.complete_identity(kind, data))
-            }
-            Response::Identification { kind, data: Identification::Deferred { bytes } } => {
+            Response::Identification {
+                kind,
+                data: Identification::Inline(data),
+            } => Event::IdentityComplete(self.complete_identity(kind, data)),
+            Response::Identification {
+                kind,
+                data: Identification::Deferred { bytes },
+            } => {
                 if bytes == 0 {
                     Event::IdentityComplete(self.complete_identity(kind, &[]))
                 } else {
@@ -510,11 +543,20 @@ impl<'a> CalibrationSession<'a> {
                 }
             }
             Response::IdentityChunk { data, remaining } => {
-                let mut transfer = self.identity_transfer.take().ok_or(Error::UnexpectedResponse)?;
+                let mut transfer = self
+                    .identity_transfer
+                    .take()
+                    .ok_or(Error::UnexpectedResponse)?;
                 transfer.append(data, remaining)?;
                 if remaining == 0 {
-                    let kind = self.config.identity_contract.ok_or(Error::UnexpectedResponse)?.kind();
-                    Event::IdentityComplete(self.complete_identity(kind, &transfer.bytes[..transfer.received]))
+                    let kind = self
+                        .config
+                        .identity_contract
+                        .ok_or(Error::UnexpectedResponse)?
+                        .kind();
+                    Event::IdentityComplete(
+                        self.complete_identity(kind, &transfer.bytes[..transfer.received]),
+                    )
                 } else {
                     self.identity_transfer = Some(transfer);
                     Event::IdentityProgress { remaining }
@@ -523,9 +565,16 @@ impl<'a> CalibrationSession<'a> {
             Response::Read(data) => {
                 let plan = self.read_plan.take().ok_or(Error::UnexpectedResponse)?;
                 let raw = plan.codec.decode(data)?;
-                let physical = plan.codec.exact_number(raw).map_err(Error::Codec)
+                let physical = plan
+                    .codec
+                    .exact_number(raw)
+                    .map_err(Error::Codec)
                     .and_then(|value| plan.metadata.physical(value).map_err(Error::Conversion));
-                Event::Read(Observation { raw, physical, compatibility: self.compatibility })
+                Event::Read(Observation {
+                    raw,
+                    physical,
+                    compatibility: self.compatibility,
+                })
             }
             Response::WritePrepared => Event::WritePrepared,
             Response::Written => Event::Written,
