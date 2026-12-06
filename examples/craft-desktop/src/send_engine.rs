@@ -159,6 +159,21 @@ impl JobTable {
         true
     }
 
+    /// The current edit generation, for tests.
+    #[cfg(test)]
+    pub(crate) fn edit_generation(&self) -> u64 {
+        self.edit_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Holds the row lock like a reading worker, for tests.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RowId, RowDefinition>> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The definition of one row (worker side; clones a single entry).
     #[must_use]
     pub fn get(&self, row: RowId) -> Option<RowDefinition> {

@@ -93,6 +93,28 @@ fn forward(host: &mut TriggerHost, effect: Effect, kind: LoggingKind, logging: &
     }
 }
 
+/// Reads a row definition only if the registry is not stale before the read
+/// and still not stale after it. An edit that is not published yet means the
+/// registry may hold an old definition, and an edit bumped between the first
+/// check and the read would otherwise go unnoticed. Returns `None` when
+/// stale, `Some(None)` when the row does not exist. `between` runs after the
+/// first check and before the read (a test hook; a no-op in production).
+fn fresh_definition(
+    registry: &JobRegistry,
+    row: RowId,
+    between: impl FnOnce(),
+) -> Option<Option<crate::send_engine::RowDefinition>> {
+    if registry.is_stale() {
+        return None;
+    }
+    between();
+    let definition = registry.get(row);
+    if registry.is_stale() {
+        return None;
+    }
+    Some(definition)
+}
+
 fn start_tx(
     host: &mut TriggerHost,
     effect: Effect,
@@ -103,14 +125,12 @@ fn start_tx(
     now: Duration,
 ) {
     let row = row_of(job);
-    // An edit that is not published yet means the registry may hold an old
-    // definition: refuse rather than transmit it.
-    if registry.is_stale() {
+    let Some(fetched) = fresh_definition(registry, row, || {}) else {
         let label = format!("Send row #{row}");
         host.report_tx(effect.origin, &label, &TxOutcome::RefusedStale);
         return;
-    }
-    let Some(definition) = registry.get(row) else {
+    };
+    let Some(definition) = fetched else {
         let label = format!("Send row #{row}");
         let outcome = TxOutcome::RefusedMissingRow("the row no longer exists".to_owned());
         host.report_tx(effect.origin, &label, &outcome);
@@ -355,5 +375,15 @@ mod tests {
         let generation = registry.mark_edited();
         assert!(registry.replace(BTreeMap::new(), generation));
         assert!(!registry.is_stale());
+    }
+
+    #[test]
+    fn an_edit_between_the_check_and_the_read_is_refused_as_stale() {
+        let registry = registry_with_row(1);
+        assert!(fresh_definition(&registry, 1, || {}).is_some());
+        let bumped = fresh_definition(&registry, 1, || {
+            registry.mark_edited();
+        });
+        assert!(bumped.is_none(), "a bump after the first check is stale");
     }
 }
