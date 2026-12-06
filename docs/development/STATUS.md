@@ -3,7 +3,7 @@
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance, DEV-025 desktop cutover, DEV-008 production Trace and DEV-009 benchmark acceptance are In Progress.
 
-**Integrated `main` checkpoint:** [`5e5d446`](https://github.com/JannisRln/CANexus-Studio/commit/5e5d446). [`d7cf272`](https://github.com/JannisRln/CANexus-Studio/commit/d7cf272) passed all exact-main checks on Windows and Linux; exact-main CI for `5e5d446` was still running when this was recorded.
+**Integrated `main` checkpoint:** [`5e5d446`](https://github.com/JannisRln/CANexus-Studio/commit/5e5d446). [`d7cf272`](https://github.com/JannisRln/CANexus-Studio/commit/d7cf272) passed all exact-main checks on Windows and Linux; `5e5d446` passed exact-main workspace, native desktop and project-state CI on Windows and Linux.
 
 **Verified baseline:** [`75a092b`](https://github.com/JannisRln/CANexus-Studio/commit/75a092b) passed exact-main [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671538777). [`8b47dae`](https://github.com/JannisRln/CANexus-Studio/commit/8b47dae) passed exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671302058) and [recording format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671302059) CI. The preceding Trace merge [`25e3ca4`](https://github.com/JannisRln/CANexus-Studio/commit/25e3ca4) passed exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723611) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723663) CI on Windows and Linux.
 
