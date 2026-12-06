@@ -25,10 +25,11 @@ a source-local synthetic clock and emits exactly one due borrowed observation.
 The original direct checked-ingest harness delegates scheduling to this
 adapter. `EthernetCaptureInput::poll_virtual` checks generation, lifecycle
 and configured source under the same ordered session lock used by CAN
-before advancing the script. Its backing allocation and staging use the
-same admission path as direct Ethernet submit. A rejected valid fixture
-consumes its sequence and is recorded in session health; a stale, stopped
-or unknown-source operation leaves the fixture untouched.
+before advancing the script. It then uses the direct Ethernet admission
+path. Parsing and copying run outside the session lock, and admission
+rechecks the lifecycle. If stop wins before admission, the payload charge is
+returned and the fixture clock and cursor are restored. Byte-budget or ingest
+rejections consume their sequence and appear in session health.
 
 ## Evidence
 
@@ -74,6 +75,8 @@ model of DEV-017 remain open. Provider enablement is internal selection,
 not external SDK authorization. Typed sessions still have independent
 generation IDs and timer workers. No physical NIC, TX, malformed capture
 retention, durable Ethernet recording format or production line-rate claim.
-REQ-NET-014 and DEV-033 remain open. Local Cargo/rustfmt were unavailable;
-git clone DNS resolution failed. Require exact combined workspace and
-native desktop CI on both platforms. No central task status is promoted.
+REQ-NET-014 and DEV-033 remain open. The refreshed branch passed targeted
+Linux formatting, Clippy and capture tests with and without the publication
+feature. The deterministic stop-after-allocation test verifies cursor
+restoration and refund. Exact workspace and native CI on both platforms are
+required before integration.
