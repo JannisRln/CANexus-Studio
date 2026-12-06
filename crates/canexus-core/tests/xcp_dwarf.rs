@@ -697,3 +697,331 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
         }
     }
 }
+
+
+mod calibration_tests {
+    use super::{elf, fixture_sections, put, Limits};
+    use canexus_core::xcp::calibration::{
+        CalibrationSession, Config, Error, Event, MemoryMap, Observation, TxContext,
+    };
+    use canexus_core::xcp::identity::{BuildIdContract, Compatibility, UnknownReason};
+    use canexus_core::xcp::metadata::{
+        ConversionError, Definitions, FileKind, Input, Limits as MetadataLimits, Step, SymbolKey,
+        SymbolRef,
+    };
+    use canexus_core::xcp::scalar::{CodecError, ElementMap, RawValue};
+    use canexus_core::xcp::virtual_ecu::{
+        Config as EcuConfig, MemoryRegion, ReadAccess, VirtualEcu,
+    };
+    use canexus_core::xcp::{
+        AddressGranularity, ByteOrder, CommandKind, Error as ProtocolError, Padding, State,
+    };
+
+    const TX: TxContext = TxContext {
+        endpoint: 11,
+        revision: 1,
+        armed: true,
+    };
+
+    fn firmware(build_id: [u8; 4], constant: bool) -> Vec<u8> {
+        let (info, mut ab) = fixture_sections(4, false);
+        if constant {
+            let at = ab.windows(3).position(|bytes| bytes == [11, 0x16, 0]).unwrap();
+            ab[at + 1] = 0x26; // DW_TAG_const_type
+        }
+        let mut bytes = elf(&info, &ab, true, false, 2);
+        // Add an independent ELF64 PT_NOTE containing a GNU build ID.
+        let header = bytes.len();
+        bytes.resize(header + 56, 0);
+        put(&mut bytes, 32, header as u64, 8, false);
+        put(&mut bytes, 56, 1, 2, false);
+        put(&mut bytes, header, 4, 4, false);
+        put(&mut bytes, header + 8, (header + 56) as u64, 8, false);
+        put(&mut bytes, header + 32, 20, 8, false);
+        put(&mut bytes, header + 40, 20, 8, false);
+        put(&mut bytes, header + 48, 4, 8, false);
+        bytes.extend_from_slice(&[4, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0]);
+        bytes.extend_from_slice(b"GNU\0");
+        bytes.extend_from_slice(&build_id);
+        bytes
+    }
+
+    fn definitions() -> Definitions {
+        let alias = br#"{"schema_version":1,"namespace":"motor","symbols":[
+            {"id":"speed","selector":{"root":"motor","scope":[],"steps":[{"kind":"member","name":"speed"}]},"expected":{"byte_size":4,"encoding":7}}
+        ]}"#;
+        let metadata = br#"{"schema_version":1,"symbols":[
+            {"symbol":{"kind":"alias","id":"motor.speed"},"metadata":{"unit":"rpm","min":0,"max":1000,"conversion":{"kind":"linear","scale":0.5,"offset":0}}}
+        ]}"#;
+        Definitions::load(
+            &[
+                Input {
+                    source: "symbols.json",
+                    kind: FileKind::Aliases,
+                    bytes: alias,
+                },
+                Input {
+                    source: "metadata.json",
+                    kind: FileKind::Metadata,
+                    bytes: metadata,
+                },
+            ],
+            MetadataLimits::default(),
+        )
+        .unwrap()
+    }
+
+    fn symbol() -> SymbolRef {
+        SymbolRef::Alias {
+            id: "motor.speed".into(),
+        }
+    }
+
+    fn mapping(writable: bool) -> MemoryMap {
+        MemoryMap {
+            mapping: ElementMap::new(0x2000, 16, 2, 0x100, AddressGranularity::Byte).unwrap(),
+            readable: true,
+            writable,
+        }
+    }
+
+    fn config(maps: &[MemoryMap], endpoint: u64) -> Config<'_> {
+        Config {
+            endpoint,
+            maps,
+            identity_contract: BuildIdContract::new(128),
+            max_cto: 8,
+            max_dto: 8,
+            padding: Padding::Exact,
+            dwarf_limits: Limits::default(),
+            ieee754_and_canonical_bool: false,
+        }
+    }
+
+    fn ecu<'a>(regions: &'a [MemoryRegion<'a>], id: &'a [u8]) -> VirtualEcu<'a> {
+        VirtualEcu::new(
+            EcuConfig {
+                byte_order: ByteOrder::LittleEndian,
+                granularity: AddressGranularity::Byte,
+                max_cto: 8,
+                max_dto: 8,
+                calibration_locked: false,
+            },
+            regions,
+        )
+        .unwrap()
+        .with_identity(128, id)
+        .unwrap()
+        .with_writable_regions(&[0], 16)
+        .unwrap()
+    }
+
+    fn connect(owner: &mut CalibrationSession<'_>, ecu: &mut VirtualEcu<'_>, tx: TxContext) {
+        let command = owner.connect(tx).unwrap();
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert!(matches!(
+            owner.receive(tx.endpoint, reply.as_bytes()),
+            Ok(Event::Connected(_))
+        ));
+    }
+
+    macro_rules! exchange {
+        ($owner:ident, $ecu:ident, $tx:expr, $request:expr, $expected:expr) => {{
+            let command = $request.unwrap();
+            let reply = $ecu.process(command.as_bytes()).unwrap();
+            assert_eq!(
+                $owner.receive($tx.endpoint, reply.as_bytes()),
+                Ok($expected)
+            );
+        }};
+    }
+
+    #[test]
+    fn complete_identity_and_physical_calibration_use_dwarf_and_metadata() {
+        let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
+        let maps = [mapping(true)];
+        let memory = [0; 16];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let mut ecu = ecu(&regions, b"abcdef01");
+        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let alias = symbol();
+        assert_eq!(
+            owner.connect(TxContext { armed: false, ..TX }),
+            Err(Error::NotArmed)
+        );
+        connect(&mut owner, &mut ecu, TX);
+        let unknown = Compatibility::Unknown(UnknownReason::MissingEcuIdentity);
+        assert_eq!(owner.compatibility(), unknown);
+        exchange!(owner, ecu, TX, owner.identify(TX), Event::IdentityProgress { remaining: 8 });
+        assert_eq!(
+            owner.read(&alias, TX),
+            Err(Error::IdentityTransferPending)
+        );
+        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityProgress { remaining: 1 });
+        assert_eq!(owner.compatibility(), unknown);
+        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityComplete(Compatibility::Match));
+        assert_eq!(owner.compatibility(), Compatibility::Match);
+        assert_eq!(
+            owner.prepare_physical_write(&alias, 1000.5, TX),
+            Err(Error::Conversion(ConversionError::OutsidePhysicalLimits))
+        );
+        assert_eq!(
+            owner.prepare_physical_write(&alias, 1.25, TX),
+            Err(Error::Codec(CodecError::Inexact))
+        );
+        assert_eq!(
+            owner.prepare_raw_write(&alias, RawValue::Unsigned(2001), TX),
+            Err(Error::PhysicalLimit)
+        );
+        let command = owner.prepare_physical_write(&alias, 125.0, TX).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 4, 1, 0, 0]);
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert_eq!(owner.receive(TX.endpoint, reply.as_bytes()), Ok(Event::WritePrepared));
+        let command = owner.commit_write(TX).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf0, 4, 250, 0, 0, 0]);
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert_eq!(owner.receive(TX.endpoint, reply.as_bytes()), Ok(Event::Written));
+        let command = owner.read(&alias, TX).unwrap();
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert_eq!(owner.receive(99, reply.as_bytes()), Err(Error::WrongEndpoint));
+        assert_eq!(owner.pending_command(), Some(CommandKind::ShortUpload));
+        assert_eq!(
+            owner.receive(TX.endpoint, reply.as_bytes()),
+            Ok(Event::Read(Observation {
+                raw: RawValue::Unsigned(250),
+                physical: Ok(125.0),
+                compatibility: Compatibility::Match,
+            }))
+        );
+        assert_eq!(memory, [0; 16]);
+    }
+
+    #[test]
+    fn confirmed_mismatch_survives_failed_refresh_and_requires_acknowledgement() {
+        let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
+        let maps = [mapping(true)];
+        let memory = [0; 16];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let mut ecu = ecu(&regions, b"abcdef02");
+        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let alias = symbol();
+        connect(&mut owner, &mut ecu, TX);
+        exchange!(owner, ecu, TX, owner.identify(TX), Event::IdentityProgress { remaining: 8 });
+        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityProgress { remaining: 1 });
+        exchange!(owner, ecu, TX, owner.continue_identity(TX), Event::IdentityComplete(Compatibility::Mismatch));
+        assert_eq!(
+            owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX),
+            Err(Error::Mapping(canexus_core::xcp::scalar::MapError::Protocol(
+                ProtocolError::MismatchNotAcknowledged
+            )))
+        );
+        owner.acknowledge_mismatch().unwrap();
+        exchange!(owner, ecu, TX, owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX), Event::WritePrepared);
+        let changed = TxContext { revision: 2, ..TX };
+        assert_eq!(owner.commit_write(changed), Err(Error::Protocol(ProtocolError::WriteContextChanged)));
+        assert_eq!(owner.commit_write(TX), Err(Error::Protocol(ProtocolError::NoPreparedWrite)));
+        owner.identify(TX).unwrap();
+        assert_eq!(
+            owner.receive(TX.endpoint, &[0xfe, 0x20]),
+            Ok(Event::Rejected { command: CommandKind::GetId, code: 0x20 })
+        );
+        assert_eq!(owner.compatibility(), Compatibility::Mismatch);
+        assert!(matches!(
+            owner.prepare_raw_write(&alias, RawValue::Unsigned(1), TX),
+            Err(Error::Mapping(canexus_core::xcp::scalar::MapError::Protocol(
+                ProtocolError::MismatchNotAcknowledged
+            )))
+        ));
+        owner.acknowledge_mismatch().unwrap();
+        exchange!(owner, ecu, TX, owner.prepare_raw_write(&alias, RawValue::Unsigned(2), TX), Event::WritePrepared);
+        exchange!(owner, ecu, TX, owner.commit_write(TX), Event::Written);
+        exchange!(owner, ecu, TX, owner.disconnect(TX), Event::Disconnected);
+        assert_eq!(owner.compatibility(), Compatibility::Unknown(UnknownReason::MissingEcuIdentity));
+        assert_eq!(owner.acknowledge_mismatch(), Err(Error::MismatchNotPresent));
+    }
+
+    #[test]
+    fn session_owners_isolate_firmware_metadata_permissions_and_recovery() {
+        let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
+        let constant = firmware([0xab, 0xcd, 0xef, 2], true);
+        let maps = [mapping(true)];
+        let memory = [0; 16];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let mut first_ecu = ecu(&regions, b"abcdef01");
+        let mut second_ecu = ecu(&regions, b"abcdef02");
+        let mut first = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        let other_tx = TxContext { endpoint: 22, ..TX };
+        let mut second = CalibrationSession::new(&constant, definitions(), config(&maps, other_tx.endpoint)).unwrap();
+        assert_eq!(second.connect(TX), Err(Error::WrongEndpoint));
+        connect(&mut first, &mut first_ecu, TX);
+        connect(&mut second, &mut second_ecu, other_tx);
+        let alias = symbol();
+        let unknown = Compatibility::Unknown(UnknownReason::MissingEcuIdentity);
+        exchange!(first, first_ecu, TX, first.prepare_raw_write(&alias, RawValue::Unsigned(20), TX), Event::WritePrepared);
+        exchange!(first, first_ecu, TX, first.commit_write(TX), Event::Written);
+        exchange!(second, second_ecu, other_tx, second.read(&alias, other_tx), Event::Read(Observation {
+            raw: RawValue::Unsigned(0),
+            physical: Ok(0.0),
+            compatibility: unknown,
+        }));
+        assert_eq!(
+            second.prepare_raw_write(&alias, RawValue::Unsigned(20), other_tx),
+            Err(Error::WriteDenied)
+        );
+        let pointer = SymbolRef::Direct { selector: SymbolKey {
+            root: "active".into(), unit: None, scope: None, steps: vec![],
+        }};
+        assert_eq!(first.read(&pointer, TX), Err(Error::UnsupportedType));
+        let nested = SymbolRef::Direct { selector: SymbolKey {
+            root: "active".into(), unit: None, scope: None, steps: vec![Step::Member { name: "speed".into() }],
+        }};
+        assert!(matches!(first.read(&nested, TX), Err(Error::Resolve(_))));
+        exchange!(first, first_ecu, TX, first.prepare_raw_write(&alias, RawValue::Unsigned(30), TX), Event::WritePrepared);
+        first.invalidate();
+        assert_eq!(first.state(), State::RecoveryRequired);
+        assert_eq!(first.commit_write(TX), Err(Error::Protocol(ProtocolError::RecoveryRequired)));
+        assert!(matches!(second.state(), State::Connected(_)));
+        assert_eq!(second.compatibility(), unknown);
+    }
+
+    #[test]
+    fn overlapping_maps_and_readonly_map_reject_access_before_wire_mutation() {
+        let bytes = firmware([1, 2, 3, 4], false);
+        let maps = [mapping(true), mapping(false)];
+        assert_eq!(
+            CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap_err(),
+            Error::InvalidMaps
+        );
+        let maps = [mapping(false)];
+        let memory = [0; 16];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let mut ecu = ecu(&regions, b"01020304");
+        let mut owner = CalibrationSession::new(&bytes, definitions(), config(&maps, TX.endpoint)).unwrap();
+        connect(&mut owner, &mut ecu, TX);
+        assert_eq!(
+            owner.prepare_raw_write(&symbol(), RawValue::Unsigned(10), TX),
+            Err(Error::WriteDenied)
+        );
+        assert_eq!(owner.pending_command(), None);
+    }
+}
