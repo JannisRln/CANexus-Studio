@@ -1,5 +1,12 @@
 use std::{
-    env, ffi::OsString, fs::File, io::Read, mem::size_of, process::ExitCode, time::Duration,
+    env,
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{BufReader, BufWriter, Read},
+    mem::size_of,
+    path::Path,
+    process::ExitCode,
+    time::Duration,
 };
 
 use canexus_core::{
@@ -10,8 +17,14 @@ use canexus_core::{
     },
     event::{ChannelId, EventDirection, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig, SharedBatch},
+    interchange::{
+        asc::{AscReader, AscWriter, AscWriterOptions},
+        csv::CsvWriter,
+        TimeOrigin,
+    },
     recording::{
         pcapng::{PcapNgClock, PcapNgInterface, PcapNgWriter},
+        reader::PcapNgReader,
         Recorder, RecordingPhase,
     },
     session::{CaptureSession, FlushClock, SessionConfig},
@@ -27,7 +40,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
-const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli --help           Show this help\n";
+const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli                  Show the bootstrap status\n  canexus-cli virtual-trace    Capture and print the bundled virtual CAN trace\n    [--channel N] [--format classic|fd] [--direction rx|tx]\n    Filters apply only to displayed rows; capture counts remain unfiltered.\n  canexus-cli virtual-signals <DBC_FILE> <CHANNEL>\n    Import a UTF-8 DBC file (maximum 1 MiB) and decode the bundled virtual capture\n    for the selected channel. No matching messages produce a header-only table.\n  canexus-cli virtual-record <PCAPNG_FILE>\n    Capture the bundled virtual trace and write a new PCAPNG file. Existing files are never overwritten.\n    The fixture clock maps tick 0 to Unix epoch; errors may leave incomplete output at this path.\n  canexus-cli convert <INPUT> <OUTPUT>\n    Convert a CAN/CAN FD log by file extension, streaming. Input: .pcapng or .asc.\n    Output: .asc or .csv (PCAPNG output is not supported: its interface table must be\n    known before the first frame). Existing outputs are never overwritten; a failed\n    conversion removes its partial output. Counts and skipped lines go to stderr.\n    PCAPNG input is rebased to start at 0 s; ASC input keeps its own times.\n  canexus-cli --help           Show this help\n";
 
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
@@ -66,6 +79,10 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
             virtual_signals(path, ChannelId::new(channel))
         }
         [command, path] if command == "virtual-record" => virtual_record(path),
+        [command, input, output] if command == "convert" => convert(input, output),
+        [command, ..] if command == "convert" => Err(format!(
+            "convert requires an input and an output path\n\n{HELP}"
+        )),
         [command, ..] if command == "virtual-record" => Err(format!(
             "virtual-record requires a PCAPNG output path\n\n{HELP}"
         )),
@@ -529,4 +546,173 @@ fn escape_tsv(value: &str) -> String {
         }
     }
     escaped
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogFormat {
+    Pcapng,
+    Asc,
+    Csv,
+}
+
+fn log_format(path: &str) -> Option<LogFormat> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "pcapng" => Some(LogFormat::Pcapng),
+        "asc" => Some(LogFormat::Asc),
+        "csv" => Some(LogFormat::Csv),
+        _ => None,
+    }
+}
+
+enum FrameSource {
+    Pcapng(Box<PcapNgReader<BufReader<File>>>, u64),
+    Asc(Box<AscReader<BufReader<File>>>),
+}
+
+impl FrameSource {
+    fn next(&mut self) -> Result<Option<Observed<CanFrame>>, String> {
+        match self {
+            Self::Pcapng(reader, invalid_packets) => loop {
+                match reader.next_frame() {
+                    Ok(frame) => return Ok(frame.map(|frame| frame.observed)),
+                    Err(error) if !error.is_fatal() => *invalid_packets += 1,
+                    Err(error) => return Err(error.to_string()),
+                }
+            },
+            Self::Asc(reader) => reader.next_frame().map_err(|error| error.to_string()),
+        }
+    }
+
+    fn report(&self) {
+        match self {
+            Self::Pcapng(reader, invalid_packets) => {
+                let stats = reader.stats();
+                eprintln!(
+                    "convert: pcapng skipped_blocks={} unsupported_packets={} invalid_packets={invalid_packets}",
+                    stats.skipped_blocks, stats.unsupported_packets
+                );
+            }
+            Self::Asc(reader) => {
+                let stats = reader.stats();
+                eprintln!(
+                    "convert: asc lines={} skipped_lines={}",
+                    stats.lines, stats.skipped_lines
+                );
+                for skipped in &stats.diagnostics {
+                    eprintln!("convert: skipped line {}: {}", skipped.line, skipped.reason);
+                }
+                if stats.skipped_lines > stats.diagnostics.len() as u64 {
+                    eprintln!(
+                        "convert: {} further skipped lines not listed",
+                        stats.skipped_lines - stats.diagnostics.len() as u64
+                    );
+                }
+            }
+        }
+    }
+}
+
+enum FrameSink {
+    Asc(AscWriter<BufWriter<File>>),
+    Csv(CsvWriter<BufWriter<File>>),
+}
+
+impl FrameSink {
+    fn write(&mut self, event: &Observed<CanFrame>) -> std::io::Result<()> {
+        match self {
+            Self::Asc(writer) => writer.write_frame(event),
+            Self::Csv(writer) => writer.write_frame(event),
+        }
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Asc(writer) => writer.finish()?,
+            Self::Csv(writer) => writer.finish()?,
+        }
+        .into_inner()
+        .map_err(|error| error.into_error())?
+        .sync_all()
+    }
+}
+
+fn convert(input: &str, output: &str) -> Result<(), String> {
+    let input_format = match log_format(input) {
+        Some(format @ (LogFormat::Pcapng | LogFormat::Asc)) => format,
+        _ => {
+            return Err(format!(
+                "unsupported input `{input}`: expected .pcapng or .asc"
+            ))
+        }
+    };
+    let output_format = match log_format(output) {
+        Some(format @ (LogFormat::Asc | LogFormat::Csv)) => format,
+        Some(LogFormat::Pcapng) => {
+            return Err(format!(
+                "unsupported output `{output}`: PCAPNG output is not available for convert"
+            ))
+        }
+        None => {
+            return Err(format!(
+                "unsupported output `{output}`: expected .asc or .csv"
+            ))
+        }
+    };
+    let reader = BufReader::new(
+        File::open(input).map_err(|error| format!("cannot read `{input}`: {error}"))?,
+    );
+    let mut source = match input_format {
+        LogFormat::Pcapng => FrameSource::Pcapng(Box::new(PcapNgReader::new(reader)), 0),
+        _ => FrameSource::Asc(Box::new(AscReader::new(reader))),
+    };
+    let origin = if input_format == LogFormat::Pcapng {
+        TimeOrigin::FirstFrame
+    } else {
+        TimeOrigin::Raw
+    };
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|error| format!("cannot create `{output}`: {error}"))?;
+    let result = convert_frames(&mut source, file, output_format, origin, input);
+    source.report();
+    match result {
+        Ok(frames) => {
+            eprintln!("convert: complete frames={frames} output={output}");
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(output);
+            Err(format!("conversion of `{input}` failed: {error}"))
+        }
+    }
+}
+
+fn convert_frames(
+    source: &mut FrameSource,
+    file: File,
+    format: LogFormat,
+    origin: TimeOrigin,
+    input: &str,
+) -> Result<u64, String> {
+    let io_error = |error: std::io::Error| format!("write failed: {error}");
+    let out = BufWriter::new(file);
+    let mut sink = match format {
+        LogFormat::Asc => FrameSink::Asc(
+            AscWriter::new(out, &AscWriterOptions { origin, date: None }).map_err(io_error)?,
+        ),
+        _ => FrameSink::Csv(CsvWriter::new(out, origin).map_err(io_error)?),
+    };
+    let mut frames = 0_u64;
+    while let Some(event) = source.next()? {
+        sink.write(&event).map_err(io_error)?;
+        frames += 1;
+    }
+    if frames == 0 {
+        return Err(format!("`{input}` contains no CAN frames"));
+    }
+    sink.finish().map_err(io_error)?;
+    Ok(frames)
 }
