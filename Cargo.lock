@@ -532,6 +532,8 @@ name = "canexus-core"
 version = "0.1.0"
 dependencies = [
  "gimli",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
