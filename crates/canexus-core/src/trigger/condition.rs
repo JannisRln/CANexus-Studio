@@ -1,0 +1,464 @@
+//! Typed trigger condition tree and its validation (REQ-TX-011).
+//!
+//! There is deliberately no text syntax: the expression syntax is an open
+//! decision. Conditions are built from Rust values and validated against
+//! [`EngineLimits`](super::EngineLimits) when added to the engine.
+//!
+//! # Evaluation model
+//!
+//! Every node yields a *level* (boolean state) and a *pulse* (an event
+//! instance occurring in this evaluation). Frame matches, signal edges,
+//! periodic ticks and counts are pulses; time thresholds, signal comparisons
+//! and `Within` are levels. A trigger fires on a pulse of the root, or on a
+//! false-to-true level transition of the root.
+
+use std::time::Duration;
+
+use super::TriggerError;
+use crate::{
+    can::{CanId, MAX_EXTENDED_ID, MAX_STANDARD_ID},
+    dbc::import::DbcMessage,
+    event::{ChannelId, EventDirection},
+};
+
+/// Maximum data bytes a frame condition can match.
+pub const MAX_DATA_MATCH_BYTES: usize = 64;
+/// Maximum occurrences of a count condition.
+pub const MAX_COUNT: usize = 256;
+
+/// Arbitration-ID matcher: exact numeric match under a mask, with the
+/// standard/extended format always matching exactly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdMatch {
+    pub(crate) id: CanId,
+    pub(crate) mask: u32,
+}
+
+impl IdMatch {
+    /// Matches exactly one identifier (including its format).
+    #[must_use]
+    pub const fn exact(id: CanId) -> Self {
+        let mask = if id.is_extended() {
+            MAX_EXTENDED_ID
+        } else {
+            MAX_STANDARD_ID as u32
+        };
+        Self { id, mask }
+    }
+
+    /// Matches identifiers equal to `id` on the bits set in `mask`.
+    pub fn masked(id: CanId, mask: u32) -> Result<Self, TriggerError> {
+        let max = if id.is_extended() {
+            MAX_EXTENDED_ID
+        } else {
+            MAX_STANDARD_ID as u32
+        };
+        if mask > max {
+            return Err(TriggerError::InvalidParameter("id mask exceeds id width"));
+        }
+        Ok(Self { id, mask })
+    }
+
+    pub(crate) fn matches(&self, id: CanId) -> bool {
+        id.is_extended() == self.id.is_extended()
+            && (id.raw() & self.mask) == (self.id.raw() & self.mask)
+    }
+}
+
+/// Byte-wise payload matcher: `(data[i] & mask[i]) == (value[i] & mask[i])`.
+/// The frame must carry at least as many bytes as the matcher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataMatch {
+    pub(crate) value: Vec<u8>,
+    pub(crate) mask: Vec<u8>,
+}
+
+impl DataMatch {
+    /// Creates a matcher; `value` and `mask` must have equal length (at most
+    /// [`MAX_DATA_MATCH_BYTES`]).
+    pub fn new(value: &[u8], mask: &[u8]) -> Result<Self, TriggerError> {
+        if value.len() != mask.len() || value.len() > MAX_DATA_MATCH_BYTES {
+            return Err(TriggerError::InvalidParameter(
+                "data value/mask length mismatch or too long",
+            ));
+        }
+        Ok(Self {
+            value: value.to_vec(),
+            mask: mask.to_vec(),
+        })
+    }
+
+    pub(crate) fn matches(&self, data: &[u8]) -> bool {
+        data.len() >= self.value.len()
+            && self
+                .value
+                .iter()
+                .zip(&self.mask)
+                .zip(data)
+                .all(|((v, m), d)| (d & m) == (v & m))
+    }
+}
+
+/// Frame condition (pulse).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameCondition {
+    /// Required channel, or any.
+    pub channel: Option<ChannelId>,
+    /// Required identifier match, or any.
+    pub id: Option<IdMatch>,
+    /// Required payload match, or any.
+    pub data: Option<DataMatch>,
+    /// Required direction, or any.
+    pub direction: Option<EventDirection>,
+}
+
+impl FrameCondition {
+    /// Matches every frame.
+    #[must_use]
+    pub const fn any() -> Self {
+        Self {
+            channel: None,
+            id: None,
+            data: None,
+            direction: None,
+        }
+    }
+
+    /// Restricts the channel.
+    #[must_use]
+    pub fn on_channel(mut self, channel: ChannelId) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    /// Restricts the identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: IdMatch) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// Restricts the payload.
+    #[must_use]
+    pub fn with_data(mut self, data: DataMatch) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Restricts the direction.
+    #[must_use]
+    pub fn with_direction(mut self, direction: EventDirection) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+}
+
+/// Comparison operator for signal levels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompareOp {
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl CompareOp {
+    pub(crate) fn apply(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
+}
+
+/// Test applied to a decoded physical signal value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SignalTest {
+    /// Level: the latest decoded value satisfies the comparison.
+    Compare(CompareOp, f64),
+    /// Pulse: previous `< threshold <= current`.
+    Rising(f64),
+    /// Pulse: previous `>= threshold > current`.
+    Falling(f64),
+    /// Pulse: rising or falling through the threshold.
+    Crossing(f64),
+    /// Pulse: the value differs from the previous sample (not the first).
+    Change,
+}
+
+/// Signal condition on one DBC signal of one message and channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalCondition {
+    pub(crate) channel: ChannelId,
+    pub(crate) can_id: CanId,
+    pub(crate) message: DbcMessage,
+    pub(crate) signal_index: usize,
+    pub(crate) test: SignalTest,
+    pub(crate) direction: Option<EventDirection>,
+}
+
+impl SignalCondition {
+    /// Resolves `signal` in `message` (cloned) and validates the test.
+    pub fn new(
+        channel: ChannelId,
+        can_id: CanId,
+        message: &DbcMessage,
+        signal: &str,
+        test: SignalTest,
+    ) -> Result<Self, TriggerError> {
+        let signal_index = message
+            .signals
+            .iter()
+            .position(|s| s.name == signal)
+            .ok_or_else(|| TriggerError::UnknownSignal {
+                message: message.name.clone(),
+                signal: signal.to_owned(),
+            })?;
+        let finite = match test {
+            SignalTest::Compare(_, v)
+            | SignalTest::Rising(v)
+            | SignalTest::Falling(v)
+            | SignalTest::Crossing(v) => v.is_finite(),
+            SignalTest::Change => true,
+        };
+        if !finite {
+            return Err(TriggerError::InvalidParameter(
+                "non-finite signal threshold",
+            ));
+        }
+        Ok(Self {
+            channel,
+            can_id,
+            message: message.clone(),
+            signal_index,
+            test,
+            direction: None,
+        })
+    }
+
+    /// Restricts the direction of contributing frames.
+    #[must_use]
+    pub fn with_direction(mut self, direction: EventDirection) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+}
+
+/// Bus-error condition: the observation model currently has no error frames
+/// or bus state events, so this is rejected as unsupported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BusErrorKind {
+    /// Any error frame.
+    ErrorFrame,
+    /// Bus-off state entry.
+    BusOff,
+    /// Error-passive state entry.
+    ErrorPassive,
+}
+
+/// Time condition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimeCondition {
+    /// Level: engine time `>=` the given time (caller's clock domain).
+    Absolute(Duration),
+    /// Level: engine time `>=` start epoch + the given duration.
+    AfterStart(Duration),
+    /// Pulse every `period` after the start epoch. Missed periods collapse
+    /// into one pulse.
+    Periodic(Duration),
+}
+
+/// A trigger condition tree.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Condition {
+    /// Time condition.
+    Time(TimeCondition),
+    /// Frame condition.
+    Frame(FrameCondition),
+    /// Signal condition.
+    Signal(SignalCondition),
+    /// Bus error (rejected as unsupported).
+    BusError(BusErrorKind),
+    /// All children (all evaluated, no short circuit).
+    And(Vec<Condition>),
+    /// Any child (all evaluated, no short circuit).
+    Or(Vec<Condition>),
+    /// Negation of a pure level condition.
+    Not(Box<Condition>),
+    /// Pulse when the child activated `n` times within `window`.
+    Count {
+        /// Counted condition.
+        child: Box<Condition>,
+        /// Required occurrences, `1..=MAX_COUNT`.
+        n: usize,
+        /// Sliding window.
+        window: Duration,
+    },
+    /// Level that stays true for `window` after the child was last true.
+    Within {
+        /// Remembered condition.
+        child: Box<Condition>,
+        /// Hold duration.
+        window: Duration,
+    },
+}
+
+impl Condition {
+    /// Frame condition.
+    #[must_use]
+    pub fn frame(frame: FrameCondition) -> Self {
+        Self::Frame(frame)
+    }
+
+    /// Signal condition.
+    #[must_use]
+    pub fn signal(signal: SignalCondition) -> Self {
+        Self::Signal(signal)
+    }
+
+    /// Absolute-time level.
+    #[must_use]
+    pub const fn at(time: Duration) -> Self {
+        Self::Time(TimeCondition::Absolute(time))
+    }
+
+    /// After-start level.
+    #[must_use]
+    pub const fn after_start(delay: Duration) -> Self {
+        Self::Time(TimeCondition::AfterStart(delay))
+    }
+
+    /// Periodic pulse.
+    #[must_use]
+    pub const fn periodic(period: Duration) -> Self {
+        Self::Time(TimeCondition::Periodic(period))
+    }
+
+    /// Conjunction.
+    #[must_use]
+    pub fn and(children: Vec<Condition>) -> Self {
+        Self::And(children)
+    }
+
+    /// Disjunction.
+    #[must_use]
+    pub fn or(children: Vec<Condition>) -> Self {
+        Self::Or(children)
+    }
+
+    /// Negation.
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(child: Condition) -> Self {
+        Self::Not(Box::new(child))
+    }
+
+    /// `n` occurrences within `window`.
+    #[must_use]
+    pub fn count(child: Condition, n: usize, window: Duration) -> Self {
+        Self::Count {
+            child: Box::new(child),
+            n,
+            window,
+        }
+    }
+
+    /// Holds true for `window` after the child.
+    #[must_use]
+    pub fn within(child: Condition, window: Duration) -> Self {
+        Self::Within {
+            child: Box::new(child),
+            window,
+        }
+    }
+
+    /// Validates bounds and structure, returning the node count.
+    pub(crate) fn validate(
+        &self,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<usize, TriggerError> {
+        let mut nodes = 0;
+        self.validate_inner(1, max_depth, max_nodes, &mut nodes)?;
+        Ok(nodes)
+    }
+
+    /// Whether the subtree is a pure level (never pulses).
+    pub(crate) fn is_pure_level(&self) -> bool {
+        match self {
+            Self::Time(TimeCondition::Periodic(_))
+            | Self::Frame(_)
+            | Self::BusError(_)
+            | Self::Count { .. } => false,
+            Self::Time(_) | Self::Within { .. } => true,
+            Self::Signal(s) => matches!(s.test, SignalTest::Compare(..)),
+            Self::And(c) | Self::Or(c) => c.iter().all(Self::is_pure_level),
+            Self::Not(_) => true,
+        }
+    }
+
+    fn validate_inner(
+        &self,
+        depth: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        nodes: &mut usize,
+    ) -> Result<(), TriggerError> {
+        if depth > max_depth {
+            return Err(TriggerError::TooDeep);
+        }
+        *nodes += 1;
+        if *nodes > max_nodes {
+            return Err(TriggerError::TooManyNodes);
+        }
+        match self {
+            Self::BusError(_) => Err(TriggerError::Unsupported(
+                "bus error conditions: the event model has no error frames or bus state events",
+            )),
+            Self::Time(TimeCondition::Periodic(p)) if p.is_zero() => {
+                Err(TriggerError::InvalidParameter("zero period"))
+            }
+            Self::Time(_) | Self::Frame(_) | Self::Signal(_) => Ok(()),
+            Self::And(c) | Self::Or(c) => {
+                if c.is_empty() {
+                    return Err(TriggerError::InvalidParameter("empty and/or"));
+                }
+                c.iter()
+                    .try_for_each(|n| n.validate_inner(depth + 1, max_depth, max_nodes, nodes))
+            }
+            Self::Not(child) => {
+                if !child.is_pure_level() {
+                    return Err(TriggerError::InvalidParameter(
+                        "not requires a level condition, not an event",
+                    ));
+                }
+                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+            }
+            Self::Count { child, n, window } => {
+                if *n == 0 || *n > MAX_COUNT || window.is_zero() {
+                    return Err(TriggerError::InvalidParameter("count n or window"));
+                }
+                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+            }
+            Self::Within { child, window } => {
+                if window.is_zero() {
+                    return Err(TriggerError::InvalidParameter("zero window"));
+                }
+                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+            }
+        }
+    }
+}
