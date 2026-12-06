@@ -28,9 +28,15 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 | #146 `3937107` | Role agent profiles and status | `main` `3937107`: local fmt, Clippy and 500 workspace tests passed (0 failed); exact-main workspace CI passed. |
 | #147 `10ecd14` | DEV-032: desktop PCAPNG recording (bounded recorder tap) and offline replay (worker-driven `ReplayEngine`, bounded window) | Review (1 High: final-drain loss on stop; 3 Medium) and a manual-run bug (replay cancelled by the indexing job's token) fixed; manual Xvfb record → open → play emitted all frames; exact-head CI incl. desktop passed. |
 | #148 `a4e7514` | DEV-040: ASC reader/writer, CSV export, `canexus-cli convert` | Review (1 Medium: silently skipped malformed timestamps) fixed; exact-head CI passed. |
+| #149 `027c1ab` | DEV-012 increment: headless TX scheduler (`transmit`): one-shot/cyclic jobs, bounded pending/cancel queues, adapter timeout expiry publishes cancellation, strictest authorization (no implicit arming) | Review findings fixed; exact-head CI passed. |
+| #150 `348e5e6` | DEV-032: desktop DBC Signal Explorer and Plot (bounded signal store, decoded from live/replayed Trace) | Desktop X11 Trace-preferences regression (clipped filter widgets) fixed by tabbing Signals/Plot with Comparison Trace; exact-head CI incl. desktop passed. |
+| #151 `4ffc900` | DEV-041: headless trigger engine (typed condition builder, pre/post-trigger capture, bounded actions) | Review findings fixed; exact-head CI passed; exact-main `4ffc900` passed workspace, desktop and project-state CI on Windows and Linux. |
+| #152 `bb3d026` | DEV-038: CiA 306 number notation pinned (hex, leading-zero octal, invalid octal rejected); signs inside digits rejected | Review (1 Medium: `0x+1F` accepted) fixed; exact-head CI passed. |
 
 - Held: #136 (authorized SDO client) — Medium finding: no SDO abort proposal on client protocol errors (DEV-038).
-- Active: DBC Signal Explorer and Plot (`feat/DEV-032-signal-explorer-plot`), headless TX scheduler (`feat/DEV-012-tx-scheduler`, conservative authorization; defaults remain an open decision).
+- Active: desktop Send panel on virtual channels (`feat/DEV-012-desktop-send-panel`; transmission disarmed by default, TX authorization defaults remain an open decision).
+- Other sessions' PRs: #137 duplicates the merged DEV-037 UDS client and needs reconciliation (its split response-start/overall deadlines may be adopted); #138 and #139 conflict with `main` and need refresh by their owners; #127 and #135 are drafts.
+- Follow-ups: Trace rows hidden at 1260×760; demo signals are constant (flat plots); ASC interoperability with third-party tools unverified; no `Imported` timestamp origin for converted logs; trigger text syntax undecided (typed builder only).
 - Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
 
 ## Ordered branch integration
