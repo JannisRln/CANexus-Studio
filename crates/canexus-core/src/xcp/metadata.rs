@@ -94,17 +94,12 @@ struct AliasFile {
 }
 
 /// Physical = raw * scale + offset. No quantization or write authorization.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Conversion {
+    #[default]
     Identity,
     Linear { scale: f64, offset: f64 },
-}
-
-impl Default for Conversion {
-    fn default() -> Self {
-        Self::Identity
-    }
 }
 
 /// Optional semantic facts; structural properties and access rights are absent.
@@ -461,14 +456,13 @@ impl Definitions {
             SymbolRef::Alias { id } => {
                 let alias = self.alias(id).ok_or(ResolutionError::MissingAlias)?;
                 let resolved = resolve(catalog, &alias.selector)?;
-                if let Some(expected) = &alias.expected {
-                    if resolved.byte_size != expected.byte_size
+                if alias.expected.as_ref().is_some_and(|expected| {
+                    resolved.byte_size != expected.byte_size
                         || expected.encoding.is_some_and(|value| {
                             resolved.ty.kind != Kind::BaseType || resolved.ty.encoding != Fact::Value(value)
                         })
-                    {
-                        return Err(ResolutionError::ExpectedTypeMismatch);
-                    }
+                }) {
+                    return Err(ResolutionError::ExpectedTypeMismatch);
                 }
                 Ok(resolved)
             }
