@@ -1,6 +1,6 @@
 use canexus_core::xcp::identity::{Compatibility, UnknownReason};
 use canexus_core::xcp::scalar::{Codec, CodecError, ElementMap, MapError, RawValue, ScalarType, Width};
-use canexus_core::xcp::virtual_ecu::{Config, ConfigError, Delivery, LinkError, MemoryRegion, ReadAccess, VirtualEcu, VirtualLink};
+use canexus_core::xcp::virtual_ecu::{Config, ConfigError, Delivery, LinkError, MemoryRegion, ReadAccess, ScalarLinkError, VirtualEcu, VirtualLink};
 use canexus_core::xcp::{AddressGranularity, ByteOrder, CommandKind, Error, Padding, Response, Session, State, WriteAccess};
 use std::time::Duration;
 
@@ -378,4 +378,29 @@ fn lost_set_mta_ack_does_not_change_memory_or_enable_retry() {
     link.recover();
     link.connect(NOW, TIMEOUT).unwrap();
     assert_eq!(link.short_upload(0, 0, 1, NOW, TIMEOUT), Ok(Response::Read(&[1])));
+}
+
+
+#[test]
+fn typed_virtual_exchange_keeps_rejection_and_failed_replacement_distinct() {
+    let fixture = [MemoryRegion { extension: 0, base: 0, data: &[1, 2, 3, 4], access: ReadAccess::Allowed }];
+    let cfg = config(ByteOrder::LittleEndian, AddressGranularity::Byte, false);
+    let codec = Codec::new(ScalarType::Unsigned(Width::Two), ByteOrder::BigEndian);
+    let map = ElementMap::new(0x2000, 4, 0, 0, AddressGranularity::Byte).unwrap();
+    let mapped = map.map(0x2000, codec).unwrap();
+    let mut readonly = VirtualLink::new(VirtualEcu::new(cfg, &fixture).unwrap());
+    readonly.connect(NOW, TIMEOUT).unwrap();
+    assert_eq!(readonly.read_scalar(mapped, NOW, TIMEOUT), Ok(RawValue::Unsigned(0x0102)));
+    assert_eq!(readonly.prepare_scalar_write(mapped, RawValue::Unsigned(0x1234), MATCH, NOW, TIMEOUT),
+        Err(ScalarLinkError::Rejected { command: CommandKind::SetMta, code: 0x20 }));
+    let mut link = VirtualLink::new(VirtualEcu::new(cfg, &fixture).unwrap().with_writable_regions(&[0], 4).unwrap());
+    link.connect(NOW, TIMEOUT).unwrap();
+    assert_eq!(link.prepare_scalar_write(mapped, RawValue::Unsigned(0x1234), MATCH, NOW, TIMEOUT), Ok(()));
+    assert_eq!(link.prepare_scalar_write(mapped, RawValue::Unsigned(0x10000), MATCH, NOW, TIMEOUT),
+        Err(ScalarLinkError::Mapping(MapError::Codec(CodecError::OutOfRange))));
+    assert_eq!(link.commit_scalar_write(MATCH, NOW, TIMEOUT), Err(ScalarLinkError::Link(LinkError::Protocol(Error::NoPreparedWrite))));
+    assert_eq!(link.read_scalar(mapped, NOW, TIMEOUT), Ok(RawValue::Unsigned(0x0102)));
+    assert_eq!(link.prepare_scalar_write(mapped, RawValue::Unsigned(0x1234), MATCH, NOW, TIMEOUT), Ok(()));
+    assert_eq!(link.commit_scalar_write(MATCH, NOW, TIMEOUT), Ok(()));
+    assert_eq!(link.read_scalar(mapped, NOW, TIMEOUT), Ok(RawValue::Unsigned(0x1234)));
 }
