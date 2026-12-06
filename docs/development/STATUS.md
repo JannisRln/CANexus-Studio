@@ -33,11 +33,14 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 | #151 `4ffc900` | DEV-041: headless trigger engine (typed condition builder, pre/post-trigger capture, bounded actions) | Review findings fixed; exact-head CI passed; exact-main `4ffc900` passed workspace, desktop and project-state CI on Windows and Linux. |
 | #152 `bb3d026` | DEV-038: CiA 306 number notation pinned (hex, leading-zero octal, invalid octal rejected); signs inside digits rejected | Review (1 Medium: `0x+1F` accepted) fixed; exact-head CI passed. |
 | #154 `8161985` | DEV-012: desktop Send panel on virtual channels: session-only arming (off by default), one-shot/cyclic frames, DBC signal editor with encode preview, Stop all, Tx loopback into Trace/recorder/signals | Review (2 Medium: losable safety commands on a full queue, multiplexor restart re-sending a bounded count) fixed. Manual Xvfb run: disarmed Send refused; armed cyclic `0x123 DE AD BE EF` appeared as `CAN 1 Tx` every 100 ms; disarm stopped it; absolute next-due display bug found and fixed. Exact-head CI passed (desktop Linux after one re-run of an intermittent AT-SPI row-click race). |
+| #156 `d06f33e` | Linux AT-SPI desktop check: Follow switched off in both Trace views before the row-1 click (intermittent race that also failed main `8161985`) | Review (1 Medium: ambiguous "Follow" name) fixed; 5/5 local runs at 640×480 Xvfb; exact-head CI passed. |
+| #157 `462590b` | DEV-025: Trace usable in small windows: wrapped paging/mode/filter rows; default layout gives the primary Trace 64 % (saved layouts keep their ratio) | 1260×760: 3 → 8 visible frame rows (manual Xvfb screenshots). Review (1 Medium: committed bytecode) fixed, `__pycache__/` ignored; exact-head CI passed. |
+| #158 `b517983` | Desktop recorder failure test: retry run-directory removal (ENOTEMPTY race that failed main `d06f33e`) | Review: no blocking findings; 10/10 local runs; exact-head CI passed. |
 
 - Held: #136 (authorized SDO client) — Medium finding: no SDO abort proposal on client protocol errors (DEV-038).
-- Active: deterministic AT-SPI Trace row selection in the Linux desktop check (`fix/desktop-atspi-row-click-race`). TX authorization defaults remain an open decision; the Send panel uses the strictest (disarmed per session).
+- Open decision: TX authorization defaults; the Send panel uses the strictest (disarmed per session).
 - Other sessions' PRs: #137 duplicates the merged DEV-037 UDS client and needs reconciliation (its split response-start/overall deadlines may be adopted); #138 and #139 conflict with `main` and need refresh by their owners; #127 and #135 are drafts.
-- Follow-ups: Trace rows hidden at 1260×760; demo signals are constant (flat plots); ASC interoperability with third-party tools unverified; no `Imported` timestamp origin for converted logs; trigger text syntax undecided (typed builder only).
+- Follow-ups: Comparison Trace shows about 2 rows at 760 px; demo signals are constant (flat plots); ASC interoperability with third-party tools unverified; no `Imported` timestamp origin for converted logs; trigger text syntax undecided (typed builder only).
 - Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
 
 ## Ordered branch integration
