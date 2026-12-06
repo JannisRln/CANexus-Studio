@@ -525,6 +525,7 @@ name = "canexus-cli"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "canexus-project",
 ]
 
 [[package]]
