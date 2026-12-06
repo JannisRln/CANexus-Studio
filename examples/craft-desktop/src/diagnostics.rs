@@ -920,6 +920,8 @@ fn record(
     }
 }
 
+type ResponseStart<'a> = dyn FnMut(&[u8], Duration) -> Result<(), String> + 'a;
+
 /// Moves one message between ISO-TP sender and receiver on a virtual bus.
 /// Every frame costs [`FRAME_TIME`]. Returns the message and the end time.
 fn transfer(
@@ -929,7 +931,7 @@ fn transfer(
     mut now: Duration,
     tester_sends: bool,
     entry: &mut HistoryEntry,
-    mut on_response_start: Option<&mut dyn FnMut(&[u8], Duration) -> Result<(), String>>,
+    mut on_response_start: Option<&mut ResponseStart<'_>>,
 ) -> Result<(Vec<u8>, Duration), String> {
     let ms = Duration::from_millis;
     let to_id = CanId::standard(to).ok_or("CAN identifier out of range")?;
