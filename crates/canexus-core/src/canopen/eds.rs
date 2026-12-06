@@ -951,3 +951,44 @@ impl Description {
         })
     }
 }
+
+#[cfg(test)]
+mod number_tests {
+    //! Pins the CiA 306 number notation: `0x` prefix is hexadecimal, a
+    //! leading zero on a multi-digit value is octal, everything else is
+    //! decimal. Invalid octal digits are rejected rather than reinterpreted.
+
+    use super::{integer, number};
+    use crate::canopen::NodeId;
+
+    #[test]
+    fn decimal_hex_and_single_zero() {
+        assert_eq!(number("0"), Some(0));
+        assert_eq!(number("10"), Some(10));
+        assert_eq!(number("0x1F"), Some(31));
+        assert_eq!(number("0X1f"), Some(31));
+        assert_eq!(number("  42  "), Some(42));
+    }
+
+    #[test]
+    fn leading_zero_is_octal() {
+        assert_eq!(number("010"), Some(8));
+        assert_eq!(number("0777"), Some(511));
+        assert_eq!(number("00"), Some(0));
+    }
+
+    #[test]
+    fn invalid_octal_digits_are_rejected() {
+        assert_eq!(number("08"), None);
+        assert_eq!(number("0129"), None);
+    }
+
+    #[test]
+    fn node_id_expression_uses_octal_terms() {
+        let node = NodeId::new(5);
+        assert_eq!(integer("$NODEID+010", node), Some(13));
+        assert_eq!(integer("$NODEID+0x10", node), Some(21));
+        assert_eq!(integer("$NODEID+09", node), None);
+        assert_eq!(integer("-010", None), Some(-8));
+    }
+}
