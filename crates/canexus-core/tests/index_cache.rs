@@ -625,3 +625,91 @@ fn segment_set_round_trip_stale_and_seek_equivalence() {
         Err(SetError::StaleIndex)
     ));
 }
+
+/// Offset of the payload in a cache file with `files` identities.
+fn payload_start(bytes: &[u8], files: usize) -> usize {
+    let key_len = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+    17 + key_len + 24 + 4 + 45 * files
+}
+
+#[test]
+fn semantically_inconsistent_file_payloads_are_invalid() {
+    let d = dirs();
+    let path = capture_file(&d.data, "a.pcapng", 100);
+    let (cache, good) = cache_bytes(&d, &path);
+    let p = payload_start(&good, 1);
+    // Layout: frames(8) bounds(1+16) flags(1) invalid(8) file_len(8)
+    // stride(8) count(4), then 28-byte entries (ordinal, time, offset, table).
+    let file_len_at = p + 34;
+    let entry = |n: usize| p + 54 + 28 * n;
+    assert!(good[p + 25] & 1 == 1, "fixture index is ordered");
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("file_len", {
+            let mut b = good.clone();
+            b[file_len_at] ^= 1;
+            b
+        }),
+        ("offset beyond file", {
+            let mut b = good.clone();
+            b[entry(1) + 16..entry(1) + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+            b
+        }),
+        ("offset not increasing", {
+            let mut b = good.clone();
+            let first = b[entry(0) + 16..entry(0) + 24].to_vec();
+            b[entry(1) + 16..entry(1) + 24].copy_from_slice(&first);
+            b
+        }),
+        ("timeline decreasing while ordered", {
+            let mut b = good.clone();
+            b[entry(2) + 8..entry(2) + 16].copy_from_slice(&0_u64.to_le_bytes());
+            b
+        }),
+    ];
+    for (name, bytes) in cases {
+        fs::write(&cache, reseal(bytes)).unwrap();
+        assert_eq!(
+            load(&d, &path),
+            CacheLookup::Invalid(CacheError::Corrupt),
+            "{name}"
+        );
+    }
+    fs::write(&cache, &good).unwrap();
+    assert!(matches!(load(&d, &path), CacheLookup::Hit(_)));
+}
+
+#[test]
+fn semantically_inconsistent_set_payloads_are_invalid() {
+    let d = dirs();
+    let directory = record_segments(&d.data, 40);
+    let set = SegmentSet::open(&directory).unwrap();
+    let limits = ReaderLimits::default();
+    let loaded = load_or_rebuild_set(
+        &d.cache,
+        &directory,
+        &set,
+        CONFIG,
+        limits,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let cache = cache_file_path(&d.cache, &directory, true).unwrap();
+    let good = fs::read(&cache).unwrap();
+    let files = set.segments().len();
+    let p = payload_start(&good, files);
+    assert!(loaded.index.bounds.is_some() && loaded.index.truncated.is_empty());
+    let check = |bytes: Vec<u8>, name: &str| {
+        fs::write(&cache, reseal(bytes)).unwrap();
+        let found = load_set_index(&d.cache, &directory, &set, CONFIG, limits).unwrap();
+        assert_eq!(found, CacheLookup::Invalid(CacheError::Corrupt), "{name}");
+    };
+    let mut frames = good.clone();
+    frames[p] ^= 1;
+    check(frames, "frames differ from per-file sum");
+    // frames(8) bounds(17) ordered(1), then the truncated count.
+    let mut foreign = good.clone();
+    foreign[p + 26..p + 30].copy_from_slice(&1_u32.to_le_bytes());
+    foreign.splice(p + 30..p + 30, 99_999_u64.to_le_bytes());
+    check(foreign, "truncated number not in the set");
+}

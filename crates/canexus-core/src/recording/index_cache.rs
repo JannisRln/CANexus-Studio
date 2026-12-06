@@ -465,6 +465,7 @@ fn decode_file_index(
     cur: &mut Cur<'_>,
     config: IndexConfig,
     limits: ReaderLimits,
+    expected_len: u64,
 ) -> Result<FileIndex, CacheError> {
     let frames = cur.u64()?;
     let bounds = cur.bounds()?;
@@ -474,6 +475,9 @@ fn decode_file_index(
     }
     let invalid_packets = cur.u64()?;
     let file_len = cur.u64()?;
+    if file_len != expected_len {
+        return Err(CacheError::Corrupt);
+    }
     let stride = cur.u64()?;
     if stride < config.stride {
         return Err(CacheError::Corrupt);
@@ -512,22 +516,29 @@ fn decode_file_index(
         }
         tables.push(TableSnapshot::from_parts(little, interfaces));
     }
-    let mut previous = None;
+    let ordered = flags & 1 != 0;
+    let mut previous: Option<&IndexEntry> = None;
     for e in &entries {
+        let bad_order = previous.is_some_and(|p| {
+            p.ordinal >= e.ordinal
+                || p.offset >= e.offset
+                || (ordered && p.timeline_ns > e.timeline_ns)
+        });
         if e.table as usize >= tables.len()
             || e.ordinal >= frames
-            || previous.is_some_and(|p| p >= e.ordinal)
+            || e.offset >= file_len
+            || bad_order
         {
             return Err(CacheError::Corrupt);
         }
-        previous = Some(e.ordinal);
+        previous = Some(e);
     }
     Ok(FileIndex {
         entries,
         tables,
         frames,
         bounds,
-        ordered: flags & 1 != 0,
+        ordered,
         invalid_packets,
         truncated: flags & 2 != 0,
         file_len,
@@ -537,22 +548,33 @@ fn decode_file_index(
 
 fn decode_set_index(
     cur: &mut Cur<'_>,
-    files: usize,
+    identities: &[FileIdentity],
     config: IndexConfig,
     limits: ReaderLimits,
 ) -> Result<SetIndex, CacheError> {
+    let files = identities.len();
     let frames = cur.u64()?;
     let bounds = cur.bounds()?;
     let ordered = cur.flag()?;
     let truncated_count = cur.count(files, 8)?;
     let mut truncated = Vec::with_capacity(truncated_count);
     for _ in 0..truncated_count {
-        truncated.push(cur.u64()?);
+        let number = cur.u64()?;
+        if !identities.iter().any(|id| id.number == number)
+            || truncated.last().is_some_and(|&p| p >= number)
+        {
+            return Err(CacheError::Corrupt);
+        }
+        truncated.push(number);
     }
     let mut total = 0_usize;
     let mut indexes = Vec::with_capacity(files);
-    for _ in 0..files {
-        let index = decode_file_index(cur, config, limits)?;
+    let mut frame_sum = 0_u64;
+    for id in identities {
+        let index = decode_file_index(cur, config, limits, id.len)?;
+        frame_sum = frame_sum
+            .checked_add(index.frames)
+            .ok_or(CacheError::Corrupt)?;
         total = total
             .saturating_add(index.entries.len())
             .saturating_add(index.tables.len());
@@ -560,6 +582,9 @@ fn decode_set_index(
             return Err(CacheError::Corrupt);
         }
         indexes.push(index);
+    }
+    if frame_sum != frames {
+        return Err(CacheError::Corrupt);
     }
     Ok(SetIndex {
         files: indexes,
@@ -577,7 +602,7 @@ fn decode<T>(
     key: &str,
     config: IndexConfig,
     current: &[FileIdentity],
-    payload: impl FnOnce(&mut Cur<'_>, usize) -> Result<T, CacheError>,
+    payload: impl FnOnce(&mut Cur<'_>, &[FileIdentity]) -> Result<T, CacheError>,
 ) -> CacheLookup<T> {
     let run = || -> Result<Result<T, StaleReason>, CacheError> {
         let mut cur = Cur { buf: bytes, pos: 0 };
@@ -639,7 +664,7 @@ fn decode<T>(
         if let Some(reason) = stale {
             return Ok(Err(reason));
         }
-        let value = payload(&mut cur, files)?;
+        let value = payload(&mut cur, current)?;
         if cur.remaining() != 0 {
             return Err(CacheError::Corrupt);
         }
@@ -674,7 +699,7 @@ fn lookup<T>(
     key: &str,
     config: IndexConfig,
     current: &[FileIdentity],
-    payload: impl FnOnce(&mut Cur<'_>, usize) -> Result<T, CacheError>,
+    payload: impl FnOnce(&mut Cur<'_>, &[FileIdentity]) -> Result<T, CacheError>,
 ) -> CacheLookup<T> {
     match read_cache(&cache_dir.join(cache_name(kind, key))) {
         Ok(None) => CacheLookup::Miss,
@@ -736,9 +761,14 @@ fn lookup_file(
     limits: ReaderLimits,
     identity: FileIdentity,
 ) -> CacheLookup<FileIndex> {
-    lookup(cache_dir, Kind::File, key, config, &[identity], |cur, _| {
-        decode_file_index(cur, config, limits)
-    })
+    lookup(
+        cache_dir,
+        Kind::File,
+        key,
+        config,
+        &[identity],
+        |cur, ids| decode_file_index(cur, config, limits, ids[0].len),
+    )
 }
 
 /// Saves `index`, built from a file whose identity was captured with
@@ -796,14 +826,9 @@ fn lookup_set(
     limits: ReaderLimits,
     identities: &[FileIdentity],
 ) -> CacheLookup<SetIndex> {
-    lookup(
-        cache_dir,
-        Kind::Set,
-        key,
-        config,
-        identities,
-        |cur, files| decode_set_index(cur, files, config, limits),
-    )
+    lookup(cache_dir, Kind::Set, key, config, identities, |cur, ids| {
+        decode_set_index(cur, ids, config, limits)
+    })
 }
 
 fn save_set(
