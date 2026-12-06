@@ -255,6 +255,9 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteAccess {
     pub transmit_armed: bool,
+    /// Host revision of the live endpoint/artifact/map/arm context. Change
+    /// it whenever a relevant binding or authorization is replaced.
+    pub context_revision: u64,
     pub compatibility: identity::Compatibility,
     pub mismatch_acknowledged: bool,
 }
@@ -274,6 +277,7 @@ impl WriteAccess {
 #[derive(Debug)]
 struct PreparedWrite {
     command: Command,
+    context_revision: u64,
     compatibility: identity::Compatibility,
 }
 
@@ -451,6 +455,7 @@ impl Session {
         let command = self.start(Pending::SetMta, [0xf6, 0, 0, extension, address[0], address[1], address[2], address[3]], 8);
         self.prepared_write = Some(PreparedWrite {
             command: Command::new(&payload[..header + data.len()]),
+            context_revision: access.context_revision,
             compatibility: access.compatibility,
         });
         Ok(command)
@@ -463,7 +468,7 @@ impl Session {
         self.connection()?;
         let prepared = self.prepared_write.take().ok_or(Error::NoPreparedWrite)?;
         access.validate()?;
-        if prepared.compatibility != access.compatibility {
+        if prepared.context_revision != access.context_revision || prepared.compatibility != access.compatibility {
             return Err(Error::WriteContextChanged);
         }
         Ok(self.start_command(Pending::Download, prepared.command))
