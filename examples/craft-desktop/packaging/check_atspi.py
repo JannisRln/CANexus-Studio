@@ -178,6 +178,19 @@ def verify_trace_control_names(find_app):
     find_app("Comparison Columns", pyatspi.ROLE_TOGGLE_BUTTON)
 
 
+def disable_follow(app_process):
+    """Uncheck the "Follow" box of every Trace view (primary and comparison)."""
+    find("Follow", pyatspi.ROLE_CHECK_BOX, actionable=True, app_process=app_process)
+    matches, _sample = query_nodes("Follow", pyatspi.ROLE_CHECK_BOX, app_process, True)
+    assert len(matches) == 2, f"Expected 2 Trace Follow checkboxes, found {len(matches)}"
+    for node in matches:
+        assert node.getState().contains(pyatspi.STATE_CHECKED), "Follow is not on by default"
+        actions = node.queryAction()
+        names = [actions.getName(index) for index in range(actions.nActions)]
+        assert "click" in names, "Follow checkbox has no click action"
+        assert actions.doAction(names.index("click")), "Follow click action failed"
+
+
 def verify_capture_pressure(find_app):
     pattern = re.compile(r"^Receiver queue peak ([1-9][0-9]*)/([1-9][0-9]*) batches")
     label = find_app(pattern, pyatspi.ROLE_LABEL).name
@@ -199,9 +212,13 @@ def main():
     for theme in ("System theme", "Dark theme", "Light theme"):
         find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    # Pin both Trace views to their first page so Follow cannot scroll row 1
+    # out of the small Xvfb window before the click (CI race). Both panels
+    # name the checkbox "Follow", so switch off every match, not the first.
+    disable_follow(app_process)
     click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Capturing", pyatspi.ROLE_LABEL)
-    # Select the first FD row before capture scrolls it out of the visible window.
+    # Select the first FD row; Follow is off, so it stays visible.
     click_app("1")
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
     live_peak = verify_capture_pressure(find_app)
