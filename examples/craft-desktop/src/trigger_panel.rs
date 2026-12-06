@@ -1085,7 +1085,13 @@ fn frame_line(frame: &Observed<CanFrame>) -> String {
     )
 }
 
-fn leaf_ui(ui: &mut egui::Ui, leaf: &mut LeafDraft, library: &DbcLibrary, filter: &mut String) {
+/// Draws the fields of one condition leaf (shared with the sequence editor).
+pub(crate) fn leaf_ui(
+    ui: &mut egui::Ui,
+    leaf: &mut LeafDraft,
+    library: &DbcLibrary,
+    filter: &mut String,
+) {
     match leaf {
         LeafDraft::Frame(frame) => frame_ui(ui, frame),
         LeafDraft::Signal(signal) => signal_ui(ui, signal, library, filter),
