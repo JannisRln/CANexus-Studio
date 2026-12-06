@@ -3,9 +3,9 @@
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance, DEV-025 desktop cutover, DEV-008 production Trace and DEV-009 benchmark acceptance are In Progress.
 
-**Integrated `main` checkpoint:** [`25e3ca4`](https://github.com/JannisRln/CANexus-Studio/commit/25e3ca4) includes [#189](https://github.com/JannisRln/CANexus-Studio/pull/189), the DEV-008 per-view unseen count. The PR head passed all Windows and Linux workspace and desktop checks after an independent review. Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723611) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723663) verification was pending at this checkpoint. The [coverage entry](ARCHITECTURE-COVERAGE.md#dev-008-per-view-unseen-event-counts) records tested and open behavior.
+**Integrated `main` checkpoint:** [`25e3ca4`](https://github.com/JannisRln/CANexus-Studio/commit/25e3ca4) includes [#189](https://github.com/JannisRln/CANexus-Studio/pull/189), the DEV-008 per-view unseen count. The PR head passed all Windows and Linux workspace and desktop checks after an independent review. The [coverage entry](ARCHITECTURE-COVERAGE.md#dev-008-per-view-unseen-event-counts) records tested and open behavior.
 
-**Verified baseline:** [`e9f2129`](https://github.com/JannisRln/CANexus-Studio/commit/e9f2129) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47664631786), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47664631712) and [recording format](https://github.com/JannisRln/CANexus-Studio/actions/runs/47664631704) CI.
+**Verified baseline:** [`25e3ca4`](https://github.com/JannisRln/CANexus-Studio/commit/25e3ca4) passed exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723611) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47670723663) CI on Windows and Linux.
 
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
 **Last updated:** 2026-12-06
