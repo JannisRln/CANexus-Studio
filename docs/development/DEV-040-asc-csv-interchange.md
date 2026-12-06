@@ -1,7 +1,7 @@
 # DEV-040: ASC and CSV interchange for CAN/CAN FD logs
 
 Requirement: REQ-CAN-014 (Proposed, P2: import/export of common interchange
-formats). Scope here: ASC import/export and CSV export. BLF and MDF4 are out of
+formats). Scope here: ASC import/export and CSV export. BLF is covered by [DEV-040-blf-interchange.md](DEV-040-blf-interchange.md); MDF4 is out of
 scope. This task does not change any requirement status.
 
 ## Requirement -> implementation -> tests
