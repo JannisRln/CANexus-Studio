@@ -890,6 +890,7 @@ fn run(
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
                 trigger_runtime.feed(&delivery.batch);
+                runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
             }
             tap.note_loss(upstream_loss(&session, &receiver));
@@ -956,7 +957,10 @@ fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> 
         return false;
     }
     while let Ok(request) = tx.commands.try_recv() {
-        if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
+        if !matches!(
+            request,
+            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+        ) {
             engine.apply(request, now);
         }
     }
@@ -1569,6 +1573,158 @@ mod tests {
         let settled = harness.test_frames().len();
         thread::sleep(Duration::from_millis(250));
         assert_eq!(harness.test_frames().len(), settled);
+        harness.finish();
+    }
+
+    // ---- Sequences hosted on the worker (DEV-012 sequence panel) ----
+
+    use crate::{send_engine::TxStatus, sequence_host::SeqState};
+    use canexus_core::transmit::sequence::{
+        SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout,
+    };
+
+    fn seq_send(id: u16) -> SequenceStep {
+        SequenceStep::Send {
+            channel: ChannelId::new(0),
+            frame: CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[7],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn seq_start(steps: Vec<SequenceStep>) -> TxCommand {
+        TxCommand::SeqStart {
+            id: 1,
+            def: Box::new(SequenceDefinition::new(steps, &SequenceLimits::default()).unwrap()),
+        }
+    }
+
+    fn frames_with_id(harness: &Harness, id: u16) -> Vec<Observed<CanFrame>> {
+        harness
+            .snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.value.id().raw() == u32::from(id))
+            .copied()
+            .collect()
+    }
+
+    fn seq_state(status: &TxStatus) -> Option<SeqState> {
+        status.sequences.get(&1).map(|status| status.state)
+    }
+
+    #[test]
+    fn sequence_request_response_over_the_virtual_channel() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        // Request, wait for the fixture's 0x123 reply, then send the follow-up.
+        let reply = Condition::frame(
+            FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x123).unwrap())),
+        );
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::WaitFor {
+                    condition: reply,
+                    timeout: Duration::from_secs(3),
+                    on_timeout: SequenceTimeout::Fail,
+                },
+                seq_send(0x7a6),
+            ]))
+            .unwrap();
+        harness.wait_for("the follow-up frame", |h| {
+            !frames_with_id(h, 0x7a6).is_empty()
+        });
+        harness.wait_for("completion", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Completed)
+        });
+        let request = frames_with_id(&harness, 0x7a5);
+        let follow_up = frames_with_id(&harness, 0x7a6);
+        assert_eq!((request.len(), follow_up.len()), (1, 1));
+        assert!(request[0].id.sequence < follow_up[0].id.sequence);
+        // A reply frame arrived between the request and the follow-up.
+        let rows = harness.snapshot.lock().unwrap().rows.clone();
+        assert!(rows.iter().any(|row| {
+            row.value.id().raw() == 0x123
+                && row.direction == EventDirection::Rx
+                && row.id.sequence > request[0].id.sequence
+                && row.id.sequence < follow_up[0].id.sequence
+        }));
+        let status = harness.tx.status();
+        assert_eq!(status.sequences[&1].sent, 2);
+        harness.finish();
+    }
+
+    #[test]
+    fn disarmed_sequence_start_is_refused_and_sends_nothing() {
+        let mut harness = Harness::start();
+        harness.tx.send(seq_start(vec![seq_send(0x7a5)])).unwrap();
+        harness.wait_for("refusal", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Refused)
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
+        let status = harness.tx.status();
+        assert_eq!(
+            status.sequences[&1].message.as_deref(),
+            Some("Transmission is not armed")
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn disarm_cancels_a_looping_sequence_without_the_command_queue() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::Wait(Duration::from_millis(20)),
+                SequenceStep::Goto {
+                    target: 0,
+                    max_iterations: 10_000,
+                },
+            ]))
+            .unwrap();
+        harness.wait_for("repeated frames", |h| frames_with_id(h, 0x7a5).len() >= 2);
+        harness.tx.request_disarm();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        thread::sleep(Duration::from_millis(100));
+        let settled = frames_with_id(&harness, 0x7a5).len();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(frames_with_id(&harness, 0x7a5).len(), settled);
+        harness.finish();
+    }
+
+    #[test]
+    fn stop_all_cancels_a_waiting_sequence() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                SequenceStep::Wait(Duration::from_secs(30)),
+                seq_send(0x7a5),
+            ]))
+            .unwrap();
+        harness.wait_for("waiting", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Waiting)
+        });
+        harness.tx.request_stop_all();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
         harness.finish();
     }
 
