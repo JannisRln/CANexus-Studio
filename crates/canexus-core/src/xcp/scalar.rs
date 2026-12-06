@@ -1,0 +1,412 @@
+//! Exact scalar memory representations and explicit element-addressed maps.
+//!
+//! Target memory byte order is supplied separately from XCP CTO byte order.
+//! No host ABI, floating-point narrowing, pointer traversal or permission is
+//! inferred from a symbol's address.
+
+use super::{AddressGranularity, ByteOrder, Command, Session, State, WriteAccess};
+
+/// Supported integer storage widths in bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Width {
+    One,
+    Two,
+    Four,
+    Eight,
+}
+
+impl Width {
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+
+    fn from_bytes(bytes: u64) -> Result<Self, CodecError> {
+        match bytes {
+            1 => Ok(Self::One),
+            2 => Ok(Self::Two),
+            4 => Ok(Self::Four),
+            8 => Ok(Self::Eight),
+            _ => Err(CodecError::UnsupportedRepresentation),
+        }
+    }
+}
+
+/// Supported target scalar types. Floats are explicitly IEEE-754 binary32/64.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarType {
+    Unsigned(Width),
+    Signed(Width),
+    Float32,
+    Float64,
+    Bool,
+}
+
+impl ScalarType {
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Unsigned(width) | Self::Signed(width) => width.bytes(),
+            Self::Float32 => 4,
+            Self::Float64 => 8,
+            Self::Bool => 1,
+        }
+    }
+}
+
+/// Lossless raw value; float bit patterns retain NaN payloads and signed zero.
+/// Numeric/physical conversion is a separate, finite-only operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawValue {
+    Unsigned(u64),
+    Signed(i64),
+    Float32Bits(u32),
+    Float64Bits(u64),
+    Bool(bool),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodecError {
+    UnsupportedRepresentation,
+    WrongType,
+    WrongLength { expected: usize, actual: usize },
+    OutOfRange,
+    NonCanonicalBoolean,
+    NonFinite,
+    Inexact,
+}
+
+/// Small owned encoded value, with no allocation or padding in its public view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Encoded {
+    bytes: [u8; 8],
+    len: usize,
+}
+
+impl Encoded {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Codec {
+    kind: ScalarType,
+    order: ByteOrder,
+}
+
+impl Codec {
+    #[must_use]
+    pub const fn new(kind: ScalarType, order: ByteOrder) -> Self {
+        Self { kind, order }
+    }
+
+    /// Converts the supported DWARF base encoding and byte size into a codec.
+    /// The caller must establish that float representation is IEEE-754 and
+    /// boolean representation is 0/1; target-specific variants are excluded.
+    /// Pointer, enum, bitfield and aggregate semantics are not inferred.
+    pub fn from_dwarf_base(
+        encoding: u16,
+        bytes: u64,
+        order: ByteOrder,
+    ) -> Result<Self, CodecError> {
+        let kind = match encoding {
+            0x05 | 0x06 => ScalarType::Signed(Width::from_bytes(bytes)?),
+            0x07 | 0x08 => ScalarType::Unsigned(Width::from_bytes(bytes)?),
+            0x04 if bytes == 4 => ScalarType::Float32,
+            0x04 if bytes == 8 => ScalarType::Float64,
+            0x02 if bytes == 1 => ScalarType::Bool,
+            _ => return Err(CodecError::UnsupportedRepresentation),
+        };
+        Ok(Self::new(kind, order))
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> ScalarType {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn order(self) -> ByteOrder {
+        self.order
+    }
+
+    pub fn encode(self, value: RawValue) -> Result<Encoded, CodecError> {
+        let len = self.kind.bytes();
+        let bits = match (self.kind, value) {
+            (ScalarType::Unsigned(width), RawValue::Unsigned(value)) => {
+                if width != Width::Eight && value >= 1u64 << (len * 8) {
+                    return Err(CodecError::OutOfRange);
+                }
+                value
+            }
+            (ScalarType::Signed(width), RawValue::Signed(value)) => {
+                if width != Width::Eight {
+                    let bound = 1i64 << (len * 8 - 1);
+                    if !(-bound..bound).contains(&value) {
+                        return Err(CodecError::OutOfRange);
+                    }
+                }
+                value as u64
+            }
+            (ScalarType::Float32, RawValue::Float32Bits(bits)) => u64::from(bits),
+            (ScalarType::Float64, RawValue::Float64Bits(bits)) => bits,
+            (ScalarType::Bool, RawValue::Bool(value)) => u64::from(value),
+            _ => return Err(CodecError::WrongType),
+        };
+        let mut bytes = [0; 8];
+        match self.order {
+            ByteOrder::LittleEndian => bytes[..len].copy_from_slice(&bits.to_le_bytes()[..len]),
+            ByteOrder::BigEndian => bytes[..len].copy_from_slice(&bits.to_be_bytes()[8 - len..]),
+        }
+        Ok(Encoded { bytes, len })
+    }
+
+    pub fn decode(self, bytes: &[u8]) -> Result<RawValue, CodecError> {
+        let len = self.kind.bytes();
+        if bytes.len() != len {
+            return Err(CodecError::WrongLength { expected: len, actual: bytes.len() });
+        }
+        let mut storage = [0; 8];
+        let bits = match self.order {
+            ByteOrder::LittleEndian => {
+                storage[..len].copy_from_slice(bytes);
+                u64::from_le_bytes(storage)
+            }
+            ByteOrder::BigEndian => {
+                storage[8 - len..].copy_from_slice(bytes);
+                u64::from_be_bytes(storage)
+            }
+        };
+        Ok(match self.kind {
+            ScalarType::Unsigned(_) => RawValue::Unsigned(bits),
+            ScalarType::Signed(_) => {
+                let shift = 64 - len * 8;
+                RawValue::Signed(((bits << shift) as i64) >> shift)
+            }
+            ScalarType::Float32 => RawValue::Float32Bits(bits as u32),
+            ScalarType::Float64 => RawValue::Float64Bits(bits),
+            ScalarType::Bool => match bits {
+                0 => RawValue::Bool(false),
+                1 => RawValue::Bool(true),
+                _ => return Err(CodecError::NonCanonicalBoolean),
+            },
+        })
+    }
+
+    /// Produces an exactly representable finite number for semantic conversion.
+    /// Large integers that cannot survive f64 conversion are rejected.
+    pub fn exact_number(self, value: RawValue) -> Result<f64, CodecError> {
+        self.encode(value)?;
+        let number = match value {
+            RawValue::Unsigned(value) => {
+                let number = value as f64;
+                if number as u128 != u128::from(value) {
+                    return Err(CodecError::Inexact);
+                }
+                number
+            }
+            RawValue::Signed(value) => {
+                let number = value as f64;
+                if number as i128 != i128::from(value) {
+                    return Err(CodecError::Inexact);
+                }
+                number
+            }
+            RawValue::Float32Bits(bits) => f64::from(f32::from_bits(bits)),
+            RawValue::Float64Bits(bits) => f64::from_bits(bits),
+            RawValue::Bool(value) => f64::from(u8::from(value)),
+        };
+        if !number.is_finite() {
+            return Err(CodecError::NonFinite);
+        }
+        Ok(number)
+    }
+
+    /// Converts a finite numeric candidate into an exact target value.
+    /// There is no implicit quantization, clipping or saturation.
+    pub fn from_exact_number(self, number: f64) -> Result<RawValue, CodecError> {
+        if !number.is_finite() {
+            return Err(CodecError::NonFinite);
+        }
+        let raw = match self.kind {
+            ScalarType::Unsigned(_) => {
+                if number < 0.0 || number >= 18446744073709551616.0 {
+                    return Err(CodecError::OutOfRange);
+                }
+                if number.fract() != 0.0 {
+                    return Err(CodecError::Inexact);
+                }
+                RawValue::Unsigned(number as u64)
+            }
+            ScalarType::Signed(_) => {
+                if !(-9223372036854775808.0..9223372036854775808.0).contains(&number) {
+                    return Err(CodecError::OutOfRange);
+                }
+                if number.fract() != 0.0 {
+                    return Err(CodecError::Inexact);
+                }
+                RawValue::Signed(number as i64)
+            }
+            ScalarType::Float32 => {
+                let narrow = number as f32;
+                if !narrow.is_finite() {
+                    return Err(CodecError::OutOfRange);
+                }
+                if f64::from(narrow) != number {
+                    return Err(CodecError::Inexact);
+                }
+                RawValue::Float32Bits(narrow.to_bits())
+            }
+            ScalarType::Float64 => RawValue::Float64Bits(number.to_bits()),
+            ScalarType::Bool => match number {
+                0.0 => RawValue::Bool(false),
+                1.0 => RawValue::Bool(true),
+                _ => return Err(CodecError::OutOfRange),
+            },
+        };
+        self.encode(raw)?;
+        Ok(raw)
+    }
+}
+
+/// Explicit map from ELF byte addresses into one ECU element-addressed range.
+/// A wire address increment advances one negotiated element. Other ECU mapping
+/// conventions require their own mapping adapter, not an implicit conversion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ElementMap {
+    elf_start: u64,
+    byte_len: u64,
+    extension: u8,
+    wire_start: u32,
+    granularity: AddressGranularity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MapError {
+    InvalidRange,
+    AddressOverflow,
+    OutsideRange,
+    Misaligned,
+    GranularityChanged,
+    NotConnected,
+    Codec(CodecError),
+    Protocol(super::Error),
+}
+
+impl From<CodecError> for MapError {
+    fn from(value: CodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+impl From<super::Error> for MapError {
+    fn from(value: super::Error) -> Self {
+        Self::Protocol(value)
+    }
+}
+
+impl ElementMap {
+    /// Rejects empty, partial-element and overflowing mappings at construction.
+    pub fn new(
+        elf_start: u64,
+        byte_len: u64,
+        extension: u8,
+        wire_start: u32,
+        granularity: AddressGranularity,
+    ) -> Result<Self, MapError> {
+        let width = granularity.bytes() as u64;
+        if byte_len == 0 || !byte_len.is_multiple_of(width) || !elf_start.is_multiple_of(width) {
+            return Err(MapError::InvalidRange);
+        }
+        elf_start.checked_add(byte_len - 1).ok_or(MapError::AddressOverflow)?;
+        if u64::from(wire_start).checked_add(byte_len / width - 1).is_none_or(|last| last > u64::from(u32::MAX)) {
+            return Err(MapError::AddressOverflow);
+        }
+        Ok(Self { elf_start, byte_len, extension, wire_start, granularity })
+    }
+
+    /// Resolves one complete scalar, never a partial or cross-range object.
+    pub fn map(self, elf_address: u64, codec: Codec) -> Result<MappedScalar, MapError> {
+        let size = codec.kind.bytes() as u64;
+        let width = self.granularity.bytes() as u64;
+        let offset = elf_address.checked_sub(self.elf_start).ok_or(MapError::OutsideRange)?;
+        if offset.checked_add(size).is_none_or(|end| end > self.byte_len) {
+            return Err(MapError::OutsideRange);
+        }
+        if !offset.is_multiple_of(width) || !size.is_multiple_of(width) {
+            return Err(MapError::Misaligned);
+        }
+        let address = u64::from(self.wire_start) + offset / width;
+        Ok(MappedScalar {
+            codec,
+            address: address as u32,
+            extension: self.extension,
+            granularity: self.granularity,
+        })
+    }
+}
+
+/// Validated mapping candidate. It grants no permissions and must be rebuilt
+/// from the selected artifact/map on relevant lifecycle changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MappedScalar {
+    codec: Codec,
+    address: u32,
+    extension: u8,
+    granularity: AddressGranularity,
+}
+
+impl MappedScalar {
+    #[must_use]
+    pub const fn codec(self) -> Codec {
+        self.codec
+    }
+
+    #[must_use]
+    pub const fn address(self) -> u32 {
+        self.address
+    }
+
+    #[must_use]
+    pub const fn extension(self) -> u8 {
+        self.extension
+    }
+
+    #[must_use]
+    pub fn elements(self) -> u8 {
+        (self.codec.kind.bytes() / self.granularity.bytes()) as u8
+    }
+
+    fn check_session(self, session: &Session) -> Result<(), MapError> {
+        match session.state() {
+            State::Connected(info) if info.granularity == self.granularity => Ok(()),
+            State::Connected(_) => Err(MapError::GranularityChanged),
+            _ => Err(MapError::NotConnected),
+        }
+    }
+
+    /// Builds a bounded read request, keeping the target representation intact.
+    pub fn read(self, session: &mut Session) -> Result<Command, MapError> {
+        self.check_session(session)?;
+        Ok(session.short_upload(self.address, self.extension, self.elements())?)
+    }
+
+    /// Stages an exact write through the session's two-phase transaction.
+    pub fn prepare_write(
+        self,
+        session: &mut Session,
+        value: RawValue,
+        access: WriteAccess,
+    ) -> Result<Command, MapError> {
+        self.check_session(session)?;
+        let encoded = self.codec.encode(value)?;
+        Ok(session.prepare_write(self.address, self.extension, encoded.as_bytes(), access)?)
+    }
+}
