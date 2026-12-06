@@ -6,6 +6,7 @@ mod diagnostics_panel;
 mod native_renderer;
 mod offline_source;
 mod plot;
+mod project_ui;
 mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
@@ -1111,6 +1112,7 @@ struct App {
     /// trigger status still reaches the panel.
     trigger_last: Option<TriggerLink>,
     recording: recording_ui::RecordingUi,
+    project: project_ui::ProjectUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
@@ -1309,6 +1311,7 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             recording: recording_ui::RecordingUi::new(),
+            project: project_ui::ProjectUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
@@ -1683,6 +1686,9 @@ impl eframe::App for App {
             self.apply_view_change(change);
         }
         // Decode either the live capture or the open replay, never both.
+        if let Some(dbcs) = self.project.poll() {
+            self.signals.apply_project_dbcs(dbcs);
+        }
         self.signals.poll();
         self.signals
             .set_active_origin(if self.recording.is_offline_open() {
@@ -1766,6 +1772,11 @@ impl eframe::App for App {
             .ok()
             .map(ResourceManager::recorder_budget);
         self.recording.toolbar(ui, capture_running, recorder_budget);
+        self.project.toolbar(
+            ui,
+            self.signals.project_notes(),
+            self.signals.project_dbc_count(),
+        );
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
@@ -1881,7 +1892,11 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
         }
-        if self.capture.is_some() || self.recording.is_active() || self.signals.is_loading() {
+        if self.capture.is_some()
+            || self.recording.is_active()
+            || self.signals.is_loading()
+            || self.project.is_loading()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         if preview_frame && self.capture.is_none() {
