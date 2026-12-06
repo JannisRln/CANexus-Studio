@@ -295,6 +295,7 @@ enum Phase {
     Response {
         started: Duration,
         deadline: Duration,
+        transfer_started: bool,
     },
 }
 
@@ -439,6 +440,7 @@ impl Client {
         self.phase = Phase::Response {
             started: now,
             deadline: now.saturating_add(self.config.p2),
+            transfer_started: false,
         };
         Ok(())
     }
@@ -459,7 +461,9 @@ impl Client {
                 self.last_time = now;
                 return Ok(Tick::Idle);
             }
-            Phase::Response { started, deadline } if now >= deadline && now >= self.last_time => {
+            Phase::Response {
+                started, deadline, ..
+            } if now >= deadline && now >= self.last_time => {
                 if let Some((request, _)) = &self.active {
                     if request.suppresses_positive_response() && self.pending == 0 {
                         self.last_time = now;
@@ -545,6 +549,7 @@ impl Client {
                 self.phase = Phase::Response {
                     started,
                     deadline: now.saturating_add(self.config.p2_star),
+                    transfer_started: false,
                 };
                 return Ok(None);
             }
@@ -559,6 +564,52 @@ impl Client {
             pending_count,
             elapsed: now.saturating_sub(started),
         }))
+    }
+
+    /// Notifies the client that the owner observed the beginning of a
+    /// segmented response. `prefix` must contain at least three UDS bytes and
+    /// identify the expected positive SID or a negative response for the
+    /// expected request SID. A matching notification received before the
+    /// current deadline replaces it with `now + transfer_timeout` once;
+    /// repeated notifications never extend it. Returns whether it was
+    /// accepted. The owner should call this only after confirming a segmented
+    /// response start at its transport layer.
+    pub fn on_response_start(
+        &mut self,
+        prefix: &[u8],
+        now: Duration,
+        transfer_timeout: Duration,
+    ) -> Result<bool, UdsError> {
+        if matches!(self.phase, Phase::Idle) {
+            return Err(UdsError::NoRequest);
+        }
+        self.advance(now)?;
+        let Phase::Response {
+            started,
+            transfer_started,
+            ..
+        } = self.phase
+        else {
+            return self.fail(UdsError::UnexpectedConfirmation);
+        };
+        if transfer_started || transfer_timeout.is_zero() || prefix.len() < 3 {
+            return Ok(false);
+        }
+        let Some((request, _)) = &self.active else {
+            return self.fail(UdsError::NoRequest);
+        };
+        let expected_sid = request.sid();
+        if prefix[0] != expected_sid.wrapping_add(0x40)
+            && !(prefix[0] == 0x7f && prefix[1] == expected_sid)
+        {
+            return Ok(false);
+        }
+        self.phase = Phase::Response {
+            started,
+            deadline: now.saturating_add(transfer_timeout),
+            transfer_started: true,
+        };
+        Ok(true)
     }
 }
 

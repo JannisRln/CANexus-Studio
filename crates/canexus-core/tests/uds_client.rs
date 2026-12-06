@@ -143,6 +143,44 @@ fn p2_timeout_is_inclusive_and_ends_request() {
     );
 }
 
+#[test]
+fn matching_segmented_response_start_closes_p2_once() {
+    let mut c = client();
+    start(&mut c, read_did());
+    assert_eq!(
+        c.on_response_start(&[0x62, 0xf1], ms(40), ms(100)),
+        Ok(false)
+    );
+    assert_eq!(
+        c.on_response_start(&[0x50, 1, 2], ms(40), ms(100)),
+        Ok(false)
+    );
+    assert_eq!(
+        c.status(),
+        Status::WaitingResponse {
+            deadline: ms(50),
+            pending: 0
+        }
+    );
+    assert_eq!(
+        c.on_response_start(&[0x62, 0xf1, 0x90], ms(40), ms(100)),
+        Ok(true)
+    );
+    assert_eq!(
+        c.status(),
+        Status::WaitingResponse {
+            deadline: ms(140),
+            pending: 0
+        }
+    );
+    assert_eq!(
+        c.on_response_start(&[0x62, 0xf1, 0x90], ms(80), ms(500)),
+        Ok(false)
+    );
+    assert_eq!(c.tick(ms(139)), Ok(Tick::Waiting { deadline: ms(140) }));
+    assert_eq!(c.tick(ms(140)), Err(UdsError::P2Timeout));
+}
+
 fn start_again_with(c: &mut Client, request: Request, at: u64) {
     c.begin(&auth(), request, ms(at)).unwrap();
     c.confirm_sent(ms(at)).unwrap();
