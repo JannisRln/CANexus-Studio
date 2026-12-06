@@ -88,7 +88,7 @@ intervening command; it does not claim general continuous-MTA semantics.
 | ADR-007 acceptance 8/10 | A2L-free ELF symbol candidate mapped and calibrated in virtual ECU | Explicit target type in the ELF fixture (not inferred from symbol size); typed read/write/readback and unchanged input bytes. |
 | REQ-XCP-006 | Headless bounded calibration primitive | No automation integration, physical I/O or general calibration acceptance yet. |
 
-`tests/xcp_scalar_write.rs` adds eleven portable tests; the existing ELF
+`tests/xcp_scalar_write.rs` adds twelve portable tests; the existing ELF
 suite adds a further end-to-end typed calibration test. Existing read-only
 session and virtual ECU tests remain. Workspace Windows/Linux CI must
 verify exact head. Local Rust tooling unavailable. Native desktop validation
