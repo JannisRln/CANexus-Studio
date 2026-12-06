@@ -571,8 +571,10 @@ fn event_queue_is_bounded_and_gaps_are_visible() {
     assert!(r.run.events_dropped() > 0);
     let events = r.run.drain_events(100);
     assert_eq!(events.len(), 3);
-    assert_eq!(events[0].seq, 0);
-    assert_eq!(events[2].seq, 2);
+    // Newest ordinary events were dropped; the terminal event evicts the oldest.
+    assert_eq!(events[0].seq, 1);
+    assert_eq!(events[2].seq, 7);
+    assert!(matches!(events[2].kind, SequenceEventKind::Completed));
     assert_eq!(*r.run.status(), SequenceStatus::Completed);
 }
 
@@ -617,4 +619,91 @@ fn request_then_response_over_virtual_adapter() {
     }
     assert_eq!(*r.run.status(), SequenceStatus::Completed);
     assert_eq!(r.sent_ids(5), vec![0x7e1]);
+}
+
+#[test]
+fn spin_cycle_bypassing_the_wait_is_rejected() {
+    let l = SequenceLimits::default();
+    let g = |target| SequenceStep::Goto {
+        target,
+        max_iterations: 10_000,
+    };
+    // 0 -> 2 skips the wait; 3 -> 0 closes a loop with no wait on that path.
+    let steps = vec![g(2), SequenceStep::Wait(ms(10)), send(1), g(0)];
+    assert_eq!(
+        SequenceDefinition::new(steps, &l).unwrap_err(),
+        SequenceError::LoopWithoutWait { step: 3 }
+    );
+    // Reached via a timeout edge: the wait at 0 is left through Goto(2), and
+    // the cycle 2 -> 3 -> 2 holds no wait.
+    let steps = vec![
+        wait_for(
+            1,
+            5,
+            SequenceTimeout::Goto {
+                target: 2,
+                max_retries: 3,
+            },
+        ),
+        SequenceStep::Wait(ms(1)),
+        send(1),
+        g(2),
+    ];
+    assert!(matches!(
+        SequenceDefinition::new(steps, &l),
+        Err(SequenceError::LoopWithoutWait { .. })
+    ));
+    // A loop that always passes a wait stays valid, including timeout retries.
+    let ok = vec![
+        send(1),
+        SequenceStep::Wait(ms(1)),
+        g(0),
+        wait_for(
+            1,
+            5,
+            SequenceTimeout::Goto {
+                target: 0,
+                max_retries: 3,
+            },
+        ),
+    ];
+    assert!(SequenceDefinition::new(ok, &l).is_ok());
+}
+
+#[test]
+fn terminal_event_survives_full_queue() {
+    let limits = SequenceLimits {
+        max_events: 2,
+        ..SequenceLimits::default()
+    };
+    let mut r = rig(vec![send(1)]);
+    r.run = SequenceRunner::new(
+        SequenceDefinition::new(
+            vec![send(1), send(2), SequenceStep::Wait(ms(5)), send(3)],
+            &limits,
+        )
+        .unwrap(),
+        limits,
+    )
+    .unwrap();
+    r.start(0);
+    r.run.cancel(ms(1), &mut r.sched);
+    let events = r.run.drain_events(10);
+    assert!(matches!(
+        events.last().unwrap().kind,
+        SequenceEventKind::Cancelled
+    ));
+    assert!(r.run.events_dropped() > 0);
+}
+
+#[test]
+fn frame_without_elapsed_time_is_ignored_during_wait() {
+    let mut r = rig(vec![wait_for(0x7e8, 50, SequenceTimeout::Fail)]);
+    r.start(0);
+    let mut o = rx(0, 10, 0x7e8, &[0]);
+    o.timestamp.ticks = u64::MAX;
+    o.timestamp.resolution = TimestampResolution::new(u32::MAX.into(), 1).unwrap();
+    assert!(o.timestamp.elapsed_ns().is_none());
+    r.frame(&o, 10);
+    assert_eq!(*r.run.status(), SequenceStatus::Waiting { step: 0 });
 }

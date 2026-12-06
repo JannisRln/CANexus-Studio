@@ -23,7 +23,7 @@ Steps: `Send`, `Wait(d)`, `WaitFor{condition, timeout, on_timeout}`, `Goto{targe
 | steps processed per call | 64 (rest resumes next call) |
 | queued events | 256 |
 
-Validation errors (typed): `Empty`, `TooManySteps`, `TargetOutOfRange`, `ZeroDuration`, `BadIterations`, `LoopWithoutWait` (backward `Goto` whose body has no `Wait`/`WaitFor`), `Condition`, `TimeConditionNotAllowed`. Backward jumps reset counters of the loop body so nested loops re-arm.
+Validation errors (typed): `Empty`, `TooManySteps`, `TargetOutOfRange`, `ZeroDuration`, `BadIterations`, `LoopWithoutWait` (any control-flow cycle, including timeout edges, that never passes a `Wait`/`WaitFor`), `Condition`, `TimeConditionNotAllowed`. Backward jumps reset counters of the loop body so nested loops re-arm.
 
 ## Traceability
 

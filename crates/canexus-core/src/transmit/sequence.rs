@@ -27,7 +27,8 @@
 //! timeout is the time mechanism. Frames are evaluated by the trigger engine
 //! and therefore need a representable elapsed time in one clock domain; the
 //! host should keep that domain and the `now` passed to the runner on the same
-//! time base. Frames stamped earlier than the wait began are ignored.
+//! time base. Frames stamped earlier than the wait began, or without a representable
+//! elapsed time, are ignored.
 //!
 //! # Time and bounds
 //!
@@ -251,15 +252,11 @@ impl SequenceDefinition {
                 } => {
                     check_target(*target)?;
                     check_count(*max_iterations)?;
-                    if *target <= index
-                        && !steps[*target..=index].iter().any(|s| {
-                            matches!(s, SequenceStep::Wait(_) | SequenceStep::WaitFor { .. })
-                        })
-                    {
-                        return Err(SequenceError::LoopWithoutWait { step: index });
-                    }
                 }
             }
+        }
+        if let Some(step) = find_spin_cycle(&steps) {
+            return Err(SequenceError::LoopWithoutWait { step });
         }
         Ok(Self { steps })
     }
@@ -269,6 +266,57 @@ impl SequenceDefinition {
     pub fn steps(&self) -> &[SequenceStep] {
         &self.steps
     }
+}
+
+/// Finds a control-flow cycle that never passes a `Wait`/`WaitFor` step (time
+/// never advances around it). Returns the step holding the closing edge.
+/// Waiting steps cut the graph, so timeout edges (which leave waits) are
+/// covered by the wait itself. Iterative DFS, bounded by the step count.
+fn find_spin_cycle(steps: &[SequenceStep]) -> Option<usize> {
+    let n = steps.len();
+    let waits = |i: usize| {
+        matches!(
+            steps[i],
+            SequenceStep::Wait(_) | SequenceStep::WaitFor { .. }
+        )
+    };
+    let succ = |i: usize| -> [Option<usize>; 2] {
+        let next = (i + 1 < n).then_some(i + 1);
+        match steps[i] {
+            SequenceStep::Send { .. } => [next, None],
+            SequenceStep::Goto { target, .. } => [Some(target), next],
+            _ => [None, None],
+        }
+    };
+    // 0 = unvisited, 1 = on stack, 2 = done.
+    let mut color = vec![0u8; n];
+    for root in 0..n {
+        if waits(root) || color[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, 0usize)];
+        color[root] = 1;
+        while let Some((node, edge)) = stack.pop() {
+            if edge >= 2 {
+                color[node] = 2;
+                continue;
+            }
+            stack.push((node, edge + 1));
+            let Some(to) = succ(node)[edge] else { continue };
+            if waits(to) {
+                continue;
+            }
+            match color[to] {
+                1 => return Some(node),
+                0 => {
+                    color[to] = 1;
+                    stack.push((to, 0));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn has_time_condition(condition: &Condition) -> bool {
@@ -588,8 +636,18 @@ impl SequenceRunner {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         if self.events.len() >= self.limits.max_events {
+            let terminal = matches!(
+                kind,
+                SequenceEventKind::Completed
+                    | SequenceEventKind::Failed(_)
+                    | SequenceEventKind::Cancelled
+            );
+            // The terminal event is always kept: evict the oldest instead.
+            if !terminal || self.events.pop_front().is_none() {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
             self.dropped = self.dropped.saturating_add(1);
-            return;
         }
         self.events.push_back(SequenceEvent {
             seq,
