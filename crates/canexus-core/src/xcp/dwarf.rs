@@ -214,6 +214,7 @@ pub struct ElementLayout {
 #[derive(Debug)]
 pub struct Catalog<'a> {
     nodes: Vec<Node<'a>>,
+    variable_index: Vec<usize>,
     byte_order: ByteOrder,
 }
 
@@ -349,6 +350,7 @@ impl<'a> Catalog<'a> {
         })?;
         let mut catalog = Self {
             nodes: Vec::new(),
+            variable_index: Vec::new(),
             byte_order: elf.reader.order,
         };
         let mut units = dwarf.units();
@@ -463,7 +465,33 @@ impl<'a> Catalog<'a> {
                 catalog.nodes[index].subtree_end = catalog.nodes.len();
             }
         }
+        catalog.index_variables()?;
         Ok(catalog)
+    }
+
+    fn index_variables(&mut self) -> Result<(), Error> {
+        let count = self
+            .nodes
+            .iter()
+            .filter(|node| node.kind == Kind::Variable && node.name.is_some())
+            .count();
+        self.variable_index
+            .try_reserve_exact(count)
+            .map_err(|_| Error::AllocationFailed)?;
+        self.variable_index.extend(
+            self.nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.kind == Kind::Variable && node.name.is_some())
+                .map(|(index, _)| index),
+        );
+        self.variable_index.sort_unstable_by(|&a, &b| {
+            self.nodes[a]
+                .name
+                .cmp(&self.nodes[b].name)
+                .then(self.nodes[a].id.cmp(&self.nodes[b].id))
+        });
+        Ok(())
     }
 
     /// Target byte order, not the host byte order.
@@ -502,11 +530,18 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    /// Returns all named variable DIEs, including ambiguous or unavailable ones.
-    pub fn variables<'b>(&'b self, name: &'b [u8]) -> impl Iterator<Item = &'b Node<'a>> {
-        self.nodes
+    /// Returns all exact-name variable matches, including unavailable ones.
+    /// Lookup uses O(log n + matches) index comparisons, in DIE order.
+    pub fn variables<'b>(&'b self, name: &[u8]) -> impl Iterator<Item = &'b Node<'a>> + 'b {
+        let start = self
+            .variable_index
+            .partition_point(|&index| self.nodes[index].name < Some(name));
+        let end = self
+            .variable_index
+            .partition_point(|&index| self.nodes[index].name <= Some(name));
+        self.variable_index[start..end]
             .iter()
-            .filter(move |node| node.kind == Kind::Variable && node.name == Some(name))
+            .map(|&index| &self.nodes[index])
     }
 
     /// Unwraps only aliases and qualifiers, never a pointer or reference.
