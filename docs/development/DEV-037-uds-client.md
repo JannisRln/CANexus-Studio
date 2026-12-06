@@ -92,3 +92,25 @@ Tests: `tests/uds_codec.rs`, `uds_client.rs`, `uds_server.rs`,
 `uds_security.rs` (security, routines, timing) and
 `uds_isotp_loop.rs` (client and virtual server over ISO-TP including a
 203-byte multi-frame response, NRC 0x78 chain and DTC list).
+
+### Segmented-response start
+
+The transport owner can pass the prefix from a confirmed ISO-TP First Frame
+to `Client::on_response_start` with a finite transfer timeout. A matching
+start received before the P2 or P2* deadline replaces that deadline once
+for the current response. Unrelated or short prefixes and repeated start
+notifications leave the deadline unchanged. The owner still correlates the
+transport route and delivers the reassembled response to `on_message`.
+
+The ISO-TP integration test confirms a First Frame within a 5 ms P2 window
+and completes a 200-byte DID response after that window. The client test
+covers unrelated and short prefixes, repeated notifications and the
+inclusive transfer deadline. This extends proposed REQ-DIAG-002/004 in the
+headless client. Transport-owner wiring in the desktop remains open.
+
+The optional `Client::begin_with_timeout` also sets a request-wide ceiling
+from proposal time. It covers TX confirmation, P2/P2* and segmented transfer.
+The earliest applicable deadline is reported to timer callers. The ceiling
+wins at an equal phase deadline, including a suppressed-positive wait.
+Tests cover timeout after a pending NRC and a second segmented start,
+suppression and confirmation ties, and successful reuse after timeout.
