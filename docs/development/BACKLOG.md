@@ -15,7 +15,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-009 | M1 | P0 | Planned | DEV-008 | End-to-end smoke test and repeatable benchmark harness |
 | DEV-010 | M2 | P1 | Planned | DEV-009, DEV-029 | First hardware adapter behind HAL, documented platform support |
 | DEV-011 | M2 | P1 | Planned | DEV-009 | DBC import and signal decoding with fixtures |
-| DEV-012 | M2 | P1 | Planned | DEV-010, DEV-017 | Authorized manual transmission through shared scheduler |
+| DEV-012 | M2 | P1 | In Progress | DEV-010, DEV-017 | Authorized manual transmission through shared scheduler. Headless scheduler merged (#149); desktop Send panel in progress. |
 | DEV-013 | M2 | P1 | Planned | DEV-009 | Recording format decision and failure-tested recorder prototype |
 | DEV-014 | Later | P2 | Planned | DEV-011, DEV-012 | CAN Signal Generator, not v1 |
 | DEV-015 | Later | P2 | Planned | XCP prerequisites | XCP-driven signal generation, not v1 |
@@ -41,8 +41,10 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-035 | M2 | P1 | In Progress | DEV-004 | Headless DBC interpretation priority foundation: source-qualified, channel-scoped matching with standard/extended ID distinction, independent enable and reorder, duplicate rejection and immutable raw observations. Does not implement DBC parsing or decoding. |
 | DEV-036 | M2 | P1 | In Progress | DEV-004, DEV-028 | Isolated clock-correlation foundation for REQ-TIME-001: validated epoch and calibration, bounded uncertainty and validity, preserved raw timestamps and deterministic tests. |
 | DEV-037 | M2 | P1 | In Progress | DEV-004, ISO-TP active TX/RX (#122, #132) | REQ-DIAG-002/003/004/006 headless UDS service framework: typed codec, NRC handling, P2/P2* and responsePending deadlines, authorized request production, TesterPresent planning, virtual UDS server and client↔server tests over virtual ISO-TP. No GUI or hardware scope. |
-| DEV-038 | M2 | P2 | In Progress | #128, #131, #136 reviews | Review follow-ups: #128 visible "waiting for memory release" capture state and #134 Ethernet payload copy outside the session lock (done in #140); #131 pin CiA 306 octal/leading-zero number behavior with tests; #136 authorized SDO abort proposal on client protocol errors before merge. |
+| DEV-038 | M2 | P2 | In Progress | #128, #131, #136 reviews | Review follow-ups: #128 visible "waiting for memory release" capture state and #134 Ethernet payload copy outside the session lock (done in #140); #131 pin CiA 306 octal/leading-zero number behavior with tests (done in #152); #136 authorized SDO abort proposal on client protocol errors before merge. |
+| DEV-040 | M2 | P2 | Done | DEV-031 reader | REQ-CAN-014 increment: ASC import/export, CSV export and `canexus-cli convert` with bounded streaming, typed line errors and safe output handling (#148). BLF/MDF4 remain open. |
 | DEV-039 | M2 | P1 | In Progress | DEV-037 | REQ-DIAG-007 desktop Diagnostics panel: forms and raw mode on one request model, authorization, virtual ECU over ISO-TP, bounded history with transport frames (#143 integrated). Remaining: real adapter transport on a worker thread, SecurityAccess UI, manual accessibility checks. |
+| DEV-041 | M2 | P1 | In Progress | DEV-011, DEV-031 | Trigger engine: headless typed conditions, pre/post-trigger capture and bounded actions merged (#151); GUI, logging/TX actions and text syntax open. |
 
 ## Integration evidence checkpoint — 2026-12-04
 
