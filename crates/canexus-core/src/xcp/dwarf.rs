@@ -10,6 +10,7 @@ use gimli::{self, AttributeValue, Dwarf, EndianSlice, RunTimeEndian, UnitType};
 
 type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
 type Entry<'a, 'b, 'c> = gimli::DebuggingInformationEntry<'a, 'b, Slice<'c>>;
+type DebugSections<'a> = Vec<(&'a [u8], &'a [u8])>;
 
 /// Maximum parser work and retained index size, configurable by the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,7 +174,10 @@ pub struct Node<'a> {
     pub bit_stride: Fact<Number>,
     pub constant: Fact<Number>,
     pub encoding: Fact<u16>,
-    pub declaration: bool,
+    pub declaration: Fact<bool>,
+    pub address_class: Fact<Number>,
+    pub ordering: Fact<u16>,
+    pub language: Fact<u16>,
     pub address_size: u8,
     pub location: Location,
     subtree_end: usize,
@@ -254,16 +258,19 @@ fn location(
     })
 }
 
-fn section_name<'a>(names: &'a [u8], offset: usize) -> Result<&'a [u8], Error> {
+fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
     let tail = names.get(offset..).ok_or(Error::InvalidSectionNames)?;
-    let len = tail.iter().position(|&b| b == 0).ok_or(Error::InvalidSectionNames)?;
+    let len = tail[..tail.len().min(4096)]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(Error::InvalidSectionNames)?;
     Ok(&tail[..len])
 }
 
 fn debug_sections<'a>(
     elf: &ElfHeader<'a>,
     limits: Limits,
-) -> Result<Vec<(&'a [u8], &'a [u8])>, Error> {
+) -> Result<DebugSections<'a>, Error> {
     let mut sections = Vec::new();
     if elf.sh_count == 0 {
         return Ok(sections);
@@ -302,6 +309,9 @@ fn debug_sections<'a>(
         }
         let data = elf.reader.range(info.offset, info.size)?;
         bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error::LimitExceeded)?;
+        if sections.len() >= 128 {
+            return Err(Error::LimitExceeded);
+        }
         if sections.iter().any(|(previous, _)| *previous == name) {
             return Err(Error::DuplicateDebugSection);
         }
@@ -341,6 +351,9 @@ impl<'a> Catalog<'a> {
                 return Err(Error::UnsupportedUnit);
             }
             let unit = dwarf.unit(header)?;
+            if unit.dwo_id.is_some() {
+                return Err(Error::UnsupportedUnit);
+            }
             let mut entries = unit.entries();
             let mut stack: Vec<usize> = Vec::new();
             let mut depth = 0isize;
@@ -377,6 +390,21 @@ impl<'a> Catalog<'a> {
                     Some(AttributeValue::Encoding(value)) => Fact::Value(u16::from(value.0)),
                     Some(_) => Fact::Unsupported,
                 };
+                let declaration = match entry.attr_value(gimli::DW_AT_declaration)? {
+                    None => Fact::Missing,
+                    Some(AttributeValue::Flag(value)) => Fact::Value(value),
+                    Some(_) => Fact::Unsupported,
+                };
+                let ordering = match entry.attr_value(gimli::DW_AT_ordering)? {
+                    None => Fact::Missing,
+                    Some(AttributeValue::Ordering(value)) => Fact::Value(u16::from(value.0)),
+                    Some(_) => Fact::Unsupported,
+                };
+                let language = match entry.attr_value(gimli::DW_AT_language)? {
+                    None => Fact::Missing,
+                    Some(AttributeValue::Language(value)) => Fact::Value(value.0),
+                    Some(_) => Fact::Unsupported,
+                };
                 let node = Node {
                     id,
                     parent,
@@ -395,7 +423,10 @@ impl<'a> Catalog<'a> {
                     bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
                     constant: number(entry, gimli::DW_AT_const_value)?,
                     encoding,
-                    declaration: matches!(entry.attr_value(gimli::DW_AT_declaration)?, Some(AttributeValue::Flag(true))),
+                    declaration,
+                    address_class: number(entry, gimli::DW_AT_address_class)?,
+                    ordering,
+                    language,
                     address_size: unit.encoding().address_size,
                     location: location(entry, &unit, elf.file_type == 2)?,
                     subtree_end: 0,
@@ -471,7 +502,7 @@ impl<'a> Catalog<'a> {
     /// No union offset, dynamic expression, missing size, or type is guessed.
     pub fn member_layout(&self, owner: DieId, name: &[u8]) -> Result<MemberLayout, ResolveError> {
         let owner = self.underlying_type(owner)?;
-        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union) || owner.declaration {
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union) || is_declaration(owner) {
             return Err(ResolveError::Unsupported);
         }
         let owner_size = size(owner)?;
@@ -480,7 +511,7 @@ impl<'a> Catalog<'a> {
         if members.next().is_some() {
             return Err(ResolveError::Ambiguous);
         }
-        if member.declaration || member.bit_size != Fact::Missing || member.data_bit_offset != Fact::Missing || member.legacy_bit_offset != Fact::Missing {
+        if is_declaration(member) || member.bit_size != Fact::Missing || member.data_bit_offset != Fact::Missing || member.legacy_bit_offset != Fact::Missing {
             return Err(ResolveError::Unsupported);
         }
         let Fact::Value(type_id) = member.type_ref else {
@@ -503,13 +534,17 @@ impl<'a> Catalog<'a> {
     }
 }
 
+fn is_declaration(node: &Node<'_>) -> bool {
+    matches!(node.declaration, Fact::Value(true) | Fact::Unsupported)
+}
+
 fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
-    if node.declaration {
+    if is_declaration(node) {
         return Err(ResolveError::Unsupported);
     }
     match node.byte_size {
         Fact::Value(value) => value.nonnegative().filter(|&value| value != 0).ok_or(ResolveError::InvalidBounds),
-        Fact::Missing if matches!(node.kind, Kind::Pointer | Kind::Reference) && matches!(node.address_size, 1 | 2 | 4 | 8) => Ok(u64::from(node.address_size)),
+        Fact::Missing if matches!(node.kind, Kind::Pointer | Kind::Reference) && node.address_class == Fact::Missing && matches!(node.address_size, 1 | 2 | 4 | 8) => Ok(u64::from(node.address_size)),
         _ => Err(ResolveError::Unsupported),
     }
 }
