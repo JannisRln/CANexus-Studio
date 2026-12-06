@@ -421,21 +421,29 @@ int main(void) { return motor.speed + (active != 0); }
         unit: None,
         scope: Some(vec![]),
         steps: vec![
-            Step::Member { name: "grid".into() },
-            Step::Element { ordinals: vec![1, 2] },
+            Step::Member {
+                name: "grid".into(),
+            },
+            Step::Element {
+                ordinals: vec![1, 2],
+            },
         ],
     };
     let resolved = resolve(&cat, &key).unwrap();
     let Location::StaticCandidate(base) = motor.location else {
         panic!("expected static candidate");
     };
-    assert_eq!((resolved.address_candidate(), resolved.byte_size()), (base + 18, 2));
+    assert_eq!(
+        (resolved.address_candidate(), resolved.byte_size()),
+        (base + 18, 2)
+    );
 }
-
 
 #[test]
 fn logical_aliases_resolve_after_rebuild_and_explicit_rename() {
-    use canexus_core::xcp::metadata::{Definitions, FileKind, Input, Limits as MetadataLimits, SymbolRef};
+    use canexus_core::xcp::metadata::{
+        Definitions, FileKind, Input, Limits as MetadataLimits, SymbolRef,
+    };
     let alias = br#"{"schema_version":1,"namespace":"motor","symbols":[
         {"id":"speed","selector":{"unit":"motor.c","root":"motor","scope":[],"steps":[{"kind":"member","name":"speed"}]},"expected":{"byte_size":4,"encoding":7}}
     ]}"#;
@@ -445,14 +453,25 @@ fn logical_aliases_resolve_after_rebuild_and_explicit_rename() {
     let load = |aliases: &[u8]| {
         Definitions::load(
             &[
-                Input { source: "symbols.json", kind: FileKind::Aliases, bytes: aliases },
-                Input { source: "metadata.json", kind: FileKind::Metadata, bytes: metadata },
+                Input {
+                    source: "symbols.json",
+                    kind: FileKind::Aliases,
+                    bytes: aliases,
+                },
+                Input {
+                    source: "metadata.json",
+                    kind: FileKind::Metadata,
+                    bytes: metadata,
+                },
             ],
             MetadataLimits::default(),
-        ).unwrap()
+        )
+        .unwrap()
     };
     let definitions = load(alias);
-    let id = SymbolRef::Alias { id: "motor.speed".into() };
+    let id = SymbolRef::Alias {
+        id: "motor.speed".into(),
+    };
     let (info, ab) = fixture_sections(4, false);
     let first_bytes = elf(&info, &ab, false, false, 2);
     let first = Catalog::parse(&first_bytes, Limits::default()).unwrap();
@@ -462,28 +481,57 @@ fn logical_aliases_resolve_after_rebuild_and_explicit_rename() {
     assert_eq!(result.ty().encoding, Fact::Value(7));
 
     let mut rebuilt = info.clone();
-    let location = rebuilt.windows(6).position(|bytes| bytes == [5, 3, 0, 0x20, 0, 0]).unwrap();
+    let location = rebuilt
+        .windows(6)
+        .position(|bytes| bytes == [5, 3, 0, 0x20, 0, 0])
+        .unwrap();
     put(&mut rebuilt, location + 2, 0x3000, 4, false);
     let rebuilt_bytes = elf(&rebuilt, &ab, false, false, 2);
     let second = Catalog::parse(&rebuilt_bytes, Limits::default()).unwrap();
-    assert_eq!(definitions.resolve(&second, &id).unwrap().address_candidate(), 0x3004);
-    assert_eq!(definitions.resolve(&first, &id).unwrap().address_candidate(), 0x2004);
+    assert_eq!(
+        definitions
+            .resolve(&second, &id)
+            .unwrap()
+            .address_candidate(),
+        0x3004
+    );
+    assert_eq!(
+        definitions
+            .resolve(&first, &id)
+            .unwrap()
+            .address_candidate(),
+        0x2004
+    );
 
-    let name = rebuilt.windows(6).position(|bytes| bytes == b"motor\0").unwrap();
-    rebuilt[name..name+5].copy_from_slice(b"drive");
+    let name = rebuilt
+        .windows(6)
+        .position(|bytes| bytes == b"motor\0")
+        .unwrap();
+    rebuilt[name..name + 5].copy_from_slice(b"drive");
     let renamed_bytes = elf(&rebuilt, &ab, false, false, 2);
     let renamed = Catalog::parse(&renamed_bytes, Limits::default()).unwrap();
     assert_eq!(
         definitions.resolve(&renamed, &id).unwrap_err(),
         canexus_core::xcp::metadata::ResolutionError::MissingVariable
     );
-    let edited = std::str::from_utf8(alias).unwrap().replace("\"root\":\"motor\"", "\"root\":\"drive\"");
+    let edited = std::str::from_utf8(alias)
+        .unwrap()
+        .replace("\"root\":\"motor\"", "\"root\":\"drive\"");
     let updated = load(edited.as_bytes());
-    assert_eq!(updated.resolve(&renamed, &id).unwrap().address_candidate(), 0x3004);
+    assert_eq!(
+        updated.resolve(&renamed, &id).unwrap().address_candidate(),
+        0x3004
+    );
     assert_eq!(updated.metadata(&id), definitions.metadata(&id));
-    assert_eq!(updated.metadata(&id).unwrap().metadata.physical(200.0), Ok(100.0));
+    assert_eq!(
+        updated.metadata(&id).unwrap().metadata.physical(200.0),
+        Ok(100.0)
+    );
 
-    let base_name = rebuilt.windows(9).position(|bytes| bytes == b"uint32_t\0").unwrap();
+    let base_name = rebuilt
+        .windows(9)
+        .position(|bytes| bytes == b"uint32_t\0")
+        .unwrap();
     rebuilt[base_name + 9] = 2;
     let changed_bytes = elf(&rebuilt, &ab, false, false, 2);
     let changed = Catalog::parse(&changed_bytes, Limits::default()).unwrap();
@@ -498,45 +546,93 @@ fn direct_selectors_reject_ambiguity_and_dynamic_or_pointer_paths() {
     use canexus_core::xcp::metadata::{resolve, ResolutionError, Step, SymbolKey};
     let (mut info, ab) = fixture_sections(5, false);
     let mut second = info.clone();
-    let unit_name = second.windows(8).position(|bytes| bytes == b"motor.c\0").unwrap();
-    second[unit_name..unit_name+7].copy_from_slice(b"other.c");
+    let unit_name = second
+        .windows(8)
+        .position(|bytes| bytes == b"motor.c\0")
+        .unwrap();
+    second[unit_name..unit_name + 7].copy_from_slice(b"other.c");
     info.extend_from_slice(&second);
     let bytes = elf(&info, &ab, true, false, 2);
     let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let mut key = SymbolKey { root: "motor".into(), unit: None, scope: None, steps: vec![] };
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::AmbiguousVariable);
+    let mut key = SymbolKey {
+        root: "motor".into(),
+        unit: None,
+        scope: None,
+        steps: vec![],
+    };
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::AmbiguousVariable
+    );
     key.unit = Some("motor.c".into());
     key.scope = Some(vec![]);
-    key.steps.push(Step::Member { name: "speed".into() });
+    key.steps.push(Step::Member {
+        name: "speed".into(),
+    });
     assert_eq!(resolve(&cat, &key).unwrap().address_candidate(), 0x2004);
     key.scope = Some(vec!["unknown".into()]);
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::MissingVariable);
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::MissingVariable
+    );
     key.scope = Some(vec![]);
     key.root = "duplicate".into();
     key.steps.clear();
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::AmbiguousVariable);
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::AmbiguousVariable
+    );
     key.root = "register_only".into();
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::UnavailableLocation);
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::UnavailableLocation
+    );
     key.root = "active".into();
     assert_eq!(resolve(&cat, &key).unwrap().ty().kind, Kind::Pointer);
-    key.steps.push(Step::Member { name: "speed".into() });
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::Layout(ResolveError::Unsupported));
+    key.steps.push(Step::Member {
+        name: "speed".into(),
+    });
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::Layout(ResolveError::Unsupported)
+    );
     key.root = "table".into();
-    key.steps = vec![Step::Element { ordinals: vec![1, 2] }];
+    key.steps = vec![Step::Element {
+        ordinals: vec![1, 2],
+    }];
     let result = resolve(&cat, &key).unwrap();
-    assert_eq!((result.address_candidate(), result.byte_size()), (0x2034, 4));
-    key.steps = vec![Step::Element { ordinals: vec![2, 0] }];
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::Layout(ResolveError::InvalidBounds));
+    assert_eq!(
+        (result.address_candidate(), result.byte_size()),
+        (0x2034, 4)
+    );
+    key.steps = vec![Step::Element {
+        ordinals: vec![2, 0],
+    }];
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::Layout(ResolveError::InvalidBounds)
+    );
 }
 
 #[test]
 fn address_candidate_cannot_overflow_target_width() {
     use canexus_core::xcp::metadata::{resolve, ResolutionError, SymbolKey};
     let (mut info, ab) = fixture_sections(4, false);
-    let at = info.windows(6).position(|bytes| bytes == [5, 3, 0, 0x20, 0, 0]).unwrap();
+    let at = info
+        .windows(6)
+        .position(|bytes| bytes == [5, 3, 0, 0x20, 0, 0])
+        .unwrap();
     put(&mut info, at + 2, u64::from(u32::MAX) - 7, 4, false);
     let bytes = elf(&info, &ab, false, false, 2);
     let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let key = SymbolKey { root: "motor".into(), unit: None, scope: None, steps: vec![] };
-    assert_eq!(resolve(&cat, &key).unwrap_err(), ResolutionError::AddressOverflow);
+    let key = SymbolKey {
+        root: "motor".into(),
+        unit: None,
+        scope: None,
+        steps: vec![],
+    };
+    assert_eq!(
+        resolve(&cat, &key).unwrap_err(),
+        ResolutionError::AddressOverflow
+    );
 }
