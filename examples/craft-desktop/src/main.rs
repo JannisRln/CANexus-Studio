@@ -261,6 +261,36 @@ impl Trace {
     }
 }
 
+/// Whether a viewport that was following live has actually moved above its
+/// vertical end. Short content and sub-point layout jitter do not count.
+fn left_vertical_end(
+    was_following: bool,
+    content_height: f32,
+    viewport_height: f32,
+    offset: f32,
+) -> bool {
+    const END_TOLERANCE: f32 = 1.0;
+    let max_offset = content_height - viewport_height;
+    was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
+}
+
+/// Scroll-state salt per Trace mode, so modes never share a scroll offset.
+fn trace_scroll_id_salt(mode: TraceMode) -> &'static str {
+    match mode {
+        TraceMode::Chronological => "trace-rows-chronological",
+        TraceMode::Fixed => "trace-rows-fixed",
+    }
+}
+
+fn should_queue_follow_scroll(
+    mode: TraceMode,
+    follow: bool,
+    sort: Column,
+    descending: bool,
+) -> bool {
+    follow && mode == TraceMode::Chronological && sort == Column::Sequence && !descending
+}
+
 fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
     trace.columns = preset.columns.clone();
     trace.selected_preset = preset.name.clone();
@@ -556,14 +586,23 @@ impl Panels<'_> {
                 ui.label(text);
             }
             let mode = trace.mode;
-            let controls = trace.controls.get_mut(mode);
             if !trace.filters_open {
                 // The filter row is hidden, so keep Follow reachable here.
-                ui.add_enabled(
+                let controls = trace.controls.get_mut(mode);
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
             }
+            let controls = trace.controls.get_mut(mode);
             let active = active_filter_columns(controls, mode).len();
             let toggle = ui.selectable_label(
                 trace.filters_open,
@@ -653,10 +692,18 @@ impl Panels<'_> {
                 ui.selectable_value(&mut controls.format, None, "All");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                ui.add_enabled(
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
                 if ui.button("Clear filters").clicked() {
                     controls.clear_filters();
                 }
@@ -921,12 +968,17 @@ impl Panels<'_> {
                 && controls.sort == Column::Sequence
                 && !controls.descending;
             let row_columns = visible_columns(mode, &trace.columns);
-            let mut scroll = egui::ScrollArea::vertical().stick_to_bottom(follow);
+            // Each mode keeps its own scroll state: a Fixed offset must never be
+            // inherited by a following chronological view, where it would read as
+            // a manual scroll away from the live end and pause Follow.
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(trace_scroll_id_salt(mode))
+                .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
             }
-            scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
                 for row in &rows[visible] {
                     let event = row.event;
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
@@ -1006,6 +1058,15 @@ impl Panels<'_> {
                     });
                 }
             });
+            if left_vertical_end(
+                follow,
+                scroll_output.content_size.y,
+                scroll_output.inner_rect.height(),
+                scroll_output.state.clamped_offset().y,
+            )
+            {
+                trace.controls.get_mut(mode).follow = false;
+            }
         });
     }
 }
@@ -3080,6 +3141,59 @@ mod tests {
         trace.set_sort(Column::Data);
         assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
         assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn vertical_scroll_pauses_only_when_following_content_leaves_the_end() {
+        assert!(left_vertical_end(true, 1_000.0, 400.0, 500.0));
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 600.0));
+        assert!(!left_vertical_end(false, 1_000.0, 400.0, 500.0));
+        // Content that fits the viewport has no scrollable end to leave.
+        assert!(!left_vertical_end(true, 300.0, 400.0, 0.0));
+        // Ignore sub-point layout jitter at the end.
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 599.5));
+    }
+
+    #[test]
+    fn trace_modes_use_distinct_scroll_state() {
+        assert_ne!(
+            trace_scroll_id_salt(TraceMode::Chronological),
+            trace_scroll_id_salt(TraceMode::Fixed)
+        );
+    }
+
+    #[test]
+    fn explicit_follow_queues_end_scroll_only_for_live_chronological_order() {
+        assert!(should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Id,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            true,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Fixed,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            false,
+            Column::Sequence,
+            false,
+        ));
     }
 
     #[test]
