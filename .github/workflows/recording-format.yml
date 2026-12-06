@@ -12,6 +12,8 @@ on:
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
+      - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   push:
@@ -26,6 +28,8 @@ on:
       - 'crates/canexus-cli/src/**'
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
+      - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
   workflow_dispatch:
