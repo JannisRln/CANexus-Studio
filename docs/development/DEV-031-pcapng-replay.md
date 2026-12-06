@@ -101,6 +101,27 @@ replays every frame once per iteration.
 
 Follow-up: desktop transport controls (range handles, loop toggle) are not integrated.
 
+## Persisted index
+
+REQ-TRACE-046/047 (Proposed, status unchanged) -> `recording/index_cache.rs` -> `tests/index_cache.rs`.
+The caller supplies `cache_dir`; core never picks an OS directory and never writes beside a
+recording or into a project. File name `index-<fnv1a64(kind, canonical path)>.cnxidx`; the full
+canonical path is stored too, so a collision reads as `PathMismatch`. Format: magic, version
+(`CACHE_VERSION` = 1), kind, path, `IndexConfig`, per-file identity (segment number, length, mtime
+when available, FNV-1a of the first and last 64 KiB), payload, trailing FNV-1a checksum.
+
+- Stale policy: any identity or config difference -> `CacheLookup::Stale(reason)`; unknown/newer
+  version, truncated, oversized or corrupt data -> `Invalid(error)`; both are misses and the caller
+  rebuilds. `Hit` data is also checked for invariants (entry/table ordering and references).
+- Limits: counts capped by the requested `IndexConfig` (entries, tables), `ReaderLimits`
+  (interfaces), `MAX_SEGMENTS`, `MAX_SET_INDEX_ENTRIES`; cache file at most `MAX_CACHE_BYTES`
+  (128 MiB); counts are checked against remaining bytes before allocation.
+- Save: unique temp file in `cache_dir` plus rename; failure is returned in `Loaded::save_error`
+  and never fails the load. `load_or_rebuild_file/_set` capture identity before the build (growth
+  during a build reads as stale next time) and write nothing when cancelled.
+- Limitation: the checksum detects accidental damage, not tampering; the fingerprints cannot
+  detect a change of the middle bytes that preserves length and mtime.
+
 ## Traceability (partial)
 
 REQ-LOG-001 (direct interoperable format read back), REQ-LOG-005 (rolled segments read),
@@ -110,6 +131,6 @@ Statuses are unchanged.
 ## Open follow-ups
 
 - Incremental pages/search UI integration, 10M/100M-event fixture timings and process-memory
-  profiling, background index job wrapper and persisted index/stale policy, reading `.partial`
+  profiling, background index job wrapper (the persisted index/stale policy is done, see above), reading `.partial`
   segments on request, replay time correlation across clock domains, Ethernet reading once the
   writer supports it, Windows CI confirmation.
