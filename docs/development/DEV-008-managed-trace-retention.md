@@ -38,3 +38,13 @@ The one-million-event test retains real CAN observations and verifies accounting
     cargo test -p canexus-core --release --test trace_history managed_history_retains_one_hundred_million_frames -- --ignored --exact
 
 These fixtures verify capacity and query correctness, not a measured real-time GUI throughput, RSS target or physical bus benchmark. Native Windows/Linux acceptance and exact-head Rust checks are required before integration. No lifecycle/Verified statuses are advanced. Reconcile BACKLOG, STATUS and coverage on integration to avoid lost parallel work.
+
+### Ten-million-frame retention diagnostic
+
+The optimized Linux fixture on source `a2b43a0562fcf7dfc174f25cb02183e52a588b53`
+retained 10,000,000 CAN observations. Its assertions covered complete batch
+accounting, zero eviction, bounded latest and middle pages, and release of
+the backing charge after dropping history. `managed_history_retains_ten_million_frames`
+exited 0 in 2.294 s with peak process RSS 1,411,800 KiB measured by Linux
+`wait4`. This was a capacity test on a shared host. The 100-million-event
+case, reference throughput and GUI responsiveness still need evidence.

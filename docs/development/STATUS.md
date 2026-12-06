@@ -2,11 +2,11 @@
 
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance and DEV-025 desktop cutover remain In Progress. DEV-008 production Trace and DEV-009 full GUI and benchmark acceptance remain Planned.
-**Integrated `main` checkpoint:** [`f0a4bbb`](https://github.com/JannisRln/CANexus-Studio/commit/f0a4bbb94684eab04fdbb2b55ec75fcd4221cba7). See [ordered branch integration](#ordered-branch-integration) for the merged features and exact CI evidence.
+**Integrated `main` checkpoint:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b). See [orchestrated integration](#orchestrated-integration--2026-12-05) and [capture burst reserve](#capture-burst-reserve) for the latest recorded increments.
 
-**Verified baselines:** [`f0a4bbb`](https://github.com/JannisRln/CANexus-Studio/commit/f0a4bbb94684eab04fdbb2b55ec75fcd4221cba7) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47377189144) CI on Windows and Linux. The latest native-required merge was [`9e82d52`](https://github.com/JannisRln/CANexus-Studio/commit/9e82d5207ce1a40ca360224ed48bc5d9d7b136fe), which passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512197) and [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47376512051) CI on both platforms.
+**Verified baselines:** [`cb7d1f0`](https://github.com/JannisRln/CANexus-Studio/commit/cb7d1f0a7b4c2d94cb9e0576e6e2ce880f93516b) passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637960898) on Windows and Linux. The preceding desktop merge [`b39db0e`](https://github.com/JannisRln/CANexus-Studio/commit/b39db0e) passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290851) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47637290900) CI on both platforms.
 **Open platform acceptance:** Manual Narrator/Orca workflows, human Wayland screen-reader acceptance and fixture robustness, a separate clean Windows installer/uninstaller lifecycle, DEV-022 floating/focus/monitor recovery and full production GUI cutover.
-**Last updated:** 2026-12-05
+**Last updated:** 2026-12-06
 **Branch policy:** Hybrid: PRs for substantial/risky/parallel tasks; direct main pushes allowed for small isolated changes.
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
@@ -44,6 +44,38 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 - Other sessions' PRs: #137 duplicates the merged DEV-037 UDS client and needs reconciliation (its split response-start/overall deadlines may be adopted); #138 and #139 conflict with `main` and need refresh by their owners; #127 and #135 are drafts.
 - Follow-ups: Comparison Trace shows about 2 rows at 760 px; ASC interoperability with third-party tools unverified; no `Imported` timestamp origin for converted logs; trigger text syntax undecided (typed builder only).
 - Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
+
+## Capture burst reserve
+
+[#119](https://github.com/JannisRln/CANexus-Studio/pull/119) raised receiver
+capacity from 32 to 128 batches in the virtual desktop preview and to 256
+batches by default in the benchmark. Shared capture memory is admitted above
+its soft target up to a separate ceiling. Deterministic stall tests verify
+loss accounting and reclaiming the reserve. REQ-ARCH-006/007/009/035 remain
+partial. The [nominal 30-minute diagnostic](DEV-009-ingest-benchmark.md#nominal-30-minute-diagnostic-with-256-slots-2026-12-05)
+delivered 97.2 million frames with zero observed loss at 47,931 events/s.
+The highest receiver peak was 53 batches, and shared storage peaked 129,808 bytes
+above its soft target. The sustained reference rate remains open.
+Its integrated tree passed the exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951954)
+and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47492951956)
+workflows on Windows and Linux.
+
+[#120](https://github.com/JannisRln/CANexus-Studio/pull/120) displays receiver
+queue peak/capacity and shared batch allocation peak/target/ceiling in the
+desktop preview. Pressure stays visible after stop and continues updating
+while the Trace rows are frozen. The worker test checks diagnostic bounds.
+The native X11 and Wayland AT-SPI checks verify live peak and its preservation
+through stop. This is partial evidence for REQ-TRACE-024/050 and REQ-ARCH-007/009.
+
+
+## Continued integration
+
+| PR and merge | Partial requirements and tests | Exact-main checks |
+| --- | --- | --- |
+| [#121](https://github.com/JannisRln/CANexus-Studio/pull/121) · `3204467` | REQ-XCP-001/005/007/008 and REQ-XCP-ELF-001/002/007. Read-only virtual XCP ECU and exclusive simulated link. Tests cover negotiated byte order and granularity, permissions, range checks, lost request/reply, timeout and explicit recovery. [Implementation and evidence](xcp-virtual-ecu.md) | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913701), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47493913680) |
+| [#126](https://github.com/JannisRln/CANexus-Studio/pull/126) · `a3433e7` | REQ-ARCH-006/007/037 and REQ-TRACE-045. Managed RAM profile, one accounting domain with shared capacity and protected capture/recorder reserves, lease release and bounded pressure-relief API. Tests cover concurrent admission, rollback and pinned Trace history. [Implementation and evidence](DEV-023-managed-ram.md) | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494378612), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494379254) |
+| [#125](https://github.com/JannisRln/CANexus-Studio/pull/125) · `3a2ae46` | REQ-LOG-003/006 and REQ-ARCH-013. PCAPNG writer candidate with exclusive output, bounded buffers and explicit clock mapping. Tests cover partial I/O, format blocks and independently reading the output. [Implementation and evidence](DEV-013-pcapng-writer.md) | Passed · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494827491), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494827489), [TShark reader](https://github.com/JannisRln/CANexus-Studio/actions/runs/47494827511) |
+| [#129](https://github.com/JannisRln/CANexus-Studio/pull/129) · `214f976` | REQ-LOG-003/006 and REQ-ARCH-013. The virtual recording CLI validates delivery, records the shared capture batch and reports completion. Process tests cover exclusive creation and Classic/FD packet blocks. Local TShark 4.4.19 read all four frames on the two expected interfaces. | Passed on Windows and Linux · [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47495294908) |
 
 ## Ordered branch integration
 
