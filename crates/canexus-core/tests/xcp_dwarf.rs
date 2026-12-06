@@ -43,9 +43,21 @@ fn fixture_sections(version: u16, big: bool) -> (Vec<u8>, Vec<u8>) {
     // name/string, byte_size/data1, type/ref4, member_location/udata,
     // language/data2, encoding/data1, count/udata, const_value/sdata.
     abbrev(&mut ab, 1, 0x11, true, &[(3, 8), (0x13, 5)]);
-    abbrev(&mut ab, 2, 0x24, false, &[(3, 8), (0x0b, 0x0b), (0x3e, 0x0b)]);
+    abbrev(
+        &mut ab,
+        2,
+        0x24,
+        false,
+        &[(3, 8), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
     abbrev(&mut ab, 3, 0x13, true, &[(3, 8), (0x0b, 0x0b)]);
-    abbrev(&mut ab, 4, 0x0d, false, &[(3, 8), (0x49, 0x13), (0x38, 0x0f)]);
+    abbrev(
+        &mut ab,
+        4,
+        0x0d,
+        false,
+        &[(3, 8), (0x49, 0x13), (0x38, 0x0f)],
+    );
     abbrev(&mut ab, 5, 0x0f, false, &[(0x49, 0x13)]);
     abbrev(&mut ab, 6, 0x01, true, &[(0x49, 0x13), (0x0b, 0x0b)]);
     abbrev(&mut ab, 7, 0x21, false, &[(0x37, 0x0f)]);
@@ -162,11 +174,7 @@ fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8>
     put(&mut bytes, shentsize, stride as u64, 2, big);
     put(&mut bytes, shnum, 4, 2, big);
     put(&mut bytes, shstrndx, 1, 2, big);
-    for (index, name, kind, section) in [
-        (1, 1, 3, &names[..]),
-        (2, 11, 1, info),
-        (3, 23, 1, ab),
-    ] {
+    for (index, name, kind, section) in [(1, 1, 3, &names[..]), (2, 11, 1, info), (3, 23, 1, ab)] {
         let start = bytes.len() as u64;
         let at = header + stride * index;
         put(&mut bytes, at, name, 4, big);
@@ -207,10 +215,16 @@ fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
                 assert_eq!((layout.byte_offset, layout.byte_size), (4, 4));
                 assert_eq!(cat.get(layout.type_id).unwrap().encoding, Fact::Value(7));
                 assert_eq!(cat.children(ty.id).count(), 2);
-                let bits = cat.children(ty.id).find(|n| n.name == Some(b"flags")).unwrap();
+                let bits = cat
+                    .children(ty.id)
+                    .find(|n| n.name == Some(b"flags"))
+                    .unwrap();
                 assert_eq!(bits.bit_size, Fact::Value(Number::Unsigned(3)));
                 assert_eq!(bits.data_bit_offset, Fact::Value(Number::Unsigned(64)));
-                assert_eq!(cat.member_layout(alias, b"flags"), Err(ResolveError::Unsupported));
+                assert_eq!(
+                    cat.member_layout(alias, b"flags"),
+                    Err(ResolveError::Unsupported)
+                );
                 let active = cat.variables(b"active").next().unwrap();
                 let Fact::Value(pointer) = active.type_ref else {
                     panic!("expected pointer");
@@ -218,22 +232,51 @@ fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
                 let pointer = cat.underlying_type(pointer).unwrap();
                 assert_eq!(pointer.kind, Kind::Pointer);
                 assert_eq!(pointer.type_ref, Fact::Value(ty.id));
-                assert_eq!(cat.member_layout(pointer.id, b"speed"), Err(ResolveError::Unsupported));
+                assert_eq!(
+                    cat.member_layout(pointer.id, b"speed"),
+                    Err(ResolveError::Unsupported)
+                );
                 let array = cat.variables(b"table").next().unwrap();
                 let Fact::Value(array) = array.type_ref else {
                     panic!("expected array");
                 };
                 let element = cat.array_element_layout(array, &[1, 2]).unwrap();
                 assert_eq!((element.byte_offset, element.byte_size), (20, 4));
-                assert_eq!(cat.array_element_layout(array, &[2, 0]), Err(ResolveError::InvalidBounds));
-                assert_eq!(cat.array_element_layout(array, &[0]), Err(ResolveError::InvalidBounds));
-                let enumeration = cat.nodes().iter().find(|n| n.kind == Kind::Enumeration).unwrap();
+                assert_eq!(
+                    cat.array_element_layout(array, &[2, 0]),
+                    Err(ResolveError::InvalidBounds)
+                );
+                assert_eq!(
+                    cat.array_element_layout(array, &[0]),
+                    Err(ResolveError::InvalidBounds)
+                );
+                let enumeration = cat
+                    .nodes()
+                    .iter()
+                    .find(|n| n.kind == Kind::Enumeration)
+                    .unwrap();
                 let values: Vec<_> = cat.children(enumeration.id).map(|n| n.constant).collect();
-                assert_eq!(values, [Fact::Value(Number::Signed(-1)), Fact::Value(Number::Signed(2))]);
+                assert_eq!(
+                    values,
+                    [
+                        Fact::Value(Number::Signed(-1)),
+                        Fact::Value(Number::Signed(2))
+                    ]
+                );
                 assert_eq!(cat.variables(b"duplicate").count(), 2);
-                assert_eq!(cat.variables(b"register_only").next().unwrap().location, Location::DynamicOrUnsupported);
-                let cycle = cat.nodes().iter().find(|n| n.name == Some(b"Cycle")).unwrap();
-                assert_eq!(cat.underlying_type(cycle.id), Err(ResolveError::ReferenceCycleOrLimit));
+                assert_eq!(
+                    cat.variables(b"register_only").next().unwrap().location,
+                    Location::DynamicOrUnsupported
+                );
+                let cycle = cat
+                    .nodes()
+                    .iter()
+                    .find(|n| n.name == Some(b"Cycle"))
+                    .unwrap();
+                assert_eq!(
+                    cat.underlying_type(cycle.id),
+                    Err(ResolveError::ReferenceCycleOrLimit)
+                );
             }
         }
     }
@@ -255,18 +298,30 @@ fn relocatable_or_dynamic_artifacts_do_not_claim_absolute_locations() {
 #[test]
 fn absent_debug_data_and_malformed_sections_have_distinct_results() {
     let bytes = elf(&[], &[], true, false, 2);
-    assert!(Catalog::parse(&bytes, Limits::default()).unwrap().nodes().is_empty());
+    assert!(Catalog::parse(&bytes, Limits::default())
+        .unwrap()
+        .nodes()
+        .is_empty());
     let (info, ab) = fixture_sections(4, false);
     let mut bytes = elf(&info, &ab, true, false, 2);
     put(&mut bytes, 64 + 2 * 64 + 8, 0x800, 8, false);
-    assert_eq!(Catalog::parse(&bytes, Limits::default()).unwrap_err(), Error::CompressedDebugSection);
+    assert_eq!(
+        Catalog::parse(&bytes, Limits::default()).unwrap_err(),
+        Error::CompressedDebugSection
+    );
     let mut bytes = elf(&info, &ab, true, false, 2);
     put(&mut bytes, 64 + 3 * 64, 11, 4, false);
-    assert_eq!(Catalog::parse(&bytes, Limits::default()).unwrap_err(), Error::DuplicateDebugSection);
+    assert_eq!(
+        Catalog::parse(&bytes, Limits::default()).unwrap_err(),
+        Error::DuplicateDebugSection
+    );
     let mut info = info;
     put(&mut info, 0, u64::from(u32::MAX - 1), 4, false);
     let bytes = elf(&info, &ab, true, false, 2);
-    assert!(matches!(Catalog::parse(&bytes, Limits::default()), Err(Error::Dwarf(_))));
+    assert!(matches!(
+        Catalog::parse(&bytes, Limits::default()),
+        Err(Error::Dwarf(_))
+    ));
 }
 
 #[test]
@@ -274,14 +329,35 @@ fn indexing_limits_are_enforced_without_partial_results() {
     let (info, ab) = fixture_sections(4, false);
     let bytes = elf(&info, &ab, true, false, 2);
     for limits in [
-        Limits { max_debug_bytes: 1, ..Limits::default() },
-        Limits { max_units: 0, ..Limits::default() },
-        Limits { max_entries: 3, ..Limits::default() },
-        Limits { max_depth: 1, ..Limits::default() },
-        Limits { max_name_bytes: 2, ..Limits::default() },
-        Limits { max_total_name_bytes: 5, ..Limits::default() },
+        Limits {
+            max_debug_bytes: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_units: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_entries: 3,
+            ..Limits::default()
+        },
+        Limits {
+            max_depth: 1,
+            ..Limits::default()
+        },
+        Limits {
+            max_name_bytes: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_total_name_bytes: 5,
+            ..Limits::default()
+        },
     ] {
-        assert_eq!(Catalog::parse(&bytes, limits).unwrap_err(), Error::LimitExceeded);
+        assert_eq!(
+            Catalog::parse(&bytes, limits).unwrap_err(),
+            Error::LimitExceeded
+        );
     }
 }
 
@@ -311,7 +387,11 @@ int main(void) { return motor.speed + (active != 0); }
         .arg(&binary)
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let bytes = fs::read(&binary).unwrap();
     fs::remove_dir_all(&dir).unwrap();
     let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
@@ -323,7 +403,10 @@ int main(void) { return motor.speed + (active != 0); }
     let layout = cat.member_layout(ty, b"speed").unwrap();
     assert_eq!((layout.byte_offset, layout.byte_size), (4, 4));
     let ty = cat.underlying_type(ty).unwrap();
-    let grid = cat.children(ty.id).find(|node| node.name == Some(b"grid")).unwrap();
+    let grid = cat
+        .children(ty.id)
+        .find(|node| node.name == Some(b"grid"))
+        .unwrap();
     let Fact::Value(array) = grid.type_ref else {
         panic!("expected array");
     };
