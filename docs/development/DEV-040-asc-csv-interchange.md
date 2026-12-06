@@ -30,9 +30,13 @@ scope. This task does not change any requirement status.
 * Channels are 1-based in files and zero-based `ChannelId` in the core
   (`file = ChannelId + 1`). Channel 0 on import is an error.
 * Imported timestamps are nanosecond ticks, clock domain 0,
-  `TimestampOrigin::Synthetic`, `TimestampQuality::Uncorrelated`. No existing
-  variant means "imported from file"; `Synthetic` is the closest and imported
-  times must not be correlated with live clocks.
+  `TimestampOrigin::Imported`, `TimestampQuality::Uncorrelated`. `Imported`
+  marks a foreign file time base; `ClockCorrelation::map` rejects it unless the
+  mapping is built with the explicit `new_for_imported` calibration constructor.
+  PCAPNG packets without `canexus-v1` metadata are also `Imported`. An unknown
+  `origin=` name makes that packet a recoverable `InvalidPacket` (skipped, not
+  guessed); `recover` likewise treats such a comment as invalid, so a file from a
+  newer build with a new origin name looks partially corrupt to older builds.
 * Classic DLC 9..15 lines are skipped with a reason; negative or overflowing timestamps on message-like lines are typed errors.
 * The model has no error frames, so ASC `ErrorFrame` lines (and statistics,
   `TxRq`, system events) are skipped, counted and reported with line numbers.

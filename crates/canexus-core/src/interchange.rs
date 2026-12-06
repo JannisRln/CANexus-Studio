@@ -13,10 +13,10 @@
 //!
 //! Interchange files carry a single relative or absolute time axis in seconds
 //! without clock-domain metadata. Imported frames are therefore stamped with
-//! nanosecond ticks in clock domain 0, [`TimestampOrigin::Synthetic`] and
-//! [`TimestampQuality::Uncorrelated`]: the existing enums have no dedicated
-//! "imported file" variant, and `Synthetic` ("reconstructed") is the closest
-//! honest provenance. The values must not be correlated across files.
+//! nanosecond ticks in clock domain 0, [`TimestampOrigin::Imported`] and
+//! [`TimestampQuality::Uncorrelated`]. The values come from a foreign time
+//! base and must not be correlated across files or with capture clocks
+//! without an explicit calibration.
 
 pub mod asc;
 pub mod csv;

@@ -429,7 +429,7 @@ fn big_endian_foreign_file_uses_default_microsecond_resolution() {
     assert_eq!(first.observed.value.data(), &[9, 8]);
     assert_eq!(first.observed.id.source, SourceId::new(0));
     assert_eq!(first.observed.channel, ChannelId::new(0));
-    assert_eq!(first.observed.timestamp.origin, TimestampOrigin::Synthetic);
+    assert_eq!(first.observed.timestamp.origin, TimestampOrigin::Imported);
     let error = reader.next_frame().unwrap_err();
     assert!(!error.is_fatal());
     assert!(matches!(error.kind, ReadErrorKind::InvalidPacket(_)));
@@ -1027,4 +1027,34 @@ fn fatal_error_mid_set_does_not_skip_to_next_segment() {
     assert!(reader.next_frame().unwrap().is_none());
     assert!(reader.next_frame().unwrap().is_none());
     assert_eq!(reader.current_segment(), None);
+}
+
+#[test]
+fn imported_origin_round_trips_through_pcapng_metadata() {
+    let mut event = frame(0);
+    event.timestamp.origin = TimestampOrigin::Imported;
+    event.timestamp.quality = TimestampQuality::Uncorrelated;
+    let sink = Sink::default();
+    let mut writer = PcapNgWriter::new(sink.clone(), &interfaces()).unwrap();
+    writer.write_batch(&batch(&[event])).unwrap();
+    writer.finalize().unwrap();
+    let bytes = sink.0.lock().unwrap().clone();
+    let read = read_all(bytes.clone());
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].observed.timestamp, event.timestamp);
+
+    // An unknown origin name is rejected, not guessed.
+    let mut patched = bytes;
+    let at = patched
+        .windows(15)
+        .position(|w| w == b"origin=Imported")
+        .unwrap();
+    patched[at + 11..at + 15].copy_from_slice(b"ortx");
+    let mut reader = PcapNgReader::new(Cursor::new(patched));
+    let error = reader.next_frame().unwrap_err();
+    assert!(
+        matches!(error.kind, ReadErrorKind::InvalidPacket(_)),
+        "{error:?}"
+    );
+    assert!(!error.is_fatal());
 }

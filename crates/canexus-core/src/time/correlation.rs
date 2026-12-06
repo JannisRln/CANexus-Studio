@@ -3,7 +3,9 @@
 //! Mapping parameters are supplied by a calibration provider, not inferred
 //! from individual events. Raw timestamps are retained unchanged.
 
-use super::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution};
+use super::{
+    ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+};
 use std::ops::RangeInclusive;
 
 /// Identity of one uninterrupted clock counter lifetime.
@@ -58,6 +60,9 @@ pub enum CorrelationError {
     ResolutionMismatch,
     /// The original timestamp indicates a clock discontinuity.
     Discontinuous,
+    /// The timestamp came from an imported file and the mapping was not
+    /// explicitly created for imported time bases.
+    ImportedOrigin,
     /// The timestamp is outside the calibrated validity interval.
     OutsideValidity,
     /// The mapped interval cannot be represented without overflow.
@@ -68,6 +73,7 @@ pub enum CorrelationError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClockCorrelation {
     calibration: ClockCalibration,
+    accepts_imported: bool,
 }
 
 impl ClockCorrelation {
@@ -76,7 +82,24 @@ impl ClockCorrelation {
         if !calibration.valid_ticks.contains(&calibration.anchor_tick) {
             return Err(CorrelationError::InvalidValidity);
         }
-        Ok(Self { calibration })
+        Ok(Self {
+            calibration,
+            accepts_imported: false,
+        })
+    }
+
+    /// Like [`Self::new`], but explicitly calibrated for timestamps with
+    /// [`TimestampOrigin::Imported`].
+    ///
+    /// Plain mappings reject imported timestamps with
+    /// [`CorrelationError::ImportedOrigin`] because a foreign file's time base
+    /// is not related to any capture clock unless the caller supplies a
+    /// calibration for that specific file.
+    pub fn new_for_imported(calibration: ClockCalibration) -> Result<Self, CorrelationError> {
+        Self::new(calibration).map(|mut mapping| {
+            mapping.accepts_imported = true;
+            mapping
+        })
     }
 
     /// Maps one timestamp to conservative inclusive reference-time bounds.
@@ -95,6 +118,9 @@ impl ClockCorrelation {
         }
         if timestamp.resolution != c.source_resolution {
             return Err(CorrelationError::ResolutionMismatch);
+        }
+        if timestamp.origin == TimestampOrigin::Imported && !self.accepts_imported {
+            return Err(CorrelationError::ImportedOrigin);
         }
         if timestamp.quality == TimestampQuality::Discontinuous {
             return Err(CorrelationError::Discontinuous);

@@ -490,7 +490,7 @@ impl<R: BufRead> AscReader<R> {
                         time_ns,
                         ClockDomainId::new(0),
                         self.resolution,
-                        TimestampOrigin::Synthetic,
+                        TimestampOrigin::Imported,
                         TimestampQuality::Uncorrelated,
                     ),
                     direction,
@@ -756,7 +756,7 @@ mod tests {
                 ticks,
                 ClockDomainId::new(0),
                 TimestampResolution::new(1, 1).unwrap(),
-                TimestampOrigin::Synthetic,
+                TimestampOrigin::Imported,
                 TimestampQuality::Uncorrelated,
             ),
             direction,
@@ -854,6 +854,15 @@ mod tests {
         assert_eq!(read, frames);
         assert_eq!(stats.skipped_lines, 0);
         assert_eq!(stats.frames, 5);
+    }
+
+    #[test]
+    fn import_stamps_frames_as_imported_and_uncorrelated() {
+        let (read, _) = read_all("0.001000 1 123 Rx d 1 AA\n");
+        assert_eq!(read.len(), 1);
+        let stamp = read[0].timestamp;
+        assert_eq!(stamp.origin, TimestampOrigin::Imported);
+        assert_eq!(stamp.quality, TimestampQuality::Uncorrelated);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! against the project file's directory; symlink and permission checks remain
 //! the job of whoever eventually opens a resource.
 
+mod channel_map;
 mod definition;
 mod diagnostic;
 mod expression;
@@ -19,6 +20,11 @@ use std::path::{Path, PathBuf};
 
 use canexus_core::project_path::{ProjectPathContext, ProjectPathError};
 
+pub use channel_map::{
+    ChannelState, DeviceSelector, LocalChannelMap, MapError, ProjectKey, ResolvedChannel,
+    MAP_SCHEMA_VERSION, MAX_BACKEND_LEN, MAX_DEVICE_ID_LEN, MAX_MAPPED_PROJECTS,
+    MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
+};
 pub use definition::{
     ChannelDefinition, ChannelKind, ProjectDefinition, ResourceKind, MAX_CHANNELS,
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,

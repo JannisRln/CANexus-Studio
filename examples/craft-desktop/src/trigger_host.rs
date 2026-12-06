@@ -7,11 +7,20 @@
 //!
 //! # Action dispatch
 //!
-//! This increment dispatches [`TriggerAction::Bookmark`] (a marker list) and
-//! [`TriggerAction::Notify`] (a bounded log) only. Every other action, such
-//! as starting or stopping transmission or logging and invoking scripts, is
-//! counted in [`TriggerStatus::undispatched_actions`] and otherwise ignored:
-//! triggers never transmit from the desktop.
+//! [`TriggerAction::Bookmark`] (a marker list) and [`TriggerAction::Notify`]
+//! (a bounded log) are executed by the host itself. The side-effecting
+//! actions StartTx, StopTx, StartLogging and StopLogging become bounded
+//! [`Effect`]s that the capture worker drains with [`TriggerHost::take_effects`]
+//! and applies where the owner of the effect lives (the TX engine on the same
+//! worker, the recorder on the UI thread); the outcome is reported back with
+//! [`TriggerHost::report_tx`] or [`TriggerCommand::LoggingOutcome`] and shows
+//! up in [`ActionStats`] and the notification log. `InvokeScript` is counted
+//! in [`TriggerStatus::undispatched_actions`] and never executed. The host
+//! never arms transmission (DEV-DEC-016).
+//!
+//! A `Once` trigger is spent when it fires, even if its StartTx was refused
+//! (disarmed, stale or missing row) or its logging request was ignored; it
+//! needs a re-arm to fire again.
 //!
 //! # Core limitation
 //!
@@ -30,7 +39,7 @@ use canexus_core::{
     event::Observed,
     trigger::{
         EngineLimits, EngineStats, RearmPolicy, TriggerAction, TriggerConfig, TriggerEngine,
-        TriggerFiring, TriggerId, TriggerOutput, TriggerSnapshot, TriggerStats,
+        TriggerFiring, TriggerId, TriggerOutput, TriggerSnapshot, TriggerStats, TxJobRef,
     },
 };
 
@@ -44,6 +53,133 @@ pub const MAX_SNAPSHOTS: usize = 16;
 pub const MAX_DEFINITIONS: usize = 32;
 /// Engine slots tracked by the host, including removed triggers.
 const MAX_ROWS: usize = 128;
+/// Action effects waiting for the worker; further ones are dropped and counted.
+pub const MAX_EFFECTS: usize = 64;
+
+/// The desktop has one recorder: every logging action targets it.
+pub const LOGGING_TARGET: canexus_core::trigger::LoggingTargetId =
+    canexus_core::trigger::LoggingTargetId(0);
+
+/// The firing an action belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActionOrigin {
+    /// Trigger that fired.
+    pub trigger: TriggerId,
+    /// 1-based firing count of the trigger.
+    pub firing: u64,
+    /// Engine time of the firing.
+    pub at: Duration,
+}
+
+/// What the firing asks the owner of an effect to do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectKind {
+    /// Start the job of a Send row (needs armed transmission).
+    StartTx(TxJobRef),
+    /// Stop the job of a Send row (never gated).
+    StopTx(TxJobRef),
+    /// Start the recorder.
+    StartLogging,
+    /// Stop the recorder.
+    StopLogging,
+}
+
+/// A side effect requested by a firing, drained by the capture worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Effect {
+    /// The firing.
+    pub origin: ActionOrigin,
+    /// The request.
+    pub kind: EffectKind,
+}
+
+/// Which logging request an outcome answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoggingKind {
+    /// StartLogging.
+    Start,
+    /// StopLogging.
+    Stop,
+}
+
+/// A logging request forwarded from the worker to the UI thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoggingRequest {
+    /// The firing.
+    pub origin: ActionOrigin,
+    /// Start or stop.
+    pub kind: LoggingKind,
+}
+
+/// What the UI thread did with a logging request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoggingOutcome {
+    /// A recorder start was requested; the recorder starts on a background
+    /// thread and its own status shows a later failure.
+    StartRequested,
+    /// A recorder stop was requested (finalizing is asynchronous; a stop
+    /// during the recorder's start is deferred until it is up).
+    StopRequested,
+    /// Ignored: a recording is already active or finalizing.
+    AlreadyRecording,
+    /// Ignored: no output directory is set.
+    NoDirectory,
+    /// Ignored: nothing is recording.
+    NotRecording,
+    /// Ignored: no live capture or no managed RAM profile for the recorder.
+    Unavailable,
+}
+
+/// Outcome of a trigger-initiated TX request on the worker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TxOutcome {
+    /// The row's job was started.
+    Started,
+    /// Refused because transmission is not armed. The host never arms.
+    RefusedDisarmed,
+    /// Refused because a Send row edit was not yet published to the worker.
+    RefusedStale,
+    /// Refused because the Send row is missing, deleted or invalid.
+    RefusedMissingRow(String),
+    /// The TX engine refused the start (for example already running).
+    Rejected(String),
+    /// The row's job was stopped.
+    Stopped,
+    /// A stop found nothing running.
+    NotRunning,
+}
+
+/// Counters of the dispatched actions (REQ-TX-012), per session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ActionStats {
+    /// StartTx actions that started a job.
+    pub tx_started: u64,
+    /// StartTx actions refused because transmission was disarmed.
+    pub tx_refused_disarmed: u64,
+    /// StartTx actions refused because a row edit was not published yet.
+    pub tx_refused_stale: u64,
+    /// StartTx actions refused because the row was missing or invalid.
+    pub tx_refused_missing_row: u64,
+    /// StartTx actions the TX engine rejected (for example already running).
+    pub tx_rejected: u64,
+    /// StopTx actions that stopped a running job.
+    pub tx_stopped: u64,
+    /// StopTx actions that found nothing running.
+    pub tx_stop_not_running: u64,
+    /// Logging requests handed to the UI thread.
+    pub logging_forwarded: u64,
+    /// StartLogging requests applied (recorder start requested).
+    pub logging_start_requested: u64,
+    /// StopLogging requests applied (recorder stop requested).
+    pub logging_stop_requested: u64,
+    /// Logging requests the UI ignored (already recording, no directory,
+    /// not recording, unavailable).
+    pub logging_ignored: u64,
+    /// Actions dropped because a bounded queue was full.
+    pub dropped: u64,
+    /// Outcome notifications merged into the previous identical one.
+    pub notes_coalesced: u64,
+}
 
 /// A request from the UI thread to the trigger host.
 #[derive(Clone, Debug)]
@@ -71,6 +207,13 @@ pub enum TriggerCommand {
     SetEnabled(TriggerId, bool),
     /// Re-arms a `Once` trigger that already fired.
     Rearm(TriggerId),
+    /// The UI thread's answer to a forwarded logging request.
+    LoggingOutcome {
+        /// The request the outcome answers.
+        request: LoggingRequest,
+        /// What the UI did.
+        outcome: LoggingOutcome,
+    },
 }
 
 /// A bookmark created by a firing (REQ-TX-012 Bookmark).
@@ -137,8 +280,10 @@ pub struct TriggerStatus {
     pub notifications_dropped: u64,
     /// Snapshots dropped to stay within the bound.
     pub snapshots_dropped: u64,
-    /// Actions that are not available in this increment and were not run.
+    /// Actions that are not available (InvokeScript) and were not run.
     pub undispatched_actions: u64,
+    /// Counters of the dispatched TX and logging actions.
+    pub actions: ActionStats,
     /// Backlog batches never evaluated because evaluation fell behind.
     pub batches_shed: u64,
     /// Frames in those batches.
@@ -167,6 +312,8 @@ pub struct TriggerHost {
     notifications_dropped: u64,
     snapshots_dropped: u64,
     undispatched: u64,
+    actions: ActionStats,
+    effects: Vec<Effect>,
     notice: Option<String>,
     dirty: bool,
     /// Domain time of the newest frame and the worker wall time it was fed.
@@ -195,6 +342,8 @@ impl TriggerHost {
             notifications_dropped: 0,
             snapshots_dropped: 0,
             undispatched: 0,
+            actions: ActionStats::default(),
+            effects: Vec::new(),
             notice: None,
             dirty: true,
             last_frame: None,
@@ -256,6 +405,9 @@ impl TriggerHost {
                 }
                 row.enabled = enabled;
                 self.set_enabled_in_engine(id, enabled);
+            }
+            TriggerCommand::LoggingOutcome { request, outcome } => {
+                self.logging_outcome(request, outcome);
             }
             TriggerCommand::Rearm(id) => {
                 if self.engine.rearm(id).is_ok() {
@@ -382,6 +534,11 @@ impl TriggerHost {
             row.disarmed = row.once;
         }
         let sequence = firing.event.map(|event| event.sequence);
+        let origin = ActionOrigin {
+            trigger: firing.trigger,
+            firing: firing.sequence,
+            at: firing.at,
+        };
         for action in firing.actions {
             match action {
                 TriggerAction::Bookmark { label } => {
@@ -409,11 +566,151 @@ impl TriggerHost {
                         text,
                     });
                 }
-                // StartTx/StopTx/StartLogging/StopLogging/InvokeScript are
-                // not available in this increment; nothing is executed.
+                TriggerAction::StartTx { job, .. } => {
+                    self.push_effect(origin, EffectKind::StartTx(job));
+                }
+                TriggerAction::StopTx { job } => {
+                    self.push_effect(origin, EffectKind::StopTx(job));
+                }
+                TriggerAction::StartLogging { .. } => {
+                    self.push_effect(origin, EffectKind::StartLogging);
+                }
+                TriggerAction::StopLogging { .. } => {
+                    self.push_effect(origin, EffectKind::StopLogging);
+                }
+                // InvokeScript (and any future action) is never executed.
                 _ => self.undispatched += 1,
             }
         }
+    }
+
+    fn push_effect(&mut self, origin: ActionOrigin, kind: EffectKind) {
+        if self.effects.len() >= MAX_EFFECTS {
+            self.actions.dropped += 1;
+            self.push_note(
+                origin,
+                "Action dropped: too many pending actions".to_owned(),
+            );
+            return;
+        }
+        self.effects.push(Effect { origin, kind });
+    }
+
+    /// Takes the effects requested since the last call (at most
+    /// [`MAX_EFFECTS`]), in firing order.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Records a notification for an action outcome. An identical
+    /// consecutive text of the same trigger is merged (and counted), so a
+    /// trigger that fires every frame cannot flush the log; the counters stay
+    /// exact.
+    fn push_note(&mut self, origin: ActionOrigin, text: String) {
+        self.dirty = true;
+        if self
+            .notifications
+            .back()
+            .is_some_and(|last| last.trigger == origin.trigger && last.text == text)
+        {
+            self.actions.notes_coalesced += 1;
+            return;
+        }
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            self.notifications.pop_front();
+            self.notifications_dropped += 1;
+        }
+        self.notifications.push_back(Notification {
+            trigger: origin.trigger,
+            firing: origin.firing,
+            at: origin.at,
+            text,
+        });
+    }
+
+    /// Counts a TX action outcome decided by the worker and notifies.
+    pub fn report_tx(&mut self, origin: ActionOrigin, row: &str, outcome: &TxOutcome) {
+        let text = match outcome {
+            TxOutcome::Started => {
+                self.actions.tx_started += 1;
+                format!("Start TX: {row} started")
+            }
+            TxOutcome::RefusedDisarmed => {
+                self.actions.tx_refused_disarmed += 1;
+                format!(
+                    "Start TX refused: transmission is not armed ({row}); arm it in the Send panel"
+                )
+            }
+            TxOutcome::RefusedStale => {
+                self.actions.tx_refused_stale += 1;
+                format!("Start TX refused: {row}: Send rows were just edited; the new definition is not published yet")
+            }
+            TxOutcome::RefusedMissingRow(reason) => {
+                self.actions.tx_refused_missing_row += 1;
+                format!("Start TX refused: {row}: {reason}")
+            }
+            TxOutcome::Rejected(reason) => {
+                self.actions.tx_rejected += 1;
+                format!("Start TX rejected: {row}: {reason}")
+            }
+            TxOutcome::Stopped => {
+                self.actions.tx_stopped += 1;
+                format!("Stop TX: {row} stopped")
+            }
+            TxOutcome::NotRunning => {
+                self.actions.tx_stop_not_running += 1;
+                format!("Stop TX: {row} was not running")
+            }
+        };
+        self.push_note(origin, text);
+    }
+
+    /// Counts a logging request handed to the UI thread.
+    pub fn logging_forwarded(&mut self) {
+        self.actions.logging_forwarded += 1;
+        self.dirty = true;
+    }
+
+    /// Counts a logging request that could not be handed over (queue full).
+    pub fn logging_dropped(&mut self, request: LoggingRequest) {
+        self.actions.dropped += 1;
+        self.push_note(
+            request.origin,
+            "Logging action dropped: the UI has not consumed earlier requests".to_owned(),
+        );
+    }
+
+    fn logging_outcome(&mut self, request: LoggingRequest, outcome: LoggingOutcome) {
+        let text = match outcome {
+            LoggingOutcome::StartRequested => {
+                self.actions.logging_start_requested += 1;
+                "Start logging: recording start requested (frames before the trigger are not recorded)"
+            }
+            LoggingOutcome::StopRequested => {
+                self.actions.logging_stop_requested += 1;
+                "Stop logging: recording stop requested"
+            }
+            LoggingOutcome::AlreadyRecording => {
+                self.actions.logging_ignored += 1;
+                "Start logging ignored: a recording is already active"
+            }
+            LoggingOutcome::NoDirectory => {
+                self.actions.logging_ignored += 1;
+                "Start logging ignored: no output directory is set"
+            }
+            LoggingOutcome::NotRecording => {
+                self.actions.logging_ignored += 1;
+                "Stop logging ignored: nothing is recording"
+            }
+            LoggingOutcome::Unavailable => {
+                self.actions.logging_ignored += 1;
+                match request.kind {
+                    LoggingKind::Start => "Start logging ignored: recording is unavailable",
+                    LoggingKind::Stop => "Stop logging ignored: recording is unavailable",
+                }
+            }
+        };
+        self.push_note(request.origin, text.to_owned());
     }
 
     /// Builds the immutable snapshot for the UI.
@@ -445,6 +742,7 @@ impl TriggerHost {
             notifications_dropped: self.notifications_dropped,
             snapshots_dropped: self.snapshots_dropped,
             undispatched_actions: self.undispatched,
+            actions: self.actions,
             batches_shed: self.batches_shed,
             frames_shed: self.frames_shed,
             notice: self.notice.clone(),
@@ -461,7 +759,10 @@ mod tests {
         time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
-        trigger::{CaptureConfig, Condition, FrameCondition, IdMatch, TriggerBuilder, TxJobRef},
+        trigger::{
+            CaptureConfig, Condition, FrameCondition, IdMatch, LoggingTargetId, ScriptId,
+            TriggerBuilder,
+        },
         SourceId,
     };
 
@@ -530,18 +831,89 @@ mod tests {
     }
 
     #[test]
-    fn tx_logging_and_script_actions_are_never_dispatched() {
+    fn side_effect_actions_become_bounded_effects_and_scripts_are_not_run() {
         let mut host = TriggerHost::new();
         let config = on_id(1, RearmPolicy::Every)
             .action(TriggerAction::start_tx(TxJobRef(7)))
             .action(TriggerAction::StopTx { job: TxJobRef(7) })
+            .action(TriggerAction::StartLogging {
+                target: LoggingTargetId(0),
+            })
+            .action(TriggerAction::invoke_script(ScriptId(1)))
             .build();
         add(&mut host, config, true);
         host.feed(&[frame(0, 0, 1)], Duration::ZERO);
         let status = host.status();
         assert_eq!(status.rows[0].stats.fires, 1);
-        assert_eq!(status.undispatched_actions, 2);
+        assert_eq!(status.undispatched_actions, 1, "only the script");
         assert!(status.bookmarks.is_empty() && status.notifications.is_empty());
+        let kinds: Vec<EffectKind> = host.take_effects().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EffectKind::StartTx(TxJobRef(7)),
+                EffectKind::StopTx(TxJobRef(7)),
+                EffectKind::StartLogging
+            ]
+        );
+        assert!(host.take_effects().is_empty());
+    }
+
+    #[test]
+    fn pending_effects_are_bounded_and_identical_notes_are_coalesced() {
+        let mut host = TriggerHost::new();
+        add(
+            &mut host,
+            on_id(1, RearmPolicy::Every)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+            true,
+        );
+        let frames: Vec<_> = (0..(MAX_EFFECTS as u64 + 10))
+            .map(|n| frame(n, n, 1))
+            .collect();
+        host.feed(&frames, Duration::ZERO);
+        assert_eq!(host.take_effects().len(), MAX_EFFECTS);
+        let status = host.status();
+        assert_eq!(status.actions.dropped, 10);
+        assert_eq!(status.notifications.len(), 1, "identical notes merge");
+        assert_eq!(status.actions.notes_coalesced, 9);
+    }
+
+    #[test]
+    fn outcomes_are_counted_and_notified() {
+        let mut host = TriggerHost::new();
+        let origin = ActionOrigin {
+            trigger: TriggerId(1),
+            firing: 1,
+            at: Duration::ZERO,
+        };
+        host.report_tx(origin, "Send 1", &TxOutcome::RefusedDisarmed);
+        host.report_tx(origin, "Send 1", &TxOutcome::Started);
+        host.report_tx(origin, "Send 1", &TxOutcome::Stopped);
+        host.report_tx(origin, "Send 1", &TxOutcome::NotRunning);
+        host.report_tx(
+            origin,
+            "Send 9",
+            &TxOutcome::RefusedMissingRow("deleted".into()),
+        );
+        host.apply(TriggerCommand::LoggingOutcome {
+            request: LoggingRequest {
+                origin,
+                kind: LoggingKind::Start,
+            },
+            outcome: LoggingOutcome::NoDirectory,
+        });
+        let status = host.status();
+        let stats = status.actions;
+        assert_eq!(stats.tx_refused_disarmed, 1);
+        assert_eq!(stats.tx_started, 1);
+        assert_eq!(stats.tx_stopped, 1);
+        assert_eq!(stats.tx_stop_not_running, 1);
+        assert_eq!(stats.tx_refused_missing_row, 1);
+        assert_eq!(stats.logging_ignored, 1);
+        assert_eq!(status.notifications.len(), 6);
+        assert!(status.notifications[0].text.contains("not armed"));
     }
 
     #[test]

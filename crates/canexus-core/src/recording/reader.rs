@@ -610,7 +610,7 @@ impl<R: Read> PcapNgReader<R> {
                     timeline_ns,
                     ClockDomainId::new(0),
                     TimestampResolution::new(1, 1).expect("nonzero resolution"),
-                    TimestampOrigin::Synthetic,
+                    TimestampOrigin::Imported,
                     TimestampQuality::Uncorrelated,
                 ),
             ),
@@ -781,12 +781,7 @@ fn parse_comment(bytes: &[u8]) -> Result<Option<ParsedComment>, &'static str> {
                     .and_then(|(n, d)| TimestampResolution::new(n.parse().ok()?, d.parse().ok()?));
             }
             "origin" => {
-                origin = match value {
-                    "Hardware" => Some(TimestampOrigin::Hardware),
-                    "Host" => Some(TimestampOrigin::Host),
-                    "Synthetic" => Some(TimestampOrigin::Synthetic),
-                    _ => None,
-                };
+                origin = TimestampOrigin::from_name(value);
             }
             "quality" => {
                 quality = match value {

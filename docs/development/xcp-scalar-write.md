@@ -2,9 +2,9 @@
 
 **Ownership:** `feat/xcp-scalar-write` (in progress).
 **Base:** main `10dcda0ecd988985152b9490bf94a61051f7d9ed` contains merged
-ELF identity/symbol PR #135. Independent of DWARF #166 and metadata #169,
-which have green historical CI but require main refresh. Their XCP module
-declarations must be preserved during integration. No Cargo dependencies or
+ELF identity/symbol PR #135. The scalar increment was initially independent; this branch now includes
+refreshed DWARF #166 and metadata #169 as explicit predecessors, so the
+integrated runtime path can be validated. No further Cargo dependencies or
 shared status/requirements edits in this increment.
 
 ## Supported profile
