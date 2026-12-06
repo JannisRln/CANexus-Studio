@@ -144,6 +144,23 @@ fn skipped_lines_are_reported_and_channels_mapped() {
 }
 
 #[test]
+fn channel_map_before_the_input_does_not_swallow_it() {
+    let asc = temp("asc");
+    fs::write(&asc, ASC).unwrap();
+    let json = replay_json(&[
+        "replay",
+        "--channel-map",
+        "0=7",
+        asc.to_str().unwrap(),
+        "--max",
+        "--json",
+    ]);
+    assert_eq!(field(&json, "frames_emitted"), 4);
+    assert!(json.contains("\"7\":2"), "{json}");
+    fs::remove_file(asc).unwrap();
+}
+
+#[test]
 fn range_and_loop_counts() {
     let asc = write_asc();
     let path = asc.to_str().unwrap();

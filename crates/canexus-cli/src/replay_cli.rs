@@ -77,7 +77,7 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Usage(message)) => {
-            eprintln!("canexus-cli: {message}\n\nusage: canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N] [--channel-map FILE_CH=VIRT_CH ...] [--json]");
+            eprintln!("canexus-cli: {message}\n\nusage: canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N] [--channel-map FILE_CH=VIRT_CH ...] [--output FILE] [--json]");
             ExitCode::from(2)
         }
         Err(Runtime(message)) => {
@@ -169,7 +169,8 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
             }
             "--channel-map" => {
                 let mut any = false;
-                while let Some(pair) = iter.next_if(|p| !p.starts_with("--")) {
+                // Consume only `FILE_CH=VIRT_CH` tokens, so a following input path is not swallowed.
+                while let Some(pair) = iter.next_if(|p| !p.starts_with("--") && p.contains('=')) {
                     let (from, to) = pair
                         .split_once('=')
                         .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
