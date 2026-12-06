@@ -742,6 +742,31 @@ mod tests {
     }
 
     #[test]
+    fn layouts_saved_with_the_even_trace_split_keep_their_ratio_and_default_favours_trace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // Earlier releases split Trace and Comparison Trace 50/50; a saved
+        // layout must keep that user-visible choice.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"vertical","size":{"ratio":0.5},"first":{"kind":"tabs","panels":["trace"],"active":"trace"},"second":{"kind":"tabs","panels":["comparison_trace"],"active":"comparison_trace"}}}"#,
+        )
+        .unwrap();
+        let Some(Node::Split { size, .. }) = loaded_layout(&path).unwrap().unwrap().root else {
+            panic!("saved layout is a split");
+        };
+        assert_eq!(size, SplitSize::Ratio(0.5));
+
+        let Some(Node::Split { first, .. }) = crate::default_layout().root else {
+            panic!("default layout splits the workspace");
+        };
+        let Node::Split { size, .. } = *first else {
+            panic!("default layout stacks the Trace panels");
+        };
+        assert!(matches!(size, SplitSize::Ratio(ratio) if ratio > 0.5));
+    }
+
+    #[test]
     fn layout_without_diagnostics_restores_and_diagnostics_round_trips() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("layout.json");
