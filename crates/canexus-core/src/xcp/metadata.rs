@@ -578,6 +578,7 @@ pub struct Resolved<'catalog, 'elf> {
     address: u64,
     byte_size: u64,
     byte_order: ByteOrder,
+    read_only: bool,
 }
 
 impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
@@ -604,6 +605,12 @@ impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
         self.byte_order
+    }
+
+    /// True if the selected object or an enclosing object has a const qualifier.
+    #[must_use]
+    pub const fn read_only(&self) -> bool {
+        self.read_only
     }
 }
 
@@ -648,6 +655,25 @@ fn reference(node: &Node<'_>) -> Result<DieId, ResolutionError> {
     }
 }
 
+fn const_qualified(catalog: &Catalog<'_>, mut id: DieId) -> Result<bool, ResolutionError> {
+    let mut read_only = false;
+    for _ in 0..64 {
+        let node = catalog.get(id).ok_or(ResolveError::Missing)?;
+        if node.address_class != Fact::Missing {
+            return Err(ResolutionError::UnavailableLocation);
+        }
+        match node.kind {
+            Kind::Const => {
+                read_only = true;
+                id = reference(node)?;
+            }
+            Kind::Typedef | Kind::Volatile | Kind::Restrict => id = reference(node)?,
+            _ => return Ok(read_only),
+        }
+    }
+    Err(ResolveError::ReferenceCycleOrLimit.into())
+}
+
 /// Direct selection is available without any JSON or A2L file.
 pub fn resolve<'catalog, 'elf>(
     catalog: &'catalog Catalog<'elf>,
@@ -679,6 +705,7 @@ pub fn resolve<'catalog, 'elf>(
         _ => return Err(ResolutionError::UnavailableLocation),
     };
     let mut id = reference(root)?;
+    let mut read_only = const_qualified(catalog, id)?;
     let root_size = catalog.type_byte_size(id)?;
     if !base
         .checked_add(root_size - 1)
@@ -709,6 +736,7 @@ pub fn resolve<'catalog, 'elf>(
             .checked_add(relative)
             .ok_or(ResolutionError::AddressOverflow)?;
         id = next;
+        read_only |= const_qualified(catalog, id)?;
         size = next_size;
     }
     let ty = catalog.underlying_type(id)?;
@@ -720,5 +748,6 @@ pub fn resolve<'catalog, 'elf>(
             .ok_or(ResolutionError::AddressOverflow)?,
         byte_size: size,
         byte_order: catalog.byte_order(),
+        read_only,
     })
 }
