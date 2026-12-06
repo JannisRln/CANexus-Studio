@@ -73,7 +73,7 @@ impl Timing {
                 && sjw != 0
                 && sjw <= tseg2
                 && divisor != 0
-                && u128::from(self.clock_hz) % divisor == 0
+                && u128::from(self.clock_hz).is_multiple_of(divisor)
                 && u128::from(self.clock_hz) / divisor == u128::from(rate)
         };
         self.data_bitrate >= self.nominal_bitrate

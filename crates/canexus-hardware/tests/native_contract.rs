@@ -87,7 +87,8 @@ fn worker_routes_frames_and_reports_driver_loss_out_of_band() {
         stop_grace: Duration::ZERO,
         clock: FlushClock::Manual,
     };
-    let budget = BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap() * 4);
+    let budget =
+        BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap() * 4);
     let session = CaptureSession::start(config, budget, &[source]).unwrap();
     let receiver = session.subscribe(source, 4).unwrap();
     let mut worker = CaptureWorker::start(
