@@ -54,6 +54,12 @@ Checkpoint: [`3a7540c`](https://github.com/JannisRln/CANexus-Studio/commit/3a754
 |---|---|---|
 | REQ-TRACE-050/051/054 (Proposed), ADR-009 | [#189](https://github.com/JannisRln/CANexus-Studio/pull/189) adds a separate pause reference per Trace panel. [Tracker tests](../../examples/craft-desktop/src/trace_unseen.rs) cover loss, eviction, filter upper bounds and capture epochs. [Application tests](../../examples/craft-desktop/src/main.rs) cover independent references and resets on source switches, replay seeks and Jump to Live. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725658) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725736) CI passed on the PR head for Windows and Linux. | Partial. Exact matching counts with filters, independent freeze, automatic pause on manual interaction and end-to-end recording continuity are open. |
 
+## DEV-029 CLI project copy isolation
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| REQ-PATH-001/003/004 (Proposed) | [CLI integration test](../../crates/canexus-cli/tests/project_check.rs) opens two identical project definitions from a third directory and confirms each resolves its own resource. Removing one resource produces a missing-file diagnostic for only that copy. The fixture uses no Git metadata. [#191 workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671087153) passed on Windows and Linux. | Partial. Concurrent desktop project lifecycles and native worktree acceptance remain open. |
+
 ## Contracts for the first integrated analyzer
 
 1. **Session and time.** The runtime owns start, timed sparse flush, subscription changes, stop/drain and generation invalidation. Every asynchronous result carries a generation. Reconnect creates a fresh generation even for the same adapter. Publication and subscription changes have a defined ordering. On stop, fence intake, flush accepted events, drain or report the recorder incomplete, then invalidate remaining work. Bound drain time. Queues may fill, so final health and known loss ranges must remain readable outside data queues.
