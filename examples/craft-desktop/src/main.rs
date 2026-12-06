@@ -1,5 +1,6 @@
 mod capture;
 mod dbc_library;
+mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
 mod native_renderer;

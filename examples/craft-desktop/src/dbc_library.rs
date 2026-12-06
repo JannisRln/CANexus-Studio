@@ -37,35 +37,13 @@ pub const MAX_DBC_FILES: usize = 16;
 
 /// Built-in demo DBC matching the virtual capture fixtures (fabricated text).
 ///
-/// `0x123` is the Classic frame on channel 0, `0x1ABCDE` (extended, DBC ID
-/// `0x80000000 | 0x1ABCDE`) the 64-byte FD frame on channel 1, `0x456` the
-/// remote frame (never decodable) and not part of the Classic payload set.
-pub const DEMO_DBC: &str = r#"VERSION "demo"
-
-NS_ :
-
-BS_:
-
-BU_: ECU
-
-BO_ 291 EngineStatus: 2 ECU
- SG_ Throttle : 0|8@1+ (0.5,0) [0|127.5] "%" Vector__XXX
- SG_ DriveMode : 8|8@1+ (1,0) [0|255] "" Vector__XXX
-
-BO_ 1110 BrakeStatus: 8 ECU
- SG_ BrakePressure : 0|16@1+ (0.1,0) [0|200] "bar" Vector__XXX
- SG_ BrakeActive : 16|1@1+ (1,0) [0|1] "" Vector__XXX
-
-BO_ 2149235934 FdSensorBlock: 64 ECU
- SG_ FdMuxSel M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
- SG_ FdTemp m165 : 8|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
- SG_ FdOther m3 : 8|8@1+ (1,0) [0|255] "" Vector__XXX
- SG_ FdWord : 16|16@1+ (0.1,0) [0|6553.5] "V" Vector__XXX
-
-VAL_ 291 DriveMode 0 "Eco" 1 "Comfort" 52 "Sport" ;
-VAL_ 1110 BrakeActive 0 "Off" 1 "On" ;
-VAL_ 2149235934 FdMuxSel 165 "Block A" 3 "Block B" ;
-"#;
+/// The text is embedded from `assets/demo.dbc`, which can also be loaded from
+/// disk. `0x123` is the constant Classic frame on channel 0, `0x1ABCDE`
+/// (extended, DBC ID `0x80000000 | 0x1ABCDE`) the 64-byte FD frame on channel
+/// 1 whose `FdWord`, `FdCounter`, `FdFlag` and `FdTriangle` signals vary with
+/// the virtual clock (see `demo_traffic`), `0x456` the remote frame (never
+/// decodable).
+pub const DEMO_DBC: &str = include_str!("../assets/demo.dbc");
 
 /// Channels a DBC applies to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -484,7 +462,7 @@ mod tests {
         let demo = entry(1, DEMO_DBC);
         assert!(demo.diagnostics.is_empty(), "{:?}", demo.diagnostics);
         assert_eq!(demo.messages.len(), 3);
-        assert_eq!(demo.signal_count(), 8);
+        assert_eq!(demo.signal_count(), 11);
         assert!(demo.message(CanId::standard(0x123).unwrap()).is_some());
         assert!(demo.message(CanId::extended(0x1abcde).unwrap()).is_some());
         // Standard and extended identifiers with equal numbers are distinct.

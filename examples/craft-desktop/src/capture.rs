@@ -744,6 +744,7 @@ fn run(
                 .ok_or("Virtual clock exhausted")?;
             last_tick = last_tick.max(scheduled);
             fixture.at_tick = last_tick;
+            let fixture = crate::demo_traffic::animate(fixture);
             let event = virtual_event(fixture, sequence)?;
             match input.submit(input.generation(), event) {
                 Ok(()) | Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {}
