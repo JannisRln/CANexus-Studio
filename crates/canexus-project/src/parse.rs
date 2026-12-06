@@ -1,0 +1,313 @@
+//! Pure text-to-definition parsing with structured diagnostics.
+
+use std::collections::BTreeMap;
+
+use toml::{Table, Value};
+
+use crate::definition::{
+    ChannelDefinition, ChannelKind, ProjectDefinition, ResourceKind, MAX_CHANNELS,
+    MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
+};
+use crate::diagnostic::{Diagnostic, DiagnosticCode, Severity};
+use crate::LoadError;
+
+/// Accepted nominal bitrate range in bit/s.
+pub const NOMINAL_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 10_000..=1_000_000;
+/// Accepted CAN FD data-phase bitrate range in bit/s.
+pub const DATA_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 10_000..=12_000_000;
+
+fn schema_error(key_path: &str, message: &str) -> LoadError {
+    LoadError::Schema {
+        key_path: key_path.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let before = text.get(..offset).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |tail| tail.chars().count())
+        + 1;
+    (line, column)
+}
+
+fn warn_unknown(table: &Table, known: &[&str], prefix: &str, out: &mut Vec<Diagnostic>) {
+    for key in table.keys().filter(|key| !known.contains(&key.as_str())) {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::UnknownKey,
+            path,
+            "unknown key ignored",
+        ));
+    }
+}
+
+/// Parses `text` into a [`ProjectDefinition`] plus parse-stage diagnostics.
+///
+/// Performs no filesystem access. Structurally invalid documents fail;
+/// unknown keys and invalid channels are reported as diagnostics.
+pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic>), LoadError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let root: Table = text.parse().map_err(|error: toml::de::Error| {
+        let (line, column) = error
+            .span()
+            .map_or((1, 1), |span| line_column(text, span.start));
+        LoadError::Parse {
+            line,
+            column,
+            message: error.message().to_owned(),
+        }
+    })?;
+
+    let version = match root.get("schema_version") {
+        None => return Err(schema_error("schema_version", "required key is missing")),
+        Some(Value::Integer(value)) => *value,
+        Some(_) => return Err(schema_error("schema_version", "must be an integer")),
+    };
+    if version < 1 {
+        return Err(schema_error("schema_version", "must be at least 1"));
+    }
+    if version > i64::from(SCHEMA_VERSION) {
+        return Err(LoadError::NewerSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    // Schema 1 is the oldest version: there is nothing to migrate yet.
+
+    let mut diagnostics = Vec::new();
+    warn_unknown(
+        &root,
+        &["schema_version", "project", "resources", "channels"],
+        "",
+        &mut diagnostics,
+    );
+
+    let project = match root.get("project") {
+        Some(Value::Table(table)) => table,
+        Some(_) => return Err(schema_error("project", "must be a table")),
+        None => return Err(schema_error("project", "required table is missing")),
+    };
+    warn_unknown(project, &["name"], "project", &mut diagnostics);
+    let name = match project.get("name") {
+        Some(Value::String(name)) if !name.trim().is_empty() && name.len() <= MAX_NAME_LEN => {
+            name.clone()
+        }
+        Some(_) => {
+            return Err(schema_error(
+                "project.name",
+                "must be a non-empty string of at most 256 bytes",
+            ))
+        }
+        None => return Err(schema_error("project.name", "required key is missing")),
+    };
+
+    let mut resources: BTreeMap<ResourceKind, Vec<String>> = BTreeMap::new();
+    match root.get("resources") {
+        None => {}
+        Some(Value::Table(table)) => {
+            let known: Vec<&str> = ResourceKind::ALL.iter().map(|kind| kind.key()).collect();
+            warn_unknown(table, &known, "resources", &mut diagnostics);
+            for kind in ResourceKind::ALL {
+                let path = format!("resources.{}", kind.key());
+                let Some(value) = table.get(kind.key()) else {
+                    continue;
+                };
+                let Value::Array(items) = value else {
+                    return Err(schema_error(&path, "must be an array of strings"));
+                };
+                if items.len() > MAX_RESOURCES_PER_KIND {
+                    return Err(schema_error(&path, "too many entries (maximum 256)"));
+                }
+                let mut list = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    match item {
+                        Value::String(entry) if entry.len() <= MAX_RESOURCE_LEN => {
+                            list.push(entry.clone());
+                        }
+                        _ => {
+                            return Err(schema_error(
+                                &format!("{path}[{index}]"),
+                                "must be a string of at most 1024 bytes",
+                            ))
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    resources.insert(kind, list);
+                }
+            }
+        }
+        Some(_) => return Err(schema_error("resources", "must be a table")),
+    }
+
+    let mut channels = BTreeMap::new();
+    match root.get("channels") {
+        None => {}
+        Some(Value::Table(table)) => {
+            if table.len() > MAX_CHANNELS {
+                return Err(schema_error("channels", "too many channels (maximum 32)"));
+            }
+            for (name, value) in table {
+                let path = format!("channels.{name}");
+                let valid_name = !name.is_empty()
+                    && name.len() <= MAX_CHANNEL_NAME_LEN
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid_name {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        DiagnosticCode::InvalidValue,
+                        path,
+                        "channel names use 1-64 ASCII letters, digits, `_` or `-`",
+                    ));
+                    continue;
+                }
+                let Value::Table(fields) = value else {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        DiagnosticCode::InvalidValue,
+                        path,
+                        "channel must be a table",
+                    ));
+                    continue;
+                };
+                warn_unknown(
+                    fields,
+                    &["type", "bitrate", "data_bitrate"],
+                    &path,
+                    &mut diagnostics,
+                );
+                if let Some(channel) = parse_channel(fields, &path, &mut diagnostics) {
+                    channels.insert(name.clone(), channel);
+                }
+            }
+        }
+        Some(_) => return Err(schema_error("channels", "must be a table")),
+    }
+
+    Ok((
+        ProjectDefinition {
+            name,
+            resources,
+            channels,
+        },
+        diagnostics,
+    ))
+}
+
+fn rate(fields: &Table, key: &str, path: &str, out: &mut Vec<Diagnostic>) -> Option<Option<u32>> {
+    let field_path = format!("{path}.{key}");
+    match fields.get(key) {
+        None => Some(None),
+        Some(Value::Integer(value)) => match u32::try_from(*value) {
+            Ok(value) => Some(Some(value)),
+            Err(_) => {
+                out.push(Diagnostic::new(
+                    Severity::Error,
+                    DiagnosticCode::InvalidBitrate,
+                    field_path,
+                    "bitrate is out of range",
+                ));
+                None
+            }
+        },
+        Some(_) => {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                field_path,
+                "must be an integer (bit/s)",
+            ));
+            None
+        }
+    }
+}
+
+fn parse_channel(
+    fields: &Table,
+    path: &str,
+    out: &mut Vec<Diagnostic>,
+) -> Option<ChannelDefinition> {
+    let kind = match fields.get("type") {
+        Some(Value::String(kind)) if kind == "can" => ChannelKind::Can,
+        Some(Value::String(kind)) if kind == "canfd" => ChannelKind::CanFd,
+        Some(Value::String(kind)) => {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::UnsupportedChannelType,
+                format!("{path}.type"),
+                format!("channel type `{kind}` is not supported (use `can` or `canfd`)"),
+            ));
+            return None;
+        }
+        _ => {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                format!("{path}.type"),
+                "required string key is missing or not a string",
+            ));
+            return None;
+        }
+    };
+    let bitrate_path = format!("{path}.bitrate");
+    let bitrate = match rate(fields, "bitrate", path, out)? {
+        Some(bitrate) if NOMINAL_BITRATE_RANGE.contains(&bitrate) => bitrate,
+        Some(_) => {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidBitrate,
+                bitrate_path,
+                "bitrate must be within 10000..=1000000 bit/s",
+            ));
+            return None;
+        }
+        None => {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                bitrate_path,
+                "required key is missing",
+            ));
+            return None;
+        }
+    };
+    let data_path = format!("{path}.data_bitrate");
+    let data_bitrate = rate(fields, "data_bitrate", path, out)?;
+    if let Some(data) = data_bitrate {
+        let problem = if kind == ChannelKind::Can {
+            Some("data_bitrate is only valid for type `canfd`")
+        } else if !DATA_BITRATE_RANGE.contains(&data) {
+            Some("data_bitrate must be within 10000..=12000000 bit/s")
+        } else if data < bitrate {
+            Some("data_bitrate must not be lower than bitrate")
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidBitrate,
+                data_path,
+                message,
+            ));
+            return None;
+        }
+    }
+    Some(ChannelDefinition {
+        kind,
+        bitrate,
+        data_bitrate,
+    })
+}
