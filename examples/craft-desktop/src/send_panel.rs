@@ -9,7 +9,7 @@
 //! capture ends or restarts, and the engine refuses starts while disarmed even
 //! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use canexus_core::{
     can::CanFrame,
@@ -22,7 +22,8 @@ use crate::{
     dbc_library::DbcLibrary,
     diagnostics::hex,
     send_engine::{
-        RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE, VIRTUAL_CHANNELS,
+        RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE,
+        VIRTUAL_CHANNELS,
     },
     send_model::{
         active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
@@ -53,6 +54,9 @@ pub struct SendPanel {
     message: Option<String>,
     picker_filter: String,
     status: TxStatus,
+    /// The rows as last published to the worker; any difference from the
+    /// live rows is an unpublished edit.
+    published_rows: Vec<SendRow>,
 }
 
 impl Default for SendPanel {
@@ -72,6 +76,7 @@ impl SendPanel {
             message: None,
             picker_filter: String::new(),
             status: TxStatus::default(),
+            published_rows: Vec::new(),
         };
         panel.add_frame();
         panel
@@ -87,6 +92,51 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.status = TxStatus::default();
+        self.published_rows.clear();
+    }
+
+    /// Row ids and names, for the trigger form's TX action picker.
+    #[must_use]
+    pub fn row_names(&self) -> Vec<(RowId, String)> {
+        self.rows
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect()
+    }
+
+    /// Publishes the current row definitions to the capture worker so that
+    /// trigger actions can start a row's job without a UI round trip.
+    ///
+    /// Call every frame, whether or not the panel is visible, and once more
+    /// right after the panels were drawn so an edit is registered within the
+    /// same pass. Rows are compared with the last published state; on any
+    /// difference (add, edit, delete, reorder) the edit generation is bumped
+    /// synchronously, which makes the worker refuse trigger starts until the
+    /// new definitions are published, and the publish is retried every frame
+    /// until the non-blocking `try_lock` succeeds. Nothing is built or
+    /// published while the rows are unchanged. This never arms transmission.
+    pub fn publish_jobs(&mut self, link: Option<&TxLink>) {
+        let Some(link) = link else { return };
+        if self.rows == self.published_rows {
+            return;
+        }
+        let generation = link.mark_rows_edited();
+        let rows: BTreeMap<RowId, RowDefinition> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id,
+                    RowDefinition {
+                        name: row.name.clone(),
+                        job: row.build_job(),
+                    },
+                )
+            })
+            .collect();
+        if link.publish_jobs_at(rows, generation) {
+            self.published_rows = self.rows.clone();
+        }
     }
 
     fn allocate_id(&mut self) -> RowId {
@@ -1000,5 +1050,27 @@ mod tests {
             panel.show(ui, None, &empty);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn an_edit_is_published_at_once_and_a_deleted_row_disappears() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let first = link.registered_job(id).expect("row registered");
+        let Ok(RowJob::Frame { frame, .. }) = first.job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0, 0]);
+        panel.rows[0].data_text = "AA BB".into();
+        panel.publish_jobs(Some(&link));
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xAA, 0xBB], "the new definition is used");
+        panel.rows.clear();
+        panel.publish_jobs(Some(&link));
+        assert!(link.registered_job(id).is_none());
     }
 }

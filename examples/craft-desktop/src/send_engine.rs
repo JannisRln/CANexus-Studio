@@ -94,6 +94,85 @@ pub enum RowJob {
     },
 }
 
+/// What the worker knows about one Send row: the data a trigger needs to
+/// start the row's job without a UI round trip.
+#[derive(Clone, Debug)]
+pub struct RowDefinition {
+    /// Row name shown in notifications.
+    pub name: String,
+    /// The job the row would start now, or why it cannot start.
+    pub job: Result<RowJob, String>,
+}
+
+/// Worker-side registry of Send row definitions, keyed by row id.
+///
+/// The UI replaces it wholesale (at most [`crate::send_model::MAX_ROWS`]
+/// entries, so it is bounded by construction); the capture worker only reads
+/// one entry at the moment a trigger fires. A row that was deleted is gone,
+/// so a trigger referencing it is refused.
+///
+/// Edits are versioned: the UI bumps the *edit generation* synchronously
+/// when a row changes ([`Self::mark_edited`]) and stores the generation it
+/// published ([`Self::replace`]). While `published < edit` the registry is
+/// [stale](Self::is_stale) and the worker refuses trigger starts instead of
+/// sending an old definition.
+#[derive(Debug, Default)]
+pub struct JobTable {
+    rows: std::sync::Mutex<BTreeMap<RowId, RowDefinition>>,
+    edit_generation: std::sync::atomic::AtomicU64,
+    published_generation: std::sync::atomic::AtomicU64,
+}
+
+impl JobTable {
+    /// Records that a row changed; returns the new edit generation.
+    pub fn mark_edited(&self) -> u64 {
+        self.edit_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Whether an edit has not been published yet.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < self
+                .edit_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Replaces the rows with the state of edit generation `generation`
+    /// without blocking. Returns `false` (nothing changed) if the worker is
+    /// reading right now; the caller retries on the next frame. The previous
+    /// map is dropped after the lock is released.
+    pub fn replace(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+        let old = match self.rows.try_lock() {
+            Ok(mut guard) => std::mem::replace(&mut *guard, rows),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::replace(&mut *poisoned.into_inner(), rows)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.published_generation
+            .fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
+        drop(old);
+        true
+    }
+
+    /// The definition of one row (worker side; clones a single entry).
+    #[must_use]
+    pub fn get(&self, row: RowId) -> Option<RowDefinition> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&row)
+            .cloned()
+    }
+}
+
+/// Shared handle to the [`JobTable`].
+pub type JobRegistry = std::sync::Arc<JobTable>;
+
 /// A request from the UI thread to the transmit engine.
 #[derive(Clone, Debug)]
 pub enum TxCommand {
@@ -304,6 +383,25 @@ impl TxEngine {
             dirty: true,
             now: Duration::ZERO,
         }
+    }
+
+    /// Whether transmission is currently armed (the check a manual Start and
+    /// a trigger-initiated start both rely on).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed && !self.disposed
+    }
+
+    /// Whether the row currently has a running job.
+    #[must_use]
+    pub fn is_running(&self, row: RowId) -> bool {
+        self.running.contains_key(&row)
+    }
+
+    /// Last start error of the row, if its start was refused.
+    #[must_use]
+    pub fn row_error(&self, row: RowId) -> Option<String> {
+        self.rows.get(&row).and_then(|status| status.error.clone())
     }
 
     /// Whether the status changed since the last [`Self::take_dirty`].

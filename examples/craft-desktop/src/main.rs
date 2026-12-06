@@ -18,6 +18,7 @@ mod signal_store;
 mod signals;
 mod trace_controls;
 mod trace_projection;
+mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
@@ -327,11 +328,13 @@ impl DockContent<Panel> for Panels<'_> {
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
             Panel::Trigger => {
+                let send_rows = self.send.row_names();
                 if let Some(sequence) = self.trigger.show(
                     ui,
                     self.trigger_link.as_ref(),
                     self.trigger_last.as_ref(),
                     self.signals.dbc_library(),
+                    &send_rows,
                 ) {
                     *self.trigger_jump = Some(sequence);
                 }
@@ -1771,7 +1774,8 @@ impl eframe::App for App {
             .as_ref()
             .ok()
             .map(ResourceManager::recorder_budget);
-        self.recording.toolbar(ui, capture_running, recorder_budget);
+        self.recording
+            .toolbar(ui, capture_running, recorder_budget.clone());
         self.project.toolbar(
             ui,
             self.signals.project_notes(),
@@ -1838,6 +1842,23 @@ impl eframe::App for App {
         if let Some(capture) = &self.capture {
             self.trigger_last = Some(capture.triggers());
         }
+        // Trigger actions reach the worker and the recorder even while the
+        // Send and Trigger tabs are hidden.
+        self.send.publish_jobs(tx.as_ref());
+        let tx_after = tx.clone();
+        self.trigger
+            .sync(trigger_link.as_ref(), self.trigger_last.as_ref());
+        if let Some(link) = &trigger_link {
+            for request in link.take_logging() {
+                let outcome = match request.kind {
+                    trigger_host::LoggingKind::Start => self
+                        .recording
+                        .trigger_start(capture_running, recorder_budget.clone()),
+                    trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
+                };
+                self.trigger.report_logging(request, outcome);
+            }
+        }
         let mut trigger_jump = None;
         let mut jump_to_live = None;
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
@@ -1869,6 +1890,9 @@ impl eframe::App for App {
                 },
             )
             .actions;
+        // Register Send row edits made in this pass before the worker can
+        // act on an old definition.
+        self.send.publish_jobs(tx_after.as_ref());
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
         }
