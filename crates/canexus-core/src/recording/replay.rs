@@ -82,6 +82,12 @@ pub enum ReplayError {
     ZeroBatch,
     /// Finite speed outside 0.1x..=100x.
     InvalidSpeed,
+    /// Range start is not strictly before its end.
+    InvalidRange,
+    /// Range lies (partly) outside the known source bounds.
+    RangeOutOfBounds,
+    /// Looping was requested without a range and without known bounds.
+    LoopNeedsBounds,
 }
 
 /// Result of one poll.
@@ -116,6 +122,9 @@ pub struct ReplayEngine<S> {
     pending: Option<RecordedFrame>,
     emitted: u64,
     skipped_invalid: u64,
+    range: Option<(u64, u64)>,
+    looping: bool,
+    loop_iterations: u64,
 }
 
 impl<S: FrameSource> ReplayEngine<S> {
@@ -140,6 +149,9 @@ impl<S: FrameSource> ReplayEngine<S> {
             pending: None,
             emitted: 0,
             skipped_invalid: 0,
+            range: None,
+            looping: false,
+            loop_iterations: 0,
         })
     }
 
@@ -188,7 +200,7 @@ impl<S: FrameSource> ReplayEngine<S> {
             ReplayState::Cancelled
         } else if self.failed {
             ReplayState::Failed
-        } else if self.exhausted && self.pending.is_none() {
+        } else if self.exhausted && self.pending.is_none() && !self.wraps() {
             ReplayState::Finished
         } else if self.playing {
             ReplayState::Playing
@@ -197,10 +209,73 @@ impl<S: FrameSource> ReplayEngine<S> {
         }
     }
 
+    /// Number of completed loop wraps (REQ-TX-016). Stalls longer than one
+    /// range length skip whole iterations; each skipped iteration counts.
+    #[must_use]
+    pub const fn loop_iterations(&self) -> u64 {
+        self.loop_iterations
+    }
+
+    /// Active playback range `(start_ns, end_ns)`, both inclusive.
+    #[must_use]
+    pub const fn range(&self) -> Option<(u64, u64)> {
+        self.range
+    }
+
+    /// Whether looping is enabled.
+    #[must_use]
+    pub const fn looping(&self) -> bool {
+        self.looping
+    }
+
+    /// Range that bounds playback: the explicit range, else the source
+    /// bounds while looping.
+    fn active_range(&self) -> Option<(u64, u64)> {
+        self.range.or_else(|| {
+            if self.looping {
+                self.source.bounds()
+            } else {
+                None
+            }
+        })
+    }
+
     /// Current playback speed.
     #[must_use]
     pub const fn speed(&self) -> Speed {
         self.speed
+    }
+
+    /// True when reaching the end of the data wraps instead of finishing.
+    fn wraps(&self) -> bool {
+        self.looping && self.active_range().is_some()
+    }
+
+    /// Wraps to the range start once the range end is reached. Returns true
+    /// if a wrap happened. The anchor is re-based so the overshoot past the
+    /// end carries into the next iteration (no drift, no catch-up burst).
+    fn try_wrap(&mut self, now: Duration) -> Result<bool, ReplayError> {
+        let Some((start, end)) = self.active_range() else {
+            return Ok(false);
+        };
+        if !self.looping || !self.exhausted || self.pending.is_some() {
+            return Ok(false);
+        }
+        let period = end - start;
+        let q = self.scaled(now).saturating_sub(start);
+        let (target, iterations) = if self.speed == Speed::Unbounded {
+            (start, 1)
+        } else if q >= period {
+            (start + q % period, q / period)
+        } else {
+            return Ok(false);
+        };
+        self.loop_iterations = self.loop_iterations.saturating_add(iterations);
+        // Seek the source to the range start (not the overshoot target) so
+        // frames inside the overshoot are still emitted exactly once.
+        self.reposition(now, start)?;
+        self.base_position = target;
+        Ok(true)
     }
 
     fn scaled(&self, now: Duration) -> u64 {
@@ -228,6 +303,16 @@ impl<S: FrameSource> ReplayEngine<S> {
     #[must_use]
     pub fn position(&self, now: Duration) -> u64 {
         let raw = self.raw_position(now);
+        if let Some((start, end)) = self.active_range() {
+            if self.looping && self.playing && end > start {
+                let q = raw.saturating_sub(start);
+                let period = end - start;
+                if q > period && matches!(self.speed, Speed::Milli(_)) {
+                    return start + q % period;
+                }
+            }
+            return raw.min(end);
+        }
         self.source.bounds().map_or(raw, |(_, last)| raw.min(last))
     }
 
@@ -285,18 +370,72 @@ impl<S: FrameSource> ReplayEngine<S> {
         Ok(())
     }
 
-    /// Moves to `timeline_ns`. Before the start clamps to the first frame;
-    /// after the end the position stays at the target and the engine
-    /// finishes without emitting. A frame exactly at `timeline_ns` is
+    /// Restricts playback to the inclusive timeline range `(start, end)`, or
+    /// clears it with `None`. The position moves to the nearest point inside
+    /// the new range (outside positions snap to `start`/`end`); play/pause
+    /// is preserved. Invalid ranges leave the engine unchanged.
+    pub fn set_range(
+        &mut self,
+        now: Duration,
+        range: Option<(u64, u64)>,
+    ) -> Result<(), ReplayError> {
+        if let Some((start, end)) = range {
+            if start >= end {
+                return Err(ReplayError::InvalidRange);
+            }
+            if let Some((first, last)) = self.source.bounds() {
+                if start < first || end > last {
+                    return Err(ReplayError::RangeOutOfBounds);
+                }
+            }
+        } else if self.looping && self.source.bounds().is_none() {
+            return Err(ReplayError::LoopNeedsBounds);
+        }
+        if self.cancelled || self.failed {
+            return Ok(());
+        }
+        self.ensure_positioned()?;
+        let current = self.position(now);
+        self.range = range;
+        let target = match range {
+            Some((start, end)) => current.clamp(start, end),
+            None => current,
+        };
+        self.reposition(now, target)
+    }
+
+    /// Enables or disables looping. At the end of the active range (the
+    /// explicit range, else the source bounds) playback wraps to its start;
+    /// without looping it finishes. Looping needs a range or known bounds.
+    pub fn set_loop(&mut self, now: Duration, enabled: bool) -> Result<(), ReplayError> {
+        if enabled && self.range.is_none() && self.source.bounds().is_none() {
+            return Err(ReplayError::LoopNeedsBounds);
+        }
+        self.sync(now);
+        self.looping = enabled;
+        Ok(())
+    }
+
+    /// Moves to `timeline_ns`. Before the start clamps to the first frame
+    /// (or the range start); with a range, targets after its end clamp to
+    /// the range end; otherwise after the end the position stays at the
+    /// target and the engine finishes without emitting. A frame exactly at `timeline_ns` is
     /// emitted next. Play/pause intent is preserved.
     pub fn seek(&mut self, now: Duration, timeline_ns: u64) -> Result<(), ReplayError> {
         if self.cancelled || self.failed {
             return Ok(());
         }
-        let target = match self.source.bounds() {
+        let mut target = match self.source.bounds() {
             Some((first, _)) => timeline_ns.max(first),
             None => timeline_ns,
         };
+        if let Some((start, end)) = self.range {
+            target = target.clamp(start, end);
+        }
+        self.reposition(now, target)
+    }
+
+    fn reposition(&mut self, now: Duration, target: u64) -> Result<(), ReplayError> {
         self.pending = None;
         self.exhausted = false;
         self.truncated = false;
@@ -315,7 +454,16 @@ impl<S: FrameSource> ReplayEngine<S> {
         while self.pending.is_none() && !self.exhausted && *reads < MAX_SOURCE_READS_PER_POLL {
             *reads += 1;
             match self.source.next_frame() {
-                Ok(Some(frame)) => self.pending = Some(frame),
+                Ok(Some(frame)) => {
+                    if self
+                        .active_range()
+                        .is_some_and(|(_, end)| frame.timeline_ns > end)
+                    {
+                        self.exhausted = true;
+                    } else {
+                        self.pending = Some(frame);
+                    }
+                }
                 Ok(None) => self.exhausted = true,
                 Err(error) if matches!(error.kind, ReadErrorKind::Truncated) => {
                     self.truncated = true;
@@ -346,10 +494,16 @@ impl<S: FrameSource> ReplayEngine<S> {
         let mut next_due_in = None;
         if self.playing && !self.cancelled && !self.failed {
             let unbounded = self.speed == Speed::Unbounded;
-            let position = self.scaled(now);
+            let mut position = self.scaled(now);
             let mut reads = 0;
+            let mut wrapped = false;
             while emitted < self.max_batch {
                 self.fill(&mut reads)?;
+                if self.pending.is_none() && !wrapped && self.try_wrap(now)? {
+                    wrapped = true;
+                    position = self.scaled(now);
+                    continue;
+                }
                 let Some(frame) = self.pending else { break };
                 if !unbounded && frame.timeline_ns > position {
                     break;
@@ -365,6 +519,11 @@ impl<S: FrameSource> ReplayEngine<S> {
                 next_due_in = Some(Duration::ZERO);
             } else if let Some(frame) = self.pending {
                 next_due_in = Some(self.due_in(frame.timeline_ns, position));
+            } else if self.wraps() && self.exhausted {
+                next_due_in = Some(match (self.active_range(), self.speed) {
+                    (Some((_, end)), Speed::Milli(_)) => self.due_in(end, position),
+                    _ => Duration::ZERO,
+                });
             } else if !self.exhausted {
                 // Read budget exhausted by invalid packets; poll again.
                 next_due_in = Some(Duration::ZERO);
