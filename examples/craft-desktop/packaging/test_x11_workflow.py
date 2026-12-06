@@ -638,10 +638,23 @@ def trace_header_position(panel, column):
 
 
 def click_trace_header(panel, column, times=1):
-    x, y = trace_header_position(panel, column)
     for _ in range(times):
+        before = poll(
+            lambda nodes: trace_sort_from_nodes(nodes, panel),
+            f"no active sort in {panel} Trace",
+        )
+        direction = "↓" if before == (column, "↑") else "↑"
+        x, y = trace_header_position(panel, column)
         subprocess.run(["xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1"],
                        check=True, timeout=5)
+        poll(
+            lambda nodes: (
+                True
+                if trace_sort_from_nodes(nodes, panel) == (column, direction)
+                else None
+            ),
+            f"{panel} Trace sort should be {column} {direction}",
+        )
 
 
 def trace_preferences_match(nodes, primary_filter, comparison_filter,
