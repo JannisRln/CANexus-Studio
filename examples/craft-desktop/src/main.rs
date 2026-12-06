@@ -261,6 +261,19 @@ impl Trace {
     }
 }
 
+/// Whether a viewport that was following live has actually moved above its
+/// vertical end. Short content and sub-point layout jitter do not count.
+fn left_vertical_end(
+    was_following: bool,
+    content_height: f32,
+    viewport_height: f32,
+    offset: f32,
+) -> bool {
+    const END_TOLERANCE: f32 = 1.0;
+    let max_offset = content_height - viewport_height;
+    was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
+}
+
 fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
     trace.columns = preset.columns.clone();
     trace.selected_preset = preset.name.clone();
@@ -926,7 +939,7 @@ impl Panels<'_> {
                 let height = 25.0 + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
             }
-            scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
                 for row in &rows[visible] {
                     let event = row.event;
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
@@ -1006,6 +1019,15 @@ impl Panels<'_> {
                     });
                 }
             });
+            if left_vertical_end(
+                follow,
+                scroll_output.content_size.y,
+                scroll_output.inner_rect.height(),
+                scroll_output.state.clamped_offset().y,
+            )
+            {
+                trace.controls.get_mut(mode).follow = false;
+            }
         });
     }
 }
@@ -3080,6 +3102,17 @@ mod tests {
         trace.set_sort(Column::Data);
         assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
         assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn vertical_scroll_pauses_only_when_following_content_leaves_the_end() {
+        assert!(left_vertical_end(true, 1_000.0, 400.0, 500.0));
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 600.0));
+        assert!(!left_vertical_end(false, 1_000.0, 400.0, 500.0));
+        // Content that fits the viewport has no scrollable end to leave.
+        assert!(!left_vertical_end(true, 300.0, 400.0, 0.0));
+        // Ignore sub-point layout jitter at the end.
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 599.5));
     }
 
     #[test]
