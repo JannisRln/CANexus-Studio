@@ -9,7 +9,7 @@ use std::{ffi::c_void, path::Path, ptr};
 use libloading::Library;
 
 use super::{
-    bench::{self, Config, Firmware, Outcome, Transport, TransportError},
+    bench::{self, Config, Firmware, MultiConfig, Outcome, Transport, TransportError},
     protocol::{boot_info_request, boot_info_response, WireError, BOOT_INFO_SIZE},
     Model, UsbDevice, VECTOR_VID,
 };
@@ -209,11 +209,36 @@ pub unsafe fn run_bench(
     input: &canexus_core::session::CaptureInput,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Outcome, ProbeError> {
-    bench::validate(selected, firmware, config).map_err(ProbeError::Bench)?;
+    // SAFETY: identical isolated-bench preconditions apply to one channel.
+    unsafe {
+        run_multi_bench(
+            library,
+            selected,
+            firmware,
+            config.multi(&[config.channel_config()]),
+            input,
+            cancel,
+        )
+    }
+}
+
+/// Run multiple explicitly mapped Classic CAN channels through libusb.
+///
+/// # Safety
+/// Same conditions as run_bench; every selected bus must be isolated.
+pub unsafe fn run_multi_bench(
+    library: &Path,
+    selected: &UsbDevice,
+    firmware: &Firmware<'_>,
+    config: MultiConfig<'_>,
+    input: &canexus_core::session::CaptureInput,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome, ProbeError> {
+    bench::validate_multi(selected, firmware, config).map_err(ProbeError::Bench)?;
     // SAFETY: caller attests the exact images and isolated hardware environment.
     unsafe {
         with_port(library, selected, |port| {
-            Ok(bench::run(port, selected, firmware, config, input, cancel))
+            Ok(bench::run_multi(port, selected, firmware, config, input, cancel))
         })
     }
 }

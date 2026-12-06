@@ -243,3 +243,20 @@ will only permit the exact deactivation OUT command (and only if the
 previous OUT transfer has been reaped). Its result is explicitly
 `UnconfirmedDeactivation`; stale replies are never used as confirmation.
 This is best-effort cleanup, not a claim that the hardware is inactive.
+
+## Multi-channel Classic capture
+
+`bench::run_multi`, `native_usb::run_multi_bench` and
+`usb::run_multi_bench` accept one to four explicit physical/logical mappings,
+each with its own Classic timing. Firmware is loaded once per device and
+all timings are checked against the measured clock before channel configuration.
+No duplicate mapping is allowed; configuration remains silent-mode only.
+One ordered RX stream supplies a shared source sequence and host clock
+domain. Per-channel counters distinguish delivered/rejected frames,
+unverified FD and reference RX/TX/statistics/error-counter event tags.
+Those tags are not interpreted as bus-off, exact loss counts or TX confirmation.
+On partial activation failure, stop or disconnect, every attempted
+channel is deactivated in reverse order and each failure is retained.
+A device with failed cleanup is not presumed inactive. The single-channel
+API remains as a compatibility wrapper. Multi-channel operation is still
+experimental and needs physical verification including piggyback capabilities.

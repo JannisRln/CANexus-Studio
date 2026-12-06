@@ -13,7 +13,7 @@ use nusb::{
 
 use super::{
     async_rx::{Completion, Queue, Stream, DRAIN_TIMEOUT, TRANSFER_BYTES},
-    bench::{self, AsyncError, Config, DrainReport, Firmware, Outcome, Transport, TransportError},
+    bench::{self, AsyncError, Config, DrainReport, Firmware, MultiConfig, Outcome, Transport, TransportError},
     UsbDevice, VECTOR_VID,
 };
 
@@ -211,7 +211,30 @@ pub unsafe fn run_bench(
     input: &CaptureInput,
     cancel: &AtomicBool,
 ) -> Result<RunReport, OpenError> {
-    bench::validate(selected, firmware, config).map_err(OpenError::Validation)?;
+    // SAFETY: identical isolated-bench preconditions apply to one channel.
+    unsafe {
+        run_multi_bench(
+            selected,
+            firmware,
+            config.multi(&[config.channel_config()]),
+            input,
+            cancel,
+        )
+    }
+}
+
+/// Run multiple explicitly mapped Classic CAN channels on one native device.
+///
+/// # Safety
+/// Same conditions as run_bench; every selected bus must be isolated.
+pub unsafe fn run_multi_bench(
+    selected: &UsbDevice,
+    firmware: &Firmware<'_>,
+    config: MultiConfig<'_>,
+    input: &CaptureInput,
+    cancel: &AtomicBool,
+) -> Result<RunReport, OpenError> {
+    bench::validate_multi(selected, firmware, config).map_err(OpenError::Validation)?;
     let info = nusb::list_devices()
         .wait()
         .map_err(setup_error)?
@@ -268,7 +291,7 @@ pub unsafe fn run_bench(
         events: Stream::new(RxQueue(events)),
         command_poisoned: false,
     };
-    let outcome = bench::run(&mut port, selected, firmware, config, input, cancel);
+    let outcome = bench::run_multi(&mut port, selected, firmware, config, input, cancel);
     // Drop endpoints before explicit release. If a request cannot be reaped
     // promptly, nusb owns its buffer until kernel cancellation completes.
     drop(port);
