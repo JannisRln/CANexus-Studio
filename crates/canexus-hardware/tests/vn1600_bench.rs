@@ -465,14 +465,25 @@ fn multi_channel_routes_in_wire_order_and_configures_firmware_once() {
     assert_eq!(mock.lifecycle, ["begin", "finish"]);
     assert_eq!(mock.ids().iter().filter(|id| **id == 0x10040).count(), 1);
     assert_eq!(mock.ids().iter().filter(|id| **id == 0x20001).count(), 1);
-    let timings = mock.commands.iter().filter(|c| get32(c, 4) == 0x30010)
-        .map(|c| (get32(c, 16), get32(c, 20))).collect::<Vec<_>>();
+    let timings = mock
+        .commands
+        .iter()
+        .filter(|c| get32(c, 4) == 0x30010)
+        .map(|c| (get32(c, 16), get32(c, 20)))
+        .collect::<Vec<_>>();
     assert_eq!(timings, [(2, 500_000), (1, 250_000)]);
-    let operations = mock.commands.iter().filter_map(|c| {
-        let id = get32(c, 4);
-        matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
-    }).collect::<Vec<_>>();
-    assert_eq!(operations, [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]);
+    let operations = mock
+        .commands
+        .iter()
+        .filter_map(|c| {
+            let id = get32(c, 4);
+            matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operations,
+        [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]
+    );
     assert_eq!(result.stats.submitted, 2);
     assert_eq!(result.stats.other_channels, 0);
     assert_eq!(result.stats.channels[2].submitted, 1);
@@ -514,8 +525,12 @@ fn multi_channel_activation_failure_cleans_attempted_channels_only() {
         ..first
     };
     let result = bench::run_multi(
-        &mut mock, &device(), &firmware, config().multi(&[first, second, third]),
-        &session.input(), &stop,
+        &mut mock,
+        &device(),
+        &firmware,
+        config().multi(&[first, second, third]),
+        &session.input(),
+        &stop,
     );
     assert_eq!(result.fault.unwrap().command, 0x30001);
     assert_eq!(result.activation_attempted, 0b110);
@@ -526,11 +541,18 @@ fn multi_channel_activation_failure_cleans_attempted_channels_only() {
     assert_eq!(result.deactivate_fault, result.deactivate_faults[1]);
     assert_eq!(mock.reads, 1);
     assert_eq!(mock.lifecycle, ["begin", "finish"]);
-    let operations = mock.commands.iter().filter_map(|c| {
-        let id = get32(c, 4);
-        matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
-    }).collect::<Vec<_>>();
-    assert_eq!(operations, [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]);
+    let operations = mock
+        .commands
+        .iter()
+        .filter_map(|c| {
+            let id = get32(c, 4);
+            matches!(id, 0x30001 | 0x30002).then(|| (id, get32(c, 16)))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operations,
+        [(0x30001, 2), (0x30001, 1), (0x30002, 1), (0x30002, 2)]
+    );
 }
 
 #[test]
@@ -545,12 +567,27 @@ fn duplicate_mappings_and_invalid_clock_timing_cannot_activate() {
         fpga: &[2],
     };
     let first = config().channel_config();
-    let logical_duplicate = bench::ChannelConfig { physical_channel: 1, ..first };
-    let physical_duplicate = bench::ChannelConfig { channel: ChannelId::new(8), ..first };
-    for channels in [&[][..], &[first, logical_duplicate], &[first, physical_duplicate]] {
+    let logical_duplicate = bench::ChannelConfig {
+        physical_channel: 1,
+        ..first
+    };
+    let physical_duplicate = bench::ChannelConfig {
+        channel: ChannelId::new(8),
+        ..first
+    };
+    for channels in [
+        &[][..],
+        &[first, logical_duplicate],
+        &[first, physical_duplicate],
+    ] {
         let mut mock = Mock::new(&stop);
         let result = bench::run_multi(
-            &mut mock, &device(), &firmware, config().multi(channels), &input, &stop,
+            &mut mock,
+            &device(),
+            &firmware,
+            config().multi(channels),
+            &input,
+            &stop,
         );
         assert_eq!(result.fault.unwrap().fault, Fault::InvalidConfig);
         assert!(mock.commands.is_empty());
@@ -558,11 +595,19 @@ fn duplicate_mappings_and_invalid_clock_timing_cannot_activate() {
     let wrong = bench::ChannelConfig {
         physical_channel: 1,
         channel: ChannelId::new(8),
-        timing: ClassicTiming { brp: 3, ..first.timing },
+        timing: ClassicTiming {
+            brp: 3,
+            ..first.timing
+        },
     };
     let mut mock = Mock::new(&stop);
     let result = bench::run_multi(
-        &mut mock, &device(), &firmware, config().multi(&[first, wrong]), &input, &stop,
+        &mut mock,
+        &device(),
+        &firmware,
+        config().multi(&[first, wrong]),
+        &input,
+        &stop,
     );
     assert_eq!(result.fault.unwrap().fault, Fault::InvalidConfig);
     assert_eq!(mock.ids().last(), Some(&0x30013));
