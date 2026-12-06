@@ -55,7 +55,7 @@ Previous checkpoints below retain their exact CI runs and artifact reviews. Olde
 - Held: #136 (authorized SDO client) — Medium finding: no SDO abort proposal on client protocol errors (DEV-038).
 - Open decision: TX authorization defaults; the Send panel uses the strictest (disarmed per session).
 - Other sessions' PRs: #137 duplicates the merged DEV-037 UDS client and needs reconciliation (its split response-start/overall deadlines may be adopted); #138 and #139 conflict with `main` and need refresh by their owners; #127 and #135 are drafts.
-- Follow-ups: ASC interoperability with third-party tools unverified; no `Imported` timestamp origin for converted logs; trigger text syntax decided as typed-only for v1 (DEV-DEC-017).
+- Follow-ups: ASC interoperability with third-party tools unverified; trigger text syntax decided as typed-only for v1 (DEV-DEC-017).
 - Blocked on owner decision: DEV-029 portable loader needs the final project file name and schema (`18-project-configuration-path-resolution.md`).
 
 ## Capture burst reserve
