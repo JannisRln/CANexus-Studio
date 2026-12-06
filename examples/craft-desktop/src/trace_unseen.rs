@@ -15,6 +15,7 @@ use crate::capture::Snapshot;
 /// Capture counters recorded when a view stopped following live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reference {
+    epoch: u64,
     accepted: u64,
     lost: u64,
     newest: Option<u64>,
@@ -23,6 +24,7 @@ struct Reference {
 impl Reference {
     fn of(live: &Snapshot) -> Self {
         Self {
+            epoch: live.epoch,
             accepted: live.accepted,
             lost: lost_total(live),
             newest: live.newest,
@@ -79,8 +81,8 @@ impl UnseenTracker {
     /// Updates the tracker from the live (never frozen) snapshot.
     ///
     /// A paused view keeps its first reference; following again clears it. A
-    /// counter that moved backwards means a new capture session began, so the
-    /// reference restarts there.
+    /// different snapshot epoch, or a counter that moved backwards, means a new
+    /// capture session began, so the reference restarts there.
     pub fn observe(&mut self, paused: bool, live: &Snapshot) {
         if !paused {
             self.reference = None;
@@ -88,7 +90,9 @@ impl UnseenTracker {
         }
         match self.reference {
             Some(reference)
-                if live.accepted >= reference.accepted && lost_total(live) >= reference.lost => {}
+                if live.epoch == reference.epoch
+                    && live.accepted >= reference.accepted
+                    && lost_total(live) >= reference.lost => {}
             _ => self.reference = Some(Reference::of(live)),
         }
     }
@@ -96,8 +100,11 @@ impl UnseenTracker {
     /// Returns the report for a paused view, or `None` when it follows live.
     pub fn report(&self, live: &Snapshot, filters_active: bool) -> Option<UnseenReport> {
         let reference = self.reference?;
+        // Paused on empty history: every frame since then is unseen, so any
+        // eviction (the oldest retained sequence moved past 0) loses some.
         let evicted = match (reference.newest, live.oldest) {
             (Some(newest), Some(oldest)) => oldest > newest.saturating_add(1),
+            (None, Some(oldest)) => oldest > 0,
             _ => false,
         };
         Some(UnseenReport {
@@ -195,6 +202,26 @@ mod tests {
         tracker.observe(true, &live(100, 99, 0));
         tracker.observe(true, &live(5, 4, 0));
         assert_eq!(tracker.report(&live(8, 7, 0), false).unwrap().arrived, 3);
+    }
+
+    #[test]
+    fn new_session_that_overtakes_the_old_counters_restarts_the_reference() {
+        let mut tracker = UnseenTracker::default();
+        tracker.observe(true, &live(10, 9, 0));
+        let mut next = live(500, 499, 0);
+        next.epoch = 2;
+        tracker.observe(true, &next);
+        let mut later = live(503, 502, 0);
+        later.epoch = 2;
+        assert_eq!(tracker.report(&later, false).unwrap().arrived, 3);
+    }
+
+    #[test]
+    fn eviction_after_pausing_on_empty_history_is_flagged() {
+        let mut tracker = UnseenTracker::default();
+        tracker.observe(true, &Snapshot::default());
+        assert!(!tracker.report(&live(5, 4, 0), false).unwrap().evicted);
+        assert!(tracker.report(&live(50, 49, 20), false).unwrap().evicted);
     }
 
     #[test]

@@ -205,6 +205,9 @@ pub struct Snapshot {
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
+    /// Capture-worker generation that published this snapshot; 0 when the
+    /// snapshot is not from a live worker. Lets views detect a new session.
+    pub epoch: u64,
     /// Set while a new capture waits for the previous archive's memory release.
     pub waiting_for_release: bool,
 }
@@ -384,6 +387,9 @@ impl TxLink {
 
 /// Source of capture-session identifiers (never reused within a process).
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Source of snapshot epochs, one per capture worker run (never reused).
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Why a trigger command could not be queued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -769,6 +775,7 @@ fn run(
         .target_bytes()
         .checked_sub(headroom)
         .ok_or("Managed RAM profile cannot cover capture headroom")?;
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let session = CaptureSession::start(config, budget.clone(), &[SOURCE])
         .map_err(|error| format!("Cannot start capture: {error:?}"))?;
     let receiver = session
@@ -893,7 +900,7 @@ fn run(
                     NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
                 )
                 .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
-            publish(output, &history, &session, &receiver, &budget, pages)?;
+            publish(output, &history, &session, &receiver, &budget, pages, epoch)?;
         }
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
@@ -931,7 +938,7 @@ fn run(
         }
         Ok::<(), String>(())
     })?;
-    publish(output, &history, &session, &receiver, &budget, pages)?;
+    publish(output, &history, &session, &receiver, &budget, pages, epoch)?;
     output.lock().expect("trace snapshot").archive = Some(Arc::new(StoppedHistory {
         history: Some(history),
     }));
@@ -1032,6 +1039,7 @@ fn publish(
     receiver: &Subscription,
     budget: &BatchBudget,
     pages: &Mutex<PageRequests>,
+    epoch: u64,
 ) -> Result<(), String> {
     let status = session.status();
     let receiver_status = receiver.status().expect("attached receiver");
@@ -1057,6 +1065,7 @@ fn publish(
             shared_batch_peak_bytes: budget.peak_bytes(),
         }),
         error: None,
+        epoch,
         waiting_for_release: false,
     };
     Ok(())
