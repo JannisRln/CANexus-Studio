@@ -1,16 +1,34 @@
 mod capture;
+mod dbc_library;
+mod demo_traffic;
+mod diagnostics;
+mod diagnostics_panel;
 mod native_renderer;
+mod offline_source;
+mod plot;
+mod recording_controller;
+#[cfg(test)]
+mod recording_fixtures;
+mod recording_ui;
+mod send_engine;
+mod send_model;
+mod send_panel;
+mod signal_store;
+mod signals;
 mod trace_controls;
 mod trace_projection;
+mod trigger_host;
+mod trigger_model;
+mod trigger_panel;
 mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    event::Observed,
+    event::{EventDirection, Observed},
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
-use capture::{Capture, CapturePressure, PageRequests, Snapshot, ROW_LIMIT};
+use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -31,6 +49,11 @@ enum Panel {
     Trace,
     ComparisonTrace,
     Inspector,
+    Diagnostics,
+    Signals,
+    Plot,
+    Send,
+    Trigger,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -38,6 +61,11 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Trace => "Trace",
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
+        Panel::Diagnostics => "Diagnostics",
+        Panel::Signals => "Signals",
+        Panel::Plot => "Plot",
+        Panel::Send => "Send",
+        Panel::Trigger => "Trigger",
     }
 }
 
@@ -222,6 +250,14 @@ struct Panels<'a> {
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
+    diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    signals: &'a mut signals::SignalWorkspace,
+    send: &'a mut send_panel::SendPanel,
+    tx: Option<TxLink>,
+    trigger: &'a mut trigger_panel::TriggerPanel,
+    trigger_link: Option<TriggerLink>,
+    trigger_last: Option<TriggerLink>,
+    trigger_jump: &'a mut Option<u64>,
 }
 
 struct PresetUi<'a> {
@@ -258,10 +294,9 @@ impl DockContent<Panel> for Panels<'_> {
                             .id_salt(*panel)
                             .accessibility_label("Comparison Trace"),
                         |ui| {
-                            Self::page_controls(ui, self.comparison_snapshot, trace, 1, frozen);
                             Self::trace(
                                 ui,
-                                self.comparison_snapshot,
+                                (self.comparison_snapshot, 1, frozen),
                                 trace,
                                 panel,
                                 inspector_source,
@@ -272,10 +307,9 @@ impl DockContent<Panel> for Panels<'_> {
                     );
                 } else {
                     ui.push_id(*panel, |ui| {
-                        Self::page_controls(ui, self.snapshot, trace, 0, frozen);
                         Self::trace(
                             ui,
-                            self.snapshot,
+                            (self.snapshot, 0, frozen),
                             trace,
                             panel,
                             inspector_source,
@@ -283,6 +317,22 @@ impl DockContent<Panel> for Panels<'_> {
                             self.jump_to_live,
                         )
                     });
+                }
+            }
+            Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Signals => self.signals.show_explorer(ui),
+            Panel::Plot => self.signals.show_plot(ui),
+            Panel::Send => self
+                .send
+                .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
+            Panel::Trigger => {
+                if let Some(sequence) = self.trigger.show(
+                    ui,
+                    self.trigger_link.as_ref(),
+                    self.trigger_last.as_ref(),
+                    self.signals.dbc_library(),
+                ) {
+                    *self.trigger_jump = Some(sequence);
                 }
             }
             Panel::Inspector => {
@@ -314,12 +364,19 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Trace => "Trace",
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
+            Panel::Diagnostics => "Diagnostics",
+            Panel::Signals => "Signals",
+            Panel::Plot => "Plot",
+            Panel::Send => "Send",
+            Panel::Trigger => "Trigger",
         }
         .into()
     }
 }
 
 impl Panels<'_> {
+    /// Adds the paging controls to the caller's (wrapping) row so paging and
+    /// mode switching share one line in small windows.
     fn page_controls(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -330,54 +387,54 @@ impl Panels<'_> {
         let pending = snapshot.anchors[index] != trace.page_anchor;
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
-        ui.horizontal_wrapped(|ui| {
-            let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
-            if ui
-                .add_enabled(
-                    !frozen && !pending && older.is_some(),
-                    egui::Button::new("Older page"),
-                )
-                .clicked()
-            {
-                trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
-                trace.controls.get_mut(trace.mode).follow = false;
-            }
-            let newer = last
-                .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
-                .and_then(|last| last.checked_add(1));
-            if ui
-                .add_enabled(
-                    !frozen && !pending && newer.is_some(),
-                    egui::Button::new("Newer page"),
-                )
-                .clicked()
-            {
-                trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
-                trace.controls.get_mut(trace.mode).follow = false;
-            }
-            if pending {
-                ui.label("Loading Trace page");
-            } else if let (Some(first), Some(last)) = (first, last) {
-                ui.label(format!(
-                    "Page {first}–{last} · {} retained",
-                    snapshot.retained
-                ));
-            } else if snapshot.retained != 0 {
-                ui.label("Requested range unavailable; Jump to Live");
-            }
-        });
+        let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
+        if ui
+            .add_enabled(
+                !frozen && !pending && older.is_some(),
+                egui::Button::new("Older page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        let newer = last
+            .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
+            .and_then(|last| last.checked_add(1));
+        if ui
+            .add_enabled(
+                !frozen && !pending && newer.is_some(),
+                egui::Button::new("Newer page"),
+            )
+            .clicked()
+        {
+            trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        if pending {
+            ui.label("Loading Trace page");
+        } else if let (Some(first), Some(last)) = (first, last) {
+            ui.label(format!(
+                "Page {first}–{last} · {} retained",
+                snapshot.retained
+            ));
+        } else if snapshot.retained != 0 {
+            ui.label("Requested range unavailable; Jump to Live");
+        }
     }
 
     fn trace(
         ui: &mut egui::Ui,
-        snapshot: &Snapshot,
+        (snapshot, page_index, frozen): (&Snapshot, usize, bool),
         trace: &mut Trace,
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
         jump_to_live: &mut Option<Panel>,
     ) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
             let fixed = ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
@@ -452,8 +509,6 @@ impl Panels<'_> {
                     trace_filter_field(ui, label, value, hint);
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
             trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
             if mode == TraceMode::Fixed {
                 trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
@@ -594,7 +649,7 @@ impl Panels<'_> {
                 .header_response
                 .accessible_name("Comparison Columns");
         }
-        ui.add_space(8.0);
+        ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let controls = trace.controls.get_mut(mode);
@@ -891,7 +946,13 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
     match column {
         Column::Sequence => row.first_sequence.to_string(),
         Column::Time => event.timestamp.ticks.to_string(),
-        Column::Channel => format!("CAN {}", u64::from(event.channel.get()) + 1),
+        Column::Channel => {
+            let channel = u64::from(event.channel.get()) + 1;
+            match event.direction {
+                EventDirection::Rx => format!("CAN {channel}"),
+                EventDirection::Tx => format!("CAN {channel} Tx"),
+            }
+        }
         Column::Id => format!("{:X}", event.value.id().raw()),
         Column::Format => format_name(event.value.flags().format).to_owned(),
         Column::Data => payload(event.value.data()),
@@ -970,6 +1031,16 @@ fn payload(bytes: &[u8]) -> String {
     payload
 }
 
+/// REQ-TX-010: what the timestamp of a transmitted frame means.
+fn tx_timestamp_note(event: &Observed<CanFrame>) -> Option<String> {
+    (event.direction == EventDirection::Tx).then(|| {
+        format!(
+            "Tx timestamp: {:?} clock of the adapter's transmit observation, not a bus measurement",
+            event.timestamp.origin
+        )
+    })
+}
+
 fn inspector(
     ui: &mut egui::Ui,
     trace_name: &str,
@@ -997,6 +1068,9 @@ fn inspector(
         event.direction,
         format_name(event.value.flags().format)
     ));
+    if let Some(note) = tx_timestamp_note(event) {
+        ui.label(note);
+    }
     ui.label(if event.value.id().is_extended() {
         "Extended identifier"
     } else {
@@ -1029,6 +1103,14 @@ struct App {
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    diagnostics: diagnostics_panel::DiagnosticsPanel,
+    signals: signals::SignalWorkspace,
+    send: send_panel::SendPanel,
+    trigger: trigger_panel::TriggerPanel,
+    /// Link of the most recent capture; readable after it ended so the final
+    /// trigger status still reaches the panel.
+    trigger_last: Option<TriggerLink>,
+    recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
@@ -1221,6 +1303,12 @@ impl App {
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
+            diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            signals: signals::SignalWorkspace::new(),
+            send: send_panel::SendPanel::new(),
+            trigger: trigger_panel::TriggerPanel::new(),
+            trigger_last: None,
+            recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
@@ -1239,6 +1327,8 @@ impl App {
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
         };
+        app.recording
+            .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
         apply_saved_trace_preferences(
             &mut app.trace,
             &mut app.comparison_trace,
@@ -1273,6 +1363,11 @@ impl App {
                 "Show Comparison Trace",
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
+            (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Signals, "Hide Signals", "Show Signals"),
+            (Panel::Plot, "Hide Plot", "Show Plot"),
+            (Panel::Send, "Hide Send", "Show Send"),
+            (Panel::Trigger, "Hide Trigger", "Show Trigger"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1308,11 +1403,16 @@ impl App {
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.reset_session_view();
+        self.signals.reset_session();
+        // A new session never inherits armed transmission (REQ-TX-008).
+        self.send.reset_session();
         self.error = None;
         match Capture::start(
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
+            self.recording.tap(),
+            self.signals.feed(signal_store::FeedOrigin::Live),
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1528,10 +1628,36 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector => return,
+            Panel::Inspector
+            | Panel::Diagnostics
+            | Panel::Signals
+            | Panel::Plot
+            | Panel::Send
+            | Panel::Trigger => return,
         };
         trace.jump_to_live();
         self.frozen = None;
+    }
+
+    /// Shows the primary Trace page starting at a bookmarked sequence.
+    fn show_sequence(&mut self, sequence: u64) {
+        self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
+        self.trace.controls.get_mut(self.trace.mode).follow = false;
+        self.frozen = None;
+    }
+
+    fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
+        match change {
+            recording_ui::ViewChange::SourceSwitched => {
+                self.reset_session_view();
+                self.signals.reset_session();
+            }
+            // A seek clears the replay window: old page anchors would be empty.
+            recording_ui::ViewChange::Seeked => {
+                self.trace.page_anchor = SequenceAnchor::Latest;
+                self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+            }
+        }
     }
 
     fn reset_session_view(&mut self) {
@@ -1552,8 +1678,24 @@ impl eframe::App for App {
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
-        let mut snapshot = self.output.lock().expect("trace snapshot").clone();
-        if self.capture.is_none() {
+        let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
+        if let Some(change) = self.recording.tick(self.capture.is_some()) {
+            self.apply_view_change(change);
+        }
+        // Decode either the live capture or the open replay, never both.
+        self.signals.poll();
+        self.signals
+            .set_active_origin(if self.recording.is_offline_open() {
+                signal_store::FeedOrigin::Replay
+            } else {
+                signal_store::FeedOrigin::Live
+            });
+        // An open offline recording replaces the live snapshot as the Trace source.
+        let offline = self.recording.offline_snapshot();
+        let mut snapshot = offline
+            .clone()
+            .unwrap_or_else(|| self.output.lock().expect("trace snapshot").clone());
+        if self.capture.is_none() && offline.is_none() {
             let anchors = *self.page_requests.lock().expect("Trace page requests");
             match snapshot.refresh_archive_pages(anchors) {
                 Ok(true) => *self.output.lock().expect("trace snapshot") = snapshot.clone(),
@@ -1618,6 +1760,15 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
+        let recorder_budget = self
+            .resource_manager
+            .as_ref()
+            .ok()
+            .map(ResourceManager::recorder_budget);
+        self.recording.toolbar(ui, capture_running, recorder_budget);
+        if let Some(change) = self.recording.replay_bar(ui) {
+            self.apply_view_change(change);
+        }
         ui.horizontal_wrapped(|ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
@@ -1625,6 +1776,9 @@ impl eframe::App for App {
                 None => "Stopped",
             };
             ui.strong(state);
+            if snapshot.waiting_for_release {
+                ui.label("Waiting for previous capture memory release");
+            }
             ui.label(format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
@@ -1649,12 +1803,31 @@ impl eframe::App for App {
             if self.frozen.is_some() {
                 ui.label("View frozen");
             }
+            self.recording.status(ui);
         });
         if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
             ui.label(error);
         }
         ui.separator();
         let style = DockStyle::from_ui(ui);
+        // Only a running, not yet stopping capture can transmit.
+        let tx = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::tx);
+        if tx.is_none() {
+            self.send.reset_session();
+        }
+        let trigger_link = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::triggers);
+        if let Some(capture) = &self.capture {
+            self.trigger_last = Some(capture.triggers());
+        }
+        let mut trigger_jump = None;
         let mut jump_to_live = None;
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
         let comparison_snapshot = shown.comparison_view();
@@ -1674,11 +1847,23 @@ impl eframe::App for App {
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
+                    diagnostics: &mut self.diagnostics,
+                    signals: &mut self.signals,
+                    send: &mut self.send,
+                    tx,
+                    trigger: &mut self.trigger,
+                    trigger_link,
+                    trigger_last: self.trigger_last.clone(),
+                    trigger_jump: &mut trigger_jump,
                 },
             )
             .actions;
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
+        }
+        if let Some(sequence) = trigger_jump {
+            self.show_sequence(sequence);
+            ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
@@ -1686,13 +1871,17 @@ impl eframe::App for App {
         }
         let anchors = [self.trace.page_anchor, self.comparison_trace.page_anchor];
         {
-            let mut requests = self.page_requests.lock().expect("Trace page requests");
+            let slot = self
+                .recording
+                .offline_pages()
+                .unwrap_or(&self.page_requests);
+            let mut requests = slot.lock().expect("Trace page requests");
             if *requests != anchors {
                 *requests = anchors;
                 ui.ctx().request_repaint();
             }
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.recording.is_active() || self.signals.is_loading() {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         if preview_frame && self.capture.is_none() {
@@ -1756,11 +1945,24 @@ fn default_layout() -> Layout<Panel> {
             size: SplitSize::Ratio(0.73),
             first: Box::new(Node::Split {
                 axis: SplitAxis::Vertical,
-                size: SplitSize::Ratio(0.5),
+                size: SplitSize::Ratio(0.64),
                 first: Box::new(tabs(Panel::Trace)),
-                second: Box::new(tabs(Panel::ComparisonTrace)),
+                // Signals and Plot share the Comparison Trace tab group so
+                // the Trace panels keep their size.
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::ComparisonTrace, Panel::Signals, Panel::Plot],
+                    active: 0,
+                }),
             }),
-            second: Box::new(tabs(Panel::Inspector)),
+            second: Box::new(Node::Tabs {
+                panels: vec![
+                    Panel::Inspector,
+                    Panel::Diagnostics,
+                    Panel::Send,
+                    Panel::Trigger,
+                ],
+                active: 0,
+            }),
         }),
         floating: Vec::new(),
     }
@@ -1830,6 +2032,31 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn signal_panels_render_with_the_demo_dbc_and_a_selection() {
+        use crate::signal_store::FeedOrigin;
+        let mut workspace = signals::SignalWorkspace::new();
+        assert!(workspace.feed(FeedOrigin::Live).is_some());
+        let context = egui::Context::default();
+        // Empty state: no DBC, no selection.
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            workspace.show_explorer(ui);
+            workspace.show_plot(ui);
+        });
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("FdTemp");
+        workspace.inject_virtual_frames(6);
+        for _ in 0..3 {
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(800.0, 500.0));
+                workspace.show_explorer(ui);
+                workspace.show_plot(ui);
+            });
+        }
+        assert_eq!(workspace.selected_count(), 2);
     }
 
     #[test]
@@ -2027,6 +2254,62 @@ mod tests {
             rows,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn trace_marks_transmitted_frames_and_inspector_explains_their_timestamp() {
+        let snapshot = captured_fixture();
+        let rx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Rx)
+            .unwrap();
+        let tx = snapshot
+            .rows
+            .iter()
+            .find(|row| row.direction == EventDirection::Tx)
+            .unwrap();
+        let cell = |event| {
+            trace_cell(
+                &TraceRow {
+                    event,
+                    first_sequence: event.id.sequence,
+                    count: 1,
+                    cycle_ticks: None,
+                },
+                Column::Channel,
+            )
+        };
+        assert_eq!(cell(rx), "CAN 1");
+        assert_eq!(cell(tx), "CAN 1 Tx");
+        let context = egui::Context::default();
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            assert!(!inspector(ui, "Trace", true, Some(tx)));
+        });
+        assert!(tx_timestamp_note(tx)
+            .unwrap()
+            .contains("Synthetic clock of the adapter's transmit observation"));
+        assert_eq!(tx_timestamp_note(rx), None);
+    }
+
+    #[test]
+    fn app_starts_disarmed_with_send_in_the_right_hand_group() {
+        let app = App::new(true, None);
+        assert!(!app.send.is_armed());
+        assert!(app.layout.contains(&Panel::Send));
+    }
+
+    #[test]
+    fn trigger_panel_is_in_the_default_layout_and_bookmarks_page_the_primary_trace() {
+        let mut app = App::new(false, None);
+        assert!(app.layout.contains(&Panel::Trigger));
+        assert_eq!(app.trigger.definition_count(), 0, "no persisted triggers");
+        app.frozen = Some(Snapshot::default());
+        app.show_sequence(42);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::AtOrAfter(42));
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen.is_none());
+        assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
     }
 
     #[test]
@@ -2336,6 +2619,19 @@ mod tests {
         );
         assert_eq!(primary.selected, Some(snapshot.rows[0]));
         assert_eq!(comparison.selected, Some(snapshot.rows[1]));
+    }
+
+    #[test]
+    fn replay_seek_resets_page_anchors_but_keeps_selection() {
+        let snapshot = captured_fixture();
+        let mut app = App::new(false, None);
+        app.trace.page_anchor = SequenceAnchor::Before(7);
+        app.comparison_trace.page_anchor = SequenceAnchor::AtOrAfter(3);
+        app.trace.selected = Some(snapshot.rows[0]);
+        app.apply_view_change(recording_ui::ViewChange::Seeked);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected, Some(snapshot.rows[0]));
     }
 
     #[test]

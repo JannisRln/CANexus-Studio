@@ -88,11 +88,13 @@ fn virtual_signals_distinguishes_decode_errors_and_enforces_input_limit() {
     .unwrap();
     let decode_output = cli(&["virtual-signals", decode_path.to_str().unwrap(), "0"]);
     let _ = std::fs::remove_file(decode_path);
-    assert!(!decode_output.status.success());
-    assert!(decode_output.stdout.is_empty());
-    assert!(String::from_utf8(decode_output.stderr)
-        .unwrap()
-        .contains("signal decode failed"));
+    // A signal that cannot be decoded is reported as unavailable per signal.
+    assert!(decode_output.status.success());
+    let stdout = String::from_utf8(decode_output.stdout).unwrap();
+    assert!(
+        stdout.contains("\tTooLong\tunavailable:TruncatedPayload"),
+        "{stdout}"
+    );
 
     let large_path = std::env::temp_dir().join(format!("canexus-large-{}.dbc", std::process::id()));
     std::fs::write(&large_path, vec![b' '; 1_048_577]).unwrap();
@@ -264,4 +266,23 @@ fn invalid_filter_options_fail_before_capture() {
         assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(stderr.contains("Usage:"));
     }
+}
+
+#[test]
+fn virtual_signals_fails_on_error_diagnostics_but_still_prints_valid_signals() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join("virtual_signals_error.dbc");
+    std::fs::write(
+        &path,
+        "BO_ 291 Engine: 8 ECU\n SG_ Speed : 0|16@1+ (0.1,-40) [0|1000] \"km/h\" ECU\n SG_ Beyond : 56|16@1+ (1,0) [0|1] \"\" ECU\n",
+    )
+    .unwrap();
+    let output = cli(&["virtual-signals", path.to_str().unwrap(), "0"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("SignalOutOfMessage"), "{stderr}");
+    assert!(stderr.contains("error diagnostic"), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\tSpeed\t"), "{stdout}");
+    assert!(!stdout.contains("Beyond"), "{stdout}");
 }
