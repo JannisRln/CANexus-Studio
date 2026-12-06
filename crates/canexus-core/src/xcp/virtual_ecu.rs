@@ -4,6 +4,7 @@
 //! Writable fixture regions are opt-in, owned copies. No physical transport,
 //! DAQ, seed/key, programming or block-mode commands are implemented.
 
+use super::scalar::{MapError, MappedScalar, RawValue};
 use super::{
     AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State,
     WriteAccess, MAX_IDENTITY_BYTES, MAX_WRITE_BYTES,
@@ -486,6 +487,16 @@ pub enum LinkError {
     Disconnected,
 }
 
+/// Typed virtual scalar exchange failure; ECU negative responses retain
+/// their exact command and error code, distinct from uncertain delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarLinkError {
+    Mapping(MapError),
+    Link(LinkError),
+    Rejected { command: super::CommandKind, code: u8 },
+    UnexpectedResponse,
+}
+
 /// An exclusive in-process endpoint owning one client and one virtual ECU.
 ///
 /// No wall clock, background thread, queue, hardware or retry is used. Each
@@ -591,6 +602,52 @@ impl<'a> VirtualLink<'a> {
             .short_upload(address, extension, elements)
             .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
+    }
+
+    /// Reads one explicitly mapped scalar and decodes its exact target bytes.
+    pub fn read_scalar(
+        &mut self,
+        mapped: MappedScalar,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<RawValue, ScalarLinkError> {
+        let command = mapped.read(&mut self.client).map_err(ScalarLinkError::Mapping)?;
+        match self.exchange(command, delivery, timeout).map_err(ScalarLinkError::Link)? {
+            Response::Read(data) => mapped.codec().decode(data).map_err(|error| ScalarLinkError::Mapping(MapError::Codec(error))),
+            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
+    }
+
+    /// Validates and stages one typed write, then exchanges SET_MTA.
+    pub fn prepare_scalar_write(
+        &mut self,
+        mapped: MappedScalar,
+        value: RawValue,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<(), ScalarLinkError> {
+        let command = mapped.prepare_write(&mut self.client, value, access).map_err(ScalarLinkError::Mapping)?;
+        match self.exchange(command, delivery, timeout).map_err(ScalarLinkError::Link)? {
+            Response::WritePrepared => Ok(()),
+            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
+    }
+
+    /// Completes the single prepared scalar transaction; no automatic retry.
+    pub fn commit_scalar_write(
+        &mut self,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<(), ScalarLinkError> {
+        match self.download_prepared(access, delivery, timeout).map_err(ScalarLinkError::Link)? {
+            Response::Written => Ok(()),
+            Response::Rejected { command, code } => Err(ScalarLinkError::Rejected { command, code }),
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
     }
 
     /// Stages a write with a SET_MTA exchange; no fixture bytes change yet.
