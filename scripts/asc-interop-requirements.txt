@@ -1,0 +1,12 @@
+# Pinned, hash-checked dependencies of scripts/asc_interop.py.
+# Install: pip install --require-hashes --no-deps -r scripts/asc-interop-requirements.txt
+# wrapt lists the CPython 3.12 and 3.13 manylinux x86_64 wheels.
+python-can==4.6.1 \
+    --hash=sha256:17f95255868a95108dcfcb90565a684dad32d5a3ebb35afd14f739e18c84ff6c
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+wrapt==1.17.3 \
+    --hash=sha256:042ec3bb8f319c147b1301f2393bc19dba6e176b7da446853406d041c36c7828 \
+    --hash=sha256:6fd1ad24dc235e4ab88cda009e19bf347aabb975e44fd5c2fb22a3f6e4141277
