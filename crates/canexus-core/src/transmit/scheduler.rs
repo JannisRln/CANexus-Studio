@@ -489,6 +489,13 @@ impl TxScheduler {
         for id in &expired {
             if let Some(p) = self.pending.remove(id) {
                 self.stats.expired += 1;
+                // An adapter that still holds an expired request must not send
+                // it later: publish the id like any other withdrawn request.
+                if self.cancelled.len() >= self.config.max_pending {
+                    self.cancelled.pop_front();
+                    self.stats.cancellations_dropped += 1;
+                }
+                self.cancelled.push_back(*id);
                 self.emit(
                     TxTimestampKind::Report,
                     self.now,

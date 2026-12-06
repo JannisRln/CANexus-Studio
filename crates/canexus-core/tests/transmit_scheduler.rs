@@ -705,6 +705,8 @@ fn never_confirmed_pending_cannot_stall_polling_after_stop_all_or_expiry() {
     assert_eq!(s.expire_pending(ms(50)).unwrap(), 0);
     assert_eq!(s.expire_pending(ms(101)).unwrap(), 1);
     assert_eq!(s.stats().expired, 1);
+    // The expired id is published so a lagging adapter discards it.
+    assert_eq!(s.drain_cancelled().len(), 1);
     assert!(kinds(&mut s).iter().any(|k| matches!(
         k,
         TxEventKind::Failed {
