@@ -173,10 +173,7 @@ fn check(status: i32) -> Result<(), ProbeError> {
 /// The caller must trust the selected libusb shared library, verify that the
 /// exact device is on an isolated bench and accept the experimental protocol.
 /// The query has not been validated on physical hardware by CANexus.
-pub unsafe fn probe_boot_info(
-    library: &Path,
-    selected: &UsbDevice,
-) -> Result<Vec<u8>, ProbeError> {
+pub unsafe fn probe_boot_info(library: &Path, selected: &UsbDevice) -> Result<Vec<u8>, ProbeError> {
     if selected.model != Model::Vn1640A || selected.pid != 0x1073 {
         return Err(ProbeError::UnsupportedModel(selected.model));
     }
@@ -278,6 +275,7 @@ pub unsafe fn probe_boot_info(
             return Err(ProbeError::ShortTransfer);
         }
         let mut response = [0; BOOT_INFO_SIZE];
+        transferred = 0;
         // SAFETY: the response buffer is valid for the advertised capacity.
         check(unsafe {
             (api.bulk)(

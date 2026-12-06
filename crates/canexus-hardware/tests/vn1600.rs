@@ -212,3 +212,80 @@ fn probe_rejects_vn1630_before_loading_any_library() {
     let result = unsafe { probe_boot_info(std::path::Path::new("/missing.so"), &device) };
     assert!(matches!(result, Err(ProbeError::UnsupportedModel(Model::Vn1630))));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the CMake-built libusb test fixture"]
+fn libusb_probe_validates_identity_transfers_status_and_cleanup() {
+    use std::path::PathBuf;
+
+    use canexus_hardware::vn1600::{
+        usb::{probe_boot_info, ProbeError},
+        UsbDevice,
+    };
+    use libloading::Library;
+
+    let path = PathBuf::from(std::env::var_os("CANEXUS_TEST_LIBUSB").expect("fixture library path"));
+    let device = UsbDevice {
+        model: Model::Vn1640A,
+        pid: 0x1073,
+        bus: 1,
+        address: 7,
+        serial: Some("123456".into()),
+        product: None,
+        bcd_device: Some(0x0101),
+        sysfs_path: PathBuf::new(),
+    };
+    // SAFETY: this is the exact fixture built in CI, not a physical USB library.
+    let library = unsafe { Library::new(&path) }.unwrap();
+    // SAFETY: the test fixture exports these exact signatures.
+    let state = unsafe {
+        library
+            .get::<unsafe extern "C" fn() -> u32>(b"cx_mock_state\0")
+            .unwrap()
+    };
+    // SAFETY: the test fixture exports these exact signatures.
+    let transfers = unsafe {
+        library
+            .get::<unsafe extern "C" fn() -> u32>(b"cx_mock_transfers\0")
+            .unwrap()
+    };
+    // SAFETY: the test fixture exports these exact signatures.
+    let mode = unsafe {
+        library
+            .get::<unsafe extern "C" fn(u32)>(b"cx_mock_mode\0")
+            .unwrap()
+    };
+    for scenario in 0..=8 {
+        // SAFETY: the fixture is held live and this test owns its state.
+        unsafe { mode(scenario) };
+        // SAFETY: the fixture has no hardware access.
+        let result = unsafe { probe_boot_info(&path, &device) };
+        match scenario {
+            0 => assert_eq!(result.unwrap()[16], 0x42),
+            1 | 3 => assert!(matches!(result, Err(ProbeError::IdentityChanged))),
+            2 => assert!(matches!(result, Err(ProbeError::InterfaceBusy))),
+            4 => assert!(matches!(result, Err(ProbeError::ShortTransfer))),
+            5 => assert!(matches!(
+                result,
+                Err(ProbeError::Wire(WireError::WrongCommand))
+            )),
+            6 => assert!(matches!(
+                result,
+                Err(ProbeError::Wire(WireError::DeviceStatus(123)))
+            )),
+            7 => assert!(matches!(result, Err(ProbeError::Usb(-1)))),
+            8 => assert!(matches!(result, Err(ProbeError::Usb(-7)))),
+            _ => unreachable!(),
+        }
+        // SAFETY: fixture is live; counters have no side effects.
+        assert_eq!(unsafe { state() }, 0, "scenario {scenario} leaked a USB resource");
+        let expected = match scenario {
+            1..=3 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        // SAFETY: fixture is live; counters have no side effects.
+        assert_eq!(unsafe { transfers() }, expected);
+    }
+}

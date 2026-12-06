@@ -95,3 +95,22 @@ available at authoring time. Synthetic records are not real capture fixtures;
 the boot-info probe has not been executed against either physical device.
 DEV-010 remains incomplete, with native vendor SDK builds and real hardware
 acceptance still required.
+
+## Additional verification tooling
+
+`vn1600_decode` reads a file containing only concatenated raw event-endpoint
+payloads in transfer order. It does not accept a PCAP/PCAPNG container directly,
+does not assign timestamps or ESI, and stops on a malformed or truncated
+stream. It prints raw control fields and distinguishes non-RX events:
+
+```sh
+cargo run --locked -p canexus-hardware --example vn1600_decode -- event-stream.bin
+```
+
+The existing native contract CI now additionally checks formatting, hardware
+crate Clippy, tests, and a Linux-only fake libusb shared library. The latter
+exercises the actual runtime ABI with identity changes, busy interface, wrong
+serial, partial request, wrong response command, error status, release
+failure, and transfer timeout. Every scenario checks that all fake resources
+were released and no USB command was sent on failed identity or busy checks.
+This is not evidence that the proprietary firmware accepts the command.

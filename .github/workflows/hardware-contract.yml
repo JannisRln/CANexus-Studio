@@ -40,3 +40,15 @@ jobs:
             export CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so"
           fi
           cargo test --locked -p canexus-hardware --test native_contract -- --ignored
+      - name: Check hardware crate formatting
+        run: cargo fmt --all -- --check
+      - name: Check hardware crate Clippy
+        run: cargo clippy --locked -p canexus-hardware --all-targets -- -D warnings
+      - name: Run hardware crate tests
+        run: cargo test --locked -p canexus-hardware --all-targets
+      - name: Exercise VN1640A libusb boundary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export CANEXUS_TEST_LIBUSB="$PWD/build/native-contract/libcanexus_mock_libusb.so"
+          cargo test --locked -p canexus-hardware --test vn1600 -- --ignored
