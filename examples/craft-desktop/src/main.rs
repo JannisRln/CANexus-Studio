@@ -232,6 +232,16 @@ fn apply_saved_trace_preferences(
     if let Some(preferences) = comparison_preferences {
         comparison.controls.restore_preferences(preferences);
     }
+    primary.filters_open |= has_active_filters(primary);
+    comparison.filters_open |= has_active_filters(comparison);
+}
+
+/// Whether any mode of `trace` has an active column filter, so a restored
+/// filter is never hidden behind a collapsed row.
+fn has_active_filters(trace: &Trace) -> bool {
+    [TraceMode::Chronological, TraceMode::Fixed]
+        .into_iter()
+        .any(|mode| !active_filter_columns(trace.controls.get(mode), mode).is_empty())
 }
 
 fn delete_selected_preset(
@@ -395,6 +405,14 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
 
+/// Accessible name of the Comparison Trace filter toggle; it reports the active count.
+fn comparison_filters_accessible_name(active: usize) -> String {
+    match active {
+        0 => "Comparison Filters".to_owned(),
+        n => format!("Comparison Filters ({n} active)"),
+    }
+}
+
 /// Label of the filter toggle; a collapsed view reports its active filter count.
 fn filters_toggle_label(open: bool, active: usize) -> String {
     match (open, active) {
@@ -503,7 +521,9 @@ impl Panels<'_> {
                 filters_toggle_label(trace.filters_open, active),
             );
             if *panel == Panel::ComparisonTrace {
-                toggle.clone().accessible_name("Comparison Filters");
+                toggle
+                    .clone()
+                    .accessible_name(comparison_filters_accessible_name(active));
             }
             if toggle.clicked() {
                 trace.filters_open = !trace.filters_open;
@@ -823,6 +843,7 @@ impl Panels<'_> {
             let rows = match trace.rows(snapshot) {
                 Ok(rows) => rows,
                 Err(error) => {
+                    trace.matching_rows = 0;
                     ui.label(error);
                     return;
                 }
@@ -2723,6 +2744,31 @@ mod tests {
             .is_empty());
         let fixed = collapsed.controls.get(TraceMode::Fixed);
         assert!(active_filter_columns(fixed, TraceMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn restored_active_filters_expand_the_filter_row_and_none_leaves_it_collapsed() {
+        let mut primary = Trace::default();
+        let mut comparison = Trace {
+            filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
+            ..Trace::default()
+        };
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, None);
+        assert!(
+            !comparison.filters_open,
+            "no active filter keeps it collapsed"
+        );
+
+        let mut saved = trace_controls::TracePreferences::default();
+        saved.fixed.data = "12 AB".into();
+        apply_saved_trace_preferences(&mut primary, &mut comparison, None, Some(saved));
+        assert!(comparison.filters_open, "restored filter must be visible");
+        assert!(primary.filters_open);
+        assert_eq!(
+            comparison_filters_accessible_name(2),
+            "Comparison Filters (2 active)"
+        );
+        assert_eq!(comparison_filters_accessible_name(0), "Comparison Filters");
     }
 
     #[test]

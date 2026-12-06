@@ -166,7 +166,9 @@ def click(name, role=None, *, app_process):
 def verify_trace_control_names(find_app, click_app):
     """Keep primary and comparison Trace controls distinct in the accessible tree."""
     # The Comparison Trace starts with its filter row collapsed; open it first.
-    click_app("Comparison Filters", pyatspi.ROLE_TOGGLE_BUTTON)
+    click_app(
+        re.compile(r"^Comparison Filters( \(\d+ active\))?$"), pyatspi.ROLE_TOGGLE_BUTTON
+    )
     for name, role in (
         ("CAN ID", pyatspi.ROLE_ENTRY),
         ("Comparison CAN ID", pyatspi.ROLE_ENTRY),
