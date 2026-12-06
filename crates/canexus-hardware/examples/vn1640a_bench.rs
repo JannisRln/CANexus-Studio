@@ -37,7 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.len() < 14 || args[0] != "--isolated-bench-confirmed" || !(args.len() - 14).is_multiple_of(8) || args.len() > 38 {
+    if args.len() < 14
+        || args[0] != "--isolated-bench-confirmed"
+        || !(args.len() - 14).is_multiple_of(8)
+        || args.len() > 38
+    {
         return Err(concat!(
             "usage: vn1640a_bench --isolated-bench-confirmed ",
             "<nusb|libusb-path> <bus> <address> <serial> <bcd-device-hex> ",
