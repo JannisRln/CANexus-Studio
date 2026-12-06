@@ -16,6 +16,9 @@ mod signal_store;
 mod signals;
 mod trace_controls;
 mod trace_projection;
+mod trigger_host;
+mod trigger_model;
+mod trigger_panel;
 mod workspace_layout;
 
 use canexus_core::{
@@ -24,7 +27,7 @@ use canexus_core::{
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
-use capture::{Capture, CapturePressure, PageRequests, Snapshot, TxLink, ROW_LIMIT};
+use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
     layout::{SplitAxis, SplitSize},
@@ -49,6 +52,7 @@ enum Panel {
     Signals,
     Plot,
     Send,
+    Trigger,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -60,6 +64,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
         Panel::Send => "Send",
+        Panel::Trigger => "Trigger",
     }
 }
 
@@ -248,6 +253,9 @@ struct Panels<'a> {
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
+    trigger: &'a mut trigger_panel::TriggerPanel,
+    trigger_link: Option<TriggerLink>,
+    trigger_jump: &'a mut Option<u64>,
 }
 
 struct PresetUi<'a> {
@@ -315,6 +323,14 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Send => self
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
+            Panel::Trigger => {
+                if let Some(sequence) =
+                    self.trigger
+                        .show(ui, self.trigger_link.as_ref(), self.signals.dbc_library())
+                {
+                    *self.trigger_jump = Some(sequence);
+                }
+            }
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -348,6 +364,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
             Panel::Send => "Send",
+            Panel::Trigger => "Trigger",
         }
         .into()
     }
@@ -1085,6 +1102,7 @@ struct App {
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
+    trigger: trigger_panel::TriggerPanel,
     recording: recording_ui::RecordingUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1281,6 +1299,7 @@ impl App {
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
+            trigger: trigger_panel::TriggerPanel::new(),
             recording: recording_ui::RecordingUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1340,6 +1359,7 @@ impl App {
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
             (Panel::Send, "Hide Send", "Show Send"),
+            (Panel::Trigger, "Hide Trigger", "Show Trigger"),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1600,11 +1620,21 @@ impl App {
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
-            Panel::Inspector | Panel::Diagnostics | Panel::Signals | Panel::Plot | Panel::Send => {
-                return
-            }
+            Panel::Inspector
+            | Panel::Diagnostics
+            | Panel::Signals
+            | Panel::Plot
+            | Panel::Send
+            | Panel::Trigger => return,
         };
         trace.jump_to_live();
+        self.frozen = None;
+    }
+
+    /// Shows the primary Trace page starting at a bookmarked sequence.
+    fn show_sequence(&mut self, sequence: u64) {
+        self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
+        self.trace.controls.get_mut(self.trace.mode).follow = false;
         self.frozen = None;
     }
 
@@ -1781,6 +1811,12 @@ impl eframe::App for App {
         if tx.is_none() {
             self.send.reset_session();
         }
+        let trigger_link = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::triggers);
+        let mut trigger_jump = None;
         let mut jump_to_live = None;
         let shown = self.frozen.as_ref().unwrap_or(&snapshot);
         let comparison_snapshot = shown.comparison_view();
@@ -1804,11 +1840,18 @@ impl eframe::App for App {
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,
+                    trigger: &mut self.trigger,
+                    trigger_link,
+                    trigger_jump: &mut trigger_jump,
                 },
             )
             .actions;
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
+        }
+        if let Some(sequence) = trigger_jump {
+            self.show_sequence(sequence);
+            ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
@@ -1900,7 +1943,12 @@ fn default_layout() -> Layout<Panel> {
                 }),
             }),
             second: Box::new(Node::Tabs {
-                panels: vec![Panel::Inspector, Panel::Diagnostics, Panel::Send],
+                panels: vec![
+                    Panel::Inspector,
+                    Panel::Diagnostics,
+                    Panel::Send,
+                    Panel::Trigger,
+                ],
                 active: 0,
             }),
         }),
@@ -2237,6 +2285,19 @@ mod tests {
         let app = App::new(true, None);
         assert!(!app.send.is_armed());
         assert!(app.layout.contains(&Panel::Send));
+    }
+
+    #[test]
+    fn trigger_panel_is_in_the_default_layout_and_bookmarks_page_the_primary_trace() {
+        let mut app = App::new(false, None);
+        assert!(app.layout.contains(&Panel::Trigger));
+        assert_eq!(app.trigger.definition_count(), 0, "no persisted triggers");
+        app.frozen = Some(Snapshot::default());
+        app.show_sequence(42);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::AtOrAfter(42));
+        assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen.is_none());
+        assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
     }
 
     #[test]

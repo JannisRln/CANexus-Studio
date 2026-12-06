@@ -2,6 +2,7 @@ use crate::{
     recording_controller::RecordingTap,
     send_engine::{TxCommand, TxEngine, TxStatus},
     signal_store::SignalFeed,
+    trigger_host::{TriggerCommand, TriggerHost, TriggerStatus},
 };
 use canexus_core::{
     can::CanFrame,
@@ -20,7 +21,7 @@ use std::{
     io,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, PoisonError,
     },
     thread::{self, JoinHandle},
@@ -33,6 +34,10 @@ const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
 /// Commands the UI may queue for the transmit engine; the UI never blocks.
 const TX_COMMAND_QUEUE: usize = 64;
+/// Commands the UI may queue for the trigger host; the UI never blocks.
+const TRIGGER_COMMAND_QUEUE: usize = 64;
+/// Trigger commands applied per worker iteration.
+const TRIGGER_COMMAND_BATCH: usize = 64;
 /// Longest idle wait of the worker, bounding stop and command latency.
 const MAX_WAIT: Duration = Duration::from_millis(10);
 /// Delay between a new observation and the next Trace publication.
@@ -325,10 +330,77 @@ impl TxLink {
     }
 }
 
+/// Source of capture-session identifiers (never reused within a process).
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Why a trigger command could not be queued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TriggerSendError {
+    /// The bounded command queue is full; try again.
+    QueueFull,
+    /// The capture worker has ended.
+    Closed,
+}
+
+/// UI-side handle to the trigger engine of one capture session.
+///
+/// Sending never blocks; the status is a snapshot published by the worker.
+/// Each capture session has its own engine, so a new session starts without
+/// triggers, counters, bookmarks or snapshots.
+#[derive(Clone)]
+pub struct TriggerLink {
+    commands: mpsc::SyncSender<TriggerCommand>,
+    status: Arc<Mutex<Arc<TriggerStatus>>>,
+    session: u64,
+}
+
+impl TriggerLink {
+    /// Queues a command without blocking.
+    pub fn send(&self, command: TriggerCommand) -> Result<(), TriggerSendError> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => TriggerSendError::QueueFull,
+                mpsc::TrySendError::Disconnected(_) => TriggerSendError::Closed,
+            })
+    }
+
+    /// Latest published status (a cheap reference-counted snapshot).
+    #[must_use]
+    pub fn status(&self) -> Arc<TriggerStatus> {
+        Arc::clone(&self.status.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Identifier of the capture session this link belongs to.
+    #[must_use]
+    pub const fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Replaces the published status, for tests of a detached link.
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, status: TriggerStatus) {
+        *self.status.lock().unwrap() = Arc::new(status);
+    }
+
+    /// A link without a worker, for tests: returns the command receiver.
+    #[cfg(test)]
+    pub(crate) fn detached(session: u64) -> (Self, mpsc::Receiver<TriggerCommand>) {
+        let (commands, receiver) = mpsc::sync_channel(TRIGGER_COMMAND_QUEUE);
+        let link = Self {
+            commands,
+            status: Arc::new(Mutex::new(Arc::new(TriggerStatus::default()))),
+            session,
+        };
+        (link, receiver)
+    }
+}
+
 pub struct Capture {
     stop: Option<mpsc::SyncSender<()>>,
     thread: JoinHandle<()>,
     tx: TxLink,
+    triggers: TriggerLink,
 }
 
 impl Capture {
@@ -345,6 +417,9 @@ impl Capture {
         let worker_status = Arc::clone(&tx_status);
         let safety = Arc::new(AtomicU8::new(0));
         let worker_safety = Arc::clone(&safety);
+        let (trigger_commands, trigger_receiver) = mpsc::sync_channel(TRIGGER_COMMAND_QUEUE);
+        let trigger_status = Arc::new(Mutex::new(Arc::new(TriggerStatus::default())));
+        let worker_trigger_status = Arc::clone(&trigger_status);
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
@@ -354,6 +429,10 @@ impl Capture {
                     status: &worker_status,
                     safety: &worker_safety,
                 };
+                let triggers = TriggerPort {
+                    commands: &trigger_receiver,
+                    status: &worker_trigger_status,
+                };
                 let result = run(
                     &command,
                     &output,
@@ -362,6 +441,7 @@ impl Capture {
                     &tap,
                     signals.as_ref(),
                     &tx,
+                    &triggers,
                 );
                 tap.reset_epoch();
                 if let Err(error) = result {
@@ -376,6 +456,11 @@ impl Capture {
                 status: tx_status,
                 safety,
             },
+            triggers: TriggerLink {
+                commands: trigger_commands,
+                status: trigger_status,
+                session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            },
         })
     }
 
@@ -383,6 +468,12 @@ impl Capture {
     #[must_use]
     pub fn tx(&self) -> TxLink {
         self.tx.clone()
+    }
+
+    /// Handle for driving the trigger engine of this session.
+    #[must_use]
+    pub fn triggers(&self) -> TriggerLink {
+        self.triggers.clone()
     }
 
     pub fn stop(&mut self) {
@@ -411,6 +502,69 @@ struct TxPort<'a> {
     commands: &'a mpsc::Receiver<TxCommand>,
     status: &'a Mutex<TxStatus>,
     safety: &'a AtomicU8,
+}
+
+/// Worker-side ends of the trigger channel and status slot.
+struct TriggerPort<'a> {
+    commands: &'a mpsc::Receiver<TriggerCommand>,
+    status: &'a Mutex<Arc<TriggerStatus>>,
+}
+
+/// Owns the trigger host for the worker's lifetime. The host sees the
+/// unfiltered delivered stream, before any UI filtering or paging. Dropping
+/// it completes pending snapshots as incomplete and publishes a final status.
+struct TriggerRuntime<'a> {
+    host: TriggerHost,
+    port: &'a TriggerPort<'a>,
+    last_status: Option<Duration>,
+}
+
+impl TriggerRuntime<'_> {
+    /// Applies queued UI commands (bounded per call) and publishes a status
+    /// when something changed, at most once per [`STATUS_INTERVAL`].
+    fn pump(&mut self, now: Duration) {
+        for _ in 0..TRIGGER_COMMAND_BATCH {
+            match self.port.commands.try_recv() {
+                Ok(command) => self.host.apply(command),
+                Err(_) => break,
+            }
+        }
+        self.publish(now, false);
+    }
+
+    fn feed(&mut self, batch: &canexus_core::ingest::SharedBatch<CanFrame>) {
+        self.host.feed(batch.events());
+    }
+
+    fn publish(&mut self, now: Duration, force: bool) {
+        if !force
+            && self
+                .last_status
+                .is_some_and(|last| now < last + STATUS_INTERVAL)
+        {
+            return;
+        }
+        if !self.host.take_dirty() && !force {
+            return;
+        }
+        self.last_status = Some(now);
+        *self
+            .port
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self.host.status();
+    }
+}
+
+impl Drop for TriggerRuntime<'_> {
+    fn drop(&mut self) {
+        self.host.flush();
+        *self
+            .port
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self.host.status();
+    }
 }
 
 /// Owns the engine for the worker's lifetime. Dropping it, on every exit
@@ -471,6 +625,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Capture worker. The arguments are the worker-side ends of the UI channels.
+#[allow(clippy::too_many_arguments)]
 fn run(
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
@@ -479,6 +635,7 @@ fn run(
     tap: &RecordingTap,
     signals: Option<&SignalFeed>,
     tx: &TxPort<'_>,
+    triggers: &TriggerPort<'_>,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -519,6 +676,12 @@ fn run(
         last_status: Duration::ZERO,
     };
     runtime.publish(Duration::ZERO, true);
+    let mut trigger_runtime = TriggerRuntime {
+        host: TriggerHost::new(),
+        port: triggers,
+        last_status: None,
+    };
+    trigger_runtime.publish(Duration::ZERO, true);
     let mut commands_open = true;
     let mut sequence = 0_u64;
     let mut rx_index = 0_u64;
@@ -598,11 +761,13 @@ fn run(
             }
         }
         runtime.publish(now, false);
+        trigger_runtime.pump(now);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
+                trigger_runtime.feed(&delivery.batch);
                 append(&mut history, delivery.batch)?;
             }
             tap.note_loss(upstream_loss(&session, &receiver));
@@ -646,6 +811,7 @@ fn run(
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
             tap.submit(&delivery.batch);
             submit_signals(signals, &delivery.batch);
+            trigger_runtime.feed(&delivery.batch);
             append(&mut history, delivery.batch)?;
         }
         Ok::<(), String>(())
@@ -1281,5 +1447,206 @@ mod tests {
         });
         harness.tx.request_stop_all();
         harness.finish();
+    }
+
+    // ---- Trigger path (DEV-041 Trigger panel) ----
+
+    use crate::{trigger_model::TriggerDraft, trigger_panel::TriggerPanel};
+    use canexus_core::trigger::{
+        CaptureConfig, Condition, FrameCondition, IdMatch, RearmPolicy, TriggerAction,
+        TriggerBuilder, TriggerId,
+    };
+
+    /// A frame trigger on the demo traffic identifier 0x123 (every 300 ms).
+    fn on_demo_id(id: u32, rearm: RearmPolicy) -> TriggerBuilder {
+        TriggerBuilder::new(
+            TriggerId(id),
+            Condition::frame(
+                FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x123).unwrap())),
+            ),
+        )
+        .rearm(rearm)
+    }
+
+    fn start_capture() -> (Capture, Arc<Mutex<Snapshot>>) {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        (capture, snapshot)
+    }
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stop_and_wait(capture: &mut Capture) {
+        capture.stop();
+        wait_until("capture end", || capture.is_finished());
+    }
+
+    #[test]
+    fn frame_trigger_fires_on_the_virtual_stream_with_bookmark_notify_and_snapshots() {
+        let (mut capture, snapshot) = start_capture();
+        let link = capture.triggers();
+        let config = on_demo_id(1, RearmPolicy::Every)
+            .action(TriggerAction::bookmark("seen"))
+            .action(TriggerAction::notify("note"))
+            .capture(CaptureConfig::new(2, 1))
+            .build();
+        link.send(TriggerCommand::Add {
+            config,
+            enabled: true,
+        })
+        .unwrap();
+        // Never completes on its own (1000 post frames): stop must flush it.
+        let long = on_demo_id(2, RearmPolicy::Once)
+            .capture(CaptureConfig::new(1, 1000))
+            .build();
+        link.send(TriggerCommand::Add {
+            config: long,
+            enabled: true,
+        })
+        .unwrap();
+        wait_until("two firings and a snapshot", || {
+            let status = link.status();
+            status.rows.first().is_some_and(|row| row.stats.fires >= 2)
+                && status.snapshots.iter().any(|s| s.trigger == TriggerId(1))
+        });
+        let status = link.status();
+        assert!(status.bookmarks.len() >= 2 && status.notifications.len() >= 2);
+        let rows = snapshot.lock().unwrap().rows.clone();
+        let bookmark = &status.bookmarks[0];
+        let sequence = bookmark.sequence.expect("frame-driven firing");
+        let traced = rows.iter().find(|row| row.id.sequence == sequence);
+        // The bookmark names a 0x123 frame that is (or was) in the Trace.
+        assert!(traced.is_none_or(|row| row.value.id().raw() == 0x123));
+        // The very first 0x123 frame starts the stream: no pre history yet.
+        let first = status
+            .snapshots
+            .iter()
+            .find(|s| s.trigger == TriggerId(1))
+            .unwrap();
+        assert!(first.flags.pre_history_short);
+        assert_eq!(first.trigger_frame.map(|f| f.value.id().raw()), Some(0x123));
+        assert_eq!(first.post.len(), 1);
+        stop_and_wait(&mut capture);
+        let last = link.status();
+        let flushed = last
+            .snapshots
+            .iter()
+            .find(|s| s.trigger == TriggerId(2))
+            .expect("pending snapshot is flushed at capture stop");
+        assert!(flushed.flags.post_incomplete);
+        assert!(flushed.post.len() < 1000);
+    }
+
+    #[test]
+    fn once_and_holdoff_behaviour_is_visible_in_the_worker_status() {
+        let (mut capture, _snapshot) = start_capture();
+        let link = capture.triggers();
+        for config in [
+            on_demo_id(1, RearmPolicy::Once).build(),
+            on_demo_id(2, RearmPolicy::Holdoff(Duration::from_secs(1))).build(),
+        ] {
+            link.send(TriggerCommand::Add {
+                config,
+                enabled: true,
+            })
+            .unwrap();
+        }
+        wait_until("suppression", || {
+            let status = link.status();
+            status.rows.len() == 2
+                && status.rows[0].stats.suppressed_once >= 1
+                && status.rows[1].stats.suppressed_holdoff >= 1
+        });
+        let status = link.status();
+        assert_eq!(status.rows[0].stats.fires, 1);
+        assert!(status.rows[0].disarmed);
+        assert!(status.rows[1].stats.fires >= 1);
+        link.send(TriggerCommand::Rearm(TriggerId(1))).unwrap();
+        wait_until("re-armed once trigger fires again", || {
+            let status = link.status();
+            !status.rows[0].disarmed || status.rows[0].stats.fires >= 2
+        });
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn disabled_triggers_do_not_fire_on_the_worker() {
+        let (mut capture, _snapshot) = start_capture();
+        let link = capture.triggers();
+        for (id, enabled) in [(1, false), (2, true)] {
+            link.send(TriggerCommand::Add {
+                config: on_demo_id(id, RearmPolicy::Every).build(),
+                enabled,
+            })
+            .unwrap();
+        }
+        wait_until("the enabled trigger fires twice", || {
+            link.status()
+                .rows
+                .get(1)
+                .is_some_and(|r| r.stats.fires >= 2)
+        });
+        let status = link.status();
+        assert!(!status.rows[0].enabled);
+        assert_eq!(status.rows[0].stats.fires, 0);
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn capture_restart_resets_counts_but_keeps_definitions() {
+        let mut panel = TriggerPanel::new();
+        let mut draft = TriggerDraft::new("T");
+        draft.leaves = vec![crate::trigger_model::LeafDraft::Frame(
+            crate::trigger_model::FrameDraft {
+                id_text: "123".to_owned(),
+                ..Default::default()
+            },
+        )];
+        panel.add_definition(draft).unwrap();
+
+        let (mut first, _snapshot) = start_capture();
+        let link = first.triggers();
+        let mut old_fires = 0;
+        wait_until("three firings", || {
+            panel.sync(Some(&link));
+            old_fires = panel.status().rows.first().map_or(0, |row| row.stats.fires);
+            old_fires >= 3
+        });
+        stop_and_wait(&mut first);
+        panel.sync(None);
+        assert_eq!(
+            panel.status().rows[0].stats.fires,
+            old_fires.max(panel.status().rows[0].stats.fires),
+            "the last status stays visible after capture stops"
+        );
+
+        let (mut second, _snapshot) = start_capture();
+        let link = second.triggers();
+        assert_ne!(link.session(), first.triggers().session());
+        panel.sync(Some(&link));
+        assert!(panel.status().rows.is_empty(), "counters start from zero");
+        assert!(panel.status().bookmarks.is_empty());
+        assert_eq!(panel.definition_count(), 1, "definitions are kept");
+        let mut new_fires = 0;
+        wait_until("the restarted engine fires", || {
+            panel.sync(Some(&link));
+            new_fires = panel.status().rows.first().map_or(0, |row| row.stats.fires);
+            new_fires >= 1
+        });
+        assert!(new_fires < old_fires, "{new_fires} < {old_fires}");
+        stop_and_wait(&mut second);
     }
 }

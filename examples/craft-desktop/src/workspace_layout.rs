@@ -272,6 +272,7 @@ enum PanelId {
     Signals,
     Plot,
     Send,
+    Trigger,
 }
 
 impl From<Panel> for PanelId {
@@ -284,6 +285,7 @@ impl From<Panel> for PanelId {
             Panel::Signals => Self::Signals,
             Panel::Plot => Self::Plot,
             Panel::Send => Self::Send,
+            Panel::Trigger => Self::Trigger,
         }
     }
 }
@@ -298,6 +300,7 @@ impl From<PanelId> for Panel {
             PanelId::Signals => Self::Signals,
             PanelId::Plot => Self::Plot,
             PanelId::Send => Self::Send,
+            PanelId::Trigger => Self::Trigger,
         }
     }
 }
@@ -732,12 +735,39 @@ mod tests {
         assert_eq!(
             **second,
             Node::Tabs {
-                panels: vec![Panel::Inspector, Panel::Diagnostics, Panel::Send],
+                panels: vec![
+                    Panel::Inspector,
+                    Panel::Diagnostics,
+                    Panel::Send,
+                    Panel::Trigger
+                ],
                 active: 0,
             }
         );
         save_layout(&path, &current).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("\"send\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(current));
+    }
+
+    #[test]
+    fn layouts_saved_before_trigger_load_without_it_and_the_trigger_panel_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        // The layout of the previous release: Send, but no Trigger panel.
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"kind":"split","axis":"horizontal","size":{"ratio":0.7},"first":{"kind":"tabs","panels":["trace","signals","plot"],"active":"trace"},"second":{"kind":"tabs","panels":["inspector","diagnostics","send"],"active":"inspector"}}}"#,
+        )
+        .unwrap();
+        let old = loaded_layout(&path).unwrap().unwrap();
+        assert!(!old.contains(&Panel::Trigger));
+        assert!(old.contains(&Panel::Send) && old.contains(&Panel::Diagnostics));
+        assert!(load(&path).unwrap().is_some());
+
+        let current = crate::default_layout();
+        assert!(current.contains(&Panel::Trigger));
+        save_layout(&path, &current).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"trigger\""));
         assert_eq!(loaded_layout(&path).unwrap(), Some(current));
     }
 

@@ -1,0 +1,879 @@
+//! Toolkit-independent trigger form model of the desktop Trigger panel
+//! (DEV-041, REQ-TX-011/012/013).
+//!
+//! A [`TriggerDraft`] holds the text and choices of the editor form and turns
+//! them into a [`TriggerConfig`] with the typed [`TriggerBuilder`]. There is
+//! no text syntax: the trigger expression language is an open decision, so
+//! every condition is composed from form fields. Parsing never panics and
+//! every failure is a message the form can show next to the control.
+
+use std::{sync::Arc, time::Duration};
+
+use canexus_core::{
+    can::CanId,
+    dbc::import::DbcMessage,
+    event::{ChannelId, EventDirection},
+    trigger::{
+        CaptureConfig, CompareOp, Condition, DataMatch, FrameCondition, IdMatch, RearmPolicy,
+        SignalCondition, SignalTest, TriggerAction, TriggerBuilder, TriggerConfig, TriggerId,
+        MAX_COUNT, MAX_DATA_MATCH_BYTES,
+    },
+};
+
+use crate::diagnostics::parse_hex_bytes;
+
+/// Largest number of conditions combined by one AND/OR (one level only).
+pub const MAX_GROUP_LEAVES: usize = 4;
+/// Smallest number of conditions of an AND/OR.
+pub const MIN_GROUP_LEAVES: usize = 2;
+/// Upper bound of pre- and post-trigger frame counts offered by the form.
+///
+/// Bounds the retained snapshot memory: the desktop keeps a few snapshots and
+/// each holds at most `pre + post` frames.
+pub const MAX_CAPTURE_FRAMES: usize = 2_000;
+/// Longest time, window and holdoff the form accepts (one hour).
+pub const MAX_WINDOW_MS: u64 = 3_600_000;
+/// Longest "after start" delay (one day).
+pub const MAX_AFTER_START_MS: u64 = 86_400_000;
+/// Longest bookmark label and notification text, in characters. Four bytes
+/// per character stay within the engine's 256 byte text bound.
+pub const MAX_TEXT_CHARS: usize = 64;
+/// Concurrently collecting snapshots per trigger.
+pub const SNAPSHOT_PENDING: usize = 2;
+
+/// Direction restriction of a frame condition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectionFilter {
+    /// Received and transmitted frames.
+    Any,
+    /// Received frames only.
+    Rx,
+    /// Transmitted frames only.
+    Tx,
+}
+
+impl DirectionFilter {
+    /// Form label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Rx or Tx",
+            Self::Rx => "Rx only",
+            Self::Tx => "Tx only",
+        }
+    }
+
+    const fn direction(self) -> Option<EventDirection> {
+        match self {
+            Self::Any => None,
+            Self::Rx => Some(EventDirection::Rx),
+            Self::Tx => Some(EventDirection::Tx),
+        }
+    }
+}
+
+/// Fields of a frame condition (REQ-TX-011: channel, ID, optional data).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameDraft {
+    /// Channel to match, or any channel.
+    pub channel: Option<u32>,
+    /// Hexadecimal CAN ID; blank matches every identifier.
+    pub id_text: String,
+    /// The ID is a 29-bit extended identifier.
+    pub extended: bool,
+    /// Payload bytes to match; blank matches any payload.
+    pub data_text: String,
+    /// Bit mask per payload byte; blank compares every bit.
+    pub mask_text: String,
+    /// Direction restriction.
+    pub direction: DirectionFilter,
+}
+
+impl Default for FrameDraft {
+    fn default() -> Self {
+        Self {
+            channel: None,
+            id_text: String::new(),
+            extended: false,
+            data_text: String::new(),
+            mask_text: String::new(),
+            direction: DirectionFilter::Any,
+        }
+    }
+}
+
+impl FrameDraft {
+    fn condition(&self) -> Result<FrameCondition, String> {
+        let mut frame = FrameCondition::any();
+        if let Some(channel) = self.channel {
+            frame = frame.on_channel(ChannelId::new(channel));
+        }
+        if let Some(id) = parse_can_id(&self.id_text, self.extended)? {
+            frame = frame.with_id(IdMatch::exact(id));
+        }
+        let data = parse_hex_bytes(&self.data_text).map_err(|error| error.to_string())?;
+        if !data.is_empty() {
+            if data.len() > MAX_DATA_MATCH_BYTES {
+                return Err(format!(
+                    "Data match is limited to {MAX_DATA_MATCH_BYTES} bytes"
+                ));
+            }
+            let mask = if self.mask_text.trim().is_empty() {
+                vec![0xFF; data.len()]
+            } else {
+                let mask = parse_hex_bytes(&self.mask_text).map_err(|error| error.to_string())?;
+                if mask.len() != data.len() {
+                    return Err("Mask must have as many bytes as the data match".to_owned());
+                }
+                mask
+            };
+            frame = frame.with_data(DataMatch::new(&data, &mask).map_err(|e| format!("{e:?}"))?);
+        } else if !self.mask_text.trim().is_empty() {
+            return Err("A mask needs data bytes to apply to".to_owned());
+        }
+        if let Some(direction) = self.direction.direction() {
+            frame = frame.with_direction(direction);
+        }
+        Ok(frame)
+    }
+
+    fn summary(&self) -> String {
+        let mut text = String::from("Frame");
+        match self.channel {
+            Some(channel) => text.push_str(&format!(" ch {channel}")),
+            None => text.push_str(" any ch"),
+        }
+        let id = self.id_text.trim();
+        if !id.is_empty() {
+            let digits = id.trim_start_matches("0x").trim_start_matches("0X");
+            text.push_str(&format!(
+                " ID 0x{}{}",
+                digits.to_uppercase(),
+                if self.extended { " (ext)" } else { "" }
+            ));
+        }
+        let data = self.data_text.trim();
+        if !data.is_empty() {
+            text.push_str(&format!(" data {data}"));
+        }
+        text
+    }
+}
+
+/// Kind of a signal test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalTestKind {
+    /// Level: compare the latest decoded value.
+    Compare,
+    /// Event: rising through a threshold.
+    Rising,
+    /// Event: falling through a threshold.
+    Falling,
+    /// Event: crossing a threshold in either direction.
+    Crossing,
+}
+
+impl SignalTestKind {
+    /// All kinds, in form order.
+    pub const ALL: [Self; 4] = [Self::Compare, Self::Rising, Self::Falling, Self::Crossing];
+
+    /// Form label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compare => "Compare",
+            Self::Rising => "Rising through",
+            Self::Falling => "Falling through",
+            Self::Crossing => "Crossing",
+        }
+    }
+}
+
+/// Comparison operators in form order.
+pub const COMPARE_OPS: [(CompareOp, &str); 6] = [
+    (CompareOp::Eq, "=="),
+    (CompareOp::Ne, "!="),
+    (CompareOp::Lt, "<"),
+    (CompareOp::Le, "<="),
+    (CompareOp::Gt, ">"),
+    (CompareOp::Ge, ">="),
+];
+
+/// The DBC message a signal condition decodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalSource {
+    /// Label of the DBC the message came from.
+    pub dbc_label: String,
+    /// Frame identifier of the message.
+    pub can_id: CanId,
+    /// Imported message definition.
+    pub message: Arc<DbcMessage>,
+}
+
+/// Fields of a signal condition on a loaded DBC (REQ-TX-011).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalDraft {
+    /// Chosen message, or `None` until one is picked.
+    pub source: Option<SignalSource>,
+    /// Chosen signal name.
+    pub signal: String,
+    /// Channel carrying the message.
+    pub channel: u32,
+    /// Test kind.
+    pub test: SignalTestKind,
+    /// Operator of [`SignalTestKind::Compare`].
+    pub op: CompareOp,
+    /// Threshold or comparison value, physical units.
+    pub value_text: String,
+}
+
+impl Default for SignalDraft {
+    fn default() -> Self {
+        Self {
+            source: None,
+            signal: String::new(),
+            channel: 0,
+            test: SignalTestKind::Compare,
+            op: CompareOp::Gt,
+            value_text: "0".to_owned(),
+        }
+    }
+}
+
+impl SignalDraft {
+    fn condition(&self) -> Result<Condition, String> {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or("Choose a DBC message (load a DBC in the Signals panel first)")?;
+        if self.signal.is_empty() {
+            return Err("Choose a signal".to_owned());
+        }
+        let value = parse_finite(&self.value_text)?;
+        let test = match self.test {
+            SignalTestKind::Compare => SignalTest::Compare(self.op, value),
+            SignalTestKind::Rising => SignalTest::Rising(value),
+            SignalTestKind::Falling => SignalTest::Falling(value),
+            SignalTestKind::Crossing => SignalTest::Crossing(value),
+        };
+        SignalCondition::new_shared(
+            ChannelId::new(self.channel),
+            source.can_id,
+            Arc::clone(&source.message),
+            &self.signal,
+            test,
+        )
+        .map(Condition::signal)
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn summary(&self) -> String {
+        let name = match &self.source {
+            Some(source) => format!("{}.{}", source.message.name, self.signal),
+            None => "signal (none chosen)".to_owned(),
+        };
+        let op = COMPARE_OPS
+            .iter()
+            .find(|(op, _)| *op == self.op)
+            .map_or("?", |(_, text)| *text);
+        match self.test {
+            SignalTestKind::Compare => format!("{name} {op} {}", self.value_text.trim()),
+            other => format!(
+                "{name} {} {}",
+                other.label().to_lowercase(),
+                self.value_text.trim()
+            ),
+        }
+    }
+}
+
+/// Kinds of conditions the form offers, used to switch a leaf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeafKind {
+    /// A matching frame.
+    Frame,
+    /// A DBC signal.
+    Signal,
+    /// A time after capture start.
+    AfterStart,
+    /// N matching frames inside a window.
+    Count,
+}
+
+impl LeafKind {
+    /// All kinds, in form order.
+    pub const ALL: [Self; 4] = [Self::Frame, Self::Signal, Self::AfterStart, Self::Count];
+
+    /// Form label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Frame => "Frame",
+            Self::Signal => "Signal (DBC)",
+            Self::AfterStart => "Time after start",
+            Self::Count => "Count in window",
+        }
+    }
+}
+
+/// One condition of the form.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LeafDraft {
+    /// A matching frame.
+    Frame(FrameDraft),
+    /// A DBC signal.
+    Signal(SignalDraft),
+    /// Level: the given time passed since capture start.
+    AfterStart {
+        /// Delay in milliseconds.
+        ms: u64,
+    },
+    /// Event: `n` matching frames within `window_ms`.
+    Count {
+        /// Frames to count.
+        frame: FrameDraft,
+        /// Matches needed.
+        n: usize,
+        /// Window in milliseconds.
+        window_ms: u64,
+    },
+}
+
+impl LeafDraft {
+    /// A default leaf of the given kind.
+    #[must_use]
+    pub fn new(kind: LeafKind) -> Self {
+        match kind {
+            LeafKind::Frame => Self::Frame(FrameDraft::default()),
+            LeafKind::Signal => Self::Signal(SignalDraft::default()),
+            LeafKind::AfterStart => Self::AfterStart { ms: 1_000 },
+            LeafKind::Count => Self::Count {
+                frame: FrameDraft::default(),
+                n: 3,
+                window_ms: 1_000,
+            },
+        }
+    }
+
+    /// Kind of this leaf.
+    #[must_use]
+    pub const fn kind(&self) -> LeafKind {
+        match self {
+            Self::Frame(_) => LeafKind::Frame,
+            Self::Signal(_) => LeafKind::Signal,
+            Self::AfterStart { .. } => LeafKind::AfterStart,
+            Self::Count { .. } => LeafKind::Count,
+        }
+    }
+
+    /// Whether the leaf is an instantaneous event rather than a level. Two
+    /// events never coincide, so an AND may hold at most one.
+    #[must_use]
+    pub fn is_event(&self) -> bool {
+        match self {
+            Self::Frame(_) | Self::Count { .. } => true,
+            Self::Signal(signal) => signal.test != SignalTestKind::Compare,
+            Self::AfterStart { .. } => false,
+        }
+    }
+
+    fn condition(&self) -> Result<Condition, String> {
+        match self {
+            Self::Frame(frame) => Ok(Condition::frame(frame.condition()?)),
+            Self::Signal(signal) => signal.condition(),
+            Self::AfterStart { ms } => {
+                if *ms > MAX_AFTER_START_MS {
+                    return Err(format!(
+                        "Time after start must not exceed {MAX_AFTER_START_MS} ms"
+                    ));
+                }
+                Ok(Condition::after_start(Duration::from_millis(*ms)))
+            }
+            Self::Count {
+                frame,
+                n,
+                window_ms,
+            } => {
+                if !(1..=MAX_COUNT).contains(n) {
+                    return Err(format!("Count must be 1 to {MAX_COUNT}"));
+                }
+                if !(1..=MAX_WINDOW_MS).contains(window_ms) {
+                    return Err(format!("Window must be 1 to {MAX_WINDOW_MS} ms"));
+                }
+                Ok(Condition::count(
+                    Condition::frame(frame.condition()?),
+                    *n,
+                    Duration::from_millis(*window_ms),
+                ))
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            Self::Frame(frame) => frame.summary(),
+            Self::Signal(signal) => signal.summary(),
+            Self::AfterStart { ms } => format!("{ms} ms after start"),
+            Self::Count {
+                frame,
+                n,
+                window_ms,
+            } => format!("{n} x [{}] within {window_ms} ms", frame.summary()),
+        }
+    }
+}
+
+/// How the conditions of a trigger combine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Combine {
+    /// One condition.
+    Single,
+    /// All of 2 to 4 conditions hold.
+    And,
+    /// Any of 2 to 4 conditions.
+    Or,
+}
+
+impl Combine {
+    /// All modes, in form order.
+    pub const ALL: [Self; 3] = [Self::Single, Self::And, Self::Or];
+
+    /// Form label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single condition",
+            Self::And => "All of (AND)",
+            Self::Or => "Any of (OR)",
+        }
+    }
+}
+
+/// Re-arm choice of the form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RearmKind {
+    /// Fire once until re-armed.
+    Once,
+    /// Fire on every edge.
+    Every,
+    /// Fire at most once per holdoff time.
+    Holdoff,
+}
+
+impl RearmKind {
+    /// All kinds, in form order.
+    pub const ALL: [Self; 3] = [Self::Once, Self::Every, Self::Holdoff];
+
+    /// Form label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Once => "Once",
+            Self::Every => "Every",
+            Self::Holdoff => "Holdoff",
+        }
+    }
+}
+
+/// The editable definition of one trigger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerDraft {
+    /// Display name.
+    pub name: String,
+    /// How the leaves combine.
+    pub combine: Combine,
+    /// Conditions: exactly one for [`Combine::Single`], 2 to 4 otherwise.
+    pub leaves: Vec<LeafDraft>,
+    /// Re-arm policy.
+    pub rearm: RearmKind,
+    /// Holdoff in milliseconds for [`RearmKind::Holdoff`].
+    pub holdoff_ms: u64,
+    /// Frames kept before the trigger frame.
+    pub pre_frames: usize,
+    /// Frames collected after the trigger frame.
+    pub post_frames: usize,
+    /// Emit a bookmark on each firing.
+    pub bookmark: bool,
+    /// Bookmark label.
+    pub bookmark_label: String,
+    /// Emit a notification on each firing.
+    pub notify: bool,
+    /// Notification text.
+    pub notify_text: String,
+}
+
+impl TriggerDraft {
+    /// A new trigger with a frame condition, firing on every match with a
+    /// bookmark and a small pre/post capture.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            bookmark_label: name.clone(),
+            name,
+            combine: Combine::Single,
+            leaves: vec![LeafDraft::new(LeafKind::Frame)],
+            rearm: RearmKind::Every,
+            holdoff_ms: 1_000,
+            pre_frames: 5,
+            post_frames: 5,
+            bookmark: true,
+            notify: false,
+            notify_text: "Trigger fired".to_owned(),
+        }
+    }
+
+    /// Changes the combination, keeping the leaves within its bounds.
+    pub fn set_combine(&mut self, combine: Combine) {
+        self.combine = combine;
+        match combine {
+            Combine::Single => self.leaves.truncate(1),
+            Combine::And | Combine::Or => {
+                while self.leaves.len() < MIN_GROUP_LEAVES {
+                    self.leaves.push(LeafDraft::new(LeafKind::AfterStart));
+                }
+            }
+        }
+    }
+
+    /// Adds a condition to an AND/OR group; false at the bound.
+    pub fn add_leaf(&mut self) -> bool {
+        if self.combine == Combine::Single || self.leaves.len() >= MAX_GROUP_LEAVES {
+            return false;
+        }
+        self.leaves.push(LeafDraft::new(LeafKind::AfterStart));
+        true
+    }
+
+    /// Removes a condition of an AND/OR group; false at the bound.
+    pub fn remove_leaf(&mut self, index: usize) -> bool {
+        if self.combine == Combine::Single
+            || self.leaves.len() <= MIN_GROUP_LEAVES
+            || index >= self.leaves.len()
+        {
+            return false;
+        }
+        self.leaves.remove(index);
+        true
+    }
+
+    /// One-line description of the condition for the trigger list.
+    #[must_use]
+    pub fn condition_summary(&self) -> String {
+        let parts: Vec<String> = self.leaves.iter().map(LeafDraft::summary).collect();
+        match self.combine {
+            Combine::Single => parts.join(""),
+            Combine::And => format!("ALL OF ({})", parts.join(" AND ")),
+            Combine::Or => format!("ANY OF ({})", parts.join(" OR ")),
+        }
+    }
+
+    /// Validates the form and builds the typed trigger with the builder.
+    ///
+    /// The engine validates once more when the trigger is added.
+    pub fn build(&self, id: TriggerId) -> Result<TriggerConfig, String> {
+        let expected = match self.combine {
+            Combine::Single => 1..=1,
+            Combine::And | Combine::Or => MIN_GROUP_LEAVES..=MAX_GROUP_LEAVES,
+        };
+        if !expected.contains(&self.leaves.len()) {
+            return Err(format!(
+                "{} needs {} to {} conditions",
+                self.combine.label(),
+                expected.start(),
+                expected.end()
+            ));
+        }
+        let conditions = self
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| {
+                leaf.condition()
+                    .map_err(|error| format!("Condition {}: {error}", index + 1))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let condition = match self.combine {
+            Combine::Single => conditions.into_iter().next().ok_or("No condition")?,
+            Combine::And => {
+                if self.leaves.iter().filter(|leaf| leaf.is_event()).count() > 1 {
+                    return Err(
+                        "AND allows at most one event condition (frame, count, rising/falling/\
+                         crossing): two events never coincide. Use level conditions (signal \
+                         compare, time after start) for the others, or OR."
+                            .to_owned(),
+                    );
+                }
+                Condition::and(conditions)
+            }
+            Combine::Or => Condition::or(conditions),
+        };
+        let rearm = match self.rearm {
+            RearmKind::Once => RearmPolicy::Once,
+            RearmKind::Every => RearmPolicy::Every,
+            RearmKind::Holdoff => {
+                if !(1..=MAX_WINDOW_MS).contains(&self.holdoff_ms) {
+                    return Err(format!("Holdoff must be 1 to {MAX_WINDOW_MS} ms"));
+                }
+                RearmPolicy::Holdoff(Duration::from_millis(self.holdoff_ms))
+            }
+        };
+        let mut builder = TriggerBuilder::new(id, condition).rearm(rearm);
+        if self.pre_frames > MAX_CAPTURE_FRAMES || self.post_frames > MAX_CAPTURE_FRAMES {
+            return Err(format!(
+                "Pre and post frames are limited to {MAX_CAPTURE_FRAMES}"
+            ));
+        }
+        if self.pre_frames > 0 || self.post_frames > 0 {
+            builder = builder.capture(
+                CaptureConfig::new(self.pre_frames, self.post_frames)
+                    .with_max_pending(SNAPSHOT_PENDING),
+            );
+        }
+        if self.bookmark {
+            builder = builder.action(TriggerAction::bookmark(bounded_text(
+                &self.bookmark_label,
+                &self.name,
+            )?));
+        }
+        if self.notify {
+            builder = builder.action(TriggerAction::notify(bounded_text(
+                &self.notify_text,
+                &self.name,
+            )?));
+        }
+        Ok(builder.build())
+    }
+}
+
+/// Trims text, falls back to `fallback` when blank and enforces the bound.
+fn bounded_text(text: &str, fallback: &str) -> Result<String, String> {
+    let text = text.trim();
+    let text = if text.is_empty() {
+        fallback.trim()
+    } else {
+        text
+    };
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("Text is limited to {MAX_TEXT_CHARS} characters"));
+    }
+    Ok(text.to_owned())
+}
+
+fn parse_finite(text: &str) -> Result<f64, String> {
+    let value = text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("\"{}\" is not a number", text.trim()))?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("Value must be finite".to_owned())
+    }
+}
+
+/// Parses an optional hexadecimal CAN ID; blank is `None`.
+fn parse_can_id(text: &str, extended: bool) -> Result<Option<CanId>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 {
+        return Err("CAN ID must be 1 to 8 hexadecimal digits".to_owned());
+    }
+    let value = u32::from_str_radix(digits, 16)
+        .map_err(|_| format!("\"{text}\" is not a hexadecimal CAN ID"))?;
+    if extended {
+        CanId::extended(value)
+            .map(Some)
+            .ok_or_else(|| "Extended CAN ID exceeds 1FFFFFFF".to_owned())
+    } else {
+        u16::try_from(value)
+            .ok()
+            .and_then(CanId::standard)
+            .map(Some)
+            .ok_or_else(|| "Standard CAN ID exceeds 7FF; enable Extended".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::trigger::TriggerEngine;
+
+    fn frame_leaf(id: &str) -> LeafDraft {
+        LeafDraft::Frame(FrameDraft {
+            id_text: id.to_owned(),
+            ..FrameDraft::default()
+        })
+    }
+
+    #[test]
+    fn default_draft_builds_with_bookmark_and_capture() {
+        let draft = TriggerDraft::new("T1");
+        let config = draft.build(TriggerId(1)).unwrap();
+        assert_eq!(config.rearm, RearmPolicy::Every);
+        assert_eq!(config.actions, vec![TriggerAction::bookmark("T1")]);
+        assert_eq!(config.capture.unwrap().pre_frames, 5);
+        let mut engine = TriggerEngine::new(Default::default());
+        engine.add(config).unwrap();
+    }
+
+    #[test]
+    fn frame_fields_are_validated_without_panicking() {
+        let mut draft = TriggerDraft::new("T");
+        for (id, ext, ok) in [
+            ("123", false, true),
+            ("0x7FF", false, true),
+            ("800", false, false),
+            ("1FFFFFFF", true, true),
+            ("20000000", true, false),
+            ("zz", false, false),
+            ("123456789", true, false),
+            ("", false, true),
+        ] {
+            draft.leaves = vec![LeafDraft::Frame(FrameDraft {
+                id_text: id.to_owned(),
+                extended: ext,
+                ..FrameDraft::default()
+            })];
+            assert_eq!(draft.build(TriggerId(1)).is_ok(), ok, "{id} ext={ext}");
+        }
+        let mut frame = FrameDraft {
+            data_text: "12 34".to_owned(),
+            mask_text: "FF".to_owned(),
+            ..FrameDraft::default()
+        };
+        assert!(frame.condition().is_err());
+        frame.mask_text = "FF 0F".to_owned();
+        assert!(frame.condition().is_ok());
+        frame.data_text.clear();
+        assert!(frame.condition().is_err());
+        frame.data_text = "ab".repeat(65);
+        frame.mask_text.clear();
+        assert!(frame.condition().is_err());
+    }
+
+    #[test]
+    fn groups_enforce_bounds_and_at_most_one_event_under_and() {
+        let mut draft = TriggerDraft::new("T");
+        draft.set_combine(Combine::And);
+        assert_eq!(draft.leaves.len(), 2);
+        draft.leaves = vec![frame_leaf("123"), frame_leaf("124")];
+        let error = draft.build(TriggerId(1)).unwrap_err();
+        assert!(error.contains("at most one event"), "{error}");
+        draft.leaves = vec![frame_leaf("123"), LeafDraft::new(LeafKind::AfterStart)];
+        assert!(draft.build(TriggerId(1)).is_ok());
+        draft.set_combine(Combine::Or);
+        draft.leaves = vec![frame_leaf("123"), frame_leaf("124")];
+        assert!(draft.build(TriggerId(1)).is_ok());
+        while draft.add_leaf() {}
+        assert_eq!(draft.leaves.len(), MAX_GROUP_LEAVES);
+        draft.leaves.push(frame_leaf("1"));
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.leaves.pop();
+        assert!(draft.remove_leaf(0) && draft.remove_leaf(0));
+        assert!(!draft.remove_leaf(0), "an OR keeps two conditions");
+        draft.set_combine(Combine::Single);
+        assert_eq!(draft.leaves.len(), 1);
+    }
+
+    #[test]
+    fn time_count_and_rearm_fields_are_bounded() {
+        let mut draft = TriggerDraft::new("T");
+        draft.leaves = vec![LeafDraft::AfterStart {
+            ms: MAX_AFTER_START_MS + 1,
+        }];
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.leaves = vec![LeafDraft::Count {
+            frame: FrameDraft::default(),
+            n: MAX_COUNT + 1,
+            window_ms: 10,
+        }];
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.leaves = vec![LeafDraft::Count {
+            frame: FrameDraft::default(),
+            n: 2,
+            window_ms: 0,
+        }];
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.leaves = vec![LeafDraft::new(LeafKind::Count)];
+        assert!(draft.build(TriggerId(1)).is_ok());
+        draft.rearm = RearmKind::Holdoff;
+        draft.holdoff_ms = 0;
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.holdoff_ms = 250;
+        assert_eq!(
+            draft.build(TriggerId(1)).unwrap().rearm,
+            RearmPolicy::Holdoff(Duration::from_millis(250))
+        );
+        draft.pre_frames = MAX_CAPTURE_FRAMES + 1;
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.pre_frames = 0;
+        draft.post_frames = 0;
+        assert!(draft.build(TriggerId(1)).unwrap().capture.is_none());
+        draft.notify = true;
+        draft.notify_text = "x".repeat(MAX_TEXT_CHARS + 1);
+        assert!(draft.build(TriggerId(1)).is_err());
+    }
+
+    #[test]
+    fn signal_conditions_resolve_against_the_demo_dbc() {
+        let entry = crate::dbc_library::import_text(
+            canexus_core::dbc::DbcSourceId::new(1),
+            "demo".to_owned(),
+            None,
+            crate::dbc_library::DEMO_DBC,
+            false,
+        )
+        .unwrap();
+        let message = entry.messages.first().expect("demo message").clone();
+        let signal = message
+            .message
+            .signals
+            .first()
+            .expect("signal")
+            .name
+            .clone();
+        let mut draft = TriggerDraft::new("S");
+        let mut leaf = SignalDraft {
+            source: Some(SignalSource {
+                dbc_label: "demo".to_owned(),
+                can_id: message.can_id,
+                message: Arc::clone(&message.message),
+            }),
+            signal,
+            ..SignalDraft::default()
+        };
+        draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
+        assert!(draft.build(TriggerId(1)).is_ok());
+        assert!(!draft.leaves[0].is_event());
+        leaf.test = SignalTestKind::Crossing;
+        assert!(LeafDraft::Signal(leaf.clone()).is_event());
+        leaf.value_text = "nan".to_owned();
+        draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
+        assert!(draft.build(TriggerId(1)).is_err());
+        leaf.value_text = "abc".to_owned();
+        draft.leaves = vec![LeafDraft::Signal(leaf.clone())];
+        assert!(draft.build(TriggerId(1)).is_err());
+        draft.leaves = vec![LeafDraft::Signal(SignalDraft::default())];
+        assert!(draft.build(TriggerId(1)).is_err());
+    }
+
+    #[test]
+    fn summary_describes_the_condition() {
+        let mut draft = TriggerDraft::new("T");
+        draft.leaves = vec![frame_leaf("0x123")];
+        assert_eq!(draft.condition_summary(), "Frame any ch ID 0x123");
+        draft.set_combine(Combine::Or);
+        draft.leaves = vec![frame_leaf("1"), LeafDraft::AfterStart { ms: 50 }];
+        assert_eq!(
+            draft.condition_summary(),
+            "ANY OF (Frame any ch ID 0x1 OR 50 ms after start)"
+        );
+    }
+}

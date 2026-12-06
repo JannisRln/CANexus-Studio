@@ -1,0 +1,1116 @@
+//! egui rendering and command logic of the Trigger panel (DEV-041).
+//!
+//! The panel owns the editable trigger list. Definitions are built only with
+//! the typed builder from form controls (see [`crate::trigger_model`]); there
+//! is no text syntax. It talks to the trigger host of the running capture
+//! through a [`TriggerLink`]: commands go through a bounded queue (a local
+//! outbox retries when it is full) and the status is a published snapshot, so
+//! the UI thread never blocks and never evaluates triggers.
+//!
+//! # Lifecycle
+//!
+//! Definitions are session-only: they live in this panel, are not persisted
+//! and are not part of the saved workspace layout. Each capture session has a
+//! fresh engine. When a new session starts the panel re-sends every
+//! definition, so engine state (counters, snapshots, bookmarks, history)
+//! starts from zero while definitions are kept. After a capture stops, the
+//! last status stays visible until the next session starts.
+
+use std::{collections::VecDeque, sync::Arc};
+
+use canexus_core::{
+    can::CanFrame,
+    event::Observed,
+    trigger::{SnapshotFlags, TriggerId, TriggerSnapshot},
+};
+use eframe::egui;
+
+use crate::{
+    capture::{TriggerLink, TriggerSendError},
+    dbc_library::DbcLibrary,
+    diagnostics::hex,
+    trigger_host::{
+        TriggerCommand, TriggerRowStatus, TriggerStatus, MAX_BOOKMARKS, MAX_DEFINITIONS,
+        MAX_NOTIFICATIONS, MAX_SNAPSHOTS,
+    },
+    trigger_model::{
+        Combine, DirectionFilter, FrameDraft, LeafDraft, LeafKind, RearmKind, SignalDraft,
+        SignalSource, SignalTestKind, TriggerDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES,
+        MAX_GROUP_LEAVES, MAX_WINDOW_MS,
+    },
+};
+
+/// Maximum DBC messages offered in the picker at once.
+const PICKER_LIMIT: usize = 200;
+/// Payload bytes drawn per frame line of a snapshot detail.
+const DETAIL_BYTES: usize = 8;
+/// Frames drawn per snapshot detail section.
+const DETAIL_FRAMES: usize = 40;
+/// Commands the outbox may hold; larger bursts are dropped with a message.
+const OUTBOX_LIMIT: usize = 4 * MAX_DEFINITIONS + 8;
+
+/// One definition in the list.
+struct Definition {
+    /// Stable identity inside the panel.
+    key: u64,
+    /// Identifier of the current engine slot (changes on edit).
+    engine_id: TriggerId,
+    draft: TriggerDraft,
+    enabled: bool,
+}
+
+/// The open editor form.
+struct Editor {
+    /// Definition being edited, or `None` for a new one.
+    target: Option<u64>,
+    draft: TriggerDraft,
+    error: Option<String>,
+    picker_filter: String,
+}
+
+/// State of the Trigger panel.
+pub struct TriggerPanel {
+    defs: Vec<Definition>,
+    next_key: u64,
+    next_engine_id: u32,
+    editor: Option<Editor>,
+    outbox: VecDeque<TriggerCommand>,
+    session: Option<u64>,
+    status: Arc<TriggerStatus>,
+    selected_snapshot: Option<(TriggerId, u64)>,
+    message: Option<String>,
+}
+
+impl Default for TriggerPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TriggerPanel {
+    /// An empty panel with no triggers.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            defs: Vec::new(),
+            next_key: 1,
+            next_engine_id: 1,
+            editor: None,
+            outbox: VecDeque::new(),
+            session: None,
+            status: Arc::new(TriggerStatus::default()),
+            selected_snapshot: None,
+            message: None,
+        }
+    }
+
+    /// Number of defined triggers.
+    #[cfg(test)]
+    pub(crate) fn definition_count(&self) -> usize {
+        self.defs.len()
+    }
+
+    fn allocate_engine_id(&mut self) -> TriggerId {
+        let id = self.next_engine_id;
+        self.next_engine_id = self.next_engine_id.saturating_add(1);
+        TriggerId(id)
+    }
+
+    fn enqueue(&mut self, command: TriggerCommand) {
+        if self.session.is_none() {
+            return;
+        }
+        if self.outbox.len() >= OUTBOX_LIMIT {
+            self.message = Some("Too many pending trigger commands; restart capture".to_owned());
+            return;
+        }
+        self.outbox.push_back(command);
+    }
+
+    /// Adds a trigger from a draft (enabled), validating it first.
+    pub fn add_definition(&mut self, draft: TriggerDraft) -> Result<u64, String> {
+        if self.defs.len() >= MAX_DEFINITIONS {
+            return Err(format!("At most {MAX_DEFINITIONS} triggers"));
+        }
+        let engine_id = self.allocate_engine_id();
+        let config = draft.build(engine_id)?;
+        let key = self.next_key;
+        self.next_key += 1;
+        self.defs.push(Definition {
+            key,
+            engine_id,
+            draft,
+            enabled: true,
+        });
+        self.enqueue(TriggerCommand::Add {
+            config,
+            enabled: true,
+        });
+        Ok(key)
+    }
+
+    /// Replaces a definition. The engine cannot edit in place: the old slot
+    /// is disabled and a new one added, which resets this trigger's counters
+    /// and history.
+    pub fn update_definition(&mut self, key: u64, draft: TriggerDraft) -> Result<(), String> {
+        let new_id = TriggerId(self.next_engine_id);
+        let config = draft.build(new_id)?;
+        let index = self
+            .defs
+            .iter()
+            .position(|def| def.key == key)
+            .ok_or("The trigger no longer exists")?;
+        self.next_engine_id = self.next_engine_id.saturating_add(1);
+        let old_id = self.defs[index].engine_id;
+        let enabled = self.defs[index].enabled;
+        self.defs[index].engine_id = new_id;
+        self.defs[index].draft = draft;
+        self.enqueue(TriggerCommand::Remove(old_id));
+        self.enqueue(TriggerCommand::Add { config, enabled });
+        Ok(())
+    }
+
+    /// Deletes a definition.
+    pub fn remove_definition(&mut self, key: u64) {
+        if let Some(index) = self.defs.iter().position(|def| def.key == key) {
+            let def = self.defs.remove(index);
+            self.enqueue(TriggerCommand::Remove(def.engine_id));
+        }
+    }
+
+    /// Enables or disables a definition.
+    pub fn set_enabled(&mut self, key: u64, enabled: bool) {
+        if let Some(def) = self.defs.iter_mut().find(|def| def.key == key) {
+            def.enabled = enabled;
+            let id = def.engine_id;
+            self.enqueue(TriggerCommand::SetEnabled(id, enabled));
+        }
+    }
+
+    /// Re-arms a `Once` trigger.
+    pub fn rearm(&mut self, key: u64) {
+        if let Some(def) = self.defs.iter().find(|def| def.key == key) {
+            let id = def.engine_id;
+            self.enqueue(TriggerCommand::Rearm(id));
+        }
+    }
+
+    /// Follows the capture link: detects a new session (re-sending all
+    /// definitions to the fresh engine), flushes the outbox without blocking
+    /// and takes the latest status.
+    pub fn sync(&mut self, link: Option<&TriggerLink>) {
+        let Some(link) = link else {
+            // No live capture: keep the last status, queue nothing.
+            self.session = None;
+            self.outbox.clear();
+            return;
+        };
+        if self.session != Some(link.session()) {
+            self.session = Some(link.session());
+            self.outbox.clear();
+            self.status = Arc::new(TriggerStatus::default());
+            self.selected_snapshot = None;
+            let commands: Vec<TriggerCommand> = self
+                .defs
+                .iter()
+                .filter_map(|def| {
+                    def.draft
+                        .build(def.engine_id)
+                        .ok()
+                        .map(|config| TriggerCommand::Add {
+                            config,
+                            enabled: def.enabled,
+                        })
+                })
+                .collect();
+            self.outbox.extend(commands);
+        }
+        while let Some(command) = self.outbox.pop_front() {
+            match link.send(command.clone()) {
+                Ok(()) => {}
+                Err(TriggerSendError::QueueFull) => {
+                    self.outbox.push_front(command);
+                    break;
+                }
+                Err(TriggerSendError::Closed) => {
+                    self.outbox.clear();
+                    break;
+                }
+            }
+        }
+        self.status = link.status();
+    }
+
+    /// Latest status (tests).
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> &Arc<TriggerStatus> {
+        &self.status
+    }
+
+    /// Draws the panel and returns a Trace sequence to jump to, if a bookmark
+    /// was clicked.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        link: Option<&TriggerLink>,
+        library: &DbcLibrary,
+    ) -> Option<u64> {
+        self.sync(link);
+        if link.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let mut jump = None;
+        egui::ScrollArea::vertical()
+            .id_salt("trigger-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.header(ui, link.is_some());
+                if self.editor.is_some() {
+                    ui.separator();
+                    self.editor_ui(ui, library);
+                }
+                ui.separator();
+                self.list_ui(ui);
+                ui.separator();
+                jump = self.bookmarks_ui(ui);
+                self.notifications_ui(ui);
+                ui.separator();
+                self.snapshots_ui(ui);
+                ui.separator();
+                Self::unavailable_ui(ui, &self.status);
+            });
+        jump
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, live: bool) {
+        ui.horizontal_wrapped(|ui| {
+            let can_add = self.defs.len() < MAX_DEFINITIONS && self.editor.is_none();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add trigger"))
+                .clicked()
+            {
+                self.editor = Some(Editor {
+                    target: None,
+                    draft: TriggerDraft::new(format!("Trigger {}", self.next_key)),
+                    error: None,
+                    picker_filter: String::new(),
+                });
+            }
+            let text = if live {
+                format!(
+                    "Capture running · {} frame(s) evaluated",
+                    self.status.engine.frames
+                )
+            } else {
+                "No live capture: triggers apply when capture starts".to_owned()
+            };
+            ui.label(text);
+        });
+        ui.label(
+            "Triggers apply per capture session and are not saved. Starting capture again \
+             keeps the definitions and resets counters, bookmarks and snapshots.",
+        );
+        if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong(format!("Triggers ({}/{MAX_DEFINITIONS})", self.defs.len()));
+        if self.defs.is_empty() {
+            ui.label("No triggers. Use Add trigger to define one.");
+            return;
+        }
+        enum Act {
+            Edit(u64),
+            Delete(u64),
+            Enable(u64, bool),
+            Rearm(u64),
+        }
+        let mut act = None;
+        let status = Arc::clone(&self.status);
+        for def in &self.defs {
+            let row = status.rows.iter().find(|row| row.id == def.engine_id);
+            ui.push_id(def.key, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut enabled = def.enabled;
+                    if ui.checkbox(&mut enabled, "Enabled").changed() {
+                        act = Some(Act::Enable(def.key, enabled));
+                    }
+                    ui.strong(&def.draft.name);
+                    if ui.button("Edit").clicked() {
+                        act = Some(Act::Edit(def.key));
+                    }
+                    if ui.button("Delete").clicked() {
+                        act = Some(Act::Delete(def.key));
+                    }
+                    if row.is_some_and(|row| row.disarmed)
+                        && ui
+                            .button("Re-arm")
+                            .on_hover_text("This Once trigger already fired")
+                            .clicked()
+                    {
+                        act = Some(Act::Rearm(def.key));
+                    }
+                });
+                ui.label(format!(
+                    "{} · {} · pre {} / post {} frames",
+                    def.draft.condition_summary(),
+                    rearm_text(&def.draft),
+                    def.draft.pre_frames,
+                    def.draft.post_frames,
+                ));
+                ui.label(row_status_text(row));
+                ui.add_space(4.0);
+            });
+        }
+        match act {
+            Some(Act::Enable(key, enabled)) => self.set_enabled(key, enabled),
+            Some(Act::Rearm(key)) => self.rearm(key),
+            Some(Act::Delete(key)) => {
+                if self.editor.as_ref().is_some_and(|e| e.target == Some(key)) {
+                    self.editor = None;
+                }
+                self.remove_definition(key);
+            }
+            Some(Act::Edit(key)) => {
+                if let Some(def) = self.defs.iter().find(|def| def.key == key) {
+                    self.editor = Some(Editor {
+                        target: Some(key),
+                        draft: def.draft.clone(),
+                        error: None,
+                        picker_filter: String::new(),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        ui.strong(if editor.target.is_some() {
+            "Edit trigger"
+        } else {
+            "New trigger"
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut editor.draft.name).desired_width(160.0));
+            egui::ComboBox::from_id_salt("trigger-combine")
+                .selected_text(editor.draft.combine.label())
+                .show_ui(ui, |ui| {
+                    for combine in Combine::ALL {
+                        if ui
+                            .selectable_label(editor.draft.combine == combine, combine.label())
+                            .clicked()
+                        {
+                            editor.draft.set_combine(combine);
+                        }
+                    }
+                });
+        });
+        let mut remove = None;
+        let leaf_count = editor.draft.leaves.len();
+        let filter = &mut editor.picker_filter;
+        for (index, leaf) in editor.draft.leaves.iter_mut().enumerate() {
+            ui.push_id(("leaf", index), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Condition {}", index + 1));
+                    egui::ComboBox::from_id_salt("kind")
+                        .selected_text(leaf.kind().label())
+                        .show_ui(ui, |ui| {
+                            for kind in LeafKind::ALL {
+                                if ui
+                                    .selectable_label(leaf.kind() == kind, kind.label())
+                                    .clicked()
+                                    && leaf.kind() != kind
+                                {
+                                    *leaf = LeafDraft::new(kind);
+                                }
+                            }
+                        });
+                    if leaf_count > 2
+                        && editor.draft.combine != Combine::Single
+                        && ui.button("Remove condition").clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+                leaf_ui(ui, leaf, library, filter);
+            });
+        }
+        if let Some(index) = remove {
+            editor.draft.remove_leaf(index);
+        }
+        if editor.draft.combine != Combine::Single
+            && ui
+                .add_enabled(
+                    editor.draft.leaves.len() < MAX_GROUP_LEAVES,
+                    egui::Button::new("Add condition"),
+                )
+                .clicked()
+        {
+            editor.draft.add_leaf();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Re-arm");
+            egui::ComboBox::from_id_salt("trigger-rearm")
+                .selected_text(editor.draft.rearm.label())
+                .show_ui(ui, |ui| {
+                    for kind in RearmKind::ALL {
+                        ui.selectable_value(&mut editor.draft.rearm, kind, kind.label());
+                    }
+                });
+            if editor.draft.rearm == RearmKind::Holdoff {
+                ui.add(
+                    egui::DragValue::new(&mut editor.draft.holdoff_ms)
+                        .range(1..=MAX_WINDOW_MS)
+                        .suffix(" ms"),
+                );
+            }
+            ui.label("Pre-trigger frames");
+            ui.add(
+                egui::DragValue::new(&mut editor.draft.pre_frames).range(0..=MAX_CAPTURE_FRAMES),
+            );
+            ui.label("Post-trigger frames");
+            ui.add(
+                egui::DragValue::new(&mut editor.draft.post_frames).range(0..=MAX_CAPTURE_FRAMES),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Actions");
+            ui.checkbox(&mut editor.draft.bookmark, "Bookmark");
+            if editor.draft.bookmark {
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.draft.bookmark_label)
+                        .hint_text("label")
+                        .desired_width(120.0),
+                );
+            }
+            ui.checkbox(&mut editor.draft.notify, "Notify");
+            if editor.draft.notify {
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.draft.notify_text)
+                        .hint_text("text")
+                        .desired_width(140.0),
+                );
+            }
+        });
+        if let Some(error) = &editor.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Apply trigger").clicked() {
+                apply = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if apply {
+            let result = match editor.target {
+                Some(key) => self.update_definition(key, editor.draft.clone()),
+                None => self.add_definition(editor.draft.clone()).map(|_| ()),
+            };
+            match result {
+                Ok(()) => {
+                    self.message = None;
+                    return;
+                }
+                Err(error) => editor.error = Some(error),
+            }
+        }
+        if !cancel {
+            self.editor = Some(editor);
+        }
+    }
+
+    fn bookmarks_ui(&self, ui: &mut egui::Ui) -> Option<u64> {
+        let mut jump = None;
+        let status = &self.status;
+        ui.strong(format!(
+            "Bookmarks ({}/{MAX_BOOKMARKS}, {} dropped)",
+            status.bookmarks.len(),
+            status.bookmarks_dropped
+        ));
+        if status.bookmarks.is_empty() {
+            ui.label("No bookmarks yet");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("trigger-bookmarks")
+            .max_height(110.0)
+            .show(ui, |ui| {
+                for (index, bookmark) in status.bookmarks.iter().enumerate().rev() {
+                    let text = format!(
+                        "{:>9.3} ms · {} #{} · {}{}",
+                        bookmark.at.as_secs_f64() * 1000.0,
+                        self.trigger_name(bookmark.trigger),
+                        bookmark.firing,
+                        bookmark.label,
+                        bookmark
+                            .sequence
+                            .map_or(String::new(), |seq| format!(" · sequence {seq}")),
+                    );
+                    ui.push_id(("bookmark", index), |ui| match bookmark.sequence {
+                        Some(sequence) => {
+                            if ui
+                                .selectable_label(false, text)
+                                .on_hover_text("Show this frame in the Trace")
+                                .clicked()
+                            {
+                                jump = Some(sequence);
+                            }
+                        }
+                        None => {
+                            ui.label(text);
+                        }
+                    });
+                }
+            });
+        jump
+    }
+
+    fn notifications_ui(&self, ui: &mut egui::Ui) {
+        let status = &self.status;
+        ui.strong(format!(
+            "Notifications ({}/{MAX_NOTIFICATIONS}, {} dropped)",
+            status.notifications.len(),
+            status.notifications_dropped
+        ));
+        if status.notifications.is_empty() {
+            ui.label("No notifications yet");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("trigger-notifications")
+            .max_height(90.0)
+            .show(ui, |ui| {
+                for notification in status.notifications.iter().rev() {
+                    ui.label(format!(
+                        "{:>9.3} ms · {} #{} · {}",
+                        notification.at.as_secs_f64() * 1000.0,
+                        self.trigger_name(notification.trigger),
+                        notification.firing,
+                        notification.text,
+                    ));
+                }
+            });
+    }
+
+    fn snapshots_ui(&mut self, ui: &mut egui::Ui) {
+        let status = Arc::clone(&self.status);
+        ui.strong(format!(
+            "Snapshots ({}/{MAX_SNAPSHOTS}, {} dropped)",
+            status.snapshots.len(),
+            status.snapshots_dropped
+        ));
+        if status.snapshots.is_empty() {
+            ui.label("No completed snapshots yet");
+        }
+        for snapshot in status.snapshots.iter().rev() {
+            let key = (snapshot.trigger, snapshot.firing_sequence);
+            let selected = self.selected_snapshot == Some(key);
+            let label = snapshot_summary(snapshot, &self.trigger_name(snapshot.trigger));
+            ui.push_id(key.1 ^ (u64::from(key.0 .0) << 40), |ui| {
+                if ui.selectable_label(selected, label).clicked() {
+                    self.selected_snapshot = if selected { None } else { Some(key) };
+                }
+                if selected {
+                    snapshot_detail(ui, snapshot);
+                }
+            });
+        }
+    }
+
+    fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
+        ui.label(
+            "Not available in this increment: Start TX, Stop TX, Start logging, Stop logging, \
+             Invoke script. Triggers never transmit.",
+        );
+        if status.undispatched_actions > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "{} action(s) were not run because they are not available",
+                    status.undispatched_actions
+                ),
+            );
+        }
+    }
+
+    fn trigger_name(&self, id: TriggerId) -> String {
+        self.defs
+            .iter()
+            .find(|def| def.engine_id == id)
+            .map_or_else(
+                || format!("Trigger (removed) {}", id.0),
+                |def| def.draft.name.clone(),
+            )
+    }
+}
+
+fn rearm_text(draft: &TriggerDraft) -> String {
+    match draft.rearm {
+        RearmKind::Once => "Once".to_owned(),
+        RearmKind::Every => "Every".to_owned(),
+        RearmKind::Holdoff => format!("Holdoff {} ms", draft.holdoff_ms),
+    }
+}
+
+fn row_status_text(row: Option<&TriggerRowStatus>) -> String {
+    let Some(row) = row else {
+        return "Status: waiting for a capture".to_owned();
+    };
+    if let Some(error) = &row.error {
+        return format!("Rejected: {error}");
+    }
+    let last = row.last_fire.map_or("never".to_owned(), |at| {
+        format!("{:.3} ms", at.as_secs_f64() * 1000.0)
+    });
+    let state = if !row.enabled {
+        "disabled"
+    } else if row.disarmed {
+        "disarmed (Once)"
+    } else {
+        "armed"
+    };
+    format!(
+        "Status: {state} · fired {} · suppressed {} (once {}, holdoff {}) · last {last} · \
+         snapshots {} (suppressed {})",
+        row.stats.fires,
+        row.stats.suppressed_once + row.stats.suppressed_holdoff,
+        row.stats.suppressed_once,
+        row.stats.suppressed_holdoff,
+        row.stats.snapshots_completed,
+        row.stats.snapshots_suppressed,
+    )
+}
+
+fn snapshot_summary(snapshot: &TriggerSnapshot, name: &str) -> String {
+    let flags = flag_names(&snapshot.flags);
+    format!(
+        "{name} #{} at {:.3} ms · pre {}/{} · post {}/{}{}",
+        snapshot.firing_sequence,
+        snapshot.fired_at.as_secs_f64() * 1000.0,
+        snapshot.pre.len(),
+        snapshot.pre_requested,
+        snapshot.post.len(),
+        snapshot.post_requested,
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", flags.join(", "))
+        },
+    )
+}
+
+/// Names of the degradation flags that are set.
+fn flag_names(flags: &SnapshotFlags) -> Vec<String> {
+    let mut names = Vec::new();
+    if flags.pre_history_short {
+        names.push("pre-history short".to_owned());
+    }
+    if flags.pre_byte_limited {
+        names.push("pre byte-limited".to_owned());
+    }
+    if flags.pre_missing_events > 0 {
+        names.push(format!("{} pre missing event(s)", flags.pre_missing_events));
+    }
+    if flags.post_incomplete {
+        names.push("post incomplete".to_owned());
+    }
+    if flags.post_missing_events > 0 {
+        names.push(format!(
+            "{} post missing event(s)",
+            flags.post_missing_events
+        ));
+    }
+    names
+}
+
+fn snapshot_detail(ui: &mut egui::Ui, snapshot: &TriggerSnapshot) {
+    ui.indent("snapshot-detail", |ui| {
+        let flags = flag_names(&snapshot.flags);
+        if flags.is_empty() {
+            ui.label("Complete: no degradation flags");
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Flags: {}", flags.join(", ")),
+            );
+        }
+        match &snapshot.trigger_frame {
+            Some(frame) => {
+                ui.label("Trigger frame");
+                ui.monospace(frame_line(frame));
+            }
+            None => {
+                ui.label("Trigger frame: none (time-driven firing)");
+            }
+        }
+        for (title, frames) in [
+            ("Pre-trigger", &snapshot.pre),
+            ("Post-trigger", &snapshot.post),
+        ] {
+            ui.label(format!("{title} frames: {}", frames.len()));
+            for frame in frames.iter().take(DETAIL_FRAMES) {
+                ui.monospace(frame_line(frame));
+            }
+            if frames.len() > DETAIL_FRAMES {
+                ui.label(format!("... {} more", frames.len() - DETAIL_FRAMES));
+            }
+        }
+    });
+}
+
+/// Hex of at most [`DETAIL_BYTES`] bytes so long FD payloads stay one line.
+fn data_preview(data: &[u8]) -> String {
+    if data.len() > DETAIL_BYTES {
+        format!("{} ...", hex(&data[..DETAIL_BYTES]))
+    } else {
+        hex(data)
+    }
+}
+
+fn frame_line(frame: &Observed<CanFrame>) -> String {
+    let ms = frame
+        .timestamp
+        .elapsed_ns()
+        .map_or(f64::NAN, |ns| ns as f64 / 1e6);
+    format!(
+        "{:>8} {ms:>10.3} ms ch {} {:?} 0x{:X}{} [{}] {}",
+        frame.id.sequence,
+        frame.channel.get(),
+        frame.direction,
+        frame.value.id().raw(),
+        if frame.value.id().is_extended() {
+            "x"
+        } else {
+            ""
+        },
+        frame.value.data_len(),
+        data_preview(frame.value.data()),
+    )
+}
+
+fn leaf_ui(ui: &mut egui::Ui, leaf: &mut LeafDraft, library: &DbcLibrary, filter: &mut String) {
+    match leaf {
+        LeafDraft::Frame(frame) => frame_ui(ui, frame),
+        LeafDraft::Signal(signal) => signal_ui(ui, signal, library, filter),
+        LeafDraft::AfterStart { ms } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("After capture start");
+                ui.add(
+                    egui::DragValue::new(ms)
+                        .range(0..=crate::trigger_model::MAX_AFTER_START_MS)
+                        .suffix(" ms"),
+                );
+            });
+        }
+        LeafDraft::Count {
+            frame,
+            n,
+            window_ms,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Fire when");
+                ui.add(egui::DragValue::new(n).range(1..=canexus_core::trigger::MAX_COUNT));
+                ui.label("matching frames arrive within");
+                ui.add(
+                    egui::DragValue::new(window_ms)
+                        .range(1..=MAX_WINDOW_MS)
+                        .suffix(" ms"),
+                );
+            });
+            frame_ui(ui, frame);
+        }
+    }
+}
+
+fn frame_ui(ui: &mut egui::Ui, frame: &mut FrameDraft) {
+    ui.horizontal_wrapped(|ui| {
+        let mut any = frame.channel.is_none();
+        if ui.checkbox(&mut any, "Any channel").changed() {
+            frame.channel = if any { None } else { Some(0) };
+        }
+        if let Some(channel) = &mut frame.channel {
+            ui.add(egui::DragValue::new(channel).range(0..=255).prefix("ch "));
+        }
+        ui.label("CAN ID (hex)");
+        ui.add(
+            egui::TextEdit::singleline(&mut frame.id_text)
+                .hint_text("any")
+                .desired_width(80.0),
+        );
+        ui.checkbox(&mut frame.extended, "Extended");
+        egui::ComboBox::from_id_salt("direction")
+            .selected_text(frame.direction.label())
+            .show_ui(ui, |ui| {
+                for direction in [
+                    DirectionFilter::Any,
+                    DirectionFilter::Rx,
+                    DirectionFilter::Tx,
+                ] {
+                    ui.selectable_value(&mut frame.direction, direction, direction.label());
+                }
+            });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Data (hex, optional)");
+        ui.add(
+            egui::TextEdit::singleline(&mut frame.data_text)
+                .hint_text("any payload")
+                .desired_width(150.0),
+        );
+        ui.label("Mask");
+        ui.add(
+            egui::TextEdit::singleline(&mut frame.mask_text)
+                .hint_text("all bits")
+                .desired_width(110.0),
+        );
+    });
+}
+
+fn signal_ui(
+    ui: &mut egui::Ui,
+    signal: &mut SignalDraft,
+    library: &DbcLibrary,
+    filter: &mut String,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let current = signal.source.as_ref().map_or_else(
+            || "Choose DBC message".to_owned(),
+            |source| format!("{} · {}", source.dbc_label, source.message.name),
+        );
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("message")
+            .selected_text(current)
+            .height(260.0)
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(filter)
+                        .hint_text("Filter messages")
+                        .desired_width(180.0),
+                );
+                chosen = message_picker(ui, library, filter);
+            });
+        if let Some(source) = chosen {
+            signal.signal = source
+                .message
+                .signals
+                .first()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            if let Some(slot) = library
+                .slots()
+                .iter()
+                .find(|slot| slot.entry.label == source.dbc_label)
+            {
+                if let crate::dbc_library::ChannelScope::Channel(channel) = slot.scope {
+                    signal.channel = channel;
+                }
+            }
+            signal.source = Some(source);
+        }
+        if let Some(source) = &signal.source {
+            egui::ComboBox::from_id_salt("signal")
+                .selected_text(if signal.signal.is_empty() {
+                    "Choose signal"
+                } else {
+                    signal.signal.as_str()
+                })
+                .height(260.0)
+                .show_ui(ui, |ui| {
+                    for candidate in source.message.signals.iter().take(PICKER_LIMIT) {
+                        ui.selectable_value(
+                            &mut signal.signal,
+                            candidate.name.clone(),
+                            &candidate.name,
+                        );
+                    }
+                });
+        }
+        ui.add(
+            egui::DragValue::new(&mut signal.channel)
+                .range(0..=255)
+                .prefix("ch "),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("test")
+            .selected_text(signal.test.label())
+            .show_ui(ui, |ui| {
+                for kind in SignalTestKind::ALL {
+                    ui.selectable_value(&mut signal.test, kind, kind.label());
+                }
+            });
+        if signal.test == SignalTestKind::Compare {
+            let text = COMPARE_OPS
+                .iter()
+                .find(|(op, _)| *op == signal.op)
+                .map_or("?", |(_, text)| *text);
+            egui::ComboBox::from_id_salt("op")
+                .selected_text(text)
+                .width(60.0)
+                .show_ui(ui, |ui| {
+                    for (op, text) in COMPARE_OPS {
+                        ui.selectable_value(&mut signal.op, op, text);
+                    }
+                });
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut signal.value_text)
+                .hint_text("value")
+                .desired_width(80.0),
+        );
+    });
+}
+
+fn message_picker(ui: &mut egui::Ui, library: &DbcLibrary, filter: &str) -> Option<SignalSource> {
+    let needle = filter.trim().to_lowercase();
+    let mut shown = 0_usize;
+    let mut any = false;
+    for slot in library.slots().iter().filter(|slot| slot.enabled) {
+        for message in &slot.entry.messages {
+            any = true;
+            let label = format!(
+                "{} · {} (0x{:X})",
+                slot.entry.label,
+                message.message.name,
+                message.can_id.raw()
+            );
+            if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if shown >= PICKER_LIMIT {
+                ui.label(format!(
+                    "More than {PICKER_LIMIT} matches; refine the filter"
+                ));
+                return None;
+            }
+            shown += 1;
+            if ui.selectable_label(false, label).clicked() {
+                return Some(SignalSource {
+                    dbc_label: slot.entry.label.clone(),
+                    can_id: message.can_id,
+                    message: Arc::clone(&message.message),
+                });
+            }
+        }
+    }
+    if !any {
+        ui.label("Load a DBC in the Signals panel first");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trigger_model::FrameDraft;
+
+    fn frame_draft(name: &str, id: &str) -> TriggerDraft {
+        let mut draft = TriggerDraft::new(name);
+        draft.leaves = vec![LeafDraft::Frame(FrameDraft {
+            id_text: id.to_owned(),
+            ..FrameDraft::default()
+        })];
+        draft
+    }
+
+    #[test]
+    fn definitions_are_queued_only_for_a_live_session_and_resent_on_a_new_one() {
+        let mut panel = TriggerPanel::new();
+        panel.add_definition(frame_draft("A", "123")).unwrap();
+        panel.add_definition(frame_draft("B", "124")).unwrap();
+        panel.set_enabled(2, false);
+        assert!(panel.outbox.is_empty(), "nothing is queued without capture");
+
+        let (link, receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link));
+        let commands: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            &commands[1],
+            TriggerCommand::Add { enabled: false, .. }
+        ));
+
+        // A restarted capture is a new session: definitions are re-sent.
+        let (link2, receiver2) = TriggerLink::detached(2);
+        panel.sync(Some(&link2));
+        assert_eq!(receiver2.try_iter().count(), 2);
+        assert_eq!(panel.definition_count(), 2);
+
+        // No more commands without changes.
+        panel.sync(Some(&link2));
+        assert_eq!(receiver2.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn full_queue_keeps_commands_in_the_outbox_without_blocking() {
+        let mut panel = TriggerPanel::new();
+        let (link, receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link));
+        for index in 0..MAX_DEFINITIONS {
+            panel
+                .add_definition(frame_draft(&format!("T{index}"), "1"))
+                .unwrap();
+            panel.sync(Some(&link));
+        }
+        // Edits (remove + add) exceed the 64 slot queue while nothing drains it.
+        for key in 1..=24_u64 {
+            panel.update_definition(key, frame_draft("E", "2")).unwrap();
+            panel.sync(Some(&link));
+        }
+        assert!(!panel.outbox.is_empty(), "queue limit reached");
+        let first: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(first.len(), 64);
+        panel.sync(Some(&link));
+        assert!(
+            panel.outbox.is_empty(),
+            "the outbox drains once there is room"
+        );
+        assert_eq!(receiver.try_iter().count(), 16);
+    }
+
+    #[test]
+    fn limits_and_errors_are_reported() {
+        let mut panel = TriggerPanel::new();
+        assert!(panel.add_definition(frame_draft("bad", "zz")).is_err());
+        for index in 0..MAX_DEFINITIONS {
+            panel
+                .add_definition(frame_draft(&format!("T{index}"), "1"))
+                .unwrap();
+        }
+        assert!(panel.add_definition(frame_draft("extra", "1")).is_err());
+        assert!(panel
+            .update_definition(9999, frame_draft("x", "1"))
+            .is_err());
+        panel.remove_definition(1);
+        assert_eq!(panel.definition_count(), MAX_DEFINITIONS - 1);
+    }
+
+    #[test]
+    fn a_new_session_clears_the_previous_status() {
+        let mut panel = TriggerPanel::new();
+        let (link, _receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link));
+        link.publish_for_test(TriggerStatus {
+            undispatched_actions: 3,
+            ..TriggerStatus::default()
+        });
+        panel.sync(Some(&link));
+        assert_eq!(panel.status().undispatched_actions, 3);
+        // Capture stopped: the last status stays visible.
+        panel.sync(None);
+        assert_eq!(panel.status().undispatched_actions, 3);
+        let (link2, _receiver2) = TriggerLink::detached(2);
+        panel.sync(Some(&link2));
+        assert_eq!(panel.status().undispatched_actions, 0);
+    }
+}
