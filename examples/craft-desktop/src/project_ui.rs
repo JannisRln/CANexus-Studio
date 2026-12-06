@@ -19,6 +19,8 @@ use canexus_project::{
 };
 use eframe::egui;
 
+use crate::channel_map_ui::ChannelMapUi;
+
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
 
@@ -65,25 +67,38 @@ impl ProjectJob {
 }
 
 /// State of the project control.
-#[derive(Default)]
 pub struct ProjectUi {
     path_text: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     error: Option<String>,
+    channels: ChannelMapUi,
 }
 
 impl ProjectUi {
-    /// Creates an empty control.
+    /// Creates an empty control using the per-user channel-map store.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_store_path(crate::channel_map_ui::default_store_path())
     }
 
-    /// True while a project file is being read (repaint hint).
+    /// Creates an empty control with an explicit channel-map store path.
+    #[must_use]
+    pub fn with_store_path(store_path: Option<PathBuf>) -> Self {
+        Self {
+            path_text: String::new(),
+            job: None,
+            open: None,
+            error: None,
+            channels: ChannelMapUi::new(store_path),
+        }
+    }
+
+    /// True while a project file or the mapping store is being read or written
+    /// (repaint hint).
     #[must_use]
     pub fn is_loading(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.channels.is_busy()
     }
 
     /// Currently open project, if any.
@@ -116,11 +131,13 @@ impl ProjectUi {
     /// Polls the background load. Returns the present DBC files of a newly
     /// opened project; a failed load changes no state except the error text.
     pub fn poll(&mut self) -> Option<Vec<PathBuf>> {
+        self.channels.poll(self.open.as_ref());
         let result = self.job.as_ref()?.poll()?;
         self.job = None;
         match result {
             Ok(project) => {
                 let dbcs = present_dbcs(&project.resources);
+                self.channels.start_load(&project);
                 self.open = Some(project);
                 Some(dbcs)
             }
@@ -179,6 +196,9 @@ impl ProjectUi {
             egui::CollapsingHeader::new("Project details")
                 .id_salt("project-details")
                 .show(ui, |ui| details(ui, project, dbc_notes));
+            egui::CollapsingHeader::new("Channel mappings")
+                .id_salt("project-channel-map")
+                .show(ui, |ui| self.channels.ui(ui));
         }
     }
 }
@@ -365,7 +385,7 @@ mod tests {
     fn missing_dbc_is_diagnosed_and_the_other_loads() {
         let dir = tempfile::tempdir().unwrap();
         let file = write_project(dir.path(), &toml("ecu", &["a.dbc", "gone.dbc"]), &["a.dbc"]);
-        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
         let project = ui.open_project().expect("project open");
         assert_eq!(project.definition.name, "ecu");
@@ -386,7 +406,7 @@ mod tests {
             &["x.dbc", "y.dbc"],
         );
         let fb = write_project(b.path(), &toml("b", &["z.dbc"]), &["z.dbc"]);
-        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         signals.load_demo_blocking(); // manual DBC
         open(&mut ui, &mut signals, &fa);
         assert_eq!(signals.dbc_library().slots().len(), 3);
@@ -407,7 +427,7 @@ mod tests {
         let (a, bad) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let fa = write_project(a.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
         let fbad = write_project(bad.path(), "this is [not toml", &[]);
-        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &fa);
         open(&mut ui, &mut signals, &fbad);
         assert!(ui.error().is_some());
@@ -421,7 +441,7 @@ mod tests {
 
     #[test]
     fn overlong_path_is_rejected_without_a_thread() {
-        let mut ui = ProjectUi::new();
+        let mut ui = ProjectUi::with_store_path(None);
         ui.request_open(&"a".repeat(MAX_PATH_BYTES + 1));
         assert!(!ui.is_loading());
         assert!(ui.error().is_some());
@@ -433,7 +453,7 @@ mod tests {
         fs::create_dir(dir.path().join("sub")).unwrap();
         write_project(dir.path(), &toml("ecu", &["a.dbc"]), &["a.dbc"]);
         let typed = dir.path().join("sub").join("..").join("canexus.toml");
-        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &typed);
         let project = ui.open_project().expect("project open");
         let shown = project.instance.context().project_dir().to_path_buf();
@@ -461,7 +481,7 @@ mod tests {
         // A sparse file over the importer's size limit fails to import.
         let big = fs::File::create(dir.path().join("bad.dbc")).unwrap();
         big.set_len(64 * 1024 * 1024).unwrap();
-        let (mut ui, mut signals) = (ProjectUi::new(), SignalWorkspace::new());
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
         assert_eq!(signals.project_dbc_count(), 1);
         assert_eq!(

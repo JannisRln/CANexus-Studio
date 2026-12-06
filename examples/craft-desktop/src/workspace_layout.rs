@@ -415,15 +415,28 @@ fn absolute_env(key: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-pub(crate) fn default_path() -> Option<PathBuf> {
-    let directory = if cfg!(windows) {
-        absolute_env("LOCALAPPDATA")?.join("CANexus Studio")
+/// Per-user state directory shared by all CANexus Studio state files
+/// (workspace layout, local channel map). Never inside an ECU project.
+///
+/// `LOCALAPPDATA/CANexus Studio` on Windows, otherwise
+/// `$XDG_STATE_HOME/canexus-studio` or `~/.local/state/canexus-studio`.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    state_dir_from(cfg!(windows), absolute_env)
+}
+
+/// Pure form of [`state_dir`] with injectable platform and environment.
+fn state_dir_from(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    Some(if windows {
+        env("LOCALAPPDATA")?.join("CANexus Studio")
     } else {
-        absolute_env("XDG_STATE_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")))?
+        env("XDG_STATE_HOME")
+            .or_else(|| env("HOME").map(|home| home.join(".local/state")))?
             .join("canexus-studio")
-    };
-    Some(directory.join("workspace-layout.json"))
+    })
+}
+
+pub(crate) fn default_path() -> Option<PathBuf> {
+    Some(state_dir()?.join("workspace-layout.json"))
 }
 
 pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
@@ -573,6 +586,32 @@ fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_dir_prefers_xdg_then_home_and_requires_absolute_paths() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| PathBuf::from(v))
+            }
+        };
+        assert_eq!(
+            state_dir_from(false, env(&[("XDG_STATE_HOME", "/x"), ("HOME", "/h")])),
+            Some(PathBuf::from("/x/canexus-studio"))
+        );
+        assert_eq!(
+            state_dir_from(false, env(&[("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/state/canexus-studio"))
+        );
+        assert_eq!(state_dir_from(false, env(&[])), None);
+        assert_eq!(
+            state_dir_from(true, env(&[("LOCALAPPDATA", "/l")])),
+            Some(PathBuf::from("/l/CANexus Studio"))
+        );
+        assert_eq!(state_dir_from(true, env(&[("HOME", "/h")])), None);
+    }
+
     use super::*;
     use crate::default_layout;
 
