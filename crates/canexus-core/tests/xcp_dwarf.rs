@@ -636,3 +636,25 @@ fn address_candidate_cannot_overflow_target_width() {
         ResolutionError::AddressOverflow
     );
 }
+
+#[test]
+fn indexed_variable_lookup_preserves_all_matches_across_many_units() {
+    let (unit, ab) = fixture_sections(4, false);
+    let mut info = Vec::new();
+    for _ in 0..1024 {
+        info.extend_from_slice(&unit);
+    }
+    let bytes = elf(&info, &ab, true, false, 2);
+    let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let matches: Vec<_> = catalog.variables(b"duplicate").map(|node| node.id).collect();
+    assert_eq!(matches.len(), 2048);
+    assert!(matches.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(catalog.variables(b"motor").count(), 1024);
+    assert_eq!(catalog.variables(b"mot").count(), 0);
+    assert_eq!(catalog.variables(b"motor.c").count(), 0);
+    let node = {
+        let temporary = String::from("active");
+        catalog.variables(temporary.as_bytes()).next().unwrap()
+    };
+    assert_eq!(node.name, Some(&b"active"[..]));
+}
