@@ -181,6 +181,65 @@ fn matching_segmented_response_start_closes_p2_once() {
     assert_eq!(c.tick(ms(140)), Err(UdsError::P2Timeout));
 }
 
+#[test]
+fn transaction_ceiling_caps_transfer_and_pending_and_client_reuses_after_expiry() {
+    let mut c = client();
+    c.begin_with_timeout(&auth(), read_did(), ms(0), ms(100))
+        .unwrap();
+    c.confirm_sent(ms(0)).unwrap();
+    assert_eq!(
+        c.on_response_start(&[0x62, 0xf1, 0x90], ms(40), ms(200)),
+        Ok(true)
+    );
+    // The segmented PDU finishes with responsePending; P2* is longer than
+    // the remaining request-wide budget.
+    assert_eq!(c.on_message(&[0x7f, 0x22, 0x78], ms(70)), Ok(None));
+    assert_eq!(
+        c.on_response_start(&[0x62, 0xf1, 0x90], ms(80), ms(200)),
+        Ok(true)
+    );
+    assert_eq!(
+        c.status(),
+        Status::WaitingResponse {
+            deadline: ms(100),
+            pending: 1
+        }
+    );
+    assert_eq!(c.tick(ms(99)), Ok(Tick::Waiting { deadline: ms(100) }));
+    assert_eq!(c.tick(ms(100)), Err(UdsError::TransactionTimeout));
+    assert_eq!(c.status(), Status::Idle);
+
+    // Failure clears the ceiling and request state; a fresh ordinary request
+    // can complete normally at the next monotonic timestamp.
+    start_again(&mut c, 100);
+    let result = done(c.on_message(&[0x62, 0xf1, 0x90, 7], ms(101)));
+    assert_eq!(result.response_bytes, [0x62, 0xf1, 0x90, 7]);
+}
+
+#[test]
+fn transaction_ceiling_covers_confirmation_and_suppression_tie() {
+    let mut c = client();
+    let request = Request::TesterPresent {
+        suppress_positive_response: true,
+    };
+    c.begin_with_timeout(&auth(), request, ms(0), ms(10))
+        .unwrap();
+    // Transaction deadline wins a tie with confirmation timeout.
+    assert_eq!(c.tick(ms(10)), Err(UdsError::TransactionTimeout));
+
+    c.begin_with_timeout(
+        &auth(),
+        Request::TesterPresent {
+            suppress_positive_response: true,
+        },
+        ms(10),
+        ms(50),
+    )
+    .unwrap();
+    c.confirm_sent(ms(11)).unwrap();
+    assert_eq!(c.tick(ms(60)), Err(UdsError::TransactionTimeout));
+}
+
 fn start_again_with(c: &mut Client, request: Request, at: u64) {
     c.begin(&auth(), request, ms(at)).unwrap();
     c.confirm_sent(ms(at)).unwrap();
