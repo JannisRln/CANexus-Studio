@@ -57,6 +57,11 @@ struct Definition {
     engine_id: TriggerId,
     draft: TriggerDraft,
     enabled: bool,
+    /// An edit the engine has not confirmed yet: the previous slot and draft,
+    /// restored if the engine rejects the new definition.
+    pending: Option<(TriggerId, TriggerDraft)>,
+    /// Why the last edit was rejected by the engine.
+    error: Option<String>,
 }
 
 /// The open editor form.
@@ -198,6 +203,8 @@ impl TriggerPanel {
             engine_id,
             draft,
             enabled: true,
+            pending: None,
+            error: None,
         });
         self.enqueue(TriggerCommand::Add {
             config,
@@ -217,13 +224,20 @@ impl TriggerPanel {
             .iter()
             .position(|def| def.key == key)
             .ok_or("The trigger no longer exists")?;
+        if self.defs[index].pending.is_some() {
+            return Err("The previous edit of this trigger is still being applied".to_owned());
+        }
         self.check_budget(&config, Some(key))?;
         self.reserve(&config);
         self.next_engine_id = self.next_engine_id.saturating_add(1);
         let old_id = self.defs[index].engine_id;
         let enabled = self.defs[index].enabled;
+        let old_draft = std::mem::replace(&mut self.defs[index].draft, draft);
         self.defs[index].engine_id = new_id;
-        self.defs[index].draft = draft;
+        self.defs[index].error = None;
+        if self.session.is_some() {
+            self.defs[index].pending = Some((old_id, old_draft));
+        }
         // One command: the host retires the old slot only after the engine
         // accepted the new definition.
         self.enqueue(TriggerCommand::Replace {
@@ -280,6 +294,9 @@ impl TriggerPanel {
             self.status = Arc::new(TriggerStatus::default());
             self.selected_snapshot = None;
             self.out_of_sync = false;
+            for def in &mut self.defs {
+                def.pending = None;
+            }
             let commands: Vec<TriggerCommand> = self
                 .defs
                 .iter()
@@ -317,6 +334,38 @@ impl TriggerPanel {
             }
         }
         self.status = link.status();
+        self.resolve_replacements();
+    }
+
+    /// Settles edits the engine has answered. A rejected replacement restores
+    /// the previous slot and draft (the old trigger kept running) and keeps
+    /// the engine's reason for the list.
+    fn resolve_replacements(&mut self) {
+        let status = Arc::clone(&self.status);
+        let mut cleanup = Vec::new();
+        for def in &mut self.defs {
+            let Some((old_id, _)) = &def.pending else {
+                continue;
+            };
+            let old_id = *old_id;
+            let Some(row) = status.rows.iter().find(|row| row.id == def.engine_id) else {
+                continue;
+            };
+            if let Some(error) = &row.error {
+                let rejected = def.engine_id;
+                if let Some((_, draft)) = def.pending.take() {
+                    def.draft = draft;
+                }
+                def.engine_id = old_id;
+                def.error = Some(format!("Edit rejected, previous version kept: {error}"));
+                cleanup.push(rejected);
+            } else {
+                def.pending = None;
+            }
+        }
+        for id in cleanup {
+            self.enqueue(TriggerCommand::Remove(id));
+        }
     }
 
     /// Latest status (tests).
@@ -397,6 +446,16 @@ impl TriggerPanel {
             engine_slot_limit(),
             engine_buffer_limit()
         ));
+        if self.status.batches_shed > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Trigger evaluation fell behind: {} batch(es), {} frame(s) were never \
+                     evaluated in this session",
+                    self.status.batches_shed, self.status.frames_shed
+                ),
+            );
+        }
         if self.out_of_sync {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -455,6 +514,9 @@ impl TriggerPanel {
                     def.draft.post_frames,
                 ));
                 ui.label(row_status_text(row));
+                if let Some(error) = &def.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 ui.add_space(4.0);
             });
         }
@@ -1204,6 +1266,52 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_replace_restores_the_previous_slot_draft_and_shows_the_error() {
+        let mut panel = TriggerPanel::new();
+        let (link, receiver) = TriggerLink::detached(1);
+        let key = panel.add_definition(frame_draft("A", "1")).unwrap();
+        panel.sync(Some(&link), Some(&link));
+        panel.update_definition(key, frame_draft("B", "2")).unwrap();
+        assert!(panel.update_definition(key, frame_draft("C", "3")).is_err());
+        assert_eq!(panel.defs[0].engine_id, TriggerId(2));
+        let row = |id, error: Option<&str>| crate::trigger_host::TriggerRowStatus {
+            id: TriggerId(id),
+            enabled: true,
+            disarmed: false,
+            stats: Default::default(),
+            last_fire: None,
+            error: error.map(str::to_owned),
+        };
+        link.publish_for_test(TriggerStatus {
+            rows: vec![
+                row(1, None),
+                row(2, Some("Rejected by the engine: BufferLimit")),
+            ],
+            ..TriggerStatus::default()
+        });
+        panel.sync(Some(&link), Some(&link));
+        let def = &panel.defs[0];
+        assert_eq!(
+            (def.engine_id, def.draft.name.as_str()),
+            (TriggerId(1), "A")
+        );
+        assert!(def.error.as_deref().unwrap().contains("BufferLimit"));
+        assert!(def.pending.is_none());
+        panel.sync(Some(&link), Some(&link));
+        let commands: Vec<_> = receiver.try_iter().collect();
+        assert!(matches!(commands.last(), Some(TriggerCommand::Remove(id)) if id.0 == 2));
+        // An accepted edit just settles.
+        panel.update_definition(key, frame_draft("D", "4")).unwrap();
+        link.publish_for_test(TriggerStatus {
+            rows: vec![row(1, None), row(3, None)],
+            ..TriggerStatus::default()
+        });
+        panel.sync(Some(&link), Some(&link));
+        assert_eq!(panel.defs[0].engine_id, TriggerId(3));
+        assert!(panel.defs[0].pending.is_none() && panel.defs[0].error.is_none());
+    }
+
+    #[test]
     fn engine_slots_and_buffer_budget_are_enforced_with_a_clear_message() {
         let mut panel = TriggerPanel::new();
         let (link, _receiver) = TriggerLink::detached(1);
@@ -1211,6 +1319,7 @@ mod tests {
         let key = panel.add_definition(frame_draft("A", "1")).unwrap();
         let mut slots = 1;
         loop {
+            panel.defs[0].pending = None; // as if the engine confirmed it
             match panel.update_definition(key, frame_draft("A", "1")) {
                 Ok(()) => slots += 1,
                 Err(error) => {
@@ -1231,10 +1340,14 @@ mod tests {
         big.post_frames = crate::trigger_model::MAX_CAPTURE_FRAMES;
         let key = panel.add_definition(big.clone()).unwrap();
         let mut accepted = 1;
-        while panel.update_definition(key, big.clone()).is_ok() {
+        while {
+            panel.defs[0].pending = None;
+            panel.update_definition(key, big.clone()).is_ok()
+        } {
             accepted += 1;
         }
         assert!(accepted < engine_slot_limit(), "{accepted}");
+        panel.defs[0].pending = None;
         let error = panel.update_definition(key, big).unwrap_err();
         assert!(error.contains("budget"), "{error}");
         assert!(panel.add_definition(frame_draft("small", "1")).is_ok());

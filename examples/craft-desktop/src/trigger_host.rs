@@ -139,6 +139,10 @@ pub struct TriggerStatus {
     pub snapshots_dropped: u64,
     /// Actions that are not available in this increment and were not run.
     pub undispatched_actions: u64,
+    /// Backlog batches never evaluated because evaluation fell behind.
+    pub batches_shed: u64,
+    /// Frames in those batches.
+    pub frames_shed: u64,
     /// Host-level problem to show to the user.
     pub notice: Option<String>,
 }
@@ -167,6 +171,8 @@ pub struct TriggerHost {
     dirty: bool,
     /// Domain time of the newest frame and the worker wall time it was fed.
     last_frame: Option<(Duration, Duration)>,
+    batches_shed: u64,
+    frames_shed: u64,
 }
 
 impl Default for TriggerHost {
@@ -192,13 +198,19 @@ impl TriggerHost {
             notice: None,
             dirty: true,
             last_frame: None,
+            batches_shed: 0,
+            frames_shed: 0,
         }
     }
 
-    /// Starts the session clock: after-start conditions count from zero,
-    /// which is tick 0 of the capture's clock domain.
-    pub fn start(&mut self) {
-        self.engine.start(Duration::ZERO);
+    // No explicit engine start: the engine takes the first observed frame's
+    // domain time as the epoch, which is correct for any adapter clock.
+
+    /// Counts a shed backlog batch of `frames` frames (never evaluated).
+    pub fn shed(&mut self, frames: usize) {
+        self.batches_shed += 1;
+        self.frames_shed += frames as u64;
+        self.dirty = true;
     }
 
     /// Records a host-level problem for the UI.
@@ -433,6 +445,8 @@ impl TriggerHost {
             notifications_dropped: self.notifications_dropped,
             snapshots_dropped: self.snapshots_dropped,
             undispatched_actions: self.undispatched,
+            batches_shed: self.batches_shed,
+            frames_shed: self.frames_shed,
             notice: self.notice.clone(),
         })
     }
@@ -655,7 +669,6 @@ mod tests {
     fn time_triggers_are_driven_between_frames_after_the_first_frame() {
         use canexus_core::trigger::TimeCondition;
         let mut host = TriggerHost::new();
-        host.start();
         let config = TriggerBuilder::new(
             TriggerId(1),
             Condition::Time(TimeCondition::AfterStart(Duration::from_secs(1))),
@@ -674,6 +687,34 @@ mod tests {
         let status = host.status();
         assert_eq!(status.rows[0].stats.fires, 1);
         assert_eq!(status.bookmarks[0].sequence, None, "time-driven firing");
+    }
+
+    #[test]
+    fn shed_batches_are_counted_persistently() {
+        let mut host = TriggerHost::new();
+        host.shed(4);
+        host.note("transient");
+        host.note("overwritten");
+        host.shed(4);
+        let status = host.status();
+        assert_eq!((status.batches_shed, status.frames_shed), (2, 8));
+    }
+
+    #[test]
+    fn the_first_frame_sets_the_epoch_for_any_clock_origin() {
+        use canexus_core::trigger::TimeCondition;
+        let mut host = TriggerHost::new();
+        let config = TriggerBuilder::new(
+            TriggerId(1),
+            Condition::Time(TimeCondition::AfterStart(Duration::from_secs(1))),
+        )
+        .build();
+        add(&mut host, config, true);
+        // The adapter clock starts at 1 hour, not zero.
+        host.feed(&[frame(0, 3_600_000, 1)], Duration::ZERO);
+        assert_eq!(host.status().rows[0].stats.fires, 0);
+        host.tick(Duration::from_millis(1_100));
+        assert_eq!(host.status().rows[0].stats.fires, 1);
     }
 
     #[test]

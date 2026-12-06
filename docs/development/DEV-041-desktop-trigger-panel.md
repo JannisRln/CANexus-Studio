@@ -41,7 +41,9 @@ The last 16 completed `TriggerSnapshot`s are kept (`Arc`-shared, oldest dropped,
 - **Slots:** an edit sends one `Replace` command; the host adds the new slot and retires the old one only if the engine accepted the new one. The panel counts the session's engine slots (64) and refuses an add/edit with "restart capture to reclaim slots" instead of consuming the last slot.
 - **Buffer budget:** the panel reserves `pre*(pending+1)+post*pending` frames per slot (the engine formula, hidden slots included) against the engine's 262 144 frame budget, shows the usage, and refuses before the engine would. Per-trigger frame counts are limited to 1 000.
 - **Bounded worker:** delivered batches queue in a backlog; each worker iteration evaluates at most 64 batches or 2 ms, then moves on to transmit polling. Nothing is dropped unless the backlog exceeds 512 batches (then the oldest are shed, the notice is shown and the engine sees sequence gaps).
-- **Time:** `engine.start(0)` at session start; each iteration with an empty backlog calls `on_time(newest frame domain time + wall time since it was fed)`. Before the first frame of a session the domain clock is unknown, so time triggers wait for it.
+- **Time:** the engine epoch is the first fed frame's domain time (no explicit start, so any adapter clock origin works); each iteration with an empty backlog calls `on_time(newest frame domain time + wall time since it was fed)`. Before the first frame of a session the domain clock is unknown, so time triggers wait for it.
+- **Shed batches:** `TriggerStatus::batches_shed`/`frames_shed` are persistent counters shown in the panel.
+- **Rejected edits:** the panel keeps the previous slot and draft until the engine confirms an edit; on rejection it restores them, shows the engine's reason and removes the orphan slot row.
 - **Lost commands:** if the outbox overflows the panel shows "out of sync, restart capture" until the next session.
 
 ## Core limitations (documented, `canexus-core` untouched)

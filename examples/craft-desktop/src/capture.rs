@@ -561,7 +561,9 @@ impl TriggerRuntime<'_> {
     /// oldest batches, which the engine then sees as sequence gaps.
     fn feed(&mut self, batch: &canexus_core::ingest::SharedBatch<CanFrame>) {
         if self.backlog.len() >= TRIGGER_BACKLOG_LIMIT {
-            self.backlog.pop_front();
+            if let Some(shed) = self.backlog.pop_front() {
+                self.host.shed(shed.len());
+            }
             self.host.note(
                 "Trigger evaluation fell behind the capture; some frames were skipped \
                  (counted as missing events)",
@@ -720,7 +722,6 @@ fn run(
         last_status: None,
         backlog: VecDeque::new(),
     };
-    trigger_runtime.host.start();
     trigger_runtime.publish(Duration::ZERO, true);
     let mut commands_open = true;
     let mut sequence = 0_u64;
