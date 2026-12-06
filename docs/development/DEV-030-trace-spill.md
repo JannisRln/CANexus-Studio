@@ -7,8 +7,8 @@ durable file logging are independent options. No desktop, CLI, dependency or CI 
 
 - `TraceHistory::set_eviction_sink` (new, minimal hook) moves every complete batch removed by
   `append`, `trim_to` or `trim_for_headroom` to an optional sink. Without a sink behavior is unchanged.
-- `trace_spill::TraceSpill` owns a caller-supplied cache directory (never a project or recording
-  directory) and a byte quota. `SpillSink::submit` is non-blocking: a short state lock, then either a
+- `trace_spill::TraceSpill` owns a private session subdirectory `canexus-spill-<pid>-<time>-<n>/` inside a caller-supplied cache directory (never a project or recording
+  directory), plus a byte quota. The cache directory itself may be shared by several instances. `SpillSink::submit` is non-blocking: a short state lock, then either a
   bounded queue push or a counted drop with a `SpillGap` (queue full, stopped, rejected).
 - A worker thread writes batches as PCAPNG cache segments with the existing `PcapNgWriter` (same
   `canexus-v1` packet comments, so sequence, channel, direction and original ticks round-trip) and
@@ -24,8 +24,8 @@ durable file logging are independent options. No desktop, CLI, dependency or CI 
 - Lifecycle: `start`, `stop(timeout)` (fence, drain, seal; segments stay queryable), `clear(timeout)`
   (deletes segments, records `Cleared`), `stats()` health (bytes, segments, dropped/failed batches and
   events, write/delete errors, quota evictions, oldest/newest sequence), `gaps()`.
-  Dropping the handle fences input without waiting; files are removed by `clear` or by stale cleanup
-  (`canexus-spill-*.pcapng` only) at the next `start`.
+  Dropping the handle fences input without waiting; the worker (or Drop, if already stopped) deletes the session files and directory. At `start`, only session directories older than 24 h that contain nothing but regular `canexus-spill-*.pcapng` files (no symlinks) are swept; other instances' and foreign files are never touched.
+- Memory pressure: `TraceHistory::trim_for_headroom` does not hand batches to the eviction sink (queued batches would stay charged to the budget and recover no headroom). It releases them and reports the range to the pressure-loss sink (`SpillSink::into_pressure_sink`), recorded as `MemoryPressure` gaps. `trim_to` and `append` still spill. `queued_event_bytes` in stats shows bytes pinned by the queue. `set_paused` holds the worker for diagnostics/tests.
 
 ## Traceability
 

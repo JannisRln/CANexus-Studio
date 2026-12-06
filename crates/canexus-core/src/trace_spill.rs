@@ -41,7 +41,7 @@ use crate::{
         reader::{CancelToken, PcapNgReader, ReadErrorKind},
         RecordingWriter,
     },
-    trace_history::{CanTraceFilter, EvictionSink},
+    trace_history::{CanTraceFilter, EvictionSink, PressureLossSink},
     SourceId,
 };
 
@@ -52,6 +52,9 @@ const MIN_SEGMENT_BYTES: u64 = 4096;
 /// Maximum retained unavailable-range records; older ones merge.
 pub const MAX_GAP_RECORDS: usize = 256;
 const MAX_RETRY_PATHS: usize = 64;
+const EVENT_BYTES: u64 = std::mem::size_of::<Observed<CanFrame>>() as u64;
+const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// Static configuration for one spill cache.
 #[derive(Clone, Debug)]
@@ -106,6 +109,9 @@ pub enum GapReason {
     Cleared,
     /// A segment file was missing or unreadable at query time.
     Unavailable,
+    /// RAM headroom trimming released the batch without spilling it, because
+    /// a queued spill batch would keep its memory reservation.
+    MemoryPressure,
     /// Oldest records were merged after exceeding [`MAX_GAP_RECORDS`];
     /// the range may over-report loss.
     Merged,
@@ -153,6 +159,12 @@ pub struct SpillStats {
     pub write_errors: u64,
     /// Segment deletion errors (deletion is retried).
     pub delete_errors: u64,
+    /// Bytes of inline events pinned by batches waiting in the queue.
+    pub queued_event_bytes: u64,
+    /// Batches released by headroom trimming without spilling.
+    pub pressure_released_batches: u64,
+    /// Observations in those batches.
+    pub pressure_released_events: u64,
     /// Segments currently indexed (sealed and active).
     pub segments: usize,
     /// Committed bytes across indexed segments.
@@ -252,6 +264,8 @@ struct State {
     clear_requested: bool,
     clear_epoch: u64,
     worker_exited: bool,
+    paused: bool,
+    abandoned: bool,
 }
 
 struct Shared {
@@ -316,22 +330,21 @@ impl SpillSink {
     /// batch is released immediately.
     pub fn submit(&self, batch: SharedBatch<CanFrame>) -> Result<(), SpillDrop> {
         let shared = &self.shared;
-        let mut state = shared.lock();
-        let Some((first, last)) = batch_range(&batch) else {
-            state.stats.rejected_batches += 1;
-            return Err(SpillDrop::Rejected);
-        };
-        let count = batch.len() as u64;
-        let monotonic = batch
-            .events()
-            .windows(2)
-            .all(|pair| pair[0].id.sequence < pair[1].id.sequence);
-        let valid = monotonic
+        // O(n) validation runs before the state lock is taken.
+        let range = batch_range(&batch);
+        let internally_valid = range.is_some()
+            && batch
+                .events()
+                .windows(2)
+                .all(|pair| pair[0].id.sequence < pair[1].id.sequence)
             && batch
                 .events()
                 .iter()
-                .all(|event| event.id.source == shared.source)
-            && state.last_accepted.is_none_or(|previous| first > previous);
+                .all(|event| event.id.source == shared.source);
+        let count = batch.len() as u64;
+        let (first, last) = range.unwrap_or((0, 0));
+        let mut state = shared.lock();
+        let valid = internally_valid && state.last_accepted.is_none_or(|previous| first > previous);
         let (reason, refusal) = if !valid {
             (GapReason::Rejected, SpillDrop::Rejected)
         } else if state.phase != SpillPhase::Running {
@@ -344,6 +357,7 @@ impl SpillSink {
             state.stats.accepted_batches += 1;
             state.stats.accepted_events += count;
             state.stats.queued_batches = state.queue.len();
+            state.stats.queued_event_bytes += count * EVENT_BYTES;
             shared.changed.notify_all();
             return Ok(());
         };
@@ -352,21 +366,50 @@ impl SpillSink {
         } else {
             state.stats.dropped_batches += 1;
             state.stats.dropped_events += count;
-            if valid {
-                state.last_accepted = Some(last);
-            }
+            state.last_accepted = Some(last);
+            push_gap(
+                &mut state,
+                SpillGap {
+                    first_sequence: first,
+                    last_sequence: last,
+                    events: count,
+                    reason,
+                },
+            );
+        }
+        drop_after_unlock(state, batch);
+        Err(refusal)
+    }
+
+    /// Records a range that RAM headroom trimming released without spilling.
+    ///
+    /// Queued spill batches stay charged to the shared memory budget, so
+    /// handing pressure-evicted batches to the queue would not recover
+    /// headroom. Such ranges become [`GapReason::MemoryPressure`] gaps.
+    pub fn report_pressure_release(&self, first_sequence: u64, last_sequence: u64, events: u64) {
+        let mut state = self.shared.lock();
+        state.stats.pressure_released_batches += 1;
+        state.stats.pressure_released_events += events;
+        if state
+            .last_accepted
+            .is_none_or(|previous| last_sequence > previous)
+        {
+            state.last_accepted = Some(last_sequence);
         }
         push_gap(
             &mut state,
             SpillGap {
-                first_sequence: first,
-                last_sequence: last,
-                events: count,
-                reason,
+                first_sequence,
+                last_sequence,
+                events,
+                reason: GapReason::MemoryPressure,
             },
         );
-        drop_after_unlock(state, batch);
-        Err(refusal)
+    }
+
+    /// Adapts this sink to `TraceHistory::set_pressure_loss_sink`.
+    pub fn into_pressure_sink(self) -> PressureLossSink {
+        Box::new(move |first, last, events| self.report_pressure_release(first, last, events))
     }
 
     /// Adapts this sink to `TraceHistory::set_eviction_sink`.
@@ -411,7 +454,20 @@ impl TraceSpill {
         // Validates the interface table without touching the disk.
         PcapNgWriter::new(io::sink(), &config.interfaces)?;
         fs::create_dir_all(&config.directory)?;
-        remove_stale(&config.directory)?;
+        sweep_stale(&config.directory);
+        // Each instance owns a private session subdirectory, so the cache
+        // directory itself may be shared by several instances.
+        let session = config.directory.join(format!(
+            "{FILE_PREFIX}{}-{:x}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+            NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&session)?;
+        let mut config = config;
+        config.directory = session;
 
         let mut queue = VecDeque::new();
         queue
@@ -424,6 +480,9 @@ impl TraceSpill {
                 stats: SpillStats {
                     phase: SpillPhase::Running,
                     queued_batches: 0,
+                    queued_event_bytes: 0,
+                    pressure_released_batches: 0,
+                    pressure_released_events: 0,
                     accepted_batches: 0,
                     accepted_events: 0,
                     written_batches: 0,
@@ -446,11 +505,13 @@ impl TraceSpill {
                     stop_timed_out: false,
                 },
                 segments: VecDeque::new(),
-                gaps: VecDeque::new(),
+                gaps: VecDeque::with_capacity(MAX_GAP_RECORDS + 1),
                 last_accepted: None,
                 clear_requested: false,
                 clear_epoch: 0,
                 worker_exited: false,
+                paused: false,
+                abandoned: false,
             }),
             changed: Condvar::new(),
             source: config.source,
@@ -459,6 +520,7 @@ impl TraceSpill {
         });
         let directory = config.directory.clone();
         let worker_shared = Arc::clone(&shared);
+        let session_dir = config.directory.clone();
         thread::Builder::new()
             .name("canexus-trace-spill".into())
             .spawn(move || {
@@ -488,12 +550,23 @@ impl TraceSpill {
                     }
                 }
                 state.stats.queued_batches = 0;
+                state.stats.queued_event_bytes = 0;
                 state.phase = SpillPhase::Stopped;
                 state.stats.phase = SpillPhase::Stopped;
                 state.worker_exited = true;
                 worker_shared.changed.notify_all();
+                let abandoned = state.abandoned;
+                let paths = if abandoned {
+                    take_all(&mut state)
+                } else {
+                    Vec::new()
+                };
                 drop(state);
                 drop(leftover);
+                if abandoned {
+                    remove_paths(&paths);
+                    let _ = fs::remove_dir(&session_dir);
+                }
             })?;
         Ok(Self { shared, directory })
     }
@@ -561,21 +634,29 @@ impl TraceSpill {
     pub fn clear(&self, timeout: Duration) -> Result<(), SpillError> {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.lock();
-        if state.worker_exited {
-            let paths = take_all(&mut state);
-            drop(state);
-            let failed = remove_paths(&paths);
-            if failed > 0 {
-                let mut state = self.shared.lock();
-                state.stats.delete_errors += failed;
-                return Err(SpillError::Io(io::Error::other("cache files not removed")));
-            }
-            return Ok(());
-        }
         let target = state.clear_epoch + 1;
-        state.clear_requested = true;
-        self.shared.changed.notify_all();
-        while state.clear_epoch < target {
+        if !state.worker_exited {
+            state.clear_requested = true;
+            self.shared.changed.notify_all();
+        }
+        loop {
+            if state.worker_exited {
+                // The worker is gone (possibly just now, while we waited):
+                // clear directly; no one else will serve the request.
+                state.clear_requested = false;
+                let paths = take_all(&mut state);
+                drop(state);
+                let failed = remove_paths(&paths);
+                let _ = fs::remove_dir(&self.directory);
+                if failed > 0 {
+                    self.shared.lock().stats.delete_errors += failed;
+                    return Err(SpillError::Io(io::Error::other("cache files not removed")));
+                }
+                return Ok(());
+            }
+            if state.clear_epoch >= target {
+                return Ok(());
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(SpillError::Timeout);
@@ -587,7 +668,16 @@ impl TraceSpill {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
-        Ok(())
+    }
+
+    /// Pauses or resumes the worker's consumption of the queue.
+    ///
+    /// For diagnostics and tests: while paused, accepted batches stay queued
+    /// (and pinned) until the queue is full. Stopping overrides a pause.
+    pub fn set_paused(&self, paused: bool) {
+        let mut state = self.shared.lock();
+        state.paused = paused;
+        self.shared.changed.notify_all();
     }
 
     /// Reads one bounded page of spilled observations.
@@ -699,13 +789,24 @@ impl TraceSpill {
 }
 
 impl Drop for TraceSpill {
+    /// Fences input and removes the session cache without waiting: the
+    /// worker deletes it on exit, or it is deleted here if already stopped.
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         if state.phase == SpillPhase::Running {
             state.phase = SpillPhase::Draining;
             state.stats.phase = SpillPhase::Draining;
         }
-        self.shared.changed.notify_all();
+        state.paused = false;
+        if state.worker_exited {
+            let paths = take_all(&mut state);
+            drop(state);
+            remove_paths(&paths);
+            let _ = fs::remove_dir(&self.directory);
+        } else {
+            state.abandoned = true;
+            self.shared.changed.notify_all();
+        }
     }
 }
 
@@ -713,14 +814,52 @@ fn is_spill_file(name: &str) -> bool {
     name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX)
 }
 
-fn remove_stale(directory: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() && is_spill_file(&entry.file_name().to_string_lossy()) {
-            fs::remove_file(entry.path())?;
+/// Removes abandoned session directories older than 24 hours.
+///
+/// A directory qualifies only if it is a real directory (not a symlink), has
+/// the spill prefix and contains nothing but regular spill files. Sessions
+/// of other live instances are recent and therefore never touched. Errors
+/// are ignored: a failed sweep must not prevent starting.
+fn sweep_stale(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() || !entry.file_name().to_string_lossy().starts_with(FILE_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_AGE);
+        if !old {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut only_spill = true;
+        for child in children.flatten() {
+            let regular = child.file_type().is_ok_and(|kind| kind.is_file());
+            if regular && is_spill_file(&child.file_name().to_string_lossy()) {
+                files.push(child.path());
+            } else {
+                only_spill = false;
+            }
+        }
+        if only_spill {
+            for file in files {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(entry.path());
         }
     }
-    Ok(())
 }
 
 fn remove_paths(paths: &[PathBuf]) -> u64 {
@@ -824,9 +963,9 @@ impl<'a> Worker<'a> {
     fn run(&mut self) {
         loop {
             let mut state = self.shared.lock();
-            while state.queue.is_empty()
-                && !state.clear_requested
+            while !state.clear_requested
                 && state.phase == SpillPhase::Running
+                && (state.queue.is_empty() || state.paused)
             {
                 state = self
                     .shared
@@ -850,6 +989,7 @@ impl<'a> Worker<'a> {
                     }
                 }
                 state.stats.queued_batches = 0;
+                state.stats.queued_event_bytes = 0;
                 drop(state);
                 drop(discarded);
                 // Close the active file before deleting it.
@@ -872,6 +1012,10 @@ impl<'a> Worker<'a> {
                 return;
             };
             state.stats.queued_batches = state.queue.len();
+            state.stats.queued_event_bytes = state
+                .stats
+                .queued_event_bytes
+                .saturating_sub(batch.len() as u64 * EVENT_BYTES);
             drop(state);
             self.write(&batch);
             drop(batch);
@@ -952,6 +1096,8 @@ impl<'a> Worker<'a> {
     fn open(&mut self) -> io::Result<Active> {
         let index = self.next_index;
         self.next_index += 1;
+        // The session directory is recreated after an explicit clear.
+        fs::create_dir_all(&self.directory)?;
         let path = self
             .directory
             .join(format!("{FILE_PREFIX}{index:012}{FILE_SUFFIX}"));

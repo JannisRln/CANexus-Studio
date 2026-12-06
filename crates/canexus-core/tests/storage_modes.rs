@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io,
     mem::size_of,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -17,7 +18,7 @@ use std::{
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
     recording::{
         pcapng::{
             rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
@@ -144,6 +145,20 @@ fn pcapng_files(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Spill segments of all session subdirectories of the cache directory.
+fn cache_pcapng(root: &TempRoot) -> Vec<PathBuf> {
+    files(&root.cache())
+        .into_iter()
+        .flat_map(|path| {
+            if path.is_dir() {
+                pcapng_files(&path)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
 /// Reads every observation of every finalized segment through the public
 /// reader, as an independent consumer would.
 fn read_recording(directory: &Path) -> Vec<Observed<CanFrame>> {
@@ -187,7 +202,7 @@ fn recorder(root: &TempRoot, filter: CanRecordingFilter) -> RollingRecorder {
             max_bytes: Some(16 * 1024),
             max_duration: None,
         },
-        buffer_budget: canexus_core::ingest::BatchBudget::new(64 * 1024 + 512),
+        buffer_budget: BatchBudget::new(64 * 1024 + 512),
         queue_batches: 1024,
         max_events_per_batch: BATCH_EVENTS,
     })
@@ -301,7 +316,7 @@ fn on_off_spills_older_pages_and_writes_no_recording() {
     assert!(stopped.bytes <= stopped.quota_bytes);
 
     // Inventory: spill files only; no recording directory exists.
-    assert!(!pcapng_files(&root.cache()).is_empty());
+    assert!(!cache_pcapng(&root).is_empty());
     assert!(files(&root.recording()).is_empty());
     assert!(!root.recording().exists());
 
@@ -398,7 +413,7 @@ fn on_on_recording_filter_does_not_filter_trace_and_cache_clear_keeps_recording(
     // remains readable and unchanged.
     let recording_before = files(&root.recording());
     trace.spill.as_ref().unwrap().clear(WAIT).unwrap();
-    assert!(pcapng_files(&root.cache()).is_empty());
+    assert!(cache_pcapng(&root).is_empty());
     assert_eq!(files(&root.recording()), recording_before);
     assert_eq!(read_recording(&root.recording()), recorded);
     let after = trace.spill.as_ref().unwrap().stats();
@@ -422,7 +437,7 @@ fn quota_eviction_is_bounded_and_reported_as_gaps() {
     let stats = trace.spill.as_ref().unwrap().stop(WAIT);
     assert!(stats.bytes <= quota);
     assert!(stats.quota_evicted_segments > 0);
-    let on_disk: u64 = pcapng_files(&root.cache())
+    let on_disk: u64 = cache_pcapng(&root)
         .iter()
         .map(|path| fs::metadata(path).unwrap().len())
         .sum();
@@ -453,7 +468,9 @@ fn spill_destination_failure_is_counted_and_recording_is_unaffected() {
     let root = TempRoot::new();
     let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
     // The cache destination disappears before any segment can be created.
-    fs::remove_dir_all(root.cache()).unwrap();
+    let session = spill.directory().to_path_buf();
+    fs::remove_dir_all(&session).unwrap();
+    fs::write(&session, b"not a directory").unwrap();
     let mut trace = Trace::new(Some(spill));
     let mut recorder = recorder(&root, CanRecordingFilter::default());
     for data in all_batches() {
@@ -468,7 +485,7 @@ fn spill_destination_failure_is_counted_and_recording_is_unaffected() {
     assert_eq!(stats.failed_events, trace.history.stats().evicted_events);
     assert!(stats.write_errors > 0);
     assert_eq!(stats.written_events, 0);
-    assert_eq!(stats.first_error, Some(io::ErrorKind::NotFound));
+    assert!(stats.first_error.is_some());
     assert!(trace
         .spill
         .as_ref()
@@ -525,40 +542,142 @@ fn recording_destination_failure_is_reported_and_spill_is_unaffected() {
 fn full_queue_drops_without_blocking_and_reports_loss() {
     let root = TempRoot::new();
     let mut config = spill_config(&root, 4 << 20);
-    config.queue_batches = 1;
+    config.queue_batches = 2;
     let spill = TraceSpill::start(config).unwrap();
     let sink = spill.sink();
+    // The worker is held, so the queue fills deterministically.
+    spill.set_paused(true);
     let mut accepted = 0_u64;
     let mut refused = 0_u64;
-    // A tight loop outruns the worker, so some submissions must be refused.
     for index in 0..BATCHES {
         match sink.submit(batch(index)) {
             Ok(()) => accepted += 1,
             Err(_) => refused += 1,
         }
     }
+    assert_eq!((accepted, refused), (2, BATCHES - 2));
+    let held = spill.stats();
+    assert_eq!(held.queued_batches, 2);
+    assert_eq!(
+        held.queued_event_bytes,
+        2 * BATCH_EVENTS as u64 * size_of::<Observed<CanFrame>>() as u64
+    );
+    spill.set_paused(false);
     let stats = spill.stop(WAIT);
-    assert_eq!(accepted + refused, BATCHES);
-    assert_eq!(stats.accepted_batches, accepted);
+    assert_eq!(stats.queued_event_bytes, 0);
     assert_eq!(stats.dropped_batches, refused);
     assert_eq!(stats.written_batches, accepted);
     // Late submissions after stop are counted as stopped, not queued.
     assert!(sink.submit(batch(BATCHES)).is_err());
-    let late = spill.gaps();
-    assert!(late.iter().any(|gap| gap.reason == GapReason::Stopped));
+    assert!(spill
+        .gaps()
+        .iter()
+        .any(|gap| gap.reason == GapReason::Stopped));
 }
 
 #[test]
-fn invalid_input_is_rejected_and_stale_cache_files_are_removed() {
+fn headroom_trim_with_spill_sink_recovers_requested_headroom() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let config = IngestConfig::new(BATCH_EVENTS, 1, 1).unwrap();
+    let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let budget = BatchBudget::new(batch_bytes * 8);
+    let mut history = TraceHistory::new(SOURCE, HistoryLimits::new(1 << 20, 64, 128).unwrap());
+    history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
+    history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
+    for index in 0..6_u64 {
+        let mut ingest = BoundedIngest::with_budget(SOURCE, config, budget.clone()).unwrap();
+        let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+        ingest.start().unwrap();
+        for offset in 0..BATCH_EVENTS as u64 {
+            ingest.push(event(index * 8 + offset)).unwrap();
+        }
+        history
+            .append(receiver.recv_timeout(WAIT).unwrap())
+            .unwrap();
+    }
+    // Hold the spill worker: any batch handed to it would stay charged.
+    spill.set_paused(true);
+    let wanted = batch_bytes * 5;
+    assert!(budget.available_bytes() < wanted);
+    history
+        .trim_for_headroom(&budget, wanted, NonZeroUsize::new(6).unwrap())
+        .unwrap();
+    assert!(budget.available_bytes() >= wanted);
+    let stats = spill.stats();
+    assert_eq!(stats.queued_batches, 0);
+    assert!(stats.pressure_released_batches > 0);
+    assert!(spill
+        .gaps()
+        .iter()
+        .all(|gap| gap.reason == GapReason::MemoryPressure));
+    spill.set_paused(false);
+}
+
+#[test]
+fn clear_racing_with_worker_exit_completes() {
+    for _ in 0..50 {
+        let root = TempRoot::new();
+        let spill = std::sync::Arc::new(TraceSpill::start(spill_config(&root, 4 << 20)).unwrap());
+        let sink = spill.sink();
+        for index in 0..4 {
+            sink.submit(batch(index)).unwrap();
+        }
+        let stopper = {
+            let spill = std::sync::Arc::clone(&spill);
+            std::thread::spawn(move || {
+                spill.stop(WAIT);
+            })
+        };
+        spill.clear(WAIT).unwrap();
+        stopper.join().unwrap();
+        spill.clear(WAIT).unwrap();
+        assert!(cache_pcapng(&root).is_empty());
+    }
+}
+
+#[test]
+fn two_instances_share_a_cache_directory_without_interference() {
+    let root = TempRoot::new();
+    let first = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let second = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    assert_ne!(first.directory(), second.directory());
+    first.sink().submit(batch(0)).unwrap();
+    first.stop(WAIT);
+    // Starting a third instance must not touch the others' files.
+    let third = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let page = first
+        .query(&SpillQuery {
+            first_sequence: 0,
+            last_sequence: 100,
+            limit: 100,
+            filter: None,
+            cancel: None,
+        })
+        .unwrap();
+    assert_eq!(page.rows.len(), BATCH_EVENTS);
+    drop(third);
+    drop(second);
+    // Dropping an instance removes only its own session directory.
+    // Worker-side removal is asynchronous; poll with a bound.
+    let started = std::time::Instant::now();
+    while files(&root.cache()).len() > 1 {
+        assert!(started.elapsed() < WAIT);
+        std::thread::yield_now();
+    }
+    assert_eq!(files(&root.cache()).len(), 1);
+    assert!(first.directory().exists());
+}
+
+#[test]
+fn invalid_input_is_rejected_and_foreign_cache_files_are_untouched() {
     let root = TempRoot::new();
     fs::create_dir_all(root.cache()).unwrap();
-    fs::write(root.cache().join("canexus-spill-000000000099.pcapng"), b"x").unwrap();
+    let loose = root.cache().join("canexus-spill-000000000099.pcapng");
+    fs::write(&loose, b"x").unwrap();
     fs::write(root.cache().join("notes.txt"), b"keep").unwrap();
     let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
-    assert!(!root
-        .cache()
-        .join("canexus-spill-000000000099.pcapng")
-        .exists());
+    assert!(loose.exists());
     assert!(root.cache().join("notes.txt").exists());
     let sink = spill.sink();
     sink.submit(batch(5)).unwrap();

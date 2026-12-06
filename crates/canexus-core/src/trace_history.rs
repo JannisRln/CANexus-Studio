@@ -317,6 +317,7 @@ pub struct TraceHistory<T> {
     last_sequence: Option<u64>,
     version: u64,
     eviction_sink: Option<EvictionSink<T>>,
+    pressure_loss_sink: Option<PressureLossSink>,
 }
 
 /// Receiver of complete batches removed from RAM retention.
@@ -324,6 +325,10 @@ pub struct TraceHistory<T> {
 /// The sink runs on the thread that mutates the history and must not block
 /// or perform disk I/O; hand the batch to a bounded queue instead.
 pub type EvictionSink<T> = Box<dyn FnMut(SharedBatch<T>) + Send + Sync>;
+
+/// Receiver of `(first_sequence, last_sequence, events)` for each batch that
+/// headroom trimming released without handing it to the eviction sink.
+pub type PressureLossSink = Box<dyn FnMut(u64, u64, u64) + Send + Sync>;
 
 impl<T> TraceHistory<T> {
     /// Initializes an empty source-local history without allocating event storage.
@@ -352,14 +357,23 @@ impl<T> TraceHistory<T> {
             last_sequence: None,
             version: 0,
             eviction_sink: None,
+            pressure_loss_sink: None,
         }
+    }
+
+    /// Installs or removes the receiver of batch ranges released under
+    /// memory pressure (see [`Self::trim_for_headroom`]).
+    pub fn set_pressure_loss_sink(&mut self, sink: Option<PressureLossSink>) {
+        self.pressure_loss_sink = sink;
     }
 
     /// Installs or removes the receiver of batches evicted from RAM.
     ///
-    /// Every complete batch removed by `append`, `trim_to` or
-    /// `trim_for_headroom` is moved to the sink after counters are updated.
-    /// Without a sink, evicted batches are simply released.
+    /// Every complete batch removed by `append` or `trim_to`
+    /// is moved to the sink after counters are updated. Headroom trimming
+    /// never uses this sink, because a queued batch would stay charged to the
+    /// budget: it releases the batch and reports its range to the pressure
+    /// loss sink instead. Without sinks, evicted batches are simply released.
     pub fn set_eviction_sink(&mut self, sink: Option<EvictionSink<T>>) {
         self.eviction_sink = sink;
     }
@@ -496,9 +510,12 @@ impl<T> TraceHistory<T> {
             .version
             .checked_add(1)
             .ok_or(HistoryError::VersionExhausted)?;
-        let removed = self.evict_while(|_, count| {
-            count < max_eviction_batches.get() && budget.available_bytes() < min_free_bytes
-        });
+        let removed = self.evict_while(
+            |_, count| {
+                count < max_eviction_batches.get() && budget.available_bytes() < min_free_bytes
+            },
+            false,
+        );
         if removed.evicted_batches != 0 {
             self.version = next_version;
         }
@@ -506,13 +523,20 @@ impl<T> TraceHistory<T> {
     }
 
     fn evict_to(&mut self, max_event_bytes: usize, max_batches: usize) -> AppendResult {
-        self.evict_while(|history, _| {
-            history.batches.len() > max_batches
-                || history.stats.retained_event_bytes > max_event_bytes
-        })
+        self.evict_while(
+            |history, _| {
+                history.batches.len() > max_batches
+                    || history.stats.retained_event_bytes > max_event_bytes
+            },
+            true,
+        )
     }
 
-    fn evict_while(&mut self, mut should_evict: impl FnMut(&Self, usize) -> bool) -> AppendResult {
+    fn evict_while(
+        &mut self,
+        mut should_evict: impl FnMut(&Self, usize) -> bool,
+        spill: bool,
+    ) -> AppendResult {
         let mut removed = AppendResult::default();
         let mut first_evicted = None;
         let mut last_evicted = None;
@@ -525,8 +549,16 @@ impl<T> TraceHistory<T> {
             removed.evicted_events += events.len();
             self.stats.retained_events -= events.len();
             self.stats.retained_event_bytes -= std::mem::size_of_val(events);
-            if let Some(sink) = self.eviction_sink.as_mut() {
-                sink(oldest);
+            if spill {
+                if let Some(sink) = self.eviction_sink.as_mut() {
+                    sink(oldest);
+                }
+            } else if let Some(sink) = self.pressure_loss_sink.as_mut() {
+                let first = oldest.events()[0].id.sequence;
+                let last = oldest.events()[oldest.len() - 1].id.sequence;
+                let count = oldest.len() as u64;
+                drop(oldest);
+                sink(first, last, count);
             }
         }
 
