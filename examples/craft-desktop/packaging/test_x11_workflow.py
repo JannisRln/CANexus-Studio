@@ -680,6 +680,8 @@ def verify_trace_preferences(app):
     click("Stop")
     find("Stopped", "label")
 
+    # The Comparison Trace starts with its filter row collapsed.
+    click("Comparison Filters", "toggle button")
     enter("CAN ID", "123")
     enter("Comparison CAN ID", "1ABCDE")
     click_trace_header("primary", "CAN ID")

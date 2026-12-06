@@ -163,8 +163,10 @@ def click(name, role=None, *, app_process):
     raise AssertionError(f"No AT-SPI click action on {name!r}")
 
 
-def verify_trace_control_names(find_app):
+def verify_trace_control_names(find_app, click_app):
     """Keep primary and comparison Trace controls distinct in the accessible tree."""
+    # The Comparison Trace starts with its filter row collapsed; open it first.
+    click_app("Comparison Filters", pyatspi.ROLE_TOGGLE_BUTTON)
     for name, role in (
         ("CAN ID", pyatspi.ROLE_ENTRY),
         ("Comparison CAN ID", pyatspi.ROLE_ENTRY),
@@ -208,7 +210,7 @@ def main():
     find_app = partial(find, app_process=app_process)
     click_app = partial(click, app_process=app_process)
 
-    verify_trace_control_names(find_app)
+    verify_trace_control_names(find_app, click_app)
     for theme in ("System theme", "Dark theme", "Light theme"):
         find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
