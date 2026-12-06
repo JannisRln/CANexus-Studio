@@ -608,8 +608,8 @@ impl Panels<'_> {
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
-        let controls = trace.controls.get_mut(mode);
         if trace.filters_open {
+            let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 ui.label("Current page");
@@ -862,7 +862,7 @@ impl Panels<'_> {
                             });
                             column_filter_menu(
                                 ui,
-                                controls,
+                                trace.controls.get_mut(mode),
                                 column,
                                 filter_label,
                                 focus_editor,
@@ -881,7 +881,15 @@ impl Panels<'_> {
                     } else {
                         egui::Popup::context_menu(&header)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| column_filter_menu(ui, controls, column, filter_label, false));
+                            .show(|ui| {
+                                column_filter_menu(
+                                    ui,
+                                    trace.controls.get_mut(mode),
+                                    column,
+                                    filter_label,
+                                    false,
+                                )
+                            });
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
@@ -3047,7 +3055,7 @@ mod tests {
     #[test]
     fn chronological_manual_sort_pauses_only_that_trace() {
         let mut primary = Trace::default();
-        let mut comparison = Trace::default();
+        let comparison = Trace::default();
         primary.set_sort(Column::Id);
 
         assert_eq!(
