@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut channels = Vec::with_capacity(4);
     channels.push(first);
-    for group in args[14..].chunks_exact(8) {
+    for group in args[14..].as_chunks::<8>().0 {
         if group[0] != "--channel" {
             return Err("expected --channel".into());
         }
