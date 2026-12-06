@@ -48,6 +48,12 @@ Checkpoint: [`3a7540c`](https://github.com/JannisRln/CANexus-Studio/commit/3a754
 
 **Unmerged increments:** [integration status](STATUS.md#integration-checkpoint-2026-12-04) records exact branch heads and pending checks for variable payload budget, recorder, ISO-TP and CANopen. They do not change the main maturity or canonical requirement status. REQ-NET-014, REQ-LOG-001/006 and the diagnostic/calibration/network-management product gates remain open.
 
+## DEV-008 per-view unseen-event counts
+
+| Requirement IDs | Implementation and tests | Status and remaining acceptance |
+|---|---|---|
+| REQ-TRACE-050/051/054 (Proposed), ADR-009 | [#189](https://github.com/JannisRln/CANexus-Studio/pull/189) adds a separate pause reference per Trace panel. [Tracker tests](../../examples/craft-desktop/src/trace_unseen.rs) cover loss, eviction, filter upper bounds and capture epochs. [Application tests](../../examples/craft-desktop/src/main.rs) cover independent references and resets on source switches, replay seeks and Jump to Live. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725658) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47665725736) CI passed on the PR head for Windows and Linux. | Partial. Exact matching counts with filters, independent freeze, automatic pause on manual interaction and end-to-end recording continuity are open. |
+
 ## Contracts for the first integrated analyzer
 
 1. **Session and time.** The runtime owns start, timed sparse flush, subscription changes, stop/drain and generation invalidation. Every asynchronous result carries a generation. Reconnect creates a fresh generation even for the same adapter. Publication and subscription changes have a defined ordering. On stop, fence intake, flush accepted events, drain or report the recorder incomplete, then invalidate remaining work. Bound drain time. Queues may fill, so final health and known loss ranges must remain readable outside data queues.
