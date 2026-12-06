@@ -104,16 +104,20 @@ fn project_copies_resolve_resources_independently_from_unrelated_cwd() {
     let output_b = check_from(&project_b, &unrelated);
     assert_eq!(output_a.status.code(), Some(0), "{}", out(&output_a));
     assert_eq!(output_b.status.code(), Some(0), "{}", out(&output_b));
-    assert!(out(&output_a).contains(&format!(
-        "{} [present]",
-        copy_a.join("resources/network.dbc").display()
-    )));
-    assert!(out(&output_b).contains(&format!(
-        "{} [present]",
-        copy_b.join("resources/network.dbc").display()
-    )));
-    assert!(!out(&output_a).contains(&copy_b.display().to_string()));
-    assert!(!out(&output_b).contains(&copy_a.display().to_string()));
+    let resource_a = PathBuf::from("copy-a")
+        .join("resources")
+        .join("network.dbc")
+        .display()
+        .to_string();
+    let resource_b = PathBuf::from("copy-b")
+        .join("resources")
+        .join("network.dbc")
+        .display()
+        .to_string();
+    assert!(out(&output_a).contains(&format!("{resource_a} [present]")));
+    assert!(out(&output_b).contains(&format!("{resource_b} [present]")));
+    assert!(!out(&output_a).contains(&resource_b));
+    assert!(!out(&output_b).contains(&resource_a));
 
     fs::remove_file(copy_b.join("resources/network.dbc")).unwrap();
     let output_b_missing = check_from(&project_b, &unrelated);
@@ -123,11 +127,8 @@ fn project_copies_resolve_resources_independently_from_unrelated_cwd() {
         "{}",
         out(&output_b_missing)
     );
-    assert!(out(&output_b_missing).contains(&format!(
-        "{} [missing]",
-        copy_b.join("resources/network.dbc").display()
-    )));
-    assert!(!out(&output_b_missing).contains(&copy_a.display().to_string()));
+    assert!(out(&output_b_missing).contains(&format!("{resource_b} [missing]")));
+    assert!(!out(&output_b_missing).contains(&resource_a));
 }
 
 #[test]
