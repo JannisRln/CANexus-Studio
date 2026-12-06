@@ -1,7 +1,9 @@
 # ADR-007 — ELF/DWARF Symbols, Metadata, Dashboards and Direct XCP Access
 
-**Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05  
-**Detailed requirements status:** Proposed · **Revision:** 1.4  
+**Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05
+
+**Detailed requirements status:** Proposed · **Revision:** 1.4
+
 **Related:** [Project Model](01-project-model.md), [Signal Explorer](07-signal-workspace.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-006 Paths](18-project-configuration-path-resolution.md)
 
 ## Context and decision
