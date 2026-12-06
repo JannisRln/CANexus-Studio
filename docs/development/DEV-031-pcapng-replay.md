@@ -73,6 +73,34 @@ files seek is best effort. Building is cancellable and records truncation and in
 - Frames are emitted unchanged for virtual (analysis) replay. Nothing here transmits; physical
   replay needs a separate, explicitly gated path.
 
+## Range and loop (REQ-TX-016, Proposed; status unchanged)
+
+Requirement to implementation to tests:
+
+- Play/pause/seek/speed: existing `ReplayEngine` controls (`replay_engine.rs`).
+- Time range: `ReplayEngine::set_range(now, Option<(start_ns, end_ns)>)`, both ends inclusive.
+  Typed errors: `InvalidRange` (start >= end), `RangeOutOfBounds` (outside known source bounds),
+  `LoopNeedsBounds`. The position snaps into the new range; a failed call changes nothing.
+  Seek clamps into the active range (documented choice, no error). Without looping the engine
+  finishes at the range end; clearing the range resumes the rest of the file.
+- Loop: `set_loop(now, bool)` (needs a range or known bounds; without a range the whole source
+  is looped). At the range end, once all in-range frames were emitted, the timeline anchor is
+  re-based to the range start plus the overshoot, so there is no drift. The end frame and the
+  start frame may be due at the same wrap instant. Frames inside the overshoot are emitted
+  exactly once; a stall longer than one range length skips whole iterations (no catch-up burst;
+  each skipped iteration is counted). At most one wrap per poll; `Speed::Unbounded` wraps once
+  per poll. Iterations: `loop_iterations()`.
+- Source timestamps are never modified; frames are the recorded values.
+- Tests: `tests/replay_loop.rs` (range, loop wrap, stall, speed change, pause across wrap, seek,
+  invalid range, cancellation, unbounded).
+
+Segment-boundary evidence (same file, real three-segment set): seeking to the exact first
+timestamp of a segment, 1 ns before and 1 ns after it, yields the expected next frame; `position()`
+equals the seek target regardless of wall time; a loop whose range spans a segment boundary
+replays every frame once per iteration.
+
+Follow-up: desktop transport controls (range handles, loop toggle) are not integrated.
+
 ## Traceability (partial)
 
 REQ-LOG-001 (direct interoperable format read back), REQ-LOG-005 (rolled segments read),
