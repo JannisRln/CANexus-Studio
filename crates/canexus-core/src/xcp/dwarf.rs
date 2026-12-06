@@ -3,7 +3,7 @@
 //! The catalog never evaluates arbitrary location expressions or reads ECU
 //! memory. DIE identities are artifact-local, not persistent symbol keys.
 
-use super::identity::{parse_elf, Class, ElfIdentityError, ElfHeader};
+use super::identity::{parse_elf, Class, ElfHeader, ElfIdentityError};
 use super::symbols::{section, CatalogError};
 use super::ByteOrder;
 use gimli::{self, AttributeValue, Dwarf, EndianSlice, RunTimeEndian, UnitType};
@@ -221,9 +221,9 @@ fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, 
     Ok(match entry.attr_value(attr)? {
         None => Fact::Missing,
         Some(AttributeValue::Sdata(value)) => Fact::Value(Number::Signed(value)),
-        Some(value) => value
-            .udata_value()
-            .map_or(Fact::Unsupported, |value| Fact::Value(Number::Unsigned(value))),
+        Some(value) => value.udata_value().map_or(Fact::Unsupported, |value| {
+            Fact::Value(Number::Unsigned(value))
+        }),
     })
 }
 
@@ -275,10 +275,7 @@ fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
     Ok(&tail[..len])
 }
 
-fn debug_sections<'a>(
-    elf: &ElfHeader<'a>,
-    limits: Limits,
-) -> Result<DebugSections<'a>, Error> {
+fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSections<'a>, Error> {
     let mut sections = Vec::new();
     if elf.sh_count == 0 {
         return Ok(sections);
@@ -316,14 +313,18 @@ fn debug_sections<'a>(
             return Err(Error::InvalidSectionNames);
         }
         let data = elf.reader.range(info.offset, info.size)?;
-        bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error::LimitExceeded)?;
+        bytes_left = bytes_left
+            .checked_sub(data.len())
+            .ok_or(Error::LimitExceeded)?;
         if sections.len() >= 128 {
             return Err(Error::LimitExceeded);
         }
         if sections.iter().any(|(previous, _)| *previous == name) {
             return Err(Error::DuplicateDebugSection);
         }
-        sections.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+        sections
+            .try_reserve(1)
+            .map_err(|_| Error::AllocationFailed)?;
         sections.push((name, data));
     }
     Ok(sections)
@@ -355,7 +356,10 @@ impl<'a> Catalog<'a> {
         let mut names_left = limits.max_total_name_bytes;
         while let Some(header) = units.next()? {
             units_left = units_left.checked_sub(1).ok_or(Error::LimitExceeded)?;
-            if !matches!(header.type_(), UnitType::Compilation | UnitType::Partial | UnitType::Type { .. }) {
+            if !matches!(
+                header.type_(),
+                UnitType::Compilation | UnitType::Partial | UnitType::Type { .. }
+            ) {
                 return Err(Error::UnsupportedUnit);
             }
             let unit = dwarf.unit(header)?;
@@ -378,7 +382,13 @@ impl<'a> Catalog<'a> {
                     let index = stack.pop().ok_or(Error::InvalidTree)?;
                     catalog.nodes[index].subtree_end = catalog.nodes.len();
                 }
-                let id = DieId(entry.offset().to_debug_info_offset(&unit.header).ok_or(Error::UnsupportedUnit)?.0);
+                let id = DieId(
+                    entry
+                        .offset()
+                        .to_debug_info_offset(&unit.header)
+                        .ok_or(Error::UnsupportedUnit)?
+                        .0,
+                );
                 if catalog.nodes.last().is_some_and(|node| node.id >= id) {
                     return Err(Error::InvalidTree);
                 }
@@ -388,7 +398,9 @@ impl<'a> Catalog<'a> {
                     if value.len() > limits.max_name_bytes {
                         return Err(Error::LimitExceeded);
                     }
-                    names_left = names_left.checked_sub(value.len()).ok_or(Error::LimitExceeded)?;
+                    names_left = names_left
+                        .checked_sub(value.len())
+                        .ok_or(Error::LimitExceeded)?;
                     Some(value)
                 } else {
                     None
@@ -439,7 +451,10 @@ impl<'a> Catalog<'a> {
                     location: location(entry, &unit, elf.file_type == 2)?,
                     subtree_end: 0,
                 };
-                catalog.nodes.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                catalog
+                    .nodes
+                    .try_reserve(1)
+                    .map_err(|_| Error::AllocationFailed)?;
                 stack.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
                 stack.push(catalog.nodes.len());
                 catalog.nodes.push(node);
@@ -466,13 +481,17 @@ impl<'a> Catalog<'a> {
     /// O(log n) artifact-local DIE lookup.
     #[must_use]
     pub fn get(&self, id: DieId) -> Option<&Node<'a>> {
-        self.nodes.binary_search_by_key(&id, |node| node.id).ok().map(|index| &self.nodes[index])
+        self.nodes
+            .binary_search_by_key(&id, |node| node.id)
+            .ok()
+            .map(|index| &self.nodes[index])
     }
 
     /// Lazy direct children; descendants are skipped without expanding arrays.
     pub fn children(&self, id: DieId) -> impl Iterator<Item = &Node<'a>> {
         let index = self.nodes.binary_search_by_key(&id, |node| node.id).ok();
-        let (mut next, end) = index.map_or((0, 0), |index| (index + 1, self.nodes[index].subtree_end));
+        let (mut next, end) =
+            index.map_or((0, 0), |index| (index + 1, self.nodes[index].subtree_end));
         std::iter::from_fn(move || {
             if next >= end {
                 return None;
@@ -485,7 +504,9 @@ impl<'a> Catalog<'a> {
 
     /// Returns all named variable DIEs, including ambiguous or unavailable ones.
     pub fn variables<'b>(&'b self, name: &'b [u8]) -> impl Iterator<Item = &'b Node<'a>> {
-        self.nodes.iter().filter(move |node| node.kind == Kind::Variable && node.name == Some(name))
+        self.nodes
+            .iter()
+            .filter(move |node| node.kind == Kind::Variable && node.name == Some(name))
     }
 
     /// Unwraps only aliases and qualifiers, never a pointer or reference.
@@ -557,7 +578,9 @@ impl<'a> Catalog<'a> {
                 .checked_mul(total)
                 .and_then(|offset| offset.checked_add(column_major))
                 .ok_or(ResolveError::InvalidBounds)?;
-            total = total.checked_mul(length).ok_or(ResolveError::InvalidBounds)?;
+            total = total
+                .checked_mul(length)
+                .ok_or(ResolveError::InvalidBounds)?;
             count += 1;
         }
         if count == 0 || count != ordinals.len() {
@@ -569,11 +592,15 @@ impl<'a> Catalog<'a> {
             Fact::Missing if count == 1 || c_language => row_major,
             _ => return Err(ResolveError::Unsupported),
         };
-        let total_size = total.checked_mul(byte_size).ok_or(ResolveError::InvalidBounds)?;
+        let total_size = total
+            .checked_mul(byte_size)
+            .ok_or(ResolveError::InvalidBounds)?;
         if array.byte_size != Fact::Missing && size(array)? != total_size {
             return Err(ResolveError::InvalidBounds);
         }
-        let byte_offset = offset.checked_mul(byte_size).ok_or(ResolveError::InvalidBounds)?;
+        let byte_offset = offset
+            .checked_mul(byte_size)
+            .ok_or(ResolveError::InvalidBounds)?;
         Ok(ElementLayout {
             type_id,
             byte_offset,
@@ -594,7 +621,8 @@ impl<'a> Catalog<'a> {
                     gimli::DW_LANG_C_plus_plus_03.0,
                     gimli::DW_LANG_C_plus_plus_11.0,
                     gimli::DW_LANG_C_plus_plus_14.0,
-                ].contains(&language));
+                ]
+                .contains(&language));
             }
             let Some(parent) = node.parent else {
                 return Ok(false);
@@ -608,16 +636,24 @@ impl<'a> Catalog<'a> {
     /// No union offset, dynamic expression, missing size, or type is guessed.
     pub fn member_layout(&self, owner: DieId, name: &[u8]) -> Result<MemberLayout, ResolveError> {
         let owner = self.underlying_type(owner)?;
-        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union) || is_declaration(owner) {
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
+            || is_declaration(owner)
+        {
             return Err(ResolveError::Unsupported);
         }
         let owner_size = size(owner)?;
-        let mut members = self.children(owner.id).filter(|node| node.kind == Kind::Member && node.name == Some(name));
+        let mut members = self
+            .children(owner.id)
+            .filter(|node| node.kind == Kind::Member && node.name == Some(name));
         let member = members.next().ok_or(ResolveError::Missing)?;
         if members.next().is_some() {
             return Err(ResolveError::Ambiguous);
         }
-        if is_declaration(member) || member.bit_size != Fact::Missing || member.data_bit_offset != Fact::Missing || member.legacy_bit_offset != Fact::Missing {
+        if is_declaration(member)
+            || member.bit_size != Fact::Missing
+            || member.data_bit_offset != Fact::Missing
+            || member.legacy_bit_offset != Fact::Missing
+        {
             return Err(ResolveError::Unsupported);
         }
         let Fact::Value(type_id) = member.type_ref else {
@@ -628,7 +664,10 @@ impl<'a> Catalog<'a> {
             Fact::Value(value) => value.nonnegative().ok_or(ResolveError::InvalidBounds)?,
             _ => return Err(ResolveError::Unsupported),
         };
-        if !byte_offset.checked_add(byte_size).is_some_and(|end| end <= owner_size) {
+        if !byte_offset
+            .checked_add(byte_size)
+            .is_some_and(|end| end <= owner_size)
+        {
             return Err(ResolveError::InvalidBounds);
         }
         Ok(MemberLayout {
@@ -649,8 +688,17 @@ fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
         return Err(ResolveError::Unsupported);
     }
     match node.byte_size {
-        Fact::Value(value) => value.nonnegative().filter(|&value| value != 0).ok_or(ResolveError::InvalidBounds),
-        Fact::Missing if matches!(node.kind, Kind::Pointer | Kind::Reference) && node.address_class == Fact::Missing && matches!(node.address_size, 1 | 2 | 4 | 8) => Ok(u64::from(node.address_size)),
+        Fact::Value(value) => value
+            .nonnegative()
+            .filter(|&value| value != 0)
+            .ok_or(ResolveError::InvalidBounds),
+        Fact::Missing
+            if matches!(node.kind, Kind::Pointer | Kind::Reference)
+                && node.address_class == Fact::Missing
+                && matches!(node.address_size, 1 | 2 | 4 | 8) =>
+        {
+            Ok(u64::from(node.address_size))
+        }
         _ => Err(ResolveError::Unsupported),
     }
 }
