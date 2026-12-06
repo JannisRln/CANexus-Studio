@@ -38,6 +38,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          components: rustfmt
       - name: Install independent PCAPNG reader
         env:
           DEBIAN_FRONTEND: noninteractive
