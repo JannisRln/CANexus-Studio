@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 from functools import partial
 from time import monotonic, sleep
 
@@ -91,10 +92,15 @@ def flatten(node):
             yield from flatten(child)
 
 
-def query_nodes(name, role, app_process):
-    """Walk one fresh registry snapshot and return matches plus diagnostic names."""
+def query_nodes(name, role, app_process, actionable=False):
+    """Walk one fresh registry snapshot and return matches plus diagnostic names.
+
+    With ``actionable`` only nodes exposing the AT-SPI Action interface match,
+    so a same-named static label cannot shadow the control a test clicks.
+    """
     matches = []
     sample = []
+    name_matches = name.match if isinstance(name, re.Pattern) else name.__eq__
     for app in pyatspi.Registry.getDesktop(0):
         if (
             app is None
@@ -108,18 +114,22 @@ def query_nodes(name, role, app_process):
                 continue
             if len(sample) < 20:
                 sample.append(node_name)
-            if node_name == name and (role is None or node.getRole() == role):
+            if name_matches(node_name) and (role is None or node.getRole() == role):
+                if actionable and node.get_action_iface() is None:
+                    continue
                 matches.append(node)
     return matches, sample
 
 
-def find(name, role=None, timeout=6, *, absent=False, app_process):
+def find(name, role=None, timeout=6, *, absent=False, actionable=False, app_process):
     deadline = monotonic() + timeout
     last_sample = []
     transient_timeout = False
     while monotonic() < deadline:
         result = query_with_transient_retry(
-            lambda: query_nodes(name, role, app_process), deadline, app_process
+            lambda: query_nodes(name, role, app_process, actionable),
+            deadline,
+            app_process,
         )
         if result is _RETRY_DEADLINE:
             transient_timeout = True
@@ -143,7 +153,8 @@ def find(name, role=None, timeout=6, *, absent=False, app_process):
 
 
 def click(name, role=None, *, app_process):
-    actions = find(name, role, app_process=app_process).queryAction()
+    node = find(name, role, actionable=True, app_process=app_process)
+    actions = node.queryAction()
     for index in range(actions.nActions):
         if actions.getName(index) == "click":
             if actions.doAction(index):
@@ -167,6 +178,27 @@ def verify_trace_control_names(find_app):
     find_app("Comparison Columns", pyatspi.ROLE_TOGGLE_BUTTON)
 
 
+def disable_follow(app_process):
+    """Uncheck the "Follow" box of every Trace view (primary and comparison)."""
+    find("Follow", pyatspi.ROLE_CHECK_BOX, actionable=True, app_process=app_process)
+    matches, _sample = query_nodes("Follow", pyatspi.ROLE_CHECK_BOX, app_process, True)
+    assert len(matches) == 2, f"Expected 2 Trace Follow checkboxes, found {len(matches)}"
+    for node in matches:
+        assert node.getState().contains(pyatspi.STATE_CHECKED), "Follow is not on by default"
+        actions = node.queryAction()
+        names = [actions.getName(index) for index in range(actions.nActions)]
+        assert "click" in names, "Follow checkbox has no click action"
+        assert actions.doAction(names.index("click")), "Follow click action failed"
+
+
+def verify_capture_pressure(find_app):
+    pattern = re.compile(r"^Receiver queue peak ([1-9][0-9]*)/([1-9][0-9]*) batches")
+    label = find_app(pattern, pyatspi.ROLE_LABEL).name
+    peak, capacity = map(int, pattern.match(label).groups())
+    assert peak <= capacity, f"Reported queue peak exceeds capacity: {label}"
+    return peak
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-pid", type=int, required=True)
@@ -180,10 +212,16 @@ def main():
     for theme in ("System theme", "Dark theme", "Light theme"):
         find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
     click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    # Pin both Trace views to their first page so Follow cannot scroll row 1
+    # out of the small Xvfb window before the click (CI race). Both panels
+    # name the checkbox "Follow", so switch off every match, not the first.
+    disable_follow(app_process)
     click_app("Start", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Capturing", pyatspi.ROLE_LABEL)
+    # Select the first FD row; Follow is off, so it stays visible.
     click_app("1")
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
+    live_peak = verify_capture_pressure(find_app)
     click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
     find_app("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
@@ -191,9 +229,10 @@ def main():
     find_app("Cycle (ms)", absent=True)
     click_app("Stop", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Stopped", pyatspi.ROLE_LABEL)
+    assert verify_capture_pressure(find_app) >= live_peak, "Capture reset its queue peak on stop"
     print(
         "AT-SPI API check passed: distinct primary/comparison Trace controls, named theme "
-        "controls, Dark theme action, virtual capture, FD Inspector and both Trace modes"
+        "controls, Dark theme action, virtual capture with queue peak, FD Inspector and both Trace modes"
     )
 
 

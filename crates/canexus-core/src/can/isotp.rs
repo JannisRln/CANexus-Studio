@@ -5,6 +5,9 @@
 
 use super::{CanFormat, CanFrame, CanId};
 
+pub mod receive;
+pub mod transmit;
+
 /// PCI placement for an already selected CAN identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Addressing {

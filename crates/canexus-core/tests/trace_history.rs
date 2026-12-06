@@ -5,11 +5,14 @@ use std::{mem::size_of, num::NonZeroUsize};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    ingest::{BatchLoss, BoundedIngest, IngestConfig, LossReason, OverflowPolicy, SharedBatch},
+    ingest::{
+        BatchLoss, BoundedIngest, IngestConfig, LossReason, MemoryProfile, OverflowPolicy,
+        ResourceManager, SharedBatch,
+    },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{
         CanIdMask, CanTraceFilter, EventFilter, HistoryError, HistoryLimits, PageError,
-        PageRequest, TraceHistory,
+        PageRequest, SequenceAnchor, TraceHistory,
     },
     virtual_can::{fixtures, VirtualCanAdapter},
     SourceId,
@@ -703,4 +706,217 @@ fn bounded_scan_validates_limits_and_empty_history_without_evaluating_filter() {
     assert!(page.rows.is_empty());
     assert_eq!(page.rows.capacity(), 0);
     assert_eq!(page.next, None);
+}
+
+#[test]
+fn pressure_trim_releases_only_unpinned_batches_and_preserves_order() {
+    let source = SourceId::new(7);
+    let config = IngestConfig::new(2, 1, 1).unwrap();
+    let bytes = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let manager = ResourceManager::new(MemoryProfile::new(4 * bytes, bytes, bytes).unwrap());
+    let capture = manager.capture_budget();
+    let cache = manager.flexible_budget().try_reserve_bytes(bytes).unwrap();
+    let mut ingest = BoundedIngest::with_budget(source, config, capture.clone()).unwrap();
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+    ingest.start().unwrap();
+    let mut history = TraceHistory::new(source, limits(8, 4, 2));
+    for sequence in 0..4 {
+        ingest.push(can_event(sequence)).unwrap();
+        if sequence % 2 == 1 {
+            let batch = receiver.try_recv().unwrap();
+            history.append(batch).unwrap();
+        }
+    }
+    let writer = manager.recorder_budget().try_reserve_bytes(bytes).unwrap();
+    assert_eq!(manager.usage().live_bytes(), 4 * bytes);
+    let cursor = history
+        .page_with(
+            PageRequest {
+                cursor: None,
+                limit: 2,
+            },
+            |_| true,
+        )
+        .unwrap()
+        .next
+        .unwrap();
+    let version = history.version();
+    assert_eq!(
+        history.trim_to(8 * event_size(), 4).unwrap().evicted_events,
+        0
+    );
+    assert_eq!(history.version(), version);
+    let removed = history
+        .trim_for_headroom(&capture, bytes, NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    assert_eq!(removed.evicted_events, 2);
+    assert_eq!(capture.live_bytes(), bytes);
+    assert_eq!(history.oldest().unwrap().sequence, 2);
+    assert_eq!(history.stats().reported_input_drops, 0);
+    assert!(matches!(
+        history.page_with(
+            PageRequest {
+                cursor: Some(cursor),
+                limit: 2,
+            },
+            |_| true,
+        ),
+        Err(PageError::StaleCursor)
+    ));
+
+    ingest.push(can_event(4)).unwrap();
+    ingest.push(can_event(5)).unwrap();
+    let batch = receiver.try_recv().unwrap();
+    let pinned = batch.clone();
+    history.append(batch).unwrap();
+    assert_eq!(capture.live_bytes(), 2 * bytes);
+    assert_eq!(
+        history
+            .trim_for_headroom(&capture, 2 * bytes, NonZeroUsize::new(1).unwrap())
+            .unwrap()
+            .evicted_events,
+        2
+    );
+    assert_eq!(history.stats().retained_events, 2);
+    assert_eq!(capture.available_bytes(), bytes);
+    assert_eq!(history.trim_to(0, 0).unwrap().evicted_events, 2);
+    assert_eq!(history.stats().evicted_events, 6);
+    assert_eq!(history.stats().reported_input_drops, 0);
+    assert_eq!(capture.live_bytes(), bytes);
+    assert_eq!(
+        history.append(pinned.clone()),
+        Err(HistoryError::NonMonotonicSequence { index: 0 })
+    );
+    drop(pinned);
+    assert_eq!(capture.live_bytes(), 0);
+    ingest.push(can_event(6)).unwrap();
+    ingest.push(can_event(7)).unwrap();
+    history.append(receiver.try_recv().unwrap()).unwrap();
+    assert_eq!(history.newest().unwrap().sequence, 7);
+    ingest.shutdown().unwrap();
+    assert_eq!(ingest.stats().rejected_events, 0);
+    drop((history, cache, writer));
+    assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn byte_derived_retention_accounts_for_sparse_batches() {
+    let config = IngestConfig::new(256, 8, 1).unwrap();
+    let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(3 * charge, config, 2).unwrap();
+    assert_eq!(limits.max_batches(), 3);
+    assert_eq!(limits.max_event_bytes(), 3 * 256 * event_size());
+    assert_eq!(limits.max_page_rows(), 2);
+    assert!(HistoryLimits::from_ingest_budget::<CanFrame>(charge - 1, config, 2).is_err());
+    let mut history = TraceHistory::new(SourceId::new(7), limits);
+    for sequence in 0..4 {
+        history.append(batch_of([can_event(sequence)])).unwrap();
+    }
+    assert_eq!(history.oldest().unwrap().sequence, 1);
+    assert_eq!(history.stats().retained_batches, 3);
+}
+
+#[test]
+fn sequence_pages_skip_gaps_and_track_live_tail_without_stale_cursors() {
+    let mut history = TraceHistory::new(SourceId::new(7), limits(8, 4, 3));
+    history
+        .append(batch_of([can_event(1), can_event(3)]))
+        .unwrap();
+    history
+        .append(batch_of([can_event(10), can_event(15)]))
+        .unwrap();
+    history
+        .append(batch_of([can_event(20), can_event(25)]))
+        .unwrap();
+    for (anchor, expected) in [
+        (SequenceAnchor::Latest, vec![15, 20, 25]),
+        (SequenceAnchor::Before(20), vec![3, 10, 15]),
+        (SequenceAnchor::Before(10), vec![1, 3]),
+        (SequenceAnchor::Before(1), vec![]),
+        (SequenceAnchor::AtOrAfter(4), vec![10, 15, 20]),
+        (SequenceAnchor::AtOrAfter(15), vec![15, 20, 25]),
+        (SequenceAnchor::AtOrAfter(26), vec![]),
+    ] {
+        assert_eq!(
+            sequences(&history.sequence_page(anchor, 3).unwrap()),
+            expected
+        );
+    }
+    assert_eq!(
+        history
+            .sequence_page(SequenceAnchor::Latest, 4)
+            .unwrap_err(),
+        PageError::PageLimitExceeded
+    );
+    history.trim_to(2 * event_size(), 4).unwrap();
+    assert_eq!(
+        sequences(
+            &history
+                .sequence_page(SequenceAnchor::AtOrAfter(1), 3)
+                .unwrap()
+        ),
+        [20, 25]
+    );
+}
+
+fn exercise_managed_history(event_count: usize) {
+    let source = SourceId::new(7);
+    let config = IngestConfig::new(256, 8, 1).unwrap();
+    let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let batches = event_count.div_ceil(config.batch_events());
+    let retention = batches.checked_mul(charge).unwrap();
+    let headroom = 10 * charge;
+    let profile = MemoryProfile::new(retention + 3 * headroom, headroom, headroom).unwrap();
+    let manager = ResourceManager::new(profile);
+    let budget = manager.capture_budget();
+    let limits = HistoryLimits::from_ingest_budget::<CanFrame>(retention, config, 2048).unwrap();
+    let mut history = TraceHistory::new(source, limits);
+    let mut ingest = BoundedIngest::with_budget(source, config, budget.clone()).unwrap();
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 8).unwrap();
+    ingest.start().unwrap();
+    for sequence in 0..event_count as u64 {
+        ingest.push(can_event(sequence)).unwrap();
+        if let Ok(batch) = receiver.try_recv() {
+            history.append(batch).unwrap();
+        }
+    }
+    ingest.shutdown().unwrap();
+    while let Ok(batch) = receiver.try_recv() {
+        history.append(batch).unwrap();
+    }
+    assert_eq!(ingest.stats().rejected_events, 0);
+    assert_eq!(history.stats().retained_events, event_count);
+    assert_eq!(history.stats().evicted_events, 0);
+    assert_eq!(budget.live_bytes(), retention);
+    assert!(manager.usage().live_bytes() <= profile.total_bytes());
+
+    let latest = history.sequence_page(SequenceAnchor::Latest, 2048).unwrap();
+    assert_eq!(latest.len(), 2048);
+    assert_eq!(latest.last().unwrap().id.sequence, event_count as u64 - 1);
+    let middle = event_count as u64 / 2;
+    let page = history
+        .sequence_page(SequenceAnchor::AtOrAfter(middle), 2048)
+        .unwrap();
+    assert_eq!(page.len(), 2048);
+    assert_eq!(page[0].id.sequence, middle);
+    assert_eq!(page[2047].id.sequence, middle + 2047);
+    drop(history);
+    assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn managed_history_retains_one_million_frames_and_projects_bounded_pages() {
+    exercise_managed_history(1_000_000);
+}
+
+#[test]
+#[ignore = "requires a suitable reference host with sufficient available RAM"]
+fn managed_history_retains_ten_million_frames() {
+    exercise_managed_history(10_000_000);
+}
+
+#[test]
+#[ignore = "requires a suitable 64-bit reference host with sufficient available RAM"]
+fn managed_history_retains_one_hundred_million_frames() {
+    exercise_managed_history(100_000_000);
 }
