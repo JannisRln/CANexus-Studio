@@ -95,5 +95,53 @@ verify exact head. Local Rust tooling unavailable. Native desktop validation
 on integrated main remains required by CI policy; this source-only PR
 does not change desktop-visible workflows.
 
-Next: refresh and integrate #166/#169, connect DWARF type facts and metadata
-to a scoped runtime binding owner, then transport adapters and DAQ.
+Next: integrate the refreshed dependency chain, then transport adapters and DAQ.
+
+## Integrated calibration session (follow-up on the same PR)
+
+The refreshed #166/#169 branches are explicit predecessors of this PR.
+`xcp::calibration::CalibrationSession` owns the parsed DWARF catalog,
+immutable definition set, artifact build ID, logical endpoint, immutable
+mapping configuration and exclusive CTO session. No persistent mapped
+symbol handle is exposed; each read or write resolves the supplied logical
+reference anew. Replacing the artifact or maps requires a new owner and
+the host's synchronized routing boundary. Multiple owners have independent
+state. Mapping ranges must be nonoverlapping in ELF and in the same XCP
+extension; explicit map read/write policy is distinct from ECU protection.
+Only supported base types are accessed. Const qualifiers on a selected or
+enclosing type block writes; pointers, dynamic locations, bitfields and
+unsupported address-class/endianity overrides are rejected. Float and bool
+access require an explicitly configured target ABI profile.
+
+Every outgoing command checks the caller's live endpoint/TX context;
+incoming packets must match the logical endpoint. This is a sans-I/O
+routing/authorization contract, not physical TX scheduler integration.
+The host supplies a revision and changes it whenever an applicable
+binding/arm is replaced. Writes recheck that revision at DOWNLOAD.
+
+The owner extracts the ELF build ID and collects GET_ID (inline or bounded
+deferred UPLOAD) without exposing a partial identity as complete. During a
+deferred transfer memory commands are blocked. Only complete identity
+evidence establishes a match/mismatch. A failed refresh cannot erase a
+confirmed mismatch on the current connection; mismatch acknowledgement
+is cleared on refresh and disconnect/recovery. The caller drives the
+identity request and subsequent chunks; automatic transport scheduling,
+warning UI and hardware consent remain external. Unknown compatibility
+is observable and not a special operating mode.
+
+Reads return a lossless raw observation and a separate physical
+conversion result; large integers and nonfinite floats are not silently
+rounded. Writes validate map permission, const qualification, exact
+representation, finite float values and configured physical limits.
+Physical writes use the strict exact numeric conversion policy, not
+implicit rounding or saturation. Raw integers remain exact when no
+physical bound requires conversion. DOWNLOAD acknowledgement is not
+readback; uncertain delivery invalidates the session and no retry is
+issued. Explicit readback is separate.
+
+Four portable integration tests exercise ELF GNU notes and real DWARF
+fixtures, deferred identity completion, mismatch/failed-refresh behavior,
+exact raw/physical calibration against the virtual ECU, route mismatch,
+independent owners, const and map permissions, and recovery. No A2L
+required. Applicable workspace and native CI must validate the refreshed
+candidate; no full requirements promotion.
