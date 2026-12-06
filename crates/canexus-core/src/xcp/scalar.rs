@@ -405,6 +405,7 @@ impl MappedScalar {
         value: RawValue,
         access: WriteAccess,
     ) -> Result<Command, MapError> {
+        session.discard_prepared_write()?;
         self.check_session(session)?;
         let encoded = self.codec.encode(value)?;
         Ok(session.prepare_write(self.address, self.extension, encoded.as_bytes(), access)?)
