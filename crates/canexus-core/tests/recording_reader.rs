@@ -1051,5 +1051,10 @@ fn imported_origin_round_trips_through_pcapng_metadata() {
         .unwrap();
     patched[at + 11..at + 15].copy_from_slice(b"ortx");
     let mut reader = PcapNgReader::new(Cursor::new(patched));
-    assert!(reader.next_frame().is_err());
+    let error = reader.next_frame().unwrap_err();
+    assert!(
+        matches!(error.kind, ReadErrorKind::InvalidPacket(_)),
+        "{error:?}"
+    );
+    assert!(!error.is_fatal());
 }
