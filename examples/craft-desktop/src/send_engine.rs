@@ -22,14 +22,17 @@ use std::{
     time::Duration,
 };
 
+use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
+
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
-    event::ChannelId,
+    event::{ChannelId, Observed},
     time::TimestampOrigin,
     transmit::{
-        DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
-        TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
+        sequence::SequenceDefinition, DisposeReason, JobId, RequestId, TargetKind, TxAuthorization,
+        TxConfig, TxEvent, TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler,
+        TxTimestampKind,
     },
 };
 
@@ -214,6 +217,16 @@ pub enum TxCommand {
         /// Physical values of the now-active signals.
         values: Vec<(String, f64)>,
     },
+    /// Starts a validated sequence (REQ-TX-001/004). Refused unless armed;
+    /// every send step uses the scheduler's authorization path.
+    SeqStart {
+        /// Sequence identity chosen by the UI.
+        id: SeqId,
+        /// Definition snapshot taken when the user pressed Start.
+        def: Box<SequenceDefinition>,
+    },
+    /// Cancels one running sequence.
+    SeqStop(SeqId),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -311,6 +324,9 @@ pub struct Totals {
     pub pending: usize,
 }
 
+/// Per-sequence status map of a snapshot.
+pub type SeqStatusMap = BTreeMap<SeqId, SeqStatus>;
+
 /// Snapshot published to the UI.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TxStatus {
@@ -328,6 +344,10 @@ pub struct TxStatus {
     pub notice: Option<String>,
     /// Aggregate counters.
     pub totals: Totals,
+    /// Per-sequence state (bounded).
+    pub sequences: SeqStatusMap,
+    /// Most recent sequence events, oldest first.
+    pub sequence_log: Vec<SeqLogEntry>,
 }
 
 /// Active DBC job data needed for in-place updates and restarts.
@@ -358,6 +378,7 @@ pub struct TxEngine {
     notice: Option<String>,
     dirty: bool,
     now: Duration,
+    sequences: SequenceHost,
 }
 
 impl Default for TxEngine {
@@ -397,6 +418,7 @@ impl TxEngine {
             notice: None,
             dirty: true,
             now: Duration::ZERO,
+            sequences: SequenceHost::new(),
         }
     }
 
@@ -421,7 +443,28 @@ impl TxEngine {
 
     /// Whether the status changed since the last [`Self::take_dirty`].
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        let engine = std::mem::take(&mut self.dirty);
+        let sequences = self.sequences.take_dirty();
+        engine || sequences
+    }
+
+    /// Whether the sequence currently executes.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_sequence_running(&self, id: SeqId) -> bool {
+        self.sequences.is_running(id)
+    }
+
+    /// Feeds delivered frames to sequences that wait for a condition. Frames
+    /// are never evaluated while disarmed or after dispose (no runner exists).
+    pub fn feed_frames(&mut self, frames: &[Observed<CanFrame>], now: Duration) {
+        if self.disposed {
+            return;
+        }
+        self.now = self.now.max(now);
+        self.sequences
+            .on_frames(frames, self.now, &mut self.scheduler);
+        self.collect_events();
     }
 
     /// Applies one UI command at engine time `now`.
@@ -445,6 +488,12 @@ impl TxEngine {
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
+            TxCommand::SeqStart { id, def } => {
+                let armed = self.is_armed();
+                self.sequences
+                    .start(id, *def, armed, &mut self.scheduler, self.now);
+            }
+            TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
         }
         self.collect_events();
     }
@@ -458,6 +507,7 @@ impl TxEngine {
             return Vec::new();
         }
         self.now = self.now.max(now);
+        self.sequences.on_time(self.now, &mut self.scheduler);
         match self.scheduler.poll(now) {
             Ok(requests) => self.outbox.extend(requests),
             Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
@@ -514,6 +564,7 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
+        self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.dispose(reason);
         self.armed = false;
         self.disposed = true;
@@ -563,6 +614,8 @@ impl TxEngine {
                 cancelled: stats.cancelled,
                 pending: self.scheduler.pending_requests(),
             },
+            sequences: self.sequences.status(),
+            sequence_log: self.sequences.log(),
         }
     }
 
@@ -672,6 +725,8 @@ impl TxEngine {
     }
 
     fn stop_every_job(&mut self) {
+        // Sequences first, so none can start another send after the stop.
+        self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.stop_all();
         for row in self.running.keys().copied().collect::<Vec<_>>() {
             self.status_mut(row).state = RowState::Stopped;

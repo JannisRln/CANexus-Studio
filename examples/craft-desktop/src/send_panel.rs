@@ -36,6 +36,7 @@ use crate::{
         active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
         SendMode, SendRow, MAX_DATA_BYTES, MAX_DELAY_MS, MAX_PERIOD_MS, MAX_ROWS,
     },
+    sequence_panel::SequencePanel,
 };
 
 /// Maximum DBC messages offered in the picker at once.
@@ -60,6 +61,7 @@ pub struct SendPanel {
     armed: bool,
     message: Option<String>,
     picker_filter: String,
+    sequences: SequencePanel,
     status: TxStatus,
     /// The rows as last published to the worker; any difference from the
     /// live rows is an unpublished edit.
@@ -96,6 +98,7 @@ impl SendPanel {
             armed: false,
             message: None,
             picker_filter: String::new(),
+            sequences: SequencePanel::new(),
             status: TxStatus::default(),
             published_rows: Vec::new(),
             bumped_generation: None,
@@ -115,6 +118,7 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.status = TxStatus::default();
+        self.sequences.reset_session();
         self.published_rows.clear();
         self.bumped_generation = None;
         self.pending = None;
@@ -371,6 +375,7 @@ impl SendPanel {
         if status.disposed {
             self.armed = false;
         }
+        self.sequences.set_status(&status);
         self.status = status;
     }
 
@@ -436,6 +441,9 @@ impl SendPanel {
                         }
                     }
                 }
+                ui.separator();
+                self.sequences
+                    .show(ui, link, &self.rows, self.armed, library);
                 ui.separator();
                 self.active_jobs(ui);
                 self.event_log(ui);
