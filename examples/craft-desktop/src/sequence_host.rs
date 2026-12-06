@@ -150,6 +150,12 @@ impl SequenceHost {
         self.runners.contains_key(&id)
     }
 
+    /// Whether any sequence is executing.
+    #[must_use]
+    pub fn has_active(&self) -> bool {
+        !self.runners.is_empty()
+    }
+
     /// Whether any sequence waits for a frame (frames are only fed then).
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -652,6 +658,59 @@ mod tests {
                 "nothing is sent after the cancel"
             );
         }
+    }
+
+    #[test]
+    fn a_pure_wait_wakes_the_worker_without_bus_traffic() {
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        assert_eq!(engine.next_wake(), None);
+        start(
+            &mut engine,
+            vec![SequenceStep::Wait(at(35)), send(0x100)],
+            0,
+        );
+        let wake = engine.next_wake().expect("a running sequence needs wakes");
+        assert!(wake <= at(10));
+        // Follow the advertised wake times only, never feeding a frame.
+        let mut sent = Vec::new();
+        let mut now = at(0);
+        for _ in 0..20 {
+            now = engine.next_wake().map_or(now, |due| due.max(now));
+            for e in engine.step(now, 16) {
+                engine.confirm(e.request, now);
+                sent.push(e.frame.id().raw());
+            }
+            if !sent.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(sent, vec![0x100]);
+        assert!(now >= at(35));
+    }
+
+    #[test]
+    fn a_sequence_never_matches_its_own_looped_back_request() {
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        let rx_only = |id| {
+            let condition = FrameCondition::any()
+                .with_id(IdMatch::exact(CanId::standard(id).unwrap()))
+                .with_direction(EventDirection::Rx);
+            SequenceStep::WaitFor {
+                condition: Condition::frame(condition),
+                timeout: at(100),
+                on_timeout: SequenceTimeout::Fail,
+            }
+        };
+        start(&mut engine, vec![send(0x7e0), rx_only(0x7e0)], 0);
+        assert_eq!(run(&mut engine, 0, 10), vec![0x7e0]);
+        let mut looped = response(0x7e0, 5);
+        looped.direction = EventDirection::Tx;
+        engine.feed_frames(&[looped], at(6));
+        assert_eq!(state(&engine), SeqState::Waiting);
+        engine.feed_frames(&[response(0x7e0, 20)], at(20));
+        assert_eq!(state(&engine), SeqState::Completed);
     }
 
     #[test]

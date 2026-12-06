@@ -21,7 +21,7 @@ use crate::{
     send_engine::{RowId, VIRTUAL_CHANNELS},
     send_model::SendRow,
     sequence_host::SeqId,
-    trigger_model::{LeafDraft, LeafKind},
+    trigger_model::{DirectionFilter, LeafDraft, LeafKind},
 };
 
 /// Sequences kept in the editor.
@@ -30,6 +30,17 @@ pub const MAX_SEQUENCES: usize = 16;
 pub const MAX_STEPS: usize = 64;
 /// Longest wait or timeout.
 pub const MAX_DURATION_MS: u64 = 3_600_000;
+
+/// A frame leaf for waiting: looped-back Tx frames (including the sequence's
+/// own sends) must not satisfy it, so the editor defaults the direction to Rx.
+#[must_use]
+pub fn wait_leaf(kind: LeafKind) -> LeafDraft {
+    let mut leaf = LeafDraft::new(kind);
+    if let LeafDraft::Frame(frame) = &mut leaf {
+        frame.direction = DirectionFilter::Rx;
+    }
+    leaf
+}
 
 /// Where a Send step takes its frame from.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +143,7 @@ impl StepDraft {
             StepKind::Send => Self::Send(FrameSource::Row(None)),
             StepKind::Wait => Self::Wait { ms: 100 },
             StepKind::WaitFor => Self::WaitFor {
-                leaf: LeafDraft::new(LeafKind::Frame),
+                leaf: wait_leaf(LeafKind::Frame),
                 timeout_ms: 1_000,
                 on_timeout: TimeoutDraft::Fail,
             },
@@ -388,6 +399,15 @@ fn step_of(
                     max_retries: count_in_range(retries, "Retries", limits)?,
                 },
             };
+            // A frame condition without a direction would also match the
+            // looped-back Tx frames; waiting is for received frames unless
+            // the user explicitly picked Tx.
+            let mut leaf = leaf.clone();
+            if let LeafDraft::Frame(frame) = &mut leaf {
+                if frame.direction == DirectionFilter::Any {
+                    frame.direction = DirectionFilter::Rx;
+                }
+            }
             Ok(SequenceStep::WaitFor {
                 condition: leaf.condition()?,
                 timeout: duration_ms(*timeout_ms, "Timeout")?,
@@ -604,6 +624,45 @@ mod tests {
         assert!(sequence.remove_step(0));
         assert!(sequence.remove_step(0));
         assert!(!sequence.remove_step(0));
+    }
+
+    #[test]
+    fn frame_waits_default_to_rx_unless_tx_is_explicit() {
+        use canexus_core::event::EventDirection;
+        let direction_of = |leaf: LeafDraft| {
+            let sequence = draft(vec![StepDraft::WaitFor {
+                leaf,
+                timeout_ms: 10,
+                on_timeout: TimeoutDraft::Fail,
+            }]);
+            let definition = sequence.build(&rows()).unwrap();
+            let SequenceStep::WaitFor { condition, .. } = &definition.steps()[0] else {
+                panic!("expected a wait");
+            };
+            format!("{condition:?}")
+        };
+        let any = direction_of(LeafDraft::Frame(FrameDraft::default()));
+        let rx = direction_of(LeafDraft::Frame(FrameDraft {
+            direction: DirectionFilter::Rx,
+            ..FrameDraft::default()
+        }));
+        let tx = direction_of(LeafDraft::Frame(FrameDraft {
+            direction: DirectionFilter::Tx,
+            ..FrameDraft::default()
+        }));
+        assert_eq!(any, rx);
+        assert_ne!(any, tx);
+        assert!(any.contains(&format!("{:?}", EventDirection::Rx)));
+        assert!(matches!(
+            StepDraft::new(StepKind::WaitFor),
+            StepDraft::WaitFor {
+                leaf: LeafDraft::Frame(FrameDraft {
+                    direction: DirectionFilter::Rx,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]

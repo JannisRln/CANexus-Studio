@@ -28,3 +28,5 @@
 - Wait-for supports frame and signal conditions only; count-in-window and time-after-start leaves are not offered.
 - A full command queue turns a sequence Stop into the never-lost Stop all flag (fail-safe, stops everything).
 - Sequence job rows do not appear in the Send panel active-job list (they are scheduler one-shots owned by the runner); their frames show in Trace as Tx and in the TX event log without a row name.
+- WaitFor latency: frames are handed to sequences when the worker delivers a batch, which is scheduled `PUBLISH_DELAY` (20 ms) after the first new frame (and at most about 75 ms when idle publishing applies). A reply is therefore noticed up to roughly that much late, and a following Send is issued at that point. Timeouts and Wait steps are polled every 10 ms (`SEQUENCE_POLL`) independent of traffic.
+- Frame WaitFor conditions default to direction Rx (the editor shows Rx), so a sequence's own looped-back Tx request cannot satisfy its wait; Tx can still be chosen explicitly. A condition built without a direction is treated as Rx.

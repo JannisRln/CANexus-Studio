@@ -46,6 +46,9 @@ pub const STATUS_ROW_LIMIT: usize = 256;
 const JOB_MAP_LIMIT: usize = 1024;
 /// Lateness up to this value is not counted as late (host loop granularity).
 pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
+/// Polling period of running sequences (a Wait step's due time has no
+/// scheduler job, so the worker must wake without bus traffic).
+pub const SEQUENCE_POLL: Duration = Duration::from_millis(10);
 /// Maximum scheduler events consumed per collection pass.
 const EVENT_BATCH: usize = 256;
 
@@ -556,7 +559,15 @@ impl TxEngine {
         if self.disposed {
             None
         } else if self.outbox.is_empty() {
-            self.scheduler.next_due()
+            // Runners expose no deadline, so active sequences are polled.
+            let poll = self
+                .sequences
+                .has_active()
+                .then(|| self.now + SEQUENCE_POLL);
+            match (self.scheduler.next_due(), poll) {
+                (Some(due), Some(poll)) => Some(due.min(poll)),
+                (due, poll) => due.or(poll),
+            }
         } else {
             Some(Duration::ZERO)
         }

@@ -17,8 +17,8 @@ use crate::{
     send_model::{FrameFormat, SendRow},
     sequence_host::{SeqId, SeqLogEntry, SeqState, SeqStatus},
     sequence_model::{
-        FrameSource, SequenceDraft, StepDraft, StepKind, TimeoutDraft, Validation, MAX_DURATION_MS,
-        MAX_SEQUENCES, MAX_STEPS,
+        wait_leaf, FrameSource, SequenceDraft, StepDraft, StepKind, TimeoutDraft, Validation,
+        MAX_DURATION_MS, MAX_SEQUENCES, MAX_STEPS,
     },
     trigger_model::{LeafDraft, LeafKind},
     trigger_panel::leaf_ui,
@@ -567,7 +567,7 @@ fn wait_for_fields(
                     .clicked()
                     && leaf.kind() != kind
                 {
-                    *leaf = LeafDraft::new(kind);
+                    *leaf = wait_leaf(kind);
                 }
             }
         })
