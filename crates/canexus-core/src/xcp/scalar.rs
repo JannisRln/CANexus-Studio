@@ -346,6 +346,19 @@ impl ElementMap {
         })
     }
 
+    /// Inclusive ranges; construction already proves arithmetic fits.
+    pub(super) fn overlaps(self, other: Self) -> bool {
+        let elf_overlap = self.elf_start <= other.elf_start + (other.byte_len - 1)
+            && other.elf_start <= self.elf_start + (self.byte_len - 1);
+        let wire_end = u64::from(self.wire_start)
+            + (self.byte_len / self.granularity.bytes() as u64 - 1);
+        let other_end = u64::from(other.wire_start)
+            + (other.byte_len / other.granularity.bytes() as u64 - 1);
+        elf_overlap || (self.extension == other.extension
+            && u64::from(self.wire_start) <= other_end
+            && u64::from(other.wire_start) <= wire_end)
+    }
+
     /// Resolves one complete scalar, never a partial or cross-range object.
     pub fn map(self, elf_address: u64, codec: Codec) -> Result<MappedScalar, MapError> {
         let size = codec.kind.bytes() as u64;
