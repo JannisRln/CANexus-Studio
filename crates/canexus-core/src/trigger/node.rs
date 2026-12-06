@@ -1,6 +1,6 @@
 //! Compiled, stateful condition nodes.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use super::condition::{Condition, FrameCondition, SignalCondition, SignalTest, TimeCondition};
 use crate::{can::CanFrame, event::Observed};
@@ -18,6 +18,19 @@ pub(crate) struct Ctx<'a> {
     pub(crate) epoch: Duration,
     pub(crate) frame: Option<&'a Observed<CanFrame>>,
     pub(crate) signal_decode_errors: u64,
+    /// Per-frame decode cache keyed by message address; one decode per message.
+    pub(crate) cache: &'a mut Vec<(usize, Vec<Sample>)>,
+}
+
+/// Decoded state of one signal for the current frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sample {
+    /// Not active for this frame (multiplexed out).
+    Absent,
+    /// Decode failed or value is not finite.
+    Invalid,
+    /// Physical value.
+    Value(f64),
 }
 
 #[derive(Debug)]
@@ -197,6 +210,45 @@ fn frame_matches(f: &FrameCondition, obs: &Observed<CanFrame>) -> bool {
         && f.data.as_ref().is_none_or(|m| m.matches(obs.value.data()))
 }
 
+/// Decodes each message at most once per frame.
+fn samples<'c>(
+    cond: &SignalCondition,
+    frame: &CanFrame,
+    cache: &'c mut Vec<(usize, Vec<Sample>)>,
+) -> &'c [Sample] {
+    let key = Arc::as_ptr(&cond.message) as usize;
+    let index = match cache.iter().position(|(k, _)| *k == key) {
+        Some(i) => i,
+        None => {
+            let msg = &cond.message;
+            let mut out = vec![Sample::Absent; msg.signals.len()];
+            match msg.decode_signals(frame) {
+                Err(_) => out.fill(Sample::Invalid),
+                Ok(outcomes) => {
+                    for o in outcomes {
+                        let Some(i) = msg.signals.iter().position(|s| std::ptr::eq(s, o.signal))
+                        else {
+                            continue;
+                        };
+                        out[i] = match o.result {
+                            Ok(v) if v.physical.is_finite() => Sample::Value(v.physical),
+                            _ => Sample::Invalid,
+                        };
+                    }
+                }
+            }
+            cache.push((key, out));
+            cache.len() - 1
+        }
+    };
+    &cache[index].1
+}
+
+/// Signal evaluation. Any frame for the message that yields no valid sample
+/// for the signal (decode error, non-finite value, or multiplexed out)
+/// invalidates the remembered value: `Compare` becomes false and the next
+/// valid sample cannot form an edge. Remote frames carry no data and are
+/// ignored.
 fn eval_signal(cond: &SignalCondition, last: &mut Option<f64>, ctx: &mut Ctx<'_>) -> Out {
     let mut edge = false;
     if let Some(obs) = ctx.frame {
@@ -205,23 +257,15 @@ fn eval_signal(cond: &SignalCondition, last: &mut Option<f64>, ctx: &mut Ctx<'_>
             && cond.direction.is_none_or(|d| d == obs.direction)
             && !obs.value.flags().remote
         {
-            let target = &cond.message.signals[cond.signal_index];
-            match cond.message.decode_signals(&obs.value) {
-                Err(_) => ctx.signal_decode_errors += 1,
-                Ok(outcomes) => {
-                    // Signals inactive for this multiplexor value are absent
-                    // from the outcomes: keep the previous sample.
-                    if let Some(outcome) = outcomes.iter().find(|o| std::ptr::eq(o.signal, target))
-                    {
-                        match outcome.result {
-                            Ok(v) if v.physical.is_finite() => {
-                                let cur = v.physical;
-                                let prev = last.replace(cur);
-                                edge = prev.is_some_and(|p| edge_test(cond.test, p, cur));
-                            }
-                            _ => ctx.signal_decode_errors += 1,
-                        }
-                    }
+            match samples(cond, &obs.value, ctx.cache)[cond.signal_index] {
+                Sample::Value(cur) => {
+                    let prev = last.replace(cur);
+                    edge = prev.is_some_and(|p| edge_test(cond.test, p, cur));
+                }
+                Sample::Absent => *last = None,
+                Sample::Invalid => {
+                    *last = None;
+                    ctx.signal_decode_errors += 1;
                 }
             }
         }

@@ -252,11 +252,50 @@ fn capture_bounds_are_rejected_at_configuration() {
         add(&mut e, 1, CaptureConfig::new(1, 1).with_pre_bytes(0)),
         Err(TriggerError::BufferLimit)
     );
-    add(&mut e, 1, CaptureConfig::new(10, 5)).unwrap(); // 10 + 5 = 15
-                                                        // 15 + (10 + 0) = 25 fits, one more does not.
-    add(&mut e, 2, CaptureConfig::new(10, 0)).unwrap();
+    // Pending snapshots copy the pre frames: 10 * (1 + 1) + 5 = 25.
+    add(&mut e, 1, CaptureConfig::new(10, 5)).unwrap();
     assert_eq!(
-        add(&mut e, 3, CaptureConfig::new(1, 0)),
+        add(&mut e, 2, CaptureConfig::new(1, 0)),
         Err(TriggerError::BufferLimit)
     );
+}
+
+#[test]
+fn pending_snapshot_copies_count_towards_the_buffer_bound() {
+    let limits = EngineLimits {
+        max_total_buffered_frames: 20,
+        ..EngineLimits::default()
+    };
+    let mut e = TriggerEngine::new(limits);
+    // pre 10 with two pending: 10 * 3 = 30 > 20.
+    let cfg = CaptureConfig::new(10, 0).with_max_pending(2);
+    assert_eq!(
+        e.add(TriggerBuilder::new(T1, trigger_on(1)).capture(cfg).build()),
+        Err(TriggerError::BufferLimit)
+    );
+}
+
+#[test]
+fn disable_completes_pending_and_reenable_marks_history_discontinuity() {
+    let mut e = engine(CaptureConfig::new(2, 5), RearmPolicy::Every);
+    for i in 0..4 {
+        e.on_frame(&frame(i, i, 1, &[]));
+    }
+    e.on_frame(&frame(4, 4, 0x7ff, &[]));
+    let out = e.set_enabled(T1, false).unwrap();
+    let snaps = snapshots(out);
+    assert_eq!(snaps.len(), 1);
+    assert!(snaps[0].flags.post_incomplete);
+    // Frames while disabled are not recorded and produce nothing.
+    assert!(e.on_frame(&frame(5, 5, 0x7ff, &[])).is_empty());
+    assert!(e.set_enabled(T1, true).unwrap().is_empty());
+    e.on_frame(&frame(6, 6, 1, &[]));
+    e.on_frame(&frame(7, 7, 0x7ff, &[]));
+    let s = &snapshots(e.flush())[0];
+    assert_eq!(seqs(&s.pre), [6]);
+    assert!(
+        s.flags.pre_history_short,
+        "history restarted after re-enable"
+    );
+    assert!(s.flags.is_degraded());
 }

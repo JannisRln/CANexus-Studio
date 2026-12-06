@@ -140,6 +140,14 @@ impl Ring {
         }
     }
 
+    /// Drops all history and restarts the observed count.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.bytes = 0;
+        self.observed_total = 0;
+    }
+
     pub(crate) fn push(&mut self, entry: Entry) {
         self.observed_total = self.observed_total.saturating_add(1);
         if self.cap_frames == 0 {

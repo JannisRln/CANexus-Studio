@@ -12,7 +12,7 @@
 //! and `Within` are levels. A trigger fires on a pulse of the root, or on a
 //! false-to-true level transition of the root.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::TriggerError;
 use crate::{
@@ -203,18 +203,30 @@ pub enum SignalTest {
 pub struct SignalCondition {
     pub(crate) channel: ChannelId,
     pub(crate) can_id: CanId,
-    pub(crate) message: DbcMessage,
+    pub(crate) message: Arc<DbcMessage>,
     pub(crate) signal_index: usize,
     pub(crate) test: SignalTest,
     pub(crate) direction: Option<EventDirection>,
 }
 
 impl SignalCondition {
-    /// Resolves `signal` in `message` (cloned) and validates the test.
+    /// Resolves `signal` in `message` (cloned into an `Arc`) and validates the test.
     pub fn new(
         channel: ChannelId,
         can_id: CanId,
         message: &DbcMessage,
+        signal: &str,
+        test: SignalTest,
+    ) -> Result<Self, TriggerError> {
+        Self::new_shared(channel, can_id, Arc::new(message.clone()), signal, test)
+    }
+
+    /// Like [`Self::new`], sharing the message definition. Conditions that
+    /// share one `Arc` decode the message only once per frame.
+    pub fn new_shared(
+        channel: ChannelId,
+        can_id: CanId,
+        message: Arc<DbcMessage>,
         signal: &str,
         test: SignalTest,
     ) -> Result<Self, TriggerError> {
@@ -241,7 +253,7 @@ impl SignalCondition {
         Ok(Self {
             channel,
             can_id,
-            message: message.clone(),
+            message,
             signal_index,
             test,
             direction: None,
@@ -396,27 +408,15 @@ impl Condition {
         Ok(nodes)
     }
 
-    /// Whether the subtree is a pure level (never pulses).
-    pub(crate) fn is_pure_level(&self) -> bool {
-        match self {
-            Self::Time(TimeCondition::Periodic(_))
-            | Self::Frame(_)
-            | Self::BusError(_)
-            | Self::Count { .. } => false,
-            Self::Time(_) | Self::Within { .. } => true,
-            Self::Signal(s) => matches!(s.test, SignalTest::Compare(..)),
-            Self::And(c) | Self::Or(c) => c.iter().all(Self::is_pure_level),
-            Self::Not(_) => true,
-        }
-    }
-
+    /// Validates the subtree and returns whether it is a pure level (never
+    /// pulses). Recursion is bounded by `max_depth`.
     fn validate_inner(
         &self,
         depth: usize,
         max_depth: usize,
         max_nodes: usize,
         nodes: &mut usize,
-    ) -> Result<(), TriggerError> {
+    ) -> Result<bool, TriggerError> {
         if depth > max_depth {
             return Err(TriggerError::TooDeep);
         }
@@ -424,40 +424,53 @@ impl Condition {
         if *nodes > max_nodes {
             return Err(TriggerError::TooManyNodes);
         }
+        let sub = |c: &Condition, nodes: &mut usize| {
+            c.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+        };
         match self {
             Self::BusError(_) => Err(TriggerError::Unsupported(
                 "bus error conditions: the event model has no error frames or bus state events",
             )),
-            Self::Time(TimeCondition::Periodic(p)) if p.is_zero() => {
-                Err(TriggerError::InvalidParameter("zero period"))
+            Self::Time(TimeCondition::Periodic(p)) => {
+                if p.is_zero() {
+                    return Err(TriggerError::InvalidParameter("zero period"));
+                }
+                Ok(false)
             }
-            Self::Time(_) | Self::Frame(_) | Self::Signal(_) => Ok(()),
+            Self::Time(_) => Ok(true),
+            Self::Frame(_) => Ok(false),
+            Self::Signal(s) => Ok(matches!(s.test, SignalTest::Compare(..))),
             Self::And(c) | Self::Or(c) => {
                 if c.is_empty() {
                     return Err(TriggerError::InvalidParameter("empty and/or"));
                 }
-                c.iter()
-                    .try_for_each(|n| n.validate_inner(depth + 1, max_depth, max_nodes, nodes))
+                let mut pure = true;
+                for n in c {
+                    pure &= sub(n, nodes)?;
+                }
+                Ok(pure)
             }
             Self::Not(child) => {
-                if !child.is_pure_level() {
+                if !sub(child, nodes)? {
                     return Err(TriggerError::InvalidParameter(
                         "not requires a level condition, not an event",
                     ));
                 }
-                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+                Ok(true)
             }
             Self::Count { child, n, window } => {
                 if *n == 0 || *n > MAX_COUNT || window.is_zero() {
                     return Err(TriggerError::InvalidParameter("count n or window"));
                 }
-                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+                sub(child, nodes)?;
+                Ok(false)
             }
             Self::Within { child, window } => {
                 if window.is_zero() {
                     return Err(TriggerError::InvalidParameter("zero window"));
                 }
-                child.validate_inner(depth + 1, max_depth, max_nodes, nodes)
+                sub(child, nodes)?;
+                Ok(true)
             }
         }
     }

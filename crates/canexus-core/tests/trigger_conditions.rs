@@ -492,7 +492,7 @@ fn forged_authorization_requirement_is_rejected() {
     };
     assert_eq!(
         e.add(TriggerBuilder::new(T1, id_cond(1)).action(forged).build()),
-        Err(TriggerError::ActionLimit)
+        Err(TriggerError::ActionAuthorizationMismatch)
     );
 }
 
@@ -517,5 +517,166 @@ fn evaluation_order_is_insertion_order_and_disabled_triggers_are_skipped() {
     assert_eq!(
         e.set_enabled(TriggerId(77), true),
         Err(TriggerError::UnknownTrigger(TriggerId(77)))
+    );
+}
+
+fn foreign(mut o: Observed<CanFrame>, domain: u64) -> Observed<CanFrame> {
+    o.timestamp = EventTimestamp {
+        domain: ClockDomainId::new(domain),
+        ..o.timestamp
+    };
+    o
+}
+
+#[test]
+fn foreign_clock_frames_are_skipped_and_never_move_time_or_epoch() {
+    let mut e = engine_with(
+        Condition::and(vec![id_cond(1), Condition::after_start(ms(100))]),
+        RearmPolicy::Every,
+    );
+    assert_eq!(fires(&e.on_frame(&obs(0, 0, 1, &[]))), 0);
+    // A foreign frame far in the future must not satisfy after_start.
+    assert_eq!(fires(&e.on_frame(&foreign(obs(1, 10_000, 1, &[]), 2))), 0);
+    assert_eq!(e.stats().foreign_clock_frames, 1);
+    assert_eq!(e.trigger_stats(T1).unwrap().evaluations, 1);
+    assert_eq!(fires(&e.on_frame(&obs(2, 100, 1, &[]))), 1);
+}
+
+#[test]
+fn compare_is_invalidated_by_decode_errors_and_recovery_has_no_edge() {
+    let mut e = engine_with(
+        speed_cond(SignalTest::Compare(CompareOp::Gt, 100.0)),
+        RearmPolicy::Every,
+    );
+    assert_eq!(fires(&e.on_frame(&speed(0, 0, 120))), 1);
+    // Truncated payload: Speed (16 bit) cannot be decoded.
+    assert_eq!(fires(&e.on_frame(&obs(1, 1, 291, &[0x01]))), 0);
+    assert_eq!(e.trigger_stats(T1).unwrap().signal_decode_errors, 1);
+    // The level was invalidated, so a valid high sample is a new edge.
+    assert_eq!(fires(&e.on_frame(&speed(2, 2, 130))), 1);
+
+    let mut e = engine_with(speed_cond(SignalTest::Rising(100.0)), RearmPolicy::Every);
+    assert_eq!(fires(&e.on_frame(&speed(0, 0, 50))), 0);
+    assert_eq!(fires(&e.on_frame(&obs(1, 1, 291, &[0x01]))), 0);
+    assert_eq!(
+        fires(&e.on_frame(&speed(2, 2, 150))),
+        0,
+        "first valid sample after an error forms no edge"
+    );
+    assert_eq!(fires(&e.on_frame(&speed(3, 3, 50))), 0);
+    assert_eq!(fires(&e.on_frame(&speed(4, 4, 150))), 1);
+}
+
+fn mux_message() -> DbcMessage {
+    let text = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\nBO_ 292 Mux: 4 ECU\n SG_ Mode M : 0|8@1+ (1,0) [0|255] \"\" ECU\n SG_ Val m1 : 8|16@1+ (1,0) [0|1000] \"\" ECU\n";
+    let source = import_dbc(DbcSourceId::new(3), true, text).unwrap().source;
+    let catalog = DbcCatalog::new(
+        DbcChannel {
+            source: SourceId::new(1),
+            channel: CH0,
+        },
+        vec![source],
+    )
+    .unwrap();
+    let probe = obs(0, 0, 292, &[0; 4]);
+    catalog
+        .default_interpretation(&probe)
+        .unwrap()
+        .definition
+        .clone()
+}
+
+#[test]
+fn multiplexed_out_signal_is_invalidated_so_reactivation_has_no_spurious_edge() {
+    let cond = Condition::signal(
+        SignalCondition::new(
+            CH0,
+            CanId::standard(292).unwrap(),
+            &mux_message(),
+            "Val",
+            SignalTest::Rising(100.0),
+        )
+        .unwrap(),
+    );
+    let mut e = engine_with(cond, RearmPolicy::Every);
+    let m = |seq, mode: u8, val: u16| {
+        let v = val.to_le_bytes();
+        obs(seq, seq, 292, &[mode, v[0], v[1], 0])
+    };
+    assert_eq!(fires(&e.on_frame(&m(0, 1, 50))), 0);
+    assert_eq!(fires(&e.on_frame(&m(1, 2, 999))), 0, "Val inactive");
+    assert_eq!(
+        fires(&e.on_frame(&m(2, 1, 150))),
+        0,
+        "reactivation must not compare against the stale 50"
+    );
+    assert_eq!(fires(&e.on_frame(&m(3, 1, 60))), 0);
+    assert_eq!(fires(&e.on_frame(&m(4, 1, 150))), 1);
+}
+
+#[test]
+fn shared_message_is_decoded_for_multiple_conditions() {
+    let msg = std::sync::Arc::new(speed_message());
+    let mk = |t| {
+        Condition::signal(
+            SignalCondition::new_shared(
+                CH0,
+                CanId::standard(291).unwrap(),
+                msg.clone(),
+                "Speed",
+                t,
+            )
+            .unwrap(),
+        )
+    };
+    let mut e = engine_with(
+        Condition::or(vec![
+            mk(SignalTest::Compare(CompareOp::Gt, 100.0)),
+            mk(SignalTest::Change),
+        ]),
+        RearmPolicy::Every,
+    );
+    assert_eq!(fires(&e.on_frame(&speed(0, 0, 120))), 1);
+    assert_eq!(fires(&e.on_frame(&speed(1, 1, 90))), 1, "change pulse");
+}
+
+#[test]
+fn within_expires_and_refires_after_expiry() {
+    let mut e = engine_with(Condition::within(id_cond(1), ms(10)), RearmPolicy::Every);
+    assert_eq!(fires(&e.on_frame(&obs(0, 0, 1, &[]))), 1);
+    assert_eq!(
+        fires(&e.on_frame(&obs(1, 5, 1, &[]))),
+        0,
+        "refresh, still high"
+    );
+    assert_eq!(fires(&e.on_time(ms(14))), 0);
+    assert_eq!(fires(&e.on_time(ms(16))), 0, "expired: level falls");
+    assert_eq!(fires(&e.on_frame(&obs(2, 40, 1, &[]))), 1, "re-fires");
+}
+
+#[test]
+fn count_window_uses_clamped_time_after_regression() {
+    let mut e = engine_with(Condition::count(id_cond(1), 2, ms(10)), RearmPolicy::Every);
+    assert_eq!(fires(&e.on_frame(&obs(0, 20, 1, &[]))), 0);
+    // Timestamp goes back to 5; clamped to 20, so both hits share the window.
+    assert_eq!(fires(&e.on_frame(&obs(1, 5, 1, &[]))), 1);
+    assert_eq!(e.stats().time_regressions, 1);
+}
+
+#[test]
+fn depth_limit_is_clamped_to_the_hard_ceiling() {
+    let limits = EngineLimits {
+        max_depth: usize::MAX,
+        max_nodes: usize::MAX,
+        ..EngineLimits::default()
+    };
+    let mut e = TriggerEngine::new(limits);
+    let mut c = id_cond(1);
+    for _ in 0..canexus_core::trigger::MAX_DEPTH_CEILING {
+        c = Condition::or(vec![c]);
+    }
+    assert_eq!(
+        e.add(TriggerBuilder::new(T1, c).build()),
+        Err(TriggerError::TooDeep)
     );
 }

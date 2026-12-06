@@ -11,10 +11,10 @@
 //! # Clock
 //!
 //! Engine time is a monotonic `Duration`. Frames contribute
-//! `timestamp.elapsed_ns()` from the first clock domain seen (the domain is
-//! locked); frames of other domains or without a representable time are
-//! evaluated at the last known time and counted in
-//! [`EngineStats::foreign_clock_frames`]. `on_time` must use the same domain.
+//! `timestamp.elapsed_ns()`; the first frame with a representable time locks
+//! the clock domain. Frames of other domains or without a representable time
+//! are skipped entirely (not evaluated, no history, no time/epoch effect) and
+//! counted in [`EngineStats::foreign_clock_frames`]. `on_time` must use the same domain.
 //! Time moving backwards is clamped and counted.
 //!
 //! # Loss information
@@ -47,6 +47,10 @@ use crate::{can::CanFrame, event::Observed, time::ClockDomainId, SourceId};
 use capture::{build_snapshot, Entry, Pending, Ring};
 use node::{Ctx, Node};
 
+/// Hard ceiling for [`EngineLimits::max_depth`]; larger values are clamped so
+/// recursion over condition trees stays bounded.
+pub const MAX_DEPTH_CEILING: usize = 32;
+
 /// Host-assigned trigger identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TriggerId(pub u32);
@@ -73,6 +77,8 @@ pub enum TriggerError {
     ActionLimit,
     /// Capture buffer request exceeds a per-trigger or engine-wide bound.
     BufferLimit,
+    /// A gated action does not carry the authorization requirement of its kind.
+    ActionAuthorizationMismatch,
     /// Signal not found in the supplied DBC message.
     UnknownSignal {
         /// Message name.
@@ -113,7 +119,7 @@ pub struct EngineLimits {
     /// Maximum concurrently collecting snapshots per trigger.
     pub max_pending: usize,
     /// Upper bound of frames buffered across all triggers
-    /// (`pre + post * max_pending` per trigger, summed).
+    /// (`pre * (max_pending + 1) + post * max_pending` per trigger, summed).
     pub max_total_buffered_frames: usize,
     /// Maximum tracked sources for gap detection.
     pub max_sources: usize,
@@ -309,7 +315,8 @@ impl std::fmt::Debug for TriggerEngine {
 impl TriggerEngine {
     /// Creates an engine with the given bounds.
     #[must_use]
-    pub fn new(limits: EngineLimits) -> Self {
+    pub fn new(mut limits: EngineLimits) -> Self {
+        limits.max_depth = limits.max_depth.min(MAX_DEPTH_CEILING);
         Self {
             limits,
             triggers: Vec::new(),
@@ -338,12 +345,14 @@ impl TriggerEngine {
             return Err(TriggerError::DuplicateTrigger(config.id));
         }
         config.condition.validate(lim.max_depth, lim.max_nodes)?;
+        if config.actions.iter().any(|a| !a.requirement_consistent()) {
+            return Err(TriggerError::ActionAuthorizationMismatch);
+        }
         if config.actions.len() > lim.max_actions
             || config
                 .actions
                 .iter()
                 .any(|a| a.text_len() > lim.max_text_bytes)
-            || config.actions.iter().any(|a| !a.requirement_consistent())
         {
             return Err(TriggerError::ActionLimit);
         }
@@ -362,9 +371,7 @@ impl TriggerEngine {
             {
                 return Err(TriggerError::BufferLimit);
             }
-            buffered = c
-                .pre_frames
-                .saturating_add(c.post_frames.saturating_mul(c.max_pending));
+            buffered = buffer_bound(*c);
         }
         let used: usize = self
             .triggers
@@ -398,10 +405,26 @@ impl TriggerEngine {
     }
 
     /// Enables or disables a trigger. Disabled triggers neither evaluate nor
-    /// record history.
-    pub fn set_enabled(&mut self, id: TriggerId, enabled: bool) -> Result<(), TriggerError> {
-        self.find(id)?.enabled = enabled;
-        Ok(())
+    /// record history. Disabling completes pending snapshots as incomplete
+    /// (returned) and discards the history ring; after re-enabling, snapshots
+    /// report `pre_history_short` until the ring refills, which marks the
+    /// discontinuity.
+    pub fn set_enabled(
+        &mut self,
+        id: TriggerId,
+        enabled: bool,
+    ) -> Result<Vec<TriggerOutput>, TriggerError> {
+        let t = self.find(id)?;
+        let mut out = Vec::new();
+        if t.enabled && !enabled {
+            for p in t.pending.drain(..) {
+                t.stats.snapshots_completed += 1;
+                out.push(TriggerOutput::Snapshot(p.finish()));
+            }
+            t.ring.clear();
+        }
+        t.enabled = enabled;
+        Ok(out)
     }
 
     /// Re-arms a `Once` trigger that already fired.
@@ -442,16 +465,19 @@ impl TriggerEngine {
     pub fn on_frame(&mut self, observed: &Observed<CanFrame>) -> Vec<TriggerOutput> {
         self.stats.frames += 1;
         let ts = observed.timestamp;
+        let Some(ns) = ts.elapsed_ns() else {
+            self.stats.foreign_clock_frames += 1;
+            return Vec::new();
+        };
         if self.domain.is_none() {
             self.domain = Some(ts.domain);
         }
-        match ts.elapsed_ns() {
-            Some(ns) if self.domain == Some(ts.domain) => self.advance(Duration::from_nanos(ns)),
-            _ => {
-                self.stats.foreign_clock_frames += 1;
-                self.advance(self.now);
-            }
+        if self.domain != Some(ts.domain) {
+            // Foreign clock domain: not evaluated, no effect on time or epoch.
+            self.stats.foreign_clock_frames += 1;
+            return Vec::new();
         }
+        self.advance(Duration::from_nanos(ns));
         let missing = self.missing_before(observed);
         let entry = Entry {
             observed: *observed,
@@ -500,33 +526,36 @@ impl TriggerEngine {
         let now = self.now;
         let epoch = self.epoch.unwrap_or(now);
         let mut out = Vec::new();
+        let mut cache = Vec::new();
         for t in &mut self.triggers {
             if !t.enabled {
                 continue;
             }
             // Post-trigger collection precedes evaluation: the current frame
             // follows earlier firings.
-            let mut kept = Vec::with_capacity(t.pending.len());
-            for mut p in t.pending.drain(..) {
+            let mut i = 0;
+            while i < t.pending.len() {
+                let p = &mut t.pending[i];
                 if let Some(e) = &entry {
                     if !p.is_full() {
                         p.add(*e);
                     }
                 }
                 if p.is_full() || p.deadline.is_some_and(|d| now >= d) {
+                    let p = t.pending.remove(i);
                     t.stats.snapshots_completed += 1;
                     out.push(TriggerOutput::Snapshot(p.finish()));
                 } else {
-                    kept.push(p);
+                    i += 1;
                 }
             }
-            t.pending = kept;
 
             let mut ctx = Ctx {
                 now,
                 epoch,
                 frame: entry.as_ref().map(|e| &e.observed),
                 signal_decode_errors: 0,
+                cache: &mut cache,
             };
             let o = t.root.eval(&mut ctx);
             t.stats.evaluations += 1;
@@ -544,8 +573,11 @@ impl TriggerEngine {
     }
 }
 
+/// Worst-case buffered frames: the ring, plus every pending snapshot holding
+/// a copy of the pre-trigger frames and its post-trigger frames.
 fn buffer_bound(c: CaptureConfig) -> usize {
     c.pre_frames
+        .saturating_mul(c.max_pending.saturating_add(1))
         .saturating_add(c.post_frames.saturating_mul(c.max_pending))
 }
 
