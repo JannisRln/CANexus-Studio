@@ -12,8 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str =
-    "canexus-cli canopen compare BASE.eds|BASE.dcf TARGET.eds|TARGET.dcf --node N\n";
+const HELP: &str = "canexus-cli canopen compare BASE.eds|BASE.dcf TARGET.eds|TARGET.dcf --node N\n";
 
 fn text(value: Option<Selected>) -> String {
     match value {
@@ -23,12 +22,7 @@ fn text(value: Option<Selected>) -> String {
     }
 }
 
-fn execute(
-    out: &mut impl Write,
-    base: &Path,
-    target: &Path,
-    node: NodeId,
-) -> Result<bool, String> {
+fn execute(out: &mut impl Write, base: &Path, target: &Path, node: NodeId) -> Result<bool, String> {
     let base = read(base, Some(node))?;
     let target = read(target, Some(node))?;
     let mut candidates = 0;
@@ -36,11 +30,19 @@ fn execute(
     let mut blocked = 0;
     let base_errors = base.validate();
     let target_errors = target.validate();
-    let invalid = base_errors.iter().chain(&target_errors)
-        .filter(|diagnostic| diagnostic.error.problem != canexus_core::canopen::eds::Problem::Unsupported)
+    let invalid = base_errors
+        .iter()
+        .chain(&target_errors)
+        .filter(|diagnostic| {
+            diagnostic.error.problem != canexus_core::canopen::eds::Problem::Unsupported
+        })
         .count();
-    writeln!(out, "offline-only node={} source=description-not-live not-a-transmission-plan", node.get())
-        .map_err(|error| error.to_string())?;
+    writeln!(
+        out,
+        "offline-only node={} source=description-not-live not-a-transmission-plan",
+        node.get()
+    )
+    .map_err(|error| error.to_string())?;
     for row in rows(&base, &target).map_err(|error| format!("{error:?}"))? {
         match row.kind {
             Kind::Equal => unchanged += 1,
@@ -76,7 +78,11 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
         eprintln!("{HELP}");
         return ExitCode::from(2);
     };
-    let Some(node) = node.to_str().and_then(|v| v.parse::<u8>().ok()).and_then(NodeId::new) else {
+    let Some(node) = node
+        .to_str()
+        .and_then(|v| v.parse::<u8>().ok())
+        .and_then(NodeId::new)
+    else {
         eprintln!("{HELP}");
         return ExitCode::from(2);
     };

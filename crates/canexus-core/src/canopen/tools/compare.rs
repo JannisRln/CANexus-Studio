@@ -90,9 +90,14 @@ fn classify(
     node: NodeId,
 ) -> Kind {
     let (Some(base), Some(target)) = (base, target) else {
-        return if base.is_none() { Kind::Added } else { Kind::Removed };
+        return if base.is_none() {
+            Kind::Added
+        } else {
+            Kind::Removed
+        };
     };
-    if base.type_code != target.type_code || base.access != target.access || base.pdo != target.pdo {
+    if base.type_code != target.type_code || base.access != target.access || base.pdo != target.pdo
+    {
         return Kind::MetadataMismatch;
     }
     let (Some(Selected::Value(old)), Some(Selected::Value(new))) = (old, new) else {
@@ -122,10 +127,14 @@ fn classify(
         Value::Real32Bits(v) => f32::from_bits(v).to_string(),
         Value::Real64Bits(v) => f64::from_bits(v).to_string(),
     };
-    if base.checked_value(&crate::canopen::eds::Property {
-        value: expression,
-        line: target.line,
-    }, Some(node)) != Ok(new) {
+    if base.checked_value(
+        &crate::canopen::eds::Property {
+            value: expression,
+            line: target.line,
+        },
+        Some(node),
+    ) != Ok(new)
+    {
         return Kind::Unresolved;
     }
     Kind::Candidate
