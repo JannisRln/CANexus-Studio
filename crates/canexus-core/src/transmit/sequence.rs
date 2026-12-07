@@ -627,8 +627,8 @@ impl SequenceRunner {
 
     fn stop_jobs(&mut self, scheduler: &mut TxScheduler) {
         for job in self.jobs.drain(..) {
-            // An already finished job is not an error.
-            let _ = scheduler.stop(job);
+            // A completed one-shot can still be queued at the adapter.
+            scheduler.withdraw_job(job);
         }
     }
 
@@ -777,8 +777,7 @@ impl SequenceRunner {
                 match scheduler.start(TxJobSpec::OneShot { channel, frame }, auth, self.now) {
                     Ok(job) => {
                         // Keep only jobs the scheduler still runs, bounding the list.
-                        let active = scheduler.active_jobs();
-                        self.jobs.retain(|j| active.iter().any(|a| a.id == *j));
+                        self.jobs.retain(|j| scheduler.has_job_work(*j));
                         self.jobs.push(job);
                         self.emit(SequenceEventKind::Sent { step, job });
                         self.pc += 1;
