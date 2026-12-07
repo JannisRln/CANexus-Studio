@@ -21,8 +21,8 @@ contract without promoting Proposed product requirements.
   checks scope and permission before dispatch, and returns typed replies and
   error categories. A disabled provider is unavailable, not an advertised
   capability. The internal provider version is separate from the app version.
-- Only built-in virtual CAN and explicitly enabled synthetic Ethernet capture
-  are exposed. No physical transmission, physical active read, file edit,
+- Built-in virtual CAN, explicitly enabled synthetic Ethernet and host-registered
+  physical capture start are exposed. No physical transmission, arming, physical active read, file edit,
   calibration, flash, script execution or approval endpoint is exposed.
   Future commands need distinct action-specific permissions and owner-approved
   target/payload semantics; no blanket active-operation permission.
@@ -41,7 +41,8 @@ contract without promoting Proposed product requirements.
   record fixture capture and discovery use the dispatcher with explicit
   local CLI intent. The desktop virtual capture worker uses the same start
   boundary and owner stop while preserving ordered drain and final health.
-  Physical capture and CLI file recording remain existing separate paths.
+  Desktop physical Vector capture start/stop also uses it (see below). CLI file
+  recording remains an existing separate path.
 
 ## Traceability (increment, not full requirement acceptance)
 
@@ -64,20 +65,49 @@ Vector hardware source) the integrating session ran locally on Linux:
 Exact-head workspace CI on Windows/Linux is required before integration; main
 must be verified separately.
 
+## Physical capture routing and audit (follow-up)
+
+- Physical capture is a distinct typed command, `StartPhysical`, over a
+  bounded (at most 8) selection of `PhysicalEndpoint`s of one backend and
+  transport. The identity is transport-neutral (backend name, device,
+  channel, controller, and whether the endpoint is opened transmit-capable).
+  Each endpoint needs its own explicit project-scoped `StartPhysical` grant;
+  a listen-only grant never authorizes a transmit-capable open and no grant
+  implies another. Grants for unregistered/disabled backends or providers are
+  rejected at grant time (`Unavailable`).
+- The service owns no driver handle or toolkit type. The host registers a
+  `PhysicalStarter` hook per backend (`canexus-core` stays free of
+  `canexus-hardware`). Discovery does not probe devices: device enumeration
+  stays an explicit worker action in the desktop and only produces grant
+  targets. The Vector hook creates only the typed capture session; the driver
+  is loaded and channels are opened afterwards by the desktop worker, strictly
+  after authorization and audit. The desktop start/stop (single and
+  multi-channel) uses an owner `Gui` client, one grant per endpoint, the
+  dispatcher start, and the owner `stop_capture` safety stop. Ordering is
+  unchanged: TX is disarmed and hardware workers are joined before the session
+  stops, off the UI thread, with relay merge, bus statistics and recording tap.
+- The service gains no arm, transmit or active-diagnostic command. TX
+  arming stays governed by DEV-DEC-016 in the scheduler and hardware bridge.
+- Audit is three bounded rings of 1024: a control ring (every owner mutation
+  `grant`, `revoke`, `disconnect`, `stop_capture`, `close_project`, including
+  failed ones, plus accepted mutating commands such as start/stop), a routine
+  ring for accepted read-only commands (health, discovery) and a rejected ring
+  for denied/unknown/failing client commands. Polling or a denied-client flood
+  cannot evict grant, start or stop records. Entries carry a global sequence
+  number; overwrite is counted per ring and in total.
+- `Command::descriptor` for `StartPhysical` is a summary naming the first
+  endpoint; dispatch requires a grant for every selected endpoint. Endpoint
+  identity includes `transmit_capable`, so a listen-only and a transmit-capable
+  open of one device channel need separate grants.
+
 ## Known gaps (independent review)
 
-- Physical capture and transmit in the desktop (Vector XL, #224/#228) start
-  through `CaptureSession` directly and are not yet routed through this
-  service: they carry no client origin, grant or audit entry. "Unified
-  authorization" therefore does not yet cover physical paths; TX arming stays
-  governed by DEV-DEC-016 in the scheduler.
-- The 1024-entry audit ring is shared by all callers, including denied or
-  unknown clients, so a flooding client can evict earlier entries (the
-  overwrite counter is exposed). Owner mutations (`grant`, `revoke`,
-  `disconnect`, `stop_capture`, `close_project`) are not audited yet.
-- A grant for a disabled provider is accepted and fails only at start
-  (`Unavailable`). Expired clients are purged lazily on `connect`; dispatch
-  already denies them.
+- Opening the physical device happens in the desktop worker after the service
+  start, not inside the hook; the service cannot yet fence the device open
+  itself. Hardware discovery and TX arming are not service commands.
+- Audit is volatile and in-process; the rejected ring can still lose old
+  rejected entries under a flood (counted, not hidden).
+- Expired clients are purged lazily on `connect`; dispatch already denies them.
 
 ## Remaining DEV-017 acceptance
 
