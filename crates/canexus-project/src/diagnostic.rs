@@ -27,6 +27,8 @@ pub enum DiagnosticCode {
     InvalidPath,
     /// Lexical normalization would leave the project directory.
     EscapesProject,
+    /// A symbolic link or Windows reparse point is not an allowed project input.
+    LinkedResource,
     /// The resolved path does not exist.
     MissingResource,
     /// The resolved path exists but is not a regular file.
