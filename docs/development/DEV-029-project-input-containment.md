@@ -17,4 +17,6 @@ This portable safe-Rust inspection is not an atomic security boundary against a 
 
 ## Verification
 
+Regression coverage: `canexus-project/tests/project_inputs.rs` (regular file, missing, directory, lexical escape, independent roots, Unix external/internal/dangling links and linked project configuration, directory symlink on Unix / actual junction on Windows, replacement after discovery); CLI linked-resource diagnostic and exit code; desktop worker rejects a link substituted after project load without dropping the other valid DBC.
+
 Workspace Windows/Linux formatting, Clippy, build and tests are required on the exact PR head. Native GUI/hardware acceptance and main verification are separate. Local Rust tooling is unavailable in this session. Test evidence is pending; do not mark DEV-029 Done.

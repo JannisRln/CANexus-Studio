@@ -253,7 +253,8 @@ pub fn resolve_resources(
                     continue;
                 }
             };
-            let status = ProjectInput::new(instance.context().project_dir(), path.clone()).status();
+            let status =
+                ProjectInput::new(instance.context().project_dir(), path.clone()).status();
             let (code, text) = match status {
                 ResourceStatus::Present => (None, ""),
                 ResourceStatus::Missing => {

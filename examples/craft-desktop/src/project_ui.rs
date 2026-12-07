@@ -495,6 +495,41 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linked_dbc_replaced_after_project_load_is_not_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &toml("ecu", &["bad.dbc", "ok.dbc"]),
+            &["bad.dbc", "ok.dbc"],
+        );
+        fs::write(other.path().join("foreign.dbc"), DEMO_DBC).unwrap();
+        let project = load(&file).unwrap();
+        let inputs = present_dbcs(&project);
+        assert_eq!(inputs.len(), 2);
+        fs::remove_file(dir.path().join("bad.dbc")).unwrap();
+        std::os::unix::fs::symlink(
+            other.path().join("foreign.dbc"),
+            dir.path().join("bad.dbc"),
+        )
+        .unwrap();
+
+        let mut signals = SignalWorkspace::new();
+        signals.apply_project_dbcs(inputs);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signals.is_loading() {
+            signals.poll();
+            assert!(Instant::now() < deadline, "import timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(signals.dbc_library().slots()[0].entry.label, "ok.dbc");
+        assert_eq!(signals.project_notes().len(), 1);
+        assert!(signals.project_notes()[0].contains("symbolic links"));
+    }
+
     #[test]
     fn stale_in_flight_project_job_is_discarded_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
