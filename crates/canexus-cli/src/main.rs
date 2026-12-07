@@ -6,10 +6,11 @@ use std::{
     mem::size_of,
     path::Path,
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
+    app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
     can::{CanFormat, CanFrame},
     dbc::{
         import::{import_dbc, DbcImportError, DbcSeverity},
@@ -32,7 +33,6 @@ use canexus_core::{
     session::{
         provider::{
             CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport,
-            CONTRACT_VERSION,
         },
         FlushClock, SessionConfig,
     },
@@ -272,23 +272,38 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
     };
     let budget_bytes = BoundedIngest::<CanFrame>::batch_bytes(ingest)
         .map_err(|error| format!("Invalid batch size: {error:?}"))?;
-    let providers = CaptureProviders::new(false);
-    let started = providers
-        .start(
-            ProviderId::VirtualCan,
-            CONTRACT_VERSION,
-            config,
-            BatchBudget::new(budget_bytes),
-            &[SOURCE],
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        config,
+        BatchBudget::new(budget_bytes),
+    );
+    let project = service
+        .open_project(&[SOURCE])
+        .map_err(|error| format!("Cannot open fixture project: {error:?}"))?;
+    let client = service
+        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .map_err(|error| format!("Cannot bind CLI client: {error:?}"))?;
+    service
+        .grant(client, Scope::Project(project), Permission::StartCapture)
+        .map_err(|error| format!("Cannot authorize fixture capture: {error:?}"))?;
+    let Reply::Started(handle) = service
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
         )
-        .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?;
-    let session = match started {
-        StartedProvider::Can(session) => session,
-        StartedProvider::Ethernet(_) => {
-            return Err(
-                "Cannot start virtual capture: provider returned unexpected transport".into(),
-            )
-        }
+        .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?
+    else {
+        return Err("Cannot start virtual capture: unexpected service reply".into());
+    };
+    service
+        .grant(client, Scope::Session(handle), Permission::StopCapture)
+        .map_err(|error| format!("Cannot authorize fixture stop: {error:?}"))?;
+    let Some(StartedProvider::Can(session)) = service.capture(handle) else {
+        return Err("Cannot start virtual capture: unexpected transport".into());
     };
     let receiver = session
         .subscribe(SOURCE, 1)
@@ -331,7 +346,12 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
     let delivery = receiver
         .recv_timeout(CAPTURE_TIMEOUT)
         .map_err(|error| format!("Capture delivery failed: {error}"))?;
-    let status = session.stop();
+    let Reply::Stopped(status) = service
+        .dispatch(client, SERVICE_VERSION, Command::StopCapture(handle))
+        .map_err(|error| format!("Cannot stop virtual capture: {error:?}"))?
+    else {
+        return Err("Cannot stop virtual capture: unexpected service reply".into());
+    };
     if status.incomplete_delivery {
         return Err("Capture ended with incomplete receiver delivery".into());
     }
