@@ -9,9 +9,7 @@ use crate::{
     can::CanFrame,
     event::Observed,
     ingest::BudgetedBytes,
-    session::{
-        provider::StartedProvider, EthernetSubscription, Subscription, SubscriptionStatus,
-    },
+    session::{provider::StartedProvider, EthernetSubscription, Subscription, SubscriptionStatus},
     SourceId,
 };
 use std::{
@@ -94,15 +92,29 @@ impl Host<'_> {
         source: SourceId,
         queue_batches: usize,
     ) -> Result<FeedId, Error> {
-        let item = self.instances.get_mut(&instance).ok_or(Error::StaleHandle)?;
-        let registration = self.plugins.get(item.plugin_id).ok_or(Error::MissingPlugin)?;
-        if !registration.manifest.capabilities.allows(Permission::ReceiveCapture(source)) {
+        let item = self
+            .instances
+            .get_mut(&instance)
+            .ok_or(Error::StaleHandle)?;
+        let registration = self
+            .plugins
+            .get(item.plugin_id)
+            .ok_or(Error::MissingPlugin)?;
+        if !registration
+            .manifest
+            .capabilities
+            .allows(Permission::ReceiveCapture(source))
+        {
             return Err(Error::UndeclaredCapability);
         }
         service
             .authorize_plugin_receive(item.client, session, source)
             .map_err(Error::Service)?;
-        if item.feeds.values().any(|feed| feed.session == session && feed.source == source) {
+        if item
+            .feeds
+            .values()
+            .any(|feed| feed.session == session && feed.source == source)
+        {
             return Err(Error::DuplicateSubscription);
         }
         if item.feeds.len() >= MAX_FEEDS_PER_INSTANCE {
@@ -110,28 +122,57 @@ impl Host<'_> {
         }
         let receiver = match service.capture(session).ok_or(Error::SubscriptionClosed)? {
             StartedProvider::Can(session) => Receiver::Can(
-                session.subscribe(source, queue_batches).map_err(|_| Error::SubscriptionFailed)?,
+                session
+                    .subscribe(source, queue_batches)
+                    .map_err(|_| Error::SubscriptionFailed)?,
             ),
             StartedProvider::Ethernet(session) => Receiver::Ethernet(
-                session.subscribe(source, queue_batches).map_err(|_| Error::SubscriptionFailed)?,
+                session
+                    .subscribe(source, queue_batches)
+                    .map_err(|_| Error::SubscriptionFailed)?,
             ),
         };
-        let id = FeedId(NEXT_HANDLE.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| Error::HandleExhausted)?);
-        item.feeds.insert(id, Feed { session, source, receiver });
+        let id = FeedId(
+            NEXT_HANDLE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| Error::HandleExhausted)?,
+        );
+        item.feeds.insert(
+            id,
+            Feed {
+                session,
+                source,
+                receiver,
+            },
+        );
         Ok(id)
     }
 
     /// Owner-side diagnostic counters; no observation data is returned.
-    pub fn capture_status(&self, instance: Handle, feed: FeedId) -> Result<SubscriptionStatus, Error> {
-        self.instances.get(&instance).ok_or(Error::StaleHandle)?
-            .feeds.get(&feed).ok_or(Error::UnknownSubscription)?
-            .receiver.status().ok_or(Error::SubscriptionClosed)
+    pub fn capture_status(
+        &self,
+        instance: Handle,
+        feed: FeedId,
+    ) -> Result<SubscriptionStatus, Error> {
+        self.instances
+            .get(&instance)
+            .ok_or(Error::StaleHandle)?
+            .feeds
+            .get(&feed)
+            .ok_or(Error::UnknownSubscription)?
+            .receiver
+            .status()
+            .ok_or(Error::SubscriptionClosed)
     }
 
     /// Owner-only: detach and discard this receiver's pending observations.
     pub fn unsubscribe_capture(&mut self, instance: Handle, feed: FeedId) -> Result<(), Error> {
-        self.instances.get_mut(&instance).ok_or(Error::StaleHandle)?
-            .feeds.remove(&feed).ok_or(Error::UnknownSubscription)?;
+        self.instances
+            .get_mut(&instance)
+            .ok_or(Error::StaleHandle)?
+            .feeds
+            .remove(&feed)
+            .ok_or(Error::UnknownSubscription)?;
         Ok(())
     }
 
@@ -142,7 +183,9 @@ impl Host<'_> {
         for instance in self.instances.values_mut() {
             let client = instance.client;
             instance.feeds.retain(|_, feed| {
-                let allowed = service.authorize_plugin_receive(client, feed.session, feed.source).is_ok();
+                let allowed = service
+                    .authorize_plugin_receive(client, feed.session, feed.source)
+                    .is_ok();
                 if !allowed {
                     removed += 1;
                 }
@@ -170,10 +213,13 @@ impl Host<'_> {
         if let Err(error) = result {
             instance.feeds.remove(&id);
             if let Some(registration) = self.plugins.get_mut(instance.plugin_id) {
-                registration.record(self.limits.diagnostics_per_plugin, Diagnostic {
-                    handle: Some(handle),
-                    event: Event::CaptureFailed(error),
-                });
+                registration.record(
+                    self.limits.diagnostics_per_plugin,
+                    Diagnostic {
+                        handle: Some(handle),
+                        event: Event::CaptureFailed(error),
+                    },
+                );
             }
         }
         result
@@ -189,12 +235,14 @@ fn deliver(feed: &Feed, runtime: &mut dyn super::Runtime) -> Result<Poll, Error>
                     let status = $receiver.status().ok_or(Error::SubscriptionClosed)?;
                     let batch = Batch::$variant(delivery.batch.events());
                     let events = batch.len();
-                    runtime.on_capture(Delivery {
-                        session: feed.session,
-                        source: feed.source,
-                        status,
-                        batch,
-                    }).map_err(Error::Plugin)?;
+                    runtime
+                        .on_capture(Delivery {
+                            session: feed.session,
+                            source: feed.source,
+                            status,
+                            batch,
+                        })
+                        .map_err(Error::Plugin)?;
                     Ok(Poll::Delivered { events })
                 }
                 Err(RecvTimeoutError::Timeout) => Ok(Poll::Empty),
