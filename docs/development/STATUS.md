@@ -13,6 +13,12 @@
 
 Previous checkpoints below retain their exact CI runs and artifact reviews. Older DEV-008/022 ownership and Slint host notes are historical. [ADR-012](../requirements/26-adr-012-egui-craft-ui.md) and DEV-DEC-013 govern the active desktop.
 
+## XCP integration checkpoint — 2026-12-07
+
+The headless ELF/DWARF calibration feature is integrated in [`674a126`](https://github.com/JannisRln/CANexus-Studio/commit/674a12669c9e2ab7d778c4fae4d45597ee98bece) via #175, including #166 and #169 (GitHub confirms all three merged). Exact candidate `536465d` passed all six [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47769658776) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47769658822) jobs. The merged source/lockfile tree equals the tested candidate; differences are unrelated STATUS/BACKLOG updates. Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47770615279) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47770615262): Exact-main verification at this checkpoint: project-state (ubuntu-latest) — success; rust (ubuntu-latest) — success; project-state (windows-latest) — success; rust (windows-latest) — in_progress; desktop (windows-latest) — in_progress; desktop (ubuntu-24.04) — success. Remaining checks must pass before further XCP integration.
+
+Implemented subset: [DWARF catalog](xcp-dwarf-types.md), [logical aliases and optional JSON metadata](xcp-symbol-metadata.md), [typed calibration session and guarded scalar writes](xcp-scalar-write.md). A2L remains optional; physical I/O, DAQ, A2L interoperability, GUI and production project/scheduler lifecycle remain open. No full requirement status promoted. Next independent XCP branch: `feat/xcp-can-transport` ([#223](https://github.com/JannisRln/CANexus-Studio/pull/223)), in progress, framing and central scheduler admission; no hardware claim. Hardware #165/#168 remain separately owned.
+
 ## Windows/Linux integration checkpoint
 
 | PR and merge | Scope | Evidence |
