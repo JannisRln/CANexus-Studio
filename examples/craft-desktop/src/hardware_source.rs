@@ -1409,6 +1409,62 @@ mod tests {
     }
 
     #[test]
+    fn stop_withdraws_completed_one_shot_from_adapter_queue_only() {
+        let bridge = TxBridge::new(Mock {
+            defer_reports: true,
+            ..Mock::default()
+        });
+        let mut engine = TxEngine::with_target(&target());
+        let now = Duration::ZERO;
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        for row in 1..=2 {
+            bridge.apply(&mut engine, TxCommand::Start { row, job: job() }, now);
+        }
+        let emissions = engine.step(now, 8);
+        let first = emissions[0].request;
+        let second = emissions[1].request;
+        bridge.execute(&mut engine, emissions, now);
+        assert_eq!(*bridge.backend().queued.borrow(), vec![first, second]);
+        bridge.apply(&mut engine, TxCommand::Stop(1), now);
+        assert_eq!(*bridge.backend().queued.borrow(), vec![second]);
+        assert!(!engine.may_dispatch(first));
+        assert!(engine.may_dispatch(second));
+        assert!(engine.is_armed());
+        assert!(bridge.backend().is_armed());
+        bridge.apply(&mut engine, TxCommand::StopAll, now);
+        assert!(bridge.backend().queued.borrow().is_empty());
+        assert_eq!(engine.snapshot().totals.pending, 0);
+        assert!(engine.is_armed());
+    }
+
+    #[test]
+    fn expiry_and_stale_emission_are_not_sent_after_scheduler_withdrawal() {
+        let bridge = TxBridge::new(Mock {
+            defer_reports: true,
+            ..Mock::default()
+        });
+        let mut engine = TxEngine::with_target(&target());
+        let now = Duration::ZERO;
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        bridge.apply(&mut engine, TxCommand::Start { row: 1, job: job() }, now);
+        let emissions = engine.step(now, 8);
+        bridge.execute(&mut engine, emissions, now);
+        assert_eq!(bridge.backend().queued.borrow().len(), 1);
+        let later = Duration::from_secs(6);
+        let emissions = engine.step(later, 8);
+        bridge.execute(&mut engine, emissions, later);
+        assert!(bridge.backend().queued.borrow().is_empty());
+        assert_eq!(engine.snapshot().totals.pending, 0);
+        bridge.apply(&mut engine, TxCommand::Start { row: 2, job: job() }, later);
+        let stale = engine.step(later, 8);
+        assert_eq!(stale.len(), 1);
+        bridge.apply(&mut engine, TxCommand::StopAll, later);
+        bridge.execute(&mut engine, stale, later);
+        assert_eq!(bridge.backend().submitted.borrow().len(), 1);
+        assert!(bridge.backend().queued.borrow().is_empty());
+    }
+
+    #[test]
     fn adapter_losing_its_arm_force_disarms_the_engine() {
         let bridge = TxBridge::new(Mock::default());
         let mut engine = TxEngine::with_target(&target());
