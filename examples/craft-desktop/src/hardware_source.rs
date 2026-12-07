@@ -25,7 +25,9 @@ use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
 
 use canexus_core::{
+    app_service::{PhysicalEndpoint, PhysicalSelection},
     can::CanFrame,
+    session::provider::Transport,
     transmit::{RequestId, TxFailure},
 };
 use canexus_hardware::{
@@ -227,7 +229,24 @@ impl ChannelRequest {
     pub fn transmit(&self) -> bool {
         self.mode == OpenMode::Transmit
     }
+
+    /// Application-service identity of this channel; the authorization
+    /// target of its capture start (never an arm or transmit permission).
+    #[must_use]
+    pub fn endpoint(&self) -> PhysicalEndpoint {
+        PhysicalEndpoint {
+            backend: VECTOR_BACKEND,
+            transport: Transport::Can,
+            device: self.device.device_id,
+            channel: self.device.channel,
+            controller: self.device.controller,
+            transmit_capable: self.transmit(),
+        }
+    }
 }
+
+/// Backend name of the Vector XL adapter in the application service.
+pub const VECTOR_BACKEND: &str = "vector-xl";
 
 /// Validated request for the capture worker.
 #[derive(Clone, Debug)]
@@ -252,6 +271,48 @@ impl HardwareRequest {
         validate_assignment(&self.channels)
     }
 
+    /// The distinct endpoints the application service must authorize.
+    ///
+    /// # Errors
+    ///
+    /// A readable message when the assignment is invalid or names one
+    /// device channel twice.
+    pub fn selection(&self) -> Result<PhysicalSelection, String> {
+        self.validate()?;
+        // Authorization is per endpoint: several desktop channels fed by one
+        // device channel need a single grant.
+        // Endpoints are equal only if their open mode (`transmit_capable`)
+        // also matches, so a listen-only and a transmit-capable channel of
+        // one device channel need two separate grants.
+        let mut endpoints: Vec<PhysicalEndpoint> = Vec::with_capacity(self.channels.len());
+        for endpoint in self.channels.iter().map(ChannelRequest::endpoint) {
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+        PhysicalSelection::new(&endpoints)
+            .map_err(|error| format!("Invalid hardware selection: {:?}", error.kind()))
+    }
+
+    /// Binds this request to the endpoints the application service
+    /// authorized. The result is the only value the device open accepts.
+    ///
+    /// # Errors
+    ///
+    /// A readable message when the request does not map 1:1 onto the
+    /// authorized endpoints: a channel without a matching endpoint (different
+    /// channel, or transmit-capable where only listen-only was granted) or an
+    /// authorized endpoint no channel uses.
+    pub fn bind(&self, authorized: &[PhysicalEndpoint]) -> Result<AuthorizedHardware, String> {
+        let wanted = self.selection()?;
+        let exact = wanted.endpoints().len() == authorized.len()
+            && wanted.endpoints().iter().all(|e| authorized.contains(e));
+        if !exact {
+            return Err("Hardware request does not match the authorized capture endpoints".into());
+        }
+        Ok(AuthorizedHardware(self.clone()))
+    }
+
     /// The transmit target of this request.
     #[must_use]
     pub fn target(&self) -> TxTarget {
@@ -266,6 +327,21 @@ impl HardwareRequest {
                 })
                 .collect(),
         }
+    }
+}
+
+/// A [`HardwareRequest`] proven to match exactly the endpoints the
+/// application service authorized. Only [`HardwareRequest::bind`] creates it,
+/// and the device open requires it, so an unauthorized channel or open mode
+/// cannot reach the driver.
+#[derive(Clone, Debug)]
+pub struct AuthorizedHardware(HardwareRequest);
+
+impl AuthorizedHardware {
+    /// The authorized request (driver, channels, timing).
+    #[must_use]
+    pub fn request(&self) -> &HardwareRequest {
+        &self.0
     }
 }
 

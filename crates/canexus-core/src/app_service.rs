@@ -19,7 +19,7 @@ use crate::{
     session::{
         provider::{
             CaptureProviders, ProviderDescriptor, ProviderError, ProviderId, StartedProvider,
-            CONTRACT_VERSION,
+            Transport, CONTRACT_VERSION,
         },
         Generation, SessionConfig, SessionStatus,
     },
@@ -32,7 +32,11 @@ const MAX_PROJECTS: usize = 32;
 const MAX_CLIENTS: usize = 128;
 const MAX_SESSIONS: usize = 32;
 const MAX_SOURCES: usize = 32;
+/// Retention of each of the two audit rings (accepted/owner and rejected).
 const AUDIT_LIMIT: usize = 1024;
+const MAX_BACKENDS: usize = 8;
+/// Largest number of physical endpoints one capture start can name.
+pub const MAX_PHYSICAL_ENDPOINTS: usize = 8;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_id() -> Result<u64, ServiceError> {
@@ -70,6 +74,106 @@ impl SessionHandle {
     }
 }
 
+/// Transport-neutral identity of one physical capture endpoint.
+///
+/// Identity fields are backend-defined opaque numbers (for example adapter
+/// serial, channel index and controller index). Discovery of real devices is
+/// explicit and runs on a host worker; this value is only a grant target and
+/// never carries a driver handle or toolkit type.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PhysicalEndpoint {
+    /// Stable backend name, matching a registered [`PhysicalStarter`].
+    pub backend: &'static str,
+    /// Transport carried by this endpoint.
+    pub transport: Transport,
+    /// Backend-defined device identity.
+    pub device: u32,
+    /// Backend-defined channel index on the device.
+    pub channel: u32,
+    /// Backend-defined controller index on the channel.
+    pub controller: u32,
+    /// Whether the endpoint is opened transmit-capable. A grant for a
+    /// listen-only endpoint never authorizes a transmit-capable open. Opening
+    /// transmit-capable still does not arm transmission (DEV-DEC-016).
+    pub transmit_capable: bool,
+}
+
+/// A bounded, validated, non-empty set of endpoints of one backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalSelection {
+    items: [PhysicalEndpoint; MAX_PHYSICAL_ENDPOINTS],
+    len: usize,
+}
+
+impl PhysicalSelection {
+    /// Validates one to [`MAX_PHYSICAL_ENDPOINTS`] unique endpoints of one
+    /// backend and transport.
+    pub fn new(endpoints: &[PhysicalEndpoint]) -> Result<Self, ServiceError> {
+        let Some(first) = endpoints.first().copied() else {
+            return Err(ErrorKind::InvalidSources.into());
+        };
+        if endpoints.len() > MAX_PHYSICAL_ENDPOINTS
+            || endpoints
+                .iter()
+                .any(|e| e.backend != first.backend || e.transport != first.transport)
+            || endpoints.iter().copied().collect::<HashSet<_>>().len() != endpoints.len()
+        {
+            return Err(ErrorKind::InvalidSources.into());
+        }
+        let mut items = [first; MAX_PHYSICAL_ENDPOINTS];
+        items[..endpoints.len()].copy_from_slice(endpoints);
+        Ok(Self {
+            items,
+            len: endpoints.len(),
+        })
+    }
+
+    /// The selected endpoints in the caller's order.
+    #[must_use]
+    pub fn endpoints(&self) -> &[PhysicalEndpoint] {
+        &self.items[..self.len]
+    }
+
+    const fn first(&self) -> PhysicalEndpoint {
+        self.items[0]
+    }
+}
+
+/// Failure reported by a [`PhysicalStarter`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PhysicalStartError(pub String);
+
+/// Parameters the service passes to a physical start hook after authorization.
+pub struct PhysicalStartRequest<'a> {
+    /// Fixed host session settings.
+    pub config: SessionConfig,
+    /// Shared admission budget.
+    pub budget: BatchBudget,
+    /// Project source identities.
+    pub sources: &'a [SourceId],
+    /// Authorized endpoints, one grant per endpoint.
+    pub endpoints: &'a [PhysicalEndpoint],
+}
+
+/// Host-provided start hook of one physical backend.
+///
+/// The service owns no driver handles and no toolkit types. The hook is called
+/// only under authorization, on the calling worker, and returns the typed
+/// capture session that receives frames. Opening the actual device stays with
+/// the host and follows a successful, audited start; it must not happen
+/// before. The hook must not probe devices implicitly.
+pub trait PhysicalStarter: Send {
+    /// Stable backend name matched against [`PhysicalEndpoint::backend`].
+    fn backend(&self) -> &'static str;
+    /// Transport of the sessions this backend starts.
+    fn transport(&self) -> Transport;
+    /// Starts the typed capture session for the authorized endpoints.
+    fn start(
+        &self,
+        request: PhysicalStartRequest<'_>,
+    ) -> Result<StartedProvider, PhysicalStartError>;
+}
+
 /// Origin assigned by the trusted host, not by the command payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
@@ -87,6 +191,9 @@ pub enum Origin {
 pub enum Permission {
     Discover,
     StartCapture(ProviderId),
+    /// Starts a capture on exactly one physical endpoint; granted per endpoint.
+    /// It never implies transmission, arming or any other active operation.
+    StartPhysical(PhysicalEndpoint),
     ReadHealth,
     StopCapture,
 }
@@ -111,7 +218,7 @@ impl Scope {
             (self, permission),
             (
                 Self::Project(_),
-                Permission::Discover | Permission::StartCapture(_)
+                Permission::Discover | Permission::StartCapture(_) | Permission::StartPhysical(_)
             ) | (
                 Self::Session(_),
                 Permission::ReadHealth | Permission::StopCapture
@@ -128,13 +235,21 @@ pub struct CommandDescriptor {
     pub mutates: bool,
 }
 
-/// Typed command arguments. No unimplemented or physical operation is exposed.
+/// Typed command arguments. No unimplemented or active physical operation is exposed.
+#[allow(clippy::large_enum_variant)] // Copy control-plane value, never on a hot path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     Discover(ProjectHandle),
     StartCapture {
         project: ProjectHandle,
         provider: ProviderId,
+    },
+    /// Starts one capture over an authorized set of physical endpoints.
+    /// The descriptor permission is a summary naming the first endpoint;
+    /// dispatch checks a grant for every selected endpoint.
+    StartPhysical {
+        project: ProjectHandle,
+        selection: PhysicalSelection,
     },
     ReadHealth(SessionHandle),
     StopCapture(SessionHandle),
@@ -155,6 +270,11 @@ impl Command {
                 permission: Permission::StartCapture(provider),
                 mutates: true,
             },
+            Self::StartPhysical { selection, .. } => CommandDescriptor {
+                id: "capture.start_physical",
+                permission: Permission::StartPhysical(selection.first()),
+                mutates: true,
+            },
             Self::ReadHealth(_) => CommandDescriptor {
                 id: "capture.health",
                 permission: Permission::ReadHealth,
@@ -170,7 +290,9 @@ impl Command {
 
     const fn scope(self) -> Scope {
         match self {
-            Self::Discover(project) | Self::StartCapture { project, .. } => Scope::Project(project),
+            Self::Discover(project)
+            | Self::StartCapture { project, .. }
+            | Self::StartPhysical { project, .. } => Scope::Project(project),
             Self::ReadHealth(session) | Self::StopCapture(session) => Scope::Session(session),
         }
     }
@@ -205,6 +327,7 @@ pub enum ErrorKind {
 pub enum ServiceError {
     Rejected(ErrorKind),
     Provider(ProviderError),
+    Physical(PhysicalStartError),
 }
 
 impl ServiceError {
@@ -214,7 +337,7 @@ impl ServiceError {
         match self {
             Self::Rejected(kind) => *kind,
             Self::Provider(ProviderError::Disabled(_)) => ErrorKind::Unavailable,
-            Self::Provider(_) => ErrorKind::ProviderFailure,
+            Self::Provider(_) | Self::Physical(_) => ErrorKind::ProviderFailure,
         }
     }
 }
@@ -225,13 +348,37 @@ impl From<ErrorKind> for ServiceError {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // Copy control-plane record, never on a hot path.
+/// What an audit entry records: a dispatched command or an owner mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditAction {
+    /// A client command through the dispatcher.
+    Command(Command),
+    /// Owner granted a permission.
+    Grant(Scope, Permission),
+    /// Owner revoked a permission.
+    Revoke(Scope, Permission),
+    /// Owner disconnected a client.
+    Disconnect,
+    /// Owner closed a project and fenced its sessions.
+    CloseProject(ProjectHandle),
+    /// Owner stopped an exact session (safety stop).
+    OwnerStop(SessionHandle),
+}
+
 /// A bounded audit entry contains identities, the typed request and its outcome.
+///
+/// Owner mutations (including failed ones) and accepted mutating commands
+/// share a control ring; accepted read-only commands and rejected client
+/// commands have their own rings, so polling or denied/unknown clients cannot
+/// evict grant, start or stop records. `seq` orders entries across rings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditEntry {
-    pub client: ClientHandle,
+    pub seq: u64,
+    pub client: Option<ClientHandle>,
     pub origin: Option<Origin>,
     pub version: u16,
-    pub command: Command,
+    pub action: AuditAction,
     pub session: Option<SessionHandle>,
     pub outcome: Result<(), ErrorKind>,
 }
@@ -255,8 +402,17 @@ pub struct AppService {
     projects: HashMap<ProjectHandle, Vec<SourceId>>,
     clients: HashMap<ClientHandle, Client>,
     sessions: HashMap<SessionHandle, StartedProvider>,
+    physical: HashMap<&'static str, Box<dyn PhysicalStarter>>,
+    /// Owner mutations and accepted mutating commands (control ring).
     audit: VecDeque<AuditEntry>,
+    /// Accepted read-only commands such as health polling and discovery.
+    audit_routine: VecDeque<AuditEntry>,
+    /// Rejected client commands (denied, unknown or failing clients).
+    audit_rejected: VecDeque<AuditEntry>,
     audit_dropped: u64,
+    audit_dropped_routine: u64,
+    audit_dropped_rejected: u64,
+    audit_seq: u64,
 }
 
 impl AppService {
@@ -270,8 +426,14 @@ impl AppService {
             projects: HashMap::new(),
             clients: HashMap::new(),
             sessions: HashMap::new(),
-            audit: VecDeque::with_capacity(AUDIT_LIMIT),
+            physical: HashMap::new(),
+            audit: VecDeque::new(),
+            audit_routine: VecDeque::new(),
+            audit_rejected: VecDeque::new(),
             audit_dropped: 0,
+            audit_dropped_routine: 0,
+            audit_dropped_rejected: 0,
+            audit_seq: 0,
         }
     }
 
@@ -322,9 +484,79 @@ impl AppService {
         Ok(handle)
     }
 
+    /// Internal plugin host preflight, without granting or dispatching anything.
+    ///
+    /// A locally executed plugin action must also be fenced after project
+    /// close or client expiry, even if it never invokes a service command.
+    pub(crate) fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        handle: ClientHandle,
+    ) -> Result<(), ErrorKind> {
+        let client = self.clients.get(&handle).ok_or(ErrorKind::UnknownClient)?;
+        if client.project != project || client.origin != Origin::Plugin {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        if client.expires_at <= Instant::now() {
+            return Err(ErrorKind::ExpiredClient);
+        }
+        if !self.projects.contains_key(&project) {
+            return Err(ErrorKind::StaleHandle);
+        }
+        Ok(())
+    }
+
+    /// Owner-only: registers the start hook of one physical backend.
+    ///
+    /// Registration does not probe or open any device. Only registered
+    /// backends can be granted; a duplicate backend name is refused.
+    pub fn register_physical(
+        &mut self,
+        starter: Box<dyn PhysicalStarter>,
+    ) -> Result<(), ServiceError> {
+        let backend = starter.backend();
+        if self.physical.contains_key(backend) {
+            return Err(ErrorKind::InvalidScope.into());
+        }
+        if self.physical.len() == MAX_BACKENDS {
+            return Err(ErrorKind::LimitReached.into());
+        }
+        self.physical.insert(backend, starter);
+        Ok(())
+    }
+
+    /// Reports whether the permission targets an enabled, registered provider.
+    fn target_enabled(&self, permission: Permission) -> bool {
+        match permission {
+            Permission::StartCapture(provider) => self.providers.is_enabled(provider),
+            Permission::StartPhysical(endpoint) => self
+                .physical
+                .get(endpoint.backend)
+                .is_some_and(|starter| starter.transport() == endpoint.transport),
+            Permission::Discover | Permission::ReadHealth | Permission::StopCapture => true,
+        }
+    }
+
     /// Owner-only: explicitly grants one permission to an exact live scope.
-    /// Capture start grants additionally name a single provider.
+    /// Capture start grants additionally name a single provider or physical
+    /// endpoint. Disabled or unregistered providers are rejected here.
     pub fn grant(
+        &mut self,
+        client: ClientHandle,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<(), ServiceError> {
+        let result = self.grant_inner(client, scope, permission);
+        self.owner_audit(
+            Some(client),
+            AuditAction::Grant(scope, permission),
+            None,
+            result.as_ref().map(|_| ()).map_err(ServiceError::kind),
+        );
+        result
+    }
+
+    fn grant_inner(
         &mut self,
         client: ClientHandle,
         scope: Scope,
@@ -333,6 +565,9 @@ impl AppService {
         self.validate_scope(scope)?;
         if !scope.allows(permission) {
             return Err(ErrorKind::InvalidScope.into());
+        }
+        if !self.target_enabled(permission) {
+            return Err(ErrorKind::Unavailable.into());
         }
         let client = self
             .clients
@@ -350,18 +585,39 @@ impl AppService {
 
     /// Owner-only: removes one grant immediately.
     pub fn revoke(&mut self, client: ClientHandle, scope: Scope, permission: Permission) {
-        if let Some(client) = self.clients.get_mut(&client) {
-            client.grants.remove(&(scope, permission));
-        }
+        let outcome = match self.clients.get_mut(&client) {
+            Some(entry) => {
+                entry.grants.remove(&(scope, permission));
+                Ok(())
+            }
+            None => Err(ErrorKind::UnknownClient),
+        };
+        self.owner_audit(
+            Some(client),
+            AuditAction::Revoke(scope, permission),
+            None,
+            outcome,
+        );
     }
 
     /// Owner-only: revokes all access without stopping independently owned capture.
     pub fn disconnect(&mut self, client: ClientHandle) {
-        self.clients.remove(&client);
+        let origin = self.clients.get(&client).map(|entry| entry.origin);
+        let outcome = if self.clients.remove(&client).is_some() {
+            Ok(())
+        } else {
+            Err(ErrorKind::UnknownClient)
+        };
+        self.audit_owner_entry(Some(client), origin, AuditAction::Disconnect, None, outcome);
     }
 
     /// Owner-only: fences all sessions and invalidates all clients of this project.
     pub fn close_project(&mut self, project: ProjectHandle) {
+        let outcome = if self.projects.contains_key(&project) {
+            Ok(())
+        } else {
+            Err(ErrorKind::StaleHandle)
+        };
         self.clients.retain(|_, client| client.project != project);
         self.sessions.retain(|handle, session| {
             if handle.project == project {
@@ -372,16 +628,29 @@ impl AppService {
             }
         });
         self.projects.remove(&project);
+        self.owner_audit(None, AuditAction::CloseProject(project), None, outcome);
     }
 
     /// Owner-only: stops an exact session even if every client grant expired.
     ///
     /// The same invalidation is used by authorized stop commands. A safety
-    /// stop does not require the presence of a connected client.
+    /// stop does not require the presence of a connected client. The stop is
+    /// recorded in the owner audit ring.
     pub fn stop_capture(
         &mut self,
         handle: SessionHandle,
     ) -> Result<Arc<SessionStatus>, ServiceError> {
+        let result = self.stop_session(handle);
+        self.owner_audit(
+            None,
+            AuditAction::OwnerStop(handle),
+            Some(handle),
+            result.as_ref().map(|_| ()).map_err(ServiceError::kind),
+        );
+        result
+    }
+
+    fn stop_session(&mut self, handle: SessionHandle) -> Result<Arc<SessionStatus>, ServiceError> {
         let session = self
             .sessions
             .remove(&handle)
@@ -422,30 +691,108 @@ impl AppService {
             (_, Scope::Session(handle)) => Some(handle),
             _ => None,
         };
-        if self.audit.len() == AUDIT_LIMIT {
-            self.audit.pop_front();
-            self.audit_dropped = self.audit_dropped.saturating_add(1);
-        }
-        self.audit.push_back(AuditEntry {
-            client,
+        self.audit_seq = self.audit_seq.saturating_add(1);
+        let entry = AuditEntry {
+            seq: self.audit_seq,
+            client: Some(client),
             origin,
             version,
-            command,
+            action: AuditAction::Command(command),
             session,
             outcome: result.as_ref().map(|_| ()).map_err(ServiceError::kind),
-        });
+        };
+        // Rejected and routine read-only commands cannot evict owner or
+        // accepted mutating entries.
+        if result.is_ok() && command.descriptor().mutates {
+            push_ring(&mut self.audit, &mut self.audit_dropped, entry);
+        } else if result.is_ok() {
+            push_ring(
+                &mut self.audit_routine,
+                &mut self.audit_dropped_routine,
+                entry,
+            );
+        } else {
+            push_ring(
+                &mut self.audit_rejected,
+                &mut self.audit_dropped_rejected,
+                entry,
+            );
+        }
         result
     }
 
-    /// Owner-only: reads recent audit records in chronological order.
+    /// Owner-only: reads retained audit records in chronological order across
+    /// all three rings.
     pub fn audit(&self) -> impl Iterator<Item = &AuditEntry> {
-        self.audit.iter()
+        let mut rings = [
+            self.audit.iter().peekable(),
+            self.audit_routine.iter().peekable(),
+            self.audit_rejected.iter().peekable(),
+        ];
+        std::iter::from_fn(move || {
+            let next = (0..rings.len())
+                .filter_map(|i| rings[i].peek().map(|e| (e.seq, i)))
+                .min()?;
+            rings[next.1].next()
+        })
     }
 
-    /// Number of overwritten audit records, not hidden by the bounded ring.
+    /// Number of overwritten audit records in all rings, not hidden.
     #[must_use]
     pub const fn audit_dropped(&self) -> u64 {
         self.audit_dropped
+            .saturating_add(self.audit_dropped_routine)
+            .saturating_add(self.audit_dropped_rejected)
+    }
+
+    /// Overwritten routine read-only command records.
+    #[must_use]
+    pub const fn audit_dropped_routine(&self) -> u64 {
+        self.audit_dropped_routine
+    }
+
+    /// Overwritten owner and accepted mutating records (control ring).
+    #[must_use]
+    pub const fn audit_dropped_accepted(&self) -> u64 {
+        self.audit_dropped
+    }
+
+    /// Overwritten rejected-command records.
+    #[must_use]
+    pub const fn audit_dropped_rejected(&self) -> u64 {
+        self.audit_dropped_rejected
+    }
+
+    fn owner_audit(
+        &mut self,
+        client: Option<ClientHandle>,
+        action: AuditAction,
+        session: Option<SessionHandle>,
+        outcome: Result<(), ErrorKind>,
+    ) {
+        let origin = client.and_then(|c| self.clients.get(&c).map(|entry| entry.origin));
+        self.audit_owner_entry(client, origin, action, session, outcome);
+    }
+
+    fn audit_owner_entry(
+        &mut self,
+        client: Option<ClientHandle>,
+        origin: Option<Origin>,
+        action: AuditAction,
+        session: Option<SessionHandle>,
+        outcome: Result<(), ErrorKind>,
+    ) {
+        self.audit_seq = self.audit_seq.saturating_add(1);
+        let entry = AuditEntry {
+            seq: self.audit_seq,
+            client,
+            origin,
+            version: SERVICE_VERSION,
+            action,
+            session,
+            outcome,
+        };
+        push_ring(&mut self.audit, &mut self.audit_dropped, entry);
     }
 
     fn validate_scope(&self, scope: Scope) -> Result<(), ServiceError> {
@@ -479,10 +826,19 @@ impl AppService {
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.validate_scope(scope)?;
-        if !client
-            .grants
-            .contains(&(scope, command.descriptor().permission))
-        {
+        let granted = match command {
+            // One explicit grant per endpoint; none implies another. The
+            // descriptor below is only a summary (first endpoint).
+            Command::StartPhysical { selection, .. } => selection.endpoints().iter().all(|e| {
+                client
+                    .grants
+                    .contains(&(scope, Permission::StartPhysical(*e)))
+            }),
+            _ => client
+                .grants
+                .contains(&(scope, command.descriptor().permission)),
+        };
+        if !granted {
             return Err(ErrorKind::PermissionDenied.into());
         }
 
@@ -514,6 +870,42 @@ impl AppService {
                 self.sessions.insert(handle, session);
                 Ok(Reply::Started(handle))
             }
+            Command::StartPhysical { project, selection } => {
+                if self.sessions.len() == MAX_SESSIONS {
+                    return Err(ErrorKind::LimitReached.into());
+                }
+                let first = selection.first();
+                let starter = self
+                    .physical
+                    .get(first.backend)
+                    .filter(|starter| starter.transport() == first.transport)
+                    .ok_or(ErrorKind::Unavailable)?;
+                let sources = self.projects.get(&project).ok_or(ErrorKind::StaleHandle)?;
+                let session = starter
+                    .start(PhysicalStartRequest {
+                        config: self.config,
+                        budget: self.budget.clone(),
+                        sources,
+                        endpoints: selection.endpoints(),
+                    })
+                    .map_err(ServiceError::Physical)?;
+                let (generation, transport) = match &session {
+                    StartedProvider::Can(session) => (session.input().generation(), Transport::Can),
+                    StartedProvider::Ethernet(session) => {
+                        (session.input().generation(), Transport::Ethernet)
+                    }
+                };
+                if transport != first.transport {
+                    stop_provider(&session);
+                    return Err(ErrorKind::ProviderFailure.into());
+                }
+                let handle = SessionHandle {
+                    project,
+                    generation,
+                };
+                self.sessions.insert(handle, session);
+                Ok(Reply::Started(handle))
+            }
             Command::ReadHealth(handle) => {
                 let session = self.sessions.get(&handle).ok_or(ErrorKind::StaleHandle)?;
                 let status = match session {
@@ -522,9 +914,17 @@ impl AppService {
                 };
                 Ok(Reply::Health(status))
             }
-            Command::StopCapture(handle) => self.stop_capture(handle).map(Reply::Stopped),
+            Command::StopCapture(handle) => self.stop_session(handle).map(Reply::Stopped),
         }
     }
+}
+
+fn push_ring(ring: &mut VecDeque<AuditEntry>, dropped: &mut u64, entry: AuditEntry) {
+    if ring.len() == AUDIT_LIMIT {
+        ring.pop_front();
+        *dropped = dropped.saturating_add(1);
+    }
+    ring.push_back(entry);
 }
 
 fn stop_provider(session: &StartedProvider) -> Arc<SessionStatus> {

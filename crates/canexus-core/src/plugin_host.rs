@@ -1,0 +1,641 @@
+//! Project-scoped, toolkit-independent plugin control plane.
+//!
+//! Internal, trusted Rust only. Do not expose this Rust ABI to DLLs/SOs or
+//! treat an in-process plugin as sandboxed. The typed data plane stays separate.
+
+use crate::app_service::{
+    AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
+    SERVICE_VERSION,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+/// Internal host contract revision; not a public SDK compatibility promise.
+pub const CONTRACT_VERSION: u16 = 1;
+pub const MAX_PLUGINS: usize = 128;
+pub const MAX_INSTANCES: usize = 128;
+pub const MAX_ACTIONS: usize = 64;
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_DIAGNOSTICS: usize = 256;
+/// Maximum lifetime of an ephemeral application-service client.
+pub const MAX_CLIENT_LIFETIME: Duration = Duration::from_secs(3600);
+
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Ordered major, minor and patch version components.
+pub type Version = [u16; 3];
+
+/// Primary extension role, independent of transport and GUI toolkit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Protocol,
+    Transport,
+    Format,
+    Panel,
+    Automation,
+}
+
+/// Declared read-only service capabilities. These never grant access.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Capabilities {
+    pub discover_capture: bool,
+    pub read_capture_health: bool,
+}
+
+impl Capabilities {
+    const fn allows(self, permission: Permission) -> bool {
+        match permission {
+            Permission::Discover => self.discover_capture,
+            Permission::ReadHealth => self.read_capture_health,
+            _ => false,
+        }
+    }
+}
+
+/// A plugin-local action with explicitly bounded control-plane I/O.
+/// Its globally qualified identity is the pair (plugin ID, action ID).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Action {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub max_request_bytes: usize,
+    pub max_reply_bytes: usize,
+}
+
+/// Static metadata for an internally compiled extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Manifest {
+    pub id: &'static str,
+    pub version: Version,
+    pub contract_version: u16,
+    pub kind: Kind,
+    pub capabilities: Capabilities,
+    pub actions: &'static [Action],
+}
+
+/// A project dependency, independent of an installed version.
+/// The upper bound is exclusive and is optional.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Requirement<'a> {
+    pub id: &'a str,
+    pub minimum: Version,
+    pub maximum_exclusive: Option<Version>,
+}
+
+/// Owner-selected limits, all bounded by host ceilings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub plugins: usize,
+    pub instances: usize,
+    pub diagnostics_per_plugin: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            plugins: 32,
+            instances: 32,
+            diagnostics_per_plugin: 64,
+        }
+    }
+}
+
+/// Process-local, non-reused instance identifier, including across projects.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Handle(u64);
+
+/// A bounded plugin-defined diagnostic code, not an arbitrary message or payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fault(pub u32);
+
+/// Failure at the host control boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidLimits,
+    InvalidManifest,
+    IncompatibleContract { requested: u16, supported: u16 },
+    DuplicatePlugin,
+    PluginLimit,
+    InstanceLimit,
+    MissingPlugin,
+    Disabled,
+    Busy,
+    InvalidRequirement,
+    IncompatibleVersion { installed: Version },
+    InvalidLifetime,
+    StaleHandle,
+    HandleExhausted,
+    UnknownAction,
+    RequestTooLarge,
+    ReplyBufferTooSmall,
+    InvalidReplyLength,
+    UndeclaredCapability,
+    Service(ErrorKind),
+    Plugin(Fault),
+}
+
+/// A single plugin invocation can use only its bound, read-only client.
+/// No owner APIs, raw device, scheduler, capture handle or grant API are exposed.
+pub struct Context<'a> {
+    service: &'a mut AppService,
+    client: ClientHandle,
+    capabilities: Capabilities,
+}
+
+impl Context<'_> {
+    /// Dispatch through the existing application service. Capabilities are
+    /// checked first; the service checks the exact live grant on every call.
+    pub fn dispatch(&mut self, command: Command) -> Result<Reply, Error> {
+        match command {
+            Command::Discover(_) | Command::ReadHealth(_) => {}
+            _ => return Err(Error::UndeclaredCapability),
+        }
+        if !self.capabilities.allows(command.descriptor().permission) {
+            return Err(Error::UndeclaredCapability);
+        }
+        self.service
+            .dispatch(self.client, SERVICE_VERSION, command)
+            .map_err(|error| Error::Service(error.kind()))
+    }
+}
+
+/// Project-bound runtime. Implementations may safely borrow project data.
+///
+/// All calls are synchronous control-plane operations on an owner worker.
+/// Factories and shutdown must not start or leave background I/O. This is
+/// not a per-frame transport callback or a fault containment boundary.
+pub trait Runtime: Send {
+    /// Writes at most the supplied reply slice length and returns bytes used.
+    fn invoke(
+        &mut self,
+        action: &str,
+        request: &[u8],
+        reply: &mut [u8],
+        context: &mut Context<'_>,
+    ) -> Result<usize, Fault>;
+
+    /// Release local runtime resources after application-service revocation.
+    fn shutdown(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+}
+
+/// Observable state of a live instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Health {
+    pub successful_calls: u64,
+    pub failed_calls: u64,
+    pub last_error: Option<Error>,
+}
+
+/// Bounded owner-side lifecycle and failure evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Opened,
+    OpenFailed(Error),
+    InvocationFailed(Error),
+    Closed,
+    ShutdownFailed(Fault),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Diagnostic {
+    pub handle: Option<Handle>,
+    pub event: Event,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShutdownReport {
+    pub closed: usize,
+    pub failed: usize,
+}
+
+type Factory<'project> =
+    dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
+
+struct Registration<'project> {
+    manifest: Manifest,
+    enabled: bool,
+    factory: Box<Factory<'project>>,
+    diagnostics: VecDeque<Diagnostic>,
+    dropped: u64,
+}
+
+impl Registration<'_> {
+    fn record(&mut self, limit: usize, diagnostic: Diagnostic) {
+        if self.diagnostics.len() == limit {
+            self.diagnostics.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.diagnostics.push_back(diagnostic);
+    }
+}
+
+struct Instance<'project> {
+    plugin_id: &'static str,
+    client: ClientHandle,
+    runtime: Box<dyn Runtime + 'project>,
+    health: Health,
+}
+
+/// Owner-local plugin runtime for one project instance.
+///
+/// The owner must use the same AppService for every operation and call
+/// close_all before disposal. Dropping this value releases Rust state but
+/// cannot run service revocation; clients are then fenced by project close
+/// or expiry. Client identities are never exposed to plugin code.
+/// No grant is persisted. Separate projects have separate catalogs and state.
+pub struct Host<'project> {
+    project: ProjectHandle,
+    limits: Limits,
+    plugins: BTreeMap<&'static str, Registration<'project>>,
+    instances: BTreeMap<Handle, Instance<'project>>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'.' | b'-' | b'_')
+        })
+}
+
+fn check_contract(requested: u16) -> Result<(), Error> {
+    if requested == CONTRACT_VERSION {
+        Ok(())
+    } else {
+        Err(Error::IncompatibleContract {
+            requested,
+            supported: CONTRACT_VERSION,
+        })
+    }
+}
+
+fn validate_manifest(manifest: Manifest) -> Result<(), Error> {
+    check_contract(manifest.contract_version)?;
+    if !valid_id(manifest.id) || manifest.actions.len() > MAX_ACTIONS {
+        return Err(Error::InvalidManifest);
+    }
+    for (index, action) in manifest.actions.iter().enumerate() {
+        if !valid_id(action.id)
+            || action.title.trim().is_empty()
+            || action.title.len() > 256
+            || action.max_request_bytes > MAX_PAYLOAD_BYTES
+            || action.max_reply_bytes > MAX_PAYLOAD_BYTES
+            || manifest.actions[..index].iter().any(|a| a.id == action.id)
+        {
+            return Err(Error::InvalidManifest);
+        }
+    }
+    Ok(())
+}
+
+impl<'project> Host<'project> {
+    /// Creates an empty project host. Registration and opening are separate.
+    pub fn new(project: ProjectHandle, limits: Limits) -> Result<Self, Error> {
+        if limits.plugins == 0
+            || limits.plugins > MAX_PLUGINS
+            || limits.instances == 0
+            || limits.instances > MAX_INSTANCES
+            || limits.diagnostics_per_plugin == 0
+            || limits.diagnostics_per_plugin > MAX_DIAGNOSTICS
+        {
+            return Err(Error::InvalidLimits);
+        }
+        Ok(Self {
+            project,
+            limits,
+            plugins: BTreeMap::new(),
+            instances: BTreeMap::new(),
+        })
+    }
+
+    /// Register a compiled factory, initially disabled. The closure and the
+    /// returned runtime may borrow immutable resources for the project lifetime.
+    pub fn register<R, F>(&mut self, manifest: Manifest, factory: F) -> Result<(), Error>
+    where
+        R: Runtime + 'project,
+        F: Fn() -> Result<R, Fault> + Send + 'project,
+    {
+        validate_manifest(manifest)?;
+        if self.plugins.contains_key(manifest.id) {
+            return Err(Error::DuplicatePlugin);
+        }
+        if self.plugins.len() == self.limits.plugins {
+            return Err(Error::PluginLimit);
+        }
+        self.plugins.insert(
+            manifest.id,
+            Registration {
+                manifest,
+                enabled: false,
+                factory: Box::new(move || {
+                    factory().map(|runtime| Box::new(runtime) as Box<dyn Runtime + 'project>)
+                }),
+                diagnostics: VecDeque::new(),
+                dropped: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Includes disabled plugins so a project loader can show diagnostics.
+    pub fn discover(&self) -> impl Iterator<Item = (Manifest, bool)> + '_ {
+        self.plugins
+            .values()
+            .map(|entry| (entry.manifest, entry.enabled))
+    }
+
+    /// Resolves a project dependency without executing any plugin code.
+    pub fn resolve(&self, requirement: Requirement<'_>) -> Result<Manifest, Error> {
+        if !valid_id(requirement.id)
+            || requirement
+                .maximum_exclusive
+                .is_some_and(|maximum| maximum <= requirement.minimum)
+        {
+            return Err(Error::InvalidRequirement);
+        }
+        let entry = self
+            .plugins
+            .get(requirement.id)
+            .ok_or(Error::MissingPlugin)?;
+        let installed = entry.manifest.version;
+        if installed < requirement.minimum
+            || requirement
+                .maximum_exclusive
+                .is_some_and(|maximum| installed >= maximum)
+        {
+            return Err(Error::IncompatibleVersion { installed });
+        }
+        if !entry.enabled {
+            return Err(Error::Disabled);
+        }
+        Ok(entry.manifest)
+    }
+
+    /// Disable only after all of the plugin's instances are closed.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
+        let entry = self.plugins.get_mut(id).ok_or(Error::MissingPlugin)?;
+        if !enabled && self.instances.values().any(|item| item.plugin_id == id) {
+            return Err(Error::Busy);
+        }
+        entry.enabled = enabled;
+        Ok(())
+    }
+
+    /// Opens a fresh deny-by-default client and runtime. A failed factory
+    /// cannot retain the application-service client.
+    pub fn open(
+        &mut self,
+        service: &mut AppService,
+        requirement: Requirement<'_>,
+        contract_version: u16,
+        lifetime: Duration,
+    ) -> Result<Handle, Error> {
+        check_contract(contract_version)?;
+        let manifest = self.resolve(requirement)?;
+        if self.instances.len() == self.limits.instances {
+            return Err(Error::InstanceLimit);
+        }
+        if lifetime.is_zero() || lifetime > MAX_CLIENT_LIFETIME {
+            return Err(Error::InvalidLifetime);
+        }
+        let expires_at = Instant::now()
+            .checked_add(lifetime)
+            .ok_or(Error::InvalidLifetime)?;
+        let id = NEXT_HANDLE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Error::HandleExhausted)?;
+        let handle = Handle(id);
+        let entry = self
+            .plugins
+            .get_mut(manifest.id)
+            .ok_or(Error::MissingPlugin)?;
+        let client = match service.connect(self.project, Origin::Plugin, expires_at) {
+            Ok(client) => client,
+            Err(error) => {
+                let error = Error::Service(error.kind());
+                entry.record(
+                    self.limits.diagnostics_per_plugin,
+                    Diagnostic {
+                        handle: None,
+                        event: Event::OpenFailed(error),
+                    },
+                );
+                return Err(error);
+            }
+        };
+        let runtime = match (entry.factory)() {
+            Ok(runtime) => runtime,
+            Err(fault) => {
+                service.disconnect(client);
+                let error = Error::Plugin(fault);
+                entry.record(
+                    self.limits.diagnostics_per_plugin,
+                    Diagnostic {
+                        handle: None,
+                        event: Event::OpenFailed(error),
+                    },
+                );
+                return Err(error);
+            }
+        };
+        self.instances.insert(
+            handle,
+            Instance {
+                plugin_id: manifest.id,
+                client,
+                runtime,
+                health: Health::default(),
+            },
+        );
+        entry.record(
+            self.limits.diagnostics_per_plugin,
+            Diagnostic {
+                handle: Some(handle),
+                event: Event::Opened,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Owner-only: forwards an exact read permission to the existing service.
+    /// No manifest or plugin invocation can grant itself access.
+    pub fn grant(
+        &self,
+        service: &mut AppService,
+        handle: Handle,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
+        let entry = self
+            .plugins
+            .get(instance.plugin_id)
+            .ok_or(Error::MissingPlugin)?;
+        if !entry.manifest.capabilities.allows(permission) {
+            return Err(Error::UndeclaredCapability);
+        }
+        service
+            .grant(instance.client, scope, permission)
+            .map_err(|error| Error::Service(error.kind()))
+    }
+
+    /// Owner-only: removes a grant immediately using the same service.
+    pub fn revoke(
+        &self,
+        service: &mut AppService,
+        handle: Handle,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
+        service.revoke(instance.client, scope, permission);
+        Ok(())
+    }
+
+    /// Invokes one declared action on the owner worker. The output slice
+    /// exposed to the plugin is bounded by the manifest, not caller capacity.
+    /// On any failure the caller must discard the response.
+    pub fn invoke(
+        &mut self,
+        service: &mut AppService,
+        handle: Handle,
+        action: &str,
+        request: &[u8],
+        reply: &mut [u8],
+    ) -> Result<usize, Error> {
+        let instance = self.instances.get_mut(&handle).ok_or(Error::StaleHandle)?;
+        let entry = self
+            .plugins
+            .get_mut(instance.plugin_id)
+            .ok_or(Error::MissingPlugin)?;
+        let result = invoke(
+            self.project,
+            service,
+            instance,
+            entry.manifest,
+            action,
+            request,
+            reply,
+        );
+        match result {
+            Ok(_) => {
+                instance.health.successful_calls = instance.health.successful_calls.saturating_add(1);
+            }
+            Err(error) => {
+                instance.health.failed_calls = instance.health.failed_calls.saturating_add(1);
+                instance.health.last_error = Some(error);
+                entry.record(
+                    self.limits.diagnostics_per_plugin,
+                    Diagnostic {
+                        handle: Some(handle),
+                        event: Event::InvocationFailed(error),
+                    },
+                );
+            }
+        }
+        result
+    }
+
+    /// Returns per-instance counters without exposing runtime state or client.
+    pub fn health(&self, handle: Handle) -> Result<Health, Error> {
+        self.instances
+            .get(&handle)
+            .map(|instance| instance.health)
+            .ok_or(Error::StaleHandle)
+    }
+
+    /// Retained plugin-local evidence in insertion order, with loss count.
+    pub fn diagnostics(&self, id: &str) -> Result<(&VecDeque<Diagnostic>, u64), Error> {
+        self.plugins
+            .get(id)
+            .map(|entry| (&entry.diagnostics, entry.dropped))
+            .ok_or(Error::MissingPlugin)
+    }
+
+    /// Revokes access first, then calls shutdown and removes the state.
+    /// A failed shutdown is observable and never restores the old handle.
+    pub fn close(&mut self, service: &mut AppService, handle: Handle) -> Result<(), Error> {
+        let mut instance = self.instances.remove(&handle).ok_or(Error::StaleHandle)?;
+        service.disconnect(instance.client);
+        let result = instance.runtime.shutdown();
+        let entry = self
+            .plugins
+            .get_mut(instance.plugin_id)
+            .ok_or(Error::MissingPlugin)?;
+        entry.record(
+            self.limits.diagnostics_per_plugin,
+            Diagnostic {
+                handle: Some(handle),
+                event: match result {
+                    Ok(()) => Event::Closed,
+                    Err(fault) => Event::ShutdownFailed(fault),
+                },
+            },
+        );
+        result.map_err(Error::Plugin)
+    }
+
+    /// Closes all instances even if individual shutdown callbacks fail.
+    /// Invoke before closing the project and disposing its borrowed resources.
+    pub fn close_all(&mut self, service: &mut AppService) -> ShutdownReport {
+        let mut report = ShutdownReport::default();
+        while let Some(&handle) = self.instances.keys().next() {
+            report.closed += 1;
+            if self.close(service, handle).is_err() {
+                report.failed += 1;
+            }
+        }
+        report
+    }
+}
+
+fn invoke(
+    project: ProjectHandle,
+    service: &mut AppService,
+    instance: &mut Instance<'_>,
+    manifest: Manifest,
+    action: &str,
+    request: &[u8],
+    reply: &mut [u8],
+) -> Result<usize, Error> {
+    service
+        .validate_plugin_client(project, instance.client)
+        .map_err(Error::Service)?;
+    let descriptor = manifest
+        .actions
+        .iter()
+        .find(|entry| entry.id == action)
+        .ok_or(Error::UnknownAction)?;
+    if request.len() > descriptor.max_request_bytes {
+        return Err(Error::RequestTooLarge);
+    }
+    if reply.len() < descriptor.max_reply_bytes {
+        return Err(Error::ReplyBufferTooSmall);
+    }
+    let reply = &mut reply[..descriptor.max_reply_bytes];
+    reply.fill(0);
+    let mut context = Context {
+        service,
+        client: instance.client,
+        capabilities: manifest.capabilities,
+    };
+    let result = instance.runtime.invoke(action, request, reply, &mut context);
+    match result {
+        Ok(len) if len <= reply.len() => Ok(len),
+        Ok(_) => {
+            reply.fill(0);
+            Err(Error::InvalidReplyLength)
+        }
+        Err(fault) => {
+            reply.fill(0);
+            Err(Error::Plugin(fault))
+        }
+    }
+}
