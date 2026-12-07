@@ -419,3 +419,5 @@ pub mod dictionary;
 pub mod eds;
 /// Compiled passive PDO mapping.
 pub mod pdo;
+/// Typed, EDS-backed virtual SDO inspection and verification tools.
+pub mod tools;
