@@ -36,7 +36,10 @@ pub const FAULT_BOUNDS: Fault = Fault(0x4e00_0006);
 fn native_fault(error: Error) -> Fault {
     match error {
         Error::Unapproved => FAULT_UNAPPROVED,
-        Error::UnknownAction | Error::RequestTooLarge | Error::ReplyBufferTooSmall | Error::CaptureTooLarge => FAULT_BOUNDS,
+        Error::UnknownAction
+        | Error::RequestTooLarge
+        | Error::ReplyBufferTooSmall
+        | Error::CaptureTooLarge => FAULT_BOUNDS,
         _ => FAULT_NATIVE,
     }
 }

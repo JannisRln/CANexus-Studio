@@ -457,12 +457,15 @@ mod capture_api {
         let mut bytes = [0; 60];
         bytes[..6].fill(0xff);
         bytes[12..14].copy_from_slice(&[8, 0]);
-        let script = vec![EthernetFixture {
-            at_tick: 1,
-            channel: ChannelId::new(1),
-            direction: EventDirection::Rx,
-            bytes: &bytes,
-        }; count];
+        let script = vec![
+            EthernetFixture {
+                at_tick: 1,
+                channel: ChannelId::new(1),
+                direction: EventDirection::Rx,
+                bytes: &bytes,
+            };
+            count
+        ];
         let mut adapter = VirtualEthernetAdapter::new(
             SOURCE,
             ClockDomainId::new(2),
