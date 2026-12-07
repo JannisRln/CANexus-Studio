@@ -18,6 +18,8 @@ pub(crate) struct CanopenPanel {
     filter: String,
     descriptions: DescriptionWorkbench,
     show_descriptions: bool,
+    show_live: bool,
+    live_timeout_ms: u32,
 }
 
 impl Default for CanopenPanel {
@@ -32,6 +34,8 @@ impl Default for CanopenPanel {
             filter: String::new(),
             descriptions: DescriptionWorkbench::default(),
             show_descriptions: false,
+            show_live: false,
+            live_timeout_ms: 1000,
         }
     }
 }
@@ -66,11 +70,25 @@ fn outcome<T>(
 }
 
 impl CanopenPanel {
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, live: &crate::canopen_live::Snapshot, active: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.show_descriptions, false, "Virtual network");
-            ui.selectable_value(&mut self.show_descriptions, true, "Device descriptions");
+            if ui.selectable_label(!self.show_descriptions && !self.show_live, "Virtual network").clicked() {
+                self.show_live = false;
+                self.show_descriptions = false;
+            }
+            if ui.selectable_label(self.show_descriptions, "Device descriptions").clicked() {
+                self.show_live = false;
+                self.show_descriptions = true;
+            }
+            if ui.selectable_label(self.show_live, "Live CANopen").clicked() {
+                self.show_descriptions = false;
+                self.show_live = true;
+            }
         });
+        if self.show_live {
+            crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
+            return;
+        }
         if self.show_descriptions {
             self.descriptions.show(ui);
             return;

@@ -1,5 +1,6 @@
 use crate::{
     bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
+    canopen_live,
     hardware_source::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
         HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
@@ -553,6 +554,7 @@ pub struct Capture {
     triggers: TriggerLink,
     hardware: Arc<Mutex<Vec<HardwareStatus>>>,
     bus_stats: Arc<Mutex<BusStatsSnapshot>>,
+    canopen_live: Arc<Mutex<canopen_live::Snapshot>>,
 }
 
 impl Capture {
@@ -612,6 +614,8 @@ impl Capture {
         let worker_hardware = Arc::clone(&hardware);
         let bus_stats = Arc::new(Mutex::new(BusStatsSnapshot::default()));
         let worker_bus_stats = Arc::clone(&bus_stats);
+        let canopen_live = Arc::new(Mutex::new(canopen_live::Snapshot::default()));
+        let worker_canopen_live = Arc::clone(&canopen_live);
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
@@ -646,6 +650,7 @@ impl Capture {
                     &worker_target,
                     &worker_hardware,
                     &worker_bus_stats,
+                    &worker_canopen_live,
                     &command,
                     &output,
                     &manager,
@@ -674,6 +679,7 @@ impl Capture {
             },
             hardware,
             bus_stats,
+            canopen_live,
             triggers: TriggerLink {
                 commands: trigger_commands,
                 status: trigger_status,
@@ -715,6 +721,11 @@ impl Capture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Passive CANopen snapshot independent of the visible Trace page.
+    pub(crate) fn canopen_snapshot(&self) -> canopen_live::Snapshot {
+        self.canopen_live.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Handle for driving the trigger engine of this session.
@@ -1618,6 +1629,7 @@ fn run(
     target: &TxTarget,
     hardware_status: &Mutex<Vec<HardwareStatus>>,
     bus_stats_output: &Mutex<BusStatsSnapshot>,
+    canopen_output: &Mutex<canopen_live::Snapshot>,
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
@@ -1725,6 +1737,15 @@ fn run(
             Duration::ZERO,
         ),
         bus_stats_output,
+    );
+    let mut canopen = canopen_live::Collector::new(
+        SOURCE,
+        match source {
+            CaptureSource::Virtual => Vec::new(),
+            CaptureSource::Hardware(request) => request.channels.iter()
+                .map(|c| (ChannelId::new(c.desktop_channel), c.device_label())).collect(),
+        },
+        canopen_output,
     );
     let mut runtime = TxRuntime {
         engine: TxEngine::with_target(target),
@@ -1869,6 +1890,7 @@ fn run(
                 for channel in &mut hw.channels {
                     let health = channel.worker.health();
                     bus_stats.set_hardware(channel.request.desktop_channel, &health);
+                    canopen.health(ChannelId::new(channel.request.desktop_channel), &health);
                     received = received.saturating_add(health.received_frames);
                     if fatal.is_none() {
                         fatal = fatal_text(&health)
@@ -1915,6 +1937,7 @@ fn run(
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
+                canopen.observe(delivery.batch.events(), clock.elapsed());
                 trigger_runtime.feed(&delivery.batch);
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, &mut time_origins, delivery.batch)?;
@@ -1943,6 +1966,7 @@ fn run(
                 bus_store.current(),
             )?;
         }
+        canopen.tick(clock.elapsed(), upstream_loss(session, &receiver).saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)));
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
@@ -1984,7 +2008,12 @@ fn run(
         // outlive them so no frame is submitted into a stopped session. A
         // multi-channel capture then drains its relay queues into the main
         // session.
+        let relay_loss = hw.relay_loss();
         let drained = hw.stop(&input, config.stop_grace);
+        canopen.note_loss(relay_loss);
+        for channel in &hw.channels {
+            canopen.health(ChannelId::new(channel.request.desktop_channel), &channel.worker.health());
+        }
         // Events queued between the last pass and the join.
         bus_store.drain(hw);
         *hardware_status
@@ -2007,6 +2036,7 @@ fn run(
             tap.submit(&delivery.batch);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
+                canopen.observe(delivery.batch.events(), clock.elapsed());
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, &mut time_origins, delivery.batch)?;
         }
@@ -2015,6 +2045,8 @@ fn run(
     })?;
     // Final (not live) snapshot; an early error return publishes it on drop.
     drop(bus_stats);
+    canopen.tick(clock.elapsed(), upstream_loss(session, &receiver));
+    drop(canopen);
     if let Some(spill) = &spill {
         // Bounded: a stuck disk must not keep the worker from finishing. The
         // timeout is reported by the health counters.

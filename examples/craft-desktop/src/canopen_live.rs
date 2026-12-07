@@ -1,0 +1,336 @@
+//! Passive CANopen view of the existing hardware capture stream.
+//! No adapter, TX command, independent capture session or per-frame history.
+
+use canexus_core::{
+    can::{CanFormat, CanFrame},
+    canopen::{NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
+    event::{ChannelId, Observed},
+    time::TimestampQuality,
+    SourceId,
+};
+use canexus_hardware::{worker::Health, BusState};
+use eframe::egui;
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_CHANNELS: usize = 16;
+
+#[derive(Clone, Debug)]
+struct Row {
+    node: NodeId,
+    report: Option<NodeSnapshot>,
+    command: Option<NmtCommand>,
+    sdo_requests: u64,
+    sdo_responses: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ChannelSnapshot {
+    channel: ChannelId,
+    label: String,
+    rows: Vec<Row>,
+    overflow_reports: u64,
+    rejected_frames: u64,
+    malformed: u64,
+    bus_state: BusState,
+    faulted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Snapshot {
+    channels: Arc<[ChannelSnapshot]>,
+    elapsed: Duration,
+    capture_loss: u64,
+    finished: bool,
+}
+
+struct ChannelState {
+    channel: ChannelId,
+    label: String,
+    monitor: NetworkMonitor,
+    sdo: [[u64; 2]; 127],
+    overflow_reports: u64,
+    rejected_frames: u64,
+    malformed: u64,
+    bus_state: BusState,
+    faulted: bool,
+}
+
+pub(crate) struct Collector<'a> {
+    source: SourceId,
+    channels: Vec<ChannelState>,
+    elapsed: Duration,
+    published: Option<Duration>,
+    capture_loss: u64,
+    output: &'a Mutex<Snapshot>,
+}
+
+impl<'a> Collector<'a> {
+    pub(crate) fn new(source: SourceId, channels: Vec<(ChannelId, String)>, output: &'a Mutex<Snapshot>) -> Self {
+        let channels = channels.into_iter().take(MAX_CHANNELS).map(|(channel, label)| ChannelState {
+            channel, label, monitor: NetworkMonitor::new(source, channel),
+            sdo: [[0; 2]; 127], overflow_reports: 0, rejected_frames: 0,
+            malformed: 0, bus_state: BusState::Unknown, faulted: false,
+        }).collect();
+        Self { source, channels, elapsed: Duration::ZERO, published: None, capture_loss: 0, output }
+    }
+
+    pub(crate) fn observe(&mut self, events: &[Observed<CanFrame>], now: Duration) {
+        if self.channels.is_empty() {
+            return;
+        }
+        self.elapsed = self.elapsed.max(now);
+        for event in events {
+            if event.id.source != self.source {
+                continue;
+            }
+            let frame = &event.value;
+            if frame.id().is_extended() || frame.flags().format != CanFormat::Classic || frame.flags().remote {
+                continue;
+            }
+            let Some(channel) = self.channels.iter_mut().find(|channel| channel.channel == event.channel) else {
+                continue;
+            };
+            if event.timestamp.quality == TimestampQuality::Discontinuous {
+                channel.malformed = channel.malformed.saturating_add(1);
+            }
+            if channel.monitor.observe(event, now).is_err() {
+                channel.malformed = channel.malformed.saturating_add(1);
+            }
+            let raw = frame.id().raw();
+            let (node, side) = match raw {
+                0x601..=0x67f => (raw - 0x600, 0),
+                0x581..=0x5ff => (raw - 0x580, 1),
+                _ => continue,
+            };
+            if frame.data_len() != 8 {
+                channel.malformed = channel.malformed.saturating_add(1);
+                continue;
+            }
+            let count = &mut channel.sdo[node as usize - 1][side];
+            *count = count.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn health(&mut self, channel: ChannelId, health: &Health) {
+        if let Some(state) = self.channels.iter_mut().find(|state| state.channel == channel) {
+            state.overflow_reports = state.overflow_reports.max(health.driver_overflow_reports);
+            state.rejected_frames = state.rejected_frames.max(health.rejected_frames);
+            state.bus_state = health.bus.state;
+            state.faulted |= health.fault.is_some() || health.close_fault.is_some();
+        }
+    }
+
+    pub(crate) fn note_loss(&mut self, count: u64) {
+        // Loss counts are cumulative. Preserve the worst seen value across
+        // relay teardown; these are not an exact count of missing CANopen frames.
+        self.capture_loss = self.capture_loss.max(count);
+    }
+
+    pub(crate) fn tick(&mut self, now: Duration, loss: u64) {
+        self.elapsed = self.elapsed.max(now);
+        self.note_loss(loss);
+        if self.channels.is_empty() {
+            return;
+        }
+        if self.published.is_none_or(|last| now.saturating_sub(last) >= PUBLISH_INTERVAL) {
+            self.publish(false);
+            self.published = Some(now);
+        }
+    }
+
+    fn publish(&self, finished: bool) {
+        let channels: Vec<_> = self.channels.iter().map(|channel| {
+            let rows = (1..=127).filter_map(|raw| {
+                let node = NodeId::new(raw).expect("valid node");
+                let report = channel.monitor.node(node).copied();
+                let command = channel.monitor.last_command(node).map(|event| event.value);
+                let [sdo_requests, sdo_responses] = channel.sdo[usize::from(raw - 1)];
+                // A broadcast NMT alone must not invent 127 discovered nodes.
+                if report.is_none() && sdo_requests == 0 && sdo_responses == 0 {
+                    return None;
+                }
+                Some(Row { node, report, command, sdo_requests, sdo_responses })
+            }).collect();
+            ChannelSnapshot {
+                channel: channel.channel, label: channel.label.clone(), rows,
+                overflow_reports: channel.overflow_reports,
+                rejected_frames: channel.rejected_frames, malformed: channel.malformed,
+                bus_state: channel.bus_state, faulted: channel.faulted,
+            }
+        }).collect();
+        *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Snapshot {
+            channels: channels.into(), elapsed: self.elapsed, capture_loss: self.capture_loss, finished,
+        };
+    }
+}
+
+impl Drop for Collector<'_> {
+    fn drop(&mut self) {
+        self.publish(true);
+    }
+}
+
+fn presence(snapshot: &Snapshot, channel: &ChannelSnapshot, row: &Row, timeout: Duration) -> Presence {
+    if snapshot.capture_loss > 0 || channel.overflow_reports > 0 || channel.rejected_frames > 0
+        || channel.malformed > 0 || channel.faulted || channel.bus_state == BusState::BusOff {
+        return Presence::Uncertain;
+    }
+    let Some(report) = row.report.and_then(|report| report.heartbeat) else {
+        return Presence::Unknown;
+    };
+    let age = snapshot.elapsed.saturating_sub(report.observed_at);
+    if age >= timeout { Presence::TimedOut { age } } else { Presence::Fresh { age } }
+}
+
+pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout_ms: &mut u32) {
+    ui.heading("Live CANopen");
+    ui.label("Passive hardware capture only. No CANopen transmission.");
+    ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity.");
+    let running = active && !snapshot.finished;
+    ui.label(if running { "Capture active" } else { "Capture stopped — historical observations" });
+    ui.horizontal(|ui| {
+        let label = ui.label("Heartbeat timeout (ms)");
+        ui.add(egui::DragValue::new(timeout_ms).range(100..=10_000)).labelled_by(label.id);
+    });
+    let timeout = Duration::from_millis(u64::from(*timeout_ms));
+    if snapshot.channels.is_empty() {
+        ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
+        return;
+    }
+    if snapshot.capture_loss > 0 {
+        ui.colored_label(ui.visuals().error_fg_color, format!("Capture loss reported ({}); all node presence is uncertain.", snapshot.capture_loss));
+    }
+    egui::ScrollArea::both().id_salt("canopen-live-channels").auto_shrink([false, false]).show(ui, |ui| {
+        for channel in snapshot.channels.iter() {
+            ui.push_id(channel.channel.get(), |ui| {
+                ui.heading(format!("CAN {} — {}", channel.channel.get() + 1, channel.label));
+                ui.label(format!("Controller {:?}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
+                    channel.bus_state, channel.overflow_reports, channel.rejected_frames, channel.malformed));
+                if channel.rows.is_empty() {
+                    ui.label("No CANopen heartbeat, EMCY or default SDO activity observed.");
+                    return;
+                }
+                egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
+                    for label in ["Node", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Last EMCY"] {
+                        ui.strong(label);
+                    }
+                    ui.end_row();
+                    for row in &channel.rows {
+                        ui.label(format!("Node {}", row.node.get()));
+                        let heartbeat = row.report.and_then(|report| report.heartbeat);
+                        ui.label(heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?}", report.value)));
+                        let presence = presence(snapshot, channel, row, timeout);
+                        let text = match presence {
+                            Presence::Unknown => "Unknown".into(),
+                            Presence::Uncertain => "Uncertain".into(),
+                            Presence::Fresh { age } => format!("{} ms since delivery", age.as_millis()),
+                            Presence::TimedOut { age } => format!("Timeout ({} ms)", age.as_millis()),
+                        };
+                        if running {
+                            ui.label(text);
+                        } else {
+                            ui.label(format!("At stop: {text}"));
+                        }
+                        ui.label(row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}")));
+                        ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
+                        if let Some(report) = row.report.and_then(|report| report.emergency) {
+                            ui.label(format!("0x{:04X} / reg 0x{:02X} / seq {}", report.value.code, report.value.register, report.event.sequence));
+                        } else {
+                            ui.label("None observed");
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.separator();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        event::{EventDirection, RawEventId},
+        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampResolution},
+    };
+    const SOURCE: SourceId = SourceId::new(1);
+
+    fn event(channel: u32, sequence: u64, id: u16, bytes: &[u8]) -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId { source: SOURCE, sequence }, channel: ChannelId::new(channel),
+            timestamp: EventTimestamp::new(sequence, ClockDomainId::new(1), TimestampResolution::new(1,1).unwrap(), TimestampOrigin::Hardware, TimestampQuality::Uncorrelated),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(CanId::standard(id).unwrap(), CanFrameFlags::CLASSIC, bytes.len() as u8, bytes).unwrap(),
+        }
+    }
+
+    fn ms(value: u64) -> Duration { Duration::from_millis(value) }
+
+    #[test]
+    fn channels_are_independent_and_sdo_only_rows_do_not_imply_heartbeat() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into()), (ChannelId::new(1), "B".into())], &output);
+        collector.observe(&[
+            event(0, 0, 0x703, &[127]),
+            event(1, 1, 0x703, &[5]),
+            event(0, 2, 0x604, &[0;8]),
+            event(0, 3, 0x583, &[0;8]),
+            event(0, 4, 0, &[1,0]),
+        ], ms(10));
+        collector.tick(ms(20), 0);
+        let snapshot = output.lock().unwrap().clone();
+        assert_eq!(snapshot.channels.len(), 2);
+        let a = &snapshot.channels[0];
+        let b = &snapshot.channels[1];
+        assert_eq!(a.rows.len(), 2);
+        assert_eq!(a.rows[0].sdo_responses, 1);
+        assert_eq!(a.rows[1].sdo_requests, 1);
+        assert!(a.rows[1].report.is_none());
+        assert_eq!(presence(&snapshot, a, &a.rows[1], ms(100)), Presence::Unknown);
+        assert_ne!(a.rows[0].report, b.rows[0].report);
+        assert!(matches!(presence(&snapshot, b, &b.rows[0], ms(100)), Presence::Fresh { .. }));
+        collector.tick(ms(120), 0);
+        let snapshot = output.lock().unwrap().clone();
+        assert!(matches!(presence(&snapshot, &snapshot.channels[1], &snapshot.channels[1].rows[0], ms(100)), Presence::TimedOut { .. }));
+    }
+
+    #[test]
+    fn losses_are_sticky_and_stop_publishes_last_observations() {
+        let output = Mutex::new(Snapshot::default());
+        {
+            let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+            collector.observe(&[event(0, 0, 0x703, &[127])], ms(0));
+            collector.health(ChannelId::new(0), &Health { driver_overflow_reports: 1, ..Default::default() });
+            collector.tick(ms(10), 1);
+            collector.observe(&[event(0, 1, 0x703, &[5])], ms(20));
+            collector.tick(ms(20), 0);
+        }
+        let snapshot = output.lock().unwrap().clone();
+        assert!(snapshot.finished);
+        assert_eq!(snapshot.capture_loss, 1);
+        assert_eq!(snapshot.channels[0].overflow_reports, 1);
+        assert_eq!(presence(&snapshot, &snapshot.channels[0], &snapshot.channels[0].rows[0], ms(100)), Presence::Uncertain);
+    }
+
+    #[test]
+    fn no_hardware_channels_and_foreign_events_cannot_create_live_rows() {
+        let output = Mutex::new(Snapshot::default());
+        {
+            let mut collector = Collector::new(SOURCE, Vec::new(), &output);
+            collector.observe(&[event(0, 0, 0x703, &[5])], ms(0));
+        }
+        assert!(output.lock().unwrap().channels.is_empty());
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        let mut wrong = event(0, 0, 0x703, &[5]);
+        wrong.id.source = SourceId::new(9);
+        collector.observe(&[wrong, event(1, 1, 0x703, &[5])], ms(0));
+        collector.tick(ms(10), 0);
+        assert!(output.lock().unwrap().channels[0].rows.is_empty());
+    }
+}
