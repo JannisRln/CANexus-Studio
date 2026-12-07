@@ -1373,6 +1373,7 @@ enum CommandId {
     SaveLayout,
     RestoreLayout,
     ResetPanels,
+    DockFloatingPanels,
 }
 
 #[derive(Clone, Copy)]
@@ -1407,6 +1408,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::ResetPanels,
         label: "Reset workspace panels",
         keywords: "workspace panels reset default",
+    },
+    Command {
+        id: CommandId::DockFloatingPanels,
+        label: "Dock floating panels",
+        keywords: "workspace panels dock floating return",
     },
 ];
 
@@ -1603,12 +1609,7 @@ impl App {
                 .on_hover_text("Return every floating panel to the main workspace.")
                 .clicked()
         {
-            self.layout_message = Some(match dock_all_floating(&mut self.layout) {
-                Ok(()) => {
-                    "Floating panels docked. Save the layout to keep this arrangement.".into()
-                }
-                Err(error) => format!("Unable to dock floating panels: {error:?}"),
-            });
+            self.execute_command(CommandId::DockFloatingPanels);
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -1684,6 +1685,9 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if id == CommandId::DockFloatingPanels && self.layout.floating.is_empty() {
+            return Some("No floating panels to dock.");
+        }
         if id == CommandId::StartCapture && self.capture.is_none() {
             if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
                 return Some(reason);
@@ -1751,6 +1755,14 @@ impl App {
             CommandId::ResetPanels => {
                 self.layout = default_layout();
                 self.layout_message = None;
+            }
+            CommandId::DockFloatingPanels => {
+                self.layout_message = Some(match dock_all_floating(&mut self.layout) {
+                    Ok(()) => {
+                        "Floating panels docked. Save the layout to keep this arrangement.".into()
+                    }
+                    Err(error) => format!("Unable to dock floating panels: {error:?}"),
+                });
             }
         }
     }
@@ -2513,6 +2525,10 @@ mod tests {
     fn command_registry_filters_by_meaningful_labels_and_keywords() {
         assert_eq!(matching_commands("  virtual ").len(), 2);
         assert_eq!(matching_commands("layout").len(), 2);
+        assert_eq!(
+            matching_commands("dock floating")[0].id,
+            CommandId::DockFloatingPanels
+        );
         assert_eq!(matching_commands("nothing matches").len(), 0);
         assert_eq!(matching_commands("").len(), COMMANDS.len());
         let mut ids = COMMANDS.iter().map(|item| item.id).collect::<Vec<_>>();
@@ -2532,6 +2548,39 @@ mod tests {
             command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
         );
         assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn dock_floating_command_availability_and_execution_use_current_layout() {
+        let mut app = App::new(false, None);
+        app.layout.floating.clear();
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            Some("No floating panels to dock.")
+        );
+
+        app.layout = Layout {
+            root: None,
+            floating: vec![Floating::single(
+                vec![Panel::Trace],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            None
+        );
+        app.execute_command(CommandId::DockFloatingPanels);
+
+        assert!(app.layout.floating.is_empty());
+        assert!(
+            matches!(app.layout.root.as_ref(), Some(Node::Tabs { panels, .. }) if panels == &[Panel::Trace])
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Floating panels docked. Save the layout to keep this arrangement.")
+        );
     }
 
     #[test]
