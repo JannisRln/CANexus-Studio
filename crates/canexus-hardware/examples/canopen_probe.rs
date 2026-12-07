@@ -214,12 +214,14 @@ fn route(frame: &CanFrame, node: NodeId) -> bool {
             .contains(&frame.id().raw())
 }
 
+/// Returns true only for a proven healthy controller: at least one chip-state
+/// report was received, the latest state is error active and no error frame was
+/// counted. `BusState::Unknown` is never treated as healthy, so the probe does
+/// not arm or transmit without a controller health report.
 fn health_ok(health: BusHealth) -> bool {
     health.error_frames == 0
-        && !matches!(
-            health.state,
-            BusState::ErrorWarning | BusState::ErrorPassive | BusState::BusOff
-        )
+        && health.chip_state_reports > 0
+        && matches!(health.state, BusState::ErrorActive)
 }
 
 fn context(endpoint: Endpoint, state: Option<Heartbeat>, tx: &TxAuthorization) -> Live<'_> {
@@ -805,6 +807,17 @@ mod tests {
         assert_eq!(monitor.state(node(), ms(1), ms(100)), None);
         assert!(!health_ok(BusHealth {
             state: BusState::BusOff,
+            ..Default::default()
+        }));
+        // Unknown controller health is never proof of health.
+        assert!(!health_ok(BusHealth::default()));
+        assert!(!health_ok(BusHealth {
+            state: BusState::ErrorActive,
+            ..Default::default()
+        }));
+        assert!(health_ok(BusHealth {
+            state: BusState::ErrorActive,
+            chip_state_reports: 1,
             ..Default::default()
         }));
         let mut read = Read::start(node(), OBJECT, ready(), ms(0)).unwrap();

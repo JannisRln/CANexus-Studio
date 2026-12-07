@@ -49,8 +49,15 @@ acknowledging mode) but the channel is disarmed throughout preflight. It
 requires a fresh Pre-operational or Operational heartbeat, no relevant SDO
 traffic or unexpected TX during preflight, a drained receive queue, no
 observed overflow/malformed evidence and no reported controller fault.
-Unknown controller health is not proof of health. The quiet window is not a
-guarantee that another master cannot start later; ensure exclusive use.
+Unknown controller health is not proof of health: the probe arms only after at
+least one controller chip-state report shows error active with no error frame.
+The quiet window is not a guarantee that another master cannot start later;
+ensure exclusive use.
+
+The probe drives the adapter channel directly on one thread instead of the
+`canexus-hardware` capture worker and `TxHandle`. A successful bench run
+therefore qualifies this probe's single SDO upload, not the desktop TX path,
+which uses the worker's generation-fenced arm/disarm.
 
 ```powershell
 .\canopen_probe.exe read CHANNEL SERIAL CONTROLLER BITRATE 5 1000 NODE 1000:00 --bench --arm-tx
