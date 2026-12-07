@@ -480,7 +480,9 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
-            Panel::Canopen => self.canopen.show(ui, self.canopen_live, self.canopen_capture_active),
+            Panel::Canopen => self
+                .canopen
+                .show(ui, self.canopen_live, self.canopen_capture_active),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => self.signals.show_plot(ui),
             Panel::Send => self
@@ -2353,7 +2355,7 @@ impl eframe::App for App {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {
                 self.bus_stats = capture.bus_statistics();
-            self.canopen_live = capture.canopen_snapshot();
+                self.canopen_live = capture.canopen_snapshot();
             }
             self.capture = None;
         }

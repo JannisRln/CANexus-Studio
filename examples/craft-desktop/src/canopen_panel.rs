@@ -70,17 +70,34 @@ fn outcome<T>(
 }
 
 impl CanopenPanel {
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, live: &crate::canopen_live::Snapshot, active: bool) {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: &crate::canopen_live::Snapshot,
+        active: bool,
+    ) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(!self.show_descriptions && !self.show_live, "Virtual network").clicked() {
+            if ui
+                .selectable_label(
+                    !self.show_descriptions && !self.show_live,
+                    "Virtual network",
+                )
+                .clicked()
+            {
                 self.show_live = false;
                 self.show_descriptions = false;
             }
-            if ui.selectable_label(self.show_descriptions, "Device descriptions").clicked() {
+            if ui
+                .selectable_label(self.show_descriptions, "Device descriptions")
+                .clicked()
+            {
                 self.show_live = false;
                 self.show_descriptions = true;
             }
-            if ui.selectable_label(self.show_live, "Live CANopen").clicked() {
+            if ui
+                .selectable_label(self.show_live, "Live CANopen")
+                .clicked()
+            {
                 self.show_descriptions = false;
                 self.show_live = true;
             }

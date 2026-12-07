@@ -725,7 +725,10 @@ impl Capture {
 
     /// Passive CANopen snapshot independent of the visible Trace page.
     pub(crate) fn canopen_snapshot(&self) -> canopen_live::Snapshot {
-        self.canopen_live.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.canopen_live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Handle for driving the trigger engine of this session.
@@ -1742,8 +1745,11 @@ fn run(
         SOURCE,
         match source {
             CaptureSource::Virtual => Vec::new(),
-            CaptureSource::Hardware(request) => request.channels.iter()
-                .map(|c| (ChannelId::new(c.desktop_channel), c.device_label())).collect(),
+            CaptureSource::Hardware(request) => request
+                .channels
+                .iter()
+                .map(|c| (ChannelId::new(c.desktop_channel), c.device_label()))
+                .collect(),
         },
         canopen_output,
     );
@@ -1968,7 +1974,11 @@ fn run(
         }
         let canopen_now = clock.elapsed();
         if canopen.due(canopen_now) {
-            canopen.tick(canopen_now, upstream_loss(session, &receiver).saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)));
+            canopen.tick(
+                canopen_now,
+                upstream_loss(session, &receiver)
+                    .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+            );
         }
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
@@ -2015,7 +2025,10 @@ fn run(
         let drained = hw.stop(&input, config.stop_grace);
         canopen.note_loss(relay_loss.max(hw.relay_loss()));
         for channel in &hw.channels {
-            canopen.health(ChannelId::new(channel.request.desktop_channel), &channel.worker.health());
+            canopen.health(
+                ChannelId::new(channel.request.desktop_channel),
+                &channel.worker.health(),
+            );
         }
         // Events queued between the last pass and the join.
         bus_store.drain(hw);
@@ -2039,7 +2052,7 @@ fn run(
             tap.submit(&delivery.batch);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
-                canopen.observe(delivery.batch.events(), clock.elapsed());
+            canopen.observe(delivery.batch.events(), clock.elapsed());
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, &mut time_origins, delivery.batch)?;
         }
