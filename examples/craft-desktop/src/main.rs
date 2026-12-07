@@ -766,26 +766,33 @@ impl Panels<'_> {
                     }
                 }
                 trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
-                ui.small("Time filter: ms since first frame");
                 ui.label("Frame format");
                 ui.selectable_value(&mut controls.format, None, "All");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                trace_filter_field(ui, "DLC filter", &mut controls.dlc, "Value/range/list");
-                ui.label("Name contains").on_hover_text(
-                    "Case-insensitive part of the DBC message name; needs a loaded DBC.",
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut controls.name)
-                        .char_limit(trace_controls::NAME_FILTER_MAX)
-                        .hint_text("DBC name")
-                        .desired_width(110.0),
-                )
-                .accessible_name("Name contains");
-                ui.label("Dir");
-                ui.selectable_value(&mut controls.dir, None, "All");
-                ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
-                ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
+                // Filters of optional columns appear with their column, so the
+                // default filter row (and its keyboard order) is unchanged.
+                if trace.columns.visible(Column::Dlc) {
+                    trace_filter_field(ui, "DLC filter", &mut controls.dlc, "Value/range/list");
+                }
+                if trace.columns.visible(Column::Name) {
+                    ui.label("Name contains").on_hover_text(
+                        "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut controls.name)
+                            .char_limit(trace_controls::NAME_FILTER_MAX)
+                            .hint_text("DBC name")
+                            .desired_width(110.0),
+                    )
+                    .accessible_name("Name contains");
+                }
+                if trace.columns.visible(Column::Dir) {
+                    ui.label("Dir");
+                    ui.selectable_value(&mut controls.dir, None, "All");
+                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
+                    ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
+                }
                 if mode == TraceMode::Fixed {
                     trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
                     trace_filter_field(
@@ -1415,6 +1422,10 @@ fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: 
         let response = ui.label(label);
         if label == "Data filter" {
             response.on_hover_text("Hex bytes, A? ??, value/mask; = exact length, ! excludes.")
+        } else if label.starts_with("Time") {
+            response.on_hover_text(
+                "Whole milliseconds since the first frame; range 1..10, list 1,2; ! excludes.",
+            )
         } else {
             response.on_hover_text("Number, range 1..10, list 1,2; ! excludes.")
         }
@@ -1508,9 +1519,7 @@ fn inspector(
         if exact { "" } else { "~" },
         relative_ns / 1_000_000
     ));
-    for line in trace_format::time_provenance_lines(&event.timestamp, view) {
-        ui.label(line);
-    }
+    ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
     ui.label(format!(
         "CAN {} · {:?} · {}",
         u64::from(event.channel.get()) + 1,

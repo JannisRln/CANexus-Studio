@@ -386,9 +386,7 @@ pub(crate) fn inspector(
 ) -> bool {
     ui.heading(event.value.describe());
     ui.label(format!("Bus event {}", event.id.sequence));
-    for line in time_provenance_lines(&event.timestamp, view) {
-        ui.label(line);
-    }
+    ui.label(time_provenance_lines(&event.timestamp, view).join("\n"));
     ui.label(format!("{} · {:?}", channel_text(event), event.direction));
     match event.value {
         CanBusEvent::ErrorFrame { kind } => {
