@@ -43,7 +43,7 @@
 //! patch the DT length and both cycle counters and finally clears the
 //! "unfinalized" flags in `##ID`. A file that was never finished keeps those
 //! flags and is rejected by [`Mdf4Reader`] with [`Mdf4ErrorKind::Unfinalized`]
-//! (recovery is not implemented).
+//! (see [`recovery`] for explicit salvage of native unfinalized files).
 //!
 //! # Time
 //!
@@ -78,6 +78,8 @@
 //! 64 KiB plus one record. Corrupt input produces a typed [`Mdf4Error`] with
 //! the file offset of the structure concerned (record-level problems report
 //! the offset of the channel group block); nothing panics.
+
+pub mod recovery;
 
 use std::{
     collections::VecDeque,

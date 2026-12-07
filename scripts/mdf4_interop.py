@@ -283,6 +283,43 @@ def direction_b(cli: str, work: Path, cases: list[Case]) -> None:
     print("B  asammdf compressed (##DZ) -> CANexus: rejected with a typed error, no output")
 
 
+def recovery_interop(cli: str, work: Path, cases: list[Case]) -> None:
+    """Independent read of a torn native record prefix with stale finish metadata."""
+    seed = work / "recovery-seed.asc"
+    seed.write_text(common.seed_asc(cases))
+    complete = work / "recovery-complete.mf4"
+    run_cli(cli, "convert", str(seed), str(complete))
+    original = complete.read_bytes()
+    # Model interruption after some header backpatches but before clearing
+    # unfinalized flags, with a torn final record. The original source is
+    # deliberately invalid; the native reader must not silently open it.
+    damaged = bytearray(original[:-7])
+    damaged[60:62] = (3).to_bytes(2, "little")
+    source = work / "interrupted.mf4"
+    source.write_bytes(damaged)
+    target = work / "salvaged.mf4"
+    result = subprocess.run(
+        [cli, "recording-inspect-mdf4", str(source)],
+        capture_output=True, text=True, timeout=120,
+    )
+    expect(result.returncode != 0 and "end=Truncated" in result.stdout,
+           f"recovery inspect: {result.stdout} {result.stderr}")
+    run_cli(cli, "recording-recover-mdf4", str(source), str(target))
+    expect(source.read_bytes() == damaged, "recovery: original changed")
+    frames = read_mdf(target)
+    expected = cases[:-1]
+    expect(len(frames) == len(expected),
+           f"recovery: {len(frames)} frames, expected {len(expected)}")
+    for i, (case, frame) in enumerate(zip(expected, frames)):
+        compare_frame(i, case, frame, "recovery")
+    result = subprocess.run(
+        [cli, "recording-recover-mdf4", str(source), str(target)],
+        capture_output=True, text=True, timeout=120,
+    )
+    expect(result.returncode != 0, "recovery: existing destination replaced")
+    print(f"Recovery  native torn MF4 -> asammdf: {len(frames)} frames verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cli", required=True, help="path to the canexus-cli binary")
@@ -293,6 +330,7 @@ def main() -> int:
         work = Path(tmp)
         direction_a(args.cli, work, cases)
         direction_b(args.cli, work, cases)
+        recovery_interop(args.cli, work, cases)
     print("PASS")
     return 0
 

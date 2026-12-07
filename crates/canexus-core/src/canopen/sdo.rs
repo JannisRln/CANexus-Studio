@@ -728,3 +728,6 @@ pub mod virtual_node;
 
 /// Phase-aware SDO block wire codec and transfer engines.
 pub mod block;
+
+/// Shared scheduler lifecycle for one exclusive SDO transaction.
+pub mod scheduler;

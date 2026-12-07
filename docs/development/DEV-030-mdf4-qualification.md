@@ -48,3 +48,7 @@ python scripts/mdf4_long_qualification.py \
 ```
 
 REQ-LOG-001/004/005/006 and REQ-TRACE-046/047/048 partial evidence only.
+
+## Recorded 8 GiB acceptance evidence
+
+Exact head `7548c3d`, [8 GiB Linux runner](https://github.com/JannisRln/CANexus-Studio/actions/runs/47864187295): 8,592,483,472 bytes, 124,059,648 records, 257 segments, all records verified independently by asammdf 8.8.35; 1,894 growth samples before Stop, capture peak 2,507,840 / 2,950,400 bytes, writer peak 65,664 / 65,664 bytes, Rust process peak RSS 4,912 KiB. Write 21,362 ms, index build+save 5,647 ms, cache reopen 47 ms, indexed full read 13,677 ms, independent read 79,764 ms. Cache 512,379 bytes (30,473 points); 1,024 ordinal and 1,024 time seeks, p99 424,871 ns and 420,285 ns respectively. [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47864169189) and all small-profile/format jobs passed at that head. This is paced synthetic Linux runner evidence; physical hardware, Windows large-volume, storage failure and full desktop acceptance remain separate.

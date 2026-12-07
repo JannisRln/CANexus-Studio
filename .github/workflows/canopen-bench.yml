@@ -1,0 +1,40 @@
+name: CANopen bench probe
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/canexus-hardware/examples/canopen_probe.rs'
+      - '.github/workflows/canopen-bench.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/canexus-hardware/examples/canopen_probe.rs'
+      - 'crates/canexus-hardware/src/**'
+      - 'crates/canexus-core/src/canopen/**'
+      - '.github/workflows/canopen-bench.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-bench-probe:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Test bench probe without hardware
+        run: cargo test --locked -p canexus-hardware --example canopen_probe
+      - name: Build standalone Windows executable
+        run: cargo build --locked --release -p canexus-hardware --example canopen_probe
+      - name: Check executable help without a vendor driver
+        run: target/release/examples/canopen_probe.exe --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CANexus-CANopen-bench-windows-x64
+          path: |
+            target/release/examples/canopen_probe.exe
+            docs/development/CANopen-first-hardware-test.md
+          if-no-files-found: error

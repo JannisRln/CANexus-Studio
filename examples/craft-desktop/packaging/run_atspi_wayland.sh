@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || ! -x "$1" ]]; then
-  echo "Usage: $0 /path/to/canexus-studio" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: $0 /path/to/canexus-studio [--floating-docking]" >&2
+  exit 2
+fi
+if [[ ! -x "$1" ]]; then
+  echo "Usage: $0 /path/to/canexus-studio [--floating-docking]" >&2
+  exit 2
+fi
+if [[ $# -eq 2 && "$2" != "--floating-docking" ]]; then
+  echo "Usage: $0 /path/to/canexus-studio [--floating-docking]" >&2
   exit 2
 fi
 
 app=$(realpath "$1")
+floating_docking=false
+if [[ $# -eq 2 ]]; then floating_docking=true; fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 checker="$script_dir/check_atspi.py"
 PATH="/usr/bin:$PATH"
@@ -33,6 +43,13 @@ export XDG_STATE_HOME="$test_data_dir/state"
 export XDG_CONFIG_HOME="$test_data_dir/config"
 export XDG_CACHE_HOME="$test_data_dir/cache"
 export WAYLAND_DISPLAY=canexus-wayland
+
+if [[ "$floating_docking" == true ]]; then
+  mkdir -p "$XDG_STATE_HOME/canexus-studio"
+  cat > "$XDG_STATE_HOME/canexus-studio/workspace-layout.json" <<'JSON'
+{"version":2,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"floating":[{"id":72831,"root":{"kind":"tabs","panels":["inspector"],"active":"inspector"},"rect":[80.0,80.0,480.0,360.0]}]}
+JSON
+fi
 
 cleanup_runtime() {
   rm -rf -- "$runtime_dir" "$test_data_dir"
@@ -104,9 +121,10 @@ dbus-run-session -- bash -euo pipefail -c '
 
   "$app" >"$app_log" 2>&1 &
   app_pid=$!
-  timeout --signal=TERM --kill-after=5 60 python3 "$checker" \
-    --app-pid "$app_pid" --app-path "$app"
+  checker_args=(--app-pid "$app_pid" --app-path "$app")
+  if [[ "$5" == true ]]; then checker_args+=(--floating-docking); fi
+  timeout --signal=TERM --kill-after=5 60 python3 "$checker" "${checker_args[@]}"
   stop_process "$app_pid"
   app_pid=
   echo "Wayland AT-SPI workflow passed"
-' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
+' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$floating_docking"
