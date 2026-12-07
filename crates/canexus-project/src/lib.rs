@@ -34,7 +34,9 @@ pub use definition::{
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use input::ProjectInput;
 pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
-pub use revision::{FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput};
+pub use revision::{
+    FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput,
+};
 
 /// Largest accepted project file in bytes (1 MiB).
 pub const MAX_PROJECT_FILE_BYTES: u64 = 1_048_576;

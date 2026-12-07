@@ -17,8 +17,8 @@ use std::{
 };
 
 use canexus_project::{
-    load, Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
-    ResourceWatch, RevisionedInput, Severity,
+    load, Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind,
+    ResourceStatus, ResourceWatch, RevisionedInput, Severity,
 };
 use eframe::egui;
 
@@ -380,7 +380,11 @@ fn present_dbcs(project: &LoadedProject) -> Vec<RevisionedInput> {
         .iter()
         .filter(|r| r.kind == ResourceKind::Dbc && r.status == ResourceStatus::Present)
         .filter_map(|r| {
-            project.instance.input(&r.expression).ok()?.at_revision(r.revision)
+            project
+                .instance
+                .input(&r.expression)
+                .ok()?
+                .at_revision(r.revision)
         })
         .collect()
 }
@@ -766,11 +770,7 @@ mod tests {
         );
         let project = load(&file).unwrap();
         let inputs = present_dbcs(&project);
-        fs::write(
-            dir.path().join("changed.dbc"),
-            format!("{DEMO_DBC}\n"),
-        )
-        .unwrap();
+        fs::write(dir.path().join("changed.dbc"), format!("{DEMO_DBC}\n")).unwrap();
         let mut signals = SignalWorkspace::new();
         signals.apply_project_dbcs(inputs);
         let deadline = Instant::now() + Duration::from_secs(10);

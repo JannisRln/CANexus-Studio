@@ -415,7 +415,11 @@ impl DbcLoadJob {
     }
 
     /// Opens a scoped project input on the worker, rechecking links at use time.
-    pub fn start_project_file(id: DbcSourceId, input: RevisionedInput, scope: ChannelScope) -> Self {
+    pub fn start_project_file(
+        id: DbcSourceId,
+        input: RevisionedInput,
+        scope: ChannelScope,
+    ) -> Self {
         let label = input.path().display().to_string();
         Self::spawn(label, scope, move || {
             let path = input.path();

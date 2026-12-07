@@ -83,7 +83,10 @@ fn bound_input_rejects_changes_before_open_and_after_read() {
     assert_eq!(bytes, b"dbc");
     assert!(input.verify(&file).is_ok());
     fs::write(dir.path().join("network.dbc"), b"replacement bytes").unwrap();
-    assert_eq!(input.verify(&file).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        input.verify(&file).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
     assert_eq!(input.open().unwrap_err().kind(), ErrorKind::InvalidData);
 }
 
