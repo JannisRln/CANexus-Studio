@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(fixtures[1].frame.data(), &[0xa5; 64]);
         assert!(fixtures[2].frame.flags().remote);
         assert_eq!(fixtures[2].frame.dlc(), 8);
-        assert_eq!(fixtures[2].frame.data(), &[]);
+        assert!(fixtures[2].frame.data().is_empty());
         assert_eq!(fixtures[3].frame.flags(), CanFrameFlags::CLASSIC);
         assert_eq!(fixtures[3].frame.data_len(), 0);
         assert_ne!(fixtures[0].channel, fixtures[1].channel);
