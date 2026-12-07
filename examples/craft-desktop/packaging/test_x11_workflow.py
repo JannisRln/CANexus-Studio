@@ -500,7 +500,7 @@ def trace_headers(nodes, panel):
         if role != "button":
             continue
         label = name.split(" ", 1)[0] if name.startswith("Sequence ") else name
-        if label not in {"Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"}:
+        if label not in {"Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"}:
             continue
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
@@ -578,7 +578,7 @@ def trace_sort_from_nodes(nodes, panel):
         if column == "First retained":
             column = "Sequence"
         if column not in {
-            "Sequence", "Time (ms)", "Channel", "CAN ID",
+            "Sequence", "Time (s)", "Channel", "CAN ID",
             "Format", "Data", "Count", "Cycle (ms)",
         }:
             continue
@@ -1068,7 +1068,7 @@ def verify_trace_columns(app):
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
 
-    default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
+    default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     wait_for_trace_orders(default, default, "initial Trace headers should match defaults")
 
     def set_width(panel, index, value):
@@ -1090,10 +1090,10 @@ def verify_trace_columns(app):
 
     primary = trace_headers([(n.get_role_name(), n.get_name() or "", n)
                              for n in walk(Atspi.get_desktop(0))], "primary")
-    time_header = next(row for row in primary if row[4] == "Time (ms)")
+    time_header = next(row for row in primary if row[4] == "Time (s)")
     channel_header = next(row for row in primary if row[4] == "Channel")
     trace_drag(time_header, channel_header)
-    expected_primary = ["Sequence", "Channel", "Time (ms)", "CAN ID", "Format", "Data"]
+    expected_primary = ["Sequence", "Channel", "Time (s)", "CAN ID", "Format", "Data"]
     expected_comparison = default
     wait_for_trace_orders(expected_primary, expected_comparison,
                           "Trace orders after primary column reorder")
@@ -1101,8 +1101,8 @@ def verify_trace_columns(app):
     comparison = trace_headers([(n.get_role_name(), n.get_name() or "", n)
                                 for n in walk(Atspi.get_desktop(0))], "comparison")
     trace_drag(next(row for row in comparison if row[4] == "CAN ID"),
-               next(row for row in comparison if row[4] == "Time (ms)"))
-    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+               next(row for row in comparison if row[4] == "Time (s)"))
+    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (s)", "Format", "Data"]
     wait_for_trace_orders(expected_primary, expected_comparison,
                           "Trace orders after comparison column reorder")
 
@@ -1140,8 +1140,8 @@ def verify_trace_columns(app):
 def verify_trace_columns_restart():
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
-    default = ["Sequence", "Time (ms)", "Channel", "CAN ID", "Format", "Data"]
-    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (ms)", "Format", "Data"]
+    default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
+    expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (s)", "Format", "Data"]
     wait_for_trace_orders(default, expected_comparison,
                           "saved Trace orders after process restart")
     assert trace_spins("primary")[0][1] == 112
