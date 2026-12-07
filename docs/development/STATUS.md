@@ -450,3 +450,7 @@ DEV-025 remains Planned in `BACKLOG.md` at the production level; its open previe
 - Scope: optional Git `.githooks/pre-commit` runs `cargo fmt --all` and checks formatting, refuses unstaged or partially staged Rust edits, does not silently stage; documented one-time hook activation and Linux integration tests.
 - Verification: PR-head CI [run 42516618789](https://github.com/JannisRln/CANexus-Studio/actions/runs/42516618789) **passed** all four Windows/Linux jobs: project-state checks, formatting, Clippy, workspace build and tests; five hook integration tests passed on Linux. The initial PR run failed due to an existing Core test Clippy warning, fixed by a one-line assertion before merge.
 - Post-merge main CI: not yet verified in this record. Manual Git-for-Windows hook execution not performed; the hook test is Linux-only. Rust binaries and automated tests were exercised in CI, not locally.
+
+## DEV-017 application service branch — 2026-12-07
+
+In progress on `feat/DEV-017-app-service-contract` ([#227](https://github.com/JannisRln/CANexus-Studio/pull/227)); not integrated into main. See [contract and traceability](DEV-017-app-service-contract.md). Initial capture dispatcher, exact provider/project/session authorization, CLI discovery/fixture and desktop virtual capture adoption, virtual fixture and stale-handle tests are implemented on the branch. Broader command permission decision, other production entry points and acceptance remain open. Local Rust tooling unavailable; CI is the verification gate, not yet claimed successful.
