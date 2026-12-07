@@ -47,6 +47,9 @@ pub const XL_CHANNEL_FLAG_CANFD_ISO_SUPPORT: u32 = 0x8000_0000;
 
 pub const XL_CAN_EXT_MSG_ID: u32 = 0x8000_0000;
 pub const XL_CHIPSTAT_BUSOFF: u32 = 1;
+pub const XL_CHIPSTAT_ERROR_PASSIVE: u32 = 2;
+pub const XL_CHIPSTAT_ERROR_WARNING: u32 = 4;
+pub const XL_CHIPSTAT_ERROR_ACTIVE: u32 = 8;
 
 // V3 (classic) events.
 pub const XL_RECEIVE_MSG: u8 = 1;

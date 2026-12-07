@@ -1,3 +1,5 @@
+mod bus_stats;
+mod bus_stats_panel;
 mod capture;
 mod channel_map_ui;
 mod dbc_library;
@@ -68,6 +70,7 @@ enum Panel {
     Plot,
     Send,
     Trigger,
+    BusStatistics,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -80,6 +83,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Plot => "Plot",
         Panel::Send => "Send",
         Panel::Trigger => "Trigger",
+        Panel::BusStatistics => "Bus Statistics",
     }
 }
 
@@ -366,6 +370,8 @@ struct Panels<'a> {
     trigger_link: Option<TriggerLink>,
     trigger_last: Option<TriggerLink>,
     trigger_jump: &'a mut Option<u64>,
+    bus_stats: &'a bus_stats::BusStatsSnapshot,
+    bus_stats_capture_active: bool,
 }
 
 struct PresetUi<'a> {
@@ -445,6 +451,12 @@ impl DockContent<Panel> for Panels<'_> {
                     *self.trigger_jump = Some(sequence);
                 }
             }
+            Panel::BusStatistics => bus_stats_panel::show(
+                ui,
+                self.bus_stats,
+                self.snapshot,
+                self.bus_stats_capture_active,
+            ),
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -479,6 +491,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Plot => "Plot",
             Panel::Send => "Send",
             Panel::Trigger => "Trigger",
+            Panel::BusStatistics => "Bus Statistics",
         }
         .into()
     }
@@ -1345,6 +1358,9 @@ struct App {
     /// Link of the most recent capture; readable after it ended so the final
     /// trigger status still reaches the panel.
     trigger_last: Option<TriggerLink>,
+    /// Latest Bus Statistics of the running or last capture (REQ-CAN-013);
+    /// cleared when a new capture starts.
+    bus_stats: bus_stats::BusStatsSnapshot,
     recording: recording_ui::RecordingUi,
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
@@ -1390,6 +1406,7 @@ enum CommandId {
     RestoreLayout,
     ResetPanels,
     DockFloatingPanels,
+    ShowBusStatistics,
 }
 
 #[derive(Clone, Copy)]
@@ -1429,6 +1446,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::DockFloatingPanels,
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
+    },
+    Command {
+        id: CommandId::ShowBusStatistics,
+        label: "Show Bus Statistics",
+        keywords: "bus statistics load fps rate error counters TEC REC",
     },
 ];
 
@@ -1567,6 +1589,7 @@ impl App {
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
+            bus_stats: bus_stats::BusStatsSnapshot::default(),
             recording: recording_ui::RecordingUi::new(),
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
@@ -1642,6 +1665,11 @@ impl App {
             (Panel::Plot, "Hide Plot", "Show Plot"),
             (Panel::Send, "Hide Send", "Show Send"),
             (Panel::Trigger, "Hide Trigger", "Show Trigger"),
+            (
+                Panel::BusStatistics,
+                "Hide Bus Statistics",
+                "Show Bus Statistics",
+            ),
         ] {
             let open = self.layout.contains(&panel);
             if ui.button(if open { hide } else { show }).clicked() {
@@ -1686,6 +1714,7 @@ impl App {
         self.spill_pager.invalidate();
         self.reset_session_view();
         self.signals.reset_session();
+        self.bus_stats = bus_stats::BusStatsSnapshot::default();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
@@ -1791,6 +1820,22 @@ impl App {
             CommandId::ResetPanels => {
                 self.layout = default_layout();
                 self.layout_message = None;
+            }
+            CommandId::ShowBusStatistics => {
+                self.layout_message = Some(if self.layout.contains(&Panel::BusStatistics) {
+                    "Bus Statistics is already open.".into()
+                } else {
+                    match self.layout.apply_with_permissions(
+                        Action::Open {
+                            panel: Panel::BusStatistics,
+                            anchor: self.layout.panels().first().map(|panel| **panel),
+                        },
+                        panel_permissions,
+                    ) {
+                        Ok(_) => "Bus Statistics opened.".into(),
+                        Err(error) => format!("Unable to open Bus Statistics: {error:?}"),
+                    }
+                });
             }
             CommandId::DockFloatingPanels => {
                 self.layout_message = Some(match dock_all_floating(&mut self.layout) {
@@ -1950,7 +1995,8 @@ impl App {
             | Panel::Signals
             | Panel::Plot
             | Panel::Send
-            | Panel::Trigger => return,
+            | Panel::Trigger
+            | Panel::BusStatistics => return,
         };
         trace.jump_to_live();
         trace.reset_unseen();
@@ -1998,6 +2044,10 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
+        if let Some(capture) = &self.capture {
+            // Includes the final snapshot published when the capture ends.
+            self.bus_stats = capture.bus_statistics();
+        }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             self.capture = None;
         }
@@ -2274,6 +2324,8 @@ impl eframe::App for App {
                     trigger_link,
                     trigger_last: self.trigger_last.clone(),
                     trigger_jump: &mut trigger_jump,
+                    bus_stats: &self.bus_stats,
+                    bus_stats_capture_active: capture_running,
                 },
             )
             .actions;
@@ -2434,6 +2486,7 @@ fn default_layout() -> Layout<Panel> {
                     Panel::Diagnostics,
                     Panel::Send,
                     Panel::Trigger,
+                    Panel::BusStatistics,
                 ],
                 active: 0,
             }),

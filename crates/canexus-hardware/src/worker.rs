@@ -285,6 +285,9 @@ pub struct Health {
     /// Reports dropped because they were not read in time.
     pub tx_reports_dropped: u64,
     pub last_tx_status: Option<u32>,
+    /// Controller state, TEC/REC and error-frame count (`Unknown` when the
+    /// adapter does not report chip state).
+    pub bus: crate::BusHealth,
 }
 
 impl Default for Health {
@@ -307,6 +310,7 @@ impl Default for Health {
             tx_queue_full: 0,
             tx_reports_dropped: 0,
             last_tx_status: None,
+            bus: crate::BusHealth::default(),
         }
     }
 }
@@ -579,6 +583,7 @@ fn run(
                 }
             }
         }
+        health.bus = channel.bus_health();
         publish(shared, health);
         if idle && lock(&tx.queue).is_empty() {
             thread::park_timeout(IDLE_WAIT);

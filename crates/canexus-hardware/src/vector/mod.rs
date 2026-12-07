@@ -17,13 +17,18 @@ pub mod xl;
 use std::{
     ffi::c_void,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 use libloading::Library;
 
 use crate::{
-    status, Backend, Device, Error, Handle, OpenMode, Record, Timing, Vendor, CAP_NO_INIT, CAP_TX,
+    status, Backend, BusHealth, BusState, Device, Error, Handle, OpenMode, Record, Timing, Vendor,
+    CAP_NO_INIT, CAP_TX,
 };
 use xl::*;
 
@@ -36,6 +41,28 @@ const RX_QUEUE_CLASSIC: u32 = 16384;
 const RX_QUEUE_FD: u32 = 262_144;
 const FD_CLOCK_HZ: u32 = 80_000_000;
 const MAX_DEVICES: usize = 64;
+
+/// Interval of the periodic `xlCanRequestChipState` call that keeps TEC/REC
+/// current while the chip raises no state-change event. Tests shorten it.
+static CHIP_REQUEST_INTERVAL_MS: AtomicU64 = AtomicU64::new(500);
+
+/// Maps the `busStatus` bit set of a chip-state report to a [`BusState`]
+/// (`XL_CHIPSTAT_*`, python-can `xldefine.py`). The most severe bit wins;
+/// no known bit means `Unknown`.
+fn bus_state(bits: u8) -> BusState {
+    let bits = u32::from(bits);
+    if bits & XL_CHIPSTAT_BUSOFF != 0 {
+        BusState::BusOff
+    } else if bits & XL_CHIPSTAT_ERROR_PASSIVE != 0 {
+        BusState::ErrorPassive
+    } else if bits & XL_CHIPSTAT_ERROR_WARNING != 0 {
+        BusState::ErrorWarning
+    } else if bits & XL_CHIPSTAT_ERROR_ACTIVE != 0 {
+        BusState::ErrorActive
+    } else {
+        BusState::Unknown
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -362,6 +389,8 @@ impl Backend for VectorBackend {
             v4: fd,
             caps,
             bus_off: false,
+            health: BusHealth::default(),
+            last_chip_request: Instant::now(),
             overflow_pending: false,
             overflow_status: 0,
             closed: false,
@@ -378,6 +407,8 @@ struct VectorHandle {
     v4: bool,
     caps: u32,
     bus_off: bool,
+    health: BusHealth,
+    last_chip_request: Instant,
     /// An overflow arrives on a valid event: the event is returned first and
     /// the overflow is reported by the next `read`.
     overflow_pending: bool,
@@ -400,6 +431,33 @@ fn fill(out: &mut Record, id: u32, flags: u8, dlc: u8, data: &[u8], ticks: u64) 
 }
 
 impl VectorHandle {
+    fn record_chip_state(&mut self, bus: u8, tec: u8, rec: u8, ticks: u64) {
+        let state = bus_state(bus);
+        self.bus_off = state == BusState::BusOff;
+        self.health.state = state;
+        self.health.tx_errors = tec;
+        self.health.rx_errors = rec;
+        self.health.chip_state_reports = self.health.chip_state_reports.saturating_add(1);
+        self.health.last_chip_state_ticks = Some(ticks);
+    }
+
+    fn count_error_frame(&mut self) {
+        self.health.error_frames = self.health.error_frames.saturating_add(1);
+    }
+
+    /// Asks the driver for a chip-state event at most every
+    /// [`CHIP_REQUEST_INTERVAL_MS`]; the answer arrives through the normal
+    /// receive queue. Best effort, one non-blocking call, no allocation.
+    fn request_chip_state_if_due(&mut self) {
+        let interval = Duration::from_millis(CHIP_REQUEST_INTERVAL_MS.load(Ordering::Relaxed));
+        if self.last_chip_request.elapsed() < interval {
+            return;
+        }
+        self.last_chip_request = Instant::now();
+        // SAFETY: plain call with integer arguments.
+        let _ = unsafe { (self.inner.xl.can_request_chip_state)(self.port, self.mask) };
+    }
+
     fn read_v4(&mut self, out: &mut Record) -> (i32, u32) {
         let mut event = XLcanRxEvent::zeroed();
         // SAFETY: `event` is a live, writable XLcanRxEvent.
@@ -418,11 +476,19 @@ impl VectorHandle {
         match event.tag {
             XL_CAN_EV_TAG_CHIP_STATE => {
                 // SAFETY: tag selects the chip-state member; all-integer union.
-                let bus = u32::from(unsafe { event.tagData.canChipState.busStatus });
-                self.bus_off = bus & XL_CHIPSTAT_BUSOFF != 0;
-                return (3, bus);
+                let chip = unsafe { event.tagData.canChipState };
+                self.record_chip_state(
+                    chip.busStatus,
+                    chip.txErrorCounter,
+                    chip.rxErrorCounter,
+                    event.timeStampSync,
+                );
+                return (3, u32::from(chip.busStatus));
             }
-            XL_CAN_EV_TAG_RX_ERROR | XL_CAN_EV_TAG_TX_ERROR => return (3, u32::from(event.tag)),
+            XL_CAN_EV_TAG_RX_ERROR | XL_CAN_EV_TAG_TX_ERROR => {
+                self.count_error_frame();
+                return (3, u32::from(event.tag));
+            }
             XL_CAN_EV_TAG_RX_OK | XL_CAN_EV_TAG_TX_OK => {}
             other => return (4, u32::from(other)),
         }
@@ -430,6 +496,7 @@ impl VectorHandle {
         // SAFETY: canRxOkMsg and canTxOkMsg share one type and offset.
         let msg = unsafe { event.tagData.canRxOkMsg };
         if msg.msgFlags & XL_CAN_RXMSG_FLAG_EF != 0 {
+            self.count_error_frame();
             return (3, msg.msgFlags);
         }
         // A TX_OK carrying TE is a failed transmission, not a bus frame.
@@ -480,9 +547,14 @@ impl VectorHandle {
         }
         if event.tag == XL_CHIP_STATE {
             // SAFETY: tag selects the chip-state member; all-integer union.
-            let bus = u32::from(unsafe { event.tagData.chipState.busStatus });
-            self.bus_off = bus & XL_CHIPSTAT_BUSOFF != 0;
-            return (3, bus);
+            let chip = unsafe { event.tagData.chipState };
+            self.record_chip_state(
+                chip.busStatus,
+                chip.txErrorCounter,
+                chip.rxErrorCounter,
+                event.timeStamp,
+            );
+            return (3, u32::from(chip.busStatus));
         }
         if event.tag != XL_RECEIVE_MSG {
             return (4, u32::from(event.tag));
@@ -490,6 +562,7 @@ impl VectorHandle {
         // SAFETY: tag selects the message member; all-integer union.
         let msg = unsafe { event.tagData.msg };
         if msg.flags & XL_CAN_MSG_FLAG_ERROR_FRAME != 0 {
+            self.count_error_frame();
             return (3, u32::from(msg.flags));
         }
         if msg.flags & XL_CAN_MSG_FLAG_TX_REQUEST != 0 {
@@ -522,11 +595,16 @@ impl Handle for VectorHandle {
             self.overflow_pending = false;
             return (2, self.overflow_status);
         }
+        self.request_chip_state_if_due();
         if self.v4 {
             self.read_v4(out)
         } else {
             self.read_v3(out)
         }
+    }
+
+    fn bus_health(&self) -> BusHealth {
+        self.health
     }
 
     /// Non-blocking: hands one frame to the driver transmit queue.
