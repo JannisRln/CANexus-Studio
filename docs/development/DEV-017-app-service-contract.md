@@ -102,9 +102,15 @@ must be verified separately.
 
 ## Known gaps (independent review)
 
-- Opening the physical device happens in the desktop worker after the service
-  start, not inside the hook; the service cannot yet fence the device open
-  itself. Hardware discovery and TX arming are not service commands.
+- The device open still runs in the desktop worker after the service start,
+  not inside the service, but it is now bound to the authorization: the start
+  hook (`VectorStarter`) binds the hardware request 1:1 to the authorized
+  endpoints (`HardwareRequest::bind`, fail closed before any session exists)
+  and `start_hardware` accepts only the resulting `AuthorizedHardware`, so a
+  different channel or a transmit-capable open under a listen-only grant is
+  refused before any driver load or worker spawn. The service itself still
+  does not own the driver handle. Hardware discovery and TX arming are not
+  service commands.
 - Audit is volatile and in-process; the rejected ring can still lose old
   rejected entries under a flood (counted, not hidden).
 - Expired clients are purged lazily on `connect`; dispatch already denies them.
