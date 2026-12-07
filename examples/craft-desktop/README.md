@@ -8,6 +8,8 @@ Each mode remembers its filters and sort order while the preview is open. View f
 
 **Save layout** remembers the split, tabs, active panes, and hidden panes. The app loads the saved layout on startup. **Restore layout** reloads it and **Reset panels** resets the current view. On Linux the file is under `$XDG_STATE_HOME/canexus-studio` or `$HOME/.local/state/canexus-studio`. On Windows it is under `%LOCALAPPDATA%\CANexus Studio`.
 
+Right-click a panel tab and choose **Float Panel**, or hold Ctrl while dragging a tab outside the workspace. On X11 and Windows, floating panels open in native windows; on Wayland they stay in the app window because the compositor does not report window positions. Drag a tab back into the workspace or use its **Move Panel To** menu to dock it. The current saved-layout format stores docked splits and tabs only: while any panel floats, **Save layout** is disabled. Choose **Dock floating panels** to return all floating panels to the workspace, then save. **Restore layout** and **Reset panels** also close current floating windows.
+
 For a visual review, open **Virtual desktop app** under the pull request's checks, then download **CANexus-Studio-desktop-screenshot** under the run's artifacts. It contains PNGs of both modes captured from the native Ubuntu app with virtual CAN data.
 
 ## Install
