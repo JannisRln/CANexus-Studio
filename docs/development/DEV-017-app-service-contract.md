@@ -1,7 +1,7 @@
 # DEV-017 — Application service and authorization foundation
 
 Status: In Progress, branch `feat/DEV-017-app-service-contract`.
-Base: `00f8b022`. DEV-007 and DEV-028 are done. The broader command
+Base: `d507a29` (main merged into the branch). DEV-007 and DEV-028 are done. The broader command
 permission decision is still open; this increment uses a conservative internal
 contract without promoting Proposed product requirements.
 
@@ -57,10 +57,27 @@ contract without promoting Proposed product requirements.
 
 `cargo test --locked -p canexus-core --test app_service` covers the new
 fixtures; existing CLI and network tests are regression coverage. Initial Linux CI identified formatting differences; the follow-up applies
-those exact corrections. Local Git
-checkout and Rust toolchain are unavailable in this chat; no local fmt,
-Clippy, build or test run is claimed. Exact-head workspace CI on Windows/Linux
-is required before integration; main must be verified separately.
+those exact corrections. After merging main (`d507a29`, including the desktop
+Vector hardware source) the integrating session ran locally on Linux:
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked
+-- -D warnings` and `cargo test --workspace --locked` (1205 passed, 0 failed).
+Exact-head workspace CI on Windows/Linux is required before integration; main
+must be verified separately.
+
+## Known gaps (independent review)
+
+- Physical capture and transmit in the desktop (Vector XL, #224/#228) start
+  through `CaptureSession` directly and are not yet routed through this
+  service: they carry no client origin, grant or audit entry. "Unified
+  authorization" therefore does not yet cover physical paths; TX arming stays
+  governed by DEV-DEC-016 in the scheduler.
+- The 1024-entry audit ring is shared by all callers, including denied or
+  unknown clients, so a flooding client can evict earlier entries (the
+  overwrite counter is exposed). Owner mutations (`grant`, `revoke`,
+  `disconnect`, `stop_capture`, `close_project`) are not audited yet.
+- A grant for a disabled provider is accepted and fails only at start
+  (`Unavailable`). Expired clients are purged lazily on `connect`; dispatch
+  already denies them.
 
 ## Remaining DEV-017 acceptance
 
