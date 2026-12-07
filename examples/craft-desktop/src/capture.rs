@@ -284,8 +284,18 @@ pub(crate) struct StoppedHistory {
 }
 
 impl StoppedHistory {
-    fn history(&self) -> &TraceHistory<CanFrame> {
+    pub(crate) fn history(&self) -> &TraceHistory<CanFrame> {
         self.history.as_ref().expect("live archive")
+    }
+}
+
+#[cfg(test)]
+impl StoppedHistory {
+    /// Wraps a history built by a test fixture.
+    pub(crate) fn for_test(history: TraceHistory<CanFrame>) -> Self {
+        Self {
+            history: Some(history),
+        }
     }
 }
 
