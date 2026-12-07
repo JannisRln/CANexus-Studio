@@ -1,0 +1,60 @@
+name: MDF4 recording qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/canexus-core/src/recording/**'
+      - 'crates/canexus-core/src/interchange/mdf4/**'
+      - 'crates/canexus-core/src/interchange/mdf4.rs'
+      - 'crates/canexus-core/examples/mdf4_long_recording.rs'
+      - 'scripts/mdf4_long_qualification.py'
+      - 'scripts/mdf4-interop-requirements.txt'
+      - '.github/workflows/mdf4-qualification.yml'
+  workflow_dispatch:
+    inputs:
+      target_bytes:
+        description: 'Target bytes (8589934592 = 8 GiB)'
+        default: '8589934592'
+        required: true
+      segment_bytes:
+        description: 'Segment bytes (33554432 = 32 MiB)'
+        default: '33554432'
+        required: true
+      seeks:
+        description: 'Random seeks per mode'
+        default: '1024'
+        required: true
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Install pinned independent reader
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mdf4-qualification-venv"
+          "$RUNNER_TEMP/mdf4-qualification-venv/bin/pip" install --require-hashes --no-deps -r scripts/mdf4-interop-requirements.txt
+      - name: Build release qualification tool
+        run: cargo build --release --locked -p canexus-core --example mdf4_long_recording
+      - name: Qualify native recording, indexed replay and independent read
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target_bytes || '8388608' }}
+          SEGMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.segment_bytes || '1048576' }}
+          SEEKS: ${{ github.event_name == 'workflow_dispatch' && inputs.seeks || '128' }}
+        run: |
+          "$RUNNER_TEMP/mdf4-qualification-venv/bin/python" scripts/mdf4_long_qualification.py \
+            --binary target/release/examples/mdf4_long_recording \
+            --bytes "$TARGET" --segment-bytes "$SEGMENT" --seeks "$SEEKS" \
+            --temp-root "$RUNNER_TEMP" --summary mdf4-qualification.json
+      - name: Upload qualification summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdf4-qualification
+          path: mdf4-qualification.json
+          if-no-files-found: ignore
