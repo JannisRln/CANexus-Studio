@@ -27,7 +27,10 @@ use std::{
 use crate::{
     can::CanFrame,
     event::{
-        ethernet::{EthernetFrame, EthernetFrameError, FcsPresence},
+        ethernet::{
+            synthetic::{SyntheticError, VirtualEthernetAdapter},
+            EthernetFrame, EthernetFrameError, FcsPresence,
+        },
         Observed, RawEventId,
     },
     ingest::{
@@ -119,6 +122,8 @@ pub enum SessionError {
     Ingest(IngestError),
     /// The virtual adapter rejected the requested operation.
     VirtualCan(VirtualCanError),
+    /// The virtual Ethernet fixture rejected the requested operation.
+    VirtualEthernet(SyntheticError),
     /// Supplied Ethernet bytes do not form a supported MAC frame without FCS.
     EthernetFrame(EthernetFrameError),
     /// A valid Ethernet observation could not acquire backing storage.
@@ -547,8 +552,75 @@ impl EthernetCaptureInput {
         #[cfg(feature = "publication-benchmark")]
         let received_at = Instant::now();
         let shared = self.resolve(generation)?;
-        {
+        shared.admit_ethernet_event(
+            event,
+            after_alloc,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        )
+    }
+
+    /// Advances a virtual Ethernet source and admits at most one observation.
+    ///
+    /// The generation, lifecycle and source are checked before the fixture
+    /// advances. A backing or batch admission failure consumes the fixture
+    /// and is reported in session health, just as on the virtual CAN path.
+    pub fn poll_virtual(
+        &self,
+        generation: Generation,
+        adapter: &mut VirtualEthernetAdapter<'_>,
+        ticks: u64,
+    ) -> Result<bool, SessionError> {
+        self.poll_virtual_with_hook(generation, adapter, ticks, || {})
+    }
+
+    fn poll_virtual_with_hook(
+        &self,
+        generation: Generation,
+        adapter: &mut VirtualEthernetAdapter<'_>,
+        ticks: u64,
+        after_alloc: impl FnOnce(),
+    ) -> Result<bool, SessionError> {
+        #[cfg(feature = "publication-benchmark")]
+        let received_at = Instant::now();
+        let shared = self.resolve(generation)?;
+        let checkpoint = adapter.checkpoint();
+        let event = {
             let state = shared.state.lock().expect("capture state");
+            state.require_running()?;
+            if !state.producers.contains_key(&adapter.source()) {
+                return Err(SessionError::UnknownSource);
+            }
+            let Some(event) = adapter.poll(ticks).map_err(SessionError::VirtualEthernet)? else {
+                return Ok(false);
+            };
+            event
+        };
+        // Fixture advancement is fenced atomically above; parsing and payload
+        // backing are shared with direct admission and run outside the lock.
+        let admission = shared.admit_ethernet_event(
+            event,
+            after_alloc,
+            #[cfg(feature = "publication-benchmark")]
+            received_at,
+        );
+        if matches!(admission, Err(SessionError::Stopped)) {
+            adapter.restore_checkpoint(checkpoint);
+        }
+        admission?;
+        Ok(true)
+    }
+}
+
+impl Shared<BudgetedBytes> {
+    fn admit_ethernet_event(
+        &self,
+        event: Observed<&[u8]>,
+        after_alloc: impl FnOnce(),
+        #[cfg(feature = "publication-benchmark")] received_at: Instant,
+    ) -> Result<(), SessionError> {
+        {
+            let state = self.state.lock().expect("capture state");
             state.require_running()?;
             if !state.producers.contains_key(&event.id.source) {
                 return Err(SessionError::UnknownSource);
@@ -556,18 +628,18 @@ impl EthernetCaptureInput {
         }
         EthernetFrame::parse(event.value, FcsPresence::Absent)
             .map_err(SessionError::EthernetFrame)?;
-        let allocated = BudgetedBytes::try_from_slice(&shared.budget, event.value);
+        let allocated = BudgetedBytes::try_from_slice(&self.budget, event.value);
         after_alloc();
-        let mut state = shared.state.lock().expect("capture state");
+        let mut state = self.state.lock().expect("capture state");
         // On failure below, `allocated` drops and returns its budget.
         state.require_running()?;
-        let producer = state
-            .producers
-            .get_mut(&event.id.source)
-            .ok_or(SessionError::UnknownSource)?;
         let value = match allocated {
             Ok(value) => value,
             Err(error) => {
+                let producer = state
+                    .producers
+                    .get_mut(&event.id.source)
+                    .ok_or(SessionError::UnknownSource)?;
                 producer.payload_rejections = producer.payload_rejections.saturating_add(1);
                 producer.last_payload_rejection = Some(PayloadRejection {
                     id: event.id,
@@ -579,7 +651,7 @@ impl EthernetCaptureInput {
                 return Err(SessionError::Payload(error));
             }
         };
-        shared.admit(
+        self.admit(
             &mut state,
             Observed {
                 id: event.id,
@@ -1127,6 +1199,73 @@ mod tests {
         drop(receiver);
         assert!(budget.live_bytes() <= baseline);
         assert_eq!(budget.live_bytes(), 0);
+    }
+
+    #[test]
+    fn ethernet_fixture_stop_before_admission_restores_cursor_and_refunds() {
+        use crate::event::{ethernet::synthetic::EthernetFixture, ChannelId, EventDirection};
+
+        let source = SourceId::new(8);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 2, 1).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+        let budget = BatchBudget::new(inline * 2 + 4096);
+        let session = EthernetCaptureSession::start(config, budget.clone(), &[source]).unwrap();
+        let input = session.input();
+        let generation = input.generation();
+        let mut bytes = [0x5a_u8; 60];
+        bytes[..6].fill(0xff);
+        bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let fixtures = [EthernetFixture {
+            at_tick: 5,
+            channel: ChannelId::new(1),
+            direction: EventDirection::Rx,
+            bytes: &bytes,
+        }];
+        let mut adapter = VirtualEthernetAdapter::new(
+            source,
+            ClockDomainId::new(9),
+            TimestampResolution::new(1, 1).unwrap(),
+            &fixtures,
+        )
+        .unwrap();
+        adapter.start().unwrap();
+
+        let mut allocated_bytes = 0;
+        let mut stopped_status = None;
+        assert_eq!(
+            input.poll_virtual_with_hook(generation, &mut adapter, 5, || {
+                allocated_bytes = budget.live_bytes();
+                stopped_status = Some(session.stop());
+            }),
+            Err(SessionError::Stopped)
+        );
+
+        assert!(allocated_bytes > 0);
+        assert_eq!(budget.live_bytes(), 0, "rejected payload must be refunded");
+        assert_eq!(
+            adapter.now_ticks(),
+            0,
+            "stopped admission restores the clock"
+        );
+        assert_eq!(
+            adapter.remaining(),
+            1,
+            "stopped admission restores the fixture"
+        );
+        let status = stopped_status.expect("the hook stopped the session");
+        assert_eq!(status.sources[0].ingest.accepted_events, 0);
+        assert_eq!(status.sources[0].payload_rejections, 0);
+        assert_eq!(status.sources[0].budget_rejections, 0);
+
+        let still_due = adapter.poll(5).unwrap().unwrap();
+        assert_eq!(still_due.id.sequence, 0);
+        assert_eq!(still_due.value, &bytes);
     }
 
     #[test]

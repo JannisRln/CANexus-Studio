@@ -99,37 +99,28 @@ pub struct SourceHealth {
     pub ingest: IngestStats,
 }
 
-/// Single-owner synthetic capture driver, with no additional event queue.
+/// Allocation-free scheduler for caller-owned Ethernet capture fixtures.
 ///
-/// All captured bytes are copied once from caller-owned fixtures into checked
-/// budgeted backing, then shared through immutable batches. Sequence numbers
-/// advance on source loss as well as acceptance. Equal timestamps preserve
-/// input order. Consumers may parse a borrowed view with FCS marked absent.
-///
-/// This fixture uses the existing ingestion lifecycle, not the production
-/// session host. A fresh source identity or external generation is required
-/// for each new instance. The caller schedules polls and sparse flushes.
-pub struct SyntheticEthernet<'a> {
+/// A new adapter is ready, not running. Equal timestamps preserve script
+/// order. The returned borrowed observation carries the original source
+/// sequence and clock; a session owns allocation, batching and fan-out.
+pub struct VirtualEthernetAdapter<'a> {
     source: SourceId,
     domain: ClockDomainId,
     resolution: TimestampResolution,
     fixtures: &'a [EthernetFixture<'a>],
     next: usize,
     now: u64,
-    lost: u64,
-    last_loss: Option<SourceLoss>,
-    ingest: BudgetedPayloadIngest,
+    state: IngestState,
 }
 
-impl<'a> SyntheticEthernet<'a> {
-    /// Validates the script and creates a checked producer without copying fixtures.
+impl<'a> VirtualEthernetAdapter<'a> {
+    /// Validates chronological order and frame structure without copying.
     pub fn new(
         source: SourceId,
         domain: ClockDomainId,
         resolution: TimestampResolution,
         fixtures: &'a [EthernetFixture<'a>],
-        config: IngestConfig,
-        budget: BatchBudget,
     ) -> Result<Self, SyntheticError> {
         for (index, fixture) in fixtures.iter().enumerate() {
             if index > 0 && fixtures[index - 1].at_tick > fixture.at_tick {
@@ -145,6 +136,135 @@ impl<'a> SyntheticEthernet<'a> {
             fixtures,
             next: 0,
             now: 0,
+            state: IngestState::Ready,
+        })
+    }
+
+    /// Returns the identity of this source.
+    #[must_use]
+    pub const fn source(&self) -> SourceId {
+        self.source
+    }
+
+    /// Returns the current fixture lifecycle.
+    #[must_use]
+    pub const fn state(&self) -> IngestState {
+        self.state
+    }
+
+    /// Returns the current synthetic clock.
+    #[must_use]
+    pub const fn now_ticks(&self) -> u64 {
+        self.now
+    }
+
+    /// Counts fixtures not yet consumed.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.fixtures.len() - self.next
+    }
+
+    /// Captures the scheduler cursor for session admission rollback.
+    pub(crate) const fn checkpoint(&self) -> (usize, u64) {
+        (self.next, self.now)
+    }
+
+    /// Restores only fixture progress after session shutdown rejects admission.
+    pub(crate) fn restore_checkpoint(&mut self, checkpoint: (usize, u64)) {
+        self.next = checkpoint.0;
+        self.now = checkpoint.1;
+    }
+
+    /// Starts this single-use source.
+    pub fn start(&mut self) -> Result<(), IngestError> {
+        match self.state {
+            IngestState::Ready => {
+                self.state = IngestState::Running;
+                Ok(())
+            }
+            IngestState::Running => Err(IngestError::NotReady),
+            IngestState::Stopped => Err(IngestError::Stopped),
+        }
+    }
+
+    /// Stops permanently without consuming remaining fixtures.
+    pub fn stop(&mut self) -> Result<(), IngestError> {
+        self.require_running()?;
+        self.state = IngestState::Stopped;
+        Ok(())
+    }
+
+    fn require_running(&self) -> Result<(), IngestError> {
+        match self.state {
+            IngestState::Ready => Err(IngestError::NotRunning),
+            IngestState::Stopped => Err(IngestError::Stopped),
+            IngestState::Running => Ok(()),
+        }
+    }
+
+    /// Advances monotonically and returns at most one due borrowed observation.
+    ///
+    /// The caller must report any subsequent admission rejection as loss;
+    /// the fixture sequence is already consumed and is never retried.
+    pub fn poll(&mut self, ticks: u64) -> Result<Option<Observed<&'a [u8]>>, SyntheticError> {
+        self.require_running()?;
+        if ticks < self.now {
+            return Err(SyntheticError::ClockMovedBackwards);
+        }
+        self.now = ticks;
+        let Some(fixture) = self.fixtures.get(self.next).copied() else {
+            return Ok(None);
+        };
+        if fixture.at_tick > ticks {
+            return Ok(None);
+        }
+        let sequence = u64::try_from(self.next).map_err(|_| SyntheticError::SequenceExhausted)?;
+        sequence
+            .checked_add(1)
+            .ok_or(SyntheticError::SequenceExhausted)?;
+        self.next += 1;
+        Ok(Some(Observed {
+            id: RawEventId {
+                source: self.source,
+                sequence,
+            },
+            channel: fixture.channel,
+            timestamp: EventTimestamp::new(
+                fixture.at_tick,
+                self.domain,
+                self.resolution,
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: fixture.direction,
+            value: fixture.bytes,
+        }))
+    }
+}
+
+/// Checked-producer proof harness for the shared virtual Ethernet adapter.
+///
+/// Prefer the generation-scoped Ethernet session for application capture.
+/// This harness preserves direct ingestion tests without a worker.
+pub struct SyntheticEthernet<'a> {
+    adapter: VirtualEthernetAdapter<'a>,
+    lost: u64,
+    last_loss: Option<SourceLoss>,
+    ingest: BudgetedPayloadIngest,
+}
+
+impl<'a> SyntheticEthernet<'a> {
+    /// Validates the script and creates a checked producer without copying fixtures.
+    pub fn new(
+        source: SourceId,
+        domain: ClockDomainId,
+        resolution: TimestampResolution,
+        fixtures: &'a [EthernetFixture<'a>],
+        config: IngestConfig,
+        budget: BatchBudget,
+    ) -> Result<Self, SyntheticError> {
+        Ok(Self {
+            adapter: VirtualEthernetAdapter::new(source, domain, resolution, fixtures)?,
             lost: 0,
             last_loss: None,
             ingest: BudgetedPayloadIngest::with_budget(source, config, budget)?,
@@ -162,7 +282,8 @@ impl<'a> SyntheticEthernet<'a> {
 
     /// Starts this single-use fixture.
     pub fn start(&mut self) -> Result<(), IngestError> {
-        self.ingest.start()
+        self.ingest.start()?;
+        self.adapter.start()
     }
 
     /// Returns current lifecycle state.
@@ -174,20 +295,20 @@ impl<'a> SyntheticEthernet<'a> {
     /// Returns the caller-controlled synthetic clock.
     #[must_use]
     pub const fn now_ticks(&self) -> u64 {
-        self.now
+        self.adapter.now_ticks()
     }
 
     /// Number of not-yet-attempted fixtures (also readable after stop).
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.fixtures.len() - self.next
+        self.adapter.remaining()
     }
 
     /// Returns counters independently of queue occupancy.
     #[must_use]
     pub fn health(&self) -> SourceHealth {
         SourceHealth {
-            attempted: self.next as u64,
+            attempted: self.adapter.next as u64,
             lost: self.lost,
             last_loss: self.last_loss,
             ingest: self.ingest.stats(),
@@ -205,45 +326,19 @@ impl<'a> SyntheticEthernet<'a> {
     /// Allocation and admission failures consume the source sequence and are
     /// reported explicitly. A full subscriber queue does not block this call.
     pub fn poll(&mut self, ticks: u64) -> Result<PollOutcome, SyntheticError> {
-        match self.state() {
-            IngestState::Ready => return Err(IngestError::NotRunning.into()),
-            IngestState::Stopped => return Err(IngestError::Stopped.into()),
-            IngestState::Running => {}
-        }
-        if ticks < self.now {
-            return Err(SyntheticError::ClockMovedBackwards);
-        }
-        self.now = ticks;
-        let Some(fixture) = self.fixtures.get(self.next).copied() else {
+        let Some(observation) = self.adapter.poll(ticks)? else {
             return Ok(PollOutcome::Idle);
         };
-        if fixture.at_tick > ticks {
-            return Ok(PollOutcome::Idle);
-        }
-        let sequence = u64::try_from(self.next).map_err(|_| SyntheticError::SequenceExhausted)?;
-        sequence
-            .checked_add(1)
-            .ok_or(SyntheticError::SequenceExhausted)?;
-        let id = RawEventId {
-            source: self.source,
-            sequence,
-        };
-        self.next += 1;
-        let value = match self.ingest.allocate_payload(fixture.bytes) {
+        let id = observation.id;
+        let value = match self.ingest.allocate_payload(observation.value) {
             Ok(value) => value,
             Err(error) => return Ok(self.record_loss(id, SourceLossReason::Payload(error))),
         };
         let event = Observed {
             id,
-            channel: fixture.channel,
-            timestamp: EventTimestamp::new(
-                fixture.at_tick,
-                self.domain,
-                self.resolution,
-                TimestampOrigin::Synthetic,
-                TimestampQuality::Uncorrelated,
-            ),
-            direction: fixture.direction,
+            channel: observation.channel,
+            timestamp: observation.timestamp,
+            direction: observation.direction,
             value,
         };
         match self.ingest.push(event) {
@@ -262,7 +357,8 @@ impl<'a> SyntheticEthernet<'a> {
     /// Unattempted fixtures remain visible via [Self::remaining]. They were
     /// not captured and do not increment the loss counters.
     pub fn stop(&mut self) -> Result<(), IngestError> {
-        self.ingest.shutdown()
+        self.ingest.shutdown()?;
+        self.adapter.stop()
     }
 
     fn record_loss(&mut self, id: RawEventId, reason: SourceLossReason) -> PollOutcome {

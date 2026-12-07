@@ -1,7 +1,8 @@
 //! Import and export of common CAN/CAN FD log interchange formats.
 //!
-//! Scope (REQ-CAN-014): Vector-style ASC text logs ([`asc`]) for import and
-//! export, and CSV ([`csv`]) for export. BLF and MDF4 are out of scope.
+//! Scope (REQ-CAN-014): Vector-style ASC text logs ([`asc`]), Vector BLF
+//! binary logs ([`blf`]) and ASAM MDF 4.1 bus-logging files ([`mdf4`]) for
+//! import and export, and CSV ([`csv`]) for export.
 //!
 //! # Channel numbering
 //!
@@ -13,13 +14,15 @@
 //!
 //! Interchange files carry a single relative or absolute time axis in seconds
 //! without clock-domain metadata. Imported frames are therefore stamped with
-//! nanosecond ticks in clock domain 0, [`TimestampOrigin::Synthetic`] and
-//! [`TimestampQuality::Uncorrelated`]: the existing enums have no dedicated
-//! "imported file" variant, and `Synthetic` ("reconstructed") is the closest
-//! honest provenance. The values must not be correlated across files.
+//! nanosecond ticks in clock domain 0, [`TimestampOrigin::Imported`] and
+//! [`TimestampQuality::Uncorrelated`]. The values come from a foreign time
+//! base and must not be correlated across files or with capture clocks
+//! without an explicit calibration.
 
 pub mod asc;
+pub mod blf;
 pub mod csv;
+pub mod mdf4;
 
 use std::io;
 

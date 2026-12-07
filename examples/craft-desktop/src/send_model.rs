@@ -49,7 +49,7 @@ pub enum SendMode {
 }
 
 /// A row bound to a message of a loaded DBC (REQ-TX-005).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DbcBinding {
     /// Display label of the DBC the message came from.
     pub source: String,
@@ -83,7 +83,7 @@ impl DbcBinding {
 }
 
 /// One editable row of the frame list.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SendRow {
     /// Stable identity used in engine commands.
     pub id: RowId,

@@ -1,0 +1,614 @@
+//! Artifact-scoped typed calibration over an exclusively routed XCP session.
+//!
+//! The owner supplies immutable artifact bytes, definitions, mappings and a
+//! live transport authorization context. This module performs no I/O, never
+//! exposes persistent addresses as identities, and does not retry writes.
+
+use super::dwarf::{self, Catalog, Fact, Kind};
+use super::identity::{self, BuildIdContract, Compatibility, CompleteIdentity, UnknownReason};
+use super::metadata::{ConversionError, Definitions, Metadata, ResolutionError, SymbolRef};
+use super::scalar::{Codec, CodecError, ElementMap, MapError, MappedScalar, RawValue};
+use super::{
+    Command, CommandKind, ConnectionInfo, Identification, Padding, Response, Session, State,
+    Status, UnsolicitedKind, WriteAccess, MAX_IDENTITY_BYTES,
+};
+
+const MAX_MAPS: usize = 256;
+
+/// Explicit project/target mapping policy, independent of ECU protection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryMap {
+    pub mapping: ElementMap,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Live host authorization for one exclusively routed logical endpoint.
+/// The host must still enforce its TX scheduler and physical-channel consent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxContext {
+    pub endpoint: u64,
+    pub revision: u64,
+    pub armed: bool,
+}
+
+/// Immutable session configuration. Replacing an artifact or map requires
+/// a fresh owner after establishing the appropriate transport boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct Config<'a> {
+    pub endpoint: u64,
+    pub maps: &'a [MemoryMap],
+    pub identity_contract: Option<BuildIdContract>,
+    pub max_cto: u8,
+    pub max_dto: u16,
+    pub padding: Padding,
+    pub dwarf_limits: dwarf::Limits,
+    /// Target ABI profile explicitly permits IEEE-754 floats and 0/1 bools.
+    /// If false, only supported signed/unsigned integers are accessible.
+    pub ieee754_and_canonical_bool: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Dwarf(dwarf::Error),
+    Identity(identity::ElfIdentityError),
+    Resolve(ResolutionError),
+    Mapping(MapError),
+    Codec(CodecError),
+    Conversion(ConversionError),
+    Protocol(super::Error),
+    WrongEndpoint,
+    NotArmed,
+    InvalidMaps,
+    NoIdentityContract,
+    IdentityTransferPending,
+    NoIdentityTransfer,
+    UnexpectedResponse,
+    UnsupportedType,
+    ReadDenied,
+    WriteDenied,
+    MismatchNotPresent,
+    PhysicalLimit,
+}
+
+impl From<super::Error> for Error {
+    fn from(value: super::Error) -> Self {
+        Self::Protocol(value)
+    }
+}
+
+impl From<CodecError> for Error {
+    fn from(value: CodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+impl From<MapError> for Error {
+    fn from(value: MapError) -> Self {
+        Self::Mapping(value)
+    }
+}
+
+impl From<ConversionError> for Error {
+    fn from(value: ConversionError) -> Self {
+        Self::Conversion(value)
+    }
+}
+
+/// A typed observation retains raw bytes' representation even when converting
+/// that representation into a finite physical number is impossible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observation {
+    pub raw: RawValue,
+    pub physical: Result<f64, Error>,
+    pub compatibility: Compatibility,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event<'a> {
+    Connected(ConnectionInfo),
+    Disconnected,
+    Status(Status),
+    IdentityProgress {
+        remaining: usize,
+    },
+    IdentityComplete(Compatibility),
+    Read(Observation),
+    WritePrepared,
+    Written,
+    Rejected {
+        command: CommandKind,
+        code: u8,
+    },
+    Unsolicited {
+        kind: UnsolicitedKind,
+        packet: &'a [u8],
+    },
+}
+
+#[derive(Debug)]
+struct IdentityTransfer {
+    bytes: [u8; MAX_IDENTITY_BYTES],
+    received: usize,
+    expected: usize,
+}
+
+impl IdentityTransfer {
+    fn new(expected: usize) -> Self {
+        Self {
+            bytes: [0; MAX_IDENTITY_BYTES],
+            received: 0,
+            expected,
+        }
+    }
+
+    fn append(&mut self, data: &[u8], remaining: usize) -> Result<(), Error> {
+        let end = self
+            .received
+            .checked_add(data.len())
+            .ok_or(Error::UnexpectedResponse)?;
+        if data.is_empty() || end.checked_add(remaining) != Some(self.expected) {
+            return Err(Error::UnexpectedResponse);
+        }
+        let target = self
+            .bytes
+            .get_mut(self.received..end)
+            .ok_or(Error::UnexpectedResponse)?;
+        target.copy_from_slice(data);
+        self.received = end;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ReadPlan {
+    codec: Codec,
+    // Copy only numeric policy; no strings or symbolic paths on the wire path.
+    metadata: Metadata,
+}
+
+#[derive(Debug)]
+struct Target {
+    mapped: MappedScalar,
+    metadata: Metadata,
+}
+
+/// An exclusive calibration owner. Logical references are re-resolved for
+/// every operation; no externally reusable bound address is returned.
+#[derive(Debug)]
+pub struct CalibrationSession<'a> {
+    config: Config<'a>,
+    catalog: Catalog<'a>,
+    definitions: Definitions,
+    artifact_id: Option<&'a [u8]>,
+    compatibility: Compatibility,
+    mismatch_acknowledged: bool,
+    identity_transfer: Option<IdentityTransfer>,
+    read_plan: Option<ReadPlan>,
+    session: Session,
+}
+
+impl<'a> CalibrationSession<'a> {
+    pub fn new(
+        artifact: &'a [u8],
+        definitions: Definitions,
+        config: Config<'a>,
+    ) -> Result<Self, Error> {
+        if config.maps.len() > MAX_MAPS
+            || config.maps.iter().enumerate().any(|(i, map)| {
+                (!map.readable && !map.writable)
+                    || config.maps[..i]
+                        .iter()
+                        .any(|other| map.mapping.overlaps(other.mapping))
+            })
+        {
+            return Err(Error::InvalidMaps);
+        }
+        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
+        let catalog = Catalog::parse(artifact, config.dwarf_limits).map_err(Error::Dwarf)?;
+        let session = Session::new(config.max_cto, config.max_dto, config.padding)?;
+        let mut owner = Self {
+            config,
+            catalog,
+            definitions,
+            artifact_id,
+            compatibility: Compatibility::Unknown(UnknownReason::MissingEcuIdentity),
+            mismatch_acknowledged: false,
+            identity_transfer: None,
+            read_plan: None,
+            session,
+        };
+        owner.reset_identity();
+        Ok(owner)
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> State {
+        self.session.state()
+    }
+
+    #[must_use]
+    pub const fn compatibility(&self) -> Compatibility {
+        self.compatibility
+    }
+
+    #[must_use]
+    pub fn pending_command(&self) -> Option<CommandKind> {
+        self.session.pending_command()
+    }
+
+    fn reset_identity(&mut self) {
+        self.identity_transfer = None;
+        self.mismatch_acknowledged = false;
+        self.compatibility = Compatibility::Unknown(if self.artifact_id.is_none() {
+            UnknownReason::MissingArtifactIdentity
+        } else {
+            UnknownReason::MissingEcuIdentity
+        });
+    }
+
+    fn begin_identity_refresh(&mut self) {
+        let mismatch = self.compatibility == Compatibility::Mismatch;
+        self.reset_identity();
+        if mismatch {
+            self.compatibility = Compatibility::Mismatch;
+        }
+    }
+
+    fn complete_identity(&mut self, kind: u8, data: &[u8]) -> Compatibility {
+        let observed = self.compare_identity(kind, data);
+        // A failed refresh must not erase a known mismatch in this connection.
+        if self.compatibility != Compatibility::Mismatch
+            || !matches!(observed, Compatibility::Unknown(_))
+        {
+            self.compatibility = observed;
+        }
+        self.compatibility
+    }
+
+    fn authorize(&self, context: TxContext) -> Result<(), Error> {
+        if context.endpoint != self.config.endpoint {
+            return Err(Error::WrongEndpoint);
+        }
+        if !context.armed {
+            return Err(Error::NotArmed);
+        }
+        Ok(())
+    }
+
+    fn ensure_no_identity(&self) -> Result<(), Error> {
+        if self.identity_transfer.is_some() {
+            return Err(Error::IdentityTransferPending);
+        }
+        Ok(())
+    }
+
+    fn write_access(&self, context: TxContext) -> WriteAccess {
+        WriteAccess {
+            transmit_armed: context.armed,
+            context_revision: context.revision,
+            compatibility: self.compatibility,
+            mismatch_acknowledged: self.mismatch_acknowledged,
+        }
+    }
+
+    /// Begin CONNECT after the caller validates live TX authorization.
+    pub fn connect(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        let command = self.session.connect()?;
+        self.reset_identity();
+        Ok(command)
+    }
+
+    /// Obtain the configured build identity from the current ECU. The caller
+    /// drives GET_ID/UPLOAD using the reported remaining count. Only a
+    /// complete transfer can change compatibility to Match or Mismatch.
+    pub fn identify(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        let contract = self
+            .config
+            .identity_contract
+            .ok_or(Error::NoIdentityContract)?;
+        let command = self.session.get_id(contract.kind())?;
+        self.begin_identity_refresh();
+        Ok(command)
+    }
+
+    pub fn continue_identity(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        if self.identity_transfer.is_none() {
+            return Err(Error::NoIdentityTransfer);
+        }
+        Ok(self.session.upload_identity_chunk()?)
+    }
+
+    /// Explicit acknowledgement is valid only for a currently confirmed
+    /// mismatch. It never grants TX or ECU memory permission.
+    pub fn acknowledge_mismatch(&mut self) -> Result<(), Error> {
+        self.ensure_no_identity()?;
+        if self.session.pending_command().is_some() {
+            return Err(super::Error::Busy.into());
+        }
+        if !matches!(self.session.state(), State::Connected(_))
+            || self.compatibility != Compatibility::Mismatch
+        {
+            return Err(Error::MismatchNotPresent);
+        }
+        self.mismatch_acknowledged = true;
+        Ok(())
+    }
+
+    pub fn get_status(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        Ok(self.session.get_status()?)
+    }
+
+    fn target(&self, symbol: &SymbolRef, write: bool) -> Result<Target, Error> {
+        let resolved = self
+            .definitions
+            .resolve(&self.catalog, symbol)
+            .map_err(Error::Resolve)?;
+        if write && resolved.read_only() {
+            return Err(Error::WriteDenied);
+        }
+        let ty = resolved.ty();
+        if ty.kind != Kind::BaseType
+            || ty.address_class != Fact::Missing
+            || ty.bit_size != Fact::Missing
+            || ty.data_bit_offset != Fact::Missing
+            || ty.legacy_bit_offset != Fact::Missing
+            || ty.endianity != Fact::Missing
+        {
+            return Err(Error::UnsupportedType);
+        }
+        let Fact::Value(encoding) = ty.encoding else {
+            return Err(Error::UnsupportedType);
+        };
+        if !self.config.ieee754_and_canonical_bool && matches!(encoding, 2 | 4) {
+            return Err(Error::UnsupportedType);
+        }
+        let codec = Codec::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())?;
+        // IEEE float/canonical bool support is an explicit initial target
+        // profile, not a generic inference for arbitrary processor ABIs.
+        let mut last_error = MapError::OutsideRange;
+        for map in self.config.maps {
+            match map.mapping.map(resolved.address_candidate(), codec) {
+                Ok(mapped) => {
+                    if write && !map.writable {
+                        return Err(Error::WriteDenied);
+                    }
+                    if !write && !map.readable {
+                        return Err(Error::ReadDenied);
+                    }
+                    let metadata = self.definitions.metadata(symbol).map_or_else(
+                        Metadata::default,
+                        |semantic| Metadata {
+                            min: semantic.metadata.min,
+                            max: semantic.metadata.max,
+                            conversion: semantic.metadata.conversion,
+                            ..Metadata::default()
+                        },
+                    );
+                    return Ok(Target { mapped, metadata });
+                }
+                Err(MapError::OutsideRange) => {}
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error.into())
+    }
+
+    pub fn read(&mut self, symbol: &SymbolRef, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        let target = self.target(symbol, false)?;
+        let command = target.mapped.read(&mut self.session)?;
+        self.read_plan = Some(ReadPlan {
+            codec: target.mapped.codec(),
+            metadata: target.metadata,
+        });
+        Ok(command)
+    }
+
+    /// Stage a raw write, preserving exact integers. For a finite physical
+    /// limit, a raw value must be representable and satisfy that limit.
+    /// Nonfinite float writes are not supported in this profile.
+    pub fn prepare_raw_write(
+        &mut self,
+        symbol: &SymbolRef,
+        raw: RawValue,
+        context: TxContext,
+    ) -> Result<Command, Error> {
+        self.session.discard_prepared_write()?;
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        let target = self.target(symbol, true)?;
+        validate_raw(&target, raw)?;
+        let access = self.write_access(context);
+        Ok(target
+            .mapped
+            .prepare_write(&mut self.session, raw, access)?)
+    }
+
+    /// Stage an exact physical write. No implicit rounding or clipping.
+    pub fn prepare_physical_write(
+        &mut self,
+        symbol: &SymbolRef,
+        physical: f64,
+        context: TxContext,
+    ) -> Result<Command, Error> {
+        self.session.discard_prepared_write()?;
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        let target = self.target(symbol, true)?;
+        let raw_number = target.metadata.raw(physical)?;
+        let codec = target.mapped.codec();
+        let raw = codec.from_exact_number(raw_number)?;
+        validate_raw(&target, raw)?;
+        if target.metadata.physical(codec.exact_number(raw)?)? != physical {
+            return Err(CodecError::Inexact.into());
+        }
+        let access = self.write_access(context);
+        Ok(target
+            .mapped
+            .prepare_write(&mut self.session, raw, access)?)
+    }
+
+    /// Complete SET_MTA/DOWNLOAD with current authorization, never a retry.
+    pub fn commit_write(&mut self, context: TxContext) -> Result<Command, Error> {
+        if let Err(error) = self.authorize(context) {
+            self.session.discard_prepared_write()?;
+            return Err(error);
+        }
+        let access = self.write_access(context);
+        Ok(self.session.download_prepared(access)?)
+    }
+
+    pub fn discard_write(&mut self) -> Result<(), Error> {
+        Ok(self.session.discard_prepared_write()?)
+    }
+
+    /// Disconnection abandons all identity evidence after acknowledgement.
+    /// An interrupted identity transfer may be disconnected explicitly.
+    pub fn disconnect(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        let command = self.session.disconnect()?;
+        self.identity_transfer = None;
+        Ok(command)
+    }
+
+    /// Uncertain delivery, a lost transport or cancellation with outstanding
+    /// CTO invalidates the owner permanently. Rebuild only after a fresh
+    /// synchronized transport boundary.
+    pub fn invalidate(&mut self) {
+        self.session.invalidate();
+        self.read_plan = None;
+        self.reset_identity();
+    }
+
+    fn compare_identity(&self, kind: u8, data: &[u8]) -> Compatibility {
+        self.config.identity_contract.map_or(
+            Compatibility::Unknown(UnknownReason::DifferentIdentityKind),
+            |contract| {
+                contract.compare(
+                    self.artifact_id,
+                    Some(CompleteIdentity { kind, bytes: data }),
+                )
+            },
+        )
+    }
+
+    /// Receive a packet from the routed endpoint. A wrong endpoint does not
+    /// consume the pending command. Malformed/correlation failures invalidate
+    /// this owner; unsolicited data never completes a transaction.
+    pub fn receive<'p>(&mut self, endpoint: u64, packet: &'p [u8]) -> Result<Event<'p>, Error> {
+        if endpoint != self.config.endpoint {
+            return Err(Error::WrongEndpoint);
+        }
+        let response = match self.session.receive(packet) {
+            Ok(response) => response,
+            Err(error) => {
+                self.invalidate();
+                return Err(error.into());
+            }
+        };
+        let event = self.handle(response);
+        if self.session.state() == State::RecoveryRequired
+            || matches!(event, Err(Error::UnexpectedResponse))
+        {
+            self.invalidate();
+        }
+        event
+    }
+
+    fn handle<'p>(&mut self, response: Response<'p>) -> Result<Event<'p>, Error> {
+        Ok(match response {
+            Response::Connected(info) => Event::Connected(info),
+            Response::Disconnected => {
+                self.reset_identity();
+                Event::Disconnected
+            }
+            Response::Status(status) => Event::Status(status),
+            Response::Identification {
+                kind,
+                data: Identification::Inline(data),
+            } => Event::IdentityComplete(self.complete_identity(kind, data)),
+            Response::Identification {
+                kind,
+                data: Identification::Deferred { bytes },
+            } => {
+                if bytes == 0 {
+                    Event::IdentityComplete(self.complete_identity(kind, &[]))
+                } else {
+                    self.identity_transfer = Some(IdentityTransfer::new(bytes));
+                    Event::IdentityProgress { remaining: bytes }
+                }
+            }
+            Response::IdentityChunk { data, remaining } => {
+                let mut transfer = self
+                    .identity_transfer
+                    .take()
+                    .ok_or(Error::UnexpectedResponse)?;
+                transfer.append(data, remaining)?;
+                if remaining == 0 {
+                    let kind = self
+                        .config
+                        .identity_contract
+                        .ok_or(Error::UnexpectedResponse)?
+                        .kind();
+                    Event::IdentityComplete(
+                        self.complete_identity(kind, &transfer.bytes[..transfer.received]),
+                    )
+                } else {
+                    self.identity_transfer = Some(transfer);
+                    Event::IdentityProgress { remaining }
+                }
+            }
+            Response::Read(data) => {
+                let plan = self.read_plan.take().ok_or(Error::UnexpectedResponse)?;
+                let raw = plan.codec.decode(data)?;
+                let physical = plan
+                    .codec
+                    .exact_number(raw)
+                    .map_err(Error::Codec)
+                    .and_then(|value| plan.metadata.physical(value).map_err(Error::Conversion));
+                Event::Read(Observation {
+                    raw,
+                    physical,
+                    compatibility: self.compatibility,
+                })
+            }
+            Response::WritePrepared => Event::WritePrepared,
+            Response::Written => Event::Written,
+            Response::Rejected { command, code } => {
+                self.read_plan = None;
+                if matches!(command, CommandKind::GetId | CommandKind::IdentityUpload) {
+                    self.begin_identity_refresh();
+                }
+                Event::Rejected { command, code }
+            }
+            Response::Unsolicited { kind, packet } => Event::Unsolicited { kind, packet },
+        })
+    }
+}
+
+fn validate_raw(target: &Target, raw: RawValue) -> Result<(), Error> {
+    let codec = target.mapped.codec();
+    codec.encode(raw)?;
+    if matches!(raw, RawValue::Float32Bits(bits) if !f32::from_bits(bits).is_finite())
+        || matches!(raw, RawValue::Float64Bits(bits) if !f64::from_bits(bits).is_finite())
+    {
+        return Err(CodecError::NonFinite.into());
+    }
+    if target.metadata.min.is_some() || target.metadata.max.is_some() {
+        let physical = target.metadata.physical(codec.exact_number(raw)?)?;
+        if target.metadata.min.is_some_and(|min| physical < min)
+            || target.metadata.max.is_some_and(|max| physical > max)
+        {
+            return Err(Error::PhysicalLimit);
+        }
+    }
+    Ok(())
+}

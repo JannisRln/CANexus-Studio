@@ -67,6 +67,52 @@ pub enum TimestampOrigin {
     Host,
     /// Deterministic or reconstructed timestamp (e.g. replay).
     Synthetic,
+    /// Timestamp taken from a foreign imported log file (e.g. ASC).
+    ///
+    /// The values come from the file's own time base. They are not correlated
+    /// with any capture clock of this application, and carry no precision
+    /// guarantee: neither a hardware nor a host-capture claim is made. Such
+    /// timestamps must not be correlated without an explicit calibration.
+    Imported,
+}
+
+impl TimestampOrigin {
+    /// Stable name used in persisted metadata and display text.
+    ///
+    /// Persisted readers must treat an unknown name as unreadable metadata
+    /// rather than guessing a provenance.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hardware => "Hardware",
+            Self::Host => "Host",
+            Self::Synthetic => "Synthetic",
+            Self::Imported => "Imported",
+        }
+    }
+
+    /// Parses a name produced by [`Self::as_str`]; unknown names yield `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Hardware" => Some(Self::Hardware),
+            "Host" => Some(Self::Host),
+            "Synthetic" => Some(Self::Synthetic),
+            "Imported" => Some(Self::Imported),
+            _ => None,
+        }
+    }
+
+    /// Human-readable provenance text for Inspector and Trace views.
+    #[must_use]
+    pub const fn display_text(self) -> &'static str {
+        match self {
+            Self::Hardware => "Hardware clock",
+            Self::Host => "Host clock",
+            Self::Synthetic => "Synthetic (reconstructed)",
+            Self::Imported => "Imported file time base (uncorrelated, no precision guarantee)",
+        }
+    }
 }
 
 /// Describes whether clock correlation has been established.
@@ -229,5 +275,30 @@ mod tests {
             TimestampQuality::Estimated,
         );
         assert_eq!(stamp.elapsed_ns(), None);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::TimestampOrigin;
+
+    #[test]
+    fn origin_names_round_trip_and_unknown_is_rejected() {
+        for origin in [
+            TimestampOrigin::Hardware,
+            TimestampOrigin::Host,
+            TimestampOrigin::Synthetic,
+            TimestampOrigin::Imported,
+        ] {
+            assert_eq!(TimestampOrigin::from_name(origin.as_str()), Some(origin));
+            assert_eq!(origin.as_str(), format!("{origin:?}"));
+        }
+        assert_eq!(TimestampOrigin::from_name("Future"), None);
+    }
+
+    #[test]
+    fn imported_display_text_states_no_guarantee() {
+        let text = TimestampOrigin::Imported.display_text();
+        assert!(text.contains("Imported") && text.contains("no precision guarantee"));
     }
 }

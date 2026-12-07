@@ -185,6 +185,45 @@ pub struct InterfaceInfo {
     ts_units_per_second: Option<u128>,
 }
 
+impl InterfaceInfo {
+    /// Timestamp ticks per second, when the interface declared a resolution.
+    pub(crate) const fn ticks_per_second(&self) -> Option<u128> {
+        self.ts_units_per_second
+    }
+
+    /// Rebuilds an interface from persisted parts (see `index_cache`).
+    pub(crate) const fn from_parts(
+        link_type: u16,
+        source: SourceId,
+        channel: ChannelId,
+        name: String,
+        ts_units_per_second: Option<u128>,
+    ) -> Self {
+        Self {
+            link_type,
+            source,
+            channel,
+            name,
+            ts_units_per_second,
+        }
+    }
+}
+
+impl TableSnapshot {
+    /// Byte order and interfaces, for persistence (see `index_cache`).
+    pub(crate) fn parts(&self) -> (bool, &[InterfaceInfo]) {
+        (self.little_endian, &self.interfaces)
+    }
+
+    /// Rebuilds a snapshot from persisted parts.
+    pub(crate) fn from_parts(little_endian: bool, interfaces: Vec<InterfaceInfo>) -> Self {
+        Self {
+            little_endian,
+            interfaces: Arc::from(interfaces),
+        }
+    }
+}
+
 /// One decoded recorded frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordedFrame {
@@ -210,7 +249,7 @@ pub struct ReaderStats {
 }
 
 /// Interface table valid at an index position (shared, immutable).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableSnapshot {
     little_endian: bool,
     interfaces: Arc<[InterfaceInfo]>,
@@ -610,7 +649,7 @@ impl<R: Read> PcapNgReader<R> {
                     timeline_ns,
                     ClockDomainId::new(0),
                     TimestampResolution::new(1, 1).expect("nonzero resolution"),
-                    TimestampOrigin::Synthetic,
+                    TimestampOrigin::Imported,
                     TimestampQuality::Uncorrelated,
                 ),
             ),
@@ -781,12 +820,7 @@ fn parse_comment(bytes: &[u8]) -> Result<Option<ParsedComment>, &'static str> {
                     .and_then(|(n, d)| TimestampResolution::new(n.parse().ok()?, d.parse().ok()?));
             }
             "origin" => {
-                origin = match value {
-                    "Hardware" => Some(TimestampOrigin::Hardware),
-                    "Host" => Some(TimestampOrigin::Host),
-                    "Synthetic" => Some(TimestampOrigin::Synthetic),
-                    _ => None,
-                };
+                origin = TimestampOrigin::from_name(value);
             }
             "quality" => {
                 quality = match value {
@@ -847,7 +881,7 @@ pub struct IndexEntry {
 }
 
 /// Bounded sparse index of one file, built in a single pass.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileIndex {
     /// Retained entries in file order.
     pub entries: Vec<IndexEntry>,

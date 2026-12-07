@@ -385,7 +385,7 @@ fn valid_comment(comment: &str) -> bool {
         && denominator.parse::<u64>().is_ok_and(|value| value != 0)
         && matches!(
             fields.next(),
-            Some("origin=Hardware" | "origin=Host" | "origin=Synthetic")
+            Some("origin=Hardware" | "origin=Host" | "origin=Synthetic" | "origin=Imported")
         )
         && matches!(
             fields.next(),

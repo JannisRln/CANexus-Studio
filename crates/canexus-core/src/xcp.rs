@@ -4,8 +4,26 @@
 //! transmission, deadlines and recovery. This module never performs I/O.
 //! A session is not an ECU identity or a permission to access target memory.
 
-/// Read-only virtual ECU and deterministic link fixtures.
+/// Artifact-scoped typed calibration owner.
+pub mod calibration;
+
+/// DWARF type and location catalog.
+pub mod dwarf;
+
+/// Build identity comparison independent of artifact and metadata file formats.
+pub mod identity;
+
+/// Stable logical symbol aliases and optional JSON semantic metadata.
+pub mod metadata;
+
+/// ELF symbol-table discovery without an A2L dependency.
+pub mod symbols;
+
+/// Virtual ECU and deterministic link fixtures; writes are opt-in.
 pub mod virtual_ecu;
+
+/// Exact target scalar representation and explicit address mapping.
+pub mod scalar;
 
 /// Byte order advertised in CONNECT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,17 +114,30 @@ pub enum CommandKind {
     Connect,
     Disconnect,
     GetStatus,
+    GetId,
+    IdentityUpload,
     ShortUpload,
+    SetMta,
+    Download,
 }
 
 /// Fixed-capacity outgoing CTO. No transport header or padding is included.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Command {
-    bytes: [u8; 8],
+    bytes: [u8; 12],
     len: usize,
 }
 
 impl Command {
+    fn new(payload: &[u8]) -> Self {
+        let mut bytes = [0; 12];
+        bytes[..payload.len()].copy_from_slice(payload);
+        Self {
+            bytes,
+            len: payload.len(),
+        }
+    }
+
     /// Returns the exact logical command bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -119,7 +150,11 @@ enum Pending {
     Connect,
     Disconnect,
     Status,
+    GetId { kind: u8 },
+    IdentityUpload { bytes: usize },
     Read { bytes: usize },
+    SetMta,
+    Download,
 }
 
 impl Pending {
@@ -128,7 +163,11 @@ impl Pending {
             Self::Connect => CommandKind::Connect,
             Self::Disconnect => CommandKind::Disconnect,
             Self::Status => CommandKind::GetStatus,
+            Self::GetId { .. } => CommandKind::GetId,
+            Self::IdentityUpload { .. } => CommandKind::IdentityUpload,
             Self::Read { .. } => CommandKind::ShortUpload,
+            Self::SetMta => CommandKind::SetMta,
+            Self::Download => CommandKind::Download,
         }
     }
 }
@@ -141,13 +180,37 @@ pub enum UnsolicitedKind {
     Data,
 }
 
+/// Maximum accepted GET_ID payload, independent of ECU-advertised length.
+pub const MAX_IDENTITY_BYTES: usize = 4096;
+
+/// Identification transfer advertised by GET_ID.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Identification<'a> {
+    /// All identity bytes are present in this response.
+    Inline(&'a [u8]),
+    /// Read exactly this many bytes using identity-specific UPLOAD commands.
+    Deferred { bytes: usize },
+}
+
 /// A decoded response. Read data and unsolicited packets borrow input storage.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Response<'a> {
     Connected(ConnectionInfo),
     Disconnected,
     Status(Status),
+    Identification {
+        kind: u8,
+        data: Identification<'a>,
+    },
+    IdentityChunk {
+        data: &'a [u8],
+        remaining: usize,
+    },
     Read(&'a [u8]),
+    /// SET_MTA acknowledged; no data has been written yet.
+    WritePrepared,
+    /// The ECU positively acknowledged the single DOWNLOAD command.
+    Written,
     /// The ECU rejected the command; retain the raw error code.
     Rejected {
         command: CommandKind,
@@ -181,11 +244,60 @@ pub enum Error {
         max_dto: u16,
     },
     ZeroElements,
+    UnsupportedIdentityKind(u8),
+    UnsupportedIdentityMode(u8),
+    InvalidIdentityLength(u32),
+    NoIdentityTransfer,
     ReadTooLarge {
         requested: usize,
         maximum: usize,
     },
+    WriteNotArmed,
+    MismatchNotAcknowledged,
+    WriteContextChanged,
+    CalibrationUnavailable,
+    MisalignedWrite,
+    WriteTooLarge {
+        requested: usize,
+        maximum: usize,
+    },
+    NoPreparedWrite,
 }
+
+/// Caller-provided live authorization state. This is not a hardware permit:
+/// the host must validate its current TX arm, endpoint, memory mapping and
+/// firmware evidence before each phase, and discard stale session bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteAccess {
+    pub transmit_armed: bool,
+    /// Host revision of the live endpoint/artifact/map/arm context. Change
+    /// it whenever a relevant binding or authorization is replaced.
+    pub context_revision: u64,
+    pub compatibility: identity::Compatibility,
+    pub mismatch_acknowledged: bool,
+}
+
+impl WriteAccess {
+    fn validate(self) -> Result<(), Error> {
+        if !self.transmit_armed {
+            return Err(Error::WriteNotArmed);
+        }
+        if self.compatibility == identity::Compatibility::Mismatch && !self.mismatch_acknowledged {
+            return Err(Error::MismatchNotAcknowledged);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PreparedWrite {
+    command: Command,
+    context_revision: u64,
+    compatibility: identity::Compatibility,
+}
+
+/// Maximum bytes in this deliberately single-scalar write profile.
+pub const MAX_WRITE_BYTES: usize = 8;
 
 /// One exclusively routed XCP session with at most one outstanding CTO.
 ///
@@ -198,6 +310,8 @@ pub enum Error {
 pub struct Session {
     state: State,
     pending: Option<Pending>,
+    identity_remaining: usize,
+    prepared_write: Option<PreparedWrite>,
     transport_max_cto: u8,
     transport_max_dto: u16,
     padding: Padding,
@@ -215,6 +329,8 @@ impl Session {
         Ok(Self {
             state: State::Disconnected,
             pending: None,
+            identity_remaining: 0,
+            prepared_write: None,
             transport_max_cto: max_cto,
             transport_max_dto: max_dto,
             padding,
@@ -247,6 +363,42 @@ impl Session {
         self.ensure_idle()?;
         self.connection()?;
         Ok(self.start(Pending::Status, [0xfd, 0, 0, 0, 0, 0, 0, 0], 1))
+    }
+
+    /// Requests descriptive ID 0 or a configured vendor-specific ID (128..=255).
+    /// A2L-specific ID types and reserved types are not implemented in this subset.
+    pub fn get_id(&mut self, kind: u8) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.connection()?;
+        if kind != 0 && kind < 128 {
+            return Err(Error::UnsupportedIdentityKind(kind));
+        }
+        Ok(self.start(Pending::GetId { kind }, [0xfa, kind, 0, 0, 0, 0, 0, 0], 2))
+    }
+
+    /// Bytes still available from the active GET_ID transfer.
+    #[must_use]
+    pub const fn identity_remaining(&self) -> usize {
+        self.identity_remaining
+    }
+
+    /// Reads the next bounded identity chunk, never an arbitrary MTA location.
+    /// The count is chosen from the negotiated CTO and remaining identity bytes.
+    pub fn upload_identity_chunk(&mut self) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        let info = self.connection()?;
+        if self.identity_remaining == 0 {
+            return Err(Error::NoIdentityTransfer);
+        }
+        let width = info.granularity.bytes();
+        let elements =
+            (self.identity_remaining / width).min((usize::from(info.max_cto) - width) / width);
+        let bytes = elements * width;
+        Ok(self.start(
+            Pending::IdentityUpload { bytes },
+            [0xf5, elements as u8, 0, 0, 0, 0, 0, 0],
+            2,
+        ))
     }
 
     /// Begins a single-CTO read from an explicitly mapped XCP address.
@@ -282,6 +434,80 @@ impl Session {
         ))
     }
 
+    /// Begins a single-scalar write by sending SET_MTA (0xf6). The data is
+    /// captured now and only emitted by download_prepared after a positive
+    /// SET_MTA acknowledgement. Any intervening command clears the plan.
+    /// No block mode or implicit retries. The caller supplies already mapped
+    /// wire address, exact target bytes and live authorization evidence.
+    pub fn prepare_write(
+        &mut self,
+        address: u32,
+        extension: u8,
+        data: &[u8],
+        access: WriteAccess,
+    ) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.prepared_write = None;
+        let info = self.connection()?;
+        access.validate()?;
+        if info.resources & 1 == 0 {
+            return Err(Error::CalibrationUnavailable);
+        }
+        let width = info.granularity.bytes();
+        if data.is_empty() || !data.len().is_multiple_of(width) {
+            return Err(Error::MisalignedWrite);
+        }
+        let header = width.max(2);
+        let maximum = (usize::from(info.max_cto) - header).min(MAX_WRITE_BYTES) / width * width;
+        if data.len() > maximum {
+            return Err(Error::WriteTooLarge {
+                requested: data.len(),
+                maximum,
+            });
+        }
+        let mut payload = [0; 12];
+        payload[0] = 0xf0;
+        payload[1] = (data.len() / width) as u8;
+        payload[header..header + data.len()].copy_from_slice(data);
+        let address = info.byte_order.encode_u32(address);
+        let command = self.start(
+            Pending::SetMta,
+            [
+                0xf6, 0, 0, extension, address[0], address[1], address[2], address[3],
+            ],
+            8,
+        );
+        self.prepared_write = Some(PreparedWrite {
+            command: Command::new(&payload[..header + data.len()]),
+            context_revision: access.context_revision,
+            compatibility: access.compatibility,
+        });
+        Ok(command)
+    }
+
+    /// Emits the one prepared DOWNLOAD (0xf0). A revoked arm or changed
+    /// compatibility discards the plan. A second attempt needs a new SET_MTA.
+    pub fn download_prepared(&mut self, access: WriteAccess) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        self.connection()?;
+        let prepared = self.prepared_write.take().ok_or(Error::NoPreparedWrite)?;
+        access.validate()?;
+        if prepared.context_revision != access.context_revision
+            || prepared.compatibility != access.compatibility
+        {
+            return Err(Error::WriteContextChanged);
+        }
+        Ok(self.start_command(Pending::Download, prepared.command))
+    }
+
+    /// Discards an acknowledged plan without sending memory data. If a CTO
+    /// is still outstanding, the caller must finish it or invalidate instead.
+    pub fn discard_prepared_write(&mut self) -> Result<(), Error> {
+        self.ensure_idle()?;
+        self.prepared_write = None;
+        Ok(())
+    }
+
     /// Begins DISCONNECT; the state changes only after a positive response.
     pub fn disconnect(&mut self) -> Result<Command, Error> {
         self.ensure_idle()?;
@@ -293,6 +519,8 @@ impl Session {
     /// cancellation with uncertain delivery or another loss of correlation.
     pub fn invalidate(&mut self) {
         self.pending = None;
+        self.identity_remaining = 0;
+        self.prepared_write = None;
         self.state = State::RecoveryRequired;
     }
 
@@ -317,6 +545,17 @@ impl Session {
                 match response {
                     Response::Connected(info) => self.state = State::Connected(*info),
                     Response::Disconnected => self.state = State::Disconnected,
+                    Response::Identification {
+                        data: Identification::Deferred { bytes },
+                        ..
+                    } => self.identity_remaining = *bytes,
+                    Response::IdentityChunk { remaining, .. } => {
+                        self.identity_remaining = *remaining;
+                    }
+                    Response::Rejected { code, .. } if *code != 0 => {
+                        self.identity_remaining = 0;
+                        self.prepared_write = None;
+                    }
                     // ERR_CMD_SYNCH means command correlation is suspect.
                     Response::Rejected { code: 0, .. } => self.invalidate(),
                     _ => {}
@@ -346,8 +585,16 @@ impl Session {
     }
 
     fn start(&mut self, pending: Pending, bytes: [u8; 8], len: usize) -> Command {
+        self.start_command(pending, Command::new(&bytes[..len]))
+    }
+
+    fn start_command(&mut self, pending: Pending, command: Command) -> Command {
+        if !matches!(pending, Pending::IdentityUpload { .. }) {
+            self.identity_remaining = 0;
+        }
+        self.prepared_write = None;
         self.pending = Some(pending);
-        Command { bytes, len }
+        command
     }
 
     fn decode<'a>(&self, packet: &'a [u8]) -> Result<Response<'a>, Error> {
@@ -438,6 +685,52 @@ impl Session {
                     state_number: packet[3],
                     configuration_id: info.byte_order.decode_u16([packet[4], packet[5]]),
                 }))
+            }
+            Pending::GetId { kind } => {
+                check_length(packet, 8, maximum)?;
+                let info = self.connection()?;
+                let raw = [packet[4], packet[5], packet[6], packet[7]];
+                let length = match info.byte_order {
+                    ByteOrder::LittleEndian => u32::from_le_bytes(raw),
+                    ByteOrder::BigEndian => u32::from_be_bytes(raw),
+                };
+                if length > MAX_IDENTITY_BYTES as u32 {
+                    return Err(Error::InvalidIdentityLength(length));
+                }
+                let bytes = length as usize;
+                let data = match packet[1] {
+                    0 => {
+                        self.check_response_length(packet, 8, maximum)?;
+                        if !bytes.is_multiple_of(info.granularity.bytes()) {
+                            return Err(Error::InvalidIdentityLength(length));
+                        }
+                        Identification::Deferred { bytes }
+                    }
+                    1 => {
+                        let end = 8 + bytes;
+                        self.check_response_length(packet, end, maximum)?;
+                        Identification::Inline(&packet[8..end])
+                    }
+                    mode => return Err(Error::UnsupportedIdentityMode(mode)),
+                };
+                Ok(Response::Identification { kind, data })
+            }
+            Pending::IdentityUpload { bytes } => {
+                let offset = self.connection()?.granularity.bytes();
+                let end = offset + bytes;
+                self.check_response_length(packet, end, maximum)?;
+                Ok(Response::IdentityChunk {
+                    data: &packet[offset..end],
+                    remaining: self.identity_remaining - bytes,
+                })
+            }
+            Pending::SetMta => {
+                self.check_response_length(packet, 1, maximum)?;
+                Ok(Response::WritePrepared)
+            }
+            Pending::Download => {
+                self.check_response_length(packet, 1, maximum)?;
+                Ok(Response::Written)
             }
             Pending::Read { bytes } => {
                 let offset = self.connection()?.granularity.bytes();

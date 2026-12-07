@@ -1,0 +1,9 @@
+{
+  "model": "sonnet",
+  "effortLevel": "medium",
+  "permissions": {
+    "allow": [
+      "Bash(gh api -X PUT repos/JannisRln/CANexus-Studio/pulls/*/merge *)"
+    ]
+  }
+}

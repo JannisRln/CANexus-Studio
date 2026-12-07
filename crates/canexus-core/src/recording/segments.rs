@@ -415,7 +415,7 @@ impl SegmentSet {
 }
 
 /// Per-segment indexes and their totals.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SetIndex {
     /// One index per sealed segment, in playback order.
     pub files: Vec<FileIndex>,

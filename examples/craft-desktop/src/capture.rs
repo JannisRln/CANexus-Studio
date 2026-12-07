@@ -1,26 +1,30 @@
 use crate::{
-    recording_controller::RecordingTap,
-    send_engine::{TxCommand, TxEngine, TxStatus},
+    recording_controller::{RecordingTap, CHANNELS, CLOCK_DOMAIN},
+    send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus},
     signal_store::SignalFeed,
-    trigger_host::{TriggerCommand, TriggerHost, TriggerStatus},
+    trigger_actions::{dispatch, LoggingQueue},
+    trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
 };
 use canexus_core::{
     can::CanFrame,
-    event::{EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
+    recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
+    trace_spill::{SpillConfig, SpillGap, TraceSpill},
     transmit::{DisposeReason, TxFailure},
     virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     num::NonZeroUsize,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, PoisonError,
@@ -33,10 +37,16 @@ const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// Batches the spill writer may queue; reserved in the RAM headroom.
+const SPILL_QUEUE_BATCHES: usize = 8;
+/// Longest wait for the spill writer to drain and seal at capture stop.
+const SPILL_STOP_WAIT: Duration = Duration::from_secs(5);
 /// Commands the UI may queue for the transmit engine; the UI never blocks.
 const TX_COMMAND_QUEUE: usize = 64;
 /// Commands the UI may queue for the trigger host; the UI never blocks.
 const TRIGGER_COMMAND_QUEUE: usize = 64;
+/// Send rows the worker-side job registry keeps.
+pub const MAX_JOB_ROWS: usize = crate::send_model::MAX_ROWS;
 /// Trigger commands applied per worker iteration.
 const TRIGGER_COMMAND_BATCH: usize = 64;
 /// Delivered batches the trigger host evaluates per worker iteration.
@@ -202,8 +212,17 @@ pub struct Snapshot {
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
     pub error: Option<String>,
+    /// Capture-worker generation that published this snapshot; 0 when the
+    /// snapshot is not from a live worker. Lets views detect a new session.
+    pub epoch: u64,
     /// Set while a new capture waits for the previous archive's memory release.
     pub waiting_for_release: bool,
+    /// Temporary disk history of this session (REQ-LOG-006), if enabled. The
+    /// segments stay queryable after Stop until the next capture replaces
+    /// this snapshot or the application exits.
+    pub(crate) spill: Option<Arc<TraceSpill>>,
+    /// Unavailable ranges of the spilled page shown by each Trace view.
+    pub(crate) gaps: [Arc<[SpillGap]>; 2],
 }
 
 impl Snapshot {
@@ -277,6 +296,9 @@ pub enum TxSendError {
 pub struct TxLink {
     commands: mpsc::SyncSender<TxCommand>,
     status: Arc<Mutex<TxStatus>>,
+    /// Send row definitions for trigger-initiated starts (see
+    /// [`Self::publish_jobs`]).
+    jobs: JobRegistry,
     /// Safety requests that must never be lost to a full command queue.
     safety: Arc<AtomicU8>,
 }
@@ -297,6 +319,32 @@ impl TxLink {
             })
     }
 
+    /// Marks the Send rows as edited and returns the new edit generation.
+    /// Until [`Self::publish_jobs_at`] stores that generation the worker
+    /// refuses trigger-initiated starts (registry stale).
+    pub fn mark_rows_edited(&self) -> u64 {
+        self.jobs.mark_edited()
+    }
+
+    /// Publishes the Send row definitions of edit generation `generation`
+    /// (at most [`MAX_JOB_ROWS`] rows). Never blocks: `false` means the
+    /// worker was reading at that moment and the caller retries next frame.
+    pub fn publish_jobs_at(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+        let mut rows = rows;
+        while rows.len() > MAX_JOB_ROWS {
+            rows.pop_last();
+        }
+        self.jobs.replace(rows, generation)
+    }
+
+    /// Marks an edit and publishes `rows` in one step (tests and callers
+    /// that have no pending retry).
+    #[cfg(test)]
+    pub fn publish_jobs(&self, rows: BTreeMap<RowId, RowDefinition>) -> bool {
+        let generation = self.mark_rows_edited();
+        self.publish_jobs_at(rows, generation)
+    }
+
     /// Requests the central stop. Never lost: it is a flag the worker checks
     /// every loop, independent of the bounded command queue.
     pub fn request_stop_all(&self) {
@@ -315,6 +363,18 @@ impl TxLink {
         self.safety.load(Ordering::SeqCst)
     }
 
+    /// The job registry, for tests.
+    #[cfg(test)]
+    pub(crate) fn job_table(&self) -> &crate::send_engine::JobTable {
+        &self.jobs
+    }
+
+    /// The registered definition of a row, for tests.
+    #[cfg(test)]
+    pub(crate) fn registered_job(&self, row: RowId) -> Option<RowDefinition> {
+        self.jobs.get(row)
+    }
+
     /// A link without a worker, for tests: returns the command receiver.
     #[cfg(test)]
     pub(crate) fn detached() -> (Self, mpsc::Receiver<TxCommand>) {
@@ -322,6 +382,7 @@ impl TxLink {
         let link = Self {
             commands,
             status: Arc::new(Mutex::new(TxStatus::default())),
+            jobs: JobRegistry::default(),
             safety: Arc::new(AtomicU8::new(0)),
         };
         (link, receiver)
@@ -339,6 +400,9 @@ impl TxLink {
 
 /// Source of capture-session identifiers (never reused within a process).
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Source of snapshot epochs, one per capture worker run (never reused).
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Why a trigger command could not be queued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -358,6 +422,8 @@ pub enum TriggerSendError {
 pub struct TriggerLink {
     commands: mpsc::SyncSender<TriggerCommand>,
     status: Arc<Mutex<Arc<TriggerStatus>>>,
+    /// Logging requests for the UI thread.
+    logging: LoggingQueue,
     session: u64,
 }
 
@@ -376,6 +442,18 @@ impl TriggerLink {
     #[must_use]
     pub fn status(&self) -> Arc<TriggerStatus> {
         Arc::clone(&self.status.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes the logging requests that firing triggers forwarded (at most
+    /// [`crate::trigger_actions::LOGGING_QUEUE_LIMIT`]). The UI applies them on its next frame, so
+    /// the latency of StartLogging/StopLogging is one UI frame.
+    #[must_use]
+    pub fn take_logging(&self) -> Vec<LoggingRequest> {
+        self.logging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
     }
 
     /// Identifier of the capture session this link belongs to.
@@ -397,6 +475,7 @@ impl TriggerLink {
         let link = Self {
             commands,
             status: Arc::new(Mutex::new(Arc::new(TriggerStatus::default()))),
+            logging: LoggingQueue::default(),
             session,
         };
         (link, receiver)
@@ -411,12 +490,26 @@ pub struct Capture {
 }
 
 impl Capture {
+    #[cfg(test)]
     pub fn start(
         output: Arc<Mutex<Snapshot>>,
         manager: ResourceManager,
         pages: Arc<Mutex<PageRequests>>,
         tap: Arc<RecordingTap>,
         signals: Option<SignalFeed>,
+    ) -> io::Result<Self> {
+        Self::start_with_spill(output, manager, pages, tap, signals, None)
+    }
+
+    /// Starts a capture, optionally with the temporary disk history of
+    /// REQ-LOG-006. `None` creates no cache directory and no files.
+    pub fn start_with_spill(
+        output: Arc<Mutex<Snapshot>>,
+        manager: ResourceManager,
+        pages: Arc<Mutex<PageRequests>>,
+        tap: Arc<RecordingTap>,
+        signals: Option<SignalFeed>,
+        spill: Option<SpillRequest>,
     ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
@@ -427,6 +520,10 @@ impl Capture {
         let (trigger_commands, trigger_receiver) = mpsc::sync_channel(TRIGGER_COMMAND_QUEUE);
         let trigger_status = Arc::new(Mutex::new(Arc::new(TriggerStatus::default())));
         let worker_trigger_status = Arc::clone(&trigger_status);
+        let jobs = JobRegistry::default();
+        let worker_jobs = Arc::clone(&jobs);
+        let logging = LoggingQueue::default();
+        let worker_logging = Arc::clone(&logging);
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
@@ -435,10 +532,12 @@ impl Capture {
                     commands: &tx_receiver,
                     status: &worker_status,
                     safety: &worker_safety,
+                    jobs: &worker_jobs,
                 };
                 let triggers = TriggerPort {
                     commands: &trigger_receiver,
                     status: &worker_trigger_status,
+                    logging: &worker_logging,
                 };
                 let result = run(
                     &command,
@@ -449,6 +548,7 @@ impl Capture {
                     signals.as_ref(),
                     &tx,
                     &triggers,
+                    spill.as_ref(),
                 );
                 tap.reset_epoch();
                 if let Err(error) = result {
@@ -461,11 +561,13 @@ impl Capture {
             tx: TxLink {
                 commands: tx_commands,
                 status: tx_status,
+                jobs,
                 safety,
             },
             triggers: TriggerLink {
                 commands: trigger_commands,
                 status: trigger_status,
+                logging,
                 session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             },
         })
@@ -509,12 +611,14 @@ struct TxPort<'a> {
     commands: &'a mpsc::Receiver<TxCommand>,
     status: &'a Mutex<TxStatus>,
     safety: &'a AtomicU8,
+    jobs: &'a JobRegistry,
 }
 
 /// Worker-side ends of the trigger channel and status slot.
 struct TriggerPort<'a> {
     commands: &'a mpsc::Receiver<TriggerCommand>,
     status: &'a Mutex<Arc<TriggerStatus>>,
+    logging: &'a LoggingQueue,
 }
 
 /// Owns the trigger host for the worker's lifetime. The host sees the
@@ -530,8 +634,9 @@ struct TriggerRuntime<'a> {
 }
 
 impl TriggerRuntime<'_> {
-    /// Applies queued UI commands (bounded per call) and publishes a status
-    /// when something changed, at most once per [`STATUS_INTERVAL`].
+    /// Applies queued UI commands and evaluates a bounded part of the
+    /// backlog. The caller dispatches the resulting effects and then calls
+    /// [`Self::publish`].
     fn pump(&mut self, now: Duration) {
         for _ in 0..TRIGGER_COMMAND_BATCH {
             match self.port.commands.try_recv() {
@@ -553,7 +658,6 @@ impl TriggerRuntime<'_> {
         if self.backlog.is_empty() {
             self.host.tick(now);
         }
-        self.publish(now, false);
     }
 
     /// Queues a delivered batch for evaluation. The rest is deferred, not
@@ -665,6 +769,52 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Validated machine-local request for the temporary disk history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SpillRequest {
+    /// Cache directory; never a project directory.
+    pub(crate) directory: PathBuf,
+    /// Byte quota for all cache segments.
+    pub(crate) quota_bytes: u64,
+}
+
+/// Segment size for a quota: an eighth, between 1 and 64 MiB.
+fn segment_bytes(quota_bytes: u64) -> u64 {
+    (quota_bytes / 8).clamp(1 << 20, 64 << 20)
+}
+
+fn start_spill(request: &SpillRequest, anchor_unix_ns: u64) -> Result<TraceSpill, String> {
+    let resolution = TimestampResolution::new(1_000_000, 1).ok_or("Invalid capture clock")?;
+    let clock = PcapNgClock {
+        domain: CLOCK_DOMAIN,
+        resolution,
+        anchor_ticks: 0,
+        anchor_unix_ns,
+    };
+    TraceSpill::start(SpillConfig {
+        directory: request.directory.clone(),
+        source: SOURCE,
+        interfaces: CHANNELS
+            .iter()
+            .map(|&channel| PcapNgInterface {
+                source: SOURCE,
+                channel: ChannelId::new(channel),
+                clock,
+            })
+            .collect(),
+        quota_bytes: request.quota_bytes,
+        segment_bytes: segment_bytes(request.quota_bytes),
+        queue_batches: SPILL_QUEUE_BATCHES,
+        max_page_rows: ROW_LIMIT,
+    })
+    .map_err(|error| {
+        format!(
+            "Cannot start temporary disk history in {}: {error:?}",
+            request.directory.display()
+        )
+    })
+}
+
 /// Capture worker. The arguments are the worker-side ends of the UI channels.
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -676,6 +826,7 @@ fn run(
     signals: Option<&SignalFeed>,
     tx: &TxPort<'_>,
     triggers: &TriggerPort<'_>,
+    spill_request: Option<&SpillRequest>,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -692,13 +843,21 @@ fn run(
     if !wait_for_release(command, output, || budget.live_bytes(), RELEASE_WAIT)? {
         return Ok(());
     }
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2)
+    // Batches queued for the spill writer stay charged to the budget until
+    // written, so reserve them next to the capture queue.
+    let spill_batches = if spill_request.is_some() {
+        SPILL_QUEUE_BATCHES
+    } else {
+        0
+    };
+    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches)
         .checked_mul(batch_bytes)
         .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)
         .ok_or("Managed RAM profile cannot cover capture headroom")?;
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let session = CaptureSession::start(config, budget.clone(), &[SOURCE])
         .map_err(|error| format!("Cannot start capture: {error:?}"))?;
     let receiver = session
@@ -735,6 +894,14 @@ fn run(
     let clock = Instant::now();
     // Tick 0 of the synthetic clock maps to this instant in recordings.
     tap.mark_epoch_now();
+    let spill = match spill_request {
+        Some(request) => Some(Arc::new(start_spill(request, tap.epoch().unwrap_or(0))?)),
+        None => None,
+    };
+    if let Some(spill) = &spill {
+        history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
+        history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
+    }
     loop {
         let now = clock.elapsed();
         if now >= next_rx {
@@ -763,20 +930,24 @@ fn run(
         }
         // Safety requests first: they cannot be lost to a full queue. Queued
         // starts are discarded so nothing restarts after a central stop.
-        let flags = tx.safety.swap(0, Ordering::SeqCst);
-        if flags != 0 {
-            while let Ok(request) = tx.commands.try_recv() {
-                if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
-                    runtime.engine.apply(request, now);
-                }
-            }
-            if flags & SAFETY_DISARM != 0 {
-                runtime.engine.apply(TxCommand::Arm(false), now);
-            }
-            if flags & SAFETY_STOP_ALL != 0 {
-                runtime.engine.apply(TxCommand::StopAll, now);
-            }
+        let stop_requested = apply_safety_flags(tx, &mut runtime.engine, now);
+        // Evaluate triggers and dispatch their TX and logging actions on this
+        // thread, after the safety flags above, so a disarm or Stop all
+        // requested by the UI always wins over a start in the same pass.
+        trigger_runtime.pump(now);
+        let effects = trigger_runtime.host.take_effects();
+        if !effects.is_empty() {
+            dispatch(
+                &mut trigger_runtime.host,
+                effects,
+                &mut runtime.engine,
+                tx.jobs,
+                triggers.logging,
+                stop_requested,
+                now,
+            );
         }
+        trigger_runtime.publish(now, false);
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         for emission in runtime.engine.step(now, TX_BATCH) {
@@ -803,13 +974,13 @@ fn run(
             }
         }
         runtime.publish(now, false);
-        trigger_runtime.pump(now);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
                 trigger_runtime.feed(&delivery.batch);
+                runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
             }
             tap.note_loss(upstream_loss(&session, &receiver));
@@ -820,7 +991,16 @@ fn run(
                     NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
                 )
                 .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
-            publish(output, &history, &session, &receiver, &budget, pages)?;
+            publish(
+                output,
+                &history,
+                &session,
+                &receiver,
+                &budget,
+                pages,
+                epoch,
+                spill.as_ref(),
+            )?;
         }
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
@@ -858,11 +1038,52 @@ fn run(
         }
         Ok::<(), String>(())
     })?;
-    publish(output, &history, &session, &receiver, &budget, pages)?;
+    if let Some(spill) = &spill {
+        // Bounded: a stuck disk must not keep the worker from finishing. The
+        // timeout is reported by the health counters.
+        spill.stop(SPILL_STOP_WAIT);
+    }
+    publish(
+        output,
+        &history,
+        &session,
+        &receiver,
+        &budget,
+        pages,
+        epoch,
+        spill.as_ref(),
+    )?;
     output.lock().expect("trace snapshot").archive = Some(Arc::new(StoppedHistory {
         history: Some(history),
     }));
     Ok(())
+}
+
+/// Applies the UI's never-lost safety requests (Stop all, disarm) to the TX
+/// engine and discards queued starts. The worker runs this before trigger
+/// actions are dispatched in the same pass, so a pending disarm or Stop all
+/// always wins over a trigger-initiated start. Returns whether a safety
+/// request was handled; the caller then blocks trigger starts for this pass.
+fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> bool {
+    let flags = tx.safety.swap(0, Ordering::SeqCst);
+    if flags == 0 {
+        return false;
+    }
+    while let Ok(request) = tx.commands.try_recv() {
+        if !matches!(
+            request,
+            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+        ) {
+            engine.apply(request, now);
+        }
+    }
+    if flags & SAFETY_DISARM != 0 {
+        engine.apply(TxCommand::Arm(false), now);
+    }
+    if flags & SAFETY_STOP_ALL != 0 {
+        engine.apply(TxCommand::StopAll, now);
+    }
+    true
 }
 
 /// Offers a delivered batch to the signal decoder without ever blocking.
@@ -928,6 +1149,7 @@ fn append(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish(
     output: &Mutex<Snapshot>,
     history: &TraceHistory<CanFrame>,
@@ -935,6 +1157,8 @@ fn publish(
     receiver: &Subscription,
     budget: &BatchBudget,
     pages: &Mutex<PageRequests>,
+    epoch: u64,
+    spill: Option<&Arc<TraceSpill>>,
 ) -> Result<(), String> {
     let status = session.status();
     let receiver_status = receiver.status().expect("attached receiver");
@@ -960,7 +1184,10 @@ fn publish(
             shared_batch_peak_bytes: budget.peak_bytes(),
         }),
         error: None,
+        epoch,
         waiting_for_release: false,
+        spill: spill.cloned(),
+        gaps: Default::default(),
     };
     Ok(())
 }
@@ -992,7 +1219,6 @@ fn project_pages(
 mod tests {
     use super::*;
     use canexus_core::can::CanFormat;
-    #[cfg(target_os = "linux")]
     use std::fs;
     use std::time::Instant;
 
@@ -1129,6 +1355,89 @@ mod tests {
                 .total_bytes(),
             MIN_RAM_MIB * MIB
         );
+    }
+
+    fn run_to_stop(spill: Option<SpillRequest>) -> Snapshot {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start_with_spill(
+            Arc::clone(&snapshot),
+            manager,
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            spill,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while snapshot.lock().unwrap().rows.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let result = snapshot.lock().unwrap().clone();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        result
+    }
+
+    #[test]
+    fn spill_off_creates_no_cache_files() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let result = run_to_stop(None);
+        assert!(result.spill.is_none());
+        assert!(!cache.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn spill_on_creates_a_session_cache_and_seals_it_at_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let result = run_to_stop(Some(SpillRequest {
+            directory: cache.clone(),
+            quota_bytes: 64 << 20,
+        }));
+        let spill = result.spill.expect("spill handle in the final snapshot");
+        assert!(spill.directory().starts_with(&cache));
+        assert!(spill.directory().is_dir());
+        let stats = spill.stats();
+        assert_eq!(stats.quota_bytes, 64 << 20);
+        assert!(!stats.stop_timed_out);
+        assert_eq!(stats.dropped_events, 0);
+        // The archive keeps the segments queryable until the snapshot is dropped.
+        drop(spill);
+    }
+
+    #[test]
+    fn spill_start_failure_is_reported_and_stops_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("file");
+        fs::write(&blocker, b"x").unwrap();
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start_with_spill(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            Some(SpillRequest {
+                directory: blocker.join("cache"),
+                quota_bytes: 64 << 20,
+            }),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = snapshot.lock().unwrap().error.clone().expect("error");
+        assert!(error.contains("temporary disk history"), "{error}");
     }
 
     #[test]
@@ -1466,6 +1775,158 @@ mod tests {
         harness.finish();
     }
 
+    // ---- Sequences hosted on the worker (DEV-012 sequence panel) ----
+
+    use crate::{send_engine::TxStatus, sequence_host::SeqState};
+    use canexus_core::transmit::sequence::{
+        SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout,
+    };
+
+    fn seq_send(id: u16) -> SequenceStep {
+        SequenceStep::Send {
+            channel: ChannelId::new(0),
+            frame: CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[7],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn seq_start(steps: Vec<SequenceStep>) -> TxCommand {
+        TxCommand::SeqStart {
+            id: 1,
+            def: Box::new(SequenceDefinition::new(steps, &SequenceLimits::default()).unwrap()),
+        }
+    }
+
+    fn frames_with_id(harness: &Harness, id: u16) -> Vec<Observed<CanFrame>> {
+        harness
+            .snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.value.id().raw() == u32::from(id))
+            .copied()
+            .collect()
+    }
+
+    fn seq_state(status: &TxStatus) -> Option<SeqState> {
+        status.sequences.get(&1).map(|status| status.state)
+    }
+
+    #[test]
+    fn sequence_request_response_over_the_virtual_channel() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        // Request, wait for the fixture's 0x123 reply, then send the follow-up.
+        let reply = Condition::frame(
+            FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x123).unwrap())),
+        );
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::WaitFor {
+                    condition: reply,
+                    timeout: Duration::from_secs(3),
+                    on_timeout: SequenceTimeout::Fail,
+                },
+                seq_send(0x7a6),
+            ]))
+            .unwrap();
+        harness.wait_for("the follow-up frame", |h| {
+            !frames_with_id(h, 0x7a6).is_empty()
+        });
+        harness.wait_for("completion", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Completed)
+        });
+        let request = frames_with_id(&harness, 0x7a5);
+        let follow_up = frames_with_id(&harness, 0x7a6);
+        assert_eq!((request.len(), follow_up.len()), (1, 1));
+        assert!(request[0].id.sequence < follow_up[0].id.sequence);
+        // A reply frame arrived between the request and the follow-up.
+        let rows = harness.snapshot.lock().unwrap().rows.clone();
+        assert!(rows.iter().any(|row| {
+            row.value.id().raw() == 0x123
+                && row.direction == EventDirection::Rx
+                && row.id.sequence > request[0].id.sequence
+                && row.id.sequence < follow_up[0].id.sequence
+        }));
+        let status = harness.tx.status();
+        assert_eq!(status.sequences[&1].sent, 2);
+        harness.finish();
+    }
+
+    #[test]
+    fn disarmed_sequence_start_is_refused_and_sends_nothing() {
+        let mut harness = Harness::start();
+        harness.tx.send(seq_start(vec![seq_send(0x7a5)])).unwrap();
+        harness.wait_for("refusal", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Refused)
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
+        let status = harness.tx.status();
+        assert_eq!(
+            status.sequences[&1].message.as_deref(),
+            Some("Transmission is not armed")
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn disarm_cancels_a_looping_sequence_without_the_command_queue() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::Wait(Duration::from_millis(20)),
+                SequenceStep::Goto {
+                    target: 0,
+                    max_iterations: 10_000,
+                },
+            ]))
+            .unwrap();
+        harness.wait_for("repeated frames", |h| frames_with_id(h, 0x7a5).len() >= 2);
+        harness.tx.request_disarm();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        thread::sleep(Duration::from_millis(100));
+        let settled = frames_with_id(&harness, 0x7a5).len();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(frames_with_id(&harness, 0x7a5).len(), settled);
+        harness.finish();
+    }
+
+    #[test]
+    fn stop_all_cancels_a_waiting_sequence() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                SequenceStep::Wait(Duration::from_secs(30)),
+                seq_send(0x7a5),
+            ]))
+            .unwrap();
+        harness.wait_for("waiting", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Waiting)
+        });
+        harness.tx.request_stop_all();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
+        harness.finish();
+    }
+
     #[test]
     fn safety_flags_stop_and_disarm_without_using_the_command_queue() {
         let mut harness = Harness::start();
@@ -1729,5 +2190,334 @@ mod tests {
         let flushed = status.snapshots.back().expect("flushed snapshot is shown");
         assert!(flushed.flags.post_incomplete);
         assert!(status.rows[0].stats.snapshots_completed >= 1);
+    }
+
+    // ---- Trigger actions: StartTx/StopTx/StartLogging/StopLogging ----
+
+    use crate::{
+        recording_ui::RecordingUi,
+        send_engine::RowDefinition,
+        trigger_host::{LoggingKind, LoggingOutcome},
+    };
+    use canexus_core::trigger::TxJobRef;
+
+    fn publish_test_row(tx: &TxLink, schedule: Schedule) {
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            1,
+            RowDefinition {
+                name: "Row A".to_owned(),
+                job: Ok(test_job(schedule)),
+            },
+        );
+        assert!(tx.publish_jobs(rows));
+    }
+
+    fn cyclic() -> Schedule {
+        Schedule::Cyclic {
+            initial_delay: Duration::ZERO,
+            period: Duration::from_millis(15),
+            repetitions: None,
+        }
+    }
+
+    fn add_trigger(link: &TriggerLink, config: canexus_core::trigger::TriggerConfig) {
+        link.send(TriggerCommand::Add {
+            config,
+            enabled: true,
+        })
+        .unwrap();
+    }
+
+    fn tx_frames(snapshot: &Mutex<Snapshot>) -> usize {
+        snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| {
+                row.value.id().raw() == u32::from(TEST_ID) && row.direction == EventDirection::Tx
+            })
+            .count()
+    }
+
+    #[test]
+    fn start_tx_on_a_disarmed_session_sends_nothing_and_counts_a_refusal() {
+        let (mut capture, snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        publish_test_row(&tx, Schedule::OneShot);
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Every)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+        );
+        wait_until("a refusal", || {
+            link.status().actions.tx_refused_disarmed >= 1
+        });
+        thread::sleep(Duration::from_millis(100));
+        let status = link.status();
+        assert_eq!(status.actions.tx_started, 0);
+        assert!(status
+            .notifications
+            .iter()
+            .any(|note| note.text.contains("not armed") && note.text.contains("Row A")));
+        assert!(!tx.status().armed, "a trigger never arms transmission");
+        assert_eq!(tx_frames(&snapshot), 0);
+        assert!(tx.status().rows.is_empty(), "no row was touched");
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn start_tx_on_an_armed_session_starts_the_job() {
+        let (mut capture, snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        publish_test_row(&tx, Schedule::OneShot);
+        tx.send(TxCommand::Arm(true)).unwrap();
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Once)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+        );
+        wait_until("a Tx frame", || tx_frames(&snapshot) >= 1);
+        wait_until("the start to be counted", || {
+            link.status().actions.tx_started == 1
+        });
+        assert_eq!(link.status().actions.tx_refused_disarmed, 0);
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn a_missing_row_is_refused_and_counted() {
+        let (mut capture, snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        tx.send(TxCommand::Arm(true)).unwrap();
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Once)
+                .action(TriggerAction::start_tx(TxJobRef(42)))
+                .build(),
+        );
+        wait_until("a refusal", || {
+            link.status().actions.tx_refused_missing_row == 1
+        });
+        assert_eq!(tx_frames(&snapshot), 0);
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn stop_tx_stops_a_trigger_started_job_and_is_ungated() {
+        let (mut capture, snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        publish_test_row(&tx, cyclic());
+        tx.send(TxCommand::Arm(true)).unwrap();
+        // Starts on the demo frame; the second trigger stops the job as soon
+        // as its own Tx frames are observed.
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Once)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+        );
+        let on_tx_frame = TriggerBuilder::new(
+            TriggerId(2),
+            Condition::frame(
+                FrameCondition::any().with_id(IdMatch::exact(CanId::standard(TEST_ID).unwrap())),
+            ),
+        )
+        .rearm(RearmPolicy::Once)
+        .action(TriggerAction::StopTx { job: TxJobRef(1) })
+        .build();
+        add_trigger(&link, on_tx_frame);
+        wait_until("the stop", || link.status().actions.tx_stopped == 1);
+        wait_until("the job to end", || tx.status().active.is_empty());
+        thread::sleep(Duration::from_millis(100));
+        let settled = tx_frames(&snapshot);
+        assert!(settled >= 1);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(tx_frames(&snapshot), settled, "no frames after the stop");
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn disarming_stops_a_trigger_started_job() {
+        let (mut capture, snapshot) = start_capture();
+        let (link, tx) = (capture.triggers(), capture.tx());
+        publish_test_row(&tx, cyclic());
+        tx.send(TxCommand::Arm(true)).unwrap();
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Once)
+                .action(TriggerAction::start_tx(TxJobRef(1)))
+                .build(),
+        );
+        wait_until("traffic", || tx_frames(&snapshot) >= 2);
+        tx.request_disarm();
+        wait_until("disarm", || {
+            let status = tx.status();
+            !status.armed && status.active.is_empty()
+        });
+        thread::sleep(Duration::from_millis(100));
+        let settled = tx_frames(&snapshot);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(tx_frames(&snapshot), settled);
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    fn start_logging_trigger_starts_a_recording_and_the_outcome_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recording = RecordingUi::new();
+        recording.set_directory(&dir.path().display().to_string());
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start(
+            Arc::clone(&snapshot),
+            manager.clone(),
+            Arc::new(Mutex::new(PageRequests::default())),
+            recording.tap(),
+            None,
+        )
+        .unwrap();
+        let link = capture.triggers();
+        add_trigger(
+            &link,
+            on_demo_id(1, RearmPolicy::Every)
+                .action(TriggerAction::StartLogging {
+                    target: crate::trigger_host::LOGGING_TARGET,
+                })
+                .build(),
+        );
+        // The App's per-frame step: take requests, apply, report back.
+        let mut applied = Vec::new();
+        wait_until("recording started", || {
+            for request in link.take_logging() {
+                let outcome = match request.kind {
+                    LoggingKind::Start => {
+                        recording.trigger_start(true, Some(manager.recorder_budget()))
+                    }
+                    LoggingKind::Stop => recording.trigger_stop(),
+                };
+                link.send(TriggerCommand::LoggingOutcome { request, outcome })
+                    .unwrap();
+                applied.push(outcome);
+            }
+            let _ = recording.tick(true);
+            recording.is_recording()
+        });
+        // A later firing while recording is ignored with a note.
+        wait_until("an ignored second start", || {
+            for request in link.take_logging() {
+                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()));
+                link.send(TriggerCommand::LoggingOutcome { request, outcome })
+                    .unwrap();
+                applied.push(outcome);
+            }
+            let _ = recording.tick(true);
+            link.status().actions.logging_ignored >= 1
+        });
+        assert_eq!(applied[0], LoggingOutcome::StartRequested);
+        assert!(applied[1..]
+            .iter()
+            .all(|outcome| *outcome == LoggingOutcome::AlreadyRecording));
+        let stats = link.status().actions;
+        assert_eq!(stats.logging_start_requested, 1);
+        assert!(recording.is_recording());
+        // StopLogging is applied by the same path and ignored when idle.
+        assert_eq!(recording.trigger_stop(), LoggingOutcome::StopRequested);
+        stop_and_wait(&mut capture);
+        for _ in 0..200 {
+            let _ = recording.tick(false);
+            if !recording.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(recording.trigger_stop(), LoggingOutcome::NotRecording);
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_some(),
+            "a recording directory was created"
+        );
+    }
+
+    #[test]
+    fn a_pending_disarm_or_stop_all_wins_over_a_trigger_start_in_the_same_pass() {
+        use crate::trigger_actions::dispatch;
+        for flag in [SAFETY_DISARM, SAFETY_STOP_ALL] {
+            let (link, receiver) = TxLink::detached();
+            let status = Mutex::new(TxStatus::default());
+            let port = TxPort {
+                commands: &receiver,
+                status: &status,
+                safety: &link.safety,
+                jobs: &link.jobs,
+            };
+            publish_test_row(&link, Schedule::OneShot);
+            let mut engine = TxEngine::new();
+            engine.apply(TxCommand::Arm(true), Duration::ZERO);
+            // A running job and a firing that wants to (re)start another one.
+            link.safety.fetch_or(flag, Ordering::SeqCst);
+            let mut host = TriggerHost::new();
+            let origin = crate::trigger_host::ActionOrigin {
+                trigger: TriggerId(1),
+                firing: 1,
+                at: Duration::ZERO,
+            };
+            let effect = crate::trigger_host::Effect {
+                origin,
+                kind: crate::trigger_host::EffectKind::StartTx(TxJobRef(1)),
+            };
+            // The worker's order inside one pass: safety flags, then dispatch.
+            let blocked = apply_safety_flags(&port, &mut engine, Duration::ZERO);
+            assert!(blocked);
+            dispatch(
+                &mut host,
+                vec![effect],
+                &mut engine,
+                &link.jobs,
+                &LoggingQueue::default(),
+                blocked,
+                Duration::ZERO,
+            );
+            assert!(!engine.is_running(1));
+            assert!(engine.step(Duration::from_secs(1), 16).is_empty());
+            if flag == SAFETY_DISARM {
+                assert_eq!(host.status().actions.tx_refused_disarmed, 1);
+            } else {
+                // Stop all keeps the session armed, yet nothing starts.
+                assert!(engine.is_armed());
+                assert_eq!(host.status().actions.tx_rejected, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_logging_during_the_recorder_start_ends_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recording = RecordingUi::new();
+        recording.set_directory(&dir.path().display().to_string());
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start(
+            Arc::new(Mutex::new(Snapshot::default())),
+            manager.clone(),
+            Arc::new(Mutex::new(PageRequests::default())),
+            recording.tap(),
+            None,
+        )
+        .unwrap();
+        wait_until("capture epoch", || recording.tap().epoch().is_some());
+        assert_eq!(
+            recording.trigger_start(true, Some(manager.recorder_budget())),
+            LoggingOutcome::StartRequested
+        );
+        // No tick yet: the recorder is still starting.
+        assert_eq!(recording.trigger_stop(), LoggingOutcome::StopRequested);
+        wait_until("the recording to finish", || {
+            let _ = recording.tick(true);
+            !recording.is_active() && !recording.is_recording()
+        });
+        assert!(!recording.is_recording(), "the recording did not run on");
+        stop_and_wait(&mut capture);
     }
 }

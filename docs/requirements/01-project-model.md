@@ -4,7 +4,7 @@
 
 ## Confirmed product behavior
 
-CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **only one additional CANexus project file**, provisionally named `canexus.toml`; existing DBC, A2L, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
+CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **only one additional CANexus project file**, provisionally named `canexus.toml`; existing DBC, ELF build artifacts, optional A2L, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
 
 For example:
 
@@ -12,7 +12,7 @@ For example:
 ECU/
 ├── src/
 ├── config/network.dbc
-├── calibration/ecu.a2l
+├── build/firmware.elf
 ├── diagnostics/uds.yaml
 └── canexus.toml
 ```
@@ -25,7 +25,7 @@ name = "My ECU"
 
 [resources]
 dbc = ["config/network.dbc"]
-a2l = ["calibration/ecu.a2l"]
+elf = "build/firmware.elf"
 diagnostics = ["diagnostics/uds.yaml"]
 ```
 
@@ -75,4 +75,6 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 Acceptance: two checkouts resolve distinct DBCs; local view edits leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
 
-Open: preset sharing/override schema and local mapping identity.
+Local mapping identity and store: see DEV-DEC-020 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects are unmapped).
+
+Open: preset sharing/override schema.

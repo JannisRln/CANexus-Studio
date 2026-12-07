@@ -1,6 +1,7 @@
 //! Machine-local persistence for the preview's built-in workspace panes.
 
 use std::{
+    collections::HashSet,
     env,
     fs::{self, File},
     io::{self, Read},
@@ -8,7 +9,7 @@ use std::{
 };
 
 use craft_ui::{
-    docking::{Layout, Node},
+    docking::{Floating, Layout, Monitor, Node},
     layout::{SplitAxis, SplitSize},
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::trace_controls::{Column, TracePreferences};
 use crate::Panel;
 
-const VERSION: u32 = 1;
+const VERSION_DOCKED: u32 = 1;
+const VERSION_FLOATING: u32 = 2;
 // Also bounds the additional per-pane, per-mode filter expressions.
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 8;
@@ -235,6 +237,10 @@ struct SavedLayout {
     // An explicitly null root means the user closed every pane.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     root: Option<SavedNode>,
+    // Version 1 intentionally has no float field. Keeping presence distinct from
+    // an empty list lets the reader reject v1 files that could lose float panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floating: Option<Vec<SavedFloating>>,
     #[serde(default)]
     trace_columns: TraceColumns,
     #[serde(default)]
@@ -245,6 +251,82 @@ struct SavedLayout {
     trace_preferences: Option<TracePreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comparison_preferences: Option<TracePreferences>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedFloating {
+    id: u64,
+    root: SavedNode,
+    rect: [f32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor: Option<SavedMonitor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_size: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    minimized: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedMonitor {
+    name: Option<String>,
+    rect: [f32; 4],
+    scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_area: Option<[f32; 4]>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+impl SavedFloating {
+    fn from_floating(floating: &Floating<Panel>) -> io::Result<Self> {
+        Ok(Self {
+            id: floating.id,
+            root: SavedNode::from_node(&floating.root, 1)?,
+            rect: floating.rect,
+            native: floating.native,
+            monitor: floating.monitor.as_ref().map(SavedMonitor::from_monitor),
+            monitor_size: floating.monitor_size,
+            minimized: floating.minimized,
+        })
+    }
+
+    fn into_floating(self) -> io::Result<Floating<Panel>> {
+        Ok(Floating {
+            id: self.id,
+            root: self.root.into_node(1)?,
+            rect: self.rect,
+            native: self.native,
+            monitor: self.monitor.map(SavedMonitor::into_monitor),
+            monitor_size: self.monitor_size,
+            minimized: self.minimized,
+        })
+    }
+}
+
+impl SavedMonitor {
+    fn from_monitor(monitor: &Monitor) -> Self {
+        Self {
+            name: monitor.name.clone(),
+            rect: monitor.rect,
+            scale: monitor.scale,
+            work_area: monitor.work_area,
+        }
+    }
+
+    fn into_monitor(self) -> Monitor {
+        Monitor {
+            name: self.name,
+            rect: self.rect,
+            scale: self.scale,
+            work_area: self.work_area,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -404,6 +486,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn validate(layout: &Layout<Panel>) -> io::Result<()> {
+    let mut floating_ids = HashSet::new();
+    if layout
+        .floating
+        .iter()
+        .any(|floating| !floating_ids.insert(floating.id))
+    {
+        return Err(invalid("Floating window IDs must be unique"));
+    }
     layout
         .validate()
         .map_err(|error| invalid(format!("Invalid pane layout: {error}")))
@@ -415,15 +505,28 @@ fn absolute_env(key: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-pub(crate) fn default_path() -> Option<PathBuf> {
-    let directory = if cfg!(windows) {
-        absolute_env("LOCALAPPDATA")?.join("CANexus Studio")
+/// Per-user state directory shared by all CANexus Studio state files
+/// (workspace layout, local channel map). Never inside an ECU project.
+///
+/// `LOCALAPPDATA/CANexus Studio` on Windows, otherwise
+/// `$XDG_STATE_HOME/canexus-studio` or `~/.local/state/canexus-studio`.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    state_dir_from(cfg!(windows), absolute_env)
+}
+
+/// Pure form of [`state_dir`] with injectable platform and environment.
+fn state_dir_from(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    Some(if windows {
+        env("LOCALAPPDATA")?.join("CANexus Studio")
     } else {
-        absolute_env("XDG_STATE_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")))?
+        env("XDG_STATE_HOME")
+            .or_else(|| env("HOME").map(|home| home.join(".local/state")))?
             .join("canexus-studio")
-    };
-    Some(directory.join("workspace-layout.json"))
+    })
+}
+
+pub(crate) fn default_path() -> Option<PathBuf> {
+    Some(state_dir()?.join("workspace-layout.json"))
 }
 
 pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
@@ -448,15 +551,31 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     if let Some(preferences) = &saved.comparison_preferences {
         validate_preferences(preferences)?;
     }
-    if saved.version != VERSION {
-        return Err(invalid(format!(
-            "Unsupported workspace layout version {}",
-            saved.version
-        )));
-    }
+    let floating = match (saved.version, saved.floating) {
+        (VERSION_DOCKED, None) => Vec::new(),
+        (VERSION_DOCKED, Some(_)) => {
+            return Err(invalid(
+                "Version 1 workspace layouts cannot contain floating panes",
+            ));
+        }
+        (VERSION_FLOATING, Some(floating)) => floating
+            .into_iter()
+            .map(SavedFloating::into_floating)
+            .collect::<io::Result<Vec<_>>>()?,
+        (VERSION_FLOATING, None) => {
+            return Err(invalid(
+                "Version 2 workspace layouts must contain floating panes",
+            ));
+        }
+        (version, _) => {
+            return Err(invalid(format!(
+                "Unsupported workspace layout version {version}"
+            )));
+        }
+    };
     let layout = Layout {
         root: saved.root.map(|node| node.into_node(1)).transpose()?,
-        floating: Vec::new(),
+        floating,
     };
     validate(&layout)?;
     Ok(Some(SavedWorkspace {
@@ -507,16 +626,30 @@ pub(crate) fn save_with_trace_preferences(
     if let Some(preferences) = comparison_preferences {
         validate_preferences(preferences)?;
     }
-    if !layout.floating.is_empty() {
-        return Err(invalid("Dock floating panes before saving the workspace"));
-    }
+    let version = if layout.floating.is_empty() {
+        VERSION_DOCKED
+    } else {
+        VERSION_FLOATING
+    };
+    let floating = if layout.floating.is_empty() {
+        None
+    } else {
+        Some(
+            layout
+                .floating
+                .iter()
+                .map(SavedFloating::from_floating)
+                .collect::<io::Result<Vec<_>>>()?,
+        )
+    };
     let saved = SavedLayout {
-        version: VERSION,
+        version,
         root: layout
             .root
             .as_ref()
             .map(|node| SavedNode::from_node(node, 1))
             .transpose()?,
+        floating,
         trace_columns: trace_columns.clone(),
         comparison_columns: comparison_columns.clone(),
         column_presets: column_presets.to_vec(),
@@ -573,6 +706,32 @@ fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_dir_prefers_xdg_then_home_and_requires_absolute_paths() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| PathBuf::from(v))
+            }
+        };
+        assert_eq!(
+            state_dir_from(false, env(&[("XDG_STATE_HOME", "/x"), ("HOME", "/h")])),
+            Some(PathBuf::from("/x/canexus-studio"))
+        );
+        assert_eq!(
+            state_dir_from(false, env(&[("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/state/canexus-studio"))
+        );
+        assert_eq!(state_dir_from(false, env(&[])), None);
+        assert_eq!(
+            state_dir_from(true, env(&[("LOCALAPPDATA", "/l")])),
+            Some(PathBuf::from("/l/CANexus Studio"))
+        );
+        assert_eq!(state_dir_from(true, env(&[("HOME", "/h")])), None);
+    }
+
     use super::*;
     use crate::default_layout;
 
@@ -686,6 +845,120 @@ mod tests {
         assert!(saved.column_presets.is_empty());
         assert_eq!(saved.trace_preferences, None);
         assert_eq!(saved.comparison_preferences, None);
+    }
+
+    #[test]
+    fn docked_layouts_stay_v1_and_floating_layouts_round_trip_as_v2() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+
+        save_layout(&path, &default_layout()).unwrap();
+        let docked_text = fs::read_to_string(&path).unwrap();
+        assert!(docked_text.contains("\"version\": 1"));
+        assert!(!docked_text.contains("\"floating\""));
+
+        let mut first =
+            Floating::single(vec![Panel::Trace], 0, [60.0, 70.0, 480.0, 320.0]).with_id(41);
+        first.native = Some([100.0, 120.0, 400.0, 300.0]);
+        first.monitor = Some(Monitor {
+            name: Some("Display A".into()),
+            rect: [0.0, 0.0, 1920.0, 1080.0],
+            scale: 1.0,
+            work_area: Some([0.0, 0.0, 1920.0, 1040.0]),
+        });
+        first.monitor_size = Some([1920.0, 1080.0]);
+        first.minimized = true;
+        let second = Floating::new(
+            Node::Split {
+                axis: SplitAxis::Vertical,
+                size: SplitSize::Ratio(0.6),
+                first: Box::new(Node::Tabs {
+                    panels: vec![Panel::Inspector, Panel::Diagnostics],
+                    active: 1,
+                }),
+                second: Box::new(Node::Tabs {
+                    panels: vec![Panel::Plot],
+                    active: 0,
+                }),
+            },
+            [240.0, 180.0, 640.0, 480.0],
+        )
+        .with_id(42);
+        let floating_only = Layout {
+            root: None,
+            floating: vec![first, second],
+        };
+
+        save_layout(&path, &floating_only).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 2"));
+        assert!(text.contains("\"floating\""));
+        let saved = loaded_layout(&path).unwrap().unwrap();
+        assert_eq!(saved, floating_only);
+        assert_eq!(saved.floating[0].id, 41);
+        assert_eq!(saved.floating[1].id, 42);
+        assert_eq!(saved.floating[0].native, Some([100.0, 120.0, 400.0, 300.0]));
+        assert_eq!(
+            saved.floating[0].monitor.as_ref().unwrap().name.as_deref(),
+            Some("Display A")
+        );
+        assert_eq!(saved.floating[0].monitor_size, Some([1920.0, 1080.0]));
+        assert!(saved.floating[0].minimized);
+
+        let with_secondary = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Send],
+                active: 0,
+            }),
+            floating: vec![Floating::single(
+                vec![Panel::ComparisonTrace],
+                0,
+                [20.0, 30.0, 360.0, 240.0],
+            )
+            .with_id(43)],
+        };
+        save_layout(&path, &with_secondary).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(with_secondary));
+    }
+
+    #[test]
+    fn rejects_version_one_float_fields_and_invalid_v2_floating_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        for input in [
+            r#"{"version":1,"root":null,"floating":[]}"#,
+            r#"{"version":1,"root":null,"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,300,200]}]}"#,
+            r#"{"version":2,"root":null}"#,
+            r#"{"version":3,"root":null,"floating":[]}"#,
+            r#"{"version":2,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,300,200]}]}"#,
+            r#"{"version":2,"root":null,"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,-1,200]}]}"#,
+            r#"{"version":2,"root":null,"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,300,200],"native":[10,20,300,0]}]}"#,
+            r#"{"version":2,"root":null,"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,300,200],"monitor":{"name":"display","rect":[0,0,1920,1080],"scale":0}}]}"#,
+            r#"{"version":2,"root":null,"floating":[{"id":1,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"rect":[10,20,300,200]},{"id":1,"root":{"kind":"tabs","panels":["inspector"],"active":"inspector"},"rect":[20,30,300,200]}]}"#,
+        ] {
+            fs::write(&path, input).unwrap();
+            assert_eq!(
+                load(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{input}"
+            );
+        }
+
+        let duplicate_panels = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            floating: vec![Floating::single(
+                vec![Panel::Inspector, Panel::Inspector],
+                0,
+                [0.0, 0.0, 300.0, 200.0],
+            )],
+        };
+        assert_eq!(
+            save_layout(&path, &duplicate_panels).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

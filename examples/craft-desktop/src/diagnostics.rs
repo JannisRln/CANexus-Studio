@@ -830,8 +830,15 @@ impl Diagnostics {
         entry: &mut HistoryEntry,
     ) -> Result<Option<canexus_core::uds::Completed>, String> {
         let a = self.addressing;
-        let (received, end) =
-            transfer(a.request_id, a.response_id, request, self.now, true, entry)?;
+        let (received, end) = transfer(
+            a.request_id,
+            a.response_id,
+            request,
+            self.now,
+            true,
+            entry,
+            None,
+        )?;
         self.now = end;
         self.client
             .confirm_sent(self.now)
@@ -839,8 +846,27 @@ impl Diagnostics {
         let replies = self.server.handle(&received);
         for reply in replies {
             self.now += SERVER_LATENCY;
-            let (message, end) =
-                transfer(a.response_id, a.request_id, &reply, self.now, false, entry)?;
+            let client = &mut self.client;
+            let now = &mut self.now;
+            let (message, end) = transfer(
+                a.response_id,
+                a.request_id,
+                &reply,
+                *now,
+                false,
+                entry,
+                Some(&mut |prefix, at| {
+                    *now = (*now).max(at);
+                    client
+                        .on_response_start(
+                            prefix,
+                            at,
+                            FRAME_TIME.saturating_mul(TRANSFER_STEP_LIMIT as u32),
+                        )
+                        .map(|_| ())
+                        .map_err(|error| describe_error(&error))
+                }),
+            )?;
             self.now = end;
             match self.client.on_message(&message, self.now) {
                 Ok(Some(done)) => return Ok(Some(done)),
@@ -894,6 +920,8 @@ fn record(
     }
 }
 
+type ResponseStart<'a> = dyn FnMut(&[u8], Duration) -> Result<(), String> + 'a;
+
 /// Moves one message between ISO-TP sender and receiver on a virtual bus.
 /// Every frame costs [`FRAME_TIME`]. Returns the message and the end time.
 fn transfer(
@@ -903,6 +931,7 @@ fn transfer(
     mut now: Duration,
     tester_sends: bool,
     entry: &mut HistoryEntry,
+    mut on_response_start: Option<&mut ResponseStart<'_>>,
 ) -> Result<(Vec<u8>, Duration), String> {
     let ms = Duration::from_millis;
     let to_id = CanId::standard(to).ok_or("CAN identifier out of range")?;
@@ -951,6 +980,13 @@ fn transfer(
             let event = receiver
                 .on_frame(&frame, now)
                 .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
+            if !tester_sends && frame.data().first().is_some_and(|byte| byte >> 4 == 1) {
+                if let RxEvent::InProgress(_) = event {
+                    if let Some(callback) = on_response_start.as_deref_mut() {
+                        callback(&frame.data()[2..], now)?;
+                    }
+                }
+            }
             sender
                 .confirm_sent(index, now)
                 .map_err(|e| format!("ISO-TP send: {e:?}"))?;
@@ -1019,6 +1055,25 @@ mod tests {
             .any(|f| f.direction == Direction::Tx && f.data[0] >> 4 == 3));
         assert!(entry.elapsed > Duration::ZERO);
         assert_eq!(entry.p2_used(), entry.p2);
+    }
+
+    #[test]
+    fn segmented_response_start_moves_deadline_past_p2() {
+        let mut diag = Diagnostics::new();
+        let mut config = client_config(&diag.server_config);
+        // Request transfer + server latency + first frame start is 11 ms.
+        config.p2 = Duration::from_millis(12);
+        diag.client = Client::new(config, diag.now).unwrap();
+
+        diag.submit_form(&read_form("F190")).unwrap();
+
+        let entry = diag.history().back().unwrap();
+        assert!(entry.elapsed > entry.p2);
+        assert!(matches!(entry.outcome, Outcome::Positive(_)));
+        assert!(entry
+            .frames
+            .iter()
+            .any(|frame| frame.direction == Direction::Rx && frame.data[0] >> 4 == 1));
     }
 
     #[test]

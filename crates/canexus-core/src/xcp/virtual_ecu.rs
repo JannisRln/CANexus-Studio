@@ -1,9 +1,14 @@
-//! Deterministic, read-only virtual XCP ECU and exclusive in-process link.
+//! Deterministic virtual XCP ECU and exclusive in-process link.
 //!
 //! The simulator exposes explicitly mapped fixture bytes, never host memory.
-//! It does not implement a physical transport, DAQ, seed/key or write commands.
+//! Writable fixture regions are opt-in, owned copies. No physical transport,
+//! DAQ, seed/key, programming or block-mode commands are implemented.
 
-use super::{AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State};
+use super::scalar::{MapError, MappedScalar, RawValue};
+use super::{
+    AddressGranularity, ByteOrder, Command, Error, Padding, Response, Session, State, WriteAccess,
+    MAX_IDENTITY_BYTES, MAX_WRITE_BYTES,
+};
 use std::time::Duration;
 
 const MAX_REGIONS: usize = 256;
@@ -53,6 +58,13 @@ pub enum ConfigError {
     EmptyOrMisalignedRegion { index: usize },
     AddressOverflow { index: usize },
     UnsortedOrOverlappingRegion { index: usize },
+    InvalidIdentityKind(u8),
+    InvalidIdentityLength,
+    InvalidWritableRegion { index: usize },
+    DuplicateWritableRegion { index: usize },
+    WritableMemoryLimit,
+    AllocationFailed,
+    WritesAlreadyConfigured,
 }
 
 /// Bounded logical XCP response with no transport headers or padding.
@@ -93,6 +105,10 @@ pub struct VirtualEcu<'a> {
     config: Config,
     regions: &'a [MemoryRegion<'a>],
     connected: bool,
+    identity: Option<(u8, &'a [u8])>,
+    identity_offset: Option<usize>,
+    writable: Vec<Option<Vec<u8>>>,
+    write_mta: Option<(u8, u32)>,
 }
 
 impl<'a> VirtualEcu<'a> {
@@ -128,7 +144,79 @@ impl<'a> VirtualEcu<'a> {
             config,
             regions,
             connected: false,
+            identity: None,
+            identity_offset: None,
+            writable: Vec::new(),
+            write_mta: None,
         })
+    }
+
+    /// Configures one immutable descriptive or vendor-specific identity fixture.
+    /// A vendor-specific contract may define bytes derived from an ELF build ID.
+    pub fn with_identity(mut self, kind: u8, bytes: &'a [u8]) -> Result<Self, ConfigError> {
+        if kind != 0 && kind < 128 {
+            return Err(ConfigError::InvalidIdentityKind(kind));
+        }
+        if bytes.len() > MAX_IDENTITY_BYTES
+            || (bytes.len() + 8 > usize::from(self.config.max_cto)
+                && !bytes.len().is_multiple_of(self.config.granularity.bytes()))
+        {
+            return Err(ConfigError::InvalidIdentityLength);
+        }
+        self.identity = Some((kind, bytes));
+        self.reset();
+        Ok(self)
+    }
+
+    /// Enables writes only for explicitly selected regions, with an explicit
+    /// total byte budget. Writable bytes are independent owned fixture copies;
+    /// the original input slices are never modified. No implicit permissions
+    /// arise from read access or a successful identity comparison.
+    pub fn with_writable_regions(
+        mut self,
+        indices: &[usize],
+        max_bytes: usize,
+    ) -> Result<Self, ConfigError> {
+        if !self.writable.is_empty() {
+            return Err(ConfigError::WritesAlreadyConfigured);
+        }
+        if indices.is_empty() {
+            return Ok(self);
+        }
+        let mut selected = [false; MAX_REGIONS];
+        let mut remaining = max_bytes;
+        for &index in indices {
+            let region = self
+                .regions
+                .get(index)
+                .ok_or(ConfigError::InvalidWritableRegion { index })?;
+            if selected[index] {
+                return Err(ConfigError::DuplicateWritableRegion { index });
+            }
+            selected[index] = true;
+            remaining = remaining
+                .checked_sub(region.data.len())
+                .ok_or(ConfigError::WritableMemoryLimit)?;
+        }
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(self.regions.len())
+            .map_err(|_| ConfigError::AllocationFailed)?;
+        for (index, region) in self.regions.iter().enumerate() {
+            if selected[index] {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(region.data.len())
+                    .map_err(|_| ConfigError::AllocationFailed)?;
+                bytes.extend_from_slice(region.data);
+                buffers.push(Some(bytes));
+            } else {
+                buffers.push(None);
+            }
+        }
+        self.writable = buffers;
+        self.reset();
+        Ok(self)
     }
 
     /// Returns whether a normal CONNECT was accepted.
@@ -140,19 +228,30 @@ impl<'a> VirtualEcu<'a> {
     /// Resets the virtual ECU connection; fixture memory is unchanged.
     pub fn reset(&mut self) {
         self.connected = false;
+        self.identity_offset = None;
+        self.write_mta = None;
     }
 
     /// Processes one exact-length logical CTO.
     ///
     /// An empty packet or a non-CONNECT command while disconnected receives
-    /// no response. Connected unsupported commands are rejected, including
-    /// all write operations. Reserved request bytes are ignored.
+    /// no response. Connected unsupported commands are rejected. SET_MTA and
+    /// DOWNLOAD are available only in the opt-in write profile. Reserved
+    /// request bytes are ignored; an intervening command clears write MTA.
     pub fn process(&mut self, request: &[u8]) -> Option<Packet> {
         let &pid = request.first()?;
         if !self.connected && pid != 0xff {
             return None;
         }
+        if pid != 0xf0 {
+            self.write_mta = None;
+        }
+        if pid != 0xf5 || request.len() != 2 {
+            self.identity_offset = None;
+        }
         if request.len() > usize::from(self.config.max_cto) {
+            self.identity_offset = None;
+            self.write_mta = None;
             return Some(Packet::negative(ERR_CMD_SYNTAX));
         }
         let packet = match pid {
@@ -181,7 +280,12 @@ impl<'a> VirtualEcu<'a> {
                 0,
             ]),
             0xf4 if request.len() == 8 => self.short_upload(request),
-            0xff | 0xfe | 0xfd | 0xf4 => Packet::negative(ERR_CMD_SYNTAX),
+            0xfa if request.len() == 2 => self.get_id(request[1]),
+            0xf5 if request.len() == 2 => self.upload_identity(request[1]),
+            0xf6 if !self.writable.is_empty() && request.len() == 8 => self.set_write_mta(request),
+            0xf6 if !self.writable.is_empty() => Packet::negative(ERR_CMD_SYNTAX),
+            0xf0 if !self.writable.is_empty() => self.download(request),
+            0xff | 0xfe | 0xfd | 0xf4 | 0xfa | 0xf5 => Packet::negative(ERR_CMD_SYNTAX),
             _ => Packet::negative(ERR_CMD_UNKNOWN),
         };
         Some(packet)
@@ -207,6 +311,59 @@ impl<'a> VirtualEcu<'a> {
             1,
             1,
         ])
+    }
+
+    fn get_id(&mut self, kind: u8) -> Packet {
+        let Some((configured, bytes)) = self.identity else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        if kind != configured {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let length = bytes.len() as u32;
+        let length = match self.config.byte_order {
+            ByteOrder::LittleEndian => length.to_le_bytes(),
+            ByteOrder::BigEndian => length.to_be_bytes(),
+        };
+        let inline = bytes.len() + 8 <= usize::from(self.config.max_cto);
+        let mut packet = Packet::new(&[
+            0xff,
+            u8::from(inline),
+            0,
+            0,
+            length[0],
+            length[1],
+            length[2],
+            length[3],
+        ]);
+        if inline {
+            packet.bytes[8..8 + bytes.len()].copy_from_slice(bytes);
+            packet.len = 8 + bytes.len();
+        } else {
+            self.identity_offset = Some(0);
+        }
+        packet
+    }
+
+    fn upload_identity(&mut self, elements: u8) -> Packet {
+        let (Some((_, bytes)), Some(offset)) = (self.identity, self.identity_offset.take()) else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        let width = self.config.granularity.bytes();
+        let count = usize::from(elements) * width;
+        if count == 0 || count + width > usize::from(self.config.max_cto) {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let Some(data) = bytes.get(offset..offset + count) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        let mut packet = Packet::new(&[0xff]);
+        packet.bytes[width..width + count].copy_from_slice(data);
+        packet.len = width + count;
+        if offset + count < bytes.len() {
+            self.identity_offset = Some(offset + count);
+        }
+        packet
     }
 
     fn short_upload(&self, request: &[u8]) -> Packet {
@@ -238,22 +395,89 @@ impl<'a> VirtualEcu<'a> {
         }
     }
 
-    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
+    fn region_span(&self, extension: u8, address: u32, count: usize) -> Option<(usize, usize)> {
         let index = self
             .regions
-            .partition_point(|region| (region.extension, region.base) <= (extension, address));
-        let region = self.regions.get(index.checked_sub(1)?)?;
+            .partition_point(|region| (region.extension, region.base) <= (extension, address))
+            .checked_sub(1)?;
+        let region = self.regions.get(index)?;
         if region.extension != extension {
             return None;
         }
         let offset = usize::try_from(address.checked_sub(region.base)?)
             .ok()?
             .checked_mul(self.config.granularity.bytes())?;
-        let data = region.data.get(offset..offset.checked_add(count)?)?;
+        region.data.get(offset..offset.checked_add(count)?)?;
+        Some((index, offset))
+    }
+
+    fn read_region(&self, extension: u8, address: u32, count: usize) -> Option<Result<&[u8], u8>> {
+        let (index, offset) = self.region_span(extension, address, count)?;
+        let region = &self.regions[index];
         if region.access == ReadAccess::Denied {
             return Some(Err(ERR_ACCESS_DENIED));
         }
-        Some(Ok(data))
+        let data = self
+            .writable
+            .get(index)
+            .and_then(Option::as_deref)
+            .unwrap_or(region.data);
+        Some(Ok(&data[offset..offset + count]))
+    }
+
+    fn set_write_mta(&mut self, request: &[u8]) -> Packet {
+        if self.config.calibration_locked {
+            return Packet::negative(ERR_ACCESS_LOCKED);
+        }
+        let extension = request[3];
+        let bytes = [request[4], request[5], request[6], request[7]];
+        let address = match self.config.byte_order {
+            ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+            ByteOrder::BigEndian => u32::from_be_bytes(bytes),
+        };
+        let Some((index, _)) =
+            self.region_span(extension, address, self.config.granularity.bytes())
+        else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        if self.writable[index].is_none() {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        }
+        self.write_mta = Some((extension, address));
+        Packet::new(&[0xff])
+    }
+
+    fn download(&mut self, request: &[u8]) -> Packet {
+        let mta = self.write_mta.take();
+        let width = self.config.granularity.bytes();
+        let header = width.max(2);
+        if request.len() < header {
+            return Packet::negative(ERR_CMD_SYNTAX);
+        }
+        let count = usize::from(request[1]) * width;
+        if count == 0
+            || count > MAX_WRITE_BYTES
+            || count + header > usize::from(self.config.max_cto)
+        {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        if request.len() != header + count {
+            return Packet::negative(ERR_CMD_SYNTAX);
+        }
+        if self.config.calibration_locked {
+            return Packet::negative(ERR_ACCESS_LOCKED);
+        }
+        let Some((extension, address)) = mta else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        let Some((index, offset)) = self.region_span(extension, address, count) else {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        };
+        let Some(data) = self.writable[index].as_mut() else {
+            return Packet::negative(ERR_ACCESS_DENIED);
+        };
+        data[offset..offset + count].copy_from_slice(&request[header..]);
+        Packet::new(&[0xff])
     }
 }
 
@@ -279,6 +503,19 @@ pub enum LinkError {
     Timeout,
     /// The simulated transport disconnected.
     Disconnected,
+}
+
+/// Typed virtual scalar exchange failure; ECU negative responses retain
+/// their exact command and error code, distinct from uncertain delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarLinkError {
+    Mapping(MapError),
+    Link(LinkError),
+    Rejected {
+        command: super::CommandKind,
+        code: u8,
+    },
+    UnexpectedResponse,
 }
 
 /// An exclusive in-process endpoint owning one client and one virtual ECU.
@@ -348,6 +585,30 @@ impl<'a> VirtualLink<'a> {
         self.exchange(command, delivery, timeout)
     }
 
+    /// Requests the configured ECU identification.
+    pub fn get_id(
+        &mut self,
+        kind: u8,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self.client.get_id(kind).map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Reads the next chunk of an active identification transfer.
+    pub fn upload_identity_chunk(
+        &mut self,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self
+            .client
+            .upload_identity_chunk()
+            .map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
     /// Exchanges a single-CTO read against virtual fixture memory.
     pub fn short_upload(
         &mut self,
@@ -362,6 +623,112 @@ impl<'a> VirtualLink<'a> {
             .short_upload(address, extension, elements)
             .map_err(LinkError::Protocol)?;
         self.exchange(command, delivery, timeout)
+    }
+
+    /// Reads one explicitly mapped scalar and decodes its exact target bytes.
+    pub fn read_scalar(
+        &mut self,
+        mapped: MappedScalar,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<RawValue, ScalarLinkError> {
+        let command = mapped
+            .read(&mut self.client)
+            .map_err(ScalarLinkError::Mapping)?;
+        match self
+            .exchange(command, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
+            Response::Read(data) => mapped
+                .codec()
+                .decode(data)
+                .map_err(|error| ScalarLinkError::Mapping(MapError::Codec(error))),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
+    }
+
+    /// Validates and stages one typed write, then exchanges SET_MTA.
+    pub fn prepare_scalar_write(
+        &mut self,
+        mapped: MappedScalar,
+        value: RawValue,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<(), ScalarLinkError> {
+        let command = mapped
+            .prepare_write(&mut self.client, value, access)
+            .map_err(ScalarLinkError::Mapping)?;
+        match self
+            .exchange(command, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
+            Response::WritePrepared => Ok(()),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
+    }
+
+    /// Completes the single prepared scalar transaction; no automatic retry.
+    pub fn commit_scalar_write(
+        &mut self,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<(), ScalarLinkError> {
+        match self
+            .download_prepared(access, delivery, timeout)
+            .map_err(ScalarLinkError::Link)?
+        {
+            Response::Written => Ok(()),
+            Response::Rejected { command, code } => {
+                Err(ScalarLinkError::Rejected { command, code })
+            }
+            _ => Err(ScalarLinkError::UnexpectedResponse),
+        }
+    }
+
+    /// Stages a write with a SET_MTA exchange; no fixture bytes change yet.
+    pub fn prepare_write(
+        &mut self,
+        address: u32,
+        extension: u8,
+        data: &[u8],
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self
+            .client
+            .prepare_write(address, extension, data, access)
+            .map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Exchanges the one authorized DOWNLOAD, with independent delivery.
+    pub fn download_prepared(
+        &mut self,
+        access: WriteAccess,
+        delivery: Delivery,
+        timeout: Duration,
+    ) -> Result<Response<'_>, LinkError> {
+        let command = self
+            .client
+            .download_prepared(access)
+            .map_err(LinkError::Protocol)?;
+        self.exchange(command, delivery, timeout)
+    }
+
+    /// Discards an acknowledged plan; no bytes are transmitted.
+    pub fn discard_prepared_write(&mut self) -> Result<(), LinkError> {
+        self.client
+            .discard_prepared_write()
+            .map_err(LinkError::Protocol)
     }
 
     /// Exchanges DISCONNECT.

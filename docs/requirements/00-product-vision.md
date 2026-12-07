@@ -41,7 +41,7 @@ CANexus-Studio is a standalone engineering desktop application for observing, de
 - CAN Trace, filtering, trigger, logging and replay.
 - DBC browsing and signal decoding.
 - ISO-TP and UDS diagnostics.
-- XCP measurement and calibration with A2L.
+- XCP measurement and calibration with ELF/DWARF and optional versionable text metadata; optional A2L interoperability.
 - CANopen network/device exploration using EDS/DCF.
 - Signal plots, automation, tests, and simulation.
 - Extensible adapter, protocol, format and UI plugin system.
@@ -59,6 +59,6 @@ MVP boundaries, minimum operating system versions, license and distribution mode
 
 ## v0.7 scope decisions
 
-Long-term features now explicitly accepted: unified live/replay/offline plotter with basic statistics, programmable custom dashboard widgets, hardware timestamp preference, UDS forms plus raw mode, ODX/PDX/CDD/vendor description import, extensible flashing, stateful virtual UDS ECU, automated XCP calibration with A2L/ECU checks, graphical CANopen management, per-session isolated Python workers, external Python editor, Python test files, public dockable Slint UI panels and fully customizable command system.
+Long-term features now explicitly accepted: unified live/replay/offline plotter with basic statistics, programmable custom dashboard widgets, hardware timestamp preference, UDS forms plus raw mode, ODX/PDX/CDD/vendor description import, extensible flashing, stateful virtual UDS ECU, automated XCP calibration with ELF/ECU build-identity checks and optional A2L compatibility, graphical CANopen management, per-session isolated Python workers, external Python editor, Python test files, public dockable Slint UI panels and fully customizable command system.
 
 These are **product-scope commitments**, not guarantees of all features in the initial MVP. See [v0.7 decision register](17-decisions-v0.7.md).

@@ -36,3 +36,12 @@ exercised by a screenshot or UI-level test.
 
 Compatibility: layouts saved with the Diagnostics panel fall back to the default layout in older
 binaries (the layout version stays 1).
+
+### Segmented reply timing
+
+The desktop virtual ECU exchange passes the accepted ISO-TP First Frame
+prefix and its arrival time to the UDS client. A matching start before P2
+or P2* allows bounded reassembly on the simulated bus. Single-frame
+replies continue through the complete-message path. The diagnostics test
+uses a 12 ms P2 window and verifies a positive reply that completes after
+that window. Physical transport timing remains a separate acceptance step.

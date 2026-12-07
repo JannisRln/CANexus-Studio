@@ -43,9 +43,51 @@ Requirement statuses are unchanged.
 - "Confirmed" means the observation was accepted into ingest. It does not guarantee retention in the Trace, which is bounded and evicts old rows.
 - While cyclic traffic is active the worker publishes the Trace snapshot about every 20 ms (instead of every 75 ms); this costs one bounded page projection per publish and is accepted for the preview.
 
+## Send list file (REQ-TX-002 Proposed; statuses unchanged)
+
+The **Save list** / **Load list** buttons (with a path field above the rows) write and read one standalone file; `canexus.toml` is not involved. `send_list_file.rs` is toolkit independent. The file is written and read with the `toml` crate (already in the workspace through `canexus-project`; the desktop uses it with `parse`, `display`, `serde`). Output uses `[[row]]`, `[[sequence]]`, `[[sequence.step]]` with fixed key order. Hand-edited files may use any standard TOML form (inline tables, inline arrays of tables); values must be strings, integers or booleans. A syntax error in the document as a whole is fatal (nothing is loaded); semantic problems are reported per entry.
+
+```toml
+format = "canexus-send-list"
+version = 1
+
+[[row]]
+name = "Heartbeat"      # unique, 1..64 chars; referenced by sequences
+enabled = true
+channel = 0             # virtual channel index
+id = "123"              # hex text as typed
+ext = false
+fd = false
+brs = false
+remote = false          # always false; true is rejected (no remote frames)
+dlc = 2                 # derived, checked on load
+data = "00 00"
+mode = "one-shot"       # or "cyclic"
+period_ms = 100
+delay_ms = 0
+repetitions = 0
+
+[[sequence]]
+name = "Start-up"
+
+[[sequence.step]]       # kind: send | wait | wait_for | goto | stop
+kind = "send"
+row = "Heartbeat"       # or an inline frame: name, channel, id, ext, fd, brs, remote, dlc, data
+```
+
+- `wait`: `ms`. `goto`: `target` (one-based step number), `count`. `wait_for`: `timeout_ms`, `on_timeout` (`fail`, `continue`, `goto` with `timeout_target` one-based and `timeout_retries`) and `condition = "frame"` (`channel` optional, `id`, `ext`, `data`, `mask`, `direction` = `rx`/`any`/`tx`) or `condition = "signal"` (`signal`, `channel`, `test`, `op`, `value`). Signal conditions are stored by name only; the DBC message is not saved, so after loading it must be chosen again. After-start and count conditions are not offered for waits and are not saved.
+- DBC-bound rows are stored as the literal frame they currently encode (ID, format, payload); the signal binding is not saved.
+- Output is deterministic: list order, fixed key order, no timestamps. The file never contains arming; **loading never starts a job or sequence and never changes arming** (DEV-DEC-016).
+- Load replaces the whole list and refuses with "Stop all first" while any job or sequence runs. Row and sequence ids are reallocated; sequences reference rows by name. Trigger TX actions that pointed at replaced rows are reported by the trigger form as before.
+- Diagnostics: one bad row or sequence (wrong value type, bad hex, remote flag, DLC mismatch, duplicate row name, unknown row reference, bad step, over the 64 row / 16 sequence / 64 step bounds) is reported in the panel message and skipped; the others load. If nothing valid remains the current list is kept. Unknown keys are ignored with a diagnostic. A `version` above 1 is refused; so is a wrong or missing `format`.
+- Bounds: files up to 4 MiB (read with a hard cap), lines up to 4096 bytes, strings up to 256 characters. Save refuses duplicate or empty row names, invalid rows and sequences with dangling row references, naming the entry.
+- Overwrite safety: Save writes a temporary file in the target directory and renames it. An existing file is replaced only if it is itself a readable send list of an understood version; any other existing file (foreign, unreadable, newer) is left untouched and the user is asked to choose a new path.
+- I/O is synchronous on the UI thread: the data is a few KiB and the read/write is hard-capped at 4 MiB.
+- Tests: `send_list_file::tests::*` (round trip with every step type, deterministic bytes, partial-bad diagnostics, newer-version and oversize refusal, overwrite safety) and `send_panel::tests::list_files_round_trip_*`, `load_is_refused_while_jobs_or_sequences_run`, `load_with_only_bad_entries_*` (arming never restored).
+
 ## Known limits and follow-ups
 
-- The frame list is session state and is not persisted (layout files are unchanged apart from the new `send` panel id).
+- The frame list is session state; it is persisted only on request through the standalone send list file below (layout files and `canexus.toml` are unchanged).
 - Timing is host-loop timing (about 10 ms wake granularity, 5 ms late tolerance); no jitter budget (open decision).
 - Sequence jobs, trigger-initiated jobs, replay to a virtual channel, CLI/script bindings, authorization policy configuration and physical adapters remain future work.
 - A failed or full ingest budget fails the request instead of retrying.

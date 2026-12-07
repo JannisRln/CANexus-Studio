@@ -1,7 +1,7 @@
 ---
 name: canexus-escalation
 description: Escalation engineer for CANexus when a cheaper agent failed twice on the same problem.
-model: opus
+model: sonnet
 effort: medium
 ---
 

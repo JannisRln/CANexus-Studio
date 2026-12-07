@@ -6,6 +6,9 @@
 /// Passive SDO transfer reconstruction.
 pub mod sdo;
 
+/// Explicit authorized NMT command planning.
+pub mod nmt;
+
 use crate::{
     can::{CanFormat, CanFrame},
     event::{ChannelId, EventDirection, Observed, RawEventId},

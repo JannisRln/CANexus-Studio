@@ -1,0 +1,396 @@
+//! End-to-end deterministic capture through the shared session implementation.
+
+use std::{collections::VecDeque, io, mem::size_of, time::Duration};
+
+use canexus_core::{
+    can::CanFrame,
+    event::{
+        ethernet::{
+            synthetic::{EthernetFixture, SyntheticError, VirtualEthernetAdapter},
+            EthernetFrame, FcsPresence, TypeOrLength,
+        },
+        ChannelId, EventDirection, Observed,
+    },
+    ingest::{
+        BatchBudget, BoundedIngest, BudgetedBytes, IngestConfig, IngestError, MemoryProfile,
+        PayloadError, ResourceManager, SharedBatch,
+    },
+    recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
+    session::{
+        provider::{CaptureProviders, ProviderId, StartedProvider, CONTRACT_VERSION},
+        EthernetCaptureSession, FlushClock, SessionConfig, SessionError,
+    },
+    time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
+    trace_history::{HistoryLimits, PageRequest, TraceHistory},
+    virtual_can::{fixtures, VirtualCanAdapter},
+    SourceId,
+};
+
+const ETH: SourceId = SourceId::new(8);
+const CAN: SourceId = SourceId::new(1);
+const ETH_CLOCK: ClockDomainId = ClockDomainId::new(9);
+const CAN_CLOCK: ClockDomainId = ClockDomainId::new(2);
+const WAIT: Duration = Duration::from_secs(5);
+
+fn config() -> SessionConfig {
+    SessionConfig {
+        ingest: IngestConfig::new(1, 4, 2).unwrap(),
+        flush_after: Duration::from_millis(10),
+        stop_grace: Duration::ZERO,
+        clock: FlushClock::Manual,
+    }
+}
+
+fn frame<const N: usize>() -> [u8; N] {
+    let mut bytes = [0x5a; N];
+    bytes[..6].fill(0xff);
+    bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+    bytes
+}
+
+fn fixture(tick: u64, bytes: &[u8]) -> EthernetFixture<'_> {
+    EthernetFixture {
+        at_tick: tick,
+        channel: ChannelId::new(3),
+        direction: EventDirection::Rx,
+        bytes,
+    }
+}
+
+fn adapter<'a>(script: &'a [EthernetFixture<'a>]) -> VirtualEthernetAdapter<'a> {
+    VirtualEthernetAdapter::new(
+        ETH,
+        ETH_CLOCK,
+        TimestampResolution::new(125, 2).unwrap(),
+        script,
+    )
+    .unwrap()
+}
+
+struct CheckingWriter {
+    expected: VecDeque<SharedBatch<BudgetedBytes>>,
+}
+
+impl RecordingWriter<BudgetedBytes> for CheckingWriter {
+    fn write_batch(&mut self, batch: &SharedBatch<BudgetedBytes>) -> io::Result<()> {
+        let expected = self.expected.pop_front().expect("expected batch");
+        assert!(expected.shares_storage_with(batch));
+        let event = &batch.events()[0];
+        let frame = EthernetFrame::parse(event.value.as_slice(), FcsPresence::Absent).unwrap();
+        assert_eq!(frame.type_or_length(), TypeOrLength::EtherType(0x0800));
+        assert_eq!(event.timestamp.domain, ETH_CLOCK);
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> io::Result<()> {
+        assert!(self.expected.is_empty());
+        Ok(())
+    }
+}
+
+#[test]
+fn registered_providers_replay_independent_clocks_into_trace_and_recorder() {
+    let config = config();
+    let host = CaptureProviders::new(true);
+    let short = frame::<60>();
+    let long = frame::<1514>();
+    let jumbo = frame::<9014>();
+    let script = [
+        fixture(1, &short),
+        fixture(10, &long),
+        EthernetFixture {
+            direction: EventDirection::Tx,
+            ..fixture(10, &jumbo)
+        },
+    ];
+    let eth_inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+    let can_inline = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+    let budget =
+        BatchBudget::new(3 * eth_inline + short.len() + long.len() + jumbo.len() + can_inline);
+    let StartedProvider::Ethernet(ethernet) = host
+        .start(
+            ProviderId::SyntheticEthernet,
+            CONTRACT_VERSION,
+            config,
+            budget.clone(),
+            &[ETH],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+    let StartedProvider::Can(can) = host
+        .start(
+            ProviderId::VirtualCan,
+            CONTRACT_VERSION,
+            config,
+            budget.clone(),
+            &[CAN],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+
+    let trace = ethernet.subscribe(ETH, 3).unwrap();
+    let sink = ethernet.subscribe(ETH, 3).unwrap();
+    let can_trace = can.subscribe(CAN, 1).unwrap();
+    let eth_input = ethernet.input();
+    let can_input = can.input();
+    assert_ne!(eth_input.generation(), can_input.generation());
+    let mut eth = adapter(&script);
+    let can_script = fixtures::mixed_classic_fd();
+    let mut virtual_can = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &can_script,
+    )
+    .unwrap();
+    eth.start().unwrap();
+    virtual_can.start().unwrap();
+
+    assert!(!eth_input
+        .poll_virtual(eth_input.generation(), &mut eth, 0)
+        .unwrap());
+    for fixture in &script {
+        assert!(eth_input
+            .poll_virtual(eth_input.generation(), &mut eth, fixture.at_tick)
+            .unwrap());
+        assert!(can_input
+            .poll_virtual(can_input.generation(), &mut virtual_can, 25)
+            .unwrap());
+        let delivery = can_trace.recv_timeout(WAIT).unwrap();
+        assert_eq!(delivery.batch.events()[0].timestamp.domain, CAN_CLOCK);
+        assert_eq!(
+            delivery.batch.events()[0].timestamp.quality,
+            TimestampQuality::Uncorrelated
+        );
+    }
+    assert!(!eth_input
+        .poll_virtual(eth_input.generation(), &mut eth, 10)
+        .unwrap());
+    assert_eq!(eth.remaining(), 0);
+
+    let mut history = TraceHistory::new(
+        ETH,
+        HistoryLimits::new(3 * size_of::<Observed<BudgetedBytes>>(), 3, 1).unwrap(),
+    );
+    let mut expected = VecDeque::new();
+    for _ in 0..3 {
+        let delivery = trace.recv_timeout(WAIT).unwrap();
+        assert_eq!(delivery.generation, eth_input.generation());
+        expected.push_back(delivery.batch.clone());
+        history.append(delivery.batch).unwrap();
+    }
+    let mut recorder = Recorder::start(CheckingWriter { expected }, 3, 1).unwrap();
+    for _ in 0..3 {
+        let delivery = sink.recv_timeout(WAIT).unwrap();
+        assert_eq!(delivery.generation, eth_input.generation());
+        recorder.try_submit(delivery.batch).unwrap();
+    }
+    let mut cursor = None;
+    for (sequence, fixture) in script.iter().enumerate() {
+        let page = history
+            .page_with(PageRequest { cursor, limit: 1 }, |_| true)
+            .unwrap();
+        let event = page.rows[0];
+        assert_eq!(event.id.source, ETH);
+        assert_eq!(event.id.sequence, sequence as u64);
+        assert_eq!(event.channel, fixture.channel);
+        assert_eq!(event.timestamp.ticks, fixture.at_tick);
+        assert_eq!(event.timestamp.domain, ETH_CLOCK);
+        assert_eq!(event.timestamp.origin, TimestampOrigin::Synthetic);
+        assert_eq!(event.timestamp.quality, TimestampQuality::Uncorrelated);
+        assert_eq!(event.direction, fixture.direction);
+        assert_eq!(event.value.as_slice(), fixture.bytes);
+        cursor = page.next;
+    }
+    assert!(cursor.is_none());
+    eth.stop().unwrap();
+    virtual_can.stop().unwrap();
+    assert_eq!(ethernet.stop().sources[0].ingest.accepted_events, 3);
+    assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
+    let status = recorder.finish(WAIT);
+    assert_eq!(status.phase, RecordingPhase::Complete);
+    assert_eq!(status.written_events, 3);
+    assert!(status.worker_exited);
+    assert_eq!(
+        budget.live_bytes(),
+        3 * eth_inline + short.len() + long.len() + jumbo.len()
+    );
+    drop(history);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn stale_or_unknown_session_does_not_consume_fixture() {
+    let config = config();
+    let budget = BatchBudget::new(4096);
+    let old = EthernetCaptureSession::start(config, budget.clone(), &[ETH]).unwrap();
+    let old_input = old.input();
+    old.stop();
+    let current = EthernetCaptureSession::start(config, budget.clone(), &[ETH]).unwrap();
+    let input = current.input();
+    let other = EthernetCaptureSession::start(config, budget.clone(), &[CAN]).unwrap();
+    let other_input = other.input();
+    let bytes = frame::<128>();
+    let script = [fixture(1, &bytes)];
+    let mut eth = adapter(&script);
+    eth.start().unwrap();
+
+    assert_eq!(
+        input.poll_virtual(old_input.generation(), &mut eth, 1),
+        Err(SessionError::StaleGeneration)
+    );
+    assert_eq!(
+        old_input.poll_virtual(old_input.generation(), &mut eth, 1),
+        Err(SessionError::Stopped)
+    );
+    assert_eq!(
+        other_input.poll_virtual(other_input.generation(), &mut eth, 1),
+        Err(SessionError::UnknownSource)
+    );
+    assert_eq!(eth.remaining(), 1);
+    assert_eq!(eth.now_ticks(), 0);
+    assert_eq!(budget.peak_bytes(), 0);
+
+    assert!(input.poll_virtual(input.generation(), &mut eth, 1).unwrap());
+    assert_eq!(eth.remaining(), 0);
+    assert_eq!(
+        input.poll_virtual(input.generation(), &mut eth, 0),
+        Err(SessionError::VirtualEthernet(
+            SyntheticError::ClockMovedBackwards
+        ))
+    );
+    current.stop();
+    other.stop();
+    eth.stop().unwrap();
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn borrowed_adapter_does_not_copy_fixture_bytes() {
+    let bytes = frame::<128>();
+    let script = [fixture(0, &bytes), fixture(0, &bytes)];
+    let mut eth = adapter(&script);
+    assert_eq!(eth.poll(0), Err(IngestError::NotRunning.into()));
+    eth.start().unwrap();
+    for sequence in 0..2 {
+        let event = eth.poll(0).unwrap().unwrap();
+        assert_eq!(event.id.sequence, sequence);
+        assert_eq!(event.value.as_ptr(), bytes.as_ptr());
+    }
+    assert!(eth.poll(0).unwrap().is_none());
+    eth.stop().unwrap();
+    assert_eq!(eth.poll(0), Err(IngestError::Stopped.into()));
+}
+
+#[test]
+fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
+    let config = config();
+    let host = CaptureProviders::new(true);
+    let bytes = frame::<128>();
+    let script = [fixture(0, &bytes), fixture(1, &bytes), fixture(2, &bytes)];
+    let eth_inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+    let can_inline = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+    let common = eth_inline + bytes.len();
+    let manager =
+        ResourceManager::new(MemoryProfile::new(common + can_inline, can_inline, 0).unwrap());
+    let StartedProvider::Ethernet(ethernet) = host
+        .start(
+            ProviderId::SyntheticEthernet,
+            CONTRACT_VERSION,
+            config,
+            manager.flexible_budget(),
+            &[ETH],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+    let StartedProvider::Can(can) = host
+        .start(
+            ProviderId::VirtualCan,
+            CONTRACT_VERSION,
+            config,
+            manager.capture_budget(),
+            &[CAN],
+        )
+        .unwrap()
+    else {
+        panic!("wrong transport");
+    };
+
+    let stalled = ethernet.subscribe(ETH, 1).unwrap();
+    let can_trace = can.subscribe(CAN, 1).unwrap();
+    let eth_input = ethernet.input();
+    let can_input = can.input();
+    let mut eth = adapter(&script);
+    let can_script = fixtures::mixed_classic_fd();
+    let mut virtual_can = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &can_script,
+    )
+    .unwrap();
+    eth.start().unwrap();
+    virtual_can.start().unwrap();
+    assert!(eth_input
+        .poll_virtual(eth_input.generation(), &mut eth, 0)
+        .unwrap());
+    assert_eq!(
+        eth_input.poll_virtual(eth_input.generation(), &mut eth, 1),
+        Err(SessionError::Payload(PayloadError::BudgetExhausted))
+    );
+    assert_eq!(eth.remaining(), 1);
+    assert_eq!(
+        ethernet.status().sources[0]
+            .last_payload_rejection
+            .unwrap()
+            .id
+            .sequence,
+        1
+    );
+
+    for _ in 0..3 {
+        assert!(can_input
+            .poll_virtual(can_input.generation(), &mut virtual_can, 25)
+            .unwrap());
+        let delivery = can_trace.recv_timeout(WAIT).unwrap();
+        assert_eq!(manager.usage().capture_reserve.live_bytes, can_inline);
+        drop(delivery);
+    }
+    assert_eq!(manager.usage().shared.live_bytes, common);
+    let pinned = stalled.recv_timeout(WAIT).unwrap();
+    drop(pinned);
+    assert!(eth_input
+        .poll_virtual(eth_input.generation(), &mut eth, 2)
+        .unwrap());
+    let delivery = stalled.recv_timeout(WAIT).unwrap();
+    assert_eq!(delivery.batch.events()[0].id.sequence, 2);
+    drop(delivery);
+    let done = ethernet.stop();
+    assert_eq!(done.sources[0].ingest.accepted_events, 2);
+    assert_eq!(done.sources[0].payload_rejections, 1);
+    assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
+    let mut recorder = Recorder::start(
+        CheckingWriter {
+            expected: VecDeque::new(),
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    assert!(recorder.report_upstream_loss(done.sources[0].payload_rejections));
+    let status = recorder.finish(WAIT);
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss)
+    );
+    assert_eq!(status.upstream_lost_events, 1);
+    assert!(status.worker_exited);
+    assert_eq!(manager.usage().live_bytes(), 0);
+}

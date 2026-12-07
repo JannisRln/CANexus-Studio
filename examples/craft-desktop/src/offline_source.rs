@@ -22,12 +22,14 @@ use std::{
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, AtomicU8, Ordering},
+        mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant},
 };
+
+use tempfile::TempDir;
 
 use canexus_core::{
     can::CanFrame,
@@ -47,6 +49,7 @@ use canexus_core::{
 
 use crate::{
     capture::{PageRequests, Snapshot, ROW_LIMIT},
+    import,
     signal_store::SignalFeed,
 };
 
@@ -71,6 +74,27 @@ pub enum RecordingSource {
     File(FileSource<BufReader<File>>),
     /// A rolled segment directory.
     Set(SegmentReader),
+    /// A temporary PCAPNG converted from an `.asc`, `.blf` or `.mf4` log.
+    Imported(Box<ImportedSource>),
+}
+
+/// Converted log together with the temporary directory that holds it.
+///
+/// Field order matters: the reader (and its open file) drops before the
+/// directory is removed, which Windows requires.
+pub struct ImportedSource {
+    source: FileSource<BufReader<File>>,
+    _temp: TempDir,
+}
+
+impl ImportedSource {
+    /// Pairs an opened temporary PCAPNG with its owning directory.
+    pub(crate) const fn new(source: FileSource<BufReader<File>>, temp: TempDir) -> Self {
+        Self {
+            source,
+            _temp: temp,
+        }
+    }
 }
 
 impl FrameSource for RecordingSource {
@@ -78,6 +102,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.next_frame(),
             Self::Set(source) => source.next_frame(),
+            Self::Imported(source) => source.source.next_frame(),
         }
     }
 
@@ -85,6 +110,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.seek_to_time(timeline_ns),
             Self::Set(source) => source.seek_to_time(timeline_ns),
+            Self::Imported(source) => source.source.seek_to_time(timeline_ns),
         }
     }
 
@@ -92,6 +118,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.bounds(),
             Self::Set(source) => source.bounds(),
+            Self::Imported(source) => source.source.bounds(),
         }
     }
 }
@@ -131,9 +158,38 @@ impl std::fmt::Display for OpenError {
 pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
+    phase: AtomicU8,
+}
+
+/// Import phase shown next to the progress bar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Indexing a PCAPNG file or set (also the final step of an import).
+    Indexing = 0,
+    /// Import pass 1: collecting channels.
+    Scanning = 1,
+    /// Import pass 2: writing the temporary PCAPNG.
+    Converting = 2,
 }
 
 impl Progress {
+    /// Starts a new phase with `total` bytes to process.
+    pub(crate) fn begin(&self, phase: Phase, total: u64) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    /// Current phase.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => Phase::Scanning,
+            2 => Phase::Converting,
+            _ => Phase::Indexing,
+        }
+    }
+
     /// Bytes indexed so far and the total to index.
     #[must_use]
     pub fn get(&self) -> (u64, u64) {
@@ -145,9 +201,18 @@ impl Progress {
 }
 
 /// `Read` adapter counting bytes for progress.
-struct Counting<R> {
-    inner: R,
-    progress: Arc<Progress>,
+pub(crate) struct Counting<R> {
+    pub(crate) inner: R,
+    pub(crate) progress: Arc<Progress>,
+}
+
+impl<R: io::Seek> io::Seek for Counting<R> {
+    /// Seeks the inner reader; progress follows the absolute position.
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        let absolute = self.inner.seek(position)?;
+        self.progress.done.store(absolute, Ordering::Relaxed);
+        Ok(absolute)
+    }
 }
 
 impl<R: Read> Read for Counting<R> {
@@ -211,16 +276,29 @@ fn read_error(error: &IndexError) -> OpenError {
     }
 }
 
-fn io_error(path: &Path, error: &io::Error) -> OpenError {
+pub(crate) fn io_error(path: &Path, error: &io::Error) -> OpenError {
     OpenError::Failed(format!("Cannot open {}: {error}", path.display()))
 }
 
-/// Opens a `.pcapng` file or segment directory and builds its index.
+/// Opens a `.pcapng` file or segment directory and builds its index. A
+/// `.asc`, `.blf` or `.mf4` log is first converted to a temporary PCAPNG
+/// (see [`import`]).
 ///
 /// Blocking; run it on a worker thread (see [`OpenJob`]). Incomplete
 /// recordings still open: their problems are returned as warnings.
+#[cfg(test)]
 pub fn open_recording(
     path: &Path,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+) -> Result<OpenedRecording, OpenError> {
+    open_recording_in(path, &std::env::temp_dir(), cancel, progress)
+}
+
+/// Like [`open_recording`]; imported logs are converted below `temp_parent`.
+pub(crate) fn open_recording_in(
+    path: &Path,
+    temp_parent: &Path,
     cancel: &CancelToken,
     progress: &Arc<Progress>,
 ) -> Result<OpenedRecording, OpenError> {
@@ -230,6 +308,17 @@ pub fn open_recording(
         |n| n.to_string_lossy().into(),
     );
     let limits = ReaderLimits::default();
+    if let Some(format) = import::format_of(path).filter(|_| metadata.is_file()) {
+        return import::open_import_in(
+            path,
+            format,
+            &label,
+            temp_parent,
+            cancel,
+            progress,
+            &mut |_| {},
+        );
+    }
     if metadata.is_dir() {
         open_set(path, label, cancel, progress, limits)
     } else {
@@ -237,7 +326,7 @@ pub fn open_recording(
     }
 }
 
-fn open_file(
+pub(crate) fn open_file(
     path: &Path,
     label: String,
     cancel: &CancelToken,
@@ -391,26 +480,43 @@ pub struct OpenJob {
     cancel: CancelToken,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<OpenedRecording, OpenError>>>>,
+    /// Set by the worker after it has stored its outcome (see [`wait_finished`](Self::wait_finished)).
+    finished: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl OpenJob {
     /// Starts indexing `path` on a worker thread.
     pub fn start(path: PathBuf) -> io::Result<Self> {
+        Self::start_in(path, std::env::temp_dir())
+    }
+
+    /// Like [`start`](Self::start); imports are converted below `temp_parent`.
+    pub(crate) fn start_in(path: PathBuf, temp_parent: PathBuf) -> io::Result<Self> {
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
-        let (worker_cancel, worker_progress, slot) =
-            (cancel.clone(), Arc::clone(&progress), Arc::clone(&result));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let (worker_cancel, worker_progress, slot, done) = (
+            cancel.clone(),
+            Arc::clone(&progress),
+            Arc::clone(&result),
+            Arc::clone(&finished),
+        );
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
-                let outcome = open_recording(&path, &worker_cancel, &worker_progress);
+                let outcome =
+                    open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
                 *lock(&slot) = Some(outcome);
+                let (flag, signal) = &*done;
+                *lock(flag) = true;
+                signal.notify_all();
             })?;
         Ok(Self {
             cancel,
             progress,
             result,
+            finished,
         })
     }
 
@@ -419,10 +525,37 @@ impl OpenJob {
         self.cancel.cancel();
     }
 
+    /// Waits at most `timeout` until the worker has finished. A cancelled
+    /// import has removed its temporary output by then. Returns `true` when
+    /// the worker finished. Intended for the exit path only.
+    #[must_use]
+    pub fn wait_finished(&self, timeout: Duration) -> bool {
+        let (flag, signal) = &*self.finished;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock(flag);
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            done = match signal.wait_timeout(done, remaining) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+
     /// Bytes indexed and total bytes.
     #[must_use]
     pub fn progress(&self) -> (u64, u64) {
         self.progress.get()
+    }
+
+    /// Current phase (scanning, converting or indexing).
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.progress.phase()
     }
 
     /// Takes the result once finished.
@@ -456,6 +589,33 @@ pub struct PlayerStatus {
     pub truncated: bool,
     /// Recoverable invalid packets skipped.
     pub skipped_invalid: u64,
+    /// Active playback range relative to the first frame (inclusive).
+    pub range_ns: Option<(u64, u64)>,
+    /// Whether looping is enabled.
+    pub looping: bool,
+    /// Completed loop wraps.
+    pub loop_iterations: u64,
+    /// Rejection of the most recent range or loop command; the previous
+    /// range and loop setting stay active. Cleared by the next accepted one.
+    pub range_error: Option<ReplayError>,
+}
+
+/// Readable message for a rejected range or loop command.
+#[must_use]
+pub fn range_error_text(error: ReplayError) -> String {
+    match error {
+        ReplayError::InvalidRange => {
+            "Range rejected: start must be before end; previous range kept".into()
+        }
+        ReplayError::RangeOutOfBounds => {
+            "Range rejected: outside the recording; previous range kept".into()
+        }
+        ReplayError::LoopNeedsBounds => {
+            "Loop rejected: it needs a range or a recording with known bounds".into()
+        }
+        ReplayError::Source(error) => format!("Replay stopped: {error}"),
+        other => format!("Replay error: {other:?}"),
+    }
 }
 
 /// Deterministic replay controller: engine plus bounded Trace window.
@@ -471,6 +631,7 @@ pub struct OfflinePlayer<S: FrameSource> {
     total_frames: u64,
     dirty: bool,
     error: Option<String>,
+    range_error: Option<ReplayError>,
     signals: Option<SignalFeed>,
 }
 
@@ -491,6 +652,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             total_frames,
             dirty: true,
             error: None,
+            range_error: None,
             signals: None,
         })
     }
@@ -555,6 +717,37 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.dirty = true;
     }
 
+    /// Restricts playback to `range` (nanoseconds relative to the first
+    /// frame) or clears it with `None`. A rejected range keeps the previous
+    /// one and is reported through [`PlayerStatus::range_error`].
+    pub fn set_range(&mut self, now: Duration, range: Option<(u64, u64)>) {
+        let first = self.first_ns;
+        let absolute =
+            range.map(|(start, end)| (first.saturating_add(start), first.saturating_add(end)));
+        match self.engine.set_range(now, absolute) {
+            Ok(()) => {
+                self.range_error = None;
+                // The position may have snapped into the new range.
+                self.window.clear();
+                if let Some(feed) = &self.signals {
+                    feed.reset();
+                }
+            }
+            Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
+            Err(error) => self.range_error = Some(error),
+        }
+        self.dirty = true;
+    }
+
+    /// Enables or disables looping; a rejection keeps the previous setting.
+    pub fn set_loop(&mut self, now: Duration, enabled: bool) {
+        match self.engine.set_loop(now, enabled) {
+            Ok(()) => self.range_error = None,
+            Err(error) => self.range_error = Some(error),
+        }
+        self.dirty = true;
+    }
+
     /// Emits the frames due at `now` into the window (bounded work).
     ///
     /// Returns how long to wait until the next frame is due, if known.
@@ -603,6 +796,15 @@ impl<S: FrameSource> OfflinePlayer<S> {
             total_frames: self.total_frames,
             truncated: self.engine.truncated(),
             skipped_invalid: self.engine.skipped_invalid(),
+            range_ns: self.engine.range().map(|(start, end)| {
+                (
+                    start.saturating_sub(self.first_ns),
+                    end.saturating_sub(self.first_ns),
+                )
+            }),
+            looping: self.engine.looping(),
+            loop_iterations: self.engine.loop_iterations(),
+            range_error: self.range_error,
         }
     }
 
@@ -675,6 +877,8 @@ enum Command {
     Pause,
     Speed(Speed),
     Seek(u64),
+    Range(Option<(u64, u64)>),
+    Loop(bool),
     Close,
 }
 
@@ -687,6 +891,7 @@ pub struct OfflineSession {
     status: Arc<Mutex<PlayerStatus>>,
     label: String,
     warnings: Vec<String>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl OfflineSession {
@@ -717,7 +922,7 @@ impl OfflineSession {
         let (commands, receiver) = mpsc::channel();
         let (worker_output, worker_pages, worker_status) =
             (Arc::clone(&output), Arc::clone(&pages), Arc::clone(&status));
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("offline-replay".into())
             .spawn(move || {
                 run_worker(
@@ -737,7 +942,25 @@ impl OfflineSession {
             status,
             label,
             warnings,
+            worker: Some(worker),
         })
+    }
+
+    /// Closes the session and waits up to `timeout` for the worker to exit, so
+    /// that a temporary import directory is removed before the process ends.
+    /// Dropping alone never waits.
+    pub fn shutdown(mut self, timeout: Duration) {
+        let worker = self.worker.take();
+        drop(self);
+        if let Some(worker) = worker {
+            let deadline = Instant::now() + timeout;
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
     }
 
     /// Display name of the recording.
@@ -788,6 +1011,18 @@ impl OfflineSession {
     /// Seeks `relative_ns` after the first frame.
     pub fn seek(&self, relative_ns: u64) {
         let _ = self.commands.send(Command::Seek(relative_ns));
+    }
+
+    /// Restricts playback to `(start, end)` nanoseconds after the first
+    /// frame, or clears the range with `None`. Never blocks; a rejection is
+    /// reported through [`PlayerStatus::range_error`].
+    pub fn set_range(&self, range: Option<(u64, u64)>) {
+        let _ = self.commands.send(Command::Range(range));
+    }
+
+    /// Enables or disables looping over the active range or recording.
+    pub fn set_loop(&self, enabled: bool) {
+        let _ = self.commands.send(Command::Loop(enabled));
     }
 }
 
@@ -854,6 +1089,8 @@ fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: D
         Command::Pause => player.pause(now),
         Command::Speed(speed) => player.set_speed(now, speed),
         Command::Seek(relative_ns) => player.seek(now, relative_ns),
+        Command::Range(range) => player.set_range(now, range),
+        Command::Loop(enabled) => player.set_loop(now, enabled),
         Command::Close => {}
     }
 }
@@ -1179,5 +1416,115 @@ mod tests {
             session.status().position_ns == 100 * STEP_NS
         });
         drop(session);
+    }
+    #[test]
+    fn player_range_and_loop_commands_report_typed_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 50, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let now = Duration::ZERO;
+        player.set_range(now, Some((10 * STEP_NS, 20 * STEP_NS)));
+        let status = player.status(now);
+        assert_eq!(status.range_ns, Some((10 * STEP_NS, 20 * STEP_NS)));
+        assert_eq!(status.position_ns, 10 * STEP_NS);
+        assert_eq!(status.range_error, None);
+        // Rejected ranges keep the previous one and report the typed error.
+        player.set_range(now, Some((20 * STEP_NS, 20 * STEP_NS)));
+        assert_eq!(
+            player.status(now).range_error,
+            Some(ReplayError::InvalidRange)
+        );
+        assert_eq!(player.status(now).range_ns, status.range_ns);
+        player.set_range(now, Some((10 * STEP_NS, 5_000 * STEP_NS)));
+        assert_eq!(
+            player.status(now).range_error,
+            Some(ReplayError::RangeOutOfBounds)
+        );
+        assert_eq!(player.status(now).range_ns, status.range_ns);
+        // Loop toggle and clearing; an accepted command clears the error.
+        player.set_loop(now, true);
+        assert!(player.status(now).looping);
+        assert_eq!(player.status(now).range_error, None);
+        player.set_range(now, None);
+        let cleared = player.status(now);
+        assert_eq!(cleared.range_ns, None);
+        assert!(cleared.looping);
+        player.set_loop(now, false);
+        assert!(!player.status(now).looping);
+    }
+
+    #[test]
+    fn player_loop_wraps_inside_the_range_and_counts_iterations() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 50, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.set_range(Duration::ZERO, Some((10 * STEP_NS, 20 * STEP_NS)));
+        player.set_loop(Duration::ZERO, true);
+        player.play(Duration::ZERO);
+        for _ in 0..200 {
+            player.poll(Duration::ZERO);
+            if player.status(Duration::ZERO).loop_iterations >= 2 {
+                break;
+            }
+        }
+        let status = player.status(Duration::ZERO);
+        assert!(status.loop_iterations >= 2);
+        assert_eq!(status.state, ReplayState::Playing);
+        let snapshot = player.snapshot(PageRequests::default());
+        assert!(snapshot
+            .rows
+            .iter()
+            .all(|row| (10..=20).contains(&row.timestamp.ticks)));
+    }
+
+    #[test]
+    fn worker_session_applies_range_and_loop_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 50, 1 << 20);
+        let session = OfflineSession::start(open(&set).unwrap()).unwrap();
+        let wait_until = |what: &str, check: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !check() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        session.set_range(Some((10 * STEP_NS, 20 * STEP_NS)));
+        wait_until("range", &|| {
+            session.status().range_ns == Some((10 * STEP_NS, 20 * STEP_NS))
+        });
+        session.set_range(Some((30 * STEP_NS, 10 * STEP_NS)));
+        wait_until("error", &|| {
+            session.status().range_error == Some(ReplayError::InvalidRange)
+        });
+        assert_eq!(
+            session.status().range_ns,
+            Some((10 * STEP_NS, 20 * STEP_NS))
+        );
+        session.set_speed(Speed::Unbounded);
+        session.set_loop(true);
+        session.play();
+        wait_until("iterations", &|| session.status().loop_iterations >= 2);
+        assert!(session.status().looping);
+        session.set_loop(false);
+        session.set_range(None);
+        wait_until("cleared", &|| {
+            let status = session.status();
+            status.range_ns.is_none() && !status.looping
+        });
+        drop(session);
+    }
+
+    #[test]
+    fn range_errors_have_readable_messages() {
+        for error in [
+            ReplayError::InvalidRange,
+            ReplayError::RangeOutOfBounds,
+            ReplayError::LoopNeedsBounds,
+        ] {
+            let text = range_error_text(error);
+            assert!(!text.contains("Replay error"), "{text}");
+        }
     }
 }

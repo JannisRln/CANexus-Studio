@@ -19,7 +19,7 @@ Historical decision record. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes th
 | 7 | Extensible, protocol-agnostic flashing framework | REQ-FLASH-001 | [Diagnostics](13-diagnostics-flashing-simulation.md) |
 | 8 | Fully stateful virtual UDS ECU | REQ-SIM-001 | [Diagnostics](13-diagnostics-flashing-simulation.md) |
 | 9 | Automated XCP calibration workflows | REQ-XCP-006 | [XCP/CANopen](14-xcp-canopen.md) |
-| 10 | Multiple A2Ls/ECUs with compatibility/version checking | REQ-XCP-007 | [XCP/CANopen](14-xcp-canopen.md) |
+| 10 | Multiple A2Ls/ECUs with compatibility/version checking (ELF-first, optional A2L per ADR-007 owner clarification 2026-12-05) | REQ-XCP-007 | [XCP/CANopen](14-xcp-canopen.md) |
 | 11 | Graphical CANopen network management | REQ-OPEN-006 | [XCP/CANopen](14-xcp-canopen.md) |
 | 12 | Isolated Python worker process per script session | REQ-SCR-022 | [Python/tests](15-python-tests-editor.md) |
 | 13 | External editor (e.g., VS Code), no full integrated Python editor | REQ-SCR-023 | [Python/tests](15-python-tests-editor.md) |
@@ -38,7 +38,7 @@ Historical decision record. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes th
 | CR-016 | ODX/PDX/CDD/vendor support vs licensing and varied format versions | Modular readers and explicit compatibility matrix; support claims require real authorized fixtures. |
 | CR-017 | Universal flashing vs ECU/vendor-specific safety and recovery constraints | Core provides workflows/safety contracts, while adapters provide transport, algorithm and validation; no generic rollback promise. |
 | CR-018 | Stateful UDS simulation and flashing share protocol semantics but have different safety models | Reuse service/state abstractions while keeping simulated and real transport authorization strictly separate. |
-| CR-019 | Automated XCP writes and uncertain A2L identity can corrupt calibration | Block unsafe writes on mismatch; unknown identity requires explicit risk decision and supported verification mechanisms. |
+| CR-019 | Automated XCP writes and uncertain A2L identity can corrupt calibration | Superseded by ADR-007: unknown identity is explicitly unverified; confirmed mismatch requires acknowledgement before risky writes, with normal access checks always applied. |
 | CR-020 | Graphical CANopen scanning/configuration can unexpectedly modify live nodes | Discovery defaults read-only, active NMT/SDO writes require explicit authorization and status. |
 | CR-021 | Per-session Python isolation vs fast startup and RAM use | Lazy worker spawning, reusable package distribution, bounded queues and lifecycle metrics; no shared interpreter state between sessions. |
 | CR-022 | No embedded script editor vs user need for debugging and one-click scripting | External-editor launch, logs/tracebacks, source links and optional debug adapter, not full internal editor. |
@@ -53,7 +53,7 @@ Historical decision record. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes th
 3. **Diagnostic format fixture:** ODX/PDX and authorized CDD/vendor samples, unsupported-feature reporting and raw-vs-form equivalence.
 4. **Flashing safety fixture:** simulated target, invalid firmware, interrupted transfer and permission failure; no unverified physical-ECU recovery claim.
 5. **UDS simulation fixture:** sessions, DIDs, DTCs, security states, timing and reproducible headless test.
-6. **XCP fixture:** two ECU sessions and A2Ls, identity match/mismatch/unknown, automated calibration validation and write guards.
+6. **XCP fixture:** two ECU sessions and ELF artifacts with optional metadata, identity match/mismatch/unknown, automated calibration validation and write guards.
 7. **CANopen fixture:** multi-node discovery, NMT/Heartbeat, Object Dictionary, authorized SDO, disconnect/abort.
 8. **Python fixture:** two isolated worker processes, crash one, verify capture and second worker remain functional, GUI/CLI Python function test parity.
 9. **Command fixture:** configurable shortcuts, macro and plugin commands sharing one dispatcher; no bypass of transmit/flash permission checks.
@@ -66,7 +66,7 @@ Historical decision record. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes th
 - Exact ODX/PDX/CDD versions, permitted vendor formats and source-to-service normalization.
 - Flash strategy contracts, hardware safety, allowed cancellation points and recovery guarantees.
 - Virtual ECU state storage and script extension semantics.
-- A2L-to-ECU identity methodology and what happens on unknown match.
+- ELF-build-to-ECU identity methodology and what happens on unknown match.
 - CANopen node scanning and active-change permission policy.
 - Python interpreter delivery, dependency management, IPC and process isolation strength.
 - Test function discovery convention (e.g., pytest-style vs native) and result schema.

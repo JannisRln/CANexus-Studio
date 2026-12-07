@@ -22,14 +22,17 @@ use std::{
     time::Duration,
 };
 
+use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
+
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
-    event::ChannelId,
+    event::{ChannelId, Observed},
     time::TimestampOrigin,
     transmit::{
-        DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
-        TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
+        sequence::SequenceDefinition, DisposeReason, JobId, RequestId, TargetKind, TxAuthorization,
+        TxConfig, TxEvent, TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler,
+        TxTimestampKind,
     },
 };
 
@@ -43,6 +46,9 @@ pub const STATUS_ROW_LIMIT: usize = 256;
 const JOB_MAP_LIMIT: usize = 1024;
 /// Lateness up to this value is not counted as late (host loop granularity).
 pub const LATE_TOLERANCE: Duration = Duration::from_millis(5);
+/// Polling period of running sequences (a Wait step's due time has no
+/// scheduler job, so the worker must wake without bus traffic).
+pub const SEQUENCE_POLL: Duration = Duration::from_millis(10);
 /// Maximum scheduler events consumed per collection pass.
 const EVENT_BATCH: usize = 256;
 
@@ -94,6 +100,100 @@ pub enum RowJob {
     },
 }
 
+/// What the worker knows about one Send row: the data a trigger needs to
+/// start the row's job without a UI round trip.
+#[derive(Clone, Debug)]
+pub struct RowDefinition {
+    /// Row name shown in notifications.
+    pub name: String,
+    /// The job the row would start now, or why it cannot start.
+    pub job: Result<RowJob, String>,
+}
+
+/// Worker-side registry of Send row definitions, keyed by row id.
+///
+/// The UI replaces it wholesale (at most [`crate::send_model::MAX_ROWS`]
+/// entries, so it is bounded by construction); the capture worker only reads
+/// one entry at the moment a trigger fires. A row that was deleted is gone,
+/// so a trigger referencing it is refused.
+///
+/// Edits are versioned: the UI bumps the *edit generation* synchronously
+/// when a row changes ([`Self::mark_edited`]) and stores the generation it
+/// published ([`Self::replace`]). While `published < edit` the registry is
+/// [stale](Self::is_stale) and the worker refuses trigger starts instead of
+/// sending an old definition.
+#[derive(Debug, Default)]
+pub struct JobTable {
+    rows: std::sync::Mutex<BTreeMap<RowId, RowDefinition>>,
+    edit_generation: std::sync::atomic::AtomicU64,
+    published_generation: std::sync::atomic::AtomicU64,
+}
+
+impl JobTable {
+    /// Records that a row changed; returns the new edit generation.
+    pub fn mark_edited(&self) -> u64 {
+        self.edit_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Whether an edit has not been published yet.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < self
+                .edit_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Replaces the rows with the state of edit generation `generation`
+    /// without blocking. Returns `false` (nothing changed) if the worker is
+    /// reading right now; the caller retries on the next frame. The previous
+    /// map is dropped after the lock is released.
+    pub fn replace(&self, rows: BTreeMap<RowId, RowDefinition>, generation: u64) -> bool {
+        let old = match self.rows.try_lock() {
+            Ok(mut guard) => std::mem::replace(&mut *guard, rows),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::replace(&mut *poisoned.into_inner(), rows)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.published_generation
+            .fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
+        drop(old);
+        true
+    }
+
+    /// The current edit generation, for tests.
+    #[cfg(test)]
+    pub(crate) fn edit_generation(&self) -> u64 {
+        self.edit_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Holds the row lock like a reading worker, for tests.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RowId, RowDefinition>> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The definition of one row (worker side; clones a single entry).
+    #[must_use]
+    pub fn get(&self, row: RowId) -> Option<RowDefinition> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&row)
+            .cloned()
+    }
+}
+
+/// Shared handle to the [`JobTable`].
+pub type JobRegistry = std::sync::Arc<JobTable>;
+
 /// A request from the UI thread to the transmit engine.
 #[derive(Clone, Debug)]
 pub enum TxCommand {
@@ -120,6 +220,16 @@ pub enum TxCommand {
         /// Physical values of the now-active signals.
         values: Vec<(String, f64)>,
     },
+    /// Starts a validated sequence (REQ-TX-001/004). Refused unless armed;
+    /// every send step uses the scheduler's authorization path.
+    SeqStart {
+        /// Sequence identity chosen by the UI.
+        id: SeqId,
+        /// Definition snapshot taken when the user pressed Start.
+        def: Box<SequenceDefinition>,
+    },
+    /// Cancels one running sequence.
+    SeqStop(SeqId),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -217,6 +327,9 @@ pub struct Totals {
     pub pending: usize,
 }
 
+/// Per-sequence status map of a snapshot.
+pub type SeqStatusMap = BTreeMap<SeqId, SeqStatus>;
+
 /// Snapshot published to the UI.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TxStatus {
@@ -234,6 +347,10 @@ pub struct TxStatus {
     pub notice: Option<String>,
     /// Aggregate counters.
     pub totals: Totals,
+    /// Per-sequence state (bounded).
+    pub sequences: SeqStatusMap,
+    /// Most recent sequence events, oldest first.
+    pub sequence_log: Vec<SeqLogEntry>,
 }
 
 /// Active DBC job data needed for in-place updates and restarts.
@@ -264,6 +381,7 @@ pub struct TxEngine {
     notice: Option<String>,
     dirty: bool,
     now: Duration,
+    sequences: SequenceHost,
 }
 
 impl Default for TxEngine {
@@ -303,12 +421,53 @@ impl TxEngine {
             notice: None,
             dirty: true,
             now: Duration::ZERO,
+            sequences: SequenceHost::new(),
         }
+    }
+
+    /// Whether transmission is currently armed (the check a manual Start and
+    /// a trigger-initiated start both rely on).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed && !self.disposed
+    }
+
+    /// Whether the row currently has a running job.
+    #[must_use]
+    pub fn is_running(&self, row: RowId) -> bool {
+        self.running.contains_key(&row)
+    }
+
+    /// Last start error of the row, if its start was refused.
+    #[must_use]
+    pub fn row_error(&self, row: RowId) -> Option<String> {
+        self.rows.get(&row).and_then(|status| status.error.clone())
     }
 
     /// Whether the status changed since the last [`Self::take_dirty`].
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        let engine = std::mem::take(&mut self.dirty);
+        let sequences = self.sequences.take_dirty();
+        engine || sequences
+    }
+
+    /// Whether the sequence currently executes.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_sequence_running(&self, id: SeqId) -> bool {
+        self.sequences.is_running(id)
+    }
+
+    /// Feeds delivered frames to sequences that wait for a condition. Frames
+    /// are never evaluated while disarmed or after dispose (no runner exists).
+    pub fn feed_frames(&mut self, frames: &[Observed<CanFrame>], now: Duration) {
+        if self.disposed {
+            return;
+        }
+        self.now = self.now.max(now);
+        self.sequences
+            .on_frames(frames, self.now, &mut self.scheduler);
+        self.collect_events();
     }
 
     /// Applies one UI command at engine time `now`.
@@ -332,6 +491,12 @@ impl TxEngine {
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
+            TxCommand::SeqStart { id, def } => {
+                let armed = self.is_armed();
+                self.sequences
+                    .start(id, *def, armed, &mut self.scheduler, self.now);
+            }
+            TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
         }
         self.collect_events();
     }
@@ -345,6 +510,7 @@ impl TxEngine {
             return Vec::new();
         }
         self.now = self.now.max(now);
+        self.sequences.on_time(self.now, &mut self.scheduler);
         match self.scheduler.poll(now) {
             Ok(requests) => self.outbox.extend(requests),
             Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
@@ -393,7 +559,15 @@ impl TxEngine {
         if self.disposed {
             None
         } else if self.outbox.is_empty() {
-            self.scheduler.next_due()
+            // Runners expose no deadline, so active sequences are polled.
+            let poll = self
+                .sequences
+                .has_active()
+                .then(|| self.now + SEQUENCE_POLL);
+            match (self.scheduler.next_due(), poll) {
+                (Some(due), Some(poll)) => Some(due.min(poll)),
+                (due, poll) => due.or(poll),
+            }
         } else {
             Some(Duration::ZERO)
         }
@@ -401,6 +575,7 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
+        self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.dispose(reason);
         self.armed = false;
         self.disposed = true;
@@ -450,6 +625,8 @@ impl TxEngine {
                 cancelled: stats.cancelled,
                 pending: self.scheduler.pending_requests(),
             },
+            sequences: self.sequences.status(),
+            sequence_log: self.sequences.log(),
         }
     }
 
@@ -559,6 +736,8 @@ impl TxEngine {
     }
 
     fn stop_every_job(&mut self) {
+        // Sequences first, so none can start another send after the stop.
+        self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.stop_all();
         for row in self.running.keys().copied().collect::<Vec<_>>() {
             self.status_mut(row).state = RowState::Stopped;

@@ -115,6 +115,8 @@ pub enum UdsError {
     P2Timeout,
     /// No response within P2* after responsePending.
     P2StarTimeout,
+    /// The opt-in absolute deadline for the whole request was reached.
+    TransactionTimeout,
     /// More NRC 0x78 than `max_pending`.
     PendingLimit,
     /// Response SID or negative-response target differs from the request.
@@ -295,6 +297,7 @@ enum Phase {
     Response {
         started: Duration,
         deadline: Duration,
+        transfer_started: bool,
     },
 }
 
@@ -305,6 +308,7 @@ pub struct Client {
     active: Option<(Request, Vec<u8>)>,
     pending: u8,
     last_time: Duration,
+    transaction_deadline: Option<Duration>,
 }
 
 impl Client {
@@ -323,6 +327,7 @@ impl Client {
             active: None,
             pending: 0,
             last_time: now,
+            transaction_deadline: None,
         })
     }
 
@@ -359,7 +364,7 @@ impl Client {
             Phase::Idle => Status::Idle,
             Phase::Confirm { .. } => Status::WaitingConfirmation,
             Phase::Response { deadline, .. } => Status::WaitingResponse {
-                deadline,
+                deadline: self.effective_deadline(deadline),
                 pending: self.pending,
             },
         }
@@ -368,7 +373,13 @@ impl Client {
     fn finish(&mut self) -> Option<(Request, Vec<u8>)> {
         self.phase = Phase::Idle;
         self.pending = 0;
+        self.transaction_deadline = None;
         self.active.take()
+    }
+
+    fn effective_deadline(&self, phase_deadline: Duration) -> Duration {
+        self.transaction_deadline
+            .map_or(phase_deadline, |limit| phase_deadline.min(limit))
     }
 
     fn fail<T>(&mut self, error: UdsError) -> Result<T, UdsError> {
@@ -381,6 +392,12 @@ impl Client {
             return self.fail(UdsError::ClockRegressed);
         }
         self.last_time = now;
+        if self
+            .transaction_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return self.fail(UdsError::TransactionTimeout);
+        }
         match self.phase {
             Phase::Confirm { deadline } if now >= deadline => {
                 self.fail(UdsError::ConfirmationTimeout)
@@ -407,6 +424,40 @@ impl Client {
         request: Request,
         now: Duration,
     ) -> Result<Proposal, UdsError> {
+        self.begin_inner(authorization, request, now, None)
+    }
+
+    /// Starts a request with an opt-in absolute deadline measured from `now`.
+    /// This finite timeout covers transmission confirmation, response waits,
+    /// pending NRCs, and any owner-reported segmented response transfer.
+    /// Expiry is inclusive and wins ties with phase deadlines, including a
+    /// suppressed-positive completion. Existing [`Client::begin`] remains
+    /// governed only by P2/P2* and confirmation timing.
+    pub fn begin_with_timeout(
+        &mut self,
+        authorization: &Authorization,
+        request: Request,
+        now: Duration,
+        timeout: Duration,
+    ) -> Result<Proposal, UdsError> {
+        if timeout.is_zero() {
+            return Err(UdsError::InvalidConfig);
+        }
+        self.begin_inner(
+            authorization,
+            request,
+            now,
+            Some(now.saturating_add(timeout)),
+        )
+    }
+
+    fn begin_inner(
+        &mut self,
+        authorization: &Authorization,
+        request: Request,
+        now: Duration,
+        transaction_deadline: Option<Duration>,
+    ) -> Result<Proposal, UdsError> {
         if !authorization.permits(&request) {
             return Err(UdsError::NotAuthorized { sid: request.sid() });
         }
@@ -420,6 +471,7 @@ impl Client {
             .encode(self.config.max_payload)
             .map_err(UdsError::Encode)?;
         self.last_time = now;
+        self.transaction_deadline = transaction_deadline;
         self.phase = Phase::Confirm {
             deadline: now.saturating_add(self.config.confirmation_timeout),
         };
@@ -439,6 +491,7 @@ impl Client {
         self.phase = Phase::Response {
             started: now,
             deadline: now.saturating_add(self.config.p2),
+            transfer_started: false,
         };
         Ok(())
     }
@@ -459,7 +512,12 @@ impl Client {
                 self.last_time = now;
                 return Ok(Tick::Idle);
             }
-            Phase::Response { started, deadline } if now >= deadline && now >= self.last_time => {
+            Phase::Response {
+                started, deadline, ..
+            } if now >= deadline
+                && now >= self.last_time
+                && self.transaction_deadline.is_none_or(|limit| now < limit) =>
+            {
                 if let Some((request, _)) = &self.active {
                     if request.suppresses_positive_response() && self.pending == 0 {
                         self.last_time = now;
@@ -480,9 +538,9 @@ impl Client {
         }
         self.advance(now)?;
         match self.phase {
-            Phase::Response { deadline, .. } | Phase::Confirm { deadline } => {
-                Ok(Tick::Waiting { deadline })
-            }
+            Phase::Response { deadline, .. } | Phase::Confirm { deadline } => Ok(Tick::Waiting {
+                deadline: self.effective_deadline(deadline),
+            }),
             Phase::Idle => Ok(Tick::Idle),
         }
     }
@@ -545,6 +603,7 @@ impl Client {
                 self.phase = Phase::Response {
                     started,
                     deadline: now.saturating_add(self.config.p2_star),
+                    transfer_started: false,
                 };
                 return Ok(None);
             }
@@ -559,6 +618,52 @@ impl Client {
             pending_count,
             elapsed: now.saturating_sub(started),
         }))
+    }
+
+    /// Notifies the client that the owner observed the beginning of a
+    /// segmented response. `prefix` must contain at least three UDS bytes and
+    /// identify the expected positive SID or a negative response for the
+    /// expected request SID. A matching notification received before the
+    /// current deadline replaces it with `now + transfer_timeout` once;
+    /// repeated notifications never extend it. Returns whether it was
+    /// accepted. The owner should call this only after confirming a segmented
+    /// response start at its transport layer.
+    pub fn on_response_start(
+        &mut self,
+        prefix: &[u8],
+        now: Duration,
+        transfer_timeout: Duration,
+    ) -> Result<bool, UdsError> {
+        if matches!(self.phase, Phase::Idle) {
+            return Err(UdsError::NoRequest);
+        }
+        self.advance(now)?;
+        let Phase::Response {
+            started,
+            transfer_started,
+            ..
+        } = self.phase
+        else {
+            return self.fail(UdsError::UnexpectedConfirmation);
+        };
+        if transfer_started || transfer_timeout.is_zero() || prefix.len() < 3 {
+            return Ok(false);
+        }
+        let Some((request, _)) = &self.active else {
+            return self.fail(UdsError::NoRequest);
+        };
+        let expected_sid = request.sid();
+        if prefix[0] != expected_sid.wrapping_add(0x40)
+            && !(prefix[0] == 0x7f && prefix[1] == expected_sid)
+        {
+            return Ok(false);
+        }
+        self.phase = Phase::Response {
+            started,
+            deadline: now.saturating_add(transfer_timeout),
+            transfer_started: true,
+        };
+        Ok(true)
     }
 }
 

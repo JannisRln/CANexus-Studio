@@ -4,12 +4,22 @@
 //! the running virtual capture through a [`TxLink`]. It never blocks: commands
 //! go through a bounded queue and the status is a published snapshot.
 //!
+//! Row edits mark the job registry stale synchronously (see
+//! [`SendPanel::mark_rows_edited`]). The only remaining window is inside one
+//! row's widget code on the UI thread, between a widget mutating the row and
+//! the bump right after that row is drawn: microseconds, bounded by one row.
+//! Trigger starts in that window can still see the previous definition; the
+//! post-draw comparison is the final safety net.
+//!
 //! Nothing is sent until the user arms transmission in this panel. The armed
 //! flag is session state: it is not persisted, it is cleared whenever the
 //! capture ends or restarts, and the engine refuses starts while disarmed even
 //! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -22,18 +32,36 @@ use crate::{
     dbc_library::DbcLibrary,
     diagnostics::hex,
     send_engine::{
-        RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE, VIRTUAL_CHANNELS,
+        RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE,
+        VIRTUAL_CHANNELS,
     },
+    send_list_file,
     send_model::{
         active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
         SendMode, SendRow, MAX_DATA_BYTES, MAX_DELAY_MS, MAX_PERIOD_MS, MAX_ROWS,
     },
+    sequence_panel::SequencePanel,
 };
 
 /// Maximum DBC messages offered in the picker at once.
 const PICKER_LIMIT: usize = 200;
 /// Maximum TX log lines drawn.
 const LOG_LINES: usize = 24;
+
+/// First few diagnostics of a load, joined for the status line.
+fn summarize(diagnostics: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = diagnostics
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if diagnostics.len() > SHOWN {
+        text.push_str(&format!(" | +{} more", diagnostics.len() - SHOWN));
+    }
+    text
+}
 
 /// What a row button asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +80,27 @@ pub struct SendPanel {
     armed: bool,
     message: Option<String>,
     picker_filter: String,
+    /// Path typed for the send list file buttons.
+    list_path: String,
+    sequences: SequencePanel,
     status: TxStatus,
+    /// The rows as last published to the worker; any difference from the
+    /// live rows is an unpublished edit.
+    published_rows: Vec<SendRow>,
+    /// Edit generation bumped synchronously by [`SendPanel::mark_rows_edited`]
+    /// and not yet consumed by a publish.
+    bumped_generation: Option<u64>,
+    /// Rows and generation already built, waiting for a successful
+    /// non-blocking `try_lock` (retry without rebuilding or re-bumping).
+    pending: Option<PendingPublish>,
+}
+
+/// Already built registry contents of one edit generation.
+struct PendingPublish {
+    rows: BTreeMap<RowId, RowDefinition>,
+    generation: u64,
+    /// The live rows the map was built from.
+    snapshot: Vec<SendRow>,
 }
 
 impl Default for SendPanel {
@@ -71,7 +119,12 @@ impl SendPanel {
             armed: false,
             message: None,
             picker_filter: String::new(),
+            list_path: String::new(),
+            sequences: SequencePanel::new(),
             status: TxStatus::default(),
+            published_rows: Vec::new(),
+            bumped_generation: None,
+            pending: None,
         };
         panel.add_frame();
         panel
@@ -87,6 +140,94 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.status = TxStatus::default();
+        self.sequences.reset_session();
+        self.published_rows.clear();
+        self.bumped_generation = None;
+        self.pending = None;
+    }
+
+    /// Marks the Send rows as edited: bumps the registry's edit generation
+    /// synchronously, so the capture worker refuses trigger starts from this
+    /// moment on (fail-safe) instead of one draw pass later. Call it from
+    /// every mutation site (widget change, add, delete, duplicate, DBC value
+    /// edit) before the rest of the frame is drawn. Any built pending publish
+    /// is dropped because it no longer matches the rows.
+    ///
+    /// During a continuous drag the registry stays stale and trigger starts
+    /// stay refused, but [`Self::publish_jobs`] runs every frame, so the
+    /// staleness ends at most one frame after the last change.
+    pub fn mark_rows_edited(&mut self, link: Option<&TxLink>) {
+        let Some(link) = link else { return };
+        self.bumped_generation = Some(link.mark_rows_edited());
+        self.pending = None;
+    }
+
+    /// Row ids and names, for the trigger form's TX action picker.
+    #[must_use]
+    pub fn row_names(&self) -> Vec<(RowId, String)> {
+        self.rows
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect()
+    }
+
+    /// Publishes the current row definitions to the capture worker so that
+    /// trigger actions can start a row's job without a UI round trip.
+    ///
+    /// Call every frame, whether or not the panel is visible, and once more
+    /// right after the panels were drawn so an edit is registered within the
+    /// same pass. Rows are compared with the last published state; on any
+    /// difference (add, edit, delete, reorder) the edit generation is bumped
+    /// synchronously, which makes the worker refuse trigger starts until the
+    /// new definitions are published, and the publish is retried every frame
+    /// until the non-blocking `try_lock` succeeds. Nothing is built or
+    /// published while the rows are unchanged. This never arms transmission.
+    pub fn publish_jobs(&mut self, link: Option<&TxLink>) {
+        let Some(link) = link else { return };
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.snapshot != self.rows)
+        {
+            // The rows changed again after the pending map was built.
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            if self.rows == self.published_rows && self.bumped_generation.is_none() {
+                return;
+            }
+            // Safety net: an edit no mutation site reported bumps here.
+            let generation = self
+                .bumped_generation
+                .take()
+                .unwrap_or_else(|| link.mark_rows_edited());
+            let rows: BTreeMap<RowId, RowDefinition> = self
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.id,
+                        RowDefinition {
+                            name: row.name.clone(),
+                            job: row.build_job(),
+                        },
+                    )
+                })
+                .collect();
+            self.pending = Some(PendingPublish {
+                rows,
+                generation,
+                snapshot: self.rows.clone(),
+            });
+        }
+        let published = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| link.publish_jobs_at(pending.rows.clone(), pending.generation));
+        if published {
+            self.published_rows = self.rows.clone();
+            self.pending = None;
+        }
     }
 
     fn allocate_id(&mut self) -> RowId {
@@ -142,6 +283,67 @@ impl SendPanel {
             }
         }
         self.rows.remove(index);
+    }
+
+    /// Saves rows and sequences to `path` (DEV-012 send list file). Arming is
+    /// never stored. The write is small, bounded and synchronous.
+    pub fn save_list(&mut self, path: &Path) {
+        self.message = Some(
+            match send_list_file::save_file(path, &self.rows, self.sequences.drafts()) {
+                Ok(bytes) => format!(
+                    "Saved {} row(s) and {} sequence(s) ({bytes} bytes) to {}",
+                    self.rows.len(),
+                    self.sequences.drafts().len(),
+                    path.display()
+                ),
+                Err(error) => format!("Save failed: {error}"),
+            },
+        );
+    }
+
+    /// Replaces rows and sequences by the content of `path`. Refused while
+    /// any job or sequence runs (use Stop all first). Never starts anything
+    /// and never changes arming. Bad entries are skipped and reported; if
+    /// nothing valid remains the current list is kept. Status is the published
+    /// snapshot (at most ~20 ms old): a Start queued within that window is not
+    /// yet visible and is not detected; such a job keeps running by its row
+    /// id and the user can Stop all.
+    pub fn load_list(&mut self, path: &Path, link: Option<&TxLink>) {
+        if !self.status.active.is_empty() || self.sequences.any_active() {
+            self.message = Some(
+                "Load refused: jobs or sequences are running. Press Stop all first.".to_owned(),
+            );
+            return;
+        }
+        let loaded = match send_list_file::load_file(path, self.next_id, self.sequences.next_id()) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.message = Some(format!("Load failed: {error}"));
+                return;
+            }
+        };
+        if loaded.rows.is_empty() && loaded.sequences.is_empty() && !loaded.diagnostics.is_empty() {
+            self.message = Some(format!(
+                "Nothing valid in the file; the current list was kept. {}",
+                summarize(&loaded.diagnostics)
+            ));
+            return;
+        }
+        let next_row = loaded.rows.iter().map(|r| r.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(next_row.saturating_add(1));
+        let summary = format!(
+            "Loaded {} row(s) and {} sequence(s)",
+            loaded.rows.len(),
+            loaded.sequences.len()
+        );
+        self.rows = loaded.rows;
+        self.sequences.replace_drafts(loaded.sequences);
+        self.mark_rows_edited(link);
+        self.message = Some(if loaded.diagnostics.is_empty() {
+            format!("{summary}. Nothing was started; arming is unchanged.")
+        } else {
+            format!("{summary}; skipped: {}", summarize(&loaded.diagnostics))
+        });
     }
 
     fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
@@ -256,6 +458,7 @@ impl SendPanel {
         if status.disposed {
             self.armed = false;
         }
+        self.sequences.set_status(&status);
         self.status = status;
     }
 
@@ -267,6 +470,11 @@ impl SendPanel {
     }
 
     /// Draws the panel.
+    ///
+    /// A widget mutates its row inside `row_ui`; the edit generation is bumped
+    /// right after that row is drawn, before the next row and the rest of the
+    /// frame. The sub-row window between mutation and bump is bounded by one
+    /// row's widget code on the UI thread (microseconds) and is accepted.
     pub fn show(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
         match link {
             Some(link) => self.set_status(link.status()),
@@ -282,15 +490,23 @@ impl SendPanel {
             .id_salt("send-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.toolbar(ui, library);
+                let before = (self.rows.len(), self.next_id);
+                self.toolbar(ui, library, link);
+                if before != (self.rows.len(), self.next_id) {
+                    self.mark_rows_edited(link);
+                }
                 let mut action: Option<(usize, RowAction)> = None;
                 for index in 0..self.rows.len() {
                     let row_id = self.rows[index].id;
+                    let before = self.rows[index].clone();
                     ui.push_id(row_id, |ui| {
                         if let Some(found) = self.row_ui(ui, index, link) {
                             action = Some((index, found));
                         }
                     });
+                    if self.rows[index] != before {
+                        self.mark_rows_edited(link);
+                    }
                 }
                 if let Some((index, action)) = action {
                     match action {
@@ -300,10 +516,17 @@ impl SendPanel {
                         RowAction::Stop => self.stop_row(index, link),
                         RowAction::Duplicate => {
                             self.duplicate(index);
+                            self.mark_rows_edited(link);
                         }
-                        RowAction::Delete => self.delete(index, link),
+                        RowAction::Delete => {
+                            self.delete(index, link);
+                            self.mark_rows_edited(link);
+                        }
                     }
                 }
+                ui.separator();
+                self.sequences
+                    .show(ui, link, &self.rows, self.armed, library);
                 ui.separator();
                 self.active_jobs(ui);
                 self.event_log(ui);
@@ -354,7 +577,7 @@ impl SendPanel {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary, link: Option<&TxLink>) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.rows.len() < MAX_ROWS, egui::Button::new("Add frame"))
@@ -376,6 +599,41 @@ impl SendPanel {
                 });
             if let Some(binding) = chosen {
                 self.add_dbc(binding);
+            }
+        });
+        self.list_file_row(ui, link);
+    }
+
+    fn list_file_row(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.list_path)
+                    .desired_width(220.0)
+                    .hint_text("path/to/send-list.toml"),
+            )
+            .on_hover_text(
+                "Standalone send list file (rows and sequences). Arming is never saved; \
+                 loading never starts anything.",
+            )
+            .accessible_name("Send list file path");
+            let has_path = !self.list_path.trim().is_empty();
+            if ui
+                .add_enabled(has_path, egui::Button::new("Save list"))
+                .on_hover_text("Write rows and sequences to the file; an unreadable existing file is never overwritten")
+                .accessible_name("Save send list to file")
+                .clicked()
+            {
+                let path = PathBuf::from(self.list_path.trim());
+                self.save_list(&path);
+            }
+            if ui
+                .add_enabled(has_path, egui::Button::new("Load list"))
+                .on_hover_text("Replace rows and sequences from the file (refused while jobs run)")
+                .accessible_name("Load send list from file")
+                .clicked()
+            {
+                let path = PathBuf::from(self.list_path.trim());
+                self.load_list(&path, link);
             }
         });
     }
@@ -1000,5 +1258,183 @@ mod tests {
             panel.show(ui, None, &empty);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn an_edit_is_published_at_once_and_a_deleted_row_disappears() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let first = link.registered_job(id).expect("row registered");
+        let Ok(RowJob::Frame { frame, .. }) = first.job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0, 0]);
+        panel.rows[0].data_text = "AA BB".into();
+        panel.publish_jobs(Some(&link));
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xAA, 0xBB], "the new definition is used");
+        panel.rows.clear();
+        panel.publish_jobs(Some(&link));
+        assert!(link.registered_job(id).is_none());
+    }
+
+    #[test]
+    fn marking_an_edit_bumps_the_generation_before_publish() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let settled = link.job_table().edit_generation();
+        assert!(!link.job_table().is_stale());
+        panel.rows[0].data_text = "01".into();
+        panel.mark_rows_edited(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(link.job_table().is_stale(), "stale before any publish");
+        panel.publish_jobs(Some(&link));
+        assert_eq!(
+            link.job_table().edit_generation(),
+            settled + 1,
+            "publish consumes the bumped generation"
+        );
+        assert!(!link.job_table().is_stale());
+    }
+
+    #[test]
+    fn a_failed_try_lock_retries_without_a_second_bump() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "AA".into();
+        panel.mark_rows_edited(Some(&link));
+        {
+            let _reading = link.job_table().hold_lock();
+            panel.publish_jobs(Some(&link));
+            panel.publish_jobs(Some(&link));
+            assert!(link.job_table().is_stale());
+        }
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(!link.job_table().is_stale());
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xAA]);
+    }
+
+    #[test]
+    fn an_unreported_edit_is_caught_by_the_post_draw_comparison() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "CC".into();
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 1);
+        assert!(!link.job_table().is_stale());
+    }
+
+    #[test]
+    fn an_edit_during_a_failed_lock_rebuilds_with_a_second_bump() {
+        let mut panel = SendPanel::new();
+        let (link, _receiver) = TxLink::detached();
+        panel.publish_jobs(Some(&link));
+        let id = panel.rows[0].id;
+        let settled = link.job_table().edit_generation();
+        panel.rows[0].data_text = "AA".into();
+        panel.mark_rows_edited(Some(&link));
+        {
+            let _reading = link.job_table().hold_lock();
+            panel.publish_jobs(Some(&link));
+            panel.rows[0].data_text = "BB".into();
+            panel.mark_rows_edited(Some(&link));
+            panel.publish_jobs(Some(&link));
+            assert!(link.job_table().is_stale());
+        }
+        panel.publish_jobs(Some(&link));
+        assert_eq!(link.job_table().edit_generation(), settled + 2);
+        assert!(!link.job_table().is_stale());
+        let Ok(RowJob::Frame { frame, .. }) = link.registered_job(id).unwrap().job else {
+            panic!("frame job expected");
+        };
+        assert_eq!(frame.data(), &[0xBB], "the latest rows are published");
+    }
+    #[test]
+    fn list_files_round_trip_through_the_panel_and_never_restore_arming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let (link, _receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.rows[0].name = "First".into();
+        panel.add_frame();
+        panel.rows[1].name = "Second".into();
+        panel.sequences.add_sequence();
+        panel.sequences.sequences_mut_for_test()[0].steps =
+            vec![crate::sequence_model::StepDraft::Send(
+                crate::sequence_model::FrameSource::Row(Some(panel.rows[1].id)),
+            )];
+        panel.set_armed(Some(&link), true);
+        assert!(panel.is_armed());
+        panel.save_list(&path);
+        assert!(panel.message.as_deref().unwrap().starts_with("Saved 2 row"));
+
+        let mut fresh = SendPanel::new();
+        fresh.load_list(&path, Some(&link));
+        assert!(!fresh.is_armed());
+        assert_eq!(fresh.rows.len(), 2);
+        assert_eq!(fresh.rows[1].name, "Second");
+        let step = &fresh.sequences.drafts()[0].steps[0];
+        assert_eq!(
+            *step,
+            crate::sequence_model::StepDraft::Send(crate::sequence_model::FrameSource::Row(Some(
+                fresh.rows[1].id
+            )))
+        );
+        // Loading queued nothing besides the edit generation bump.
+        assert!(fresh.status.active.is_empty());
+    }
+
+    #[test]
+    fn load_is_refused_while_jobs_or_sequences_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let mut panel = SendPanel::new();
+        panel.save_list(&path);
+        panel.rows[0].name = "Changed".into();
+        panel.status.active.push(crate::send_engine::ActiveRow {
+            row: panel.rows[0].id,
+            kind: TxJobKind::Cyclic,
+            frames_requested: 1,
+            next_due: std::time::Duration::ZERO,
+        });
+        panel.load_list(&path, None);
+        assert!(panel.message.as_deref().unwrap().contains("Stop all"));
+        assert_eq!(panel.rows[0].name, "Changed");
+        panel.status.active.clear();
+        panel.sequences.set_running_for_test(7);
+        panel.load_list(&path, None);
+        assert!(panel.message.as_deref().unwrap().contains("Load refused"));
+        assert_eq!(panel.rows[0].name, "Changed");
+    }
+
+    #[test]
+    fn load_with_only_bad_entries_keeps_the_current_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        std::fs::write(
+            &path,
+            "format = \"canexus-send-list\"\nversion = 1\n[[row]]\nname = \"x\"\nid = \"ZZ\"\ndata = \"\"\n",
+        )
+        .unwrap();
+        let mut panel = SendPanel::new();
+        let before = panel.rows.clone();
+        panel.load_list(&path, None);
+        assert_eq!(panel.rows, before);
+        assert!(panel.message.as_deref().unwrap().contains("kept"));
     }
 }
