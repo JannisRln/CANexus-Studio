@@ -217,8 +217,7 @@ impl ReadOperation {
                 let Some((completion, bytes)) = host.uploaded(self.0.endpoint) else {
                     return ReadState::UnexpectedCompletion;
                 };
-                if completion.object != self.0.object()
-                    || completion.direction != Direction::Upload
+                if completion.object != self.0.object() || completion.direction != Direction::Upload
                 {
                     return ReadState::UnexpectedCompletion;
                 }
