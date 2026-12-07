@@ -479,7 +479,10 @@ fn sha256_uses_the_canonical_known_answer_and_rejects_bad_encodings() {
 
     let known = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     assert_eq!(Sha256Digest::of(b"abc").to_string(), known);
-    assert_eq!(Sha256Digest::parse(known).unwrap(), Sha256Digest::of(b"abc"));
+    assert_eq!(
+        Sha256Digest::parse(known).unwrap(),
+        Sha256Digest::of(b"abc")
+    );
     for invalid in ["", "abc", &known.to_ascii_uppercase(), &"g".repeat(64)] {
         assert_eq!(Sha256Digest::parse(invalid), Err(Problem::InvalidDigest));
     }
@@ -487,7 +490,10 @@ fn sha256_uses_the_canonical_known_answer_and_rejects_bad_encodings() {
     value["artifacts"][0]["sha256"] = json!("invalid");
     assert_eq!(parse(&value), Err(Problem::MalformedManifest));
     let mut value = manifest(ID);
-    value["artifacts"][0].as_object_mut().unwrap().remove("sha256");
+    value["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
     assert_eq!(parse(&value), Err(Problem::MalformedManifest));
 }
 
@@ -544,7 +550,9 @@ fn owner_pins_bind_exact_manifest_version_target_and_artifact_bytes() {
     fs::write(&path, b"other").unwrap();
     assert!(matches!(
         store.prepare(&package, requirement(), Target::LinuxX86_64),
-        Err(TrustError::Package(Problem::DigestMismatch(Target::LinuxX86_64)))
+        Err(TrustError::Package(Problem::DigestMismatch(
+            Target::LinuxX86_64
+        )))
     ));
     assert_eq!(image.bytes(), b"probe");
     fs::write(&path, b"probe").unwrap();
@@ -587,7 +595,13 @@ fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
     };
 
     let make = |id: &str, version| {
-        Pin::new(id, version, Target::LinuxX86_64, Sha256Digest::of(b"manifest")).unwrap()
+        Pin::new(
+            id,
+            version,
+            Target::LinuxX86_64,
+            Sha256Digest::of(b"manifest"),
+        )
+        .unwrap()
     };
     let a = make("example.a", VERSION);
     let b = make("example.b", VERSION);
@@ -620,7 +634,9 @@ fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
     );
     let mut store = Store::default();
     for index in 0..MAX_APPROVALS {
-        store.approve(make(&format!("example.p{index}"), VERSION)).unwrap();
+        store
+            .approve(make(&format!("example.p{index}"), VERSION))
+            .unwrap();
     }
     assert_eq!(
         store.approve(make("example.overflow", VERSION)),

@@ -85,7 +85,11 @@ impl Sha256Digest {
 
     /// Strict canonical wire encoding; no alternate spellings are accepted.
     pub fn parse(hex: &str) -> Result<Self, Problem> {
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
             return Err(Problem::InvalidDigest);
         }
         let mut bytes = [0; 32];
@@ -760,7 +764,10 @@ fn refresh(package: &Package) -> Result<Package, Problem> {
 pub fn verify_integrity(package: &Package) -> Result<(), Problem> {
     let current = refresh(package)?;
     for artifact in current.manifest.artifacts() {
-        verify_digest(&current.directory.join(artifact.target.filename()), *artifact)?;
+        verify_digest(
+            &current.directory.join(artifact.target.filename()),
+            *artifact,
+        )?;
     }
     refresh(package)?;
     Ok(())

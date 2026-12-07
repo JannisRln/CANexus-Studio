@@ -4,7 +4,9 @@
 //! project dependency or publisher signature. Nothing here loads a library,
 //! creates a service client, or grants runtime capabilities.
 
-use super::{open_artifact, refresh, valid_id, Package, Problem, ResolveError, Sha256Digest, Target};
+use super::{
+    open_artifact, refresh, valid_id, Package, Problem, ResolveError, Sha256Digest, Target,
+};
 use crate::plugin_host::{Requirement, Version};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Read};
@@ -122,7 +124,6 @@ struct SavedStore<'a> {
 }
 
 impl Store {
-    #[must_use]
     pub fn approvals(&self) -> impl Iterator<Item = &Pin> {
         self.pins.iter()
     }
@@ -203,7 +204,9 @@ impl Store {
         requirement: Requirement<'_>,
         target: Target,
     ) -> Result<ArtifactImage, TrustError> {
-        package.check(requirement, target).map_err(TrustError::Resolve)?;
+        package
+            .check(requirement, target)
+            .map_err(TrustError::Resolve)?;
         let pin = Pin::candidate(package, target)?;
         if !self.is_approved(&pin) {
             return Err(TrustError::Unapproved);
