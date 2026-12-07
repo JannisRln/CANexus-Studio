@@ -510,11 +510,8 @@ mod tests {
         let inputs = present_dbcs(&project);
         assert_eq!(inputs.len(), 2);
         fs::remove_file(dir.path().join("bad.dbc")).unwrap();
-        std::os::unix::fs::symlink(
-            other.path().join("foreign.dbc"),
-            dir.path().join("bad.dbc"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(other.path().join("foreign.dbc"), dir.path().join("bad.dbc"))
+            .unwrap();
 
         let mut signals = SignalWorkspace::new();
         signals.apply_project_dbcs(inputs);

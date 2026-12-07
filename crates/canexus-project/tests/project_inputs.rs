@@ -79,7 +79,11 @@ fn rejects_file_links_including_internal_and_broken_targets() {
     let other = tempfile::tempdir().unwrap();
     fs::write(other.path().join("network.dbc"), "other checkout").unwrap();
     fs::write(dir.path().join("ok.dbc"), "local").unwrap();
-    symlink(other.path().join("network.dbc"), dir.path().join("foreign.dbc")).unwrap();
+    symlink(
+        other.path().join("network.dbc"),
+        dir.path().join("foreign.dbc"),
+    )
+    .unwrap();
     symlink("ok.dbc", dir.path().join("internal.dbc")).unwrap();
     symlink("absent.dbc", dir.path().join("broken.dbc")).unwrap();
     let project_file = manifest(
@@ -90,7 +94,10 @@ fn rejects_file_links_including_internal_and_broken_targets() {
     assert_eq!(project.diagnostics.len(), 3);
     for (index, resource) in project.resources.iter().take(3).enumerate() {
         assert_eq!(resource.status, ResourceStatus::LinkedPath);
-        assert_eq!(project.diagnostics[index].code, DiagnosticCode::LinkedResource);
+        assert_eq!(
+            project.diagnostics[index].code,
+            DiagnosticCode::LinkedResource
+        );
         assert_eq!(
             project.diagnostics[index].key_path,
             format!("resources.dbc[{index}]")
@@ -190,7 +197,10 @@ fn resource_replacement_after_discovery_is_rejected_at_open() {
     fs::remove_dir_all(dir.path().join("data")).unwrap();
     directory_link(other.path(), &dir.path().join("data"));
     assert_eq!(input.status(), ResourceStatus::LinkedPath);
-    assert_eq!(input.open().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        input.open().unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
 }
 
 #[test]
