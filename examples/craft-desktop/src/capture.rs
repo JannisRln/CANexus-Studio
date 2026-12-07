@@ -110,6 +110,39 @@ pub fn configured_manager() -> Result<ResourceManager, String> {
     Ok(ResourceManager::new(profile))
 }
 
+/// Test-only environment variable that caps Trace retention to this many
+/// ingest batches (acceptance tests of visible eviction, REQ-TRACE-024/050).
+/// Not a product setting: it is undocumented in the UI, only ever lowers the
+/// budget, and an invalid or zero value is ignored.
+pub(crate) const RETENTION_TEST_ENV: &str = "CANEXUS_TEST_RETENTION_BATCHES";
+
+/// Status text while the test-only retention cap is set, so a stray
+/// environment variable is visible in the UI. Read once per process.
+pub(crate) fn retention_test_cap_label() -> Option<&'static str> {
+    static LABEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            let value = std::env::var(RETENTION_TEST_ENV).ok()?;
+            (apply_retention_test_cap(usize::MAX, 1, Some(&value)) != usize::MAX)
+                .then(|| format!("Test retention cap active: {value} batches"))
+        })
+        .as_deref()
+}
+
+/// Lowers `retention_bytes` to `batches` ingest batches when `value` parses
+/// to a positive count; otherwise returns it unchanged.
+pub(crate) fn apply_retention_test_cap(
+    retention_bytes: usize,
+    batch_bytes: usize,
+    value: Option<&str>,
+) -> usize {
+    value
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|batches| *batches > 0)
+        .and_then(|batches| batches.checked_mul(batch_bytes))
+        .map_or(retention_bytes, |cap| cap.min(retention_bytes))
+}
+
 fn automatic_profile(headroom: Option<usize>) -> Result<MemoryProfile, String> {
     let Some(bytes) = headroom else {
         return manual_profile(DEFAULT_RAM_MIB);
@@ -1675,6 +1708,11 @@ fn run(
         .target_bytes()
         .checked_sub(headroom)
         .ok_or("Managed RAM profile cannot cover capture headroom")?;
+    let retention_bytes = apply_retention_test_cap(
+        retention_bytes,
+        batch_bytes,
+        std::env::var(RETENTION_TEST_ENV).ok().as_deref(),
+    );
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let mut capture_runtime = CaptureRuntime::start(source, config, budget.clone())?;
     let session = capture_runtime.session();
@@ -2434,6 +2472,22 @@ mod tests {
                 .total_bytes(),
             MIN_RAM_MIB * MIB
         );
+    }
+
+    #[test]
+    fn retention_test_cap_only_lowers_and_ignores_invalid_values() {
+        assert_eq!(apply_retention_test_cap(1000, 100, None), 1000);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some("4")), 400);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some(" 4 ")), 400);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some("50")), 1000);
+        for bad in ["0", "-1", "x", "", "99999999999999999999999"] {
+            assert_eq!(
+                apply_retention_test_cap(1000, 100, Some(bad)),
+                1000,
+                "{bad}"
+            );
+        }
+        assert_eq!(apply_retention_test_cap(1000, usize::MAX, Some("2")), 1000);
     }
 
     fn run_to_stop(spill: Option<SpillRequest>) -> Snapshot {

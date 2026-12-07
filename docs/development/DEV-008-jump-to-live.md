@@ -39,6 +39,24 @@ Not used: Vector `timeStampSync` is a hardware sync flag, not a mapping to UTC, 
 
 Display. Local zone is the default per view, `UTC` checkbox per view (persisted with the view preferences as `time_utc`). The local offset comes from `chrono` (`default-features = false`, features `clock` and `std`; MIT OR Apache-2.0, pulls `iana-time-zone` and OS bindings) and is resolved per displayed timestamp, so DST transitions are followed. No subprocess is started. If the OS zone cannot be resolved, chrono yields UTC and the label then reads local, UTC+00:00. There is no `cargo-deny` or license allowlist in the repository; `packaging/package.py` inventories licenses from locked Cargo metadata, so the new crates appear in `THIRD-PARTY.txt` automatically. The cell tooltip (Absolute mode) and the Inspector state mapping source, zone and uncertainty.
 
-Core additions: `interchange::civil_to_unix_ns`, `BlfSystemTime::unix_ns_utc`, `Mdf4Header::start_unix_ns`, `AscReader::start_naive_unix_ns`.
+Core additions: `interchange::civil_to_unix_ns`, `BlfSystemTime::unix_ns_utc`, `Mdf4Header::start_time`, `AscReader::start_naive_unix_ns`.
 
 Tests: mapping arithmetic (forward, negative offsets, midnight/year rollover), unknown domain/resolution/discontinuous, fixed-offset zone formatting independent of the host TZ, once-per-domain origin reading (unit and virtual capture), start-time extraction per format with fixtures, n/a without start time, PCAPNG replay mapping. Open: native verification on Vector hardware and on Windows.
+
+## Per-view freeze and native acceptance (DEV-008 open items)
+
+Freeze is now per Trace view (REQ-TRACE-023/054, REQ-TRACE-018): the desktop keeps one frozen snapshot slot per view. The toolbar "Freeze view" / "Resume view" button keeps its accessible name and freezes the primary view; the Comparison header adds "Freeze comparison view" / "Resume comparison view". Freezing never stops capture, recording or the other view; Jump to Live resumes only its own view (the earlier shared-freeze limitation above no longer applies); a new session clears both. Unseen counts remain per view. Pure unit tests: `freeze_is_independent_per_view_and_never_touches_capture`, the updated Jump to Live tests.
+
+Test-only knob: `CANEXUS_TEST_RETENTION_BATCHES=N` caps Trace retention to N ingest batches (never raises it; zero or invalid values are ignored). It is not product UI and exists to make eviction deterministic (`apply_retention_test_cap`, unit tested).
+
+New native phases (not run in the authoring environment; they run only in CI, so they are unverified until a run confirms them):
+
+| Step | Proves |
+|---|---|
+| X11 `--trace-live`, phase trace-live | Per-view freeze: primary frozen shows an unseen count while the comparison does not; both frozen and capture keeps accepting; resuming one leaves the other frozen. Scroll-away on the Comparison pauses only its Follow, accepted grows, its unseen count appears, the primary keeps following. "Comparison Jump to Live" resumes Follow, clears the count and returns to live rows. |
+| X11 trace-live, keyboard part | Tab to the Sequence header, Space sorts descending, pauses that view only and shows an unseen count; keyboard Jump to Live restores ascending sort, Follow and clears the count. |
+| X11 `--trace-live`, phase trace-loss (retention cap 4 batches) | The status line shows a non-zero "Trace evicted" counter and the frozen view's unseen label ends with "some evicted". Queue loss ("N lost") cannot be forced deterministically and stays covered by trace_unseen unit tests. |
+| Windows UIA `-KeyboardOnly` additions | A frozen view shows "N new since pause" while accepted events keep growing; Space on the Sequence header sorts descending and back; Jump to Live clears the unseen label. Existing steps still cover Tab to headers, Shift+F10 filter editor, Space row selection and Inspector. |
+| Existing X11 trace-preferences step | Updated: Comparison Jump to Live no longer resumes a frozen primary view; the script resumes it explicitly. |
+
+Open: Windows native scroll-away (needs wheel injection), Wayland, screen-reader review. No requirement status is changed.
