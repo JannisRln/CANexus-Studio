@@ -62,7 +62,7 @@ is device type; optional subsequent separate executions can read identity
 read-only identity queries, sends at most **one** upload-init frame, and
 requires actual matching hardware TX echo plus a correlated size-indicated
 four-byte server response. Driver acceptance alone is not confirmation.
-Early RX is buffered until echo. Abort, segmented response, timeout, foreign
+Early RX is buffered until echo. The final candidate is withheld until a bounded final driver drain (100 ms) checks for deferred overflow, conflicting traffic and valid heartbeat/health. Successful output includes the original hardware tick/domain/resolution of the TX echo and RX response plus the RX sequence. Abort, segmented response, timeout, foreign
 master, stopped/stale node, capture loss or controller error fails the
 operation. No retry, NMT, SDO download, store/restore, LSS or arbitrary raw TX.
 It disarms and closes on ordinary completion/failure. Driver-accepted frames

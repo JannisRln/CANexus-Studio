@@ -12,7 +12,7 @@ use canexus_core::{
         Heartbeat, NetworkMonitor, NodeId, Presence,
     },
     event::{ChannelId, EventDirection, Observed},
-    time::{ClockDomainId, TimestampOrigin, TimestampQuality},
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality},
     transmit::{TargetKind, TxAuthorization, TxConfig, TxRequest, TxScheduler},
     SourceId,
 };
@@ -204,7 +204,7 @@ struct Read {
     scheduler: TxScheduler,
     tx: TxAuthorization,
     request: TxRequest,
-    echoed: bool,
+    echo: Option<EventTimestamp>,
 }
 
 impl Read {
@@ -234,7 +234,7 @@ impl Read {
         if owner.dispatch(request, live, &mut scheduler, now).map_err(debug)? != Dispatch::Authorized {
             return Err("Scheduler did not authorize dispatch".into());
         }
-        Ok(Self { owner, scheduler, tx, request: *request, echoed: false })
+        Ok(Self { owner, scheduler, tx, request: *request, echo: None })
     }
 
     fn tick(&mut self, state: Option<Heartbeat>, now: Duration) -> Result<(), String> {
@@ -254,7 +254,7 @@ impl Read {
             }
             Receive::Complete(_) => {
                 let (completion, bytes) = self.owner.uploaded().ok_or("Missing upload data")?;
-                if !self.echoed || completion.size != Some(4) {
+                if self.echo.is_none() || completion.size != Some(4) {
                     return Err("Expected a size-indicated four-byte identity value and hardware TX echo".into());
                 }
                 let bytes: [u8; 4] = bytes.try_into().map_err(|_| "Wrong identity value size")?;
@@ -273,10 +273,10 @@ impl Read {
             return Err("Unexpected observation route or timestamp provenance".into());
         }
         if frame.direction == EventDirection::Tx {
-            if self.echoed || frame.value != self.request.frame {
+            if self.echo.is_some() || frame.value != self.request.frame {
                 return Err("Unexpected hardware TX echo".into());
             }
-            self.echoed = true;
+            self.echo = Some(frame.timestamp);
             let Report::Confirmed(result) = self.owner.report(
                 self.request.request, Ok(TimestampOrigin::Hardware), live, &mut self.scheduler, now,
             ).map_err(debug)? else {
@@ -329,6 +329,42 @@ fn preflight(port: &mut Channel, selection: Selection, node: Option<NodeId>, mon
     Ok(())
 }
 
+/// Complete the finite observation window, including any delayed overflow
+/// indication. A permanently backlogged driver is not successful evidence.
+fn finish_capture(port: &mut Channel, monitor: &mut Monitor, node: NodeId, selection: Selection, start: Instant) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < deadline {
+        let event = port.poll().map_err(describe)?;
+        match event {
+            Poll::Empty => {
+                if health_ok(port.bus_health()) && matches!(monitor.state(node, start.elapsed(), selection.heartbeat), Some(Heartbeat::Operational | Heartbeat::PreOperational)) {
+                    return Ok(());
+                }
+                return Err("Bus or heartbeat invalidated final verification".into());
+            }
+            Poll::Frame(frame) => {
+                monitor.observe(&frame, start.elapsed());
+                if frame.direction == EventDirection::Tx || route(&frame.value, node) {
+                    return Err("Unexpected SDO or TX traffic after candidate completion".into());
+                }
+                if !monitor.good() || !health_ok(port.bus_health()) {
+                    return Err("Capture evidence invalidated after candidate completion".into());
+                }
+            }
+            Poll::Overflow(_) => {
+                monitor.overflow();
+                return Err("Driver overflow after candidate SDO response".into());
+            }
+            Poll::BusStatus(_) | Poll::Other(_) => {
+                if !health_ok(port.bus_health()) {
+                    return Err("Bus fault after candidate SDO response".into());
+                }
+            }
+        }
+    }
+    Err("Could not drain final driver observations within 100 ms".into())
+}
+
 fn read_once(port: &mut Channel, selection: Selection, node: NodeId, object: Object, monitor: &mut Monitor, start: Instant) -> Result<u32, String> {
     let now = start.elapsed();
     let state = monitor.state(node, now, selection.heartbeat);
@@ -357,6 +393,16 @@ fn read_once(port: &mut Channel, selection: Selection, node: NodeId, object: Obj
                     }
                     let state = monitor.state(node, now, selection.heartbeat);
                     if let Some(value) = read.observe(&frame, state, now)? {
+                        // Vector can report a pending overflow on the next poll,
+                        // even when the immediately preceding event was a frame.
+                        // Withhold success until the receive queue is drained.
+                        finish_capture(port, monitor, node, selection, start)?;
+                        let echo = read.echo.ok_or("Missing TX echo timestamp")?;
+                        let (completion, _) = read.owner.uploaded().ok_or("Missing response evidence")?;
+                        println!("hardware TX echo: ticks={} domain={:?} resolution={:?}", echo.ticks, echo.domain, echo.resolution);
+                        println!("SDO response: sequence={} ticks={} domain={:?} resolution={:?}",
+                            completion.response.event.sequence, completion.response.timestamp.ticks,
+                            completion.response.timestamp.domain, completion.response.timestamp.resolution);
                         println!("hardware TX echo and correlated 4-byte SDO response verified");
                         return Ok(value);
                     }
