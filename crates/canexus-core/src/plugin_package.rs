@@ -29,11 +29,14 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 
 /// Explicit target of a packaged native artifact, not proof of loadability.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "kebab-case")]
 pub enum Target {
+    #[serde(rename = "linux-x86_64")]
     LinuxX86_64,
+    #[serde(rename = "linux-aarch64")]
     LinuxAarch64,
+    #[serde(rename = "windows-x86_64")]
     WindowsX86_64,
+    #[serde(rename = "windows-aarch64")]
     WindowsAarch64,
 }
 

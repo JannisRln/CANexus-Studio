@@ -452,3 +452,23 @@ fn rejects_fifo_manifests_before_reading_them() {
         Err(ResolveError::InvalidPackage(Problem::NotRegularFile))
     );
 }
+
+#[test]
+fn target_names_are_explicit_and_portable() {
+    for (name, target) in [
+        ("linux-x86_64", Target::LinuxX86_64),
+        ("linux-aarch64", Target::LinuxAarch64),
+        ("windows-x86_64", Target::WindowsX86_64),
+        ("windows-aarch64", Target::WindowsAarch64),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<Target>(json!(name)).unwrap(),
+            target
+        );
+    }
+    assert!(serde_json::from_value::<Target>(json!("linux-x86-64")).is_err());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(Target::current(), Some(Target::LinuxX86_64));
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    assert_eq!(Target::current(), Some(Target::WindowsX86_64));
+}
