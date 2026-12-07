@@ -750,6 +750,50 @@ mod tests {
     }
 
     #[test]
+    fn sequence_stop_withdraws_polled_one_shots_without_stopping_other_rows() {
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        start(
+            &mut engine,
+            vec![send(0x100), SequenceStep::Wait(at(500)), send(0x101)],
+            0,
+        );
+        engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: crate::send_engine::RowJob::Frame {
+                    channel: ChannelId::new(0),
+                    frame: frame(0x200),
+                    schedule: crate::send_engine::Schedule::OneShot,
+                },
+            },
+            at(0),
+        );
+        let emissions = engine.step(at(0), 8);
+        assert_eq!(emissions.len(), 2);
+        let pending = emissions
+            .iter()
+            .find(|e| e.frame.id().raw() == 0x100)
+            .unwrap()
+            .request;
+        let other = emissions
+            .iter()
+            .find(|e| e.frame.id().raw() == 0x200)
+            .unwrap()
+            .request;
+        assert!(engine.may_dispatch(pending));
+        engine.apply(TxCommand::SeqStop(1), at(1));
+        assert_eq!(state(&engine), SeqState::Cancelled);
+        assert!(!engine.may_dispatch(pending));
+        assert!(engine.is_armed());
+        assert!(engine.may_dispatch(other));
+        assert_eq!(engine.snapshot().totals.pending, 1);
+        engine.confirm(other, at(1));
+        assert_eq!(engine.snapshot().totals.pending, 0);
+        assert!(run(&mut engine, 1, 600).is_empty());
+    }
+
+    #[test]
     fn dispose_cancels_sequences_and_further_starts_are_refused() {
         let mut engine = TxEngine::new();
         engine.apply(TxCommand::Arm(true), at(0));
