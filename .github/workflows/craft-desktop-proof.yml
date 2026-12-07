@@ -14,6 +14,7 @@ on:
       - 'LICENSE'
       - 'examples/craft-desktop/**'
       - 'crates/canexus-core/Cargo.toml'
+      - 'crates/canexus-hardware/**'
       - 'crates/canexus-core/build.rs'
       - 'docs/development/native-validation/**'
       - '.github/workflows/ci.yml'
@@ -29,6 +30,7 @@ on:
       - 'LICENSE'
       - 'examples/craft-desktop/**'
       - 'crates/canexus-core/**'
+      - 'crates/canexus-hardware/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   workflow_dispatch:
