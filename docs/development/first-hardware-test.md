@@ -93,7 +93,15 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    CAN 1), then the reverse.
 8. A fault, disconnect or bus-off on ANY channel disarms ALL channels (a
    fault also ends the capture with an error naming the channel).
-9. Mixed adapters are refused at selection ("Select channels of one adapter").
+9. Cross-channel order: frames of all channels reach Trace in hardware
+   timestamp order (one adapter, one clock). The merge waits at most 8 ms for
+   a quiet channel, so a busy channel is delayed by at most that long when the
+   other channels are silent. A frame of a channel that was silent for more
+   than 8 ms can, in rare cases, appear after newer frames of another channel
+   (inversion bounded by 8 ms); nothing is dropped by the merge. The sequence
+   column is the merged arrival order, not a per-channel vendor sequence.
+10. Stop pressed while channels are still opening is a normal stop (no error).
+11. Mixed adapters are refused at selection ("Select channels of one adapter").
 
 ## 3. What to record when something fails
 

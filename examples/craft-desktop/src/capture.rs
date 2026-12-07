@@ -965,14 +965,118 @@ struct RelayLeg {
     receiver: Subscription,
 }
 
+/// Longest time a relayed event waits for a quieter channel. A channel that
+/// delivered nothing for this long no longer holds back the others, so the
+/// added latency of a busy channel is bounded by it.
+const RELAY_HOLD: Duration = Duration::from_millis(8);
+/// Most relayed events held back at once; beyond it the oldest are released
+/// early (never dropped).
+const RELAY_HELD_CAP: usize = 4096;
+
+/// Progress of one channel of the relay merge.
+#[derive(Clone, Copy)]
+struct LegClock {
+    /// Newest hardware tick delivered by the channel.
+    watermark: Option<u64>,
+    /// Worker time of the channel's latest delivery (or of the start).
+    active_at: Duration,
+}
+
+/// Merges the events of several channels of one adapter (one hardware clock)
+/// into timestamp order with bounded delay: an event is released once every
+/// channel that delivered within [`RELAY_HOLD`] has reached its timestamp.
+/// An event arriving later than the hold can still be out of order
+/// (inversion bounded by the hold); nothing is ever dropped.
+struct RelayMerge {
+    held: Vec<Observed<CanFrame>>,
+    legs: Vec<LegClock>,
+}
+
+impl RelayMerge {
+    fn new(legs: usize, now: Duration) -> Self {
+        Self {
+            held: Vec::new(),
+            legs: vec![
+                LegClock {
+                    watermark: None,
+                    active_at: now,
+                };
+                legs
+            ],
+        }
+    }
+
+    /// Adds events delivered by channel `leg` at worker time `now`.
+    fn push(&mut self, leg: usize, events: &[Observed<CanFrame>], now: Duration) {
+        let Some(clock) = self.legs.get_mut(leg) else {
+            return;
+        };
+        let Some(newest) = events.iter().map(|e| e.timestamp.ticks).max() else {
+            return;
+        };
+        clock.watermark = Some(clock.watermark.map_or(newest, |w| w.max(newest)));
+        clock.active_at = now;
+        self.held.extend_from_slice(events);
+        // Stable: equal ticks keep their delivery order.
+        self.held.sort_by_key(|e| e.timestamp.ticks);
+    }
+
+    /// Events that may be submitted now, in timestamp order.
+    fn release(&mut self, now: Duration) -> Vec<Observed<CanFrame>> {
+        let cutoff = self
+            .legs
+            .iter()
+            .filter(|l| now.saturating_sub(l.active_at) < RELAY_HOLD)
+            .map(|l| l.watermark.unwrap_or(0))
+            .min();
+        let mut count = match cutoff {
+            Some(cutoff) => self.held.partition_point(|e| e.timestamp.ticks <= cutoff),
+            None => self.held.len(),
+        };
+        count = count.max(self.held.len().saturating_sub(RELAY_HELD_CAP));
+        self.held.drain(..count).collect()
+    }
+
+    /// Everything still held, in timestamp order (capture stop).
+    fn drain_all(&mut self) -> Vec<Observed<CanFrame>> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// Renumbers `events` into the main session. Returns how many the session
+/// refused for budget reasons; those are already counted by the session's own
+/// ingest statistics, so they are reported once, there.
+fn submit_relayed(
+    input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+    sequence: &mut u64,
+    events: Vec<Observed<CanFrame>>,
+) -> Result<u64, String> {
+    let mut refused = 0_u64;
+    for mut event in events {
+        event.id.source = SOURCE;
+        event.id.sequence = *sequence;
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or("Capture sequence exhausted")?;
+        match input.submit(input.generation(), event) {
+            Ok(()) => {}
+            Err(SessionError::Ingest(
+                IngestError::BatchBudgetExhausted | IngestError::BatchAllocationFailed,
+            )) => refused += 1,
+            Err(error) => return Err(format!("Capture input failed: {error:?}")),
+        }
+    }
+    Ok(refused)
+}
+
 /// The running hardware channels of a session (worker-thread owned).
 struct HardwareRuntime {
     channels: Vec<ChannelRuntime>,
     bridge: TxBridge<canexus_hardware::worker::TxHandle>,
     /// Next sequence number of the main session (relay mode only).
     relay_sequence: u64,
-    /// Events the relay could not admit to the main session.
-    relay_rejected: u64,
+    /// Cross-channel timestamp merge of the relayed events.
+    merge: RelayMerge,
     /// Frames received by all channels at the last publication.
     seen_total: u64,
     last_publish: Duration,
@@ -1020,9 +1124,16 @@ fn close_all(started: &mut [ChannelRuntime]) {
     }
 }
 
-/// Waits until the worker has opened its channel. `Err` carries the vendor
-/// reason (open failed) or a cancellation/timeout text.
-fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(), String> {
+/// Why waiting for a channel to open ended without an open channel.
+enum OpenEnd {
+    /// The user stopped the capture meanwhile: a normal stop, not an error.
+    Stopped,
+    /// The open failed (vendor reason) or timed out.
+    Failed(String),
+}
+
+/// Waits until the worker has opened its channel.
+fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(), OpenEnd> {
     let began = Instant::now();
     loop {
         let health = worker.health();
@@ -1031,19 +1142,21 @@ fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(),
             return Ok(());
         }
         if health.phase != Phase::Starting {
-            return Err(fatal_text(&health).unwrap_or_else(|| "the channel did not open".into()));
+            return Err(OpenEnd::Failed(
+                fatal_text(&health).unwrap_or_else(|| "the channel did not open".into()),
+            ));
         }
         match command.recv_timeout(OPEN_POLL) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("the capture was stopped while the channel was opening".into());
+                return Err(OpenEnd::Stopped);
             }
         }
         if began.elapsed() >= OPEN_TIMEOUT {
-            return Err(format!(
+            return Err(OpenEnd::Failed(format!(
                 "the driver did not open the channel within {} s",
                 OPEN_TIMEOUT.as_secs()
-            ));
+            )));
         }
     }
 }
@@ -1059,7 +1172,7 @@ fn start_hardware(
     config: &SessionConfig,
     budget: &BatchBudget,
     command: &mpsc::Receiver<()>,
-) -> Result<HardwareRuntime, String> {
+) -> Result<Option<HardwareRuntime>, String> {
     request.validate()?;
     let first = request.driver.load()?;
     let devices = first
@@ -1134,11 +1247,14 @@ fn start_hardware(
                 ));
             }
         };
-        if let Err(reason) = wait_open(&worker, command) {
+        if let Err(end) = wait_open(&worker, command) {
             let mut worker = worker;
             let _ = worker.stop();
             close_all(&mut started);
-            return Err(start_failure(channel, &reason, opened));
+            return match end {
+                OpenEnd::Stopped => Ok(None),
+                OpenEnd::Failed(reason) => Err(start_failure(channel, &reason, opened)),
+            };
         }
         started.push(ChannelRuntime {
             worker,
@@ -1158,14 +1274,15 @@ fn start_hardware(
             })
             .collect(),
     );
-    Ok(HardwareRuntime {
+    let legs = started.len();
+    Ok(Some(HardwareRuntime {
         channels: started,
         bridge,
         relay_sequence: 0,
-        relay_rejected: 0,
+        merge: RelayMerge::new(legs, Duration::ZERO),
         seen_total: 0,
         last_publish: Duration::ZERO,
-    })
+    }))
 }
 
 impl HardwareRuntime {
@@ -1174,12 +1291,13 @@ impl HardwareRuntime {
         self.channels.iter().any(|c| c.relay.is_some())
     }
 
-    /// Events lost between the channels and the main session (relay mode):
-    /// relay ingest rejections, relay queue drops and main-session refusals.
+    /// Events lost inside the relay queues (relay mode). Refusals by the main
+    /// session are not included: its own ingest statistics count them.
     fn relay_loss(&self) -> u64 {
-        self.channels.iter().filter_map(|c| c.relay.as_ref()).fold(
-            self.relay_rejected,
-            |total, leg| {
+        self.channels
+            .iter()
+            .filter_map(|c| c.relay.as_ref())
+            .fold(0, |total, leg| {
                 total
                     .saturating_add(
                         leg.session
@@ -1193,50 +1311,29 @@ impl HardwareRuntime {
                             .status()
                             .map_or(0, |status| status.delivery.dropped_events),
                     )
-            },
-        )
+            })
     }
 
-    /// Moves the events the relay sessions published into the main session,
-    /// merged by hardware timestamp and renumbered. Bounded by the relay
-    /// queues; never blocks.
+    /// Moves the events the relay sessions published into the main session in
+    /// timestamp order (see [`RelayMerge`]). Bounded by the relay queues and
+    /// the held cap; never blocks.
     fn pump_relay(
         &mut self,
         input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+        now: Duration,
     ) -> Result<(), String> {
-        let mut events: Vec<Observed<CanFrame>> = Vec::new();
-        for leg in self.channels.iter().filter_map(|c| c.relay.as_ref()) {
+        for (index, channel) in self.channels.iter().enumerate() {
+            let Some(leg) = channel.relay.as_ref() else {
+                continue;
+            };
+            let mut events: Vec<Observed<CanFrame>> = Vec::new();
             while let Ok(delivery) = leg.receiver.recv_timeout(Duration::ZERO) {
                 events.extend_from_slice(delivery.batch.events());
             }
+            self.merge.push(index, &events, now);
         }
-        self.relay_events(input, events)
-    }
-
-    fn relay_events(
-        &mut self,
-        input: &canexus_core::session::TypedCaptureInput<CanFrame>,
-        mut events: Vec<Observed<CanFrame>>,
-    ) -> Result<(), String> {
-        // One adapter, one clock: a stable sort by ticks restores the bus
-        // order across channels within this pass.
-        events.sort_by_key(|event| event.timestamp.ticks);
-        for mut event in events {
-            event.id.source = SOURCE;
-            event.id.sequence = self.relay_sequence;
-            self.relay_sequence = self
-                .relay_sequence
-                .checked_add(1)
-                .ok_or("Capture sequence exhausted")?;
-            match input.submit(input.generation(), event) {
-                Ok(()) => {}
-                Err(SessionError::Ingest(
-                    IngestError::BatchBudgetExhausted | IngestError::BatchAllocationFailed,
-                )) => self.relay_rejected = self.relay_rejected.saturating_add(1),
-                Err(error) => return Err(format!("Capture input failed: {error:?}")),
-            }
-        }
-        Ok(())
+        let ready = self.merge.release(now);
+        submit_relayed(input, &mut self.relay_sequence, ready).map(drop)
     }
 
     /// Joins every worker (closing the channels) and drains the relay
@@ -1252,7 +1349,6 @@ impl HardwareRuntime {
         for channel in &mut self.channels {
             let _ = channel.worker.stop();
         }
-        let mut result = Ok(());
         for index in 0..self.channels.len() {
             let Some(leg) = self.channels[index].relay.take() else {
                 continue;
@@ -1264,12 +1360,12 @@ impl HardwareRuntime {
                     events.extend_from_slice(delivery.batch.events());
                 }
             });
-            if let Err(error) = self.relay_events(input, events) {
-                result = Err(error);
-            }
+            self.merge.push(index, &events, Duration::ZERO);
             self.channels[index].relay = Some(leg);
         }
-        result
+        // All legs collected: one timestamp-ordered submission.
+        let rest = self.merge.drain_all();
+        submit_relayed(input, &mut self.relay_sequence, rest).map(drop)
     }
 
     /// Latest health of every channel.
@@ -1485,7 +1581,11 @@ fn run(
     let mut hw = match source {
         CaptureSource::Virtual => None,
         CaptureSource::Hardware(request) => {
-            Some(start_hardware(request, &input, &config, &budget, command)?)
+            match start_hardware(request, &input, &config, &budget, command)? {
+                Some(hw) => Some(hw),
+                // Stopped while the channels were opening: a normal stop.
+                None => return Ok(()),
+            }
         }
     };
     if let Some(hw) = &hw {
@@ -1629,7 +1729,7 @@ fn run(
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
             if hw.relays() {
-                hw.pump_relay(&input)?;
+                hw.pump_relay(&input, now)?;
             }
             if now >= hw.last_publish + STATUS_INTERVAL {
                 hw.last_publish = now;
@@ -3508,5 +3608,122 @@ mod tests {
         let error = snapshot.lock().unwrap().error.clone().unwrap();
         assert!(error.contains("CAN 2"), "{error}");
         assert!(snapshot.lock().unwrap().rows.is_empty());
+    }
+
+    // ---- Relay merge of a multi-channel capture ----
+
+    fn relayed(channel: u32, ticks: u64) -> Observed<CanFrame> {
+        use canexus_core::{
+            event::RawEventId,
+            time::{EventTimestamp, TimestampOrigin, TimestampQuality},
+        };
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(RELAY_SOURCE_BASE + u64::from(channel)),
+                sequence: ticks,
+            },
+            channel: ChannelId::new(channel),
+            timestamp: EventTimestamp::new(
+                ticks,
+                CLOCK_DOMAIN,
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(0x100).unwrap(),
+                CanFrameFlags::CLASSIC,
+                0,
+                &[],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn ticks(events: &[Observed<CanFrame>]) -> Vec<u64> {
+        events.iter().map(|e| e.timestamp.ticks).collect()
+    }
+
+    #[test]
+    fn relay_merge_orders_across_channels_without_inversion() {
+        let ms = Duration::from_millis;
+        let mut merge = RelayMerge::new(2, ms(0));
+        merge.push(0, &[relayed(0, 100), relayed(0, 300)], ms(1));
+        // The quiet channel's older frame arrives after the busy one's newer.
+        merge.push(1, &[relayed(1, 200)], ms(2));
+        let mut out = ticks(&merge.release(ms(2)));
+        merge.push(0, &[relayed(0, 500)], ms(3));
+        merge.push(1, &[relayed(1, 400)], ms(3));
+        out.extend(ticks(&merge.release(ms(3))));
+        out.extend(ticks(&merge.drain_all()));
+        assert_eq!(out, vec![100, 200, 300, 400, 500]);
+    }
+
+    #[test]
+    fn relay_merge_never_holds_a_busy_channel_longer_than_the_hold() {
+        let ms = Duration::from_millis;
+        let mut merge = RelayMerge::new(2, ms(0));
+        // Channel 1 stays silent; channel 0 is busy.
+        let mut first_release = None;
+        for step in 1..=40_u64 {
+            let now = ms(step);
+            merge.push(0, &[relayed(0, step * 10)], now);
+            let released = merge.release(now);
+            if !released.is_empty() && first_release.is_none() {
+                first_release = Some(now);
+                // Oldest event is 10 ticks (arrived at 1 ms): bounded delay.
+                assert!(now - ms(1) <= RELAY_HOLD, "{now:?}");
+                assert_eq!(released[0].timestamp.ticks, 10);
+            }
+        }
+        assert!(
+            first_release.is_some(),
+            "the silent channel blocked forever"
+        );
+        // After the hold, every pass releases the busy channel immediately.
+        merge.push(0, &[relayed(0, 1000)], ms(41));
+        assert_eq!(ticks(&merge.release(ms(41))), vec![1000]);
+    }
+
+    #[test]
+    fn relay_merge_caps_held_events_without_loss() {
+        let ms = Duration::from_millis;
+        let mut merge = RelayMerge::new(2, ms(0));
+        let total = RELAY_HELD_CAP + 50;
+        let events: Vec<_> = (0..total as u64).map(|t| relayed(0, t + 1)).collect();
+        merge.push(0, &events, ms(1));
+        let early = merge.release(ms(1));
+        assert_eq!(early.len(), 50, "oldest overflow released early");
+        assert_eq!(merge.held.len(), RELAY_HELD_CAP);
+        let rest = merge.drain_all();
+        assert_eq!(early.len() + rest.len(), total);
+        assert_eq!(early[0].timestamp.ticks, 1);
+    }
+
+    #[test]
+    fn relay_refusals_are_counted_once_by_the_main_session() {
+        let config = SessionConfig {
+            ingest: IngestConfig::new(4, 4, 1).unwrap(),
+            flush_after: Duration::from_millis(15),
+            stop_grace: Duration::from_millis(300),
+            clock: FlushClock::RealTime,
+        };
+        let batch = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+        let session = CaptureSession::start(config, BatchBudget::new(batch), &[SOURCE]).unwrap();
+        let receiver = session.subscribe(SOURCE, 1).unwrap();
+        let input = session.input();
+        let mut sequence = 0;
+        let events: Vec<_> = (0..64).map(|t| relayed(0, t)).collect();
+        let refused = submit_relayed(&input, &mut sequence, events).unwrap();
+        assert!(refused > 0, "the tiny budget must refuse events");
+        assert_eq!(
+            sequence, 64,
+            "refused events still consume a sequence number"
+        );
+        // The session's own statistics count each refusal; the relay adds none.
+        let counted = session.status().sources[0].ingest.rejected_events;
+        assert_eq!(counted, refused);
+        assert_eq!(upstream_loss(&session, &receiver), counted);
     }
 }
