@@ -136,9 +136,41 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
 }
 
 fn capture_providers(include_synthetic_ethernet: bool) -> Result<(), String> {
-    let providers = CaptureProviders::new(include_synthetic_ethernet);
+    // Discovery uses the same service as capture, with only read permission.
+    // These limits are never used to allocate a capture session.
+    let config = SessionConfig {
+        ingest: IngestConfig::new(1, 1, 1)
+            .map_err(|error| format!("Invalid discovery limits: {error:?}"))?,
+        flush_after: Duration::from_millis(1),
+        stop_grace: Duration::ZERO,
+        clock: FlushClock::Manual,
+    };
+    let mut service = AppService::new(
+        CaptureProviders::new(include_synthetic_ethernet),
+        config,
+        BatchBudget::new(1),
+    );
+    let project = service
+        .open_project(&[SOURCE])
+        .map_err(|error| format!("Cannot bind discovery project: {error:?}"))?;
+    let client = service
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .map_err(|error| format!("Cannot bind discovery client: {error:?}"))?;
+    service
+        .grant(client, Scope::Project(project), Permission::Discover)
+        .map_err(|error| format!("Cannot authorize provider discovery: {error:?}"))?;
+    let Reply::Providers(providers) = service
+        .dispatch(client, SERVICE_VERSION, Command::Discover(project))
+        .map_err(|error| format!("Cannot discover capture providers: {error:?}"))?
+    else {
+        return Err("Unexpected provider discovery reply".into());
+    };
     println!("provider\ttransport\tcontract_version\tcapture\tphysical_transmit\tphysical_device\tsynthetic_timestamps\tloss_reporting");
-    for descriptor in providers.discover() {
+    for descriptor in providers {
         print_provider(descriptor);
     }
     Ok(())

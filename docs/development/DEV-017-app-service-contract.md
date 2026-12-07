@@ -38,14 +38,16 @@ contract without promoting Proposed product requirements.
   Stop may wait for the configured drain grace and belongs on a worker.
 - No new dependencies, no changes to CAN frame layout or ingest paths, no
   project files or persistent grants. The normal CLI virtual-trace/signals/
-  record fixture capture uses the dispatcher for start/stop with explicit
-  local CLI intent. CLI file recording remains the existing separate path.
+  record fixture capture and discovery use the dispatcher with explicit
+  local CLI intent. The desktop virtual capture worker uses the same start
+  boundary and owner stop while preserving ordered drain and final health.
+  Physical capture and CLI file recording remain existing separate paths.
 
 ## Traceability (increment, not full requirement acceptance)
 
 | Requirement | Implementation / fixture | Status |
 |---|---|---|
-| REQ-CMD-001; proposed REQ-CMD-002/006 | typed command descriptor, dispatcher, same denial across GUI/CLI/script/plugin/macro/MCP/assistant origin bindings | Partial; actual other entry points not migrated |
+| REQ-CMD-001; proposed REQ-CMD-002/006 | typed command descriptor, dispatcher, same denial across GUI/CLI/script/plugin/macro/MCP/assistant origin bindings | Partial; virtual desktop and CLI migrated, other entry points open |
 | Proposed REQ-AI-002/005/006 | independent version, provider descriptors, typed errors, enabled-only provider discovery | Partial; external schemas and additional services open |
 | Proposed REQ-AI-027/029/030 | explicit scoped grants, no self-approval command, denied/outcome audit ring | Partial; durable audit, active-effect decisions and auth adapter open |
 | Proposed REQ-AI-031, REQ-ARCH-019/030; accepted REQ-NET-014 | project/transport-neutral session handles, independent clients/worktree fixture, stop/restart stale tests, virtual CAN health fixture | Partial; actual project loader and remaining network gate open |
@@ -64,7 +66,7 @@ is required before integration; main must be verified separately.
 
 Agree the broader command-permission decision (including inspectable, exact
 active-operation approvals), implement bounded Trace/project query services
-and async operation handles, and migrate actual GUI/script/plugin/macro
+and async operation handles, and migrate remaining GUI/script/plugin/macro
 commands and active TX/diagnostic/calibration entry points to the shared
 boundary without replacing existing scheduler checks. Demonstrate equivalent
 actions from actual independent entry points, stale async results and revocation

@@ -7,13 +7,19 @@ use crate::{
     trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
 };
 use canexus_core::{
+    app_service::{
+        AppService, Command, Origin, Permission, Reply, Scope, SessionHandle, SERVICE_VERSION,
+    },
     can::CanFrame,
     event::{ChannelId, EventDirection, Observed},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
     recording::pcapng::{PcapNgClock, PcapNgInterface},
-    session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
+    session::{
+        provider::{CaptureProviders, ProviderId, StartedProvider},
+        CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
+    },
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
     trace_spill::{SpillConfig, SpillGap, TraceSpill},
@@ -1007,6 +1013,93 @@ fn apply_command(
 /// Wait granularity of a hardware session (reports and health).
 const HARDWARE_WAIT: Duration = Duration::from_millis(2);
 
+/// Owns either an authorized virtual provider or the existing physical capture
+/// runtime. Physical device selection/arming is not part of the virtual app
+/// service contract and continues through the hardware bridge.
+enum CaptureRuntime {
+    Virtual {
+        service: Box<AppService>,
+        handle: SessionHandle,
+    },
+    Physical(CaptureSession),
+}
+
+impl CaptureRuntime {
+    fn start(
+        source: &CaptureSource,
+        config: SessionConfig,
+        budget: BatchBudget,
+    ) -> Result<Self, String> {
+        if matches!(source, CaptureSource::Hardware(_)) {
+            return CaptureSession::start(config, budget, &[SOURCE])
+                .map(Self::Physical)
+                .map_err(|error| format!("Cannot start capture: {error:?}"));
+        }
+        let mut service = Box::new(AppService::new(
+            CaptureProviders::new(false),
+            config,
+            budget,
+        ));
+        let project = service
+            .open_project(&[SOURCE])
+            .map_err(|error| format!("Cannot bind capture project: {error:?}"))?;
+        let client = service
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .map_err(|error| format!("Cannot bind capture client: {error:?}"))?;
+        // The local GUI requested the virtual capture. No physical or TX
+        // permission follows from this explicit fixture start.
+        service
+            .grant(
+                client,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .map_err(|error| format!("Cannot authorize virtual capture: {error:?}"))?;
+        let Reply::Started(handle) = service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?
+        else {
+            return Err("Virtual capture returned unexpected service reply".into());
+        };
+        // The worker is the owner, not a long-lived remote client. Its safety
+        // stop must remain available independently of client lifetime.
+        service.disconnect(client);
+        Ok(Self::Virtual { service, handle })
+    }
+
+    fn session(&self) -> &CaptureSession {
+        match self {
+            Self::Virtual { service, handle } => {
+                let Some(StartedProvider::Can(session)) = service.capture(*handle) else {
+                    unreachable!("running virtual CAN session")
+                };
+                session
+            }
+            Self::Physical(session) => session,
+        }
+    }
+
+    fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
+        match self {
+            Self::Virtual { service, handle } => service
+                .stop_capture(*handle)
+                .map_err(|error| format!("Cannot stop virtual capture: {error:?}")),
+            Self::Physical(session) => Ok(session.stop()),
+        }
+    }
+}
+
 /// Capture worker. The arguments are the worker-side ends of the UI channels.
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -1053,8 +1146,8 @@ fn run(
         .checked_sub(headroom)
         .ok_or("Managed RAM profile cannot cover capture headroom")?;
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let session = CaptureSession::start(config, budget.clone(), &[SOURCE])
-        .map_err(|error| format!("Cannot start capture: {error:?}"))?;
+    let mut capture_runtime = CaptureRuntime::start(source, config, budget.clone())?;
+    let session = capture_runtime.session();
     let receiver = session
         .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
         .expect("fixed subscriber");
@@ -1242,7 +1335,7 @@ fn run(
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
             }
-            tap.note_loss(upstream_loss(&session, &receiver));
+            tap.note_loss(upstream_loss(session, &receiver));
             history
                 .trim_for_headroom(
                     &budget,
@@ -1253,7 +1346,7 @@ fn run(
             publish(
                 output,
                 &history,
-                &session,
+                &session.status(),
                 &receiver,
                 &budget,
                 pages,
@@ -1310,8 +1403,8 @@ fn run(
             label: hw.label.clone(),
         });
     }
-    thread::scope(|scope| {
-        scope.spawn(|| session.stop());
+    let final_status = thread::scope(|scope| {
+        let stop = scope.spawn(|| capture_runtime.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
             if !clock_ready {
                 clock_ready = adopt_hardware_clock(
@@ -1327,7 +1420,8 @@ fn run(
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, delivery.batch)?;
         }
-        Ok::<(), String>(())
+        stop.join()
+            .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
     if let Some(spill) = &spill {
         // Bounded: a stuck disk must not keep the worker from finishing. The
@@ -1337,7 +1431,7 @@ fn run(
     publish(
         output,
         &history,
-        &session,
+        &final_status,
         &receiver,
         &budget,
         pages,
@@ -1461,14 +1555,13 @@ fn append(
 fn publish(
     output: &Mutex<Snapshot>,
     history: &TraceHistory<CanFrame>,
-    session: &CaptureSession,
+    status: &SessionStatus,
     receiver: &Subscription,
     budget: &BatchBudget,
     pages: &Mutex<PageRequests>,
     epoch: u64,
     spill: Option<&Arc<TraceSpill>>,
 ) -> Result<(), String> {
-    let status = session.status();
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
     let (rows, comparison_rows) = project_pages(history, anchors)?;
