@@ -21,10 +21,13 @@ use std::{
     time::Duration,
 };
 
+mod monitor;
+
 const HELP: &str = "CANopen tools (no hardware transmission)\n\
   canexus-cli canopen inspect FILE.eds|FILE.dcf [--node N]\n\
   canexus-cli canopen pdo FILE.eds|FILE.dcf --node N --kind tx|rx --number N [--data HEX]\n\
   canexus-cli canopen simulate FILE.eds|FILE.dcf --node N --object HEX:HEX [--write VALUE] [--fault disconnect|lost-ack]\n\
+  canexus-cli canopen monitor LOG --source N --channel N --timeout-ms N\n\
 Node IDs: 1..127 decimal; a DCF commissioning node may supply the node instead.\n\
 PDO numbers: 1..512 decimal; HEX is contiguous hexadecimal bytes, at most eight.\n\
 Object indices/subindices are hexadecimal, optionally prefixed 0x.\n\
@@ -321,6 +324,9 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
     if matches!(arguments, [arg] if arg == "--help" || arg == "-h") {
         print!("{HELP}");
         return ExitCode::SUCCESS;
+    }
+    if arguments.first().is_some_and(|arg| arg == "monitor") {
+        return monitor::run(&arguments[1..]);
     }
     let parsed: Result<_, String> = (|| {
         let [command, path, rest @ ..] = arguments else {

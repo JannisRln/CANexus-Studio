@@ -218,3 +218,53 @@ fn malformed_options_and_files_are_rejected() {
     let huge = dir.write("huge.eds", &" ".repeat(4 * 1024 * 1024 + 1));
     status(&run("inspect", &huge, &[]), 1);
 }
+
+const NETWORK: &str = "date x\nbase hex  timestamps absolute\n0.0 1 701 Rx d 1 7F\n0.01 1 702 Rx d 1 05\n0.02 1 0 Tx d 2 02 00\n0.03 1 081 Rx d 8 34 12 01 02 03 04 05 06\n0.04 1 601 Tx d 8 40 00 20 00 00 00 00 00\n0.05 1 581 Rx d 8 4F 00 20 00 05 00 00 00\n0.06 2 703 Rx d 1 05\n0.07 1 604 Tx d 8 40 00 20 00 00 00 00 00\n0.12 1 701 Rx d 1 04\n";
+
+#[test]
+fn offline_monitor_separates_nodes_requests_activity_and_timeouts() {
+    let dir = Dir::new();
+    let file = dir.write("network.asc", NETWORK);
+    let result = run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "100"]);
+    status(&result, 0);
+    let text = stdout(&result);
+    assert!(text.contains("offline-only source=0 channel=1 end_ns=120000000"));
+    let one = text.lines().find(|line| line.starts_with("node=1 ")).unwrap();
+    assert!(one.contains("heartbeat=Some(Stopped)") && one.contains("presence=fresh-at-end"));
+    assert!(one.contains("nmt_request=Some(Stop)") && one.contains("sdo_frames=2"));
+    assert!(one.contains("emcy=0x1234 register=0x01"));
+    let two = text.lines().find(|line| line.starts_with("node=2 ")).unwrap();
+    assert!(two.contains("heartbeat=Some(Operational)") && two.contains("presence=timed-out-at-end"));
+    assert!(!text.contains("node=3 "));
+    let four = text.lines().find(|line| line.starts_with("node=4 ")).unwrap();
+    assert!(four.contains("discovered=false") && four.contains("presence=unknown"));
+    assert!(text.contains("summary selected=8 discovered=2 malformed=0 skipped=0"));
+    assert_eq!(fs::read_to_string(file).unwrap(), NETWORK);
+}
+
+#[test]
+fn offline_monitor_marks_incomplete_evidence_uncertain() {
+    let dir = Dir::new();
+    let text = format!("{NETWORK}0.13 1 701 Rx d 1 33\n0.14 1 ErrorFrame\n");
+    let file = dir.write("loss.asc", &text);
+    let result = run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "100"]);
+    status(&result, 1);
+    let text = stdout(&result);
+    assert!(text.contains("presence=uncertain"));
+    assert!(!text.contains("presence=fresh-at-end"));
+    assert!(text.contains("malformed=1 skipped=1"));
+}
+
+#[test]
+fn offline_monitor_rejects_regressing_time_and_unknown_route() {
+    let dir = Dir::new();
+    let file = dir.write("clock.asc", &format!("{NETWORK}0.11 1 123 Rx d 0\n"));
+    let args = ["--source", "0", "--channel", "1", "--timeout-ms", "100"];
+    let result = run("monitor", &file, &args);
+    status(&result, 1);
+    assert!(stderr(&result).contains("regressing time"));
+    let result = run("monitor", &file, &["--source", "0", "--channel", "9", "--timeout-ms", "100"]);
+    status(&result, 1);
+    assert!(stderr(&result).contains("no frames"));
+    status(&run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "0"]), 2);
+}
