@@ -258,3 +258,23 @@ fn symlinked_directory_with_dotdot_checks_the_os_target() {
         out(&output)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_resource_is_a_distinct_error_without_blocking_local_resource() {
+    let dir = Dir::new();
+    let other = Dir::new();
+    let foreign = other.write("foreign.dbc", "outside");
+    dir.write("ok.dbc", "local");
+    std::os::unix::fs::symlink(foreign, dir.0.join("a.dbc")).unwrap();
+    let file = dir.write(
+        "canexus.toml",
+        "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\ndbc = [\"a.dbc\", \"ok.dbc\"]\n",
+    );
+    let output = check(&file);
+    assert_eq!(output.status.code(), Some(1), "{}", out(&output));
+    let text = out(&output);
+    assert!(text.contains("error linked-resource resources.dbc[0]"));
+    assert!(text.contains("a.dbc [linked-path]"));
+    assert!(text.contains("ok.dbc [present]"));
+}

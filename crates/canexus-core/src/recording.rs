@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod index_cache;
+pub mod mdf4;
 pub mod pcapng;
 pub mod reader;
 pub mod recovery;

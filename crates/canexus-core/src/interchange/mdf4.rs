@@ -43,7 +43,7 @@
 //! patch the DT length and both cycle counters and finally clears the
 //! "unfinalized" flags in `##ID`. A file that was never finished keeps those
 //! flags and is rejected by [`Mdf4Reader`] with [`Mdf4ErrorKind::Unfinalized`]
-//! (recovery is not implemented).
+//! (see [`recovery`] for explicit salvage of native unfinalized files).
 //!
 //! # Time
 //!
@@ -78,6 +78,8 @@
 //! 64 KiB plus one record. Corrupt input produces a typed [`Mdf4Error`] with
 //! the file offset of the structure concerned (record-level problems report
 //! the offset of the channel group block); nothing panics.
+
+pub mod recovery;
 
 use std::{
     collections::VecDeque,
@@ -328,6 +330,77 @@ impl<W: Write + Seek> Mdf4Writer<W> {
     #[must_use]
     pub const fn frames_written(&self) -> u64 {
         self.data_frames + self.remote_frames
+    }
+
+    /// Flushes a live recorder batch and reports bytes passed to the destination.
+    /// This is not a storage durability guarantee.
+    pub(crate) fn flush_recording_batch(&mut self) -> io::Result<u64> {
+        self.flush_pending()?;
+        self.out.flush()?;
+        Ok(self.dt_offset + BLOCK_HEADER as u64 + self.data_bytes)
+    }
+
+    pub(crate) fn recording_header_bytes() -> u64 {
+        build_head(Mdf4TimeEncoding::Uint64Nanoseconds).bytes.len() as u64
+    }
+
+    pub(crate) fn recording_record_bytes(frame: &CanFrame) -> u64 {
+        (1 + if frame.flags().remote {
+            REMOTE_RECORD_BYTES
+        } else {
+            DATA_RECORD_BYTES
+        }) as u64
+    }
+
+    /// Checks the exact finalized native integer-master header and file length.
+    /// No pointers or allocation sizes are derived from the supplied header.
+    /// Returns declared data/remote counts and total file bytes.
+    pub(crate) fn validate_recording_file(
+        input: &mut (impl Read + Seek),
+    ) -> io::Result<(u64, u64, u64)> {
+        let mut head = build_head(Mdf4TimeEncoding::Uint64Nanoseconds);
+        let mut actual = vec![0; head.bytes.len()];
+        input.seek(SeekFrom::Start(0))?;
+        input.read_exact(&mut actual)?;
+        let data = le_u64(&actual, (head.cg_data + CG_CYCLES_FIELD) as usize)
+            .expect("canonical data counter");
+        let remote = le_u64(&actual, (head.cg_remote + CG_CYCLES_FIELD) as usize)
+            .expect("canonical remote counter");
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid native MDF4 segment");
+        let payload = data
+            .checked_mul((DATA_RECORD_BYTES + 1) as u64)
+            .and_then(|bytes| {
+                remote
+                    .checked_mul((REMOTE_RECORD_BYTES + 1) as u64)
+                    .and_then(|other| bytes.checked_add(other))
+            })
+            .ok_or_else(bad)?;
+        let length = (head.bytes.len() as u64)
+            .checked_add(payload)
+            .ok_or_else(bad)?;
+        for (at, value) in [
+            (head.dt_offset + 8, length - head.dt_offset),
+            (head.cg_data + CG_CYCLES_FIELD, data),
+            (head.cg_remote + CG_CYCLES_FIELD, remote),
+            (
+                head.cg_data + CG_NEXT_FIELD,
+                if remote == 0 { 0 } else { head.cg_remote },
+            ),
+        ] {
+            let at = at as usize;
+            head.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let at = UNFIN_FLAGS_OFFSET as usize;
+        head.bytes[at..at + 2].copy_from_slice(&0_u16.to_le_bytes());
+        if actual != head.bytes || input.seek(SeekFrom::End(0))? != length {
+            return Err(bad());
+        }
+        input.seek(SeekFrom::Start(0))?;
+        Ok((data, remote, length))
+    }
+
+    pub(crate) fn recording_buffer_capacity(&self) -> usize {
+        self.pending.capacity()
     }
 
     fn flush_pending(&mut self) -> io::Result<()> {

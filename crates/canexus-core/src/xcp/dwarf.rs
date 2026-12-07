@@ -3,6 +3,9 @@
 //! The catalog never evaluates arbitrary location expressions or reads ECU
 //! memory. DIE identities are artifact-local, not persistent symbol keys.
 
+/// Bounded semantic comparison of selected symbols across firmware builds.
+pub mod compare;
+
 use super::identity::{parse_elf, Class, ElfHeader, ElfIdentityError};
 use super::symbols::{section, CatalogError};
 use super::ByteOrder;
