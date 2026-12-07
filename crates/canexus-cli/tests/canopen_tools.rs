@@ -298,3 +298,25 @@ fn offline_monitor_rejects_regressing_time_and_unknown_route() {
         2,
     );
 }
+
+#[test]
+fn compare_reports_candidates_and_never_modifies_files() {
+    let dir = Dir::new();
+    let base = dir.write("base.eds", EDS);
+    let target = dir.write("target.dcf", EDS);
+    let result = Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+        .args(["canopen", "compare"])
+        .arg(&base)
+        .arg(&target)
+        .args(["--node", "3"])
+        .output()
+        .unwrap();
+    // Uninitialized and unsupported objects remain explicitly blocked.
+    status(&result, 1);
+    let text = stdout(&result);
+    assert!(text.contains("2000:00 kind=Candidate base=-2 target=42"));
+    assert!(text.contains("2005:00 kind=Unresolved"));
+    assert!(text.contains("not-a-transmission-plan"));
+    assert_eq!(fs::read_to_string(base).unwrap(), EDS);
+    assert_eq!(fs::read_to_string(target).unwrap(), EDS);
+}

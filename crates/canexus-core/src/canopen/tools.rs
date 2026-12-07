@@ -294,3 +294,6 @@ pub fn simulate_scalar(
         verified,
     })
 }
+
+/// Read-only, typed configuration comparison and candidate change planning.
+pub mod compare;
