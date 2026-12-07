@@ -79,10 +79,18 @@ pub(crate) fn project_rows<'a>(
             }
             Entry::Occupied(entry) => {
                 let row = &mut rows[*entry.get()];
+                // Whole milliseconds: the virtual source ticks in ms, hardware
+                // in its own resolution (Vector: ns).
+                let resolution = event.timestamp.resolution;
                 row.cycle_ticks = event
                     .timestamp
                     .delta_ticks(row.event.timestamp)
-                    .and_then(|delta| u64::try_from(delta).ok());
+                    .and_then(|delta| u64::try_from(delta).ok())
+                    .and_then(|delta| {
+                        let ns = u128::from(delta) * u128::from(resolution.numerator_ns())
+                            / u128::from(resolution.denominator());
+                        u64::try_from(ns / 1_000_000).ok()
+                    });
                 row.event = event;
                 row.count = row.count.saturating_add(1);
             }
@@ -113,7 +121,7 @@ mod tests {
             timestamp: EventTimestamp::new(
                 10 * sequence,
                 ClockDomainId::new(0),
-                TimestampResolution::new(1, 1).unwrap(),
+                TimestampResolution::new(1_000_000, 1).unwrap(),
                 TimestampOrigin::Synthetic,
                 TimestampQuality::Uncorrelated,
             ),
