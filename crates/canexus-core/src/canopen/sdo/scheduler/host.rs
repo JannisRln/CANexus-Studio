@@ -155,7 +155,10 @@ impl<'a> Host<'a> {
     /// This method cannot establish that physical/adapter fence itself.
     /// The previous result remains intact if registration fails. Generation
     /// must strictly increase; old observations remain unrelated.
-    #[allow(clippy::too_many_arguments, reason = "Explicit old/new route and current transport context")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit old/new route and current transport context"
+    )]
     pub fn replace_drained(
         &mut self,
         previous: Endpoint,
@@ -399,7 +402,10 @@ impl Host<'static> {
 
     /// Owned counterpart of replace_drained. The external transport fence
     /// is a precondition, not an outcome of this method.
-    #[allow(clippy::too_many_arguments, reason = "Explicit old/new route and current transport context")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit old/new route and current transport context"
+    )]
     pub fn replace_drained_owned(
         &mut self,
         previous: Endpoint,
