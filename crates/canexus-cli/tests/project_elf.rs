@@ -403,3 +403,108 @@ fn linked_elf_is_rejected_without_access_to_external_file() {
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
 }
+
+fn compare_run(
+    cwd: &Path,
+    before: &Path,
+    before_index: &str,
+    after: &Path,
+    after_index: &str,
+    selector: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+        .current_dir(cwd)
+        .args(["project", "elf-compare"])
+        .arg(before)
+        .arg(before_index)
+        .arg(after)
+        .arg(after_index)
+        .args(selector)
+        .output()
+        .unwrap()
+}
+
+fn typed_fixture(address: u32, encoding: u8) -> Vec<u8> {
+    let (mut info, abbreviations) = dwarf_unit(address, b"motor.c");
+    let base_name = b"uint32_t\0";
+    let at = info
+        .windows(base_name.len())
+        .position(|window| window == base_name)
+        .unwrap();
+    info[at + base_name.len() + 1] = encoding;
+    dwarf_elf(&info, &abbreviations)
+}
+
+#[test]
+fn compare_two_worktrees_reports_relocation_and_changed_representation() {
+    let a = Dir::new();
+    let b = Dir::new();
+    let cwd = Dir::new();
+    let pa = a.project(&dwarf_fixture(0x2000));
+    let pb = b.project(&dwarf_fixture(0x4000));
+    let selector = [
+        "motor", "--unit", "motor.c", "--root-scope", "--member", "speed",
+    ];
+    let report = success(&compare_run(&cwd.0, &pa, "0", &pb, "0", &selector));
+    assert!(report.contains("before address-candidate=0x2004"));
+    assert!(report.contains("after address-candidate=0x4004"));
+    assert!(report.contains("outcome=AddressOnly"));
+    assert!(report.contains("not XCP bindings"));
+    let same = success(&compare_run(&cwd.0, &pa, "0", &pa, "0", &selector));
+    assert!(same.contains("outcome=Unchanged"));
+    fs::write(b.0.join("firmware.elf"), typed_fixture(0x4000, 5)).unwrap();
+    let changed = compare_run(&cwd.0, &pa, "0", &pb, "0", &selector);
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(stdout(&changed).contains("outcome=TypeOrLayoutChanged"));
+    assert_eq!(fs::read_dir(&a.0).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&b.0).unwrap().count(), 2);
+}
+
+#[test]
+fn compare_explicit_indices_and_independent_resolution_failures() {
+    let dir = Dir::new();
+    let path = dir.project(&dwarf_fixture(0x2000));
+    fs::write(
+        &path,
+        "schema_version = 1\n[project]\nname = \"same-ecu\"\n[resources]\nelf = [\"firmware.elf\", \"second.elf\"]\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("second.elf"), dwarf_fixture(0x3000)).unwrap();
+    let report = success(&compare_run(
+        &dir.0, &path, "0", &path, "1", &["table", "--element", "1,2"],
+    ));
+    assert!(report.contains("after elf-index=1"));
+    assert!(report.contains("outcome=AddressOnly"));
+    let unresolved = compare_run(&dir.0, &path, "0", &path, "1", &["duplicate"]);
+    assert_eq!(unresolved.status.code(), Some(1));
+    let report = stdout(&unresolved);
+    assert!(report.contains("before resolution-error=AmbiguousVariable"));
+    assert!(report.contains("after resolution-error=AmbiguousVariable"));
+    assert!(report.contains("outcome=Unresolved"));
+    fs::write(dir.0.join("second.elf"), symbol_fixture()).unwrap();
+    let one_sided = compare_run(&dir.0, &path, "0", &path, "1", &["table"]);
+    assert_eq!(one_sided.status.code(), Some(1));
+    let report = stdout(&one_sided);
+    assert!(report.contains("before address-candidate=0x2010"));
+    assert!(report.contains("after resolution-error=MissingVariable"));
+    assert!(report.contains("outcome=Unresolved"));
+}
+
+#[test]
+fn compare_invalid_second_input_never_emits_a_partial_report() {
+    let a = Dir::new();
+    let b = Dir::new();
+    let pa = a.project(&dwarf_fixture(0x2000));
+    let pb = b.project(b"malformed");
+    let result = compare_run(&a.0, &pa, "0", &pb, "0", &["table"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(stderr(&result).contains("after DWARF catalog"));
+    let absent = compare_run(&a.0, &pa, "0", &pb, "1", &["table"]);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(absent.stdout.is_empty());
+    assert!(stderr(&absent).contains("after: resources.elf[1]"));
+    let invalid = compare_run(&a.0, &pa, "0", &pb, "0", &["table", "--element"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+}

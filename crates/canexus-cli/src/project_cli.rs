@@ -23,6 +23,7 @@ pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
         [sub, path] if sub == "check" => check(Path::new(path)),
         [sub, rest @ ..] if sub == "elf-list" => elf::list(rest),
         [sub, rest @ ..] if sub == "elf-resolve" => elf::resolve(rest),
+        [sub, rest @ ..] if sub == "elf-compare" => elf::compare(rest),
         [sub] if sub == "--help" || sub == "help" => {
             println!("{help}\n{}", elf::HELP);
             ExitCode::SUCCESS

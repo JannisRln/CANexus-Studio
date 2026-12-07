@@ -10,6 +10,7 @@ canexus-cli project elf-list ./canexus.toml 0 --filter motor --limit 50 --offset
 canexus-cli project elf-list ./canexus.toml 0 --table elf
 canexus-cli project elf-resolve ./canexus.toml 0 motor --unit motor.c --root-scope --member speed
 canexus-cli project elf-resolve ./canexus.toml 0 table --element 1,2
+canexus-cli project elf-compare ./before/canexus.toml 0 ./after/canexus.toml 0 motor --root-scope --member speed
 ```
 
 The ELF index is zero-based in the configured `[resources].elf` array. The same project-relative containment and load-time revision checks as #236 apply; no A2L, hardware, cache writes or generated files. The selected immutable snapshot uses the existing 256 MiB absolute budget and the respective bounded DWARF/ELF parser. The report verifies the bytes against the current scoped file before emitting output. This is snapshot evidence, not an atomic filesystem lock or ECU identity. The build ID is reported as hexadecimal or unavailable, never as proof of ECU compatibility.
@@ -30,4 +31,10 @@ The ELF index is zero-based in the configured `[resources].elf` array. The same 
 | REQ-PATH-003/007/012 | Scoped ELF snapshot, no external fallback | Independent worktree and Unix link rejection |
 | REQ-UX-011 | CLI only, no GUI or capture thread I/O | No native GUI claim |
 
-All requirement statuses remain unchanged. Actual XCP capture worker integration still depends on #244; this is a read-only user-facing increment. No full hierarchical GUI explorer, build comparison, optional metadata-file configuration, A2L parser or physical calibration acceptance. No new dependencies. Local Rust tooling unavailable; exact-head hosted Windows/Linux checks required.
+All requirement statuses remain unchanged. Actual XCP capture worker integration still depends on #244; this is a read-only user-facing increment. No full hierarchical GUI explorer, full catalog comparison, optional metadata-file configuration, A2L parser or physical calibration acceptance. No new dependencies. Local Rust tooling unavailable; exact-head hosted Windows/Linux checks required.
+
+## Offline semantic comparison
+
+`elf-compare <BEFORE_PROJECT> <BEFORE_INDEX> <AFTER_PROJECT> <AFTER_INDEX> <ROOT>` accepts the same selector options as `elf-resolve`. The two project paths and indices are independent, including different worktrees or two resources in one project. It calls the merged semantic comparison API (#257/#264) and emits both build identities, resolved address candidates, relative offsets, size/type facts or typed resolution errors, and the outcome. Both snapshots are verified before any report is emitted; there is no atomic two-file filesystem transaction. Each ELF uses at most 256 MiB of snapshot storage (512 MiB total plus two bounded parser catalogs). No hidden build lookup, hardware access, or file writes.
+
+Exit 0 means unchanged supported facts or address-only relocation. Exit 1 means a known type/layout/context change, unresolved or indeterminate comparison, or resource/catalog failure; inspect the outcome for the distinction. Exit 2 means invalid usage, project load or output failure. A successful comparison report is not ECU compatibility evidence. Scope remains selected symbols, not a complete catalog diff. Three new CLI regressions cover independent worktrees, same-project indices, changes, ambiguity, one-sided resolution, malformed second input and usage errors. REQ-ELF-008 remains partially covered.

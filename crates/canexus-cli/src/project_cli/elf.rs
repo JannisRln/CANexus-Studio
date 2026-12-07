@@ -9,7 +9,11 @@ use std::{
 };
 
 use canexus_core::xcp::{
-    dwarf::{self, Catalog, Fact, Kind, Node},
+    dwarf::{
+        self,
+        compare::{self, BindingFacts, Outcome},
+        Catalog, Fact, Kind, Node,
+    },
     identity::elf_build_id,
     metadata::{self, Step, SymbolKey},
     symbols,
@@ -28,7 +32,13 @@ pub(super) const HELP: &str = "\
     [--member NAME | --element N[,N] ...]\n\
     Resolve an exact logical DWARF selector, including members and packed arrays.\n\
     Indices and array ordinals are zero-based. No hardware access or pointer traversal.\n\
-    Exit 0: report written; 1: resource or resolution error; 2: usage, project load or output failure.";
+  canexus-cli project elf-compare <BEFORE_PROJECT> <BEFORE_INDEX> <AFTER_PROJECT> <AFTER_INDEX> <ROOT>\n\
+    [--unit NAME] [--root-scope | --scope NAME ...]\n\
+    [--member NAME | --element N[,N] ...]\n\
+    Compare the same logical selection in two offline snapshots.\n\
+    Compare exit 0: unchanged or address-only; 1: changed, unresolved or indeterminate.\n\
+    Other reports exit 0 on success; 1 on resource or resolution error.\n\
+    Exit 2: usage, project load or output failure.";
 
 const MAX_PAGE: usize = 1000;
 const MAX_FILTER_BYTES: usize = 512;
@@ -303,25 +313,32 @@ fn context(catalog: &Catalog<'_>, node: &Node<'_>) -> (String, String) {
     (unit, scope)
 }
 
-fn header(out: &mut impl Write, artifact: &ElfArtifact, index: usize) -> Result<(), Failure> {
+fn verified_identity(artifact: &ElfArtifact) -> Result<String, Failure> {
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| Failure::Resource(format!("ELF build identity: {error:?}")))?;
     artifact
         .verify_contents()
         .map_err(|error| Failure::Resource(format!("ELF snapshot no longer current: {error:?}")))?;
-    write!(
+    Ok(build_id.map_or_else(
+        || "unavailable".into(),
+        |id| {
+            use std::fmt::Write as _;
+            let mut hex = String::new();
+            for byte in id {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        },
+    ))
+}
+
+fn header(out: &mut impl Write, artifact: &ElfArtifact, index: usize) -> Result<(), Failure> {
+    let build_id = verified_identity(artifact)?;
+    writeln!(
         out,
-        "elf-index={index} bytes={} build-id=",
+        "elf-index={index} bytes={} build-id={build_id}",
         artifact.revision().length()
     )?;
-    if let Some(id) = build_id {
-        for byte in id {
-            write!(out, "{byte:02x}")?;
-        }
-        writeln!(out)?;
-    } else {
-        writeln!(out, "unavailable")?;
-    }
     writeln!(
         out,
         "offline snapshot; addresses are candidates, not XCP bindings"
@@ -476,4 +493,99 @@ pub(super) fn list(args: &[OsString]) -> ExitCode {
 
 pub(super) fn resolve(args: &[OsString]) -> ExitCode {
     finish(run_resolve(args))
+}
+
+fn comparison_side(
+    out: &mut impl Write,
+    label: &str,
+    index: usize,
+    artifact: &ElfArtifact,
+    build_id: &str,
+    facts: Result<BindingFacts, metadata::ResolutionError>,
+) -> Result<(), Failure> {
+    writeln!(
+        out,
+        "{label} elf-index={index} bytes={} build-id={build_id}",
+        artifact.revision().length()
+    )?;
+    match facts {
+        Ok(facts) => writeln!(
+            out,
+            "{label} address-candidate=0x{:x} root-address-candidate=0x{:x} root-offset={} size={} type={:?} byte-order={:?} const-qualified={}",
+            facts.address_candidate,
+            facts.root_address_candidate,
+            facts.root_offset(),
+            facts.byte_size,
+            facts.kind,
+            facts.byte_order,
+            facts.const_qualified,
+        )?,
+        Err(error) => writeln!(out, "{label} resolution-error={error:?}")?,
+    }
+    Ok(())
+}
+
+fn on_side<T>(label: &str, result: Result<T, Failure>) -> Result<T, Failure> {
+    result.map_err(|error| match error {
+        Failure::Project(message) => Failure::Project(format!("{label}: {message}")),
+        Failure::Resource(message) => Failure::Resource(format!("{label}: {message}")),
+        other => other,
+    })
+}
+
+fn run_compare(args: &[OsString]) -> Result<Outcome, Failure> {
+    let (before_path, before_index, rest) = selected(args)?;
+    let (after_path, after_index, rest) = selected(rest)?;
+    let selector = parse_selector(rest)?;
+    // Two independently bounded immutable snapshots, even for the same
+    // project. No hardware access, no implicit fallback to another ELF.
+    let before = on_side("before", snapshot(before_path, before_index))?;
+    let after = on_side("after", snapshot(after_path, after_index))?;
+    let before_catalog = Catalog::parse(before.bytes(), dwarf::Limits::default())
+        .map_err(|error| Failure::Resource(format!("before DWARF catalog: {error:?}")))?;
+    let after_catalog = Catalog::parse(after.bytes(), dwarf::Limits::default())
+        .map_err(|error| Failure::Resource(format!("after DWARF catalog: {error:?}")))?;
+    let result = compare::compare(
+        &before_catalog,
+        &after_catalog,
+        &selector,
+        compare::Limits::default(),
+    );
+    // Both checks must succeed before any report is emitted. This is
+    // snapshot evidence, not an atomic two-file filesystem transaction.
+    let before_id = on_side("before", verified_identity(&before))?;
+    let after_id = on_side("after", verified_identity(&after))?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "offline comparison; addresses are candidates, not XCP bindings"
+    )?;
+    writeln!(out, "selector={selector:?}")?;
+    comparison_side(
+        &mut out,
+        "before",
+        before_index,
+        &before,
+        &before_id,
+        result.before,
+    )?;
+    comparison_side(
+        &mut out,
+        "after",
+        after_index,
+        &after,
+        &after_id,
+        result.after,
+    )?;
+    writeln!(out, "outcome={:?}", result.outcome)?;
+    out.flush()?;
+    Ok(result.outcome)
+}
+
+pub(super) fn compare(args: &[OsString]) -> ExitCode {
+    match run_compare(args) {
+        Ok(Outcome::Unchanged | Outcome::AddressOnly) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(1),
+        Err(error) => finish(Err(error)),
+    }
 }
