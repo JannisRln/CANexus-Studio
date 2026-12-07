@@ -16,9 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use canexus_core::{can::CanFrame, event::Observed};
 
-use crate::{dbc_library::DbcSlot, trace_signals::find_message};
+use crate::{
+    dbc_library::{set_key, shadowed_by, ChannelScope, DbcSlot},
+    trace_signals::find_message,
+};
 
-/// Longest saved signal filter in bytes.
+/// Longest saved signal filter in characters (the editor limit).
 pub(crate) const SIGNAL_FILTER_MAX: usize = 128;
 
 /// Most candidates named in an ambiguity message.
@@ -83,7 +86,7 @@ pub(crate) fn parse_syntax(text: &str) -> Result<Option<Syntax>, String> {
     if text.is_empty() {
         return Ok(None);
     }
-    if text.len() > SIGNAL_FILTER_MAX {
+    if text.chars().count() > SIGNAL_FILTER_MAX {
         return Err("Signal filter is too long".to_owned());
     }
     let (first, rest) = take_ident(text);
@@ -129,14 +132,32 @@ pub(crate) fn parse_syntax(text: &str) -> Result<Option<Syntax>, String> {
     }))
 }
 
-fn parse_number(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let starts_numeric = text
+/// Whether `text` looks like a number attempt (digits, sign, dot, or a
+/// non-finite spelling), so a failed parse is an error and not enum text.
+fn numeric_looking(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'));
-    if !starts_numeric {
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        || ["inf", "infinity", "nan"].contains(&lower.as_str())
+}
+
+/// Decimal (`-1.5e3`) or hexadecimal integer (`0x10`, `-0xFF`) finite number.
+fn parse_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if !numeric_looking(text) {
         return None;
+    }
+    let (negative, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let value = u64::from_str_radix(hex, 16).ok()?;
+        #[allow(clippy::cast_precision_loss)]
+        let value = value as f64;
+        return Some(if negative { -value } else { value });
     }
     text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
@@ -179,7 +200,9 @@ fn parse_value(op: Option<Op>, value: &str) -> Result<Condition, String> {
             return Err("A range cannot be combined with < <= > >= or !=".to_owned());
         }
         let (Some(low), Some(high)) = (parse_number(low), parse_number(high)) else {
-            return Err(format!("Range bounds must be numbers. {SYNTAX_HELP}"));
+            return Err(format!(
+                "Range bounds must be finite numbers (decimal, 1e3 or 0x10). {SYNTAX_HELP}"
+            ));
         };
         if low > high {
             return Err("Range start is greater than its end".to_owned());
@@ -191,6 +214,9 @@ fn parse_value(op: Option<Op>, value: &str) -> Result<Condition, String> {
     };
     match parse_number(value) {
         Some(number) => Ok(Condition::Compare(op, number)),
+        None if numeric_looking(value) => Err(format!(
+            "'{value}' is not a finite number (decimal, 1e3 or 0x10); quote it for value-table text"
+        )),
         // An unquoted word is value-table text, e.g. `Gear = Drive`.
         None => text_condition(Some(op), value.to_owned()),
     }
@@ -207,21 +233,29 @@ fn text_condition(op: Option<Op>, text: String) -> Result<Condition, String> {
     }
 }
 
-/// A filter bound to the loaded DBC, ready to evaluate frames.
-#[derive(Debug)]
-pub(crate) struct SignalFilter {
+/// A filter bound to a DBC set: what to look for and where.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
     /// Name of the one message that carries the signal.
     message: String,
     /// Signal name as declared in the DBC.
     signal: String,
     condition: Condition,
+    /// Advisory: the message is shadowed or limited to some channels.
+    note: Option<String>,
+}
+
+/// A filter bound to the loaded DBC, ready to evaluate frames.
+#[derive(Debug)]
+pub(crate) struct SignalFilter {
+    resolved: Resolved,
     /// Rows of the signal's message that could not be decoded.
     undecodable: AtomicU64,
 }
 
 /// Binds `syntax` to `slots`: finds the message of the signal, or reports an
 /// unknown, ambiguous or value-table-less name.
-pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<SignalFilter, String> {
+pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, String> {
     // Distinct (message, signal) pairs of enabled slots, exact name first.
     let find = |exact: bool| {
         let same = |a: &str, b: &str| {
@@ -310,23 +344,118 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<SignalFilter,
             ));
         }
     }
-    Ok(SignalFilter {
+    let note = visibility_note(slots, &message);
+    Ok(Resolved {
         message,
         signal,
         condition: syntax.condition,
-        undecodable: AtomicU64::new(0),
+        note,
     })
+}
+
+/// Explains why a resolved message may match fewer frames than expected: an
+/// earlier DBC defines the same ID, or the message is limited to channels.
+fn visibility_note(slots: &[DbcSlot], message: &str) -> Option<String> {
+    let mut visible_scopes = Vec::new();
+    let mut hidden_by = Vec::new();
+    for (index, slot) in slots.iter().enumerate().filter(|(_, slot)| slot.enabled) {
+        for candidate in slot
+            .entry
+            .messages
+            .iter()
+            .filter(|m| m.message.name == message)
+        {
+            match shadowed_by(slots, index, candidate.can_id) {
+                Some(earlier) => hidden_by.push((index + 1, earlier + 1)),
+                None => visible_scopes.push(slot.scope),
+            }
+        }
+    }
+    if visible_scopes.is_empty() {
+        let (slot, earlier) = hidden_by.first().copied()?;
+        return Some(format!(
+            "Message '{message}' in slot {slot} is hidden by slot {earlier} for the same ID; no frame is decoded with it"
+        ));
+    }
+    if visible_scopes
+        .iter()
+        .all(|scope| *scope != ChannelScope::All)
+    {
+        let mut labels: Vec<String> = visible_scopes.iter().map(|s| s.label()).collect();
+        labels.dedup();
+        return Some(format!(
+            "Message '{message}' is decoded only for {}",
+            labels.join(", ")
+        ));
+    }
+    None
+}
+
+type CacheKey = (String, Vec<(u64, bool, ChannelScope)>);
+
+/// Most (text, DBC set) results kept per thread.
+const CACHE_ENTRIES: usize = 8;
+
+thread_local! {
+    static CACHE: std::cell::RefCell<Vec<(CacheKey, Result<Option<Resolved>, String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Parse and resolve `text` against `slots`, remembering the outcome per
+/// (text, DBC set generation) so a frame that did not change either costs a
+/// lookup, not a scan of every message and signal.
+fn cached(text: &str, slots: &[DbcSlot]) -> Result<Option<Resolved>, String> {
+    let key: CacheKey = (text.trim().to_owned(), set_key(slots));
+    if let Some(hit) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(cached, _)| *cached == key)
+            .map(|(_, result)| result.clone())
+    }) {
+        return hit;
+    }
+    let result =
+        parse_syntax(text).and_then(|syntax| syntax.map(|s| resolve(s, slots)).transpose());
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push((key, result.clone()));
+    });
+    result
 }
 
 /// Parses `text` and binds it to `slots`. `Ok(None)` for empty text.
 pub(crate) fn parse(text: &str, slots: &[DbcSlot]) -> Result<Option<SignalFilter>, String> {
-    parse_syntax(text)?
-        .map(|syntax| resolve(syntax, slots))
-        .transpose()
+    Ok(cached(text, slots)?.map(|resolved| SignalFilter {
+        resolved,
+        undecodable: AtomicU64::new(0),
+    }))
+}
+
+/// Inline error and advisory note of `text` for the field (cached).
+pub(crate) fn check(text: &str, slots: &[DbcSlot]) -> (Option<String>, Option<String>) {
+    match cached(text, slots) {
+        Ok(resolved) => (None, resolved.and_then(|r| r.note)),
+        Err(error) => (Some(error), None),
+    }
 }
 
 fn numbers_equal(a: f64, b: f64) -> bool {
     (a - b).abs() <= EQUALITY_TOLERANCE * a.abs().max(b.abs()).max(1.0)
+}
+
+/// `a < b` that does not hold for values equal within the tolerance.
+fn less(a: f64, b: f64) -> bool {
+    a < b && !numbers_equal(a, b)
+}
+
+/// `a <= b` that also holds for values equal within the tolerance, so
+/// `3 * 0.1 <= 0.3` is true.
+fn less_or_equal(a: f64, b: f64) -> bool {
+    a <= b || numbers_equal(a, b)
 }
 
 impl SignalFilter {
@@ -340,10 +469,11 @@ impl SignalFilter {
     /// active, and frames that fail to decode do not match; the last are
     /// counted.
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
+        let this = &self.resolved;
         let Some((_, found)) = find_message(slots, event.channel, event.value.id()) else {
             return false;
         };
-        if found.message.name != self.message {
+        if found.message.name != this.message {
             return false;
         }
         let outcomes = match found.message.decode_signals(&event.value) {
@@ -355,7 +485,7 @@ impl SignalFilter {
         };
         let Some(outcome) = outcomes
             .into_iter()
-            .find(|outcome| outcome.signal.name == self.signal)
+            .find(|outcome| outcome.signal.name == this.signal)
         else {
             return false;
         };
@@ -363,16 +493,18 @@ impl SignalFilter {
             self.undecodable.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        match &self.condition {
+        match &this.condition {
             Condition::Compare(op, wanted) => match op {
                 Op::Eq => numbers_equal(value.physical, *wanted),
                 Op::Ne => !numbers_equal(value.physical, *wanted),
-                Op::Lt => value.physical < *wanted,
-                Op::Le => value.physical <= *wanted,
-                Op::Gt => value.physical > *wanted,
-                Op::Ge => value.physical >= *wanted,
+                Op::Lt => less(value.physical, *wanted),
+                Op::Le => less_or_equal(value.physical, *wanted),
+                Op::Gt => less(*wanted, value.physical),
+                Op::Ge => less_or_equal(*wanted, value.physical),
             },
-            Condition::Range(low, high) => (*low..=*high).contains(&value.physical),
+            Condition::Range(low, high) => {
+                less_or_equal(*low, value.physical) && less_or_equal(value.physical, *high)
+            }
             Condition::Text { text, negate } => {
                 let equal = value
                     .label

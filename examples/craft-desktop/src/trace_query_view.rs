@@ -196,7 +196,7 @@ struct SpecKey {
     /// The view follows the live end, so truncation keeps the newest rows.
     keep_last: bool,
     /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
-    dbc: Vec<(usize, bool, String)>,
+    dbc: Vec<(u64, bool, crate::dbc_library::ChannelScope)>,
     max_results: usize,
 }
 
@@ -370,17 +370,7 @@ impl ViewQuery {
             need_delta: input.mode == TraceMode::Chronological
                 && (input.delta_visible || controls.sort == Column::Delta),
             dbc: if name_used {
-                input
-                    .dbc
-                    .iter()
-                    .map(|slot| {
-                        (
-                            Arc::as_ptr(&slot.entry) as usize,
-                            slot.enabled,
-                            format!("{:?}", slot.scope),
-                        )
-                    })
-                    .collect()
+                crate::dbc_library::set_key(input.dbc)
             } else {
                 Vec::new()
             },

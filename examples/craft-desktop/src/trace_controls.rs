@@ -283,20 +283,20 @@ impl ModePreferences {
         if self.id.len() > ID_EXPRESSION_MAX {
             return Err("Trace ID filter is too long");
         }
-        if self.name.len() > NAME_FILTER_MAX {
+        if self.name.chars().count() > NAME_FILTER_MAX {
             return Err("Trace name filter is too long");
         }
         if self.data.len() > DATA_EXPRESSION_MAX {
             return Err("Trace payload filter is too long");
         }
-        if self.signal.len() > SIGNAL_FILTER_MAX {
+        if self.signal.chars().count() > SIGNAL_FILTER_MAX {
             return Err("Trace signal filter is too long");
         }
         Ok(())
     }
 }
 
-/// Longest saved message-name filter in bytes.
+/// Longest saved message-name filter in characters (the editor limit).
 pub(crate) const NAME_FILTER_MAX: usize = 128;
 
 pub(crate) struct ModeControls {
@@ -503,7 +503,12 @@ impl ModeControls {
     /// Inline error of the signal filter against the loaded DBC, if any. A
     /// filter with an error does not filter.
     pub(crate) fn signal_filter_error(&self, dbc: &[DbcSlot]) -> Option<String> {
-        trace_signal_filter::parse(&self.signal, dbc).err()
+        trace_signal_filter::check(&self.signal, dbc).0
+    }
+
+    /// Advisory note of the signal filter (e.g. its message is shadowed).
+    pub(crate) fn signal_filter_note(&self, dbc: &[DbcSlot]) -> Option<String> {
+        trace_signal_filter::check(&self.signal, dbc).1
     }
 
     pub(crate) fn column_filter_text_mut(&mut self, column: Column) -> Option<&mut String> {
@@ -1460,5 +1465,27 @@ mod tests {
             .signal_filter_error(&[])
             .is_some_and(|error| error.contains("Unknown signal")));
         assert_eq!(filters.signal_undecodable(), 0);
+    }
+
+    #[test]
+    fn non_ascii_filters_at_the_character_limit_save_and_reload() {
+        // 128 two-byte characters are 256 bytes: within the editor limit.
+        let signal = "é".repeat(SIGNAL_FILTER_MAX);
+        let name = "ü".repeat(NAME_FILTER_MAX);
+        let mut controls = TraceControls::default();
+        controls.get_mut(TraceMode::Chronological).signal = signal.clone();
+        controls.get_mut(TraceMode::Chronological).name = name.clone();
+        let saved = controls.preferences();
+        assert!(saved.chronological.validate().is_ok());
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: TracePreferences = serde_json::from_str(&json).unwrap();
+        assert!(loaded.chronological.validate().is_ok());
+        let mut again = TraceControls::default();
+        again.restore_preferences(loaded);
+        assert_eq!(again.get(TraceMode::Chronological).signal, signal);
+        assert_eq!(again.get(TraceMode::Chronological).name, name);
+        let mut over = saved.chronological.clone();
+        over.signal.push('é');
+        assert!(over.validate().is_err());
     }
 }

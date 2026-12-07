@@ -215,7 +215,7 @@ fn ambiguous_signal_lists_candidates_and_qualification_resolves_it() {
 fn names_resolve_case_insensitively_only_without_an_exact_match() {
     let filter = compile("enginespeed > 1000");
     assert!(filter.matches(&slots(), &engine(2000, 0)));
-    assert_eq!(filter.signal, "EngineSpeed");
+    assert_eq!(filter.resolved.signal, "EngineSpeed");
 }
 
 #[test]
@@ -354,4 +354,112 @@ fn undecodable_note_wording() {
         undecodable_note(12).unwrap(),
         "12 rows could not be decoded for the signal filter."
     );
+}
+
+#[test]
+fn inclusive_bounds_tolerate_floating_point_scaling() {
+    let text = "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+        BO_ 300 Fine: 1 ECU\n SG_ Tenth : 0|8@1+ (0.1,0) [0|25] \"\" ECU\n";
+    let entry = import_text(DbcSourceId::new(2), "f.dbc".into(), None, text, false).unwrap();
+    let slots = vec![DbcSlot {
+        entry: Arc::new(entry),
+        scope: ChannelScope::All,
+        enabled: true,
+    }];
+    // Raw 3 * 0.1 is 0.30000000000000004 in floating point.
+    let event = frame_event(300, CanFrameFlags::CLASSIC, &[3]);
+    let check = |text: &str| {
+        parse(text, &slots)
+            .unwrap()
+            .unwrap()
+            .matches(&slots, &event)
+    };
+    assert!(check("Tenth <= 0.3"));
+    assert!(check("Tenth >= 0.3"));
+    assert!(check("Tenth = 0.3"));
+    assert!(check("Tenth 0.3..0.5"));
+    assert!(check("Tenth 0.1..0.3"));
+    assert!(!check("Tenth < 0.3"));
+    assert!(!check("Tenth > 0.3"));
+    assert!(check("Tenth > 0.29"));
+}
+
+#[test]
+fn numeric_looking_values_that_do_not_parse_are_errors() {
+    for text in [
+        "Temp > 1e999",
+        "Temp > inf",
+        "Temp = nan",
+        "Temp = Infinity",
+        "Temp = 12abc",
+        "Temp > 0xZZ",
+        "Temp 0x10..1e999",
+    ] {
+        let error = parse_syntax(text).unwrap_err();
+        assert!(error.contains("number"), "{text}: {error}");
+    }
+    assert_eq!(
+        syntax("Temp >= 0x10").condition,
+        Condition::Compare(Op::Ge, 16.0)
+    );
+    assert_eq!(
+        syntax("Temp = -0xFF").condition,
+        Condition::Compare(Op::Eq, -255.0)
+    );
+    assert_eq!(
+        syntax("Temp 0x10..0x20").condition,
+        Condition::Range(16.0, 32.0)
+    );
+}
+
+#[test]
+fn shadowed_and_channel_scoped_messages_get_a_note() {
+    let first = slots();
+    assert_eq!(check("EngineSpeed > 1", &first), (None, None));
+    // A second copy of the same DBC is hidden by the first for every ID.
+    let mut both = slots();
+    both.push(slots().remove(0));
+    both[0].enabled = false;
+    assert_eq!(check("EngineSpeed > 1", &both).1, None);
+    both[0].enabled = true;
+    let mut shadow_only = slots();
+    shadow_only.push(slots().remove(0));
+    shadow_only[0].scope = ChannelScope::All;
+    // Slot 2 duplicates slot 1; slot 1 wins and the filter still has a visible message.
+    assert_eq!(check("EngineSpeed > 1", &shadow_only).1, None);
+    // A message only defined in a hidden slot is reported.
+    let mut hidden = slots();
+    hidden.push(slots().remove(0));
+    hidden.swap(0, 1);
+    hidden[0].entry = Arc::new(
+        import_text(
+            DbcSourceId::new(5),
+            "other.dbc".into(),
+            None,
+            "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\nBO_ 256 Other: 8 ECU\n SG_ X : 0|8@1+ (1,0) [0|1] \"\" ECU\n",
+            false,
+        )
+        .unwrap(),
+    );
+    let note = check("Engine.EngineSpeed > 1", &hidden).1.expect("note");
+    assert!(note.contains("hidden by slot 1"), "{note}");
+    let mut scoped = slots();
+    scoped[0].scope = ChannelScope::Channel(1);
+    let note = check("EngineSpeed > 1", &scoped).1.expect("note");
+    assert!(note.contains("only for"), "{note}");
+}
+
+#[test]
+fn results_are_cached_per_text_and_dbc_generation() {
+    let slots = slots();
+    let one = cached("EngineSpeed > 1", &slots);
+    let two = cached("EngineSpeed > 1", &slots);
+    assert_eq!(format!("{one:?}"), format!("{two:?}"));
+    // A re-import has a new generation, so a changed DBC is not served stale.
+    let reloaded = self::slots();
+    assert_ne!(set_key(&slots), set_key(&reloaded));
+    // Cached errors stay errors until the DBC changes.
+    assert!(cached("Nope > 1", &[]).is_err());
+    assert!(cached("Nope > 1", &[]).is_err());
+    CACHE.with(|cache| assert!(cache.borrow().len() <= CACHE_ENTRIES));
 }

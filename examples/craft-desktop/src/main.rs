@@ -810,7 +810,8 @@ impl Panels<'_> {
                 }
             }
             let controls = trace.controls.get_mut(mode);
-            let active = active_filter_columns(controls, mode).len();
+            let active = active_filter_columns(controls, mode).len()
+                + usize::from(controls.signal_filter_active());
             let toggle = ui.selectable_label(
                 trace.filters_open,
                 filters_toggle_label(trace.filters_open, active),
@@ -980,6 +981,8 @@ impl Panels<'_> {
                                 .small()
                                 .color(color),
                         );
+                    } else if let Some(note) = controls.signal_filter_note(dbc) {
+                        ui.label(egui::RichText::new(note).small());
                     }
                 });
             });
@@ -1566,17 +1569,25 @@ fn active_filter_columns(
 
 fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
     let active = active_filter_columns(controls, mode);
-    ui.menu_button(format!("Active filters: {}", active.len()), |ui| {
-        if active.is_empty() {
-            ui.label("No active view filters");
-        }
-        for &&(column, label, _) in &active {
-            if ui.button(format!("Clear {label} filter")).clicked() {
-                controls.clear_column_filter(column);
+    let signal = controls.signal_filter_active();
+    ui.menu_button(
+        format!("Active filters: {}", active.len() + usize::from(signal)),
+        |ui| {
+            if active.is_empty() && !signal {
+                ui.label("No active view filters");
+            }
+            if signal && ui.button("Clear Signal filter").clicked() {
+                controls.signal.clear();
                 ui.close();
             }
-        }
-    });
+            for &&(column, label, _) in &active {
+                if ui.button(format!("Clear {label} filter")).clicked() {
+                    controls.clear_column_filter(column);
+                    ui.close();
+                }
+            }
+        },
+    );
 }
 
 fn column_filter_menu(
