@@ -533,6 +533,7 @@ name = "canexus-core"
 version = "0.1.0"
 dependencies = [
  "gimli",
+ "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
 ]
@@ -557,6 +558,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "wgpu",
 ]
 

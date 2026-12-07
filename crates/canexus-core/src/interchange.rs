@@ -1,7 +1,8 @@
 //! Import and export of common CAN/CAN FD log interchange formats.
 //!
-//! Scope (REQ-CAN-014): Vector-style ASC text logs ([`asc`]) for import and
-//! export, and CSV ([`csv`]) for export. BLF and MDF4 are out of scope.
+//! Scope (REQ-CAN-014): Vector-style ASC text logs ([`asc`]), Vector BLF
+//! binary logs ([`blf`]) and ASAM MDF 4.1 bus-logging files ([`mdf4`]) for
+//! import and export, and CSV ([`csv`]) for export.
 //!
 //! # Channel numbering
 //!
@@ -19,7 +20,9 @@
 //! without an explicit calibration.
 
 pub mod asc;
+pub mod blf;
 pub mod csv;
+pub mod mdf4;
 
 use std::io;
 

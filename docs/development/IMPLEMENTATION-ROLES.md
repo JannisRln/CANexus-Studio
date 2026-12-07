@@ -30,13 +30,13 @@ These roles own work items and review boundaries. [Backlog](BACKLOG.md), [status
 
 ## Agent model profiles (Claude Code)
 
-Role agents live in `.claude/agents/` and pin the cheapest Anthropic model that reliably handles each role. Sessions load them at startup; an orchestrator can also pass the same `model`/`effort` explicitly when spawning.
+Claude Code loads the project defaults from [`.claude/settings.json`](../../.claude/settings.json) and the role profiles from `.claude/agents/`. Haiku handles routine work. Use Sonnet for complex changes and independent reviews.
 
 | Tier | Model / effort | Profiles |
 |---|---|---|
-| Orchestrator | Session model (choose Sonnet for budget runs) | Lead integrator: planning, merges, conflict resolution |
+| Orchestrator | Sonnet, medium | Lead integrator (planning, merges, conflict resolution) |
 | Standard subagent | Haiku, low | `canexus-test-engineer`, `canexus-ci-engineer`, `canexus-docs-engineer` |
 | Demanding implementation and review | Sonnet, medium | `canexus-core-dev`, `canexus-protocol-dev`, `canexus-hal-dev`, `canexus-gui-dev`, `canexus-reviewer`, `canexus-perf-engineer` |
-| Escalation (after two failed attempts) | Opus, medium | `canexus-escalation` |
+| Escalation (after two similar failed attempts) | Sonnet, medium | `canexus-escalation`, with a fresh root-cause analysis or a narrower task |
 
-No high/max effort tiers. At most four concurrent subagents, one level deep; subagents never spawn agents, push to main or merge.
+Use low or medium effort. Run at most four concurrent subagents, one level deep. The orchestrator owns spawning and merges. Run Claude Code under an existing entitlement that includes it and keep API billing outside this workflow.

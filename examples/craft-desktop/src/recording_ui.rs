@@ -3,7 +3,11 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
     ingest::BatchBudget,
@@ -13,7 +17,7 @@ use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
-    offline_source::{OfflineSession, OpenError, OpenJob, PlayerStatus},
+    offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
@@ -50,6 +54,10 @@ pub struct RecordingUi {
     open_message: Option<String>,
     offline: Option<OfflineSession>,
     seek_drag: Option<f32>,
+    range_start_text: String,
+    range_end_text: String,
+    range_input_error: Option<String>,
+    pending_loop: Option<bool>,
     signals: Option<SignalFeed>,
 }
 
@@ -66,6 +74,10 @@ impl RecordingUi {
             open_message: None,
             offline: None,
             seek_drag: None,
+            range_start_text: String::new(),
+            range_end_text: String::new(),
+            range_input_error: None,
+            pending_loop: None,
             signals: None,
         }
     }
@@ -124,7 +136,7 @@ impl RecordingUi {
                     Ok(session) => {
                         self.offline = Some(session);
                         self.open_message = None;
-                        self.seek_drag = None;
+                        self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
                     }
                     Err(error) => self.open_message = Some(error),
@@ -177,6 +189,11 @@ impl RecordingUi {
         } else {
             LoggingOutcome::NotRecording
         }
+    }
+
+    /// Recording base directory text as typed.
+    pub(crate) fn directory(&self) -> &str {
+        &self.controller.directory_text
     }
 
     /// Output directory text, for tests.
@@ -235,11 +252,10 @@ impl RecordingUi {
             }
             ui.separator();
             ui.label("Recording");
-            ui.add_enabled(
-                self.open_job.is_none(),
+            ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
-                    .hint_text("segment directory or .pcapng file"),
+                    .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
             );
             if let Some(job) = &self.open_job {
                 let (done, total) = job.progress();
@@ -252,7 +268,8 @@ impl RecordingUi {
                     egui::ProgressBar::new(percent.clamp(0.0, 1.0))
                         .desired_width(120.0)
                         .text(format!(
-                            "Indexing {:.1}/{:.1} MiB",
+                            "{} {:.1}/{:.1} MiB",
+                            phase_text(job.phase()),
                             done as f64 / 1_048_576.0,
                             total as f64 / 1_048_576.0
                         )),
@@ -260,7 +277,9 @@ impl RecordingUi {
                 if ui.button("Cancel").clicked() {
                     job.cancel();
                 }
-            } else if ui
+            }
+            // Opening another recording cancels a running open or import.
+            if ui
                 .add_enabled(
                     !self.open_path.trim().is_empty(),
                     egui::Button::new("Open recording…"),
@@ -275,8 +294,20 @@ impl RecordingUi {
         }
     }
 
+    /// Drops per-recording replay inputs so they cannot leak into another recording.
+    fn reset_replay_inputs(&mut self) {
+        self.seek_drag = None;
+        self.range_start_text.clear();
+        self.range_end_text.clear();
+        self.range_input_error = None;
+        self.pending_loop = None;
+    }
+
+    /// Starts opening `open_path`. A running open or import is cancelled first
+    /// (dropping the job cancels it and removes its temporary output).
     fn begin_open(&mut self) {
         self.open_message = None;
+        self.open_job = None;
         match OpenJob::start(PathBuf::from(self.open_path.trim())) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
@@ -301,6 +332,7 @@ impl RecordingUi {
         let mut close = false;
         let mut seek = None;
         let mut seeked = false;
+        let mut range_command = None;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Offline: {}", session.label()));
             let playing = status.state == ReplayState::Playing;
@@ -358,6 +390,89 @@ impl RecordingUi {
                 close = true;
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if self
+                .pending_loop
+                .is_some_and(|wanted| wanted == status.looping || status.range_error.is_some())
+            {
+                self.pending_loop = None;
+            }
+            let mut looping = self.pending_loop.unwrap_or(status.looping);
+            if ui
+                .checkbox(&mut looping, "Loop")
+                .accessible_name("Replay Loop")
+                .changed()
+            {
+                self.pending_loop = Some(looping);
+                session.set_loop(looping);
+            }
+            ui.label("Range start (s)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.range_start_text)
+                    .desired_width(70.0)
+                    .hint_text("0.000"),
+            )
+            .accessible_name("Replay range start seconds");
+            if ui
+                .button("Set start from position")
+                .accessible_name("Replay set range start from position")
+                .clicked()
+            {
+                self.range_start_text = seconds_text(status.position_ns);
+            }
+            ui.label("end (s)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.range_end_text)
+                    .desired_width(70.0)
+                    .hint_text(seconds_text(status.duration_ns)),
+            )
+            .accessible_name("Replay range end seconds");
+            if ui
+                .button("Set end from position")
+                .accessible_name("Replay set range end from position")
+                .clicked()
+            {
+                self.range_end_text = seconds_text(status.position_ns);
+            }
+            if ui
+                .button("Apply range")
+                .accessible_name("Replay apply range")
+                .clicked()
+            {
+                match parse_range(
+                    &self.range_start_text,
+                    &self.range_end_text,
+                    status.duration_ns,
+                ) {
+                    Ok(range) => {
+                        self.range_input_error = None;
+                        range_command = Some(Some(range));
+                    }
+                    Err(message) => self.range_input_error = Some(message),
+                }
+            }
+            if ui
+                .add_enabled(status.range_ns.is_some(), egui::Button::new("Clear range"))
+                .accessible_name("Replay clear range")
+                .clicked()
+            {
+                self.range_input_error = None;
+                self.range_start_text.clear();
+                self.range_end_text.clear();
+                range_command = Some(None);
+            }
+            ui.label(range_summary(&status));
+        });
+        if let Some(range) = range_command {
+            session.set_range(range);
+            seeked = true;
+        }
+        let error_colour = ui.visuals().error_fg_color;
+        if let Some(message) = &self.range_input_error {
+            ui.colored_label(error_colour, message);
+        } else if let Some(error) = status.range_error {
+            ui.colored_label(error_colour, range_error_text(error));
+        }
         if let Some(relative) = seek {
             session.seek(relative);
             seeked = true;
@@ -380,10 +495,30 @@ impl RecordingUi {
         }
         if close {
             self.offline = None;
-            self.seek_drag = None;
+            self.reset_replay_inputs();
             return Some(ViewChange::SourceSwitched);
         }
         seeked.then_some(ViewChange::Seeked)
+    }
+}
+
+/// Total time the exit path may spend waiting for background workers.
+const SHUTDOWN_BUDGET: Duration = Duration::from_millis(500);
+
+impl Drop for RecordingUi {
+    /// Waits at most [`SHUTDOWN_BUDGET`] in total for the open or import worker
+    /// and the replay worker, so that imported temporary files are removed
+    /// before the process exits. Dropping an open job cancels it.
+    fn drop(&mut self) {
+        let deadline = Instant::now() + SHUTDOWN_BUDGET;
+        if let Some(job) = self.open_job.take() {
+            job.cancel();
+            let _ = job.wait_finished(deadline.saturating_duration_since(Instant::now()));
+            drop(job);
+        }
+        if let Some(session) = self.offline.take() {
+            session.shutdown(deadline.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -408,6 +543,76 @@ fn fraction(position: u64, duration: u64) -> f32 {
     }
 }
 
+/// Formats nanoseconds as seconds with millisecond precision.
+fn seconds_text(ns: u64) -> String {
+    format!("{:.3}", ns as f64 / 1e9)
+}
+
+/// Parses a non-negative finite number of seconds into nanoseconds.
+fn parse_seconds(text: &str, what: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Enter the range {what} in seconds"));
+    }
+    let seconds: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("Range {what} \"{trimmed}\" is not a number of seconds"))?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(format!("Range {what} must be zero or positive"));
+    }
+    // Far beyond any recording; keeps the float-to-integer cast exact enough.
+    if seconds > 1e9 {
+        return Err(format!("Range {what} is too large"));
+    }
+    Ok((seconds * 1e9).round() as u64)
+}
+
+/// Validates the range inputs against the recording length. The engine
+/// re-validates against its real bounds.
+fn parse_range(start: &str, end: &str, duration_ns: u64) -> Result<(u64, u64), String> {
+    let start_ns = parse_seconds(start, "start")?;
+    let end_ns = if end.trim().is_empty() {
+        duration_ns
+    } else {
+        parse_seconds(end, "end")?
+    };
+    // Millisecond display rounding may land just past the end.
+    let end_ns = if end_ns > duration_ns && end_ns - duration_ns <= 1_000_000 {
+        duration_ns
+    } else {
+        end_ns
+    };
+    if start_ns >= end_ns {
+        return Err("Range start must be before its end".into());
+    }
+    if end_ns > duration_ns {
+        return Err(format!(
+            "Range end exceeds the recording length ({} s)",
+            seconds_text(duration_ns)
+        ));
+    }
+    Ok((start_ns, end_ns))
+}
+
+/// Active range and loop counter shown next to the range controls.
+fn range_summary(status: &PlayerStatus) -> String {
+    let range = status.range_ns.map_or_else(
+        || "Range: whole recording".to_owned(),
+        |(start, end)| {
+            format!(
+                "Range: {} s to {} s",
+                seconds_text(start),
+                seconds_text(end)
+            )
+        },
+    );
+    if status.looping {
+        format!("{range}, loop {} done", status.loop_iterations)
+    } else {
+        range
+    }
+}
+
 fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
     let position = drag.map_or(status.position_ns, |fraction| {
         (f64::from(fraction) * status.duration_ns as f64) as u64
@@ -423,6 +628,15 @@ fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
             _ => "",
         }
     )
+}
+
+/// Progress-bar prefix for an open or import phase.
+const fn phase_text(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Indexing => "Indexing",
+        Phase::Scanning => "Import: scanning",
+        Phase::Converting => "Import: converting",
+    }
 }
 
 /// One-line recording status: state, frames, bytes, segments and loss.
@@ -476,5 +690,79 @@ mod tests {
         ui.tick(false);
         assert!(!ui.controller.is_recording());
         assert_eq!(ui.controller.view().phase, RecordingPhaseView::Finalizing);
+    }
+
+    #[test]
+    fn range_input_is_parsed_and_validated() {
+        assert_eq!(
+            parse_range("0.5", " 2 ", 3_000_000_000),
+            Ok((500_000_000, 2_000_000_000))
+        );
+        assert!(parse_range("", "1", 5_000_000_000)
+            .unwrap_err()
+            .contains("start"));
+        assert_eq!(
+            parse_range("1", "", 5_000_000_000),
+            Ok((1_000_000_000, 5_000_000_000))
+        );
+        assert_eq!(
+            parse_range("1", "5.0004", 5_000_000_000),
+            Ok((1_000_000_000, 5_000_000_000))
+        );
+        assert!(parse_range("a", "1", 5_000_000_000)
+            .unwrap_err()
+            .contains("not a number"));
+        assert!(parse_range("-1", "1", 5_000_000_000)
+            .unwrap_err()
+            .contains("positive"));
+        assert!(parse_range("NaN", "1", 5_000_000_000).is_err());
+        assert!(parse_range("inf", "1", 5_000_000_000).is_err());
+        assert!(parse_range("2", "2", 5_000_000_000)
+            .unwrap_err()
+            .contains("before"));
+        assert!(parse_range("3", "1", 5_000_000_000).is_err());
+        assert!(parse_range("1", "6", 5_000_000_000)
+            .unwrap_err()
+            .contains("exceeds"));
+    }
+
+    #[test]
+    fn range_summary_shows_range_and_iterations() {
+        let mut status = PlayerStatus {
+            state: ReplayState::Paused,
+            speed: Speed::Unbounded,
+            position_ns: 0,
+            duration_ns: 0,
+            emitted: 0,
+            total_frames: 0,
+            truncated: false,
+            skipped_invalid: 0,
+            range_ns: None,
+            looping: false,
+            loop_iterations: 0,
+            range_error: None,
+        };
+        assert_eq!(range_summary(&status), "Range: whole recording");
+        status.range_ns = Some((1_000_000_000, 2_500_000_000));
+        status.looping = true;
+        status.loop_iterations = 3;
+        assert_eq!(
+            range_summary(&status),
+            "Range: 1.000 s to 2.500 s, loop 3 done"
+        );
+    }
+
+    #[test]
+    fn replay_inputs_are_reset_for_a_new_recording() {
+        let mut ui = RecordingUi::new();
+        ui.range_start_text = "1".into();
+        ui.range_end_text = "2".into();
+        ui.range_input_error = Some("x".into());
+        ui.pending_loop = Some(true);
+        ui.seek_drag = Some(0.5);
+        ui.reset_replay_inputs();
+        assert!(ui.range_start_text.is_empty() && ui.range_end_text.is_empty());
+        assert!(ui.range_input_error.is_none() && ui.pending_loop.is_none());
+        assert!(ui.seek_drag.is_none());
     }
 }

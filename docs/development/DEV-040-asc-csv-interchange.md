@@ -1,7 +1,7 @@
 # DEV-040: ASC and CSV interchange for CAN/CAN FD logs
 
 Requirement: REQ-CAN-014 (Proposed, P2: import/export of common interchange
-formats). Scope here: ASC import/export and CSV export. BLF and MDF4 are out of
+formats). Scope here: ASC import/export and CSV export. BLF is covered by [DEV-040-blf-interchange.md](DEV-040-blf-interchange.md); MDF4 is out of
 scope. This task does not change any requirement status.
 
 ## Requirement -> implementation -> tests
@@ -19,7 +19,8 @@ scope. This task does not change any requirement status.
 * ASC is a de-facto format without an open formal specification. The subset
   implemented follows publicly visible Vector conventions and is documented in
   the module docs of `asc.rs`. Interoperability with every tool version is not
-  claimed; verify against your target tool.
+  claimed; verify against your target tool. Independent check: see
+  "Third-party verification" below.
 * Written: `date`, `base hex  timestamps absolute`, `no internal events
   logged`, classic `d` lines, remote `r <dlc>` lines, `CANFD` lines. FD
   trailing fields (duration, bit length, flags, CRC) are placeholder `0`; no
@@ -63,3 +64,30 @@ scope. This task does not change any requirement status.
 * Output is created with `create_new` (never overwrites). On any error the
   partial output is removed and the exit code is non-zero. Counts and skipped
   lines are reported on stderr; an input without CAN frames is an error.
+
+## Third-party verification (python-can)
+
+`scripts/asc_interop.py` (CI job `asc-third-party-interop` in
+`recording-format.yml`) checks the ASC dialect against python-can 4.6.1, an
+independent open-source implementation, installed with
+`scripts/asc-interop-requirements.txt` (sha256-pinned, `--require-hashes
+--no-deps`, including `packaging`, `typing_extensions`, `wrapt`).
+
+* A (CANexus -> python-can): 90 deterministic frames (classic standard and
+  extended IDs, DLC 0..8, remote frames, CAN FD with all DLC codes up to 64
+  bytes, BRS/ESI combinations, three channels, Rx/Tx, same-microsecond and
+  large timestamps) are fed through `canexus-cli convert` (ASC -> ASC) and read
+  with `can.ASCReader`; timestamp (1 us), ID, extended, FD, BRS, ESI, DLC/len,
+  data, channel and direction are asserted per message. The bundled virtual
+  PCAPNG capture is also converted to ASC and CSV and cross-checked.
+* B (python-can -> CANexus): the same frames are written with `can.ASCWriter`,
+  converted to CSV and compared field by field. python-can's extra lines
+  (`Begin Triggerblock`, `Start of measurement`, `End TriggerBlock`, the 16-field
+  FD tail) are accepted or skipped by the CANexus reader.
+* Result: no CANexus incompatibility found; no Rust change was needed.
+* Asserted exception: python-can's reader maps a CANFD line with data length 0
+  to a remote frame (CAN FD has no remote frames); CANexus keeps a zero-length
+  FD data frame. This is a python-can behaviour and CANexus is not bent to it.
+  The script fails if the exception stops occurring.
+* Not covered: error frames (not in the model), BLF, symbolic FD names, and
+  Vector tools themselves (no Vector software was available).

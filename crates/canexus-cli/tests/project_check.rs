@@ -41,6 +41,15 @@ fn check(path: &std::path::Path) -> std::process::Output {
         .expect("CLI process starts")
 }
 
+fn check_from(path: &std::path::Path, cwd: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+        .args(["project", "check"])
+        .arg(path)
+        .current_dir(cwd)
+        .output()
+        .expect("CLI process starts")
+}
+
 fn out(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -71,6 +80,55 @@ fn clean_project_exits_zero() {
         text.contains("summary: 0 error(s), 0 warning(s), 1 resource(s)"),
         "{text}"
     );
+}
+
+#[test]
+fn project_copies_resolve_resources_independently_from_unrelated_cwd() {
+    let dir = Dir::new();
+    let copy_a = dir.0.join("copy-a");
+    let copy_b = dir.0.join("copy-b");
+    let unrelated = dir.0.join("unrelated");
+    fs::create_dir_all(copy_a.join("resources")).unwrap();
+    fs::create_dir_all(copy_b.join("resources")).unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+
+    let manifest = "schema_version = 1\n[project]\nname = \"same-project\"\n[resources]\ndbc = [\"resources/network.dbc\"]\n";
+    let project_a = copy_a.join("canexus.toml");
+    let project_b = copy_b.join("canexus.toml");
+    fs::write(&project_a, manifest).unwrap();
+    fs::write(&project_b, manifest).unwrap();
+    fs::write(copy_a.join("resources/network.dbc"), "from copy a").unwrap();
+    fs::write(copy_b.join("resources/network.dbc"), "from copy b").unwrap();
+
+    let output_a = check_from(&project_a, &unrelated);
+    let output_b = check_from(&project_b, &unrelated);
+    assert_eq!(output_a.status.code(), Some(0), "{}", out(&output_a));
+    assert_eq!(output_b.status.code(), Some(0), "{}", out(&output_b));
+    let resource_a = PathBuf::from("copy-a")
+        .join("resources")
+        .join("network.dbc")
+        .display()
+        .to_string();
+    let resource_b = PathBuf::from("copy-b")
+        .join("resources")
+        .join("network.dbc")
+        .display()
+        .to_string();
+    assert!(out(&output_a).contains(&format!("{resource_a} [present]")));
+    assert!(out(&output_b).contains(&format!("{resource_b} [present]")));
+    assert!(!out(&output_a).contains(&resource_b));
+    assert!(!out(&output_b).contains(&resource_a));
+
+    fs::remove_file(copy_b.join("resources/network.dbc")).unwrap();
+    let output_b_missing = check_from(&project_b, &unrelated);
+    assert_eq!(
+        output_b_missing.status.code(),
+        Some(1),
+        "{}",
+        out(&output_b_missing)
+    );
+    assert!(out(&output_b_missing).contains(&format!("{resource_b} [missing]")));
+    assert!(!out(&output_b_missing).contains(&resource_a));
 }
 
 #[test]

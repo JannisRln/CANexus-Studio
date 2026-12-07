@@ -22,6 +22,7 @@
 pub mod event;
 pub mod job;
 pub mod scheduler;
+pub mod sequence;
 
 pub use event::{StopReason, TxEvent, TxEventKind, TxFailure, TxTimestampKind};
 pub use job::{DataMatch, RxMatch, TimeoutAction, TxJobKind, TxJobSpec, TxStep};

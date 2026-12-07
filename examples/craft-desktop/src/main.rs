@@ -4,6 +4,7 @@ mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
+mod import;
 mod native_renderer;
 mod offline_source;
 mod plot;
@@ -13,10 +14,16 @@ mod recording_controller;
 mod recording_fixtures;
 mod recording_ui;
 mod send_engine;
+mod send_list_file;
 mod send_model;
 mod send_panel;
+mod sequence_host;
+mod sequence_model;
+mod sequence_panel;
 mod signal_store;
 mod signals;
+mod spill_pages;
+mod spill_ui;
 mod trace_controls;
 mod trace_projection;
 mod trace_unseen;
@@ -34,7 +41,9 @@ use canexus_core::{
 };
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
+    docking::{
+        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
+    },
     layout::{SplitAxis, SplitSize},
 };
 use eframe::egui;
@@ -167,6 +176,18 @@ impl Trace {
         self.page_anchor = SequenceAnchor::Latest;
     }
 
+    /// Applies a header sort. Manual chronological sorting pauses only this
+    /// Trace's live following; Fixed row ordering remains independent.
+    fn set_sort(&mut self, column: Column) {
+        let controls = self.controls.get_mut(self.mode);
+        controls.descending = controls.sort == column && !controls.descending;
+        controls.sort = column;
+        if self.mode == TraceMode::Chronological {
+            controls.follow = false;
+        }
+        self.jump_to_live_pending = false;
+    }
+
     /// Whether this view is away from the live end: frozen, paged back, or
     /// (chronological only) Follow off. Fixed rows update in place, so Follow
     /// does not apply there.
@@ -247,6 +268,36 @@ impl Trace {
             snapshot.rows.iter().find(|event| event.id == selected.id)
         }
     }
+}
+
+/// Whether a viewport that was following live has actually moved above its
+/// vertical end. Short content and sub-point layout jitter do not count.
+fn left_vertical_end(
+    was_following: bool,
+    content_height: f32,
+    viewport_height: f32,
+    offset: f32,
+) -> bool {
+    const END_TOLERANCE: f32 = 1.0;
+    let max_offset = content_height - viewport_height;
+    was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
+}
+
+/// Scroll-state salt per Trace mode, so modes never share a scroll offset.
+fn trace_scroll_id_salt(mode: TraceMode) -> &'static str {
+    match mode {
+        TraceMode::Chronological => "trace-rows-chronological",
+        TraceMode::Fixed => "trace-rows-fixed",
+    }
+}
+
+fn should_queue_follow_scroll(
+    mode: TraceMode,
+    follow: bool,
+    sort: Column,
+    descending: bool,
+) -> bool {
+    follow && mode == TraceMode::Chronological && sort == Column::Sequence && !descending
 }
 
 fn apply_column_preset(trace: &mut Trace, preset: &workspace_layout::ColumnPreset) {
@@ -503,6 +554,16 @@ impl Panels<'_> {
         } else if snapshot.retained != 0 {
             ui.label("Requested range unavailable; Jump to Live");
         }
+        let gaps = &snapshot.gaps[index];
+        for gap in gaps.iter().take(spill_pages::MAX_GAP_LABELS) {
+            ui.label(spill_pages::gap_label(gap));
+        }
+        if gaps.len() > spill_pages::MAX_GAP_LABELS {
+            ui.label(format!(
+                "+{} more gaps",
+                gaps.len() - spill_pages::MAX_GAP_LABELS
+            ));
+        }
     }
 
     fn trace(
@@ -544,14 +605,23 @@ impl Panels<'_> {
                 ui.label(text);
             }
             let mode = trace.mode;
-            let controls = trace.controls.get_mut(mode);
             if !trace.filters_open {
                 // The filter row is hidden, so keep Follow reachable here.
-                ui.add_enabled(
+                let controls = trace.controls.get_mut(mode);
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
             }
+            let controls = trace.controls.get_mut(mode);
             let active = active_filter_columns(controls, mode).len();
             let toggle = ui.selectable_label(
                 trace.filters_open,
@@ -596,8 +666,8 @@ impl Panels<'_> {
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
-        let controls = trace.controls.get_mut(mode);
         if trace.filters_open {
+            let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 ui.label("Current page");
@@ -641,10 +711,18 @@ impl Panels<'_> {
                 ui.selectable_value(&mut controls.format, None, "All");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
-                ui.add_enabled(
+                let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
                 );
+                if response.changed() {
+                    trace.jump_to_live_pending = should_queue_follow_scroll(
+                        mode,
+                        controls.follow,
+                        controls.sort,
+                        controls.descending,
+                    );
+                }
                 if ui.button("Clear filters").clicked() {
                     controls.clear_filters();
                 }
@@ -771,7 +849,6 @@ impl Panels<'_> {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let controls = trace.controls.get_mut(mode);
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -779,8 +856,12 @@ impl Panels<'_> {
                     } else {
                         label.to_owned()
                     };
-                    let label = if controls.sort == column {
-                        format!("{label} {}", if controls.descending { "↓" } else { "↑" })
+                    let (sort, descending) = {
+                        let controls = trace.controls.get(mode);
+                        (controls.sort, controls.descending)
+                    };
+                    let label = if sort == column {
+                        format!("{label} {}", if descending { "↓" } else { "↑" })
                     } else {
                         label
                     };
@@ -790,8 +871,7 @@ impl Panels<'_> {
                     );
                     header.clone().on_hover_text("Shift+F10 to open column filter");
                     if header.clicked() {
-                        controls.descending = controls.sort == column && !controls.descending;
-                        controls.sort = column;
+                        trace.set_sort(column);
                     }
                     header.dnd_set_drag_payload(TraceColumnDrag {
                         panel: *panel,
@@ -848,7 +928,7 @@ impl Panels<'_> {
                             });
                             column_filter_menu(
                                 ui,
-                                controls,
+                                trace.controls.get_mut(mode),
                                 column,
                                 filter_label,
                                 focus_editor,
@@ -867,7 +947,15 @@ impl Panels<'_> {
                     } else {
                         egui::Popup::context_menu(&header)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| column_filter_menu(ui, controls, column, filter_label, false));
+                            .show(|ui| {
+                                column_filter_menu(
+                                    ui,
+                                    trace.controls.get_mut(mode),
+                                    column,
+                                    filter_label,
+                                    false,
+                                )
+                            });
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
                         if source.panel == *panel {
@@ -899,12 +987,17 @@ impl Panels<'_> {
                 && controls.sort == Column::Sequence
                 && !controls.descending;
             let row_columns = visible_columns(mode, &trace.columns);
-            let mut scroll = egui::ScrollArea::vertical().stick_to_bottom(follow);
+            // Each mode keeps its own scroll state: a Fixed offset must never be
+            // inherited by a following chronological view, where it would read as
+            // a manual scroll away from the live end and pause Follow.
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(trace_scroll_id_salt(mode))
+                .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
             }
-            scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
                 for row in &rows[visible] {
                     let event = row.event;
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
@@ -984,6 +1077,15 @@ impl Panels<'_> {
                     });
                 }
             });
+            if left_vertical_end(
+                follow,
+                scroll_output.content_size.y,
+                scroll_output.inner_rect.height(),
+                scroll_output.state.clamped_offset().y,
+            )
+            {
+                trace.controls.get_mut(mode).follow = false;
+            }
         });
     }
 }
@@ -1242,6 +1344,8 @@ struct App {
     /// trigger status still reaches the panel.
     trigger_last: Option<TriggerLink>,
     recording: recording_ui::RecordingUi,
+    spill: spill_ui::SpillUi,
+    spill_pager: spill_pages::SpillPager,
     project: project_ui::ProjectUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1269,6 +1373,7 @@ enum CommandId {
     SaveLayout,
     RestoreLayout,
     ResetPanels,
+    DockFloatingPanels,
 }
 
 #[derive(Clone, Copy)]
@@ -1303,6 +1408,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::ResetPanels,
         label: "Reset workspace panels",
         keywords: "workspace panels reset default",
+    },
+    Command {
+        id: CommandId::DockFloatingPanels,
+        label: "Dock floating panels",
+        keywords: "workspace panels dock floating return",
     },
 ];
 
@@ -1442,6 +1552,8 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             recording: recording_ui::RecordingUi::new(),
+            spill: spill_ui::SpillUi::new(),
+            spill_pager: spill_pages::SpillPager::default(),
             project: project_ui::ProjectUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1476,18 +1588,28 @@ impl App {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        let floating = !self.layout.floating.is_empty();
         for (id, label) in [
             (CommandId::SaveLayout, "Save layout"),
             (CommandId::RestoreLayout, "Restore layout"),
             (CommandId::ResetPanels, "Reset panels"),
         ] {
-            let available = self.command_availability(id).is_none();
+            let unavailable = self.command_availability(id);
+            let available = unavailable.is_none();
             let button = ui.add_enabled(available, egui::Button::new(label));
-            if !available {
-                button.on_disabled_hover_text(self.command_availability(id).unwrap_or_default());
+            if let Some(reason) = unavailable {
+                button.on_disabled_hover_text(reason);
             } else if button.clicked() {
                 self.execute_command(id);
             }
+        }
+        if floating
+            && ui
+                .button("Dock floating panels")
+                .on_hover_text("Return every floating panel to the main workspace.")
+                .clicked()
+        {
+            self.execute_command(CommandId::DockFloatingPanels);
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -1534,19 +1656,28 @@ impl App {
                 return;
             }
         };
+        let spill = match self.spill.capture_request(self.recording.directory()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
+        self.spill_pager.invalidate();
         self.reset_session_view();
         self.signals.reset_session();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
-        match Capture::start(
+        match Capture::start_with_spill(
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
             self.recording.tap(),
             self.signals.feed(signal_store::FeedOrigin::Live),
+            spill,
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1554,6 +1685,14 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if id == CommandId::DockFloatingPanels && self.layout.floating.is_empty() {
+            return Some("No floating panels to dock.");
+        }
+        if id == CommandId::StartCapture && self.capture.is_none() {
+            if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
+                return Some(reason);
+            }
+        }
         command_unavailable_reason(
             id,
             self.capture.is_some(),
@@ -1616,6 +1755,14 @@ impl App {
             CommandId::ResetPanels => {
                 self.layout = default_layout();
                 self.layout_message = None;
+            }
+            CommandId::DockFloatingPanels => {
+                self.layout_message = Some(match dock_all_floating(&mut self.layout) {
+                    Ok(()) => {
+                        "Floating panels docked. Save the layout to keep this arrangement.".into()
+                    }
+                    Err(error) => format!("Unable to dock floating panels: {error:?}"),
+                });
             }
         }
     }
@@ -1846,6 +1993,11 @@ impl eframe::App for App {
                 Err(error) => self.error = Some(error),
             }
         }
+        self.spill_pager.sync(
+            &mut snapshot,
+            [self.trace.page_anchor, self.comparison_trace.page_anchor],
+            Some(ui.ctx()),
+        );
         let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
         if preview_frame {
             if let Some(capture) = &mut self.capture {
@@ -1910,6 +2062,15 @@ impl eframe::App for App {
             .map(ResourceManager::recorder_budget);
         self.recording
             .toolbar(ui, capture_running, recorder_budget.clone());
+        let recording_base = self.recording.directory().to_owned();
+        if self.spill.toolbar(
+            ui,
+            self.capture.is_some(),
+            snapshot.spill.as_ref(),
+            &recording_base,
+        ) {
+            self.spill_pager.invalidate();
+        }
         self.project.toolbar(
             ui,
             self.signals.project_notes(),
@@ -1948,6 +2109,12 @@ impl eframe::App for App {
             }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
+            }
+            if let Some(spill) = &snapshot.spill {
+                ui.label(spill_ui::health_text(&spill.stats()));
+            }
+            if let Some(error) = self.spill_pager.error() {
+                ui.label(error);
             }
             if self.frozen.is_some() {
                 ui.label("View frozen");
@@ -2104,11 +2271,59 @@ fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
     ));
 }
 
-fn panel_permissions(_: &Panel) -> Permissions {
-    Permissions {
-        floatable: false,
-        ..Permissions::default()
+fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
+    match node {
+        Node::Split { first, second, .. } => {
+            first_docked_panel(first).or_else(|| first_docked_panel(second))
+        }
+        Node::Tabs { panels, .. } => panels.first().copied(),
+        Node::Stack { entries } => entries.first().map(|entry| entry.panel),
+        Node::Dock { columns, .. } => columns
+            .iter()
+            .flat_map(|column| &column.groups)
+            .flat_map(|group| &group.panels)
+            .next()
+            .copied(),
+        _ => None,
     }
+}
+
+/// Returns all floating panels to the main workspace in a single layout change.
+fn dock_all_floating(layout: &mut Layout<Panel>) -> Result<(), craft_ui::docking::DockError> {
+    let mut docked = layout.clone();
+    while let Some(panel) = docked
+        .floating
+        .first()
+        .and_then(|window| window.panels().next())
+        .copied()
+    {
+        if docked.root.is_none() {
+            // Take the first window's tree as the new root so its split/tab topology survives.
+            // This also gives remaining windows a target after the last root panel was floated.
+            let window = docked.floating.remove(0);
+            docked.root = Some(window.root);
+            docked.validate()?;
+        } else {
+            let anchor = first_docked_panel(docked.root.as_ref().expect("root checked above"))
+                .ok_or(craft_ui::docking::DockError::MissingTarget)?;
+            docked.apply_with_permissions(
+                Action::MoveWindow {
+                    panel,
+                    to: Target::At {
+                        anchor,
+                        placement: Placement::Tab { before: None },
+                    },
+                },
+                panel_permissions,
+            )?;
+        }
+    }
+    *layout = docked;
+    Ok(())
+}
+
+fn panel_permissions(_: &Panel) -> Permissions {
+    Permissions::default()
 }
 
 fn default_layout() -> Layout<Panel> {
@@ -2179,6 +2394,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     configure_renderer(&mut options);
+    // Leftovers of crashed imports are swept off the UI thread; failures are ignored.
+    let _ = std::thread::Builder::new()
+        .name("import-sweep".into())
+        .spawn(|| {
+            import::sweep_stale_imports(&std::env::temp_dir(), std::time::SystemTime::now());
+        });
     eframe::run_native(
         "CANexus Studio",
         options,
@@ -2201,6 +2422,7 @@ mod tests {
         virtual_can::{fixtures, VirtualCanAdapter},
         SourceId,
     };
+    use craft_ui::docking::Floating;
 
     fn run_ui_frame(
         context: &egui::Context,
@@ -2209,6 +2431,69 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn dock_all_floating_panels_recovers_the_docked_root() {
+        let floating_root = Node::Split {
+            axis: SplitAxis::Vertical,
+            size: SplitSize::Ratio(0.5),
+            first: Box::new(Node::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            second: Box::new(Node::Tabs {
+                panels: vec![Panel::ComparisonTrace],
+                active: 0,
+            }),
+        };
+        let mut layout = Layout {
+            root: None,
+            floating: vec![
+                Floating::new(floating_root, [20.0, 30.0, 500.0, 400.0]),
+                Floating::single(vec![Panel::Inspector], 0, [100.0, 120.0, 300.0, 240.0]),
+            ],
+        };
+
+        dock_all_floating(&mut layout).unwrap();
+
+        assert!(layout.floating.is_empty());
+        assert!(matches!(layout.root.as_ref(), Some(Node::Split { .. })));
+        layout.validate().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        workspace_layout::save_with_trace_preferences(
+            &directory.path().join("workspace.json"),
+            &layout,
+            &workspace_layout::TraceColumns::default(),
+            &workspace_layout::TraceColumns::default(),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dock_all_floating_panels_merges_into_an_existing_docked_root() {
+        let mut layout = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            floating: vec![Floating::single(
+                vec![Panel::ComparisonTrace, Panel::Inspector],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+
+        dock_all_floating(&mut layout).unwrap();
+
+        assert!(layout.floating.is_empty());
+        assert!(
+            matches!(layout.root.as_ref(), Some(Node::Tabs { panels, .. }) if panels == &[Panel::Trace, Panel::ComparisonTrace, Panel::Inspector])
+        );
+        layout.validate().unwrap();
     }
 
     #[test]
@@ -2240,6 +2525,10 @@ mod tests {
     fn command_registry_filters_by_meaningful_labels_and_keywords() {
         assert_eq!(matching_commands("  virtual ").len(), 2);
         assert_eq!(matching_commands("layout").len(), 2);
+        assert_eq!(
+            matching_commands("dock floating")[0].id,
+            CommandId::DockFloatingPanels
+        );
         assert_eq!(matching_commands("nothing matches").len(), 0);
         assert_eq!(matching_commands("").len(), COMMANDS.len());
         let mut ids = COMMANDS.iter().map(|item| item.id).collect::<Vec<_>>();
@@ -2259,6 +2548,39 @@ mod tests {
             command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
         );
         assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn dock_floating_command_availability_and_execution_use_current_layout() {
+        let mut app = App::new(false, None);
+        app.layout.floating.clear();
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            Some("No floating panels to dock.")
+        );
+
+        app.layout = Layout {
+            root: None,
+            floating: vec![Floating::single(
+                vec![Panel::Trace],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            None
+        );
+        app.execute_command(CommandId::DockFloatingPanels);
+
+        assert!(app.layout.floating.is_empty());
+        assert!(
+            matches!(app.layout.root.as_ref(), Some(Node::Tabs { panels, .. }) if panels == &[Panel::Trace])
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Floating panels docked. Save the layout to keep this arrangement.")
+        );
     }
 
     #[test]
@@ -3028,6 +3350,107 @@ mod tests {
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
         assert_eq!(app.comparison_trace.selected, Some(snapshot.rows[0]));
         assert!(!app.comparison_trace.jump_to_live_pending);
+    }
+
+    #[test]
+    fn chronological_manual_sort_pauses_only_that_trace() {
+        let mut primary = Trace::default();
+        let comparison = Trace::default();
+        primary.set_sort(Column::Id);
+
+        assert_eq!(
+            primary.controls.get(TraceMode::Chronological).sort,
+            Column::Id
+        );
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+        assert!(comparison.controls.get(TraceMode::Chronological).follow);
+
+        // Toggling direction remains a manual sort and keeps following paused.
+        primary.set_sort(Column::Id);
+        assert!(primary.controls.get(TraceMode::Chronological).descending);
+        assert!(!primary.controls.get(TraceMode::Chronological).follow);
+    }
+
+    #[test]
+    fn fixed_manual_sort_does_not_change_follow_state() {
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.set_sort(Column::Data);
+        assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
+        assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn vertical_scroll_pauses_only_when_following_content_leaves_the_end() {
+        assert!(left_vertical_end(true, 1_000.0, 400.0, 500.0));
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 600.0));
+        assert!(!left_vertical_end(false, 1_000.0, 400.0, 500.0));
+        // Content that fits the viewport has no scrollable end to leave.
+        assert!(!left_vertical_end(true, 300.0, 400.0, 0.0));
+        // Ignore sub-point layout jitter at the end.
+        assert!(!left_vertical_end(true, 1_000.0, 400.0, 599.5));
+    }
+
+    #[test]
+    fn trace_modes_use_distinct_scroll_state() {
+        assert_ne!(
+            trace_scroll_id_salt(TraceMode::Chronological),
+            trace_scroll_id_salt(TraceMode::Fixed)
+        );
+    }
+
+    #[test]
+    fn explicit_follow_queues_end_scroll_only_for_live_chronological_order() {
+        assert!(should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Id,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            true,
+            Column::Sequence,
+            true,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Fixed,
+            true,
+            Column::Sequence,
+            false,
+        ));
+        assert!(!should_queue_follow_scroll(
+            TraceMode::Chronological,
+            false,
+            Column::Sequence,
+            false,
+        ));
+    }
+
+    #[test]
+    fn manual_sort_then_jump_to_live_resumes_latest_sequence_follow() {
+        let mut trace = Trace::default();
+        trace.set_sort(Column::Time);
+        assert!(!trace.controls.get(TraceMode::Chronological).follow);
+
+        trace.jump_to_live();
+        assert_eq!(trace.mode, TraceMode::Chronological);
+        assert_eq!(
+            trace.controls.get(TraceMode::Chronological).sort,
+            Column::Sequence
+        );
+        assert!(!trace.controls.get(TraceMode::Chronological).descending);
+        assert!(trace.controls.get(TraceMode::Chronological).follow);
+        assert_eq!(trace.page_anchor, SequenceAnchor::Latest);
+        assert!(trace.jump_to_live_pending);
     }
 
     #[test]

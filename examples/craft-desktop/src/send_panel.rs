@@ -16,7 +16,10 @@
 //! capture ends or restarts, and the engine refuses starts while disarmed even
 //! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+};
 
 use canexus_core::{
     can::CanFrame,
@@ -32,16 +35,33 @@ use crate::{
         RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE,
         VIRTUAL_CHANNELS,
     },
+    send_list_file,
     send_model::{
         active_values, physical_to_raw_f64, preview, raw_to_physical, DbcBinding, FrameFormat,
         SendMode, SendRow, MAX_DATA_BYTES, MAX_DELAY_MS, MAX_PERIOD_MS, MAX_ROWS,
     },
+    sequence_panel::SequencePanel,
 };
 
 /// Maximum DBC messages offered in the picker at once.
 const PICKER_LIMIT: usize = 200;
 /// Maximum TX log lines drawn.
 const LOG_LINES: usize = 24;
+
+/// First few diagnostics of a load, joined for the status line.
+fn summarize(diagnostics: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = diagnostics
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if diagnostics.len() > SHOWN {
+        text.push_str(&format!(" | +{} more", diagnostics.len() - SHOWN));
+    }
+    text
+}
 
 /// What a row button asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +80,9 @@ pub struct SendPanel {
     armed: bool,
     message: Option<String>,
     picker_filter: String,
+    /// Path typed for the send list file buttons.
+    list_path: String,
+    sequences: SequencePanel,
     status: TxStatus,
     /// The rows as last published to the worker; any difference from the
     /// live rows is an unpublished edit.
@@ -96,6 +119,8 @@ impl SendPanel {
             armed: false,
             message: None,
             picker_filter: String::new(),
+            list_path: String::new(),
+            sequences: SequencePanel::new(),
             status: TxStatus::default(),
             published_rows: Vec::new(),
             bumped_generation: None,
@@ -115,6 +140,7 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.status = TxStatus::default();
+        self.sequences.reset_session();
         self.published_rows.clear();
         self.bumped_generation = None;
         self.pending = None;
@@ -259,6 +285,67 @@ impl SendPanel {
         self.rows.remove(index);
     }
 
+    /// Saves rows and sequences to `path` (DEV-012 send list file). Arming is
+    /// never stored. The write is small, bounded and synchronous.
+    pub fn save_list(&mut self, path: &Path) {
+        self.message = Some(
+            match send_list_file::save_file(path, &self.rows, self.sequences.drafts()) {
+                Ok(bytes) => format!(
+                    "Saved {} row(s) and {} sequence(s) ({bytes} bytes) to {}",
+                    self.rows.len(),
+                    self.sequences.drafts().len(),
+                    path.display()
+                ),
+                Err(error) => format!("Save failed: {error}"),
+            },
+        );
+    }
+
+    /// Replaces rows and sequences by the content of `path`. Refused while
+    /// any job or sequence runs (use Stop all first). Never starts anything
+    /// and never changes arming. Bad entries are skipped and reported; if
+    /// nothing valid remains the current list is kept. Status is the published
+    /// snapshot (at most ~20 ms old): a Start queued within that window is not
+    /// yet visible and is not detected; such a job keeps running by its row
+    /// id and the user can Stop all.
+    pub fn load_list(&mut self, path: &Path, link: Option<&TxLink>) {
+        if !self.status.active.is_empty() || self.sequences.any_active() {
+            self.message = Some(
+                "Load refused: jobs or sequences are running. Press Stop all first.".to_owned(),
+            );
+            return;
+        }
+        let loaded = match send_list_file::load_file(path, self.next_id, self.sequences.next_id()) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.message = Some(format!("Load failed: {error}"));
+                return;
+            }
+        };
+        if loaded.rows.is_empty() && loaded.sequences.is_empty() && !loaded.diagnostics.is_empty() {
+            self.message = Some(format!(
+                "Nothing valid in the file; the current list was kept. {}",
+                summarize(&loaded.diagnostics)
+            ));
+            return;
+        }
+        let next_row = loaded.rows.iter().map(|r| r.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(next_row.saturating_add(1));
+        let summary = format!(
+            "Loaded {} row(s) and {} sequence(s)",
+            loaded.rows.len(),
+            loaded.sequences.len()
+        );
+        self.rows = loaded.rows;
+        self.sequences.replace_drafts(loaded.sequences);
+        self.mark_rows_edited(link);
+        self.message = Some(if loaded.diagnostics.is_empty() {
+            format!("{summary}. Nothing was started; arming is unchanged.")
+        } else {
+            format!("{summary}; skipped: {}", summarize(&loaded.diagnostics))
+        });
+    }
+
     fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
         match link.send(command) {
             Ok(()) => true,
@@ -371,6 +458,7 @@ impl SendPanel {
         if status.disposed {
             self.armed = false;
         }
+        self.sequences.set_status(&status);
         self.status = status;
     }
 
@@ -403,7 +491,7 @@ impl SendPanel {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let before = (self.rows.len(), self.next_id);
-                self.toolbar(ui, library);
+                self.toolbar(ui, library, link);
                 if before != (self.rows.len(), self.next_id) {
                     self.mark_rows_edited(link);
                 }
@@ -436,6 +524,9 @@ impl SendPanel {
                         }
                     }
                 }
+                ui.separator();
+                self.sequences
+                    .show(ui, link, &self.rows, self.armed, library);
                 ui.separator();
                 self.active_jobs(ui);
                 self.event_log(ui);
@@ -486,7 +577,7 @@ impl SendPanel {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary, link: Option<&TxLink>) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.rows.len() < MAX_ROWS, egui::Button::new("Add frame"))
@@ -508,6 +599,41 @@ impl SendPanel {
                 });
             if let Some(binding) = chosen {
                 self.add_dbc(binding);
+            }
+        });
+        self.list_file_row(ui, link);
+    }
+
+    fn list_file_row(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.list_path)
+                    .desired_width(220.0)
+                    .hint_text("path/to/send-list.toml"),
+            )
+            .on_hover_text(
+                "Standalone send list file (rows and sequences). Arming is never saved; \
+                 loading never starts anything.",
+            )
+            .accessible_name("Send list file path");
+            let has_path = !self.list_path.trim().is_empty();
+            if ui
+                .add_enabled(has_path, egui::Button::new("Save list"))
+                .on_hover_text("Write rows and sequences to the file; an unreadable existing file is never overwritten")
+                .accessible_name("Save send list to file")
+                .clicked()
+            {
+                let path = PathBuf::from(self.list_path.trim());
+                self.save_list(&path);
+            }
+            if ui
+                .add_enabled(has_path, egui::Button::new("Load list"))
+                .on_hover_text("Replace rows and sequences from the file (refused while jobs run)")
+                .accessible_name("Load send list from file")
+                .clicked()
+            {
+                let path = PathBuf::from(self.list_path.trim());
+                self.load_list(&path, link);
             }
         });
     }
@@ -1237,5 +1363,78 @@ mod tests {
             panic!("frame job expected");
         };
         assert_eq!(frame.data(), &[0xBB], "the latest rows are published");
+    }
+    #[test]
+    fn list_files_round_trip_through_the_panel_and_never_restore_arming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let (link, _receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.rows[0].name = "First".into();
+        panel.add_frame();
+        panel.rows[1].name = "Second".into();
+        panel.sequences.add_sequence();
+        panel.sequences.sequences_mut_for_test()[0].steps =
+            vec![crate::sequence_model::StepDraft::Send(
+                crate::sequence_model::FrameSource::Row(Some(panel.rows[1].id)),
+            )];
+        panel.set_armed(Some(&link), true);
+        assert!(panel.is_armed());
+        panel.save_list(&path);
+        assert!(panel.message.as_deref().unwrap().starts_with("Saved 2 row"));
+
+        let mut fresh = SendPanel::new();
+        fresh.load_list(&path, Some(&link));
+        assert!(!fresh.is_armed());
+        assert_eq!(fresh.rows.len(), 2);
+        assert_eq!(fresh.rows[1].name, "Second");
+        let step = &fresh.sequences.drafts()[0].steps[0];
+        assert_eq!(
+            *step,
+            crate::sequence_model::StepDraft::Send(crate::sequence_model::FrameSource::Row(Some(
+                fresh.rows[1].id
+            )))
+        );
+        // Loading queued nothing besides the edit generation bump.
+        assert!(fresh.status.active.is_empty());
+    }
+
+    #[test]
+    fn load_is_refused_while_jobs_or_sequences_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let mut panel = SendPanel::new();
+        panel.save_list(&path);
+        panel.rows[0].name = "Changed".into();
+        panel.status.active.push(crate::send_engine::ActiveRow {
+            row: panel.rows[0].id,
+            kind: TxJobKind::Cyclic,
+            frames_requested: 1,
+            next_due: std::time::Duration::ZERO,
+        });
+        panel.load_list(&path, None);
+        assert!(panel.message.as_deref().unwrap().contains("Stop all"));
+        assert_eq!(panel.rows[0].name, "Changed");
+        panel.status.active.clear();
+        panel.sequences.set_running_for_test(7);
+        panel.load_list(&path, None);
+        assert!(panel.message.as_deref().unwrap().contains("Load refused"));
+        assert_eq!(panel.rows[0].name, "Changed");
+    }
+
+    #[test]
+    fn load_with_only_bad_entries_keeps_the_current_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        std::fs::write(
+            &path,
+            "format = \"canexus-send-list\"\nversion = 1\n[[row]]\nname = \"x\"\nid = \"ZZ\"\ndata = \"\"\n",
+        )
+        .unwrap();
+        let mut panel = SendPanel::new();
+        let before = panel.rows.clone();
+        panel.load_list(&path, None);
+        assert_eq!(panel.rows, before);
+        assert!(panel.message.as_deref().unwrap().contains("kept"));
     }
 }

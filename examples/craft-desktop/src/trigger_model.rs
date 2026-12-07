@@ -404,7 +404,8 @@ impl LeafDraft {
         }
     }
 
-    fn condition(&self) -> Result<Condition, String> {
+    /// Builds the typed core condition, or the first validation error.
+    pub(crate) fn condition(&self) -> Result<Condition, String> {
         match self {
             Self::Frame(frame) => Ok(Condition::frame(frame.condition()?)),
             Self::Signal(signal) => signal.condition(),

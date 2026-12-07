@@ -1,5 +1,5 @@
 use crate::{
-    recording_controller::RecordingTap,
+    recording_controller::{RecordingTap, CHANNELS, CLOCK_DOMAIN},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus},
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
@@ -7,13 +7,15 @@ use crate::{
 };
 use canexus_core::{
     can::CanFrame,
-    event::{EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
+    recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{CaptureSession, FlushClock, SessionConfig, SessionError, Subscription},
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
+    trace_spill::{SpillConfig, SpillGap, TraceSpill},
     transmit::{DisposeReason, TxFailure},
     virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
@@ -22,6 +24,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     num::NonZeroUsize,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, PoisonError,
@@ -34,6 +37,10 @@ const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// Batches the spill writer may queue; reserved in the RAM headroom.
+const SPILL_QUEUE_BATCHES: usize = 8;
+/// Longest wait for the spill writer to drain and seal at capture stop.
+const SPILL_STOP_WAIT: Duration = Duration::from_secs(5);
 /// Commands the UI may queue for the transmit engine; the UI never blocks.
 const TX_COMMAND_QUEUE: usize = 64;
 /// Commands the UI may queue for the trigger host; the UI never blocks.
@@ -210,6 +217,12 @@ pub struct Snapshot {
     pub epoch: u64,
     /// Set while a new capture waits for the previous archive's memory release.
     pub waiting_for_release: bool,
+    /// Temporary disk history of this session (REQ-LOG-006), if enabled. The
+    /// segments stay queryable after Stop until the next capture replaces
+    /// this snapshot or the application exits.
+    pub(crate) spill: Option<Arc<TraceSpill>>,
+    /// Unavailable ranges of the spilled page shown by each Trace view.
+    pub(crate) gaps: [Arc<[SpillGap]>; 2],
 }
 
 impl Snapshot {
@@ -477,12 +490,26 @@ pub struct Capture {
 }
 
 impl Capture {
+    #[cfg(test)]
     pub fn start(
         output: Arc<Mutex<Snapshot>>,
         manager: ResourceManager,
         pages: Arc<Mutex<PageRequests>>,
         tap: Arc<RecordingTap>,
         signals: Option<SignalFeed>,
+    ) -> io::Result<Self> {
+        Self::start_with_spill(output, manager, pages, tap, signals, None)
+    }
+
+    /// Starts a capture, optionally with the temporary disk history of
+    /// REQ-LOG-006. `None` creates no cache directory and no files.
+    pub fn start_with_spill(
+        output: Arc<Mutex<Snapshot>>,
+        manager: ResourceManager,
+        pages: Arc<Mutex<PageRequests>>,
+        tap: Arc<RecordingTap>,
+        signals: Option<SignalFeed>,
+        spill: Option<SpillRequest>,
     ) -> io::Result<Self> {
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
@@ -521,6 +548,7 @@ impl Capture {
                     signals.as_ref(),
                     &tx,
                     &triggers,
+                    spill.as_ref(),
                 );
                 tap.reset_epoch();
                 if let Err(error) = result {
@@ -741,6 +769,52 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Validated machine-local request for the temporary disk history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SpillRequest {
+    /// Cache directory; never a project directory.
+    pub(crate) directory: PathBuf,
+    /// Byte quota for all cache segments.
+    pub(crate) quota_bytes: u64,
+}
+
+/// Segment size for a quota: an eighth, between 1 and 64 MiB.
+fn segment_bytes(quota_bytes: u64) -> u64 {
+    (quota_bytes / 8).clamp(1 << 20, 64 << 20)
+}
+
+fn start_spill(request: &SpillRequest, anchor_unix_ns: u64) -> Result<TraceSpill, String> {
+    let resolution = TimestampResolution::new(1_000_000, 1).ok_or("Invalid capture clock")?;
+    let clock = PcapNgClock {
+        domain: CLOCK_DOMAIN,
+        resolution,
+        anchor_ticks: 0,
+        anchor_unix_ns,
+    };
+    TraceSpill::start(SpillConfig {
+        directory: request.directory.clone(),
+        source: SOURCE,
+        interfaces: CHANNELS
+            .iter()
+            .map(|&channel| PcapNgInterface {
+                source: SOURCE,
+                channel: ChannelId::new(channel),
+                clock,
+            })
+            .collect(),
+        quota_bytes: request.quota_bytes,
+        segment_bytes: segment_bytes(request.quota_bytes),
+        queue_batches: SPILL_QUEUE_BATCHES,
+        max_page_rows: ROW_LIMIT,
+    })
+    .map_err(|error| {
+        format!(
+            "Cannot start temporary disk history in {}: {error:?}",
+            request.directory.display()
+        )
+    })
+}
+
 /// Capture worker. The arguments are the worker-side ends of the UI channels.
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -752,6 +826,7 @@ fn run(
     signals: Option<&SignalFeed>,
     tx: &TxPort<'_>,
     triggers: &TriggerPort<'_>,
+    spill_request: Option<&SpillRequest>,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -768,7 +843,14 @@ fn run(
     if !wait_for_release(command, output, || budget.live_bytes(), RELEASE_WAIT)? {
         return Ok(());
     }
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2)
+    // Batches queued for the spill writer stay charged to the budget until
+    // written, so reserve them next to the capture queue.
+    let spill_batches = if spill_request.is_some() {
+        SPILL_QUEUE_BATCHES
+    } else {
+        0
+    };
+    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches)
         .checked_mul(batch_bytes)
         .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
@@ -812,6 +894,14 @@ fn run(
     let clock = Instant::now();
     // Tick 0 of the synthetic clock maps to this instant in recordings.
     tap.mark_epoch_now();
+    let spill = match spill_request {
+        Some(request) => Some(Arc::new(start_spill(request, tap.epoch().unwrap_or(0))?)),
+        None => None,
+    };
+    if let Some(spill) = &spill {
+        history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
+        history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
+    }
     loop {
         let now = clock.elapsed();
         if now >= next_rx {
@@ -890,6 +980,7 @@ fn run(
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
                 trigger_runtime.feed(&delivery.batch);
+                runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
             }
             tap.note_loss(upstream_loss(&session, &receiver));
@@ -900,7 +991,16 @@ fn run(
                     NonZeroUsize::new(CAPTURE_QUEUE_BATCHES).expect("positive queue limit"),
                 )
                 .map_err(|error| format!("Trace pressure relief: {error:?}"))?;
-            publish(output, &history, &session, &receiver, &budget, pages, epoch)?;
+            publish(
+                output,
+                &history,
+                &session,
+                &receiver,
+                &budget,
+                pages,
+                epoch,
+                spill.as_ref(),
+            )?;
         }
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
@@ -938,7 +1038,21 @@ fn run(
         }
         Ok::<(), String>(())
     })?;
-    publish(output, &history, &session, &receiver, &budget, pages, epoch)?;
+    if let Some(spill) = &spill {
+        // Bounded: a stuck disk must not keep the worker from finishing. The
+        // timeout is reported by the health counters.
+        spill.stop(SPILL_STOP_WAIT);
+    }
+    publish(
+        output,
+        &history,
+        &session,
+        &receiver,
+        &budget,
+        pages,
+        epoch,
+        spill.as_ref(),
+    )?;
     output.lock().expect("trace snapshot").archive = Some(Arc::new(StoppedHistory {
         history: Some(history),
     }));
@@ -956,7 +1070,10 @@ fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> 
         return false;
     }
     while let Ok(request) = tx.commands.try_recv() {
-        if !matches!(request, TxCommand::Start { .. } | TxCommand::Arm(true)) {
+        if !matches!(
+            request,
+            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+        ) {
             engine.apply(request, now);
         }
     }
@@ -1032,6 +1149,7 @@ fn append(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish(
     output: &Mutex<Snapshot>,
     history: &TraceHistory<CanFrame>,
@@ -1040,6 +1158,7 @@ fn publish(
     budget: &BatchBudget,
     pages: &Mutex<PageRequests>,
     epoch: u64,
+    spill: Option<&Arc<TraceSpill>>,
 ) -> Result<(), String> {
     let status = session.status();
     let receiver_status = receiver.status().expect("attached receiver");
@@ -1067,6 +1186,8 @@ fn publish(
         error: None,
         epoch,
         waiting_for_release: false,
+        spill: spill.cloned(),
+        gaps: Default::default(),
     };
     Ok(())
 }
@@ -1098,7 +1219,6 @@ fn project_pages(
 mod tests {
     use super::*;
     use canexus_core::can::CanFormat;
-    #[cfg(target_os = "linux")]
     use std::fs;
     use std::time::Instant;
 
@@ -1235,6 +1355,89 @@ mod tests {
                 .total_bytes(),
             MIN_RAM_MIB * MIB
         );
+    }
+
+    fn run_to_stop(spill: Option<SpillRequest>) -> Snapshot {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start_with_spill(
+            Arc::clone(&snapshot),
+            manager,
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            spill,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while snapshot.lock().unwrap().rows.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let result = snapshot.lock().unwrap().clone();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        result
+    }
+
+    #[test]
+    fn spill_off_creates_no_cache_files() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let result = run_to_stop(None);
+        assert!(result.spill.is_none());
+        assert!(!cache.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn spill_on_creates_a_session_cache_and_seals_it_at_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let result = run_to_stop(Some(SpillRequest {
+            directory: cache.clone(),
+            quota_bytes: 64 << 20,
+        }));
+        let spill = result.spill.expect("spill handle in the final snapshot");
+        assert!(spill.directory().starts_with(&cache));
+        assert!(spill.directory().is_dir());
+        let stats = spill.stats();
+        assert_eq!(stats.quota_bytes, 64 << 20);
+        assert!(!stats.stop_timed_out);
+        assert_eq!(stats.dropped_events, 0);
+        // The archive keeps the segments queryable until the snapshot is dropped.
+        drop(spill);
+    }
+
+    #[test]
+    fn spill_start_failure_is_reported_and_stops_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("file");
+        fs::write(&blocker, b"x").unwrap();
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start_with_spill(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            Some(SpillRequest {
+                directory: blocker.join("cache"),
+                quota_bytes: 64 << 20,
+            }),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = snapshot.lock().unwrap().error.clone().expect("error");
+        assert!(error.contains("temporary disk history"), "{error}");
     }
 
     #[test]
@@ -1569,6 +1772,158 @@ mod tests {
         let settled = harness.test_frames().len();
         thread::sleep(Duration::from_millis(250));
         assert_eq!(harness.test_frames().len(), settled);
+        harness.finish();
+    }
+
+    // ---- Sequences hosted on the worker (DEV-012 sequence panel) ----
+
+    use crate::{send_engine::TxStatus, sequence_host::SeqState};
+    use canexus_core::transmit::sequence::{
+        SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout,
+    };
+
+    fn seq_send(id: u16) -> SequenceStep {
+        SequenceStep::Send {
+            channel: ChannelId::new(0),
+            frame: CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[7],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn seq_start(steps: Vec<SequenceStep>) -> TxCommand {
+        TxCommand::SeqStart {
+            id: 1,
+            def: Box::new(SequenceDefinition::new(steps, &SequenceLimits::default()).unwrap()),
+        }
+    }
+
+    fn frames_with_id(harness: &Harness, id: u16) -> Vec<Observed<CanFrame>> {
+        harness
+            .snapshot
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.value.id().raw() == u32::from(id))
+            .copied()
+            .collect()
+    }
+
+    fn seq_state(status: &TxStatus) -> Option<SeqState> {
+        status.sequences.get(&1).map(|status| status.state)
+    }
+
+    #[test]
+    fn sequence_request_response_over_the_virtual_channel() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        // Request, wait for the fixture's 0x123 reply, then send the follow-up.
+        let reply = Condition::frame(
+            FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x123).unwrap())),
+        );
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::WaitFor {
+                    condition: reply,
+                    timeout: Duration::from_secs(3),
+                    on_timeout: SequenceTimeout::Fail,
+                },
+                seq_send(0x7a6),
+            ]))
+            .unwrap();
+        harness.wait_for("the follow-up frame", |h| {
+            !frames_with_id(h, 0x7a6).is_empty()
+        });
+        harness.wait_for("completion", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Completed)
+        });
+        let request = frames_with_id(&harness, 0x7a5);
+        let follow_up = frames_with_id(&harness, 0x7a6);
+        assert_eq!((request.len(), follow_up.len()), (1, 1));
+        assert!(request[0].id.sequence < follow_up[0].id.sequence);
+        // A reply frame arrived between the request and the follow-up.
+        let rows = harness.snapshot.lock().unwrap().rows.clone();
+        assert!(rows.iter().any(|row| {
+            row.value.id().raw() == 0x123
+                && row.direction == EventDirection::Rx
+                && row.id.sequence > request[0].id.sequence
+                && row.id.sequence < follow_up[0].id.sequence
+        }));
+        let status = harness.tx.status();
+        assert_eq!(status.sequences[&1].sent, 2);
+        harness.finish();
+    }
+
+    #[test]
+    fn disarmed_sequence_start_is_refused_and_sends_nothing() {
+        let mut harness = Harness::start();
+        harness.tx.send(seq_start(vec![seq_send(0x7a5)])).unwrap();
+        harness.wait_for("refusal", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Refused)
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
+        let status = harness.tx.status();
+        assert_eq!(
+            status.sequences[&1].message.as_deref(),
+            Some("Transmission is not armed")
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn disarm_cancels_a_looping_sequence_without_the_command_queue() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                seq_send(0x7a5),
+                SequenceStep::Wait(Duration::from_millis(20)),
+                SequenceStep::Goto {
+                    target: 0,
+                    max_iterations: 10_000,
+                },
+            ]))
+            .unwrap();
+        harness.wait_for("repeated frames", |h| frames_with_id(h, 0x7a5).len() >= 2);
+        harness.tx.request_disarm();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        thread::sleep(Duration::from_millis(100));
+        let settled = frames_with_id(&harness, 0x7a5).len();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(frames_with_id(&harness, 0x7a5).len(), settled);
+        harness.finish();
+    }
+
+    #[test]
+    fn stop_all_cancels_a_waiting_sequence() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness
+            .tx
+            .send(seq_start(vec![
+                SequenceStep::Wait(Duration::from_secs(30)),
+                seq_send(0x7a5),
+            ]))
+            .unwrap();
+        harness.wait_for("waiting", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Waiting)
+        });
+        harness.tx.request_stop_all();
+        harness.wait_for("cancel", |h| {
+            seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
+        });
+        assert!(frames_with_id(&harness, 0x7a5).is_empty());
         harness.finish();
     }
 
