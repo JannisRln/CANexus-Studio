@@ -13,7 +13,9 @@ use canexus_core::{
             },
         },
         tools::{
-            live_read::{Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError},
+            live_read::{
+                Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError,
+            },
             observation,
         },
         Heartbeat, NodeId,
@@ -64,7 +66,9 @@ impl Fixture {
             generation: 1,
         };
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-        scheduler.register_channel(endpoint.channel, target).unwrap();
+        scheduler
+            .register_channel(endpoint.channel, target)
+            .unwrap();
         Self {
             config: Config {
                 endpoint,
@@ -222,7 +226,7 @@ fn typed_expedited_read_waits_for_actual_confirmation_and_keeps_evidence() {
     let request = fixture.dispatch(0);
     assert_eq!(request.frame.data(), &[0x40, 0, 0x20, 0, 0, 0, 0, 0]);
     assert!(matches!(
-        fixture.receive([0x47, 0, 0x20, 0, 0xfe, 0xff, 0xff, 0], 1),
+        fixture.receive([0x47, 0, 0x20, 0, 0xd6, 0xff, 0xff, 0], 1),
         Ok(Routed::Endpoint {
             result: Receive::Buffered,
             ..
@@ -236,8 +240,12 @@ fn typed_expedited_read_waits_for_actual_confirmation_and_keeps_evidence() {
     let ReadState::Complete(result) = operation.state(&fixture.host) else {
         panic!("expected correlated upload");
     };
-    assert_eq!(result.bytes, &[0xfe, 0xff, 0xff]);
-    assert_eq!(result.interpretation, Interpretation::Scalar(Value::Signed(-2)));
+    // The device response differs from the EDS factory default (-2).
+    assert_eq!(result.bytes, &[0xd6, 0xff, 0xff]);
+    assert_eq!(
+        result.interpretation,
+        Interpretation::Scalar(Value::Signed(-42))
+    );
     assert_eq!(result.completion.size, Some(3));
     assert_eq!(result.completion.response.event.sequence, 1);
     assert_eq!(
@@ -263,7 +271,10 @@ fn typed_segmented_read_uses_the_same_scheduler_and_preserves_wire_value() {
     let ReadState::Complete(result) = operation.state(&fixture.host) else {
         panic!("expected segmented upload");
     };
-    assert_eq!(result.bytes, &[0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]);
+    assert_eq!(
+        result.bytes,
+        &[0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]
+    );
     assert_eq!(
         result.interpretation,
         Interpretation::Scalar(Value::Unsigned(0x1234_5678_9abc_def0))
@@ -449,5 +460,56 @@ fn drained_virtual_route_replacement_retires_old_operation_generation() {
     let ReadState::Complete(result) = next.state(&fixture.host) else {
         panic!("expected second upload");
     };
-    assert_eq!(result.interpretation, Interpretation::Scalar(Value::Unsigned(9)));
+    assert_eq!(
+        result.interpretation,
+        Interpretation::Scalar(Value::Unsigned(9))
+    );
+}
+
+#[test]
+fn response_timeout_and_capture_loss_invalidate_pending_reads() {
+    let mut fixture = Fixture::new(TargetKind::Virtual);
+    let operation = fixture.start(fixture.plan(0x2000));
+    let request = fixture.dispatch(0);
+    fixture.confirm(request, 1);
+    fixture.host.drive(
+        |ep| Some(live(ep, &fixture.tx)),
+        |_, result| assert!(result.is_err()),
+        &mut fixture.scheduler,
+        ms(21),
+    );
+    assert_eq!(
+        operation.state(&fixture.host),
+        ReadState::Failed(OwnerError::Client(client::Error::ResponseTimeout))
+    );
+    assert_eq!(
+        fixture.receive([0x47, 0, 0x20, 0, 1, 2, 3, 0], 22).unwrap(),
+        Routed::Unrelated
+    );
+
+    let mut fixture = Fixture::new(TargetKind::Virtual);
+    let operation = fixture.start(fixture.plan(0x2000));
+    let request = fixture.dispatch(0);
+    let endpoint = fixture.config.endpoint;
+    fixture
+        .host
+        .note_loss(endpoint.source, endpoint.channel, &mut fixture.scheduler);
+    assert_eq!(
+        operation.state(&fixture.host),
+        ReadState::Failed(OwnerError::Client(client::Error::CaptureLoss))
+    );
+    assert!(!fixture.scheduler.has_job_work(request.job));
+    assert_eq!(
+        fixture
+            .host
+            .report(
+                request.request,
+                Ok(TimestampOrigin::Synthetic),
+                |ep| Some(live(ep, &fixture.tx)),
+                &mut fixture.scheduler,
+                ms(1),
+            )
+            .unwrap(),
+        Routed::Unrelated
+    );
 }
