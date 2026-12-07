@@ -356,7 +356,7 @@ impl<'project> Host<'project> {
     }
 
     /// Includes disabled plugins so a project loader can show diagnostics.
-    pub fn discover(&self) -> impl Iterator<Item = (Manifest, bool)> + '_ {
+    pub fn discover(&self) -> impl Iterator<Item = (Manifest, bool)> + '_ + use<'_, 'project> {
         self.plugins
             .values()
             .map(|entry| (entry.manifest, entry.enabled))
