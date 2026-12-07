@@ -71,3 +71,18 @@ tool.
 - Replay/imported files are not routed through this panel yet.
 - Capture loss is session-wide (the ingest layer does not attribute it to a
   channel); driver overflow reports are per channel.
+
+## Bus-off handling (desktop)
+
+Vector reports raw chip-state bits, so the old comparison of
+`last_driver_status` with the adapter code `status::BUS_OFF` never matched.
+`hardware_source::bus_off_active` now uses `Health::bus.state == BusOff` (a
+level) and keeps the "new report with `status::BUS_OFF`" rule for shim
+backends. Any channel in bus-off disarms every adapter and the engine with a
+notice (`TxBridge::bus_off`, a no-op while already disarmed, so no repeated
+notices). Arming while a channel is still bus-off is accepted and disarmed
+again at the next health pass (at most 20 ms); a frame sent in between is
+refused by the driver as bus-off (`Handle::transmit`, covered by
+`classic_bus_off_chip_state_blocks_transmit_and_other_events_pass`) and fails
+the row with a bus error. Tests: `vector_bus_off_is_detected_from_the_structured_state`,
+`bus_off_on_any_channel_disarms_all_and_repeats_do_not_retrigger`.

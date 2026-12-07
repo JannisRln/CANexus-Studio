@@ -1,7 +1,7 @@
 use crate::{
     bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
     hardware_source::{
-        fatal_text, new_bus_off, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
+        bus_off_active, fatal_text, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
         TxBridge,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
@@ -1785,7 +1785,7 @@ fn run(
                         fatal = fatal_text(&health)
                             .map(|text| format!("{}: {text}", channel.request.label()));
                     }
-                    if new_bus_off(&health, channel.bus_reports) {
+                    if bus_off_active(&health, channel.bus_reports) {
                         bus_off.get_or_insert(channel.request.desktop_channel);
                     }
                     channel.bus_reports = health.bus_status_reports;
