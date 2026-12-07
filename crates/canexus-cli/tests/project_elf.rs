@@ -309,14 +309,7 @@ fn compilation_unit_scope_and_packed_array_selectors_are_exact() {
         &path,
         "elf-resolve",
         &[
-            "0",
-            "motor",
-            "--unit",
-            "motor.c",
-            "--scope",
-            "control",
-            "--member",
-            "speed",
+            "0", "motor", "--unit", "motor.c", "--scope", "control", "--member", "speed",
         ],
     ));
     assert!(scoped.contains("scope=[\"control\"]"));
