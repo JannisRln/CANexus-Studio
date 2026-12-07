@@ -163,6 +163,104 @@ def click(name, role=None, *, app_process):
     raise AssertionError(f"No AT-SPI click action on {name!r}")
 
 
+def query_main_window_nodes(name, role, app_process, actionable=False):
+    """Query named descendants of the sole process-owned top-level window."""
+    windows = []
+    for app in pyatspi.Registry.getDesktop(0):
+        if (
+            app is None
+            or app.name != "canexus-studio"
+            or app.get_process_id() != app_process.pid
+        ):
+            continue
+        for child in app:
+            if (
+                child is not None
+                and child.get_process_id() == app_process.pid
+                and child.getRole() in (pyatspi.ROLE_FRAME, pyatspi.ROLE_WINDOW)
+            ):
+                windows.append(child)
+    if len(windows) > 1:
+        raise AssertionError(
+            f"Expected one top-level CANexus window, found {len(windows)}"
+        )
+    if not windows:
+        return None
+
+    matches = []
+    for node in flatten(windows[0]):
+        if node.name == name and (role is None or node.getRole() == role):
+            if actionable and node.get_action_iface() is None:
+                continue
+            matches.append(node)
+    return matches
+
+
+def find_main_window(name, role=None, timeout=6, *, absent=False, actionable=False, app_process):
+    """Wait for a name within the one top-level app window, never another viewport."""
+    deadline = monotonic() + timeout
+    absent_since = None
+    while monotonic() < deadline:
+        matches = query_with_transient_retry(
+            lambda: query_main_window_nodes(name, role, app_process, actionable),
+            deadline,
+            app_process,
+        )
+        if matches is _RETRY_DEADLINE:
+            break
+        if matches is None:
+            absent_since = None
+        elif absent and not matches:
+            if absent_since is None:
+                absent_since = monotonic()
+            elif monotonic() - absent_since >= 0.25:
+                return
+        else:
+            absent_since = None
+        if not absent and matches:
+            return matches[0]
+        sleep(0.05)
+    expected = "disappear" if absent else "appear"
+    app_process.ensure_alive()
+    raise AssertionError(
+        f"AT-SPI element {name!r} did not {expected} in the main CANexus window"
+    )
+
+
+def click_main_window(name, role=None, *, app_process):
+    node = find_main_window(name, role, actionable=True, app_process=app_process)
+    actions = node.queryAction()
+    for index in range(actions.nActions):
+        if actions.getName(index) == "click":
+            if actions.doAction(index):
+                return
+            raise AssertionError(f"AT-SPI click action failed for {name!r}")
+    raise AssertionError(f"No AT-SPI click action on {name!r} in the main window")
+
+
+def verify_floating_docking_fallback(app_process):
+    """Dock the saved floating Inspector through the Wayland in-window fallback."""
+    following = find_main_window("Following Trace", pyatspi.ROLE_LABEL, app_process=app_process)
+    dock = find_main_window(
+        "Dock floating panels",
+        pyatspi.ROLE_PUSH_BUTTON,
+        actionable=True,
+        app_process=app_process,
+    )
+    assert following is not None and dock is not None
+
+    click_main_window("Dock floating panels", pyatspi.ROLE_PUSH_BUTTON, app_process=app_process)
+    find_main_window(
+        "Dock floating panels", pyatspi.ROLE_PUSH_BUTTON, absent=True, app_process=app_process
+    )
+    click_main_window("Inspector", pyatspi.ROLE_PAGE_TAB, app_process=app_process)
+    find_main_window("Following Trace", pyatspi.ROLE_LABEL, app_process=app_process)
+    print(
+        "Wayland AT-SPI fallback passed: floating Inspector content and Dock action shared "
+        "the main window; docking restored a usable Inspector tab"
+    )
+
+
 def verify_trace_control_names(find_app, click_app):
     """Keep primary and comparison Trace controls distinct in the accessible tree."""
     # The Comparison Trace starts with its filter row collapsed; open it first.
@@ -207,10 +305,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-pid", type=int, required=True)
     parser.add_argument("--app-path", required=True)
+    parser.add_argument("--floating-docking", action="store_true")
     args = parser.parse_args()
     app_process = AppProcess(args.app_pid, os.path.realpath(args.app_path))
     find_app = partial(find, app_process=app_process)
     click_app = partial(click, app_process=app_process)
+
+    if args.floating_docking:
+        verify_floating_docking_fallback(app_process)
+        return
 
     verify_trace_control_names(find_app, click_app)
     for theme in ("System theme", "Dark theme", "Light theme"):
