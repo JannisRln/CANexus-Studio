@@ -20,7 +20,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 | DEV-014 | Later | P2 | Planned | DEV-011, DEV-012 | CAN Signal Generator, not v1 |
 | DEV-015 | Later | P2 | Planned | XCP prerequisites | XCP-driven signal generation, not v1 |
 | DEV-016 | M0 | P1 | Done | DEV-002 | Optional rustfmt pre-commit hook, safe handling of staged files, documented installation and hook tests in CI |
-| DEV-017 | M2 | P1 | In Progress | DEV-007, DEV-028, command permission decision | Versioned app-service/capability contracts and unified authorization; virtual fixture and stale-handle tests. Initial [capture service increment](DEV-017-app-service-contract.md); broader permission decision, shared dispatcher adoption and acceptance remain open. |
+| DEV-017 | M2 | P1 | In Progress | DEV-007, DEV-028, command permission decision | Versioned app-service/capability contracts and unified authorization; virtual fixture and stale-handle tests. Initial [capture service increment](DEV-017-app-service-contract.md) merged (#227); physical Vector capture/TX routing through the service, owner-mutation audit, broader permission decision, shared dispatcher adoption and acceptance remain open. |
 | DEV-018 | M2 | P1 | Planned | DEV-017 | Opt-in local stdio MCP read-only project/trace/health tools; bounded queries and independent-client tests on Windows/Linux |
 | DEV-019 | Later | P1 | Planned | DEV-017; project schema decision | AI/MCP project create/validate/update with preview, atomic single-file persistence and separate-worktree tests |
 | DEV-020 | Later | P1 | Planned | DEV-017, DEV-025; workspace/dashboard model | AI/MCP dashboard/widget/signal-binding CRUD, preview and local/shared persistence with toolkit-neutral panel lifecycle tests |
