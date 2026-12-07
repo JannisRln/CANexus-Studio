@@ -1150,6 +1150,40 @@ def verify_trace_columns_restart():
     print("Passed Trace column widths and order across process restart")
 
 
+def verify_canopen_descriptions():
+    """Drive the installed CANopen workbench and inspect the real UI output."""
+    find("CANopen", "page tab")
+    click("Device descriptions", "toggle button")
+    path = Path(os.environ["XDG_STATE_HOME"]) / "device.eds"
+    original = path.read_bytes()
+    enter("EDS/DCF file", str(path))
+    enter("Node ID (optional for DCF)", "3")
+    click("Import description")
+    poll(lambda nodes: True if any(
+        name.startswith("Loaded: ") and "node Some(3)" in name and "0 errors" in name
+        for role, name, _ in nodes if role == "label"
+    ) else None, "EDS import did not produce the expected node and diagnostics")
+    enter("Filter object address/name", "position")
+    find("2 matching objects", "label")
+    click("PDO mapping", "toggle button")
+    click("Load configured mapping")
+    find("Original mapping: 32 bits, 4 bytes", "label")
+    enter("Test payload (hex)", "2A000000")
+    click("Decode test payload")
+    find("Decoded 1 values (synthetic payload)", "label")
+    find("1  2000:00 = 42", "label")
+    enter("Test payload (hex)", "00")
+    click("Decode test payload")
+    poll(lambda nodes: True if any(
+        "PDO decode: Length" in name for role, name, _ in nodes if role == "label"
+    ) else None, "short PDO payload was not rejected")
+    poll(lambda nodes: True if not any(
+        name == "1  2000:00 = 42" for _, name, _ in nodes
+    ) else None, "previous decoded sample survived failed decode")
+    assert path.read_bytes() == original, "read-only workbench changed the EDS"
+    print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
+
+
 def run_on_display(binary, phase):
     global Atspi, GLib, current_app
     import gi
@@ -1190,7 +1224,8 @@ def run_on_display(binary, phase):
                 {"workflow": verify_workflow, "restart": verify_restart,
                  "trace-filters": verify_trace_filters, "corruption": verify_corruption,
                  "trace-columns-restart": verify_trace_columns_restart,
-                 "trace-preferences-restart": verify_trace_preferences_restart}[phase]()
+                 "trace-preferences-restart": verify_trace_preferences_restart,
+                 "canopen-descriptions": verify_canopen_descriptions}[phase]()
         except Exception:
             output.seek(0)
             print(output.read().decode(errors="replace"), file=sys.stderr)
@@ -1296,7 +1331,7 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels"),
+                                             "floating-panels", "canopen-descriptions"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1306,10 +1341,26 @@ def main():
                         help="run Trace filter, sort, and mode preference save/restore UI E2E")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
+    parser.add_argument("--canopen-descriptions", action="store_true",
+                        help="run native CANopen EDS/PDO workbench acceptance")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
+        return
+
+    if args.canopen_descriptions:
+        with TemporaryDirectory(prefix="canexus-x11-canopen-") as directory:
+            state_path = Path(directory)
+            layout = state_path / "canexus-studio" / "workspace-layout.json"
+            layout.parent.mkdir(parents=True)
+            layout.write_text(json.dumps({
+                "version": 1,
+                "root": {"kind": "tabs", "panels": ["canopen"], "active": "canopen"},
+            }), encoding="utf-8")
+            (state_path / "device.eds").write_text(
+                "[FileInfo]\nFileName=native-test.eds\n[DeviceInfo]\nGranularity=8\n[2000]\nParameterName=Position\nDataType=7\nAccessType=rw\nPDOMapping=1\nDefaultValue=$NODEID\nLowLimit=0\nHighLimit=1000\n[2001]\nParameterName=Node identity\nDataType=7\nAccessType=ro\nDefaultValue=$NODEID\n[1800]\nParameterName=TPDO communication\nObjectType=9\nSubNumber=2\n[1800sub0]\nParameterName=Highest subindex\nDataType=5\nAccessType=ro\nDefaultValue=1\n[1800sub1]\nParameterName=COB-ID\nDataType=7\nAccessType=rw\nDefaultValue=$NODEID+0x180\n[1A00]\nParameterName=TPDO mapping\nObjectType=9\nSubNumber=2\n[1A00sub0]\nParameterName=Count\nDataType=5\nAccessType=rw\nDefaultValue=1\n[1A00sub1]\nParameterName=Position mapping\nDataType=7\nAccessType=rw\nDefaultValue=0x20000020\n", encoding="utf-8")
+            run_isolated(binary, "canopen-descriptions", state_path)
         return
 
     if args.trace_filters:
