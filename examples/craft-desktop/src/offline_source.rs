@@ -633,14 +633,24 @@ pub struct OfflinePlayer<S: FrameSource> {
     error: Option<String>,
     range_error: Option<ReplayError>,
     signals: Option<SignalFeed>,
+    /// First-frame time origin of the open file; never moved by seek, range or loop.
+    time_origins: crate::trace_format::TimeOrigins,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
     /// Creates a paused player at the start of the recording.
-    pub fn new(source: S, total_frames: u64, batch: usize) -> Result<Self, String> {
+    pub fn new(mut source: S, total_frames: u64, batch: usize) -> Result<Self, String> {
         let (first_ns, duration_ns) = source
             .bounds()
             .map_or((0, 0), |(first, last)| (first, last.saturating_sub(first)));
+        // Read the file's first frame once for the time origin, then rewind;
+        // the engine positions itself before its first read, so a failed peek
+        // only means the origin is recorded from the first frame emitted.
+        let mut time_origins = crate::trace_format::TimeOrigins::default();
+        if let Ok(Some(first)) = source.next_frame() {
+            time_origins.record_first(&[first.observed]);
+            let _ = source.seek_to_time(first_ns);
+        }
         let engine = ReplayEngine::new(source, batch)
             .map_err(|error| format!("Cannot start replay: {error:?}"))?;
         Ok(Self {
@@ -654,6 +664,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             error: None,
             range_error: None,
             signals: None,
+            time_origins,
         })
     }
 
@@ -774,6 +785,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 if self.window.len() == WINDOW_FRAMES {
                     self.window.pop_front();
                 }
+                // Only adds clocks not seen before; existing origins stay.
+                self.time_origins.record_first(&[frame.observed]);
                 self.window.push_back(frame.observed);
             }
         }
@@ -867,6 +880,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             newest: self.window.back().map(|event| event.id.sequence),
             accepted: self.engine.emitted(),
             error: self.error.clone(),
+            time_origins: self.time_origins.clone(),
             ..Snapshot::default()
         }
     }
@@ -1384,6 +1398,38 @@ mod tests {
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
         assert_eq!(first.value, 100.0);
+    }
+
+    #[test]
+    fn replay_times_are_relative_to_the_files_first_frame_across_a_seek() {
+        use crate::trace_format::ViewContext;
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let mut player = player(open(&set).unwrap());
+        player.seek(Duration::ZERO, 100 * STEP_NS);
+        drain(&mut player);
+        let snapshot = player.snapshot(PageRequests::default());
+        let ctx = ViewContext {
+            origins: Some(&snapshot.time_origins),
+            ..ViewContext::default()
+        };
+        let first = snapshot.rows.first().expect("rows after the seek");
+        let cell = ctx.time_cell(&first.timestamp);
+        assert!(!cell.starts_with('~'), "{cell}");
+        // The first retained frame is the one 100 steps into the file.
+        let ms = ctx.relative_ms(&first.timestamp).expect("origin known");
+        assert_eq!(ms, 100 * STEP_NS / 1_000_000);
+        let filter = crate::trace_controls::ModeControls {
+            time_ms: ms.to_string(),
+            ..Default::default()
+        }
+        .parse_filters()
+        .unwrap();
+        let rows = crate::trace_projection::project_rows(
+            snapshot.rows.iter(),
+            crate::trace_projection::TraceMode::Chronological,
+        );
+        assert!(filter.matches(&rows[0], &ctx));
     }
 
     #[test]

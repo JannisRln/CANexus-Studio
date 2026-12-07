@@ -23,7 +23,8 @@ use eframe::egui;
 
 use crate::{
     capture::Snapshot,
-    trace_controls::{self, Column, ModeControls},
+    trace_controls::{Column, ModeControls},
+    trace_format::{direction_name, time_provenance_lines, TimeMode, ViewContext},
     trace_projection::{TraceMode, TraceRow},
 };
 
@@ -208,6 +209,14 @@ impl<'a, 's> Merged<'a, 's> {
     }
 }
 
+impl Window<'_, '_, '_> {
+    /// Number of frame rows consumed so far in the whole list, so the frame
+    /// item just returned by `next` has index `frame_position() - 1`.
+    pub(crate) fn frame_position(&self) -> usize {
+        self.frame
+    }
+}
+
 /// Iterator over a window of a [`Merged`] list.
 pub(crate) struct Window<'m, 'a, 's> {
     merged: &'m Merged<'a, 's>,
@@ -311,6 +320,7 @@ pub(crate) fn draw_row(
     event: &Observed<CanBusEvent>,
     columns: &[(Column, &str, f32)],
     selected: bool,
+    view: &ViewContext<'_>,
 ) -> bool {
     let tint = color(ui, &event.value);
     let text = |value: String| egui::RichText::new(value).italics().color(tint);
@@ -326,13 +336,23 @@ pub(crate) fn draw_row(
             Column::Time => ui.add_sized(
                 [width, 25.0],
                 egui::Label::new(
-                    text(trace_controls::timestamp_ms(&event.timestamp).to_string()).monospace(),
+                    text(match view.time_mode {
+                        // Delta is defined between frame rows only.
+                        TimeMode::Delta => "—".to_owned(),
+                        _ => view.time_cell(&event.timestamp),
+                    })
+                    .monospace(),
                 )
                 .sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
                 [width, 25.0],
                 egui::Label::new(text(channel_text(event))).sense(egui::Sense::CLICK),
+            ),
+            Column::Dir => ui.add_sized(
+                [width, 25.0],
+                egui::Label::new(text(direction_name(event.direction).to_owned()))
+                    .sense(egui::Sense::CLICK),
             ),
             Column::Data => {
                 described = true;
@@ -359,13 +379,14 @@ pub(crate) fn draw_row(
 
 /// Inspector content of a selected bus event. Returns whether the user asked
 /// to clear the selection.
-pub(crate) fn inspector(ui: &mut egui::Ui, event: &Observed<CanBusEvent>) -> bool {
+pub(crate) fn inspector(
+    ui: &mut egui::Ui,
+    event: &Observed<CanBusEvent>,
+    view: &ViewContext<'_>,
+) -> bool {
     ui.heading(event.value.describe());
-    ui.label(format!(
-        "Bus event {} · {} ms",
-        event.id.sequence,
-        trace_controls::timestamp_ms(&event.timestamp)
-    ));
+    ui.label(format!("Bus event {}", event.id.sequence));
+    ui.label(time_provenance_lines(&event.timestamp, view).join("\n"));
     ui.label(format!("{} · {:?}", channel_text(event), event.direction));
     match event.value {
         CanBusEvent::ErrorFrame { kind } => {
@@ -385,10 +406,6 @@ pub(crate) fn inspector(ui: &mut egui::Ui, event: &Observed<CanBusEvent>) -> boo
             ui.label(format!("Receive error counter (REC): {rec}"));
         }
     }
-    ui.label(format!(
-        "Timestamp: {:?} clock of the adapter ({:?})",
-        event.timestamp.origin, event.timestamp.quality
-    ));
     ui.label("Bus events are shown in this Trace only; they are not recorded yet.");
     ui.button("Clear selection").clicked()
 }
@@ -477,6 +494,24 @@ mod tests {
                 .map(|(i, t)| bus(*t, i as u64))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn frame_position_gives_each_frame_item_its_row_index() {
+        let (frames, events) = fixture(&[10, 20, 40], &[5, 20, 50]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &events, false);
+        // Window starting mid-list: E20 F? ordering is E5 F10 F20 E20 F40 E50.
+        let mut window = merged.window(2..6);
+        let mut indices = Vec::new();
+        while let Some(item) = window.next() {
+            if let Item::Frame(row) = item {
+                let index = window.frame_position() - 1;
+                assert_eq!(rows[index].event.id, row.event.id);
+                indices.push(index);
+            }
+        }
+        assert_eq!(indices, [1, 2]);
     }
 
     #[test]

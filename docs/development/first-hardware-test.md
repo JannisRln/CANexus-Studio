@@ -34,9 +34,25 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    Check the health line: `running (Listen-only) | RX n | driver overflow
    reports 0 | bus status events ...`. Rows must appear in Trace.
 3. Trace: switch chronological and fixed mode; column filters (ID, channel,
-   time); sorting; **Freeze view** / Resume; **Follow**. Time and Cycle columns are
-   whole ms (converted from the clock resolution, also for imported files);
-   hardware time is the driver clock (arbitrary epoch), not wall clock.
+   time, Dir, DLC, Name contains); sorting; **Freeze view** / Resume; **Follow**.
+   Time is in seconds since the first frame of the capture (one origin per clock,
+   shared by all views and never moved by paging), with the precision of the
+   source clock (3 decimals for ms sources, up to 6 for ns hardware ticks; the
+   Inspector shows the full precision and the clock provenance). A `~` prefix
+   marks a frame whose clock has no known first frame or is discontinuous. The
+   time filter takes whole milliseconds since the first frame (time filters
+   saved by older versions are dropped on load). The
+   **Columns** panel selects the time mode (relative, absolute wall clock,
+   delta to the previous row) and Hex/Dec for ID and data. Absolute shows `n/a`
+   because no source provides a wall-clock mapping yet; hardware time is the
+   driver clock (arbitrary epoch). Optional columns (hidden by default; enable
+   them under **Columns**): Delta (to the previous
+   frame with the same ID on the same channel, chronological only), Dir, Name
+   (DBC message), DLC, Length (only where it differs from DLC), Flags
+   (FD/BRS/ESI/RTR). Cycle stays whole ms. The Delta column restarts at page
+   boundaries: `—` means no previous occurrence in the displayed page. The
+   Delta time mode follows display order, so it is negative when a view sorted
+   descending shows a later frame first.
 4. Project DBC: open the project (`canexus.toml`) with its DBC; confirm
    decoded signals (Signals panel, Plot) match a reference tool (CANoe/CANalyzer
    on the same bus, or a known generator).
