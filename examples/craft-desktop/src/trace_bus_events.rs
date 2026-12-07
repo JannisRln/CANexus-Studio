@@ -1,0 +1,723 @@
+//! Bus error frames and controller state transitions in the Trace
+//! (REQ-TRACE-019, REQ-TRACE-050).
+//!
+//! The events live in `Snapshot::bus_events`, beside (never inside) the frame
+//! history. In Chronological mode they are merged into the *visible window*
+//! of the frame rows by hardware timestamp. The merge never materialises the
+//! merged list: a binary "merge path" search finds where a window starts and a
+//! two-pointer iterator walks it, so the per-frame cost is `O(log n)` plus the
+//! visible rows and nothing is allocated.
+//!
+//! Limits (documented in `docs/development/REQ-CAN-013-bus-statistics.md`):
+//! bus events are not shown in Fixed mode, while a filter is active, or when
+//! the rows are sorted by a column other than Sequence or Time, because they
+//! have no identifier, payload or message identity to filter, sort or group by.
+
+use std::ops::Range;
+
+use canexus_core::{
+    can::bus_event::{CanBusEvent, CanBusState},
+    event::{EventDirection, Observed},
+};
+use eframe::egui;
+
+use crate::{
+    capture::Snapshot,
+    trace_controls::{Column, ModeControls},
+    trace_format::{direction_name, time_provenance_lines, TimeMode, ViewContext},
+    trace_projection::{TraceMode, TraceRow},
+};
+
+/// Per-Trace-view state of bus-event display. Independent per view.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BusEventView {
+    /// Whether bus events are shown (default: yes).
+    pub(crate) show: bool,
+    /// Bus event selected for the Inspector, if any. Mutually exclusive with
+    /// the frame selection of the same view.
+    pub(crate) selected: Option<Observed<CanBusEvent>>,
+}
+
+impl Default for BusEventView {
+    fn default() -> Self {
+        Self {
+            show: true,
+            selected: None,
+        }
+    }
+}
+
+impl BusEventView {
+    /// Whether bus events are merged into the rows for these view settings.
+    pub(crate) fn merges(&self, mode: TraceMode, controls: &ModeControls) -> bool {
+        self.show
+            && mode == TraceMode::Chronological
+            && matches!(controls.sort, Column::Sequence | Column::Time)
+            && !controls.any_filter_active()
+    }
+}
+
+/// The events that belong to the frame page of `snapshot`: all of them when
+/// the page reaches the oldest (newest) retained frame, otherwise only those
+/// inside the page's time span. Sorted by ticks, like `snapshot.bus_events`.
+pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
+    let events = &*snapshot.bus_events.events;
+    let (Some(first), Some(last)) = (snapshot.rows.first(), snapshot.rows.last()) else {
+        // No frame page: either nothing was captured (every event is shown),
+        // or the page is loading or failed while frames are retained, where
+        // showing only bus rows would mislead.
+        return if snapshot.retained > 0 { &[] } else { events };
+    };
+    let from = if snapshot
+        .oldest
+        .is_some_and(|oldest| oldest < first.id.sequence)
+    {
+        events.partition_point(|event| event.timestamp.ticks < first.timestamp.ticks)
+    } else {
+        0
+    };
+    let to = if snapshot
+        .newest
+        .is_some_and(|newest| last.id.sequence < newest)
+    {
+        events.partition_point(|event| event.timestamp.ticks <= last.timestamp.ticks)
+    } else {
+        events.len()
+    };
+    &events[from.min(to)..to]
+}
+
+/// Whether the merge is well defined for these rows: one clock domain for
+/// rows and events and ticks monotonic in display order (non-decreasing, or
+/// non-increasing when `descending`). A discontinuous clock or mixed domains
+/// would make windows disagree, so the caller then shows frames only.
+pub(crate) fn mergeable(
+    rows: &[TraceRow<'_>],
+    events: &[Observed<CanBusEvent>],
+    descending: bool,
+) -> bool {
+    let Some(first) = rows.first() else {
+        return true;
+    };
+    let domain = first.event.timestamp.domain;
+    rows.iter().all(|row| row.event.timestamp.domain == domain)
+        && events.iter().all(|event| event.timestamp.domain == domain)
+        && rows.windows(2).all(|pair| {
+            let (a, b) = (pair[0].event.timestamp.ticks, pair[1].event.timestamp.ticks);
+            if descending {
+                a >= b
+            } else {
+                a <= b
+            }
+        })
+}
+
+/// One displayed row: a (projected) frame or a bus event.
+#[derive(Debug)]
+pub(crate) enum Item<'a, 's> {
+    Frame(&'a TraceRow<'s>),
+    Bus(&'a Observed<CanBusEvent>),
+}
+
+/// A virtual merge of frame rows and bus events by timestamp.
+///
+/// `rows` must already be in display order and sorted by ticks (ascending, or
+/// descending when `descending`); `events` is ascending. A frame precedes an
+/// event with the same timestamp in ascending order (and follows it when the
+/// whole list is shown reversed), so reversing the order reverses the merge.
+pub(crate) struct Merged<'a, 's> {
+    rows: &'a [TraceRow<'s>],
+    events: &'a [Observed<CanBusEvent>],
+    descending: bool,
+}
+
+impl<'a, 's> Merged<'a, 's> {
+    pub(crate) fn new(
+        rows: &'a [TraceRow<'s>],
+        events: &'a [Observed<CanBusEvent>],
+        descending: bool,
+    ) -> Self {
+        Self {
+            rows,
+            events,
+            descending,
+        }
+    }
+
+    /// Number of displayed rows (frames plus events).
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len() + self.events.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn frame_ticks(&self, index: usize) -> u64 {
+        self.rows[index].event.timestamp.ticks
+    }
+
+    /// Ticks of the `index`-th event in display order.
+    fn event_ticks(&self, index: usize) -> u64 {
+        self.event(index).timestamp.ticks
+    }
+
+    fn event(&self, index: usize) -> &'a Observed<CanBusEvent> {
+        if self.descending {
+            &self.events[self.events.len() - 1 - index]
+        } else {
+            &self.events[index]
+        }
+    }
+
+    /// Whether the frame is displayed before the event.
+    fn frame_first(&self, frame: u64, event: u64) -> bool {
+        if self.descending {
+            frame > event
+        } else {
+            frame <= event
+        }
+    }
+
+    /// Number of frames among the first `diagonal` displayed rows.
+    fn frames_before(&self, diagonal: usize) -> usize {
+        let mut low = diagonal.saturating_sub(self.events.len());
+        let mut high = diagonal.min(self.rows.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.frame_first(self.frame_ticks(mid), self.event_ticks(diagonal - mid - 1)) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    /// Index in the merged list of the frame row `frame` (an index into the
+    /// frame rows). `frame` must be below the number of frame rows.
+    pub(crate) fn position_of_frame(&self, frame: usize) -> usize {
+        let mut low = frame;
+        let mut high = frame + self.events.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.frames_before(mid + 1) > frame {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    }
+
+    /// The displayed rows of `range` (clamped to the list), without
+    /// allocating.
+    pub(crate) fn window(&self, range: Range<usize>) -> Window<'_, 'a, 's> {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        let frames = self.frames_before(start);
+        Window {
+            merged: self,
+            frame: frames,
+            event: start - frames,
+            remaining: end - start,
+        }
+    }
+}
+
+impl Window<'_, '_, '_> {
+    /// Number of frame rows consumed so far in the whole list, so the frame
+    /// item just returned by `next` has index `frame_position() - 1`.
+    pub(crate) fn frame_position(&self) -> usize {
+        self.frame
+    }
+}
+
+/// Iterator over a window of a [`Merged`] list.
+pub(crate) struct Window<'m, 'a, 's> {
+    merged: &'m Merged<'a, 's>,
+    frame: usize,
+    event: usize,
+    remaining: usize,
+}
+
+impl<'m, 'a, 's> Iterator for Window<'m, 'a, 's> {
+    type Item = Item<'a, 's>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let merged = self.merged;
+        let take_frame = self.frame < merged.rows.len()
+            && (self.event >= merged.events.len()
+                || merged.frame_first(
+                    merged.frame_ticks(self.frame),
+                    merged.event_ticks(self.event),
+                ));
+        if take_frame {
+            self.frame += 1;
+            Some(Item::Frame(&merged.rows[self.frame - 1]))
+        } else {
+            self.event += 1;
+            Some(Item::Bus(merged.event(self.event - 1)))
+        }
+    }
+}
+
+/// Toolbar control: the per-view show/hide toggle and the loss counter.
+pub(crate) fn toolbar(
+    ui: &mut egui::Ui,
+    view: &mut BusEventView,
+    mode: TraceMode,
+    comparison: bool,
+    lost: u64,
+) {
+    let fixed = mode == TraceMode::Fixed;
+    let response = ui.add_enabled(
+        !fixed,
+        egui::Button::selectable(view.show && !fixed, "Bus events"),
+    );
+    let response = if fixed {
+        response.on_disabled_hover_text(
+            "Bus events (error frames, controller state changes) are only shown in \
+             Chronological mode: Fixed mode has one row per message.",
+        )
+    } else {
+        response.on_hover_text(
+            "Show CAN error frames and controller state changes as rows of the \
+             Chronological Trace. They are hidden while a filter is active or when the \
+             rows are sorted by a column other than Sequence or Time. Not recorded yet.",
+        )
+    };
+    if comparison {
+        response.clone().accessible_name("Comparison Bus events");
+    }
+    if response.clicked() {
+        view.show = !view.show;
+    }
+    if lost > 0 {
+        ui.label(
+            egui::RichText::new(format!("Bus events lost: {lost}"))
+                .color(ui.visuals().warn_fg_color),
+        )
+        .on_hover_text(
+            "Bus events dropped because a bounded queue or the per-session event ring was full \
+             (for example during an error storm). Frames are not affected.",
+        );
+    }
+}
+
+fn channel_text(event: &Observed<CanBusEvent>) -> String {
+    let channel = u64::from(event.channel.get()) + 1;
+    match event.direction {
+        EventDirection::Rx => format!("CAN {channel}"),
+        EventDirection::Tx => format!("CAN {channel} Tx"),
+    }
+}
+
+fn color(ui: &egui::Ui, event: &CanBusEvent) -> egui::Color32 {
+    match event {
+        event if event.is_error() => ui.visuals().error_fg_color,
+        CanBusEvent::StateChange {
+            state: CanBusState::ErrorActive,
+            ..
+        } => ui.visuals().text_color(),
+        _ => ui.visuals().warn_fg_color,
+    }
+}
+
+/// Draws one bus-event row aligned with the visible columns; returns whether
+/// it was clicked. Rows are italic and coloured so they cannot be mistaken
+/// for frames; unrelated columns show a dash.
+pub(crate) fn draw_row(
+    ui: &mut egui::Ui,
+    event: &Observed<CanBusEvent>,
+    columns: &[(Column, &str, f32)],
+    selected: bool,
+    view: &ViewContext<'_>,
+) -> bool {
+    let tint = color(ui, &event.value);
+    let text = |value: String| egui::RichText::new(value).italics().color(tint);
+    let description = event.value.describe();
+    let mut clicked = false;
+    let mut described = false;
+    for &(column, _, width) in columns {
+        let response = match column {
+            Column::Sequence => ui.add_sized(
+                [width, 25.0],
+                egui::Button::selectable(selected, text("Bus".into())),
+            ),
+            Column::Time => ui.add_sized(
+                [width, 25.0],
+                egui::Label::new(
+                    text(match view.time_mode {
+                        // Delta is defined between frame rows only.
+                        TimeMode::Delta => "—".to_owned(),
+                        _ => view.time_cell(&event.timestamp),
+                    })
+                    .monospace(),
+                )
+                .sense(egui::Sense::CLICK),
+            ),
+            Column::Channel => ui.add_sized(
+                [width, 25.0],
+                egui::Label::new(text(channel_text(event))).sense(egui::Sense::CLICK),
+            ),
+            Column::Dir => ui.add_sized(
+                [width, 25.0],
+                egui::Label::new(text(direction_name(event.direction).to_owned()))
+                    .sense(egui::Sense::CLICK),
+            ),
+            Column::Data => {
+                described = true;
+                ui.add_sized(
+                    [width, 25.0],
+                    egui::Label::new(text(description.clone())).sense(egui::Sense::CLICK),
+                )
+            }
+            _ => ui.add_sized(
+                [width, 25.0],
+                egui::Label::new(text("—".into())).sense(egui::Sense::CLICK),
+            ),
+        };
+        clicked |= response.clicked();
+    }
+    if !described {
+        // The Data column is hidden: keep the description visible.
+        clicked |= ui
+            .add(egui::Label::new(text(description)).sense(egui::Sense::CLICK))
+            .clicked();
+    }
+    clicked
+}
+
+/// Inspector content of a selected bus event. Returns whether the user asked
+/// to clear the selection.
+pub(crate) fn inspector(
+    ui: &mut egui::Ui,
+    event: &Observed<CanBusEvent>,
+    view: &ViewContext<'_>,
+) -> bool {
+    ui.heading(event.value.describe());
+    ui.label(format!("Bus event {}", event.id.sequence));
+    ui.label(time_provenance_lines(&event.timestamp, view).join("\n"));
+    ui.label(format!("{} · {:?}", channel_text(event), event.direction));
+    match event.value {
+        CanBusEvent::ErrorFrame { kind } => {
+            ui.label(format!("Error class: {}", kind.label()));
+            ui.label(match event.direction {
+                EventDirection::Tx => "Reported while this channel was transmitting.",
+                EventDirection::Rx => "Observed on the bus.",
+            });
+            ui.label(
+                "The adapter reports the class only; the frame content and bit position of an \
+                 error frame are not available.",
+            );
+        }
+        CanBusEvent::StateChange { state, tec, rec } => {
+            ui.label(format!("Controller state entered: {}", state.label()));
+            ui.label(format!("Transmit error counter (TEC): {tec}"));
+            ui.label(format!("Receive error counter (REC): {rec}"));
+        }
+    }
+    ui.label("Bus events are shown in this Trace only; they are not recorded yet.");
+    ui.button("Clear selection").clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace_projection::project_rows;
+    use canexus_core::{
+        can::{bus_event::CanErrorKind, CanFrame, CanFrameFlags, CanId},
+        event::{ChannelId, RawEventId},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+        SourceId,
+    };
+
+    fn stamp(ticks: u64) -> EventTimestamp {
+        EventTimestamp::new(
+            ticks,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Hardware,
+            TimestampQuality::Uncorrelated,
+        )
+    }
+
+    fn frame(ticks: u64, sequence: u64) -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            timestamp: stamp(ticks),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(0x100).unwrap(),
+                CanFrameFlags::CLASSIC,
+                0,
+                &[],
+            )
+            .unwrap(),
+        }
+    }
+
+    fn bus(ticks: u64, sequence: u64) -> Observed<CanBusEvent> {
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            timestamp: stamp(ticks),
+            direction: EventDirection::Rx,
+            value: CanBusEvent::ErrorFrame {
+                kind: CanErrorKind::Stuff,
+            },
+        }
+    }
+
+    #[test]
+    fn position_of_frame_inverts_the_merge() {
+        let frames: Vec<_> = [1, 3, 3, 8, 9]
+            .iter()
+            .zip(0..)
+            .map(|(&t, n)| frame(t, n))
+            .collect();
+        let events = [bus(2, 10), bus(3, 11), bus(10, 12)];
+        for descending in [false, true] {
+            let mut ordered: Vec<_> = frames.iter().collect();
+            if descending {
+                ordered.reverse();
+            }
+            let rows = project_rows(ordered, crate::trace_projection::TraceMode::Chronological);
+            let merged = Merged::new(&rows, &events, descending);
+            let mut seen = 0;
+            for index in 0..merged.len() {
+                if let Some(Item::Frame(row)) = merged.window(index..index + 1).next() {
+                    assert_eq!(merged.position_of_frame(seen), index);
+                    assert_eq!(row.first_sequence, rows[seen].first_sequence);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, rows.len());
+        }
+    }
+
+    /// Frames render as `F<ticks>`, events as `E<ticks>`.
+    fn render(merged: &Merged<'_, '_>, range: Range<usize>) -> Vec<String> {
+        merged
+            .window(range)
+            .map(|item| match item {
+                Item::Frame(row) => format!("F{}", row.event.timestamp.ticks),
+                Item::Bus(event) => format!("E{}", event.timestamp.ticks),
+            })
+            .collect()
+    }
+
+    fn fixture(
+        frames: &[u64],
+        events: &[u64],
+    ) -> (Vec<Observed<CanFrame>>, Vec<Observed<CanBusEvent>>) {
+        (
+            frames
+                .iter()
+                .enumerate()
+                .map(|(i, t)| frame(*t, i as u64))
+                .collect(),
+            events
+                .iter()
+                .enumerate()
+                .map(|(i, t)| bus(*t, i as u64))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn frame_position_gives_each_frame_item_its_row_index() {
+        let (frames, events) = fixture(&[10, 20, 40], &[5, 20, 50]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &events, false);
+        // Window starting mid-list: E20 F? ordering is E5 F10 F20 E20 F40 E50.
+        let mut window = merged.window(2..6);
+        let mut indices = Vec::new();
+        while let Some(item) = window.next() {
+            if let Item::Frame(row) = item {
+                let index = window.frame_position() - 1;
+                assert_eq!(rows[index].event.id, row.event.id);
+                indices.push(index);
+            }
+        }
+        assert_eq!(indices, [1, 2]);
+    }
+
+    #[test]
+    fn merges_by_timestamp_with_ties_frame_first() {
+        let (frames, events) = fixture(&[10, 20, 20, 40], &[5, 20, 20, 50]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &events, false);
+        assert_eq!(merged.len(), 8);
+        assert_eq!(
+            render(&merged, 0..8),
+            ["E5", "F10", "F20", "F20", "E20", "E20", "F40", "E50"]
+        );
+    }
+
+    #[test]
+    fn every_window_equals_the_slice_of_the_full_merge() {
+        let (frames, events) = fixture(&[1, 3, 3, 3, 9, 12, 12, 30], &[0, 3, 3, 12, 12, 12, 40]);
+        for descending in [false, true] {
+            let mut sorted_frames: Vec<_> = frames.clone();
+            if descending {
+                sorted_frames.reverse();
+            }
+            let rows = project_rows(sorted_frames.iter(), TraceMode::Chronological);
+            let merged = Merged::new(&rows, &events, descending);
+            let all = render(&merged, 0..merged.len());
+            assert_eq!(all.len(), 15);
+            for start in 0..=15 {
+                for end in start..=18 {
+                    let expected: Vec<_> = all[start.min(15)..end.min(15)].to_vec();
+                    assert_eq!(
+                        render(&merged, start..end),
+                        expected,
+                        "window {start}..{end} descending={descending}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn descending_is_the_exact_reverse_of_ascending_including_ties() {
+        let (frames, events) = fixture(&[10, 20, 20, 40], &[5, 20, 50]);
+        let ascending_rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let ascending = Merged::new(&ascending_rows, &events, false);
+        let mut expected = render(&ascending, 0..ascending.len());
+        expected.reverse();
+        let reversed: Vec<_> = frames.iter().rev().copied().collect();
+        let rows = project_rows(reversed.iter(), TraceMode::Chronological);
+        let descending = Merged::new(&rows, &events, true);
+        assert_eq!(render(&descending, 0..descending.len()), expected);
+    }
+
+    #[test]
+    fn empty_frame_window_shows_only_events_and_empty_events_show_only_frames() {
+        let (frames, events) = fixture(&[], &[7, 9]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &events, false);
+        assert_eq!(render(&merged, 0..10), ["E7", "E9"]);
+        assert_eq!(render(&merged, 1..2), ["E9"]);
+        let (frames, none) = fixture(&[1, 2], &[]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &none, false);
+        assert_eq!(render(&merged, 0..5), ["F1", "F2"]);
+        let (nothing, no_events) = fixture(&[], &[]);
+        let rows = project_rows(nothing.iter(), TraceMode::Chronological);
+        let merged = Merged::new(&rows, &no_events, false);
+        assert!(merged.is_empty());
+        assert!(render(&merged, 0..4).is_empty());
+    }
+
+    #[test]
+    fn toggle_hides_events_and_other_views_are_unaffected() {
+        let mut view = BusEventView::default();
+        let controls = ModeControls::default();
+        assert!(view.merges(TraceMode::Chronological, &controls));
+        view.show = false;
+        assert!(!view.merges(TraceMode::Chronological, &controls));
+        // An independent view keeps its own state.
+        let other = BusEventView::default();
+        assert!(other.merges(TraceMode::Chronological, &controls));
+        // Fixed mode never merges, even when shown.
+        assert!(!other.merges(TraceMode::Fixed, &controls));
+        // Hidden: the merge input is empty, so the rows are exactly the frames.
+        let (frames, events) = fixture(&[1, 2], &[1]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let shown = Merged::new(&rows, &events, false);
+        let hidden = Merged::new(&rows, &[], false);
+        assert_eq!((shown.len(), hidden.len()), (3, 2));
+    }
+
+    #[test]
+    fn events_are_hidden_when_sorting_by_other_columns_or_filtering() {
+        let view = BusEventView::default();
+        let mut controls = ModeControls::default();
+        assert!(view.merges(TraceMode::Chronological, &controls));
+        controls.sort = Column::Time;
+        assert!(view.merges(TraceMode::Chronological, &controls));
+        controls.sort = Column::Id;
+        assert!(!view.merges(TraceMode::Chronological, &controls));
+        controls.sort = Column::Sequence;
+        controls.id = "123".into();
+        assert!(!view.merges(TraceMode::Chronological, &controls));
+    }
+
+    fn snapshot_with(
+        frames: &[Observed<CanFrame>],
+        events: &[Observed<CanBusEvent>],
+        oldest: u64,
+        newest: u64,
+    ) -> Snapshot {
+        Snapshot {
+            rows: frames.to_vec().into(),
+            oldest: Some(oldest),
+            newest: Some(newest),
+            bus_events: canexus_core::can::bus_event::BusEventSet {
+                events: events.to_vec().into(),
+                dropped: 0,
+            },
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn the_window_follows_the_frame_page_bounds() {
+        let (frames, events) = fixture(&[10, 20, 30, 40], &[1, 15, 25, 35, 99]);
+        // The page covers sequences 1..=2 of 0..=3: only events inside its span.
+        let inner = snapshot_with(&frames[1..3], &events, 0, 3);
+        let ticks: Vec<_> = window(&inner).iter().map(|e| e.timestamp.ticks).collect();
+        assert_eq!(ticks, [25]);
+        // A page reaching both ends shows everything, including events before
+        // the first and after the last frame.
+        let all = snapshot_with(&frames, &events, 0, 3);
+        assert_eq!(window(&all).len(), 5);
+        // No frames at all: every event is shown.
+        let none = snapshot_with(&[], &events, 0, 0);
+        assert_eq!(window(&none).len(), 5);
+    }
+
+    #[test]
+    fn non_monotonic_or_mixed_domain_pages_are_not_merged() {
+        let (frames, events) = fixture(&[10, 20, 30], &[15]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        assert!(mergeable(&rows, &events, false));
+        assert!(!mergeable(&rows, &events, true));
+        // A discontinuous tick step.
+        let (jumpy, _) = fixture(&[10, 500, 20], &[]);
+        let rows = project_rows(jumpy.iter(), TraceMode::Chronological);
+        assert!(!mergeable(&rows, &events, false));
+        // An event from another clock domain.
+        let (frames, mut other) = fixture(&[10, 20], &[15]);
+        other[0].timestamp.domain = ClockDomainId::new(2);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        assert!(!mergeable(&rows, &other, false));
+        // No rows: nothing to disagree about.
+        assert!(mergeable(&[], &events, false));
+    }
+
+    #[test]
+    fn a_loading_or_failed_page_with_retained_frames_shows_no_bus_rows() {
+        let (_, events) = fixture(&[], &[5, 6]);
+        let mut snapshot = snapshot_with(&[], &events, 0, 0);
+        assert_eq!(window(&snapshot).len(), 2);
+        snapshot.retained = 100;
+        assert!(window(&snapshot).is_empty());
+    }
+}

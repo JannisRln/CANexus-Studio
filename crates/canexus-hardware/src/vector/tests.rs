@@ -1073,3 +1073,255 @@ fn dll_location_prefers_the_explicit_override() {
     unsafe { std::env::remove_var(VECTOR_DLL_ENV) };
     let _ = std::fs::remove_file(file);
 }
+
+// ---- typed bus events ------------------------------------------------------
+
+use canexus_core::can::bus_event::{CanBusEvent, CanBusState, CanErrorKind};
+
+fn v4_error(tag: u16, code: u8, ts: u64) -> XLcanRxEvent {
+    let mut event = XLcanRxEvent::zeroed();
+    event.tag = tag;
+    event.timeStampSync = ts;
+    // SAFETY: writing the error member of an all-integer union.
+    event.tagData.canError.errorCode = code;
+    event
+}
+
+fn v4_chip(bus: u8, tec: u8, rec: u8, ts: u64) -> XLcanRxEvent {
+    let mut event = v4_chip_state(bus);
+    event.timeStampSync = ts;
+    // SAFETY: writing the chip-state member of an all-integer union.
+    event.tagData.canChipState.txErrorCounter = tec;
+    event.tagData.canChipState.rxErrorCounter = rec;
+    event
+}
+
+/// Polls once expecting a bus-status report and returns its typed event.
+fn bus_event(channel: &mut Channel) -> Option<canexus_core::event::Observed<CanBusEvent>> {
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    channel.take_bus_event()
+}
+
+#[test]
+fn v4_error_frames_carry_code_channel_direction_and_hardware_time() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_fd(), OpenMode::ListenOnly).unwrap();
+    {
+        let mut state = fake();
+        state
+            .rx_v4
+            .push_back(v4_error(XL_CAN_EV_TAG_RX_ERROR, 3, 1_000));
+        state
+            .rx_v4
+            .push_back(v4_error(XL_CAN_EV_TAG_TX_ERROR, 6, 2_000));
+        state
+            .rx_v4
+            .push_back(v4_error(XL_CAN_EV_TAG_RX_ERROR, 77, 3_000));
+        // Error flag on a received message: no class available.
+        state.rx_v4.push_back(v4_msg(
+            XL_CAN_EV_TAG_RX_OK,
+            1,
+            XL_CAN_RXMSG_FLAG_EF,
+            0,
+            &[],
+            4_000,
+        ));
+    }
+    let first = bus_event(&mut channel).unwrap();
+    assert_eq!(
+        first.value,
+        CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Stuff
+        }
+    );
+    assert_eq!(first.timestamp.ticks, 1_000);
+    assert_eq!(first.timestamp.elapsed_ns(), Some(1_000));
+    assert_eq!(first.channel, ChannelId::new(1));
+    assert_eq!(first.direction, EventDirection::Rx);
+    assert_eq!(first.id.sequence, 0);
+    let second = bus_event(&mut channel).unwrap();
+    assert_eq!(
+        second.value,
+        CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Ack
+        }
+    );
+    assert_eq!(second.direction, EventDirection::Tx);
+    assert_eq!(second.id.sequence, 1);
+    assert_eq!(
+        bus_event(&mut channel).unwrap().value,
+        CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Unknown(77)
+        }
+    );
+    let flagged = bus_event(&mut channel).unwrap();
+    assert_eq!(
+        flagged.value,
+        CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Unspecified
+        }
+    );
+    assert_eq!(flagged.timestamp.ticks, 4_000);
+    // Counters are unchanged by event extraction.
+    assert_eq!(channel.bus_health().error_frames, 4);
+    // Nothing is pending after the event was taken.
+    assert!(channel.take_bus_event().is_none());
+}
+
+#[test]
+fn v3_error_frame_flag_is_an_unspecified_error_event() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_classic(), OpenMode::ListenOnly).unwrap();
+    fake()
+        .rx_v3
+        .push_back(v3_msg(0, XL_CAN_MSG_FLAG_ERROR_FRAME, 0, &[], 55));
+    let event = bus_event(&mut channel).unwrap();
+    assert_eq!(
+        event.value,
+        CanBusEvent::ErrorFrame {
+            kind: CanErrorKind::Unspecified
+        }
+    );
+    assert_eq!(event.timestamp.ticks, 55);
+}
+
+#[test]
+fn state_transitions_are_reported_in_order_with_counters_and_stay_silent_when_repeated() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_fd(), OpenMode::ListenOnly).unwrap();
+    {
+        let mut state = fake();
+        // Baseline: the first normal report is not a transition.
+        state.rx_v4.push_back(v4_chip(8, 0, 0, 10));
+        state.rx_v4.push_back(v4_chip(4, 100, 5, 20));
+        // Periodic reply repeating the state with moved counters: silent.
+        state.rx_v4.push_back(v4_chip(4, 110, 5, 25));
+        state.rx_v4.push_back(v4_chip(2, 128, 5, 30));
+        state.rx_v4.push_back(v4_chip(1, 255, 5, 40));
+        // Unrecognised bits never claim a state.
+        state.rx_v4.push_back(v4_chip(0x10, 0, 0, 45));
+        state.rx_v4.push_back(v4_chip(8, 0, 0, 50));
+    }
+    assert!(bus_event(&mut channel).is_none());
+    let seen: Vec<_> = (0..6)
+        .map(|_| bus_event(&mut channel).map(|e| (e.timestamp.ticks, e.value)))
+        .collect();
+    let change = |state, tec, rec| CanBusEvent::StateChange { state, tec, rec };
+    assert_eq!(
+        seen,
+        [
+            Some((20, change(CanBusState::ErrorWarning, 100, 5))),
+            None,
+            Some((30, change(CanBusState::ErrorPassive, 128, 5))),
+            Some((40, change(CanBusState::BusOff, 255, 5))),
+            None,
+            Some((50, change(CanBusState::ErrorActive, 0, 0))),
+        ]
+    );
+}
+
+#[test]
+fn a_channel_that_starts_in_passive_reports_it_as_the_first_event() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_classic(), OpenMode::ListenOnly).unwrap();
+    fake().rx_v3.push_back(v3_chip(2, 130, 0, 7));
+    let event = bus_event(&mut channel).unwrap();
+    assert_eq!(
+        event.value,
+        CanBusEvent::StateChange {
+            state: CanBusState::ErrorPassive,
+            tec: 130,
+            rec: 0
+        }
+    );
+}
+
+#[test]
+fn bus_events_do_not_disturb_health_frames_or_bus_off_transmit_blocking() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_classic(), OpenMode::Transmit).unwrap();
+    channel.arm_tx().unwrap();
+    {
+        let mut state = fake();
+        state.rx_v3.push_back(v3_chip(1, 255, 0, 5));
+        state.rx_v3.push_back(v3_msg(0x10, 0, 1, &[1], 6));
+    }
+    // The event is not consumed by the health path: health already counts it.
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(1))));
+    assert_eq!(channel.bus_health().state, BusState::BusOff);
+    assert!(channel.take_bus_event().is_some());
+    let sample = frame(CanId::standard(1).unwrap(), classic(), 0, &[]);
+    assert!(matches!(
+        channel.transmit(&sample),
+        Err(Error::Driver(status::BUS_OFF))
+    ));
+    // A data frame after the event is a normal frame, with no stale event.
+    let received = next_frame(&mut channel);
+    assert_eq!(received.value.data(), &[1]);
+    assert!(channel.take_bus_event().is_none());
+}
+
+#[test]
+fn worker_hands_events_over_in_order_and_counts_what_the_bounded_queue_drops() {
+    use std::time::Duration;
+
+    use canexus_core::{
+        ingest::{BatchBudget, BoundedIngest, IngestConfig},
+        session::{CaptureSession, FlushClock, SessionConfig},
+    };
+
+    use crate::worker::{CaptureWorker, WorkerConfig, BUS_EVENT_CAPACITY};
+
+    let (_guard, adapter) = setup();
+    let device = device(&adapter);
+    let total = BUS_EVENT_CAPACITY + 40;
+    {
+        let mut state = fake();
+        for index in 0..total {
+            state
+                .rx_v4
+                .push_back(v4_error(XL_CAN_EV_TAG_RX_ERROR, 3, index as u64 + 1));
+        }
+    }
+    let source = SourceId::new(9);
+    let config = SessionConfig {
+        ingest: IngestConfig::new(1, 4, 1).unwrap(),
+        flush_after: Duration::from_millis(10),
+        stop_grace: Duration::ZERO,
+        clock: FlushClock::Manual,
+    };
+    let budget =
+        BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap() * 4);
+    let session = CaptureSession::start(config, budget, &[source]).unwrap();
+    let mut worker = CaptureWorker::start(
+        adapter,
+        WorkerConfig {
+            device,
+            timing: timing_fd(),
+            mode: OpenMode::ListenOnly,
+            source,
+            channel: ChannelId::new(3),
+            domain: ClockDomainId::new(1),
+        },
+        session.input(),
+    )
+    .unwrap();
+    // Nobody drains while the worker consumes the scripted queue, so it
+    // overflows the hand-off queue deterministically.
+    let began = std::time::Instant::now();
+    while !fake().rx_v4.is_empty() && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut ticks = Vec::new();
+    worker.drain_bus_events(usize::MAX, |event| {
+        assert_eq!(event.channel, ChannelId::new(3));
+        ticks.push(event.timestamp.ticks);
+    });
+    assert_eq!(ticks.len(), BUS_EVENT_CAPACITY);
+    assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(worker.bus_events_dropped(), 40);
+    assert_eq!(worker.health().bus.error_frames, total as u64);
+    worker.stop().unwrap();
+    session.stop();
+}

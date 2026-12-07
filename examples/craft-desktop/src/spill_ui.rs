@@ -130,6 +130,16 @@ impl SpillSettings {
 /// Longest ancestor chain searched for a project file.
 const MAX_ANCESTORS: usize = 64;
 
+/// The nearest ancestor (or `directory` itself) holding a `canexus.toml`,
+/// searching at most [`MAX_ANCESTORS`] levels. Touches the file system; call
+/// off the UI thread. Shared with the Trace export destination check.
+pub(crate) fn enclosing_project(directory: &Path) -> Option<&Path> {
+    directory
+        .ancestors()
+        .take(MAX_ANCESTORS)
+        .find(|ancestor| ancestor.join(PROJECT_FILE).exists())
+}
+
 /// File-system checks of a cache directory; call off the UI thread.
 ///
 /// Refuses a file, a directory that is or lies inside an ECU project (a
@@ -142,13 +152,11 @@ pub(crate) fn check_directory(
     if directory.is_file() {
         return Err("Disk history directory is a file".into());
     }
-    for ancestor in directory.ancestors().take(MAX_ANCESTORS) {
-        if ancestor.join(PROJECT_FILE).exists() {
-            return Err(format!(
-                "Disk history directory is inside an ECU project ({PROJECT_FILE} in {}); choose another location",
-                ancestor.display()
-            ));
-        }
+    if let Some(ancestor) = enclosing_project(directory) {
+        return Err(format!(
+            "Disk history directory is inside an ECU project ({PROJECT_FILE} in {}); choose another location",
+            ancestor.display()
+        ));
     }
     if let Some(base) = recording_base.filter(|base| base.is_absolute()) {
         let (cache, base) = (
