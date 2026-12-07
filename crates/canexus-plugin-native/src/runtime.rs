@@ -43,7 +43,10 @@ fn native_fault(error: Error) -> Fault {
 pub type SharedTrust = Arc<RwLock<Store>>;
 
 fn snapshot(trust: &SharedTrust) -> Result<Store, Fault> {
-    trust.read().map(|store| store.clone()).map_err(|_| FAULT_TRUST)
+    trust
+        .read()
+        .map(|store| store.clone())
+        .map_err(|_| FAULT_TRUST)
 }
 
 /// Prepared metadata borrows the actual verified package, not leaked static
@@ -107,7 +110,9 @@ impl<'image> Definition<'image> {
         host.register(self.manifest(), move || {
             // SAFETY: registration required the owner to uphold the native
             // trust and staging contract for every factory execution.
-            unsafe { NativeRuntime::start(Arc::clone(&image), Arc::clone(&trust), staging_root.clone()) }
+            unsafe {
+                NativeRuntime::start(Arc::clone(&image), Arc::clone(&trust), staging_root.clone())
+            }
         })
     }
 }
@@ -196,9 +201,9 @@ impl NativeRuntime {
     }
 
     fn join(&mut self) -> Result<(), Fault> {
-        self.worker.take().map_or(Ok(()), |worker| {
-            worker.join().map_err(|_| FAULT_WORKER)
-        })
+        self.worker
+            .take()
+            .map_or(Ok(()), |worker| worker.join().map_err(|_| FAULT_WORKER))
     }
 
     fn stop(&mut self) -> Result<(), Fault> {
@@ -206,7 +211,10 @@ impl NativeRuntime {
             if sender.send(Request::Close).is_err() {
                 Err(FAULT_WORKER)
             } else {
-                self.responses.recv().map_err(|_| FAULT_WORKER).and_then(|result| result.map(|_| ()))
+                self.responses
+                    .recv()
+                    .map_err(|_| FAULT_WORKER)
+                    .and_then(|result| result.map(|_| ()))
             }
         } else {
             Ok(())
@@ -226,7 +234,10 @@ impl Runtime for NativeRuntime {
         reply: &mut [u8],
         _context: &mut Context<'_>,
     ) -> Result<usize, Fault> {
-        if action.len() > 128 || request.len() > MAX_PAYLOAD_BYTES || reply.len() > MAX_PAYLOAD_BYTES {
+        if action.len() > 128
+            || request.len() > MAX_PAYLOAD_BYTES
+            || reply.len() > MAX_PAYLOAD_BYTES
+        {
             return Err(FAULT_BOUNDS);
         }
         self.requests
@@ -280,19 +291,24 @@ unsafe fn run_worker(
         }
     };
     drop(image);
-    let mut instance = match snapshot(&trust).and_then(|store| module.open(&store).map_err(native_fault)) {
-        Ok(instance) => instance,
-        Err(fault) => {
-            let _ = responses.send(Err(fault));
-            return;
-        }
-    };
+    let mut instance =
+        match snapshot(&trust).and_then(|store| module.open(&store).map_err(native_fault)) {
+            Ok(instance) => instance,
+            Err(fault) => {
+                let _ = responses.send(Err(fault));
+                return;
+            }
+        };
     if responses.send(Ok(Vec::new())).is_err() {
         return;
     }
     while let Ok(request) = requests.recv() {
         match request {
-            Request::Invoke { action, bytes, capacity } => {
+            Request::Invoke {
+                action,
+                bytes,
+                capacity,
+            } => {
                 let result = snapshot(&trust).and_then(|store| {
                     let mut reply = vec![0; capacity];
                     let written = instance

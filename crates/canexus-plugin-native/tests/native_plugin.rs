@@ -246,7 +246,10 @@ fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
         SourceId,
     };
     use canexus_plugin_native::runtime::{Definition, FAULT_UNAPPROVED};
-    use std::{sync::{Arc, RwLock}, time::Duration};
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
     let fixture = Fixture::new();
     let root = fixture.dir("host-stage");
@@ -268,7 +271,10 @@ fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
     let mut host = Host::new(project, Limits::default()).unwrap();
     // SAFETY: independently compiled trusted fixture, owner-controlled root.
     unsafe { definition.register(&mut host, Arc::clone(&trust), root.clone()) }.unwrap();
-    assert_eq!(host.discover().collect::<Vec<_>>(), [(definition.manifest(), false)]);
+    assert_eq!(
+        host.discover().collect::<Vec<_>>(),
+        [(definition.manifest(), false)]
+    );
     let lifetime = Duration::from_secs(60);
     assert_eq!(
         host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime),
@@ -276,12 +282,17 @@ fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     host.set_enabled(definition.manifest().id, true).unwrap();
-    let first = host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime).unwrap();
-    let second = host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime).unwrap();
+    let first = host
+        .open(&mut service, requirement(), CONTRACT_VERSION, lifetime)
+        .unwrap();
+    let second = host
+        .open(&mut service, requirement(), CONTRACT_VERSION, lifetime)
+        .unwrap();
     let binding = |handle| {
-        host.commands(&service).into_iter().find(|binding| {
-            binding.instance == handle && binding.action.id == "count"
-        }).unwrap()
+        host.commands(&service)
+            .into_iter()
+            .find(|binding| binding.instance == handle && binding.action.id == "count")
+            .unwrap()
     };
     let a = binding(first);
     let b = binding(second);
@@ -307,10 +318,18 @@ fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
     service.close_project(project);
     assert!(matches!(
         host.invoke_command(&mut service, a, &[], &mut reply),
-        Err(plugin_host::Error::Service(ErrorKind::UnknownClient | ErrorKind::StaleHandle))
+        Err(plugin_host::Error::Service(
+            ErrorKind::UnknownClient | ErrorKind::StaleHandle
+        ))
     ));
     assert!(host.commands(&service).is_empty());
-    assert_eq!(host.close_all(&mut service), ShutdownReport { closed: 2, failed: 0 });
+    assert_eq!(
+        host.close_all(&mut service),
+        ShutdownReport {
+            closed: 2,
+            failed: 0
+        }
+    );
     assert_eq!(
         host.invoke_command(&mut service, a, &[], &mut reply),
         Err(plugin_host::Error::StaleHandle)

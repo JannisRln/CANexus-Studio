@@ -355,11 +355,7 @@ impl<'project> Host<'project> {
 
     /// Register an initially disabled factory. Metadata, the closure and the
     /// returned runtime may borrow immutable resources for the project lifetime.
-    pub fn register<R, F>(
-        &mut self,
-        manifest: Manifest<'project>,
-        factory: F,
-    ) -> Result<(), Error>
+    pub fn register<R, F>(&mut self, manifest: Manifest<'project>, factory: F) -> Result<(), Error>
     where
         R: Runtime + 'project,
         F: Fn() -> Result<R, Fault> + Send + 'project,
@@ -387,7 +383,9 @@ impl<'project> Host<'project> {
     }
 
     /// Includes disabled plugins so a project loader can show diagnostics.
-    pub fn discover(&self) -> impl Iterator<Item = (Manifest<'project>, bool)> + '_ + use<'_, 'project> {
+    pub fn discover(
+        &self,
+    ) -> impl Iterator<Item = (Manifest<'project>, bool)> + '_ + use<'_, 'project> {
         self.plugins
             .values()
             .map(|entry| (entry.manifest, entry.enabled))
