@@ -672,6 +672,120 @@ mod tests {
     }
 
     #[test]
+    fn resource_scan_detects_changes_without_implicitly_reloading_dbcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "{}elf = [\"firmware.elf\"]\n",
+            toml("ecu", &["network.dbc"])
+        );
+        let file = write_project(dir.path(), &config, &["network.dbc"]);
+        fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        assert!(ui.changes.is_empty());
+        assert_eq!(signals.project_dbc_count(), 1);
+        let original_id = signals.dbc_library().slots()[0].entry.id;
+
+        // A length change avoids relying on timestamp granularity.
+        fs::write(dir.path().join("network.dbc"), format!("{DEMO_DBC}\n")).unwrap();
+        fs::remove_file(dir.path().join("firmware.elf")).unwrap();
+        let now = Instant::now();
+        ui.next_scan = now;
+        ui.poll_resource_scan(now);
+        assert!(ui.scan_job.is_some());
+        let deadline = now + Duration::from_secs(10);
+        while ui.scan_job.is_some() {
+            assert!(ui.poll().is_none(), "scan must not reimport resources");
+            assert!(Instant::now() < deadline, "resource scan timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.changes.len(), 2);
+        assert_eq!(
+            ui.changes[&(ResourceKind::Elf, 0)].current.status(),
+            ResourceStatus::Missing
+        );
+        assert_eq!(signals.dbc_library().slots()[0].entry.id, original_id);
+        assert_eq!(signals.project_dbc_count(), 1);
+
+        // A reload refers to the current project even if the input field
+        // was edited; new resources become the baseline.
+        ui.path_text = "not-the-open-project.toml".into();
+        ui.request_reload();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() || signals.is_loading() {
+            if let Some(dbcs) = ui.poll() {
+                signals.apply_project_dbcs(dbcs);
+            }
+            signals.poll();
+            assert!(Instant::now() < deadline, "reload timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.changes.is_empty());
+        assert_eq!(ui.open_project().unwrap().definition.name, "ecu");
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_ne!(signals.dbc_library().slots()[0].entry.id, original_id);
+        assert!(ui
+            .open_project()
+            .unwrap()
+            .resources
+            .iter()
+            .any(|r| r.kind == ResourceKind::Elf && r.status == ResourceStatus::Missing));
+    }
+
+    #[test]
+    fn scan_result_from_previous_project_is_discarded() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let fa = write_project(a.path(), &toml("a", &["a.dbc"]), &["a.dbc"]);
+        let fb = write_project(b.path(), &toml("b", &["b.dbc"]), &["b.dbc"]);
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &fa);
+        fs::remove_file(a.path().join("a.dbc")).unwrap();
+        let old_generation = ui.watch_generation;
+        let old_watch = Arc::clone(ui.watch.as_ref().unwrap());
+        open(&mut ui, &mut signals, &fb);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(old_watch.scan()).unwrap();
+        ui.scan_job = Some(ResourceScanJob {
+            generation: old_generation,
+            receiver,
+        });
+        ui.poll_resource_scan(Instant::now());
+        assert!(ui.changes.is_empty());
+        assert_eq!(ui.open_project().unwrap().definition.name, "b");
+        assert_eq!(signals.dbc_library().slots()[0].entry.label, "b.dbc");
+    }
+
+    #[test]
+    fn modified_dbc_between_discovery_and_import_is_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &toml("ecu", &["changed.dbc", "ok.dbc"]),
+            &["changed.dbc", "ok.dbc"],
+        );
+        let project = load(&file).unwrap();
+        let inputs = present_dbcs(&project);
+        fs::write(
+            dir.path().join("changed.dbc"),
+            format!("{DEMO_DBC}\n"),
+        )
+        .unwrap();
+        let mut signals = SignalWorkspace::new();
+        signals.apply_project_dbcs(inputs);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signals.is_loading() {
+            signals.poll();
+            assert!(Instant::now() < deadline, "import timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(signals.project_dbc_count(), 1);
+        assert_eq!(signals.dbc_library().slots()[0].entry.label, "ok.dbc");
+        assert_eq!(signals.project_notes().len(), 1);
+        assert!(signals.project_notes()[0].contains("changed since opening"));
+    }
+
+    #[test]
     fn stale_in_flight_project_job_is_discarded_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let file = write_project(dir.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
