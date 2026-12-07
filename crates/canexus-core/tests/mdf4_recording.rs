@@ -451,7 +451,15 @@ fn rolling_exact_size_keeps_reference_times_and_one_buffer() {
     for (index, expected) in observations().iter().enumerate() {
         let path = segment_path(&directory, index as u64 + 1);
         let size = fs::metadata(&path).unwrap().len();
-        assert_eq!(size, header + if expected.value.flags().remote { 19 } else { 86 });
+        assert_eq!(
+            size,
+            header
+                + if expected.value.flags().remote {
+                    19
+                } else {
+                    86
+                }
+        );
         assert!(size <= limit);
         bytes += size;
         let actual = read(&path);
@@ -532,7 +540,9 @@ fn rolling_failure_keeps_sealed_prefix_without_completion_marker() {
     );
     assert!(recorder.publish_completion().is_err());
     assert_eq!(read(&segment_path(&directory, 1)).len(), 1);
-    assert!(directory.join("segment-00000000000000000002.mf4.partial").exists());
+    assert!(directory
+        .join("segment-00000000000000000002.mf4.partial")
+        .exists());
     assert!(!directory.join("mdf4-recording.complete").exists());
     session.stop();
 }

@@ -208,8 +208,14 @@ impl RollingMdf4Recorder {
         let c = config.recording;
         let routes = prepare(&c)?;
         let header = Mdf4Writer::<File>::recording_header_bytes();
-        if config.rollover.max_bytes.is_some_and(|limit| limit <= header)
-            || config.rollover.max_duration.is_some_and(|limit| limit.is_zero())
+        if config
+            .rollover
+            .max_bytes
+            .is_some_and(|limit| limit <= header)
+            || config
+                .rollover
+                .max_duration
+                .is_some_and(|limit| limit.is_zero())
         {
             return Err(invalid_input("invalid MDF4 rollover limits"));
         }
