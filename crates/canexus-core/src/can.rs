@@ -3,6 +3,7 @@
 //! CAN-specific payloads are deliberately separate from the transport-neutral
 //! event envelope. A frame owns at most 64 bytes and never allocates.
 
+pub mod bus_event;
 pub mod isotp;
 
 /// Maximum identifier for an 11-bit CAN frame.
