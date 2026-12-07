@@ -932,8 +932,14 @@ impl TxEngine {
     fn stop_every_job(&mut self) {
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
+        let affected: Vec<RowId> = self
+            .job_rows
+            .iter()
+            .filter(|(job, _)| self.scheduler.has_job_work(**job))
+            .map(|(_, row)| *row)
+            .collect();
         self.scheduler.stop_all();
-        for row in self.running.keys().copied().collect::<Vec<_>>() {
+        for row in affected {
             self.status_mut(row).state = RowState::Stopped;
         }
         self.running.clear();
