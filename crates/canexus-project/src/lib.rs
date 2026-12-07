@@ -10,6 +10,7 @@
 mod channel_map;
 mod definition;
 mod diagnostic;
+mod elf_artifact;
 mod expression;
 mod input;
 mod parse;
@@ -32,6 +33,7 @@ pub use definition::{
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
+pub use elf_artifact::{ElfArtifact, ElfArtifactError, ElfRevisionMonitor, MAX_ELF_BYTES};
 pub use input::ProjectInput;
 pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
 pub use revision::{

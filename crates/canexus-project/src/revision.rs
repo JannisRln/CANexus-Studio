@@ -105,6 +105,13 @@ impl RevisionedInput {
         self.expected
     }
 
+    /// Checks the current path's metadata against the bound revision.
+    /// This performs filesystem I/O; run on a worker, not a capture thread.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.input.revision() == ResourceRevision::Present(self.expected)
+    }
+
     /// Opens the scoped file only if both path and handle match the revision.
     pub fn open(&self) -> io::Result<File> {
         let file = self.input.open()?;
