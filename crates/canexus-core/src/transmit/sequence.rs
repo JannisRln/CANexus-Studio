@@ -613,7 +613,7 @@ impl SequenceRunner {
     }
 
     /// Cancels immediately and idempotently. Jobs this sequence started that
-    /// are still active in the scheduler are stopped (REQ-TX-007/009).
+    /// still have active or unconfirmed work are withdrawn (REQ-TX-007/009).
     pub fn cancel(&mut self, now: Duration, scheduler: &mut TxScheduler) {
         if self.status.is_terminal() {
             return;
@@ -776,7 +776,7 @@ impl SequenceRunner {
             SequenceStep::Send { channel, frame } => {
                 match scheduler.start(TxJobSpec::OneShot { channel, frame }, auth, self.now) {
                     Ok(job) => {
-                        // Keep only jobs the scheduler still runs, bounding the list.
+                        // Keep active or unconfirmed jobs, bounding the list.
                         self.jobs.retain(|j| scheduler.has_job_work(*j));
                         self.jobs.push(job);
                         self.emit(SequenceEventKind::Sent { step, job });
