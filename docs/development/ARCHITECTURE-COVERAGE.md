@@ -101,3 +101,7 @@ Use the numerical profiles and evidence rules in the [analysis baseline](../requ
 | REQ-XCP-001/003/005 and REQ-XCP-ELF-006 | Transport-independent command boundary, no physical or DAQ implementation claim. #223 in progress. | CAN/FD and Ethernet transport lifecycle, independent DAQ configuration, synchronized measurements and hardware evidence. |
 
 Exact integration candidate passed all six pre-merge jobs; see [STATUS](STATUS.md#xcp-integration-checkpoint--2026-12-07) for current exact-main verification. Requirement statuses remain unchanged.
+
+## XCP CAN framing integration
+
+Partial REQ-XCP-001/004/008 and REQ-TX-007/008/017: [#223](https://github.com/JannisRln/CANexus-Studio/pull/223), `383261e`, exact CAN/FD routes, checked DLC and padding, typed CTO/DTO bounds and authorized central scheduler admission. Seven portable framing, routing, authorization and virtual ECU read/write tests. Exact-head and exact-main evidence in [STATUS](STATUS.md#xcp-can-framing-integration--2026-12-07). #225 remains in progress for owned lifecycle. Actual host/physical TX, Ethernet, DAQ, optional A2L and desktop acceptance remain open. No requirement status promotion.
