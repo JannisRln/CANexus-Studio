@@ -116,6 +116,7 @@ pub struct CanCalibration<'a> {
     timeouts: Timeouts,
     now: Duration,
     flight: Option<Flight>,
+    bound_context: Option<TxContext>,
     logical_endpoint: u64,
 }
 
@@ -143,6 +144,7 @@ impl<'a> CanCalibration<'a> {
             timeouts,
             now: Duration::ZERO,
             flight: None,
+            bound_context: None,
             logical_endpoint,
         })
     }
@@ -216,7 +218,7 @@ impl<'a> CanCalibration<'a> {
     ) -> Result<(), Error> {
         if !context.armed
             || context.endpoint != self.logical_endpoint
-            || self.flight.is_some_and(|flight| flight.context != context)
+            || self.bound_context.is_some_and(|bound| bound != context)
         {
             return self.fail(scheduler, Error::ContextChanged);
         }
@@ -234,11 +236,14 @@ impl<'a> CanCalibration<'a> {
         now: Duration,
     ) -> Result<JobId, Error> {
         self.tick(scheduler, now)?;
-        if self.flight.is_some() {
-            return Err(Error::Busy);
-        }
         if self.state() == State::RecoveryRequired {
             return Err(Error::RecoveryRequired);
+        }
+        if self.bound_context.is_some_and(|bound| bound != context) {
+            return self.fail(scheduler, Error::ContextChanged);
+        }
+        if self.flight.is_some() {
+            return Err(Error::Busy);
         }
         let deadline = now.checked_add(self.timeouts.queue).ok_or(Error::DeadlineOverflow)?;
         let command = match operation {
@@ -268,6 +273,7 @@ impl<'a> CanCalibration<'a> {
             Ok(job) => job,
             Err(error) => return self.fail(scheduler, Error::Scheduler(error)),
         };
+        self.bound_context = Some(context);
         self.flight = Some(Flight { job, frame, context, deadline, stage: Stage::Queued });
         Ok(job)
     }
