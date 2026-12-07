@@ -99,6 +99,7 @@ pub struct TxScheduler {
     next_request: u64,
     next_seq: u64,
     now: u64,
+    stop_generation: u64,
     disposed: bool,
 }
 
@@ -120,6 +121,7 @@ impl TxScheduler {
             next_request: 1,
             next_seq: 0,
             now: 0,
+            stop_generation: 0,
             disposed: false,
         })
     }
@@ -415,6 +417,19 @@ impl TxScheduler {
         self.stop_every(StopReason::StopAll)
     }
 
+    /// Changes on every central stop/dispose, even with no active jobs.
+    /// Protocol owners can detect cancellation after adapter confirmation.
+    #[must_use]
+    pub const fn stop_generation(&self) -> u64 {
+        self.stop_generation
+    }
+
+    /// Whether this scheduler permanently refuses new work.
+    #[must_use]
+    pub const fn is_disposed(&self) -> bool {
+        self.disposed
+    }
+
     /// Whether a job still has scheduled or unconfirmed work. A one-shot
     /// job can have completed scheduling while its adapter request is pending.
     #[must_use]
@@ -495,6 +510,11 @@ impl TxScheduler {
     }
 
     fn stop_every(&mut self, reason: StopReason) -> usize {
+        if let Some(next) = self.stop_generation.checked_add(1) {
+            self.stop_generation = next;
+        } else {
+            self.disposed = true;
+        }
         let ids: Vec<JobId> = self.jobs.keys().copied().collect();
         self.jobs.clear();
         for job in &ids {
