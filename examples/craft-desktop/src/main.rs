@@ -31,6 +31,7 @@ mod trace_bus_events;
 mod trace_controls;
 mod trace_format;
 mod trace_projection;
+mod trace_signals;
 mod trace_unseen;
 mod trigger_actions;
 mod trigger_host;
@@ -158,6 +159,8 @@ struct Trace {
     unseen_label: Option<String>,
     /// Reused by the Delta column so no map is allocated per frame.
     delta_scratch: std::cell::RefCell<trace_projection::DeltaScratch>,
+    /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
+    expansion: trace_signals::Expansion,
 }
 
 impl Default for Trace {
@@ -177,6 +180,7 @@ impl Default for Trace {
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
+            expansion: Default::default(),
         }
     }
 }
@@ -941,6 +945,16 @@ impl Panels<'_> {
                         );
                     }
                 });
+                // Below the width fields so it never moves them.
+                ui.horizontal_wrapped(|ui| {
+                    let mut expandable = trace.expansion.enabled;
+                    if ui
+                        .checkbox(&mut expandable, "Expandable signal rows")
+                        .changed()
+                    {
+                        trace.expansion.set_enabled(expandable);
+                    }
+                });
             }
         };
         // The Columns toggle lives on the paging row; only its body is drawn here.
@@ -950,6 +964,10 @@ impl Panels<'_> {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
+                if trace.expansion.enabled {
+                    // Aligns the headers with the disclosure cell of each row.
+                    ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
+                }
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -1121,19 +1139,46 @@ impl Panels<'_> {
             // Each mode keeps its own scroll state: a Fixed offset must never be
             // inherited by a following chronological view, where it would read as
             // a manual scroll away from the live end and pause Follow.
+            // Expanded frames add fixed-height child lines to the row total; the
+            // layout is empty (and free) while the option is off.
+            let expandable = trace.expansion.enabled;
+            let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
+            let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
-                scroll = scroll.vertical_scroll_offset(merged.len() as f32 * height);
+                scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
             }
-            let scroll_output = scroll.show_rows(ui, 25.0, merged.len(), |ui, visible| {
-                let mut window = merged.window(visible);
+            let scroll_output = scroll.show_rows(ui, 25.0, total_lines, |ui, visible| {
+                let lines = layout.visible_lines(merged.len(), visible);
+                let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
+                    return;
+                };
+                let line_item = |line: &trace_signals::Line| match *line {
+                    trace_signals::Line::Item(item)
+                    | trace_signals::Line::Child { item, .. } => item,
+                };
+                let first_item = line_item(first_line);
+                let mut item_index = first_item;
+                let mut window = merged.window(first_item..line_item(last_line) + 1);
                 while let Some(item) = window.next() {
+                    let this_item = item_index;
+                    item_index += 1;
                     // Index in `rows` of a frame item; its predecessor in
                     // display order is the previous displayed frame.
                     let frame_index = window.frame_position().wrapping_sub(1);
+                    if !lines.contains(&trace_signals::Line::Item(this_item)) {
+                        // Only child lines of this frame are on screen.
+                        if let trace_bus_events::Item::Frame(row) = item {
+                            let key = (row.event.id.source, row.first_sequence);
+                            if trace_signals::draw_children(ui, &lines, this_item, row.event, key, dbc, &mut trace.expansion) {
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        continue;
+                    }
                     let row = match item {
                         trace_bus_events::Item::Frame(row) => row,
                         trace_bus_events::Item::Bus(bus) => {
@@ -1147,6 +1192,12 @@ impl Panels<'_> {
                                 .scope_id(row_id)
                                 .layout(egui::Layout::left_to_right(egui::Align::Center));
                             ui.scope_builder(builder, |ui| {
+                                if expandable {
+                                    ui.allocate_space(egui::vec2(
+                                        trace_signals::DISCLOSURE_WIDTH,
+                                        trace_signals::LINE_HEIGHT,
+                                    ));
+                                }
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -1176,6 +1227,17 @@ impl Panels<'_> {
                                 row.id == event.id
                             }
                         });
+                        if expandable {
+                            let key = (event.id.source, row.first_sequence);
+                            let can_expand = view
+                                .message_name(event.channel, event.value.id())
+                                .is_some();
+                            let open = trace.expansion.is_expanded(&key);
+                            if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
+                                trace.expansion.toggle(key);
+                                ui.ctx().request_repaint();
+                            }
+                        }
                         for &(column, _, width) in &row_columns {
                             let cell = trace_cell(row, column, &view);
                             let text = egui::RichText::new(&cell);
@@ -1245,6 +1307,10 @@ impl Panels<'_> {
                             });
                         }
                     });
+                    let key = (event.id.source, row.first_sequence);
+                    if trace_signals::draw_children(ui, &lines, this_item, event, key, dbc, &mut trace.expansion) {
+                        ui.ctx().request_repaint();
+                    }
                 }
             });
             if left_vertical_end(
@@ -1548,6 +1614,7 @@ fn inspector(
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
+    trace_signals::inspector_section(ui, event, view.dbc);
     false
 }
 
@@ -2241,6 +2308,8 @@ impl App {
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
+        self.trace.expansion.clear();
+        self.comparison_trace.expansion.clear();
         self.trace.bus_events.selected = None;
         self.comparison_trace.bus_events.selected = None;
         self.trace.jump_to_live_pending = false;

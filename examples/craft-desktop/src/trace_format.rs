@@ -297,11 +297,8 @@ impl ViewContext<'_> {
 /// First enabled DBC in priority order whose scope covers `channel` and that
 /// defines `id`; the same rule the Signals catalog uses.
 pub(crate) fn dbc_message_name(slots: &[DbcSlot], channel: ChannelId, id: CanId) -> Option<&str> {
-    slots
-        .iter()
-        .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
-        .find_map(|slot| slot.entry.message(id))
-        .map(|message| message.message.name.as_str())
+    crate::trace_signals::find_message(slots, channel, id)
+        .map(|(_, message)| message.message.name.as_str())
 }
 
 /// Direction text of the Dir column.
