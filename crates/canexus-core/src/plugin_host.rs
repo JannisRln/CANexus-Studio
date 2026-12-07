@@ -4,12 +4,15 @@
 //! treat an in-process plugin as sandboxed. The typed data plane stays separate.
 
 use crate::app_service::{
-    AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
+    AppService, ClientHandle, Command, ErrorKind, Permission, ProjectHandle, Reply, Scope,
     SERVICE_VERSION,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +23,8 @@ pub const MAX_INSTANCES: usize = 128;
 pub const MAX_ACTIONS: usize = 64;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DIAGNOSTICS: usize = 256;
+/// Maximum service dispatch attempts within one plugin action.
+pub const MAX_SERVICE_CALLS_PER_ACTION: usize = 32;
 /// Maximum lifetime of an ephemeral application-service client.
 pub const MAX_CLIENT_LIFETIME: Duration = Duration::from_secs(3600);
 
@@ -133,6 +138,7 @@ pub enum Error {
     ReplyBufferTooSmall,
     InvalidReplyLength,
     UndeclaredCapability,
+    ServiceCallLimit,
     Service(ErrorKind),
     Plugin(Fault),
 }
@@ -143,12 +149,17 @@ pub struct Context<'a> {
     service: &'a mut AppService,
     client: ClientHandle,
     capabilities: Capabilities,
+    remaining_calls: usize,
 }
 
 impl Context<'_> {
     /// Dispatch through the existing application service. Capabilities are
     /// checked first; the service checks the exact live grant on every call.
     pub fn dispatch(&mut self, command: Command) -> Result<Reply, Error> {
+        if self.remaining_calls == 0 {
+            return Err(Error::ServiceCallLimit);
+        }
+        self.remaining_calls -= 1;
         match command {
             Command::Discover(_) | Command::ReadHealth(_) => {}
             _ => return Err(Error::UndeclaredCapability),
@@ -213,8 +224,7 @@ pub struct ShutdownReport {
     pub failed: usize,
 }
 
-type Factory<'project> =
-    dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
+type Factory<'project> = dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
 
 struct Registration<'project> {
     manifest: Manifest,
@@ -237,6 +247,8 @@ impl Registration<'_> {
 struct Instance<'project> {
     plugin_id: &'static str,
     client: ClientHandle,
+    // Drop the lease before dropping plugin state, even on implicit disposal.
+    _lease: Arc<()>,
     runtime: Box<dyn Runtime + 'project>,
     health: Health,
 }
@@ -244,9 +256,10 @@ struct Instance<'project> {
 /// Owner-local plugin runtime for one project instance.
 ///
 /// The owner must use the same AppService for every operation and call
-/// close_all before disposal. Dropping this value releases Rust state but
-/// cannot run service revocation; clients are then fenced by project close
-/// or expiry. Client identities are never exposed to plugin code.
+/// close_all before disposal to run shutdown callbacks and record disconnects.
+/// Implicit disposal drops each revocation lease, immediately fencing the
+/// client; the service purges dead entries on the next connection.
+/// Client identities and leases are never exposed to plugin code.
 /// No grant is persisted. Separate projects have separate catalogs and state.
 pub struct Host<'project> {
     project: ProjectHandle,
@@ -259,9 +272,7 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'.' | b'-' | b'_')
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
         })
 }
 
@@ -416,8 +427,8 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(manifest.id)
             .ok_or(Error::MissingPlugin)?;
-        let client = match service.connect(self.project, Origin::Plugin, expires_at) {
-            Ok(client) => client,
+        let (client, lease) = match service.connect_plugin(self.project, expires_at) {
+            Ok(binding) => binding,
             Err(error) => {
                 let error = Error::Service(error.kind());
                 entry.record(
@@ -450,6 +461,7 @@ impl<'project> Host<'project> {
             Instance {
                 plugin_id: manifest.id,
                 client,
+                _lease: lease,
                 runtime,
                 health: Health::default(),
             },
@@ -526,7 +538,8 @@ impl<'project> Host<'project> {
         );
         match result {
             Ok(_) => {
-                instance.health.successful_calls = instance.health.successful_calls.saturating_add(1);
+                instance.health.successful_calls =
+                    instance.health.successful_calls.saturating_add(1);
             }
             Err(error) => {
                 instance.health.failed_calls = instance.health.failed_calls.saturating_add(1);
@@ -625,8 +638,11 @@ fn invoke(
         service,
         client: instance.client,
         capabilities: manifest.capabilities,
+        remaining_calls: MAX_SERVICE_CALLS_PER_ACTION,
     };
-    let result = instance.runtime.invoke(action, request, reply, &mut context);
+    let result = instance
+        .runtime
+        .invoke(action, request, reply, &mut context);
     match result {
         Ok(len) if len <= reply.len() => Ok(len),
         Ok(_) => {

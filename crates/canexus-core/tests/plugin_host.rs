@@ -9,6 +9,7 @@ use canexus_core::{
     plugin_host::{
         Action, Capabilities, Context, Error, Event, Fault, Host, Kind, Limits, Manifest,
         Requirement, Runtime, ShutdownReport, CONTRACT_VERSION, MAX_PAYLOAD_BYTES,
+        MAX_SERVICE_CALLS_PER_ACTION,
     },
     session::{
         provider::{CaptureProviders, ProviderId},
@@ -151,7 +152,10 @@ fn discovery_and_project_requirements_do_not_execute_factories() {
         Err(Error::InvalidManifest)
     );
     host.register(MANIFEST, factory).unwrap();
-    assert_eq!(host.register(MANIFEST, factory), Err(Error::DuplicatePlugin));
+    assert_eq!(
+        host.register(MANIFEST, factory),
+        Err(Error::DuplicatePlugin)
+    );
     assert_eq!(host.discover().collect::<Vec<_>>(), [(MANIFEST, false)]);
     assert_eq!(host.resolve(requirement()), Err(Error::Disabled));
     host.set_enabled(MANIFEST.id, true).unwrap();
@@ -351,7 +355,12 @@ fn service_grants_are_exact_revocable_and_never_implicit() {
     );
     assert_eq!(output[0], 0);
     assert_eq!(
-        host.grant(&mut service, handle, Scope::Project(foreign), Permission::Discover),
+        host.grant(
+            &mut service,
+            handle,
+            Scope::Project(foreign),
+            Permission::Discover
+        ),
         Err(Error::Service(ErrorKind::PermissionDenied))
     );
     assert_eq!(
@@ -363,8 +372,13 @@ fn service_grants_are_exact_revocable_and_never_implicit() {
         ),
         Err(Error::UndeclaredCapability)
     );
-    host.grant(&mut service, handle, Scope::Project(project), Permission::Discover)
-        .unwrap();
+    host.grant(
+        &mut service,
+        handle,
+        Scope::Project(project),
+        Permission::Discover,
+    )
+    .unwrap();
     assert_eq!(
         host.invoke(&mut service, handle, ACTION.id, &[], &mut output),
         Ok(1)
@@ -375,8 +389,13 @@ fn service_grants_are_exact_revocable_and_never_implicit() {
         Ok(1)
     );
     assert_eq!(output[0], 0xff);
-    host.revoke(&mut service, handle, Scope::Project(project), Permission::Discover)
-        .unwrap();
+    host.revoke(
+        &mut service,
+        handle,
+        Scope::Project(project),
+        Permission::Discover,
+    )
+    .unwrap();
     assert_eq!(
         host.invoke(&mut service, handle, ACTION.id, &[], &mut output),
         Ok(1)
@@ -387,10 +406,12 @@ fn service_grants_are_exact_revocable_and_never_implicit() {
         .filter(|entry| matches!(entry.action, AuditAction::Command(_)))
         .collect();
     assert_eq!(audit.len(), 3);
-    assert!(audit.iter().all(|entry| entry.origin == Some(Origin::Plugin)));
-    assert!(audit.iter().all(|entry| {
-        matches!(entry.action, AuditAction::Command(Command::Discover(_)))
-    }));
+    assert!(audit
+        .iter()
+        .all(|entry| entry.origin == Some(Origin::Plugin)));
+    assert!(audit
+        .iter()
+        .all(|entry| { matches!(entry.action, AuditAction::Command(Command::Discover(_))) }));
     service.close_project(project);
     assert_eq!(
         host.invoke(&mut service, handle, ACTION.id, &[], &mut output),
@@ -428,8 +449,7 @@ fn close_all_revokes_clients_even_when_one_shutdown_fails() {
         })
     })
     .unwrap();
-    let bad = host
-        .open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME);
+    let bad = host.open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME);
     assert_eq!(bad, Err(Error::Disabled));
     host.set_enabled(MANIFEST.id, true).unwrap();
     host.set_enabled(other.id, true).unwrap();
@@ -447,15 +467,31 @@ fn close_all_revokes_clients_even_when_one_shutdown_fails() {
             LIFETIME,
         )
         .unwrap();
-    host.grant(&mut service, first, Scope::Project(project), Permission::Discover)
-        .unwrap();
+    host.grant(
+        &mut service,
+        first,
+        Scope::Project(project),
+        Permission::Discover,
+    )
+    .unwrap();
     let report = host.close_all(&mut service);
-    assert_eq!(report, ShutdownReport { closed: 2, failed: 1 });
+    assert_eq!(
+        report,
+        ShutdownReport {
+            closed: 2,
+            failed: 1
+        }
+    );
     assert_eq!(closed.load(Ordering::Relaxed), 2);
     assert_eq!(host.health(first), Err(Error::StaleHandle));
     assert_eq!(host.health(second), Err(Error::StaleHandle));
     assert_eq!(
-        host.diagnostics(MANIFEST.id).unwrap().0.back().unwrap().event,
+        host.diagnostics(MANIFEST.id)
+            .unwrap()
+            .0
+            .back()
+            .unwrap()
+            .event,
         Event::ShutdownFailed(Fault(7))
     );
     assert_eq!(
@@ -491,7 +527,12 @@ fn failed_open_is_bounded_and_leaves_no_client_grant() {
         .unwrap();
     host.set_enabled(MANIFEST.id, true).unwrap();
     assert_eq!(
-        host.open(&mut service, requirement(), CONTRACT_VERSION, Duration::ZERO),
+        host.open(
+            &mut service,
+            requirement(),
+            CONTRACT_VERSION,
+            Duration::ZERO
+        ),
         Err(Error::InvalidLifetime)
     );
     for _ in 0..130 {
@@ -516,4 +557,89 @@ fn failed_open_is_bounded_and_leaves_no_client_grant() {
             .kind(),
         ErrorKind::PermissionDenied
     );
+}
+
+struct QuotaProbe {
+    project: ProjectHandle,
+}
+
+impl Runtime for QuotaProbe {
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        reply: &mut [u8],
+        context: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        for _ in 0..MAX_SERVICE_CALLS_PER_ACTION {
+            if !matches!(
+                context.dispatch(Command::Discover(self.project)),
+                Ok(Reply::Providers(_))
+            ) {
+                return Err(Fault(12));
+            }
+        }
+        if !matches!(
+            context.dispatch(Command::Discover(self.project)),
+            Err(Error::ServiceCallLimit)
+        ) {
+            return Err(Fault(13));
+        }
+        reply[0] = 1;
+        Ok(1)
+    }
+}
+
+#[test]
+fn action_service_quota_resets_and_implicit_disposal_releases_client_capacity() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    // Exceed the total service client capacity without explicit shutdown.
+    // Each dropped host must fence its own client and allow the next open.
+    for _ in 0..130 {
+        let mut host = Host::new(project, Limits::default()).unwrap();
+        host.register(MANIFEST, || Ok(QuotaProbe { project }))
+            .unwrap();
+        host.set_enabled(MANIFEST.id, true).unwrap();
+        let handle = host
+            .open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME)
+            .unwrap();
+        host.grant(
+            &mut service,
+            handle,
+            Scope::Project(project),
+            Permission::Discover,
+        )
+        .unwrap();
+    }
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || Ok(QuotaProbe { project }))
+        .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handle = host
+        .open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME)
+        .unwrap();
+    host.grant(
+        &mut service,
+        handle,
+        Scope::Project(project),
+        Permission::Discover,
+    )
+    .unwrap();
+    let mut output = [0; 4];
+    for _ in 0..2 {
+        assert_eq!(
+            host.invoke(&mut service, handle, ACTION.id, &[], &mut output),
+            Ok(1)
+        );
+        assert_eq!(output[0], 1);
+    }
+    assert_eq!(
+        service
+            .audit()
+            .filter(|entry| matches!(entry.action, AuditAction::Command(_)))
+            .count(),
+        2 * MAX_SERVICE_CALLS_PER_ACTION
+    );
+    assert_eq!(host.close_all(&mut service).closed, 1);
 }

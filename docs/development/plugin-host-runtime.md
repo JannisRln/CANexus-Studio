@@ -36,17 +36,20 @@ modify any XCP or CANopen implementation, adapter, or existing fixture.
 - Host ceilings: 128 plugins, 128 live instances, 64 actions/plugin,
   64 KiB/action buffer in each direction and 256 diagnostic records
   per plugin. Lower defaults apply. Actual AppService client capacity
-  also applies; lifetime is positive and at most one hour. One-time
-  instance allocation and per-invocation bounded borrowed buffers.
+  also applies; lifetime is positive and at most one hour. Up to 32
+  service dispatch attempts per action, including denied attempts.
+  One-time instance allocation and per-invocation bounded borrowed buffers.
   These limits bound host-owned registries and buffers, not arbitrary
   trusted plugin memory or execution time.
 - Shutdown removes the instance, disconnects its client before the
   callback, records failures, and closes all other instances even if
   one callback fails. Handles never recycle. The owner must call
-  close_all with the same AppService before disposing the host; dropping
-  without explicit close drops Rust state, and remaining inaccessible
-  clients expire or are revoked on project close. No automatic I/O
-  teardown, panic containment or untrusted native code execution.
+  close_all with the same AppService before disposing the host to run
+  shutdown and audit disconnects. Implicit disposal drops a strong
+  revocation lease before plugin state, so the service denies subsequent
+  use immediately and lazily purges the client on the next connection.
+  No automatic I/O teardown, panic containment or untrusted native code
+  execution.
 - Per-plugin diagnostic ring (with overwrite count) and per-instance
   success/failure counters carry bounded error codes. AppService audit
   remains authoritative for service actions; diagnostic logs are not
@@ -70,7 +73,9 @@ Tests in `crates/canexus-core/tests/plugin_host.rs` use no concrete protocol.
 They cover metadata and dependency rejection without factory execution,
 borrowed resources and independent instances, input/output bounds,
 diagnostic overwrite, real AppService permission/denial/revoke/audit,
-project close, failed factory cleanup and shutdown errors. Run the
+project close, failed factory cleanup, implicit disposal, bounded service
+attempts and shutdown errors. A service unit test proves dropped and expired
+lease denial without time-dependent sleeps. Run the
 locked Windows/Linux workspace CI; no local Rust toolchain is available.
 No task or requirement is marked Done/Verified.
 
