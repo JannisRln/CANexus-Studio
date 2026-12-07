@@ -750,6 +750,27 @@ mod tests {
     }
 
     #[test]
+    fn sequence_stop_withdraws_polled_one_shots_without_stopping_other_rows() {
+        let mut engine = TxEngine::new();
+        engine.apply(TxCommand::Arm(true), at(0));
+        start(
+            &mut engine,
+            vec![send(0x100), SequenceStep::Wait(at(500)), send(0x101)],
+            0,
+        );
+        let emissions = engine.step(at(0), 8);
+        assert_eq!(emissions.len(), 1);
+        let pending = emissions[0].request;
+        assert!(engine.may_dispatch(pending));
+        engine.apply(TxCommand::SeqStop(1), at(1));
+        assert_eq!(state(&engine), SeqState::Cancelled);
+        assert!(!engine.may_dispatch(pending));
+        assert!(engine.is_armed());
+        assert_eq!(engine.snapshot().totals.pending, 0);
+        assert!(run(&mut engine, 1, 600).is_empty());
+    }
+
+    #[test]
     fn dispose_cancels_sequences_and_further_starts_are_refused() {
         let mut engine = TxEngine::new();
         engine.apply(TxCommand::Arm(true), at(0));
