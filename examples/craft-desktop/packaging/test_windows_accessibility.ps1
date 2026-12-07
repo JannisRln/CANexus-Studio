@@ -17,6 +17,9 @@ param(
     [switch] $ClipboardOnly,
 
     [Parameter()]
+    [switch] $FloatingPanelsOnly,
+
+    [Parameter()]
     [switch] $Showcase
 )
 
@@ -36,12 +39,16 @@ if ($KeyboardOnly -and $CommandPaletteOnly) {
 if ($ClipboardOnly -and ($KeyboardOnly -or $CommandPaletteOnly)) {
     throw 'The -ClipboardOnly phase cannot run with another keyboard-only phase.'
 }
+if ($FloatingPanelsOnly -and ($KeyboardOnly -or $CommandPaletteOnly -or $ClipboardOnly -or $Showcase)) {
+    throw 'The -FloatingPanelsOnly phase cannot run with another acceptance phase.'
+}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
 
 $application = $null
 $clipboardStateDirectory = $null
+$floatingStateDirectory = $null
 $originalLocalAppData = $null
 
 function Get-ApplicationWindow {
@@ -395,6 +402,167 @@ function Format-WindowAccessibilitySummary {
         return '<no raw descendants exposed>'
     }
     return ($summary -join [Environment]::NewLine)
+}
+
+function Initialize-TopLevelWindowEnumeration {
+    if ('CanexusTopLevelWindows' -as [type]) {
+        return
+    }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class CanexusTopLevelWindows {
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr state);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    public static IntPtr[] VisibleForProcess(uint expectedProcessId) {
+        var windows = new List<IntPtr>();
+        EnumWindowsProc callback = delegate(IntPtr window, IntPtr state) {
+            uint processId;
+            GetWindowThreadProcessId(window, out processId);
+            if (processId == expectedProcessId && IsWindowVisible(window)) windows.Add(window);
+            return true;
+        };
+        EnumWindows(callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        return windows.ToArray();
+    }
+}
+'@
+}
+
+function Wait-ForInspectorFloatingWindow {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [IntPtr] $MainWindowHandle,
+        [IntPtr[]] $BaselineHandles,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $newWindows = @()
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw 'CANexus Studio exited while opening the floating Inspector.' }
+        $newWindows = @(
+            [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id) |
+                Where-Object { $_ -ne $MainWindowHandle -and $_ -notin $BaselineHandles }
+        )
+        if ($newWindows.Count -eq 1) { return $newWindows[0] }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Expected one new visible Inspector window owned by PID $($Process.Id); found $($newWindows -join ', ')."
+
+}
+
+function Wait-ForTopLevelWindowClosed {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [IntPtr] $Handle,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $Process.Refresh()
+        if ($Process.HasExited) {
+            throw "CANexus Studio exited while waiting for floating Inspector window 0x$('{0:X}' -f $Handle.ToInt64()) to close."
+        }
+        if (-not [CanexusTopLevelWindows]::IsWindow($Handle)) {
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Floating Inspector window 0x$('{0:X}' -f $Handle.ToInt64()) remained visible after docking."
+}
+
+function Find-VisibleInspectorTab {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [System.Windows.Automation.AutomationElement] $Window
+    )
+
+    foreach ($element in (Get-RawWindowDescendants -Window $Window)) {
+        try {
+            $current = $element.Current
+            $bounds = $current.BoundingRectangle
+            if ($current.ProcessId -eq $Process.Id -and $current.Name -ceq 'Inspector' -and
+                -not $current.IsOffscreen -and $bounds.Width -gt 0 -and $bounds.Height -gt 0 -and
+                ($current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem -or
+                 $current.ControlType -eq [System.Windows.Automation.ControlType]::Button)) {
+                return $element
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            continue
+        }
+    }
+    return $null
+}
+
+function Invoke-FloatingPanelsOnlyAcceptance {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    Initialize-ClipboardNativeInput
+    Initialize-TopLevelWindowEnumeration
+    Bring-ClipboardWindowToForeground -Process $Process
+    $mainHandle = $Process.MainWindowHandle
+    $mainWindow = Get-ApplicationWindow -Process $Process
+    if ($null -eq $mainWindow -or $mainWindow.Current.ProcessId -ne $Process.Id) {
+        throw "Main CANexus window is not owned by PID $($Process.Id)."
+    }
+
+    $inspector = $null
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline -and $null -eq $inspector) {
+        $inspector = Find-VisibleInspectorTab -Process $Process -Window $mainWindow
+        if ($null -eq $inspector) { Start-Sleep -Milliseconds 100 }
+    }
+    if ($null -eq $inspector) {
+        throw 'No visible Inspector tab was found in the default CANexus workspace.'
+    }
+
+    Write-Host 'Windows floating-panel acceptance: opening Inspector tab context menu with owned native right-click.'
+    $baselineHandles = [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)
+    Send-TargetRightClick -Process $Process -Element $inspector
+    $mainWindow = Get-ApplicationWindow -Process $Process
+    $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float Panel' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    if ($float.Current.ProcessId -ne $Process.Id -or -not $float.Current.IsEnabled) {
+        throw 'Float Panel menu action is disabled or not owned by the CANexus process.'
+    }
+    Invoke-WindowElement -Element $float -Name 'Float Panel'
+
+    $floating = Wait-ForInspectorFloatingWindow -Process $Process `
+        -MainWindowHandle $mainHandle -BaselineHandles $baselineHandles -TimeoutSeconds $TimeoutSeconds
+    $mainWindow = [System.Windows.Automation.AutomationElement]::FromHandle($mainHandle)
+    $dock = Wait-ForWindowElement -Window $mainWindow -Name 'Dock floating panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    if ($dock.Current.ProcessId -ne $Process.Id -or -not $dock.Current.IsEnabled) {
+        throw 'Dock floating panels is disabled or not owned by CANexus Studio.'
+    }
+    Invoke-WindowElement -Element $dock -Name 'Dock floating panels'
+    Wait-ForTopLevelWindowClosed -Process $Process -Handle $floating -TimeoutSeconds $TimeoutSeconds
+
+    $inspector = Wait-ForWindowElement -Window $mainWindow -Name 'Inspector' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $inspector -Name 'Inspector'
+    [void] (Wait-ForWindowElement -Window $mainWindow -Name 'Following Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    Wait-ForWindowElement -Window $mainWindow -Name 'Dock floating panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds
+    Write-Output "Windows native floating-panel acceptance passed: Inspector opened in HWND $floating and redocked into the original main window."
+
 }
 
 function Wait-ForCanIdInput {
@@ -1363,10 +1531,29 @@ try {
             $env:LOCALAPPDATA = $originalLocalAppData
         }
     }
+    elseif ($FloatingPanelsOnly) {
+        $candidateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
+            ('canexus-floating-panels-' + [Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $candidateDirectory)
+        $floatingStateDirectory = $candidateDirectory
+        $originalLocalAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $floatingStateDirectory
+            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        }
+        finally {
+            $env:LOCALAPPDATA = $originalLocalAppData
+        }
+    }
     else {
         $application = Start-Process -FilePath $fullExecutablePath -PassThru
     }
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
+
+    if ($FloatingPanelsOnly) {
+        Invoke-FloatingPanelsOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        return
+    }
 
     if ($Showcase) {
         if ($KeyboardOnly -or $CommandPaletteOnly -or $ClipboardOnly) {
@@ -1502,5 +1689,8 @@ finally {
     }
     if ($null -ne $clipboardStateDirectory -and (Test-Path -LiteralPath $clipboardStateDirectory)) {
         Remove-Item -LiteralPath $clipboardStateDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $floatingStateDirectory -and (Test-Path -LiteralPath $floatingStateDirectory)) {
+        Remove-Item -LiteralPath $floatingStateDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

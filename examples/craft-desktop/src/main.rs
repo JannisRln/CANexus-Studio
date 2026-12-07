@@ -41,7 +41,9 @@ use canexus_core::{
 };
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions},
+    docking::{
+        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
+    },
     layout::{SplitAxis, SplitSize},
 };
 use eframe::egui;
@@ -1371,6 +1373,7 @@ enum CommandId {
     SaveLayout,
     RestoreLayout,
     ResetPanels,
+    DockFloatingPanels,
 }
 
 #[derive(Clone, Copy)]
@@ -1405,6 +1408,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::ResetPanels,
         label: "Reset workspace panels",
         keywords: "workspace panels reset default",
+    },
+    Command {
+        id: CommandId::DockFloatingPanels,
+        label: "Dock floating panels",
+        keywords: "workspace panels dock floating return",
     },
 ];
 
@@ -1580,18 +1588,28 @@ impl App {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        let floating = !self.layout.floating.is_empty();
         for (id, label) in [
             (CommandId::SaveLayout, "Save layout"),
             (CommandId::RestoreLayout, "Restore layout"),
             (CommandId::ResetPanels, "Reset panels"),
         ] {
-            let available = self.command_availability(id).is_none();
+            let unavailable = self.command_availability(id);
+            let available = unavailable.is_none();
             let button = ui.add_enabled(available, egui::Button::new(label));
-            if !available {
-                button.on_disabled_hover_text(self.command_availability(id).unwrap_or_default());
+            if let Some(reason) = unavailable {
+                button.on_disabled_hover_text(reason);
             } else if button.clicked() {
                 self.execute_command(id);
             }
+        }
+        if floating
+            && ui
+                .button("Dock floating panels")
+                .on_hover_text("Return every floating panel to the main workspace.")
+                .clicked()
+        {
+            self.execute_command(CommandId::DockFloatingPanels);
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -1667,6 +1685,9 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if id == CommandId::DockFloatingPanels && self.layout.floating.is_empty() {
+            return Some("No floating panels to dock.");
+        }
         if id == CommandId::StartCapture && self.capture.is_none() {
             if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
                 return Some(reason);
@@ -1734,6 +1755,14 @@ impl App {
             CommandId::ResetPanels => {
                 self.layout = default_layout();
                 self.layout_message = None;
+            }
+            CommandId::DockFloatingPanels => {
+                self.layout_message = Some(match dock_all_floating(&mut self.layout) {
+                    Ok(()) => {
+                        "Floating panels docked. Save the layout to keep this arrangement.".into()
+                    }
+                    Err(error) => format!("Unable to dock floating panels: {error:?}"),
+                });
             }
         }
     }
@@ -2242,11 +2271,59 @@ fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
     ));
 }
 
-fn panel_permissions(_: &Panel) -> Permissions {
-    Permissions {
-        floatable: false,
-        ..Permissions::default()
+fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
+    match node {
+        Node::Split { first, second, .. } => {
+            first_docked_panel(first).or_else(|| first_docked_panel(second))
+        }
+        Node::Tabs { panels, .. } => panels.first().copied(),
+        Node::Stack { entries } => entries.first().map(|entry| entry.panel),
+        Node::Dock { columns, .. } => columns
+            .iter()
+            .flat_map(|column| &column.groups)
+            .flat_map(|group| &group.panels)
+            .next()
+            .copied(),
+        _ => None,
     }
+}
+
+/// Returns all floating panels to the main workspace in a single layout change.
+fn dock_all_floating(layout: &mut Layout<Panel>) -> Result<(), craft_ui::docking::DockError> {
+    let mut docked = layout.clone();
+    while let Some(panel) = docked
+        .floating
+        .first()
+        .and_then(|window| window.panels().next())
+        .copied()
+    {
+        if docked.root.is_none() {
+            // Take the first window's tree as the new root so its split/tab topology survives.
+            // This also gives remaining windows a target after the last root panel was floated.
+            let window = docked.floating.remove(0);
+            docked.root = Some(window.root);
+            docked.validate()?;
+        } else {
+            let anchor = first_docked_panel(docked.root.as_ref().expect("root checked above"))
+                .ok_or(craft_ui::docking::DockError::MissingTarget)?;
+            docked.apply_with_permissions(
+                Action::MoveWindow {
+                    panel,
+                    to: Target::At {
+                        anchor,
+                        placement: Placement::Tab { before: None },
+                    },
+                },
+                panel_permissions,
+            )?;
+        }
+    }
+    *layout = docked;
+    Ok(())
+}
+
+fn panel_permissions(_: &Panel) -> Permissions {
+    Permissions::default()
 }
 
 fn default_layout() -> Layout<Panel> {
@@ -2345,6 +2422,7 @@ mod tests {
         virtual_can::{fixtures, VirtualCanAdapter},
         SourceId,
     };
+    use craft_ui::docking::Floating;
 
     fn run_ui_frame(
         context: &egui::Context,
@@ -2353,6 +2431,69 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn dock_all_floating_panels_recovers_the_docked_root() {
+        let floating_root = Node::Split {
+            axis: SplitAxis::Vertical,
+            size: SplitSize::Ratio(0.5),
+            first: Box::new(Node::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            second: Box::new(Node::Tabs {
+                panels: vec![Panel::ComparisonTrace],
+                active: 0,
+            }),
+        };
+        let mut layout = Layout {
+            root: None,
+            floating: vec![
+                Floating::new(floating_root, [20.0, 30.0, 500.0, 400.0]),
+                Floating::single(vec![Panel::Inspector], 0, [100.0, 120.0, 300.0, 240.0]),
+            ],
+        };
+
+        dock_all_floating(&mut layout).unwrap();
+
+        assert!(layout.floating.is_empty());
+        assert!(matches!(layout.root.as_ref(), Some(Node::Split { .. })));
+        layout.validate().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        workspace_layout::save_with_trace_preferences(
+            &directory.path().join("workspace.json"),
+            &layout,
+            &workspace_layout::TraceColumns::default(),
+            &workspace_layout::TraceColumns::default(),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dock_all_floating_panels_merges_into_an_existing_docked_root() {
+        let mut layout = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            floating: vec![Floating::single(
+                vec![Panel::ComparisonTrace, Panel::Inspector],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+
+        dock_all_floating(&mut layout).unwrap();
+
+        assert!(layout.floating.is_empty());
+        assert!(
+            matches!(layout.root.as_ref(), Some(Node::Tabs { panels, .. }) if panels == &[Panel::Trace, Panel::ComparisonTrace, Panel::Inspector])
+        );
+        layout.validate().unwrap();
     }
 
     #[test]
@@ -2384,6 +2525,10 @@ mod tests {
     fn command_registry_filters_by_meaningful_labels_and_keywords() {
         assert_eq!(matching_commands("  virtual ").len(), 2);
         assert_eq!(matching_commands("layout").len(), 2);
+        assert_eq!(
+            matching_commands("dock floating")[0].id,
+            CommandId::DockFloatingPanels
+        );
         assert_eq!(matching_commands("nothing matches").len(), 0);
         assert_eq!(matching_commands("").len(), COMMANDS.len());
         let mut ids = COMMANDS.iter().map(|item| item.id).collect::<Vec<_>>();
@@ -2403,6 +2548,39 @@ mod tests {
             command_unavailable_reason(CommandId::RestoreLayout, false, false, false).is_some()
         );
         assert!(command_unavailable_reason(CommandId::ResetPanels, false, false, false).is_none());
+    }
+
+    #[test]
+    fn dock_floating_command_availability_and_execution_use_current_layout() {
+        let mut app = App::new(false, None);
+        app.layout.floating.clear();
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            Some("No floating panels to dock.")
+        );
+
+        app.layout = Layout {
+            root: None,
+            floating: vec![Floating::single(
+                vec![Panel::Trace],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+        assert_eq!(
+            app.command_availability(CommandId::DockFloatingPanels),
+            None
+        );
+        app.execute_command(CommandId::DockFloatingPanels);
+
+        assert!(app.layout.floating.is_empty());
+        assert!(
+            matches!(app.layout.root.as_ref(), Some(Node::Tabs { panels, .. }) if panels == &[Panel::Trace])
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Floating panels docked. Save the layout to keep this arrangement.")
+        );
     }
 
     #[test]
