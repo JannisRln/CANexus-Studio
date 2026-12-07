@@ -2,7 +2,7 @@
 
 Stacked on #243 (base `a5308e9`), not independently mergeable before its
 recording/inventory API. PR targets main so existing Windows/Linux CI runs.
-No GUI, CLI, project, PCAPNG index or shared planning changes.
+No GUI, project, PCAPNG index or shared planning changes in the original index increment.
 
 ## Contract
 
@@ -45,3 +45,22 @@ segment-crossing and duplicate-time seeks, independent cursors, stale and
 corrupt cache rebuild, in-place payload edits, unordered timestamps,
 resource limits, malformed native flags, missing files, cancellation,
 empty runs and bounded virtual replay.
+
+## Headless integration
+
+`canexus-cli recording-inspect-mdf4-run DIRECTORY` reports structural
+completion, marker counts, readable prefix, missing/damaged and pending
+segments, and returns nonzero for incomplete/inconsistent input.
+
+`canexus-cli replay DIRECTORY --max --mdf4-index-cache FILE.cnxmfi --json`
+autodetects native MDF4 directory artifacts, requires a committed run and
+nondecreasing reference timeline, and uses the sparse index cursor directly.
+An omitted cache option builds in memory without writing a cache. Explicit
+external cache requests report built/rebuilt/cache origin; save failure is
+a runtime error. Existing range/loop, channel mapping, virtual pacing and
+optional export are shared with other replay sources. No physical TX.
+Replay output and cache cannot be created inside the source run. Incomplete
+runs never silently fall back to PCAPNG or become complete; inspect and
+recover explicitly. No direct CLI salvage of a whole run or GUI integration.
+Three process-level tests cover range/loop across segments, cache reuse and
+rebuild, missing marker, pending files, source immutability and unordered time.
