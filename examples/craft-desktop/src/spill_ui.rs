@@ -63,7 +63,9 @@ fn default_store_path() -> Option<PathBuf> {
 }
 
 impl SpillSettings {
-    /// Checks the settings. `Ok(None)` means Off; no directory is touched.
+    /// Checks the settings without touching the file system, so it is safe
+    /// per frame. `Ok(None)` means Off. Directory properties are checked by
+    /// [`check_directory`] on a worker.
     pub(crate) fn validate(
         &self,
         default_dir: Option<&Path>,
@@ -86,14 +88,6 @@ impl SpillSettings {
         };
         if !directory.is_absolute() {
             return Err("Disk history directory must be an absolute path".into());
-        }
-        if directory.is_file() {
-            return Err("Disk history directory is a file".into());
-        }
-        if directory.join(PROJECT_FILE).exists() {
-            return Err(format!(
-                "Disk history directory contains {PROJECT_FILE}; choose a location outside ECU projects"
-            ));
         }
         Ok(Some(SpillRequest {
             directory,
@@ -133,6 +127,39 @@ impl SpillSettings {
     }
 }
 
+/// Longest ancestor chain searched for a project file.
+const MAX_ANCESTORS: usize = 64;
+
+/// File-system checks of a cache directory; call off the UI thread.
+///
+/// Refuses a file, a directory that is or lies inside an ECU project (a
+/// `canexus.toml` in it or in any of up to 64 ancestors), and one that equals,
+/// lies inside or contains the recording base directory.
+pub(crate) fn check_directory(
+    directory: &Path,
+    recording_base: Option<&Path>,
+) -> Result<(), String> {
+    if directory.is_file() {
+        return Err("Disk history directory is a file".into());
+    }
+    for ancestor in directory.ancestors().take(MAX_ANCESTORS) {
+        if ancestor.join(PROJECT_FILE).exists() {
+            return Err(format!(
+                "Disk history directory is inside an ECU project ({PROJECT_FILE} in {}); choose another location",
+                ancestor.display()
+            ));
+        }
+    }
+    if let Some(base) = recording_base.filter(|base| base.is_absolute()) {
+        let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (cache, base) = (resolve(directory), resolve(base));
+        if cache.starts_with(&base) || base.starts_with(&cache) {
+            return Err("Disk history directory must not overlap the recording directory".into());
+        }
+    }
+    Ok(())
+}
+
 /// Health line of the spill; counters are cumulative since capture start.
 pub(crate) fn health_text(stats: &SpillStats) -> String {
     let mut text = format!(
@@ -167,6 +194,20 @@ pub(crate) struct SpillUi {
     message: Option<String>,
     confirm_clear: bool,
     clear_job: Option<mpsc::Receiver<ClearResult>>,
+    check: Option<DirCheck>,
+    save_job: Option<mpsc::Receiver<io::Result<()>>>,
+    save_queued: Option<SpillSettings>,
+}
+
+/// Directory check result for one (directory, recording base) pair.
+struct DirCheck {
+    key: (PathBuf, String),
+    state: CheckState,
+}
+
+enum CheckState {
+    Pending(mpsc::Receiver<Result<(), String>>),
+    Done(Result<(), String>),
 }
 
 impl SpillUi {
@@ -196,6 +237,9 @@ impl SpillUi {
             message,
             confirm_clear: false,
             clear_job: None,
+            check: None,
+            save_job: None,
+            save_queued: None,
         }
     }
 
@@ -205,9 +249,80 @@ impl SpillUi {
         &self.settings
     }
 
-    /// Validated request for the next capture; `Ok(None)` when Off.
-    pub(crate) fn capture_request(&self) -> Result<Option<SpillRequest>, String> {
-        self.settings.validate(self.default_dir.as_deref())
+    /// Validated request for the next capture; `Ok(None)` when Off. With On,
+    /// the worker check of the current directory text must have passed.
+    pub(crate) fn capture_request(
+        &self,
+        recording_base: &str,
+    ) -> Result<Option<SpillRequest>, String> {
+        let Some(request) = self.settings.validate(self.default_dir.as_deref())? else {
+            return Ok(None);
+        };
+        match &self.check {
+            Some(check) if check.key == (request.directory.clone(), recording_base.to_owned()) => {
+                match &check.state {
+                    CheckState::Done(Ok(())) => Ok(Some(request)),
+                    CheckState::Done(Err(error)) => Err(error.clone()),
+                    CheckState::Pending(_) => Err("Checking disk history directory…".into()),
+                }
+            }
+            _ => Err("Checking disk history directory…".into()),
+        }
+    }
+
+    /// Why Start must stay disabled for the disk history, if it must.
+    pub(crate) fn start_blocker(&self, recording_base: &str) -> Option<&'static str> {
+        match self.capture_request(recording_base) {
+            Ok(_) => None,
+            Err(_)
+                if self.settings.validate(self.default_dir.as_deref()).is_ok()
+                    && self.check_pending() =>
+            {
+                Some("Checking disk history directory.")
+            }
+            Err(_) => Some("Disk history settings are invalid."),
+        }
+    }
+
+    fn check_pending(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_none_or(|check| matches!(check.state, CheckState::Pending(_)))
+    }
+
+    /// Starts or polls the worker check for the current directory text.
+    fn pump_check(&mut self, recording_base: &str) {
+        if let Some(check) = &mut self.check {
+            if let CheckState::Pending(receiver) = &check.state {
+                match receiver.try_recv() {
+                    Ok(result) => check.state = CheckState::Done(result),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        check.state = CheckState::Done(Err("Directory check failed".into()));
+                    }
+                }
+            }
+        }
+        let Ok(Some(request)) = self.settings.validate(self.default_dir.as_deref()) else {
+            return;
+        };
+        let key = (request.directory, recording_base.to_owned());
+        if self.check.as_ref().is_some_and(|check| check.key == key) {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let (directory, base) = key.clone();
+        let spawned = thread::Builder::new()
+            .name("trace-spill-check".into())
+            .spawn(move || {
+                let base = (!base.trim().is_empty()).then(|| PathBuf::from(base.trim()));
+                let _ = sender.send(check_directory(&directory, base.as_deref()));
+            });
+        let state = match spawned {
+            Ok(_) => CheckState::Pending(receiver),
+            Err(error) => CheckState::Done(Err(format!("Cannot check directory: {error}"))),
+        };
+        self.check = Some(DirCheck { key, state });
     }
 
     /// Starts clearing `spill`'s cache on a worker thread. Refused while capturing.
@@ -256,14 +371,38 @@ impl SpillUi {
         }
     }
 
+    /// Queues a settings write; the file I/O runs on a worker thread.
     fn persist(&mut self) {
-        if self.capture_request().is_err() {
-            return;
+        if self.settings.validate(self.default_dir.as_deref()).is_ok() {
+            self.save_queued = Some(self.settings.clone());
         }
-        if let Some(path) = &self.store {
-            if let Err(error) = self.settings.save(path) {
-                self.message = Some(format!("Cannot save disk history settings: {error}"));
+    }
+
+    fn pump_save(&mut self) {
+        if let Some(job) = &self.save_job {
+            match job.try_recv() {
+                Ok(result) => {
+                    self.save_job = None;
+                    if let Err(error) = result {
+                        self.message = Some(format!("Cannot save disk history settings: {error}"));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.save_job = None,
             }
+        }
+        let (Some(path), Some(settings)) = (self.store.clone(), self.save_queued.take()) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        if thread::Builder::new()
+            .name("trace-spill-save".into())
+            .spawn(move || {
+                let _ = sender.send(settings.save(&path));
+            })
+            .is_ok()
+        {
+            self.save_job = Some(receiver);
         }
     }
 
@@ -274,8 +413,11 @@ impl SpillUi {
         ui: &mut egui::Ui,
         capturing: bool,
         spill: Option<&Arc<TraceSpill>>,
+        recording_base: &str,
     ) -> bool {
         let cleared = self.poll_clear();
+        self.pump_check(recording_base);
+        self.pump_save();
         ui.horizontal_wrapped(|ui| {
             let mut commit = false;
             let toggle = ui
@@ -312,7 +454,7 @@ impl SpillUi {
                 self.persist();
             }
             if self.settings.enabled {
-                if let Err(error) = self.capture_request() {
+                if let Err(error) = self.capture_request(recording_base) {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             }
@@ -321,7 +463,10 @@ impl SpillUi {
                 ui.label(message);
             }
         });
-        if self.clear_job.is_some() {
+        if self.clear_job.is_some()
+            || self.save_job.is_some()
+            || (self.settings.enabled && self.check_pending())
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         cleared
@@ -400,11 +545,88 @@ mod tests {
         let default = dir.path().join("default");
         let request = on("  ", 64).validate(Some(&default)).unwrap().unwrap();
         assert_eq!(request.directory, default);
-        let file = dir.path().join("file");
+    }
+
+    #[test]
+    fn directory_check_refuses_files_projects_and_recording_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
         fs::write(&file, b"x").unwrap();
-        assert!(on(file.to_str().unwrap(), 64).validate(None).is_err());
-        fs::write(dir.path().join(PROJECT_FILE), b"").unwrap();
-        assert!(on(path, 64).validate(None).is_err());
+        assert!(check_directory(&file, None).is_err());
+        let cache = root.path().join("cache");
+        assert_eq!(check_directory(&cache, None), Ok(()));
+        // A project file in the directory or in a distant ancestor refuses it.
+        let project = root.path().join("ecu");
+        let nested = project.join("a").join("b").join("cache");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(check_directory(&nested, None), Ok(()));
+        fs::write(project.join(PROJECT_FILE), b"").unwrap();
+        assert!(check_directory(&nested, None)
+            .unwrap_err()
+            .contains("ECU project"));
+        assert!(check_directory(&project, None).is_err());
+        // Recording base: equal, inside and containing are refused.
+        let base = root.path().join("rec");
+        assert!(check_directory(&base, Some(&base)).is_err());
+        assert!(check_directory(&base.join("sub"), Some(&base)).is_err());
+        assert!(check_directory(root.path(), Some(&base)).is_err());
+        assert_eq!(check_directory(&cache, Some(&base)), Ok(()));
+    }
+
+    #[test]
+    fn start_waits_for_the_worker_check_of_the_current_text() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let mut ui = SpillUi::with_store(None, None);
+        assert!(ui.capture_request("").unwrap().is_none());
+        assert!(ui.start_blocker("").is_none());
+        ui.settings.enabled = true;
+        ui.settings.directory = cache.display().to_string();
+        assert!(ui.start_blocker("").is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            ui.pump_check("");
+            if ui.start_blocker("").is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ui.capture_request("").unwrap().is_some());
+        // Editing the text invalidates the result until the new check passes.
+        ui.settings.directory = root.path().join("other").display().to_string();
+        assert!(ui.capture_request("").is_err());
+        // A failing check keeps Start blocked with the reason.
+        fs::write(root.path().join(PROJECT_FILE), b"").unwrap();
+        loop {
+            ui.pump_check("");
+            if let Err(error) = ui.capture_request("") {
+                if !error.starts_with("Checking") {
+                    assert!(error.contains("ECU project"));
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ui.start_blocker("").is_some());
+    }
+
+    #[test]
+    fn settings_are_saved_on_a_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join(STORE_FILE);
+        let mut ui = SpillUi::with_store(Some(store.clone()), None);
+        ui.settings.enabled = true;
+        ui.settings.directory = root.path().display().to_string();
+        ui.persist();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.exists() {
+            ui.pump_save();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(SpillSettings::load(&store).unwrap().unwrap().enabled);
     }
 
     #[test]

@@ -1638,7 +1638,7 @@ impl App {
                 return;
             }
         };
-        let spill = match self.spill.capture_request() {
+        let spill = match self.spill.capture_request(self.recording.directory()) {
             Ok(request) => request,
             Err(error) => {
                 self.error = Some(error);
@@ -1667,6 +1667,11 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if id == CommandId::StartCapture && self.capture.is_none() {
+            if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
+                return Some(reason);
+            }
+        }
         command_unavailable_reason(
             id,
             self.capture.is_some(),
@@ -2028,10 +2033,13 @@ impl eframe::App for App {
             .map(ResourceManager::recorder_budget);
         self.recording
             .toolbar(ui, capture_running, recorder_budget.clone());
-        if self
-            .spill
-            .toolbar(ui, self.capture.is_some(), snapshot.spill.as_ref())
-        {
+        let recording_base = self.recording.directory().to_owned();
+        if self.spill.toolbar(
+            ui,
+            self.capture.is_some(),
+            snapshot.spill.as_ref(),
+            &recording_base,
+        ) {
             self.spill_pager.invalidate();
         }
         self.project.toolbar(

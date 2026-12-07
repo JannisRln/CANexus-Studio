@@ -191,6 +191,11 @@ impl RecordingUi {
         }
     }
 
+    /// Recording base directory text as typed.
+    pub(crate) fn directory(&self) -> &str {
+        &self.controller.directory_text
+    }
+
     /// Output directory text, for tests.
     #[cfg(test)]
     pub(crate) fn set_directory(&mut self, text: &str) {
