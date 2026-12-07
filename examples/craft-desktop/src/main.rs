@@ -1,5 +1,7 @@
 mod bus_stats;
 mod bus_stats_panel;
+mod canopen_network;
+mod canopen_panel;
 mod capture;
 mod channel_map_ui;
 mod dbc_library;
@@ -66,6 +68,7 @@ enum Panel {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Canopen,
     Signals,
     Plot,
     Send,
@@ -79,6 +82,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
         Panel::Diagnostics => "Diagnostics",
+        Panel::Canopen => "CANopen",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
         Panel::Send => "Send",
@@ -363,6 +367,7 @@ struct Panels<'a> {
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    canopen: &'a mut canopen_panel::CanopenPanel,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -434,6 +439,7 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Canopen => self.canopen.show(ui),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => self.signals.show_plot(ui),
             Panel::Send => self
@@ -487,6 +493,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
             Panel::Diagnostics => "Diagnostics",
+            Panel::Canopen => "CANopen",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
             Panel::Send => "Send",
@@ -1352,6 +1359,7 @@ struct App {
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
+    canopen: canopen_panel::CanopenPanel,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
@@ -1585,6 +1593,7 @@ impl App {
             },
             inspector_source: Panel::Trace,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            canopen: canopen_panel::CanopenPanel::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
@@ -1661,6 +1670,7 @@ impl App {
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Canopen, "Hide CANopen", "Show CANopen"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
             (Panel::Send, "Hide Send", "Show Send"),
@@ -1992,6 +2002,7 @@ impl App {
             Panel::ComparisonTrace => &mut self.comparison_trace,
             Panel::Inspector
             | Panel::Diagnostics
+            | Panel::Canopen
             | Panel::Signals
             | Panel::Plot
             | Panel::Send
@@ -2321,6 +2332,7 @@ impl eframe::App for App {
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
                     diagnostics: &mut self.diagnostics,
+                    canopen: &mut self.canopen,
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,
