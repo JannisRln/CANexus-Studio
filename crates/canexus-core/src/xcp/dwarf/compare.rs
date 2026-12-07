@@ -113,8 +113,9 @@ pub struct Comparison {
 /// The comparison ignores artifact-local DIE offsets and typedef aliases.
 /// It compares byte order, const qualification, relative offset and the
 /// supported selected type graph, including named byte-addressable members
-/// and packed array bounds/ordering. Pointer, enum, bitfield, inheritance
-/// and other unsupported layouts are inconclusive, never silently equal.
+/// and packed array bounds/ordering. Explicit integral enums, modern bitfield
+/// layouts and statically described pointer type graphs are compared without
+/// accessing memory. Unsupported layouts remain inconclusive.
 /// The containing object outside a selected member/element is not compared.
 /// Run this on a resource worker, not a capture thread.
 #[must_use]
@@ -174,8 +175,8 @@ fn compare_resolved(
             };
         }
     }
-    let left = signature(before, a.ty().id, limits, af.byte_size);
-    let right = signature(after, b.ty().id, limits, bf.byte_size);
+    let left = signature(before, a.selected_type(), limits, af.byte_size);
+    let right = signature(after, b.selected_type(), limits, bf.byte_size);
     match (left, right) {
         (Ok(a), Ok(b)) if a != b => Outcome::TypeOrLayoutChanged,
         (Ok(_), Ok(_)) if af.address_candidate != bf.address_candidate => Outcome::AddressOnly,
@@ -227,6 +228,19 @@ enum Token<'a> {
         name: &'a [u8],
         offset: u64,
     },
+    Bitfield {
+        name: &'a [u8],
+        bit_offset: u64,
+        bit_size: u64,
+    },
+    Enumerator {
+        name: &'a [u8],
+        value: i128,
+    },
+    BackReference {
+        distance: usize,
+        qualifiers: u8,
+    },
     Dimension {
         lower: i128,
         count: u64,
@@ -240,6 +254,8 @@ struct Builder<'catalog, 'elf> {
     remaining: usize,
     max_depth: usize,
     tokens: Vec<Token<'elf>>,
+    active: Vec<(DieId, usize)>,
+    indirections: usize,
 }
 
 fn signature<'a>(
@@ -253,6 +269,8 @@ fn signature<'a>(
         remaining: limits.max_nodes,
         max_depth: limits.max_depth,
         tokens: Vec::new(),
+        active: Vec::new(),
+        indirections: 0,
     };
     if builder.visit(id, 0)? != expected_size {
         return Err(LayoutError::InvalidLayout);
@@ -264,7 +282,15 @@ fn common(node: &Node<'_>) -> Result<(), LayoutError> {
     if is_declaration(node)
         || node.address_class != Fact::Missing
         || node.endianity != Fact::Missing
-        || node.bit_size != Fact::Missing
+    {
+        return Err(LayoutError::Unsupported);
+    }
+    Ok(())
+}
+
+fn ordinary(node: &Node<'_>) -> Result<(), LayoutError> {
+    common(node)?;
+    if node.bit_size != Fact::Missing
         || node.data_bit_offset != Fact::Missing
         || node.legacy_bit_offset != Fact::Missing
     {
@@ -310,7 +336,7 @@ impl<'elf> Builder<'_, 'elf> {
         let node = loop {
             self.consume()?;
             let node = self.catalog.get(id).ok_or(LayoutError::InvalidLayout)?;
-            common(node)?;
+            ordinary(node)?;
             match node.kind {
                 Kind::Typedef => {}
                 Kind::Const => qualifiers |= 1,
@@ -323,6 +349,22 @@ impl<'elf> Builder<'_, 'elf> {
             }
             id = reference(node)?;
         };
+        // Only a cycle that crosses a pointer edge is a supported recursive
+        // type. Encode the relative active-graph edge, never a build DIE ID.
+        if let Some(position) = self.active.iter().position(|(id, _)| *id == node.id) {
+            if self.indirections == self.active[position].1 {
+                return Err(LayoutError::InvalidLayout);
+            }
+            self.emit(Token::BackReference {
+                distance: self.active.len() - position,
+                qualifiers,
+            })?;
+            return fixed_size(node);
+        }
+        self.active
+            .try_reserve(1)
+            .map_err(|_| LayoutError::AllocationFailed)?;
+        self.active.push((node.id, self.indirections));
         self.emit(Token::Type {
             kind: node.kind,
             name: node.name,
@@ -332,8 +374,11 @@ impl<'elf> Builder<'_, 'elf> {
             Kind::BaseType => self.base(node)?,
             Kind::Structure | Kind::Union => self.aggregate(node, depth)?,
             Kind::Array => self.array(node, depth)?,
+            Kind::Enumeration => self.enumeration(node, depth)?,
+            Kind::Pointer => self.pointer(node, depth)?,
             _ => return Err(LayoutError::Unsupported),
         };
+        self.active.pop();
         self.emit(Token::Size(bytes))?;
         self.emit(Token::End)?;
         Ok(bytes)
@@ -390,16 +435,23 @@ impl<'elf> Builder<'_, 'elf> {
                 return Err(LayoutError::InvalidLayout);
             }
             previous = Some(name);
-            let Fact::Value(offset) = member.member_offset else {
-                return Err(LayoutError::Unsupported);
-            };
-            let offset = offset.nonnegative().ok_or(LayoutError::InvalidLayout)?;
             if member.bit_stride != Fact::Missing
                 || member.byte_stride != Fact::Missing
                 || self.catalog.children(member.id).next().is_some()
             {
                 return Err(LayoutError::Unsupported);
             }
+            if member.bit_size != Fact::Missing
+                || member.data_bit_offset != Fact::Missing
+                || member.legacy_bit_offset != Fact::Missing
+            {
+                self.bitfield(member, name, bytes, depth)?;
+                continue;
+            }
+            let Fact::Value(offset) = member.member_offset else {
+                return Err(LayoutError::Unsupported);
+            };
+            let offset = offset.nonnegative().ok_or(LayoutError::InvalidLayout)?;
             self.emit(Token::Member { name, offset })?;
             let member_bytes = self.visit(reference(member)?, depth + 1)?;
             if member.byte_size != Fact::Missing
@@ -414,6 +466,133 @@ impl<'elf> Builder<'_, 'elf> {
                 return Err(LayoutError::InvalidLayout);
             }
         }
+        Ok(bytes)
+    }
+
+    // Only explicit DW_AT_data_bit_offset is interpreted. Legacy
+    // endian-dependent DW_AT_bit_offset and mixed offsets stay unsupported.
+    fn bitfield(
+        &mut self,
+        member: &Node<'elf>,
+        name: &'elf [u8],
+        owner_bytes: u64,
+        depth: usize,
+    ) -> Result<(), LayoutError> {
+        if member.member_offset != Fact::Missing || member.legacy_bit_offset != Fact::Missing {
+            return Err(LayoutError::Unsupported);
+        }
+        let (Fact::Value(width), Fact::Value(offset)) = (member.bit_size, member.data_bit_offset)
+        else {
+            return Err(LayoutError::Unsupported);
+        };
+        let bit_size = width.nonnegative().ok_or(LayoutError::InvalidLayout)?;
+        let bit_offset = offset.nonnegative().ok_or(LayoutError::InvalidLayout)?;
+        let id = reference(member)?;
+        let base = self
+            .catalog
+            .underlying_type(id)
+            .map_err(|_| LayoutError::Unsupported)?;
+        if base.kind != Kind::BaseType || !matches!(base.encoding, Fact::Value(5..=8)) {
+            return Err(LayoutError::Unsupported);
+        }
+        self.emit(Token::Bitfield {
+            name,
+            bit_offset,
+            bit_size,
+        })?;
+        let bytes = self.visit(id, depth + 1)?;
+        if member.byte_size != Fact::Missing
+            && !matches!(member.byte_size, Fact::Value(n) if n.nonnegative() == Some(bytes))
+        {
+            return Err(LayoutError::InvalidLayout);
+        }
+        if bit_size == 0
+            || u128::from(bit_size) > u128::from(bytes) * 8
+            || u128::from(bit_offset) + u128::from(bit_size) > u128::from(owner_bytes) * 8
+        {
+            return Err(LayoutError::InvalidLayout);
+        }
+        Ok(())
+    }
+
+    fn enumeration(&mut self, node: &Node<'elf>, depth: usize) -> Result<u64, LayoutError> {
+        let bytes = fixed_size(node)?;
+        let id = reference(node)?;
+        let base = self
+            .catalog
+            .underlying_type(id)
+            .map_err(|_| LayoutError::Unsupported)?;
+        let signed = match base.encoding {
+            Fact::Value(5 | 6) if base.kind == Kind::BaseType => true,
+            Fact::Value(7 | 8) if base.kind == Kind::BaseType => false,
+            _ => return Err(LayoutError::Unsupported),
+        };
+        if node.encoding != Fact::Missing && node.encoding != base.encoding {
+            return Err(LayoutError::Unsupported);
+        }
+        if self.visit(id, depth + 1)? != bytes || !matches!(bytes, 1 | 2 | 4 | 8) {
+            return Err(LayoutError::InvalidLayout);
+        }
+        let bits = bytes * 8;
+        let (minimum, maximum) = if signed {
+            let bound = 1i128 << (bits - 1);
+            (-bound, bound - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        let mut values = Vec::new();
+        for entry in self.catalog.children(node.id) {
+            self.consume()?;
+            ordinary(entry)?;
+            if entry.kind != Kind::Enumerator
+                || entry.type_ref != Fact::Missing
+                || self.catalog.children(entry.id).next().is_some()
+            {
+                return Err(LayoutError::Unsupported);
+            }
+            let name = entry.name.ok_or(LayoutError::Unsupported)?;
+            let Fact::Value(value) = entry.constant else {
+                return Err(LayoutError::Unsupported);
+            };
+            let value = wide_number(value);
+            if !(minimum..=maximum).contains(&value) {
+                return Err(LayoutError::InvalidLayout);
+            }
+            values
+                .try_reserve(1)
+                .map_err(|_| LayoutError::AllocationFailed)?;
+            values.push((name, value));
+        }
+        if values.is_empty() {
+            return Err(LayoutError::Unsupported);
+        }
+        values.sort_unstable_by_key(|(name, _)| *name);
+        let mut previous = None;
+        for (name, value) in values {
+            if previous == Some(name) {
+                return Err(LayoutError::InvalidLayout);
+            }
+            previous = Some(name);
+            self.emit(Token::Enumerator { name, value })?;
+        }
+        Ok(bytes)
+    }
+
+    fn pointer(&mut self, node: &Node<'elf>, depth: usize) -> Result<u64, LayoutError> {
+        let bytes = fixed_size(node)?;
+        if !matches!(bytes, 1 | 2 | 4 | 8)
+            || node.bit_stride != Fact::Missing
+            || node.byte_stride != Fact::Missing
+            || self.catalog.children(node.id).next().is_some()
+        {
+            return Err(LayoutError::Unsupported);
+        }
+        // Static graph traversal only: neither pointer value nor target
+        // memory is read. Missing pointee information is inconclusive.
+        let id = reference(node)?;
+        self.indirections += 1;
+        self.visit(id, depth + 1)?;
+        self.indirections -= 1;
         Ok(bytes)
     }
 
@@ -436,7 +615,7 @@ impl<'elf> Builder<'_, 'elf> {
             {
                 return Err(LayoutError::Unsupported);
             }
-            common(dimension)?;
+            ordinary(dimension)?;
             let lower = match dimension.lower_bound {
                 Fact::Value(n) => wide_number(n),
                 Fact::Missing if c_language => 0,
