@@ -269,3 +269,21 @@ fn revision_change_after_confirmation_never_yields_success() {
     assert_eq!(owner.receive(7, &reply(2), changed, &mut scheduler, ms(2)), Err(Error::ContextChanged));
     assert!(owner.uploaded().is_none());
 }
+
+#[test]
+fn permission_upgrade_and_modified_scheduler_request_fail_closed() {
+    let tx = TxAuthorization::new([CHANNEL]);
+    let upgraded = TxAuthorization::new([CHANNEL]).with_allow_physical(true);
+    let mut scheduler = scheduler(TargetKind::Virtual);
+    let mut owner = Owner::new(config(), OBJECT, Request::Upload, live(&tx), &scheduler, ms(0)).unwrap();
+    assert_eq!(owner.drive(live(&upgraded), &mut scheduler, ms(0)), Err(Error::ContextChanged));
+    assert!(scheduler.poll(ms(0)).unwrap().is_empty());
+
+    let mut owner = Owner::new(config(), OBJECT, Request::Upload, live(&tx), &scheduler, ms(1)).unwrap();
+    owner.drive(live(&tx), &mut scheduler, ms(1)).unwrap();
+    let mut request = scheduler.poll(ms(1)).unwrap().pop().unwrap();
+    request.frame = frame(0x603, &[0; 8]);
+    assert_eq!(owner.dispatch(&request, live(&tx), &mut scheduler, ms(1)), Err(Error::UnexpectedDispatch));
+    assert!(!scheduler.has_job_work(request.job));
+    assert!(owner.uploaded().is_none());
+}

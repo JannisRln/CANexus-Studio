@@ -195,9 +195,9 @@ impl<'a> Owner<'a> {
     /// scheduler-wide and do not contain a separate source ID.
     #[must_use]
     pub fn reserves(&self, channel: crate::event::ChannelId, id: CanId) -> bool {
+        let node = u32::from(self.config.endpoint.node.get());
         channel == self.config.endpoint.channel && !id.is_extended()
-            && matches!(id.raw(), raw if raw == 0x600 + u32::from(self.config.endpoint.node.get())
-                || raw == 0x580 + u32::from(self.config.endpoint.node.get()))
+            && (id.raw() == 0x600 + node || id.raw() == 0x580 + node)
     }
 
     fn fail<T>(&mut self, scheduler: &mut TxScheduler, error: Error) -> Result<T, Error> {
@@ -248,7 +248,7 @@ impl<'a> Owner<'a> {
         if live.revision != self.revision
             || !live.device.allows(self.config.endpoint, self.direction)
             || !live.transmit.covers(self.config.endpoint.channel)
-            || (self.physical_granted && !live.transmit.allow_physical())
+            || self.physical_granted != live.transmit.allow_physical()
         {
             return self.fail(scheduler, Error::ContextChanged);
         }
