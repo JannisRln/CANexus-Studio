@@ -743,7 +743,13 @@ impl TraceSpill {
                 Ok(file) => file,
                 Err(_) => {
                     unavailable(&mut extra);
-                    stats_errors += 1;
+                    // A segment evicted or cleared after the snapshot was
+                    // taken is expected loss, not a storage error: only a
+                    // segment that is still indexed counts as a read-back
+                    // error in the health counters.
+                    if self.shared.lock().segments.iter().any(|s| s.path == path) {
+                        stats_errors += 1;
+                    }
                     continue;
                 }
             };
