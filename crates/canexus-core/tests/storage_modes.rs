@@ -11,7 +11,7 @@ use std::{
     mem::size_of,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -22,9 +22,10 @@ use canexus_core::{
     recording::{
         pcapng::{
             rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
-            PcapNgClock, PcapNgInterface,
+            PcapNgClock, PcapNgInterface, PcapNgWriter,
         },
         reader::PcapNgReader,
+        recovery::{inspect_run, RunState},
         Recorder, RecordingFailure, RecordingPhase, RecordingWriter,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -687,4 +688,107 @@ fn invalid_input_is_rejected_and_foreign_cache_files_are_untouched() {
     let mut bad = spill_config(&root, 1024);
     bad.segment_bytes = 8 * 1024;
     assert!(TraceSpill::start(bad).is_err());
+}
+
+/// Accepts a fixed number of bytes, then reports a full volume.
+struct FullAfter {
+    remaining: usize,
+}
+
+impl io::Write for FullAfter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let count = bytes.len().min(self.remaining);
+        self.remaining -= count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.remaining == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn recording_storage_full_mid_stream_is_reported_and_spill_and_trace_continue() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    // Room for the headers and a few packets only.
+    let writer = PcapNgWriter::new(FullAfter { remaining: 600 }, &interfaces()).unwrap();
+    let mut failing = Recorder::start(writer, 1024, BATCH_EVENTS).unwrap();
+    for data in all_batches() {
+        let _ = failing.try_submit(data.clone());
+        trace.append(&data);
+    }
+    let status = failing.finish(WAIT);
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
+    );
+    let evicted = trace.history.stats().evicted_events;
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert_eq!(stats.written_events, evicted);
+    assert_eq!((stats.write_errors, stats.storage_full_errors), (0, 0));
+    let (rows, gaps) = trace.spilled_rows();
+    assert!(gaps.is_empty());
+    assert_contiguous(&rows, 0);
+    assert_eq!(
+        trace.ram_rows().last().unwrap().id.sequence,
+        total_events() - 1
+    );
+}
+
+#[test]
+fn rolling_recording_failure_after_closed_segment_keeps_it_intact() {
+    let root = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let mut rolling = recorder(&root, CanRecordingFilter::default());
+    // The second segment cannot be created: stands in for a full volume at
+    // the segment boundary (the real ENOSPC kind is covered by `FullAfter`).
+    fs::create_dir(
+        root.recording()
+            .join("segment-00000000000000000002.pcapng.partial"),
+    )
+    .unwrap();
+    for data in all_batches() {
+        // Admission may or may not already be refused; Trace goes on.
+        let _ = rolling.try_submit(data.clone());
+        trace.append(&data);
+    }
+    let status = rolling.finish(WAIT);
+    assert!(matches!(status.phase, RecordingPhase::Incomplete(_)));
+    let segment = rolling.segment_status();
+    assert_eq!(segment.sealed_segments, 1);
+
+    // Segment 1 is closed, complete and readable; no marker was published.
+    let run = inspect_run(&root.recording(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(run.state, RunState::Incomplete);
+    assert_eq!(run.sealed_segments, 1);
+    assert_eq!(run.damaged_segments, 0);
+    assert_eq!(run.sealed_packets, segment.sealed_events);
+    assert!(!root.recording().join("recording.complete").exists());
+
+    // Trace capture and its spill saw every event regardless.
+    let evicted = trace.history.stats().evicted_events;
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert_eq!((stats.written_events, stats.write_errors), (evicted, 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_dev_full_makes_pcapng_writer_report_storage_full() {
+    let Ok(full) = fs::OpenOptions::new().write(true).open("/dev/full") else {
+        eprintln!("skipped: /dev/full not writable");
+        return;
+    };
+    let error = PcapNgWriter::new(full, &interfaces())
+        .err()
+        .expect("write must fail");
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
