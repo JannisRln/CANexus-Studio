@@ -141,7 +141,9 @@ fn prepare(config: &Mdf4RecordingConfig) -> io::Result<Routes> {
         if route.output_channel.get() >= u32::from(u16::MAX)
             || !outputs.insert(route.output_channel)
         {
-            return Err(invalid_input("duplicate or unrepresentable MDF4 output channel"));
+            return Err(invalid_input(
+                "duplicate or unrepresentable MDF4 output channel",
+            ));
         }
         let correlation = ClockCorrelation::new(c.clone())
             .map_err(|_| invalid_input("invalid MDF4 route calibration"))?;
@@ -373,7 +375,9 @@ impl Mdf4Recorder {
         if status.phase != RecordingPhase::Complete
             || !status.worker_exited
             || status.accepted_events != status.written_events
-            || progress.recorded_events.checked_add(progress.filtered_events)
+            || progress
+                .recorded_events
+                .checked_add(progress.filtered_events)
                 != Some(status.written_events)
         {
             return Err(io::Error::other("MDF4 recording is not complete"));

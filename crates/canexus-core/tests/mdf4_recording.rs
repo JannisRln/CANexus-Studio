@@ -261,7 +261,9 @@ fn invalid_clock_or_route_fails_closed_and_upstream_loss_never_publishes() {
         }
         input.submit(input.generation(), event).unwrap();
         session.advance_clock(Duration::from_millis(1)).unwrap();
-        recorder.try_submit(routing.recv_timeout(WAIT).unwrap()).unwrap();
+        recorder
+            .try_submit(routing.recv_timeout(WAIT).unwrap())
+            .unwrap();
         if case == 2 {
             wait_written(&recorder, 1);
             assert!(recorder.report_upstream_loss(1));
@@ -331,10 +333,12 @@ fn two_independent_clock_domains_require_explicit_common_reference_and_distinct_
         input.submit(input.generation(), *event).unwrap();
     }
     let delivery = routing.recv_timeout(WAIT).unwrap();
-    recorder.try_submit(CaptureBatch {
-        generation: delivery.generation,
-        batch: delivery.batch,
-    }).unwrap();
+    recorder
+        .try_submit(CaptureBatch {
+            generation: delivery.generation,
+            batch: delivery.batch,
+        })
+        .unwrap();
     assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
     recorder.publish_completion().unwrap();
     let frames = read(recorder.destination());
@@ -361,7 +365,9 @@ fn third_party_live_capture() {
         input.submit(input.generation(), event).unwrap();
     }
     for _ in 0..2 {
-        recorder.try_submit(routing.recv_timeout(WAIT).unwrap()).unwrap();
+        recorder
+            .try_submit(routing.recv_timeout(WAIT).unwrap())
+            .unwrap();
     }
     assert!(!session.stop().incomplete_delivery);
     assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
