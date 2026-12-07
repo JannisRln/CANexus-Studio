@@ -6,10 +6,11 @@ use std::{
     mem::size_of,
     path::Path,
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
+    app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
     can::{CanFormat, CanFrame},
     dbc::{
         import::{import_dbc, DbcImportError, DbcSeverity},
@@ -30,10 +31,7 @@ use canexus_core::{
         Recorder, RecordingPhase,
     },
     session::{
-        provider::{
-            CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport,
-            CONTRACT_VERSION,
-        },
+        provider::{CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport},
         FlushClock, SessionConfig,
     },
     time::{ClockDomainId, TimestampResolution},
@@ -138,9 +136,41 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
 }
 
 fn capture_providers(include_synthetic_ethernet: bool) -> Result<(), String> {
-    let providers = CaptureProviders::new(include_synthetic_ethernet);
+    // Discovery uses the same service as capture, with only read permission.
+    // These limits are never used to allocate a capture session.
+    let config = SessionConfig {
+        ingest: IngestConfig::new(1, 1, 1)
+            .map_err(|error| format!("Invalid discovery limits: {error:?}"))?,
+        flush_after: Duration::from_millis(1),
+        stop_grace: Duration::ZERO,
+        clock: FlushClock::Manual,
+    };
+    let mut service = AppService::new(
+        CaptureProviders::new(include_synthetic_ethernet),
+        config,
+        BatchBudget::new(1),
+    );
+    let project = service
+        .open_project(&[SOURCE])
+        .map_err(|error| format!("Cannot bind discovery project: {error:?}"))?;
+    let client = service
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .map_err(|error| format!("Cannot bind discovery client: {error:?}"))?;
+    service
+        .grant(client, Scope::Project(project), Permission::Discover)
+        .map_err(|error| format!("Cannot authorize provider discovery: {error:?}"))?;
+    let Reply::Providers(providers) = service
+        .dispatch(client, SERVICE_VERSION, Command::Discover(project))
+        .map_err(|error| format!("Cannot discover capture providers: {error:?}"))?
+    else {
+        return Err("Unexpected provider discovery reply".into());
+    };
     println!("provider\ttransport\tcontract_version\tcapture\tphysical_transmit\tphysical_device\tsynthetic_timestamps\tloss_reporting");
-    for descriptor in providers.discover() {
+    for descriptor in providers {
         print_provider(descriptor);
     }
     Ok(())
@@ -272,23 +302,46 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
     };
     let budget_bytes = BoundedIngest::<CanFrame>::batch_bytes(ingest)
         .map_err(|error| format!("Invalid batch size: {error:?}"))?;
-    let providers = CaptureProviders::new(false);
-    let started = providers
-        .start(
-            ProviderId::VirtualCan,
-            CONTRACT_VERSION,
-            config,
-            BatchBudget::new(budget_bytes),
-            &[SOURCE],
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        config,
+        BatchBudget::new(budget_bytes),
+    );
+    let project = service
+        .open_project(&[SOURCE])
+        .map_err(|error| format!("Cannot open fixture project: {error:?}"))?;
+    let client = service
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
         )
-        .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?;
-    let session = match started {
-        StartedProvider::Can(session) => session,
-        StartedProvider::Ethernet(_) => {
-            return Err(
-                "Cannot start virtual capture: provider returned unexpected transport".into(),
-            )
-        }
+        .map_err(|error| format!("Cannot bind CLI client: {error:?}"))?;
+    service
+        .grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .map_err(|error| format!("Cannot authorize fixture capture: {error:?}"))?;
+    let Reply::Started(handle) = service
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?
+    else {
+        return Err("Cannot start virtual capture: unexpected service reply".into());
+    };
+    service
+        .grant(client, Scope::Session(handle), Permission::StopCapture)
+        .map_err(|error| format!("Cannot authorize fixture stop: {error:?}"))?;
+    let Some(StartedProvider::Can(session)) = service.capture(handle) else {
+        return Err("Cannot start virtual capture: unexpected transport".into());
     };
     let receiver = session
         .subscribe(SOURCE, 1)
@@ -331,7 +384,12 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
     let delivery = receiver
         .recv_timeout(CAPTURE_TIMEOUT)
         .map_err(|error| format!("Capture delivery failed: {error}"))?;
-    let status = session.stop();
+    let Reply::Stopped(status) = service
+        .dispatch(client, SERVICE_VERSION, Command::StopCapture(handle))
+        .map_err(|error| format!("Cannot stop virtual capture: {error:?}"))?
+    else {
+        return Err("Cannot stop virtual capture: unexpected service reply".into());
+    };
     if status.incomplete_delivery {
         return Err("Capture ended with incomplete receiver delivery".into());
     }
