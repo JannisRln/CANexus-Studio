@@ -151,13 +151,35 @@ pub(crate) fn check_directory(
         }
     }
     if let Some(base) = recording_base.filter(|base| base.is_absolute()) {
-        let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let (cache, base) = (resolve(directory), resolve(base));
+        let (cache, base) = (
+            resolve_existing_prefix(directory),
+            resolve_existing_prefix(base),
+        );
         if cache.starts_with(&base) || base.starts_with(&cache) {
             return Err("Disk history directory must not overlap the recording directory".into());
         }
     }
     Ok(())
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the
+/// missing tail, so existing and not-yet-created paths compare in the same
+/// form (on Windows, `canonicalize` yields `\\?\` long paths).
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = fs::canonicalize(current) {
+            return tail.iter().rev().fold(resolved, |acc, part| acc.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// Health line of the spill; counters are cumulative since capture start.
