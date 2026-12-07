@@ -25,6 +25,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, BufWriter, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -47,7 +48,15 @@ use canexus_core::{
     trace_spill::{SpillError, SpillGap, SpillQuery, TraceSpill},
 };
 
-use crate::{capture::StoppedHistory, spill_pages};
+use crate::{
+    capture::StoppedHistory,
+    dbc_library::DbcSlot,
+    spill_pages,
+    trace_controls::TraceFilters,
+    trace_format::{TimeOrigins, ViewContext},
+    trace_projection::TraceRow,
+    trace_query::{HistorySource, QueryError},
+};
 
 /// Frames written between two cancellation checks.
 const CANCEL_STRIDE: u64 = 256;
@@ -57,6 +66,10 @@ const MAX_REPORT_GAPS: usize = 4096;
 const MAX_GAP_COMMENTS: usize = 16;
 /// Gap labels spelled out in the result message.
 const MAX_GAP_LABELS: usize = 3;
+/// Unscanned sequences below which the RAM view is taken without a tail scan.
+const SMALL_TAIL: u64 = 8192;
+/// Disk tail scans made without a RAM view before one is taken regardless.
+const MAX_TAIL_ROUNDS: u32 = 2;
 
 /// Output file format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,12 +130,54 @@ pub(crate) struct HistoryInput {
     pub(crate) spill: Option<Arc<TraceSpill>>,
 }
 
+/// The view's filters, applied per event ("matching rows only").
+///
+/// Events are judged one by one as chronological rows, exactly like the
+/// whole-history query does, so a Fixed-mode view cannot use this (its count
+/// and cycle filters need per-message aggregates).
+pub(crate) struct ExportFilter {
+    pub(crate) filters: TraceFilters,
+    pub(crate) origins: TimeOrigins,
+    pub(crate) dbc: Vec<DbcSlot>,
+}
+
+impl ExportFilter {
+    fn matches(&self, event: &Observed<CanFrame>) -> bool {
+        let ctx = ViewContext {
+            origins: Some(&self.origins),
+            dbc: &self.dbc,
+            ..ViewContext::default()
+        };
+        self.filters.matches(&TraceRow::new(event), &ctx)
+    }
+}
+
+/// Phases a test observer can pause a live export at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LivePhase {
+    /// The upper bound was read (newest sequence at export start).
+    Bound(Option<u64>),
+    /// The first disk scan is done; the RAM view is requested next.
+    BeforeRamView,
+}
+
+/// Retained history of a capture that may still be running.
+#[derive(Clone)]
+pub(crate) struct LiveInput {
+    pub(crate) source: HistorySource,
+    /// Called at each [`LivePhase`]; tests use it to hold the export still.
+    pub(crate) observer: Option<Arc<dyn Fn(LivePhase) + Send + Sync>>,
+}
+
 /// Frames to write.
 pub(crate) enum ExportInput {
     /// Frames copied from the view (bounded by the Trace page size).
     Frames(Vec<Observed<CanFrame>>),
     /// Retained history, streamed in bounded pages.
     History(HistoryInput),
+    /// Retained history of a running capture: a fixed upper bound, disk
+    /// first, then a short tail, then RAM, never pinning RAM for long.
+    Live(LiveInput),
 }
 
 /// Capture-level facts noted in the result so evicted history is never silent.
@@ -186,6 +241,8 @@ pub(crate) struct ExportRequest {
     pub(crate) path: PathBuf,
     pub(crate) input: ExportInput,
     pub(crate) notes: ExportNotes,
+    /// Writes only events matching the view's filters when set.
+    pub(crate) filter: Option<ExportFilter>,
     /// Explicit user choice to write inside an ECU project directory.
     pub(crate) allow_project: bool,
     /// Explicit user choice to replace an existing file.
@@ -229,6 +286,70 @@ pub(crate) struct ExportReport {
     pub(crate) gaps: Vec<SpillGap>,
     notes: ExportNotes,
     time: TimeNotes,
+    /// Events looked at (equals `frames` unless a filter was applied).
+    scanned: u64,
+    filtered: bool,
+    /// Facts of a live export; `None` for the other inputs.
+    live: Option<LiveFacts>,
+}
+
+/// What a live export can state about its own completeness.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveFacts {
+    /// Newest sequence at export start; later events are not included.
+    pub(crate) bound: Option<u64>,
+    /// Whether a disk history existed to take RAM evictions.
+    pub(crate) disk: bool,
+    /// Sequence ranges (inclusive) at or below the bound that were in
+    /// neither RAM nor the disk history when they were read.
+    pub(crate) unretained: Vec<(u64, u64)>,
+    /// The disk history could not be read; only RAM is in the file.
+    pub(crate) disk_error: Option<String>,
+}
+
+impl LiveFacts {
+    fn incomplete(&self) -> bool {
+        !self.unretained.is_empty() || self.disk_error.is_some()
+    }
+
+    /// Sentences common to the dialog text and the ASC comments.
+    fn sentences(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.push(match self.bound {
+            Some(bound) => format!(
+                "The capture was running: events up to sequence {bound} (the newest when the export started) are covered; newer events are not included"
+            ),
+            None => "The history was empty when the export started".to_owned(),
+        });
+        if !self.disk {
+            out.push(if self.unretained.is_empty() {
+                "Disk history is off: only RAM was exported".to_owned()
+            } else {
+                "Disk history is off: only RAM was exported; older events not retained".to_owned()
+            });
+        }
+        if let Some(error) = &self.disk_error {
+            out.push(format!(
+                "Disk history could not be read ({error}); only RAM is included"
+            ));
+        }
+        for &(first, last) in self.unretained.iter().take(MAX_GAP_LABELS) {
+            out.push(unretained_label(first, last));
+        }
+        if self.unretained.len() > MAX_GAP_LABELS {
+            out.push(format!(
+                "+{} more ranges not retained",
+                self.unretained.len() - MAX_GAP_LABELS
+            ));
+        }
+        out
+    }
+}
+
+fn unretained_label(first: u64, last: u64) -> String {
+    format!(
+        "Not retained: sequence {first}\u{2013}{last} was evicted from RAM and is not on disk (not yet written or no disk history)"
+    )
 }
 
 impl ExportReport {
@@ -240,6 +361,7 @@ impl ExportReport {
             || !self.gaps.is_empty()
             || !self.notes.page_gaps.is_empty()
             || (self.notes.evicted > 0 && !self.notes.disk_history)
+            || self.live.as_ref().is_some_and(LiveFacts::incomplete)
     }
 
     /// Result text shown in the dialog.
@@ -251,6 +373,19 @@ impl ExportReport {
             self.format.label(),
             self.path.display()
         );
+        if let Some(live) = &self.live {
+            for sentence in live.sentences() {
+                text.push(' ');
+                text.push_str(&sentence);
+                text.push('.');
+            }
+        }
+        if self.filtered {
+            text.push_str(&format!(
+                " Only events matching the view's filters were written ({} of {} events scanned).",
+                self.frames, self.scanned
+            ));
+        }
         if self.notes.evicted > 0 && !self.notes.disk_history {
             text.push_str(&format!(
                 " History gap: {} older events were evicted from RAM and no disk history was available.",
@@ -283,7 +418,9 @@ impl ExportReport {
         if gaps.len() > MAX_GAP_LABELS {
             text.push_str(&format!(" +{} more gaps.", gaps.len() - MAX_GAP_LABELS));
         }
-        if self.format == ExportFormat::Asc && self.has_gaps() {
+        if self.format == ExportFormat::Asc
+            && (self.has_gaps() || self.live.is_some() || self.filtered)
+        {
             text.push_str(" The gaps are also noted as // comments at the end of the file.");
         }
         text
@@ -291,14 +428,30 @@ impl ExportReport {
 
     /// ASC `//` comment lines describing the gaps; empty when there are none.
     fn asc_comments(&self) -> Vec<String> {
-        if !self.has_gaps() {
+        if !self.has_gaps() && self.live.is_none() && !self.filtered {
             return Vec::new();
         }
         let mut lines = vec![format!(
-            "// CANexus Studio export: {} frames, {}; the history is incomplete",
+            "// CANexus Studio export: {} frames, {}{}",
             self.frames,
-            self.scope.noun()
+            self.scope.noun(),
+            if self.has_gaps() {
+                "; the history is incomplete"
+            } else {
+                ""
+            }
         )];
+        if self.filtered {
+            lines.push(format!(
+                "// only events matching the view's filters ({} of {} scanned)",
+                self.frames, self.scanned
+            ));
+        }
+        if let Some(live) = &self.live {
+            for sentence in live.sentences() {
+                lines.push(format!("// {}", one_line(&sentence)));
+            }
+        }
         if self.notes.evicted > 0 && !self.notes.disk_history {
             lines.push(format!(
                 "// {} older events were evicted from RAM (no disk history)",
@@ -456,12 +609,17 @@ struct Streamed {
     gaps: BTreeMap<(u64, u64), SpillGap>,
     admitted: Option<u64>,
     time: TimeNotes,
+    scanned: u64,
+    live: Option<LiveFacts>,
 }
 
 struct Sink<'a> {
     writer: Writer,
     progress: &'a Progress,
     cancel: &'a CancelToken,
+    filter: Option<&'a ExportFilter>,
+    /// Events looked at, written or not.
+    scanned: u64,
     frames: u64,
     time: TimeNotes,
     domain: Option<canexus_core::time::ClockDomainId>,
@@ -470,8 +628,13 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn write(&mut self, event: &Observed<CanFrame>) -> Result<(), ExportError> {
-        if self.frames.is_multiple_of(CANCEL_STRIDE) && self.cancel.is_cancelled() {
+        if self.scanned.is_multiple_of(CANCEL_STRIDE) && self.cancel.is_cancelled() {
             return Err(ExportError::Cancelled);
+        }
+        self.scanned += 1;
+        self.progress.done.store(self.scanned, Ordering::Relaxed);
+        if self.filter.is_some_and(|filter| !filter.matches(event)) {
+            return Ok(());
         }
         self.writer.write(event).map_err(failed)?;
         let stamp = &event.timestamp;
@@ -490,7 +653,6 @@ impl Sink<'_> {
             self.last_ns = Some(ns);
         }
         self.frames += 1;
-        self.progress.done.store(self.frames, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -562,6 +724,220 @@ fn stream_history(
     Ok(())
 }
 
+/// Streams the history of a possibly running capture up to a fixed bound.
+///
+/// The bound is the newest sequence at the start. Phases, in the order of the
+/// whole-history query: the disk history first with no RAM batch held, a short
+/// tail scan of what was evicted meanwhile, then the RAM batches, each dropped
+/// as soon as it is written. A pinned batch keeps its memory charge, so RAM is
+/// only held for the final short phase and capture is never refused or blocked
+/// by the export. Ranges at or below the bound that no source could serve are
+/// returned as `unretained`; nothing is claimed complete beyond that.
+fn stream_live(
+    input: &LiveInput,
+    sink: &mut Sink<'_>,
+    gaps: &mut BTreeMap<(u64, u64), SpillGap>,
+) -> Result<LiveFacts, ExportError> {
+    let source = &input.source;
+    let observe = |phase| {
+        if let Some(observer) = &input.observer {
+            observer(phase);
+        }
+    };
+    let ram_error = |error: QueryError| match error {
+        QueryError::Cancelled => ExportError::Cancelled,
+        QueryError::Source(text) => failed(text),
+    };
+    // The bound: a short-lived view that is dropped before any scanning.
+    let first = source.ram_view(sink.cancel).map_err(ram_error)?;
+    let ram_newest = first.newest_sequence();
+    let ram_events = first.len() as u64;
+    drop(first);
+    let spill_newest = source
+        .spill
+        .as_ref()
+        .and_then(|spill| spill.stats().newest_sequence);
+    let bound = match (ram_newest, spill_newest) {
+        (Some(ram), Some(disk)) => Some(ram.max(disk)),
+        (ram, disk) => ram.or(disk),
+    };
+    let mut facts = LiveFacts {
+        bound,
+        disk: source.spill.is_some(),
+        ..LiveFacts::default()
+    };
+    observe(LivePhase::Bound(bound));
+    let Some(bound) = bound else {
+        return Ok(facts);
+    };
+    let spilled = source.spill.as_ref().map_or(0, |spill| {
+        let stats = spill.stats();
+        stats
+            .written_events
+            .saturating_sub(stats.quota_evicted_events)
+    });
+    sink.progress
+        .total
+        .store(ram_events.saturating_add(spilled), Ordering::Relaxed);
+
+    let mut scan = LiveScan {
+        sink,
+        bound,
+        last: None,
+    };
+    let mut disk_gaps: Vec<SpillGap> = Vec::new();
+    let mut disk_ok = true;
+    if let Some(spill) = &source.spill {
+        disk_ok = scan.spill(spill, 0, bound, &mut disk_gaps, &mut facts)?;
+    }
+    observe(LivePhase::BeforeRamView);
+    let mut round = 0;
+    let view = loop {
+        let view = source.ram_view(scan.sink.cancel).map_err(ram_error)?;
+        let (Some(spill), Some(oldest), true) = (&source.spill, view.oldest_sequence(), disk_ok)
+        else {
+            break view;
+        };
+        let from = scan.next_unseen();
+        if round >= MAX_TAIL_ROUNDS || oldest.saturating_sub(from) <= SMALL_TAIL {
+            break view;
+        }
+        drop(view);
+        round += 1;
+        let upper = (oldest - 1).min(bound);
+        disk_ok = scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
+    };
+    let ram_oldest = view.oldest_sequence();
+    // Batches evicted (and written) while the last scan ran sit between its
+    // end and the RAM view; read them so the two parts join without a gap.
+    if let (true, Some(spill), Some(oldest)) = (disk_ok, &source.spill, ram_oldest) {
+        let from = scan.next_unseen();
+        let upper = (oldest - 1).min(bound);
+        if oldest > 0 && from <= upper {
+            scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
+        }
+    }
+    // Whatever lies between the disk part and the RAM window (or below it,
+    // without a disk history) was evicted and could not be read back.
+    let hole_end = match ram_oldest {
+        Some(0) => None,
+        Some(oldest) => Some((oldest - 1).min(bound)),
+        None => Some(bound),
+    };
+    disk_gaps.sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
+    disk_gaps.dedup();
+    for gap in &disk_gaps {
+        if gaps.len() < MAX_REPORT_GAPS {
+            gaps.insert((gap.first_sequence, gap.last_sequence), *gap);
+        }
+    }
+    if let Some(end) = hole_end {
+        let from = scan.next_unseen();
+        if from <= end {
+            facts.unretained = subtract(from, end, &disk_gaps);
+            facts.unretained.truncate(MAX_REPORT_GAPS);
+        }
+    }
+    // RAM last; each batch is released as soon as it is written.
+    'ram: for batch in view.into_batches() {
+        for event in batch.events() {
+            if event.id.sequence > bound {
+                break 'ram;
+            }
+            scan.event(event)?;
+        }
+    }
+    Ok(facts)
+}
+
+/// Sequence ranges of `first..=last` not covered by any of `gaps` (sorted).
+fn subtract(first: u64, last: u64, gaps: &[SpillGap]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut cursor = first;
+    for gap in gaps {
+        if gap.last_sequence < cursor {
+            continue;
+        }
+        if gap.first_sequence > last {
+            break;
+        }
+        if gap.first_sequence > cursor {
+            out.push((cursor, gap.first_sequence - 1));
+        }
+        match gap.last_sequence.checked_add(1) {
+            Some(next) => cursor = cursor.max(next),
+            None => return out,
+        }
+        if cursor > last {
+            return out;
+        }
+    }
+    if cursor <= last {
+        out.push((cursor, last));
+    }
+    out
+}
+
+/// Disk, disk tail and RAM are disjoint; this keeps a race between them from
+/// writing an event twice and enforces the upper bound.
+struct LiveScan<'s, 'a> {
+    sink: &'s mut Sink<'a>,
+    bound: u64,
+    last: Option<u64>,
+}
+
+impl LiveScan<'_, '_> {
+    fn next_unseen(&self) -> u64 {
+        self.last.map_or(0, |seen| seen.saturating_add(1))
+    }
+
+    fn event(&mut self, event: &Observed<CanFrame>) -> Result<(), ExportError> {
+        let sequence = event.id.sequence;
+        if sequence > self.bound || self.last.is_some_and(|last| sequence <= last) {
+            return Ok(());
+        }
+        self.last = Some(sequence);
+        self.sink.write(event)
+    }
+
+    /// Streams `first..=last` of the disk history. Returns whether the disk
+    /// history could be read; a read failure is noted and RAM still exported.
+    fn spill(
+        &mut self,
+        spill: &TraceSpill,
+        first: u64,
+        last: u64,
+        gaps: &mut Vec<SpillGap>,
+        facts: &mut LiveFacts,
+    ) -> Result<bool, ExportError> {
+        let cancel = self.sink.cancel.clone();
+        let mut failure = None;
+        let result = spill.scan(first, last, Some(&cancel), |event| {
+            match self.event(&event) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => {
+                    failure = Some(error);
+                    ControlFlow::Break(())
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match result {
+            Ok(found) => {
+                gaps.extend(found);
+                Ok(true)
+            }
+            Err(SpillError::Cancelled) => Err(ExportError::Cancelled),
+            Err(error) => {
+                facts.disk_error.get_or_insert_with(|| format!("{error:?}"));
+                Ok(false)
+            }
+        }
+    }
+}
+
 /// Writes the request to its destination. Blocking; run it on a worker.
 pub(crate) fn run_export(
     request: ExportRequest,
@@ -590,6 +966,9 @@ pub(crate) fn run_export(
         gaps: streamed.gaps.into_values().collect(),
         notes: request.notes,
         time: streamed.time,
+        scanned: streamed.scanned,
+        filtered: request.filter.is_some(),
+        live: streamed.live,
     };
     if report.scope != ExportScope::AllRetained {
         report.missing = 0;
@@ -657,6 +1036,8 @@ fn write_part(
         writer: Writer::new(request.format, file).map_err(failed)?,
         progress,
         cancel,
+        filter: request.filter.as_ref(),
+        scanned: 0,
         frames: 0,
         time: TimeNotes::default(),
         domain: None,
@@ -669,6 +1050,9 @@ fn write_part(
             for event in frames {
                 sink.write(event)?;
             }
+        }
+        ExportInput::Live(input) => {
+            streamed.live = Some(stream_live(input, &mut sink, &mut streamed.gaps)?);
         }
         ExportInput::History(input) => {
             let history = input.archive.history();
@@ -693,6 +1077,7 @@ fn write_part(
         }
     }
     streamed.frames = sink.frames;
+    streamed.scanned = sink.scanned;
     streamed.time = sink.time;
     let mut out = sink.writer.finish().map_err(failed)?;
     out.flush().map_err(failed)?;
@@ -762,7 +1147,7 @@ mod tests {
         spill_pages::fixture,
     };
     use canexus_core::interchange::{asc::AscReader, blf::BlfReader};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn frames(count: u64) -> Vec<Observed<CanFrame>> {
         (0..count).map(frame).collect()
@@ -780,6 +1165,7 @@ mod tests {
             path,
             input,
             notes: ExportNotes::default(),
+            filter: None,
             allow_project: false,
             overwrite: false,
         }
@@ -1181,5 +1567,492 @@ mod tests {
             .unwrap()
             .1;
         assert_ne!(a, b);
+    }
+
+    // ---- live all-history export (REQ-TRACE-017, DEV-008) ----
+
+    use crate::trace_query::{tests::batch_of, HistorySource, RamSource};
+    use canexus_core::{
+        ingest::{BoundedIngest, IngestConfig, MemoryProfile, OverflowPolicy, ResourceManager},
+        trace_history::{HistoryLimits, TraceHistory},
+        trace_query::HistoryProbe,
+        trace_spill::TraceSpill,
+        SourceId,
+    };
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    const LIVE_BATCH: u64 = 8;
+
+    fn live_batch(index: u64) -> canexus_core::ingest::SharedBatch<CanFrame> {
+        let events: Vec<_> = (index * LIVE_BATCH..(index + 1) * LIVE_BATCH)
+            .map(frame)
+            .collect();
+        batch_of(&events)
+    }
+
+    /// A stand-in capture worker: appends batches into a 4-batch RAM history
+    /// (evictions go to `spill` if given) and answers history probes.
+    struct FakeCapture {
+        probe: HistoryProbe<CanFrame>,
+        appended: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeCapture {
+        fn start(spill: Option<&Arc<TraceSpill>>) -> Self {
+            let probe = HistoryProbe::<CanFrame>::new();
+            let appended = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let batch_bytes = LIVE_BATCH as usize * size_of::<Observed<CanFrame>>();
+            let mut history = TraceHistory::new(
+                SourceId::new(1),
+                HistoryLimits::new(batch_bytes * 4, 4, 128).unwrap(),
+            );
+            if let Some(spill) = spill {
+                history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
+            }
+            let (worker_probe, worker_appended, worker_stop) =
+                (probe.clone(), Arc::clone(&appended), Arc::clone(&stop));
+            let worker = thread::spawn(move || {
+                let mut index = 0;
+                while !worker_stop.load(Ordering::Relaxed) {
+                    history.append(live_batch(index)).unwrap();
+                    index += 1;
+                    worker_appended.store(index, Ordering::Relaxed);
+                    if worker_probe.has_request() {
+                        worker_probe.serve(&history);
+                    }
+                    thread::sleep(Duration::from_micros(300));
+                }
+            });
+            let capture = Self {
+                probe,
+                appended,
+                stop,
+                worker: Some(worker),
+            };
+            capture.wait_for(8);
+            capture
+        }
+
+        fn batches(&self) -> u64 {
+            self.appended.load(Ordering::Relaxed)
+        }
+
+        fn wait_for(&self, batches: u64) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.batches() < batches {
+                assert!(Instant::now() < deadline, "capture stalled");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn source(&self, spill: Option<&Arc<TraceSpill>>) -> HistorySource {
+            HistorySource {
+                ram: RamSource::Live(self.probe.clone()),
+                spill: spill.cloned(),
+            }
+        }
+
+        fn finish(mut self) -> u64 {
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take().unwrap().join().unwrap();
+            self.batches()
+        }
+    }
+
+    impl Drop for FakeCapture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn live_request(
+        path: PathBuf,
+        source: HistorySource,
+        observer: Option<Arc<dyn Fn(LivePhase) + Send + Sync>>,
+    ) -> ExportRequest {
+        request(
+            ExportFormat::Blf,
+            path,
+            ExportInput::Live(LiveInput { source, observer }),
+            ExportScope::AllRetained,
+        )
+    }
+
+    fn sequences_of(path: &Path) -> Vec<u64> {
+        read_back(ExportFormat::Blf, path)
+            .iter()
+            .map(|e| e.timestamp.elapsed_ns().unwrap() / STEP_NS)
+            .collect()
+    }
+
+    fn range_len(first: u64, last: u64) -> u64 {
+        last - first + 1
+    }
+
+    #[test]
+    fn live_export_during_capture_respects_the_bound_and_accounts_for_every_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Arc::new(
+            TraceSpill::start(fixture::config(&dir.path().join("spill"), 64 << 20)).unwrap(),
+        );
+        let capture = Arc::new(FakeCapture::start(Some(&spill)));
+        let bound = Arc::new(Mutex::new(None));
+        let started_at = capture.batches();
+        let (observed_capture, observed_bound) = (Arc::clone(&capture), Arc::clone(&bound));
+        let observer: Arc<dyn Fn(LivePhase) + Send + Sync> = Arc::new(move |phase| {
+            if let LivePhase::Bound(value) = phase {
+                *observed_bound.lock().unwrap() = value;
+                // Capture keeps evicting while the export is between phases.
+                let target = observed_capture.batches() + 80;
+                observed_capture.wait_for(target);
+            }
+        });
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("live.blf");
+        let report = export(live_request(
+            path.clone(),
+            capture.source(Some(&spill)),
+            Some(observer),
+        ))
+        .unwrap();
+        let bound = bound.lock().unwrap().expect("a bound was taken");
+        let total_batches = capture.batches();
+        assert!(
+            total_batches * LIVE_BATCH > bound + 1 + 80 * LIVE_BATCH - LIVE_BATCH,
+            "capture kept running after the bound"
+        );
+        assert!(bound + 1 >= started_at * LIVE_BATCH, "bound is as of start");
+        let written = sequences_of(&path);
+        assert_eq!(written.len() as u64, report.frames);
+        assert!(written.windows(2).all(|w| w[0] < w[1]), "sequence order");
+        assert!(
+            written.iter().all(|sequence| *sequence <= bound),
+            "no event above the bound"
+        );
+        // Every sequence up to the bound is written or named in a gap.
+        let facts = report.live.as_ref().unwrap();
+        assert_eq!(facts.bound, Some(bound));
+        let named: u64 = report
+            .gaps
+            .iter()
+            .map(|gap| range_len(gap.first_sequence, gap.last_sequence))
+            .chain(facts.unretained.iter().map(|&(a, b)| range_len(a, b)))
+            .sum();
+        assert!(report.frames <= bound + 1);
+        assert!(
+            report.frames + named > bound,
+            "{} written + {named} named < {}",
+            report.frames,
+            bound + 1
+        );
+        for &(first, last) in &facts.unretained {
+            assert!(
+                !written.iter().any(|s| (first..=last).contains(s)),
+                "an unretained range overlaps written events"
+            );
+        }
+        assert!(report
+            .message()
+            .contains(&format!("up to sequence {bound}")));
+        assert!(report.frames > 4 * LIVE_BATCH, "disk part present");
+        Arc::into_inner(capture).unwrap().finish();
+        spill.stop(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn live_export_without_disk_history_exports_ram_and_names_the_missing_range() {
+        let capture = FakeCapture::start(None);
+        let out = tempfile::tempdir().unwrap();
+        let mut req = live_request(out.path().join("ram.asc"), capture.source(None), None);
+        req.format = ExportFormat::Asc;
+        let report = export(req).unwrap();
+        capture.finish();
+        let facts = report.live.clone().unwrap();
+        assert!(!facts.disk);
+        let bound = facts.bound.unwrap();
+        assert_eq!(facts.unretained.len(), 1, "{facts:?}");
+        let (first, last) = facts.unretained[0];
+        assert_eq!(first, 0);
+        // Dense sequences: written plus named is exactly everything up to the bound.
+        assert_eq!(report.frames + range_len(first, last), bound + 1);
+        let written = read_back(ExportFormat::Asc, &out.path().join("ram.asc"));
+        let sequences: Vec<u64> = written
+            .iter()
+            .map(|e| e.timestamp.elapsed_ns().unwrap() / STEP_NS)
+            .collect();
+        if let Some(first_written) = sequences.first() {
+            assert_eq!(*first_written, last + 1);
+        }
+        assert!(sequences.iter().all(|sequence| *sequence <= bound));
+        assert!(report.frames <= 4 * LIVE_BATCH, "RAM window only");
+        let message = report.message();
+        assert!(message.contains("older events not retained"), "{message}");
+        assert!(message.contains("Disk history is off"), "{message}");
+        let text = fs::read_to_string(out.path().join("ram.asc")).unwrap();
+        assert!(text.contains("// Not retained: sequence 0"), "{text}");
+        assert!(text.contains("// Disk history is off"), "{text}");
+    }
+
+    #[test]
+    fn live_export_that_loses_its_whole_window_to_eviction_says_so() {
+        let capture = FakeCapture::start(None);
+        let (observed_appended, hold) = (Arc::clone(&capture.appended), 60);
+        // Capture evicts every event at or below the bound before the RAM view.
+        let observer: Arc<dyn Fn(LivePhase) + Send + Sync> = Arc::new(move |phase| {
+            if matches!(phase, LivePhase::Bound(_)) {
+                let target = observed_appended.load(Ordering::Relaxed) + hold;
+                while observed_appended.load(Ordering::Relaxed) < target {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let out = tempfile::tempdir().unwrap();
+        let report = export(live_request(
+            out.path().join("gone.blf"),
+            capture.source(None),
+            Some(observer),
+        ))
+        .unwrap();
+        capture.finish();
+        let facts = report.live.clone().unwrap();
+        let bound = facts.bound.unwrap();
+        assert_eq!(report.frames, 0, "nothing at or below the bound is left");
+        assert_eq!(facts.unretained, vec![(0, bound)]);
+        assert!(report.message().contains("Not retained"));
+    }
+
+    #[test]
+    fn live_export_under_a_tight_budget_never_pins_ram_and_capture_is_not_refused() {
+        let config = IngestConfig::new(64, 4, 1).unwrap();
+        let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+        let manager =
+            ResourceManager::new(MemoryProfile::new(16 * charge, charge, charge).unwrap());
+        let budget = manager.capture_budget();
+        let mut ingest =
+            BoundedIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
+        let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 4).unwrap();
+        ingest.start().unwrap();
+        let mut history = TraceHistory::new(
+            SourceId::new(1),
+            HistoryLimits::new(usize::MAX / 4, 4, 2048).unwrap(),
+        );
+        let probe = HistoryProbe::<CanFrame>::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let appended = Arc::new(AtomicU64::new(0));
+        let (worker_probe, worker_stop, worker_appended) =
+            (probe.clone(), Arc::clone(&stop), Arc::clone(&appended));
+        let worker = thread::spawn(move || {
+            let mut next = 0;
+            let mut refused = 0_u64;
+            while !worker_stop.load(Ordering::Relaxed) {
+                for _ in 0..64 {
+                    if ingest.push(frame(next)).is_err() {
+                        refused += 1;
+                    }
+                    next += 1;
+                }
+                while let Ok(batch) = receiver.try_recv() {
+                    history.append(batch).unwrap();
+                    worker_appended.fetch_add(1, Ordering::Relaxed);
+                }
+                if worker_probe.has_request() {
+                    worker_probe.serve(&history);
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+            ingest.shutdown().unwrap();
+            (refused, ingest.stats().rejected_events)
+        });
+        while appended.load(Ordering::Relaxed) < 8 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (observed_budget, observed_appended, observed_held) =
+            (budget.clone(), Arc::clone(&appended), Arc::clone(&held));
+        let observer: Arc<dyn Fn(LivePhase) + Send + Sync> = Arc::new(move |phase| {
+            // Stands in for a long disk scan between the disk part and the
+            // RAM view; capture keeps evicting meanwhile.
+            if phase == LivePhase::BeforeRamView {
+                let target = observed_appended.load(Ordering::Relaxed) + 60;
+                while observed_appended.load(Ordering::Relaxed) < target {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                observed_held
+                    .lock()
+                    .unwrap()
+                    .push(observed_budget.live_bytes());
+            }
+        });
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("tight.blf");
+        let source = HistorySource {
+            ram: RamSource::Live(probe),
+            spill: None,
+        };
+        let report = export(live_request(path.clone(), source, Some(observer))).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let (refused, rejected) = worker.join().unwrap();
+        let held = held.lock().unwrap().clone();
+        assert_eq!(held.len(), 1, "observer ran");
+        // 4 retained batches plus at most the batch being built or queued.
+        assert!(
+            held[0] <= 6 * charge,
+            "{} bytes live, charge {charge}",
+            held[0]
+        );
+        assert_eq!((refused, rejected), (0, 0), "capture was refused");
+        // Without a disk history everything evicted meanwhile is named, and
+        // what was written plus what was named is exactly the bounded range.
+        let facts = report.live.unwrap();
+        let named: u64 = facts.unretained.iter().map(|&(a, b)| range_len(a, b)).sum();
+        assert_eq!(report.frames + named, facts.bound.unwrap() + 1);
+        let sequences = sequences_of(&path);
+        assert!(sequences.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn live_export_can_be_cancelled_between_phases_without_a_file() {
+        let capture = FakeCapture::start(None);
+        let cancel = CancelToken::new();
+        let observer_cancel = cancel.clone();
+        let observer: Arc<dyn Fn(LivePhase) + Send + Sync> = Arc::new(move |phase| {
+            if phase == LivePhase::BeforeRamView {
+                observer_cancel.cancel();
+            }
+        });
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("never.blf");
+        let result = run_export(
+            live_request(path.clone(), capture.source(None), Some(observer)),
+            64,
+            &Progress::default(),
+            &cancel,
+        );
+        assert_eq!(result.unwrap_err(), ExportError::Cancelled);
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+        // Capture was not disturbed: it still answers.
+        let before = capture.batches();
+        capture.wait_for(before + 4);
+        capture.finish();
+    }
+
+    #[test]
+    fn live_export_reports_quota_gaps_and_evictions_that_never_reached_the_disk() {
+        // Quota-limited spill: disk gaps come from the spill itself.
+        let dir = tempfile::tempdir().unwrap();
+        let (spill, history) = fixture::evicted_history(dir.path(), 400, 16 * 1024);
+        let newest = history.newest().unwrap().sequence;
+        let source = HistorySource {
+            ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+            spill: Some(spill),
+        };
+        let out = tempfile::tempdir().unwrap();
+        let mut req = live_request(out.path().join("q.asc"), source, None);
+        req.format = ExportFormat::Asc;
+        let report = export(req).unwrap();
+        assert!(!report.gaps.is_empty(), "quota gap is reported");
+        let facts = report.live.clone().unwrap();
+        assert_eq!(facts.bound, Some(newest));
+        assert!(facts.unretained.is_empty(), "{facts:?}");
+        let named: u64 = report
+            .gaps
+            .iter()
+            .map(|g| range_len(g.first_sequence, g.last_sequence))
+            .sum();
+        assert!(report.frames + named > newest);
+        let message = report.message();
+        assert!(message.contains("Gap:"), "{message}");
+        assert!(message.contains("also noted as // comments"), "{message}");
+        let text = fs::read_to_string(out.path().join("q.asc")).unwrap();
+        assert!(text.contains("// Gap:"), "{text}");
+
+        // A disk history that never received the evicted batches: the
+        // hole is named even though a spill exists.
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Arc::new(TraceSpill::start(fixture::config(dir.path(), 16 << 20)).unwrap());
+        let batch_bytes = LIVE_BATCH as usize * size_of::<Observed<CanFrame>>();
+        let mut history = TraceHistory::new(
+            SourceId::new(1),
+            HistoryLimits::new(batch_bytes * 4, 4, 128).unwrap(),
+        );
+        for index in 0..20 {
+            history.append(live_batch(index)).unwrap();
+        }
+        let source = HistorySource {
+            ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+            spill: Some(Arc::clone(&spill)),
+        };
+        let mut req = live_request(out.path().join("h.csv"), source, None);
+        req.format = ExportFormat::Csv;
+        let report = export(req).unwrap();
+        spill.stop(Duration::from_secs(10));
+        let facts = report.live.clone().unwrap();
+        assert!(facts.disk);
+        assert_eq!(
+            facts.unretained,
+            vec![(0, 20 * LIVE_BATCH - 4 * LIVE_BATCH - 1)]
+        );
+        assert_eq!(report.frames, 4 * LIVE_BATCH);
+        let message = report.message();
+        assert!(message.contains("Not retained: sequence 0"), "{message}");
+        assert!(!message.contains("Disk history is off"), "{message}");
+    }
+
+    #[test]
+    fn matching_rows_only_applies_the_view_filters_and_reports_the_scope() {
+        let mut history = TraceHistory::new(
+            SourceId::new(1),
+            HistoryLimits::new(1 << 40, 1 << 20, 2048).unwrap(),
+        );
+        for index in 0..125 {
+            history.append(live_batch(index)).unwrap();
+        }
+        let source = crate::trace_query::tests::archive_source(history);
+        let controls = crate::trace_controls::ModeControls {
+            id: "100".into(),
+            ..Default::default()
+        };
+        let out = tempfile::tempdir().unwrap();
+        let mut filtered = live_request(out.path().join("f.csv"), source.clone(), None);
+        filtered.format = ExportFormat::Csv;
+        filtered.filter = Some(ExportFilter {
+            filters: controls.parse_filters().unwrap(),
+            origins: TimeOrigins::default(),
+            dbc: Vec::new(),
+        });
+        let report = export(filtered).unwrap();
+        // Frame i has ID 0x100 + i % 256: sequences 0, 256, 512 and 768 of 1000.
+        assert_eq!((report.frames, report.scanned), (4, 1000));
+        assert_eq!(csv_rows(&out.path().join("f.csv")).len(), 4);
+        let message = report.message();
+        assert!(message.contains("matching the view's filters"), "{message}");
+        let mut all = live_request(out.path().join("a.csv"), source, None);
+        all.format = ExportFormat::Csv;
+        let report = export(all).unwrap();
+        assert_eq!((report.frames, report.scanned), (1000, 1000));
+        assert!(!report.message().contains("matching"));
+    }
+
+    #[test]
+    fn subtract_leaves_only_ranges_no_gap_covers() {
+        let gap = |first, last| SpillGap {
+            first_sequence: first,
+            last_sequence: last,
+            events: last - first + 1,
+            reason: canexus_core::trace_spill::GapReason::QuotaEvicted,
+        };
+        assert_eq!(subtract(0, 9, &[]), vec![(0, 9)]);
+        assert_eq!(subtract(0, 9, &[gap(0, 9)]), Vec::<(u64, u64)>::new());
+        assert_eq!(
+            subtract(5, 20, &[gap(0, 7), gap(10, 12)]),
+            vec![(8, 9), (13, 20)]
+        );
+        assert_eq!(subtract(5, 9, &[gap(7, u64::MAX)]), vec![(5, 6)]);
     }
 }
