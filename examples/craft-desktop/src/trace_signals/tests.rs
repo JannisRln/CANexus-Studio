@@ -264,3 +264,12 @@ fn only_visible_lines_are_produced() {
     assert_eq!(tail.len(), 10);
     assert_eq!(tail[0], Line::Item(90));
 }
+
+#[test]
+fn live_end_offset_counts_child_lines() {
+    let layout = LineLayout::new(vec![Block {
+        merged_index: 2,
+        children: 4,
+    }]);
+    assert_eq!(live_end_offset(layout.total(10), 26.0), 14.0 * 26.0);
+}

@@ -384,6 +384,12 @@ impl LineLayout {
     }
 }
 
+/// Scroll offset that lands at the live end of `total_lines` display lines
+/// (frame rows plus child lines) of `row_height` points each.
+pub(crate) fn live_end_offset(total_lines: usize, row_height: f32) -> f32 {
+    total_lines as f32 * row_height
+}
+
 /// One visible display line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Line {

@@ -931,13 +931,6 @@ impl Panels<'_> {
                             ui.checkbox(visible, label);
                         }
                     }
-                    let mut expandable = trace.expansion.enabled;
-                    if ui
-                        .checkbox(&mut expandable, "Expandable signal rows")
-                        .changed()
-                    {
-                        trace.expansion.set_enabled(expandable);
-                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
@@ -950,6 +943,16 @@ impl Panels<'_> {
                                 .range(40.0..=500.0)
                                 .suffix(" px"),
                         );
+                    }
+                });
+                // Below the width fields so it never moves them.
+                ui.horizontal_wrapped(|ui| {
+                    let mut expandable = trace.expansion.enabled;
+                    if ui
+                        .checkbox(&mut expandable, "Expandable signal rows")
+                        .changed()
+                    {
+                        trace.expansion.set_enabled(expandable);
                     }
                 });
             }
@@ -1136,18 +1139,18 @@ impl Panels<'_> {
             // Each mode keeps its own scroll state: a Fixed offset must never be
             // inherited by a following chronological view, where it would read as
             // a manual scroll away from the live end and pause Follow.
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt(trace_scroll_id_salt(mode))
-                .stick_to_bottom(follow);
-            if std::mem::take(&mut trace.jump_to_live_pending) && follow {
-                let height = 25.0 + ui.spacing().item_spacing.y;
-                scroll = scroll.vertical_scroll_offset(merged.len() as f32 * height);
-            }
             // Expanded frames add fixed-height child lines to the row total; the
             // layout is empty (and free) while the option is off.
             let expandable = trace.expansion.enabled;
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(trace_scroll_id_salt(mode))
+                .stick_to_bottom(follow);
+            if std::mem::take(&mut trace.jump_to_live_pending) && follow {
+                let height = 25.0 + ui.spacing().item_spacing.y;
+                scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
+            }
             let scroll_output = scroll.show_rows(ui, 25.0, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
@@ -1189,6 +1192,12 @@ impl Panels<'_> {
                                 .scope_id(row_id)
                                 .layout(egui::Layout::left_to_right(egui::Align::Center));
                             ui.scope_builder(builder, |ui| {
+                                if expandable {
+                                    ui.allocate_space(egui::vec2(
+                                        trace_signals::DISCLOSURE_WIDTH,
+                                        trace_signals::LINE_HEIGHT,
+                                    ));
+                                }
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
