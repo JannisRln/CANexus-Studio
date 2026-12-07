@@ -16,8 +16,8 @@ use crate::{
     interchange::mdf4::{Mdf4ErrorKind, Mdf4Reader, Mdf4ReaderOptions, Mdf4Writer},
 };
 
-const MARKER: &str = "mdf4-recording.complete";
-const PENDING_MARKER: &str = "mdf4-recording.complete.partial";
+pub(super) const MARKER: &str = "mdf4-recording.complete";
+pub(super) const PENDING_MARKER: &str = "mdf4-recording.complete.partial";
 const VERSION: &str = "canexus-mdf4-recording-v1";
 const MAX_MARKER_BYTES: u64 = 256;
 const IO_BYTES: usize = 64 * 1024;
@@ -98,7 +98,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn segment_name(name: &str) -> Option<(u64, bool)> {
+pub(super) fn segment_name(name: &str) -> Option<(u64, bool)> {
     let name = name.strip_prefix("segment-")?;
     let (digits, pending) = if let Some(digits) = name.strip_suffix(".mf4.partial") {
         (digits, true)
@@ -112,7 +112,7 @@ fn segment_name(name: &str) -> Option<(u64, bool)> {
     (index != 0).then_some((index, pending))
 }
 
-fn segment_path(directory: &Path, index: u64) -> PathBuf {
+pub(super) fn segment_path(directory: &Path, index: u64) -> PathBuf {
     directory.join(format!("segment-{index:020}.mf4"))
 }
 
@@ -137,7 +137,7 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
     lines.next().is_none().then_some(counts)
 }
 
-fn read_marker(path: &Path) -> io::Result<Option<CompletionCounts>> {
+pub(super) fn read_marker(path: &Path) -> io::Result<Option<CompletionCounts>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_MARKER_BYTES + 1)
