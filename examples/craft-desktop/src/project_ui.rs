@@ -8,15 +8,17 @@
 //! kinds are listed with their status.
 
 use std::{
+    collections::BTreeMap,
     io,
     path::{Component, Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
+    time::{Duration, Instant},
 };
 
 use canexus_project::{
-    load, Diagnostic, LoadedProject, ProjectInput, ResolvedResource, ResourceKind, ResourceStatus,
-    Severity,
+    load, Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
+    ResourceWatch, RevisionedInput, Severity,
 };
 use eframe::egui;
 
@@ -24,6 +26,8 @@ use crate::channel_map_ui::ChannelMapUi;
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
+/// Metadata scans run off the UI thread, no more than once per interval.
+const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// A project load running on its own thread.
 struct ProjectJob {
@@ -38,7 +42,10 @@ impl ProjectJob {
         if path.len() > MAX_PATH_BYTES {
             return Err("Project path is too long".to_owned());
         }
-        let typed = PathBuf::from(path);
+        Ok(Self::start_path(PathBuf::from(path)))
+    }
+
+    fn start_path(typed: PathBuf) -> Self {
         let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
         let failed = sender.clone();
@@ -53,7 +60,7 @@ impl ProjectJob {
         if let Err(error) = spawned {
             let _ = failed.send(Err(format!("Cannot start project load: {error}")));
         }
-        Ok(Self { receiver, label })
+        Self { receiver, label }
     }
 
     fn poll(&self) -> Option<Result<LoadedProject, String>> {
@@ -67,6 +74,27 @@ impl ProjectJob {
     }
 }
 
+/// A single in-flight metadata scan tagged with the open-project generation.
+struct ResourceScanJob {
+    generation: u64,
+    receiver: mpsc::Receiver<Vec<ResourceChange>>,
+}
+
+impl ResourceScanJob {
+    fn start(watch: Arc<ResourceWatch>, generation: u64) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("project-resource-scan".into())
+            .spawn(move || {
+                let _ = sender.send(watch.scan());
+            })?;
+        Ok(Self {
+            generation,
+            receiver,
+        })
+    }
+}
+
 /// State of the project control.
 pub struct ProjectUi {
     path_text: String,
@@ -74,6 +102,12 @@ pub struct ProjectUi {
     open: Option<LoadedProject>,
     error: Option<String>,
     channels: ChannelMapUi,
+    watch: Option<Arc<ResourceWatch>>,
+    scan_job: Option<ResourceScanJob>,
+    watch_generation: u64,
+    next_scan: Instant,
+    changes: BTreeMap<(ResourceKind, usize), ResourceChange>,
+    scan_error: Option<String>,
 }
 
 impl ProjectUi {
@@ -92,14 +126,20 @@ impl ProjectUi {
             open: None,
             error: None,
             channels: ChannelMapUi::new(store_path),
+            watch: None,
+            scan_job: None,
+            watch_generation: 0,
+            next_scan: Instant::now(),
+            changes: BTreeMap::new(),
+            scan_error: None,
         }
     }
 
-    /// True while a project file or the mapping store is being read or written
+    /// True while a project, mapping operation or resource scan is in flight
     /// (repaint hint).
     #[must_use]
     pub fn is_loading(&self) -> bool {
-        self.job.is_some() || self.channels.is_busy()
+        self.job.is_some() || self.channels.is_busy() || self.scan_job.is_some()
     }
 
     /// Currently open project, if any.
@@ -129,29 +169,88 @@ impl ProjectUi {
         }
     }
 
-    /// Polls the background load. Returns the present DBC files of a newly
-    /// opened project; a failed load changes no state except the error text.
-    pub fn poll(&mut self) -> Option<Vec<ProjectInput>> {
+    /// Explicitly reloads the currently opened project, not the text field.
+    /// A failed reload leaves the existing project and revision warnings intact.
+    pub fn request_reload(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(project) = &self.open {
+            self.error = None;
+            self.job = Some(ProjectJob::start_path(
+                project.instance.project_file().to_path_buf(),
+            ));
+        }
+    }
+
+    /// Polls project loading and metadata scans. Only an explicit open or
+    /// reload publishes a new set of DBC inputs.
+    pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
         self.channels.poll(self.open.as_ref());
-        let result = self.job.as_ref()?.poll()?;
-        self.job = None;
-        match result {
-            Ok(project) => {
-                let dbcs = present_dbcs(&project);
-                self.channels.start_load(&project);
-                self.open = Some(project);
-                Some(dbcs)
+        let now = Instant::now();
+        if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
+            self.job = None;
+            match result {
+                Ok(project) => {
+                    let dbcs = present_dbcs(&project);
+                    self.watch_generation += 1;
+                    self.watch = Some(Arc::new(ResourceWatch::new(&project)));
+                    self.next_scan = now + RESOURCE_SCAN_INTERVAL;
+                    self.changes.clear();
+                    self.scan_error = None;
+                    self.channels.start_load(&project);
+                    self.open = Some(project);
+                    return Some(dbcs);
+                }
+                Err(error) => self.error = Some(error),
             }
-            Err(error) => {
-                self.error = Some(error);
-                None
+        }
+        self.poll_resource_scan(now);
+        None
+    }
+
+    fn poll_resource_scan(&mut self, now: Instant) {
+        // Keep the old scan in flight until it finishes even after switching
+        // projects: never create an unbounded queue of filesystem workers.
+        if let Some(job) = &self.scan_job {
+            match job.receiver.try_recv() {
+                Ok(changes) => {
+                    if job.generation == self.watch_generation {
+                        self.changes = changes
+                            .into_iter()
+                            .map(|change| ((change.kind, change.index), change))
+                            .collect();
+                        self.scan_error = None;
+                    }
+                    self.scan_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if job.generation == self.watch_generation {
+                        self.scan_error = Some("Resource scan worker stopped".into());
+                    }
+                    self.scan_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
             }
+            self.next_scan = now + RESOURCE_SCAN_INTERVAL;
+        }
+        if self.job.is_some() || now < self.next_scan {
+            return;
+        }
+        let Some(watch) = self.watch.as_ref().filter(|watch| !watch.is_empty()) else {
+            return;
+        };
+        self.next_scan = now + RESOURCE_SCAN_INTERVAL;
+        match ResourceScanJob::start(Arc::clone(watch), self.watch_generation) {
+            Ok(job) => self.scan_job = Some(job),
+            Err(error) => self.scan_error = Some(format!("Cannot start resource scan: {error}")),
         }
     }
 
     /// Draws the project row. `dbc_notes` are per-file DBC import failures.
     pub fn toolbar(&mut self, ui: &mut egui::Ui, dbc_notes: &[String], project_dbcs: usize) {
         let mut open = false;
+        let mut reload = false;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Project file");
             let edit = ui.add_enabled(
@@ -174,6 +273,16 @@ impl ProjectUi {
             {
                 open = true;
             }
+            if ui
+                .add_enabled(
+                    self.job.is_none() && self.open.is_some(),
+                    egui::Button::new("Reload project"),
+                )
+                .on_hover_text("Reload project resources; replaces the project DBC imports")
+                .clicked()
+            {
+                reload = true;
+            }
             if let Some(job) = &self.job {
                 ui.spinner();
                 ui.label(format!("Opening {}", job.label));
@@ -189,14 +298,31 @@ impl ProjectUi {
         if open {
             let path = self.path_text.clone();
             self.request_open(&path);
+        } else if reload {
+            self.request_reload();
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
         }
+        if !self.changes.is_empty() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "{} project resource(s) changed since opening. Reload project to apply updated files; existing DBC interpretations may be stale.",
+                    self.changes.len()
+                ),
+            );
+        }
+        if let Some(error) = &self.scan_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.watch.as_ref().is_some_and(|watch| !watch.is_empty()) {
+            ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
+        }
         if let Some(project) = &self.open {
             egui::CollapsingHeader::new("Project details")
                 .id_salt("project-details")
-                .show(ui, |ui| details(ui, project, dbc_notes));
+                .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
             egui::CollapsingHeader::new("Channel mappings")
                 .id_salt("project-channel-map")
                 .show(ui, |ui| self.channels.ui(ui));
@@ -248,12 +374,14 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 }
 
 /// Scoped inputs of present `dbc` resources, in project order.
-fn present_dbcs(project: &LoadedProject) -> Vec<ProjectInput> {
+fn present_dbcs(project: &LoadedProject) -> Vec<RevisionedInput> {
     project
         .resources
         .iter()
         .filter(|r| r.kind == ResourceKind::Dbc && r.status == ResourceStatus::Present)
-        .filter_map(|r| project.instance.input(&r.expression).ok())
+        .filter_map(|r| {
+            project.instance.input(&r.expression).ok()?.at_revision(r.revision)
+        })
         .collect()
 }
 
@@ -285,7 +413,11 @@ fn diagnostic_line(diagnostic: &Diagnostic) -> String {
     )
 }
 
-fn resource_line(resource: &ResolvedResource, project_dir: &Path) -> String {
+fn resource_line(
+    resource: &ResolvedResource,
+    project_dir: &Path,
+    change: Option<&ResourceChange>,
+) -> String {
     let shown = resource
         .path
         .strip_prefix(project_dir)
@@ -295,16 +427,27 @@ fn resource_line(resource: &ResolvedResource, project_dir: &Path) -> String {
     } else {
         " (listed, not applied yet)"
     };
+    let status = change.map_or(resource.status, |change| change.current.status());
+    let changed = if change.is_some() {
+        " (changed since open)"
+    } else {
+        ""
+    };
     format!(
-        "{} {}: {} [{}]{applied}",
+        "{} {}: {} [{}]{changed}{applied}",
         resource.kind.key(),
         resource.index,
         shown.display(),
-        status_label(resource.status)
+        status_label(status)
     )
 }
 
-fn details(ui: &mut egui::Ui, project: &LoadedProject, dbc_notes: &[String]) {
+fn details(
+    ui: &mut egui::Ui,
+    project: &LoadedProject,
+    dbc_notes: &[String],
+    changes: &BTreeMap<(ResourceKind, usize), ResourceChange>,
+) {
     let dir = project.instance.context().project_dir();
     ui.label(format!(
         "Project file: {}",
@@ -336,7 +479,11 @@ fn details(ui: &mut egui::Ui, project: &LoadedProject, dbc_notes: &[String]) {
         .max_height(120.0)
         .show(ui, |ui| {
             for resource in &project.resources {
-                ui.label(resource_line(resource, dir));
+                ui.label(resource_line(
+                    resource,
+                    dir,
+                    changes.get(&(resource.kind, resource.index)),
+                ));
             }
         });
 }
@@ -345,10 +492,7 @@ fn details(ui: &mut egui::Ui, project: &LoadedProject, dbc_notes: &[String]) {
 mod tests {
     use super::*;
     use crate::{dbc_library::DEMO_DBC, signals::SignalWorkspace};
-    use std::{
-        fs,
-        time::{Duration, Instant},
-    };
+    use std::fs;
 
     fn write_project(dir: &Path, toml: &str, dbcs: &[&str]) -> PathBuf {
         for name in dbcs {
