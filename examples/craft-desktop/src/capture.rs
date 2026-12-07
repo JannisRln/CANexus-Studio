@@ -1,8 +1,8 @@
 use crate::{
     bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
     hardware_source::{
-        bus_off_active, fatal_text, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
-        TxBridge, VECTOR_BACKEND,
+        bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
+        HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
@@ -1185,12 +1185,13 @@ fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(),
 /// error names the failed channel and the reason. Runs on the capture
 /// thread; the UI never waits for it.
 fn start_hardware(
-    request: &HardwareRequest,
+    authorized: &AuthorizedHardware,
     input: &canexus_core::session::TypedCaptureInput<CanFrame>,
     config: &SessionConfig,
     budget: &BatchBudget,
     command: &mpsc::Receiver<()>,
 ) -> Result<Option<HardwareRuntime>, String> {
+    let request = authorized.request();
     request.validate()?;
     let first = request.driver.load()?;
     let devices = first
@@ -1449,8 +1450,13 @@ const HARDWARE_WAIT: Duration = Duration::from_millis(2);
 /// It only creates the typed capture session that will receive frames. The
 /// service has authorized the exact endpoints first; the driver is loaded and
 /// the channels are opened afterwards by [`start_hardware`], never here, and
-/// no device is probed. The service owns no driver handle.
-struct VectorStarter;
+/// no device is probed. The hook binds the request to the authorized
+/// endpoints; [`start_hardware`] accepts only that bound request. The service owns no driver handle.
+struct VectorStarter {
+    request: HardwareRequest,
+    /// Receives the request bound to the authorized endpoints.
+    bound: Arc<Mutex<Option<AuthorizedHardware>>>,
+}
 
 impl PhysicalStarter for VectorStarter {
     fn backend(&self) -> &'static str {
@@ -1465,9 +1471,17 @@ impl PhysicalStarter for VectorStarter {
         &self,
         request: PhysicalStartRequest<'_>,
     ) -> Result<StartedProvider, PhysicalStartError> {
-        CaptureSession::start(request.config, request.budget, request.sources)
+        // Fail closed before any session exists: the request the device open
+        // will use must equal the authorized endpoints.
+        let bound = self
+            .request
+            .bind(request.endpoints)
+            .map_err(PhysicalStartError)?;
+        let session = CaptureSession::start(request.config, request.budget, request.sources)
             .map(StartedProvider::Can)
-            .map_err(|error| PhysicalStartError(format!("Cannot start capture: {error:?}")))
+            .map_err(|error| PhysicalStartError(format!("Cannot start capture: {error:?}")))?;
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound);
+        Ok(session)
     }
 }
 
@@ -1478,6 +1492,8 @@ impl PhysicalStarter for VectorStarter {
 struct CaptureRuntime {
     service: Box<AppService>,
     handle: SessionHandle,
+    /// Hardware request bound to the authorized endpoints (hardware only).
+    bound: Option<AuthorizedHardware>,
 }
 
 impl CaptureRuntime {
@@ -1491,9 +1507,13 @@ impl CaptureRuntime {
             config,
             budget,
         ));
-        if matches!(source, CaptureSource::Hardware(_)) {
+        let bound = Arc::new(Mutex::new(None));
+        if let CaptureSource::Hardware(request) = source {
             service
-                .register_physical(Box::new(VectorStarter))
+                .register_physical(Box::new(VectorStarter {
+                    request: request.clone(),
+                    bound: Arc::clone(&bound),
+                }))
                 .map_err(|error| format!("Cannot register hardware backend: {error:?}"))?;
         }
         let project = service
@@ -1550,7 +1570,16 @@ impl CaptureRuntime {
         // The worker is the owner, not a long-lived remote client. Its safety
         // stop must remain available independently of client lifetime.
         service.disconnect(client);
-        Ok(Self { service, handle })
+        let bound = bound.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if matches!(source, CaptureSource::Hardware(_)) && bound.is_none() {
+            let _ = service.stop_capture(handle);
+            return Err("Capture start did not bind the hardware request".into());
+        }
+        Ok(Self {
+            service,
+            handle,
+            bound,
+        })
     }
 
     fn session(&self) -> &CaptureSession {
@@ -1633,15 +1662,18 @@ fn run(
     let mut history = TraceHistory::new(SOURCE, limits);
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
-    let mut hw = match source {
-        CaptureSource::Virtual => None,
-        CaptureSource::Hardware(request) => {
-            match start_hardware(request, &input, &config, &budget, command)? {
+    let mut hw = match (source, capture_runtime.bound.as_ref()) {
+        (CaptureSource::Hardware(_), Some(authorized)) => {
+            match start_hardware(authorized, &input, &config, &budget, command)? {
                 Some(hw) => Some(hw),
                 // Stopped while the channels were opening: a normal stop.
                 None => return Ok(()),
             }
         }
+        (CaptureSource::Hardware(_), None) => {
+            return Err("Hardware capture has no authorized request".into());
+        }
+        (CaptureSource::Virtual, _) => None,
     };
     if let Some(hw) = &hw {
         *tx.adapters.lock().unwrap_or_else(PoisonError::into_inner) = hw.bridge.backend_handles();
@@ -2155,6 +2187,7 @@ fn project_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canexus_core::app_service::{AuditAction, PhysicalEndpoint, PhysicalSelection};
     use canexus_core::can::CanFormat;
     use std::fs;
     use std::time::Instant;
@@ -3560,7 +3593,6 @@ mod tests {
 
     #[test]
     fn hardware_start_goes_through_the_service_hook_and_is_audited() {
-        use canexus_core::app_service::AuditAction;
         let request = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::Transmit]);
         let selection = request.selection().unwrap();
         assert_eq!(selection.endpoints().len(), 2);
@@ -3620,6 +3652,96 @@ mod tests {
         let mut shared = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
         shared.channels[1].device = shared.channels[0].device;
         assert_eq!(shared.selection().unwrap().endpoints().len(), 1);
+    }
+
+    /// Dispatches `StartPhysical` for `granted` against a starter built from
+    /// `request`, as a mismatched host would.
+    fn start_with_granted(
+        request: &HardwareRequest,
+        granted: &[PhysicalEndpoint],
+    ) -> (
+        Result<Reply, ServiceError>,
+        AppService,
+        Arc<Mutex<Option<AuthorizedHardware>>>,
+    ) {
+        let bound = Arc::new(Mutex::new(None));
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            runtime_config(),
+            BatchBudget::new(1 << 20),
+        );
+        service
+            .register_physical(Box::new(VectorStarter {
+                request: request.clone(),
+                bound: Arc::clone(&bound),
+            }))
+            .unwrap();
+        let project = service.open_project(&[SOURCE]).unwrap();
+        let client = service
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        for endpoint in granted {
+            service
+                .grant(
+                    client,
+                    Scope::Project(project),
+                    Permission::StartPhysical(*endpoint),
+                )
+                .unwrap();
+        }
+        let selection = PhysicalSelection::new(granted).unwrap();
+        let reply = service.dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartPhysical { project, selection },
+        );
+        (reply, service, bound)
+    }
+
+    #[test]
+    fn mismatched_authorized_selection_is_refused_before_any_session() {
+        // Unused shim: a refused start must never reach the driver loader.
+        let request = pure_hardware_request(&[OpenMode::ListenOnly]);
+        let mut other = request.clone();
+        other.channels[0].device.channel += 1;
+        let (reply, service, bound) = start_with_granted(&request, &[other.channels[0].endpoint()]);
+        assert!(matches!(reply, Err(ServiceError::Physical(_))));
+        assert!(bound.lock().unwrap().is_none());
+        assert_eq!(
+            service
+                .audit()
+                .filter(|e| e.outcome.is_ok() && matches!(e.action, AuditAction::Command(_)))
+                .count(),
+            0
+        );
+        // The matching grant binds and exposes the identical request.
+        let (reply, _service, bound) =
+            start_with_granted(&request, &[request.channels[0].endpoint()]);
+        assert!(matches!(reply, Ok(Reply::Started(_))));
+        assert!(bound.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn listen_only_grant_cannot_open_transmit_capable() {
+        let listen = pure_hardware_request(&[OpenMode::ListenOnly]);
+        let mut transmit = listen.clone();
+        transmit.channels[0].mode = OpenMode::Transmit;
+        assert!(transmit.bind(&[listen.channels[0].endpoint()]).is_err());
+        assert!(listen.bind(&[transmit.channels[0].endpoint()]).is_err());
+        let (reply, _service, bound) =
+            start_with_granted(&transmit, &[listen.channels[0].endpoint()]);
+        assert!(matches!(reply, Err(ServiceError::Physical(_))));
+        assert!(bound.lock().unwrap().is_none());
+        // Extra or missing endpoints are not 1:1 either.
+        let two = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
+        assert!(two.bind(&[two.channels[0].endpoint()]).is_err());
+        assert!(listen
+            .bind(&[two.channels[0].endpoint(), two.channels[1].endpoint()])
+            .is_err());
     }
 
     fn start_hardware_capture(mode: OpenMode) -> (Capture, Arc<Mutex<Snapshot>>) {

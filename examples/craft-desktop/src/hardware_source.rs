@@ -294,6 +294,25 @@ impl HardwareRequest {
             .map_err(|error| format!("Invalid hardware selection: {:?}", error.kind()))
     }
 
+    /// Binds this request to the endpoints the application service
+    /// authorized. The result is the only value the device open accepts.
+    ///
+    /// # Errors
+    ///
+    /// A readable message when the request does not map 1:1 onto the
+    /// authorized endpoints: a channel without a matching endpoint (different
+    /// channel, or transmit-capable where only listen-only was granted) or an
+    /// authorized endpoint no channel uses.
+    pub fn bind(&self, authorized: &[PhysicalEndpoint]) -> Result<AuthorizedHardware, String> {
+        let wanted = self.selection()?;
+        let exact = wanted.endpoints().len() == authorized.len()
+            && wanted.endpoints().iter().all(|e| authorized.contains(e));
+        if !exact {
+            return Err("Hardware request does not match the authorized capture endpoints".into());
+        }
+        Ok(AuthorizedHardware(self.clone()))
+    }
+
     /// The transmit target of this request.
     #[must_use]
     pub fn target(&self) -> TxTarget {
@@ -308,6 +327,21 @@ impl HardwareRequest {
                 })
                 .collect(),
         }
+    }
+}
+
+/// A [`HardwareRequest`] proven to match exactly the endpoints the
+/// application service authorized. Only [`HardwareRequest::bind`] creates it,
+/// and the device open requires it, so an unauthorized channel or open mode
+/// cannot reach the driver.
+#[derive(Clone, Debug)]
+pub struct AuthorizedHardware(HardwareRequest);
+
+impl AuthorizedHardware {
+    /// The authorized request (driver, channels, timing).
+    #[must_use]
+    pub fn request(&self) -> &HardwareRequest {
+        &self.0
     }
 }
 
