@@ -126,8 +126,11 @@ fn snapshot(path: &Path, index: usize) -> Result<ElfArtifact, Failure> {
 fn parse_list(args: &[OsString]) -> Result<ListOptions<'_>, Failure> {
     let mut options = ListOptions::default();
     let mut seen = 0u8;
-    let mut pairs = args.chunks_exact(2);
-    for pair in &mut pairs {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(Failure::Usage("missing elf-list option value"));
+    }
+    for pair in pairs {
         let bit = match text(&pair[0])? {
             "--table" => {
                 options.table = match text(&pair[1])? {
@@ -161,9 +164,6 @@ fn parse_list(args: &[OsString]) -> Result<ListOptions<'_>, Failure> {
             return Err(Failure::Usage("duplicate elf-list option"));
         }
         seen |= bit;
-    }
-    if !pairs.remainder().is_empty() {
-        return Err(Failure::Usage("missing elf-list option value"));
     }
     Ok(options)
 }
