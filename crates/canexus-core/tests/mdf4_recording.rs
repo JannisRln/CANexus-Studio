@@ -708,7 +708,10 @@ fn inventory_missing_marker_and_gaps_require_explicit_prefix_mode() {
     let temp = TempDir::new();
     let path = inventory_fixture(&temp, "gap", false);
     let cancel = AtomicBool::new(false);
-    assert_eq!(inspect_run(&path, &cancel).unwrap().state, RunState::Incomplete);
+    assert_eq!(
+        inspect_run(&path, &cancel).unwrap().state,
+        RunState::Incomplete
+    );
     fs::remove_file(segment_path(&path, 3)).unwrap();
     let report = inspect_run(&path, &cancel).unwrap();
     assert_eq!(report.missing_segments, 1);
@@ -758,13 +761,24 @@ fn inventory_never_double_counts_pending_files_and_detects_unknown_entries() {
     let marker = path.join("mdf4-recording.complete");
     let pending_marker = path.join("mdf4-recording.complete.partial");
     fs::copy(&marker, &pending_marker).unwrap();
-    assert_eq!(inspect_run(&path, &cancel).unwrap().state, RunState::Committed);
+    assert_eq!(
+        inspect_run(&path, &cancel).unwrap().state,
+        RunState::Committed
+    );
     let segment = segment_path(&path, 1);
-    fs::copy(&segment, path.join("segment-00000000000000000001.mf4.partial")).unwrap();
+    fs::copy(
+        &segment,
+        path.join("segment-00000000000000000001.mf4.partial"),
+    )
+    .unwrap();
     let mut bytes = fs::read(&segment).unwrap();
     bytes[60..62].copy_from_slice(&3_u16.to_le_bytes());
     fs::write(path.join("segment-00000000000000000005.mf4.partial"), bytes).unwrap();
-    fs::write(path.join("segment-00000000000000000006.mf4.partial"), b"bad").unwrap();
+    fs::write(
+        path.join("segment-00000000000000000006.mf4.partial"),
+        b"bad",
+    )
+    .unwrap();
     fs::create_dir(path.join("unknown")).unwrap();
     let report = inspect_run(&path, &cancel).unwrap();
     assert_eq!(report.state, RunState::Inconsistent);

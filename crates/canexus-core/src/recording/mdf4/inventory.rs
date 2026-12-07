@@ -294,16 +294,14 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
             report.pending_segments = add(report.pending_segments, 1)?;
             match scan_segment(&path, cancel) {
                 Ok(_) => {
-                    report.finalized_pending_segments =
-                        add(report.finalized_pending_segments, 1)?;
+                    report.finalized_pending_segments = add(report.finalized_pending_segments, 1)?;
                 }
                 Err(error) if structural(&error) => {
                     if unfinalized(&path)? {
                         report.unfinalized_pending_segments =
                             add(report.unfinalized_pending_segments, 1)?;
                     } else {
-                        report.damaged_pending_segments =
-                            add(report.damaged_pending_segments, 1)?;
+                        report.damaged_pending_segments = add(report.damaged_pending_segments, 1)?;
                     }
                 }
                 Err(error) => return Err(error),
