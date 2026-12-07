@@ -125,10 +125,7 @@ fn firmware(config: Build) -> Vec<u8> {
     info.push(3);
     string(&mut info, b"Motor");
     info.push(16);
-    let mut members = [
-        (&b"speed"[..], config.member_offset),
-        (&b"counter"[..], 12),
-    ];
+    let mut members = [(&b"speed"[..], config.member_offset), (&b"counter"[..], 12)];
     if config.reverse_members {
         members.reverse();
     }
@@ -148,10 +145,7 @@ fn firmware(config: Build) -> Vec<u8> {
     let array = info.len() as u64;
     info.push(6);
     push(&mut info, alias, 4, big);
-    info.extend_from_slice(&[
-        config.dims[0] * config.dims[1] * 4,
-        config.order,
-    ]);
+    info.extend_from_slice(&[config.dims[0] * config.dims[1] * 4, config.order]);
     for count in config.dims {
         info.extend_from_slice(&[7, count, config.lower]);
     }
@@ -263,10 +257,7 @@ fn relocation_is_not_confused_with_die_offset_or_debug_member_order() {
 #[test]
 fn signedness_byte_order_and_nested_member_representation_changes_are_detected() {
     let a = Build::default();
-    let signed = Build {
-        encoding: 5,
-        ..a
-    };
+    let signed = Build { encoding: 5, ..a };
     for root in ["value", "motor", "table"] {
         assert_eq!(
             compare_builds(a, signed, &key(root), Limits::default()).outcome,

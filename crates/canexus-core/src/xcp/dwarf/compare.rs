@@ -5,8 +5,7 @@
 //! No address, DIE offset or host ABI is used as a type identity.
 
 use super::{
-    dimension_length, is_declaration, size, wide_number, Catalog, DieId, Fact, Kind, Location,
-    Node,
+    dimension_length, is_declaration, size, wide_number, Catalog, DieId, Fact, Kind, Location, Node,
 };
 use crate::xcp::{
     metadata::{self, ResolutionError, Resolved, SymbolKey},
@@ -130,9 +129,7 @@ pub fn compare(
     let a_facts = a.as_ref().map(BindingFacts::from_resolved).map_err(|e| *e);
     let b_facts = b.as_ref().map(BindingFacts::from_resolved).map_err(|e| *e);
     let outcome = match (&a, &b, a_facts, b_facts) {
-        (Ok(a), Ok(b), Ok(af), Ok(bf)) => {
-            compare_resolved(before, after, a, b, af, bf, limits)
-        }
+        (Ok(a), Ok(b), Ok(af), Ok(bf)) => compare_resolved(before, after, a, b, af, bf, limits),
         _ => Outcome::Unresolved,
     };
     Comparison {
@@ -151,10 +148,7 @@ fn compare_resolved(
     bf: BindingFacts,
     limits: Limits,
 ) -> Outcome {
-    if limits.max_nodes == 0
-        || limits.max_nodes > MAX_NODES
-        || limits.max_depth > MAX_DEPTH
-    {
+    if limits.max_nodes == 0 || limits.max_nodes > MAX_NODES || limits.max_depth > MAX_DEPTH {
         return Outcome::Indeterminate {
             before: Some(LayoutError::InvalidBudget),
             after: Some(LayoutError::InvalidBudget),
@@ -324,9 +318,7 @@ impl<'elf> Builder<'_, 'elf> {
                 Kind::Restrict => qualifiers |= 4,
                 _ => break node,
             }
-            if node.byte_size != Fact::Missing
-                || self.catalog.children(node.id).next().is_some()
-            {
+            if node.byte_size != Fact::Missing || self.catalog.children(node.id).next().is_some() {
                 return Err(LayoutError::Unsupported);
             }
             id = reference(node)?;
@@ -450,8 +442,8 @@ impl<'elf> Builder<'_, 'elf> {
                 Fact::Missing if c_language => 0,
                 _ => return Err(LayoutError::Unsupported),
             };
-            let count = dimension_length(dimension, c_language)
-                .map_err(|_| LayoutError::InvalidLayout)?;
+            let count =
+                dimension_length(dimension, c_language).map_err(|_| LayoutError::InvalidLayout)?;
             if count == 0 {
                 return Err(LayoutError::InvalidLayout);
             }
