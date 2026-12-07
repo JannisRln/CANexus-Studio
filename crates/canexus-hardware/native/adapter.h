@@ -30,7 +30,12 @@ static_assert(sizeof(Record) == 80);
 // 3 bus health, 4 other event, -1 fatal.
 // Open modes: CX_MODE_LISTEN_ONLY never transmits; CX_MODE_TRANSMIT opens the
 // channel with exclusive configuration rights and normal (acknowledging)
-// output. Open never arms transmission: arming is a host-side session
+// output: the controller ACKs other nodes' frames from open on, even while
+// the host is disarmed, but no frame is ever sent before an explicit arm.
+// Listen-only is silent only when init access is granted; in shared mode
+// (CX_CAP_NO_INIT) the owner's output mode applies and nothing is changed.
+// Timestamps: one clock domain per capture (Vector Classic uses the raw event
+// timestamp, FD uses the synchronized one). Open never arms transmission: arming is a host-side session
 // decision (DEV-DEC-016); cx_transmit only refuses or executes.
 // Transmit status values: 0 accepted by the driver queue (not a bus
 // confirmation), 1 driver queue full (nothing queued, never blocks),

@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle, Thread},
@@ -86,12 +86,18 @@ pub struct TxReport {
 struct TxJob {
     request: RequestId,
     frame: CanFrame,
+    /// Arm generation at submission; a job from an earlier arm period is
+    /// never sent after a disarm and re-arm.
+    generation: u64,
 }
 
 struct TxShared {
     /// Whether the worker was opened with [`OpenMode::Transmit`].
     allowed: bool,
     armed: AtomicBool,
+    /// Bumped by every arm and disarm.
+    generation: AtomicU64,
+    /// Set only while holding the queue lock (see `submit` / `flush_tx`).
     closed: AtomicBool,
     queue: Mutex<VecDeque<TxJob>>,
     reports: Mutex<VecDeque<TxReport>>,
@@ -150,6 +156,7 @@ impl TxHandle {
         if self.0.closed.load(Ordering::Acquire) {
             return Err(TxFault::Disconnected);
         }
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
         self.0.armed.store(true, Ordering::Release);
         self.0.wake();
         Ok(())
@@ -159,6 +166,7 @@ impl TxHandle {
     /// being sent. Always available.
     pub fn disarm(&self) {
         self.0.armed.store(false, Ordering::Release);
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
         self.0.wake();
     }
 
@@ -168,18 +176,25 @@ impl TxHandle {
         if !self.0.allowed {
             return Err(TxFault::RxOnly);
         }
-        if self.0.closed.load(Ordering::Acquire) {
-            return Err(TxFault::Disconnected);
-        }
-        if !self.0.armed.load(Ordering::Acquire) {
-            return Err(TxFault::Disarmed);
-        }
         {
+            // `closed` is checked and set under the queue lock, so a job is
+            // either rejected here or drained and reported by `flush_tx`.
             let mut queue = lock(&self.0.queue);
+            if self.0.closed.load(Ordering::Acquire) {
+                return Err(TxFault::Disconnected);
+            }
+            if !self.0.armed.load(Ordering::Acquire) {
+                return Err(TxFault::Disarmed);
+            }
             if queue.len() >= TX_QUEUE_CAPACITY {
                 return Err(TxFault::QueueFull);
             }
-            queue.push_back(TxJob { request, frame });
+            let generation = self.0.generation.load(Ordering::Acquire);
+            queue.push_back(TxJob {
+                request,
+                frame,
+                generation,
+            });
         }
         self.0.wake();
         Ok(())
@@ -315,6 +330,7 @@ impl CaptureWorker {
         let shared = Arc::new(TxShared {
             allowed: config.mode == OpenMode::Transmit,
             armed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             queue: Mutex::new(VecDeque::new()),
             reports: Mutex::new(VecDeque::new()),
@@ -378,6 +394,9 @@ impl CaptureWorker {
 }
 
 impl Drop for CaptureWorker {
+    /// Requests stop but does not join: a hung vendor driver must not block
+    /// the dropping thread. The worker closes the channel itself and the end
+    /// guard marks transmission closed; call `stop()` for a joined shutdown.
     fn drop(&mut self) {
         self.request_stop();
     }
@@ -394,9 +413,13 @@ fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) 
         let Some(job) = lock(&tx.queue).pop_front() else {
             break;
         };
-        let armed = tx.armed.load(Ordering::Acquire);
+        let armed = tx.armed.load(Ordering::Acquire)
+            && job.generation == tx.generation.load(Ordering::Acquire);
         if !armed {
-            channel.disarm_tx();
+            // Not armed, or queued in an earlier arm period: never sent.
+            if !tx.armed.load(Ordering::Acquire) {
+                channel.disarm_tx();
+            }
             health.tx_failed = health.tx_failed.saturating_add(1);
             tx.report(job.request, Err(TxFault::Disarmed));
             continue;
@@ -439,13 +462,29 @@ fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) 
 /// Reports every still-queued frame as failed; used when the worker ends.
 fn flush_tx(tx: &TxShared, health: &mut Health) {
     tx.armed.store(false, Ordering::Release);
+    let mut queue = lock(&tx.queue);
     tx.closed.store(true, Ordering::Release);
-    loop {
-        let Some(job) = lock(&tx.queue).pop_front() else {
-            break;
-        };
+    while let Some(job) = queue.pop_front() {
         health.tx_failed = health.tx_failed.saturating_add(1);
         tx.report(job.request, Err(TxFault::Disconnected));
+    }
+}
+
+/// Marks the worker closed and reports queued frames even if `run` panics.
+struct EndGuard<'a> {
+    tx: &'a TxShared,
+    health: &'a Mutex<Health>,
+}
+
+impl Drop for EndGuard<'_> {
+    fn drop(&mut self) {
+        let mut health = Health::default();
+        flush_tx(self.tx, &mut health);
+        if thread::panicking() {
+            let mut shared = lock(self.health);
+            shared.phase = Phase::Faulted;
+            shared.fault = Some(Fault::Other);
+        }
     }
 }
 
@@ -457,6 +496,7 @@ fn run(
     shared: &Mutex<Health>,
     tx: &TxShared,
 ) {
+    let _end = EndGuard { tx, health: shared };
     let mut health = Health::default();
     if cancel.load(Ordering::Acquire) {
         health.phase = Phase::Stopped;
@@ -555,4 +595,71 @@ fn run(
         Phase::Stopped
     };
     publish(shared, health);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        transmit::{TargetKind, TxAuthorization, TxConfig, TxJobSpec, TxScheduler},
+    };
+
+    fn handle() -> TxHandle {
+        TxHandle(Arc::new(TxShared {
+            allowed: true,
+            armed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+            reports: Mutex::new(VecDeque::new()),
+            dropped_reports: Mutex::new(0),
+            worker: Mutex::new(None),
+        }))
+    }
+
+    fn request() -> (RequestId, CanFrame) {
+        let channel = ChannelId::new(1);
+        let frame =
+            CanFrame::new(CanId::standard(1).unwrap(), CanFrameFlags::CLASSIC, 0, &[]).unwrap();
+        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        scheduler
+            .register_channel(channel, TargetKind::Physical)
+            .unwrap();
+        let auth = TxAuthorization::new([channel]).with_allow_physical(true);
+        scheduler
+            .start(TxJobSpec::OneShot { channel, frame }, &auth, Duration::ZERO)
+            .unwrap();
+        let request = scheduler.poll(Duration::ZERO).unwrap().remove(0);
+        (request.request, frame)
+    }
+
+    #[test]
+    fn jobs_from_an_earlier_arm_period_are_stale_after_rearm() {
+        let tx = handle();
+        let (id, frame) = request();
+        tx.arm().unwrap();
+        tx.submit(id, frame).unwrap();
+        tx.disarm();
+        tx.arm().unwrap();
+        let job = lock(&tx.0.queue).pop_front().unwrap();
+        assert_ne!(job.generation, tx.0.generation.load(Ordering::Acquire));
+        tx.submit(id, frame).unwrap();
+        let fresh = lock(&tx.0.queue).pop_front().unwrap();
+        assert_eq!(fresh.generation, tx.0.generation.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn submit_after_close_is_refused_and_queued_jobs_are_reported() {
+        let tx = handle();
+        let (id, frame) = request();
+        tx.arm().unwrap();
+        tx.submit(id, frame).unwrap();
+        flush_tx(&tx.0, &mut Health::default());
+        assert_eq!(tx.submit(id, frame), Err(TxFault::Disconnected));
+        let reports = tx.take_reports(8);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].result, Err(TxFault::Disconnected));
+        assert_eq!(tx.queued(), 0);
+    }
 }
