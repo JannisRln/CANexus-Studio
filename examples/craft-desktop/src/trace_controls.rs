@@ -3,6 +3,9 @@ use std::ops::RangeInclusive;
 use canexus_core::can::CanFormat;
 use serde::{Deserialize, Serialize};
 
+use canexus_core::event::EventDirection;
+
+use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
 use crate::trace_projection::{TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -16,21 +19,49 @@ pub(crate) enum Column {
     Data,
     Count,
     Cycle,
+    /// Time since the previous frame with the same ID on the same channel.
+    Delta,
+    /// Direction (Rx/Tx).
+    Dir,
+    /// Message name from the loaded DBC.
+    Name,
+    /// On-wire data length code.
+    Dlc,
+    /// Payload bytes, shown where they differ from the DLC.
+    Length,
+    /// FD, BRS, ESI and RTR flags.
+    Flags,
 }
 
-/// Whole milliseconds of a timestamp. The virtual source counts milliseconds
-/// directly; hardware sources tick in their own resolution (Vector: ns since
-/// the driver epoch), so the value is converted through the resolution.
-pub(crate) fn timestamp_ms(timestamp: &canexus_core::time::EventTimestamp) -> u64 {
-    timestamp
-        .elapsed_ns()
-        .map_or(timestamp.ticks, |ns| ns / 1_000_000)
+impl Column {
+    /// Whether the column exists in `mode`: Count and Cycle summarize Fixed
+    /// rows, the same-ID Delta describes individual chronological frames.
+    pub(crate) fn applies_in(self, mode: TraceMode) -> bool {
+        match self {
+            Self::Count | Self::Cycle => mode == TraceMode::Fixed,
+            Self::Delta => mode == TraceMode::Chronological,
+            _ => true,
+        }
+    }
+
+    /// Whether a view filter exists for the column.
+    pub(crate) fn filterable(self) -> bool {
+        !matches!(self, Self::Delta | Self::Length | Self::Flags)
+    }
+}
+
+/// View-level (not per mode) Trace presentation: time mode and radix.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ViewDisplay {
+    pub(crate) time_mode: TimeMode,
+    pub(crate) base: NumberBase,
 }
 
 #[derive(Default)]
 pub(crate) struct TraceControls {
     chronological: ModeControls,
     fixed: ModeControls,
+    pub(crate) display: ViewDisplay,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -39,6 +70,8 @@ pub(crate) struct TraceControls {
 pub(crate) struct TracePreferences {
     pub(crate) chronological: ModePreferences,
     pub(crate) fixed: ModePreferences,
+    pub(crate) time_mode: TimeMode,
+    pub(crate) number_base: NumberBase,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +85,9 @@ pub(crate) struct ModePreferences {
     pub(crate) data: String,
     pub(crate) count: String,
     pub(crate) cycle_ms: String,
+    pub(crate) dir: Option<TraceDirection>,
+    pub(crate) name: String,
+    pub(crate) dlc: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
 }
@@ -61,6 +97,32 @@ pub(crate) struct ModePreferences {
 pub(crate) enum TraceFormat {
     Classic,
     Fd,
+}
+
+/// Saved form of the direction filter.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TraceDirection {
+    Rx,
+    Tx,
+}
+
+impl From<TraceDirection> for EventDirection {
+    fn from(direction: TraceDirection) -> Self {
+        match direction {
+            TraceDirection::Rx => Self::Rx,
+            TraceDirection::Tx => Self::Tx,
+        }
+    }
+}
+
+impl From<EventDirection> for TraceDirection {
+    fn from(direction: EventDirection) -> Self {
+        match direction {
+            EventDirection::Rx => Self::Rx,
+            EventDirection::Tx => Self::Tx,
+        }
+    }
 }
 
 impl Default for ModePreferences {
@@ -74,6 +136,9 @@ impl Default for ModePreferences {
             data: String::new(),
             count: String::new(),
             cycle_ms: String::new(),
+            dir: None,
+            name: String::new(),
+            dlc: String::new(),
             sort: Column::Sequence,
             descending: false,
         }
@@ -85,6 +150,8 @@ impl TraceControls {
         TracePreferences {
             chronological: ModePreferences::from(self.get(TraceMode::Chronological)),
             fixed: ModePreferences::from(self.get(TraceMode::Fixed)),
+            time_mode: self.display.time_mode,
+            number_base: self.display.base,
         }
     }
 
@@ -95,6 +162,10 @@ impl TraceControls {
         preferences
             .fixed
             .restore_into(self.get_mut(TraceMode::Fixed));
+        self.display = ViewDisplay {
+            time_mode: preferences.time_mode,
+            base: preferences.number_base,
+        };
     }
 
     pub(crate) fn get(&self, mode: TraceMode) -> &ModeControls {
@@ -126,6 +197,9 @@ impl From<&ModeControls> for ModePreferences {
             data: controls.data.clone(),
             count: controls.count.clone(),
             cycle_ms: controls.cycle_ms.clone(),
+            dir: controls.dir.map(TraceDirection::from),
+            name: controls.name.clone(),
+            dlc: controls.dlc.clone(),
             sort: controls.sort,
             descending: controls.descending,
         }
@@ -147,6 +221,9 @@ impl ModePreferences {
             data: self.data,
             count: self.count,
             cycle_ms: self.cycle_ms,
+            dir: self.dir.map(EventDirection::from),
+            name: self.name,
+            dlc: self.dlc,
             sort: self.sort,
             descending: self.descending,
             // Follow is transient and intentionally remains as the user currently set it.
@@ -171,6 +248,7 @@ impl ModePreferences {
             &self.channel,
             &self.count,
             &self.cycle_ms,
+            &self.dlc,
         ] {
             if value.len() > NUMBER_EXPRESSION_MAX {
                 return Err("Trace numeric filter is too long");
@@ -179,12 +257,18 @@ impl ModePreferences {
         if self.id.len() > ID_EXPRESSION_MAX {
             return Err("Trace ID filter is too long");
         }
+        if self.name.len() > NAME_FILTER_MAX {
+            return Err("Trace name filter is too long");
+        }
         if self.data.len() > DATA_EXPRESSION_MAX {
             return Err("Trace payload filter is too long");
         }
         Ok(())
     }
 }
+
+/// Longest saved message-name filter in bytes.
+pub(crate) const NAME_FILTER_MAX: usize = 128;
 
 pub(crate) struct ModeControls {
     pub(crate) sequence: String,
@@ -195,6 +279,10 @@ pub(crate) struct ModeControls {
     pub(crate) data: String,
     pub(crate) count: String,
     pub(crate) cycle_ms: String,
+    pub(crate) dir: Option<EventDirection>,
+    /// Case-insensitive substring of the DBC message name.
+    pub(crate) name: String,
+    pub(crate) dlc: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
     pub(crate) follow: bool,
@@ -202,7 +290,9 @@ pub(crate) struct ModeControls {
 
 const SEQUENCE_FILTER_ERROR: &str =
     "Enter a sequence number, range (10..20), list (1,2), or ! to exclude.";
-const TIME_FILTER_ERROR: &str = "Enter whole milliseconds, a range, a list, or ! to exclude.";
+const TIME_FILTER_ERROR: &str =
+    "Enter whole milliseconds since start, a range, a list, or ! to exclude.";
+const DLC_FILTER_ERROR: &str = "Enter a DLC, range (8..15), list, or ! to exclude.";
 const CHANNEL_FILTER_ERROR: &str = "Enter a channel number, range, list, or ! to exclude.";
 const COUNT_FILTER_ERROR: &str = "Enter a message count, range, list, or ! to exclude.";
 const CYCLE_FILTER_ERROR: &str = "Enter cycle milliseconds, a range, a list, or ! to exclude.";
@@ -225,6 +315,9 @@ impl Default for ModeControls {
             data: String::new(),
             count: String::new(),
             cycle_ms: String::new(),
+            dir: None,
+            name: String::new(),
+            dlc: String::new(),
             sort: Column::Sequence,
             descending: false,
             follow: true,
@@ -242,16 +335,27 @@ impl ModeControls {
         self.data.clear();
         self.count.clear();
         self.cycle_ms.clear();
+        self.dir = None;
+        self.name.clear();
+        self.dlc.clear();
     }
 
     /// Replace only the selected column's filter using its projected row value.
     /// Missing cycle times have no numeric value to filter on.
-    pub(crate) fn filter_row(&mut self, column: Column, row: &TraceRow<'_>, exclude: bool) {
+    pub(crate) fn filter_row(
+        &mut self,
+        column: Column,
+        row: &TraceRow<'_>,
+        exclude: bool,
+        ctx: &ViewContext<'_>,
+    ) {
         let prefix = if exclude { "!" } else { "" };
         let event = row.event;
         match column {
             Column::Sequence => self.sequence = format!("{prefix}{}", row.first_sequence),
-            Column::Time => self.time_ms = format!("{prefix}{}", timestamp_ms(&event.timestamp)),
+            Column::Time => {
+                self.time_ms = format!("{prefix}{}", ctx.relative_ms(&event.timestamp));
+            }
             Column::Channel => {
                 self.channel = format!("{prefix}{}", u64::from(event.channel.get()) + 1);
             }
@@ -280,6 +384,22 @@ impl ModeControls {
                     self.cycle_ms = format!("{prefix}{cycle}");
                 }
             }
+            Column::Dir => {
+                self.dir = Some(match (event.direction, exclude) {
+                    (EventDirection::Rx, false) | (EventDirection::Tx, true) => EventDirection::Rx,
+                    (EventDirection::Tx, false) | (EventDirection::Rx, true) => EventDirection::Tx,
+                });
+            }
+            Column::Dlc => self.dlc = format!("{prefix}{}", event.value.dlc()),
+            Column::Name => {
+                // Substring filter: only "contains this name" can be expressed.
+                if let Some(name) = ctx.message_name(event.channel, event.value.id()) {
+                    if !exclude {
+                        self.name = name.chars().take(NAME_FILTER_MAX).collect();
+                    }
+                }
+            }
+            Column::Delta | Column::Length | Column::Flags => {}
         }
         self.follow = false;
     }
@@ -294,6 +414,10 @@ impl ModeControls {
             Column::Data => self.data.clear(),
             Column::Count => self.count.clear(),
             Column::Cycle => self.cycle_ms.clear(),
+            Column::Dir => self.dir = None,
+            Column::Name => self.name.clear(),
+            Column::Dlc => self.dlc.clear(),
+            Column::Delta | Column::Length | Column::Flags => {}
         }
     }
 
@@ -307,6 +431,10 @@ impl ModeControls {
             Column::Data => &self.data,
             Column::Count => &self.count,
             Column::Cycle => &self.cycle_ms,
+            Column::Dir => return self.dir.is_some(),
+            Column::Name => &self.name,
+            Column::Dlc => &self.dlc,
+            Column::Delta | Column::Length | Column::Flags => return false,
         };
         !text.trim().is_empty()
     }
@@ -323,6 +451,9 @@ impl ModeControls {
             Column::Data,
             Column::Count,
             Column::Cycle,
+            Column::Dir,
+            Column::Name,
+            Column::Dlc,
         ]
         .into_iter()
         .any(|column| self.column_filter_active(column))
@@ -338,6 +469,9 @@ impl ModeControls {
             Column::Data => &mut self.data,
             Column::Count => &mut self.count,
             Column::Cycle => &mut self.cycle_ms,
+            Column::Name => &mut self.name,
+            Column::Dlc => &mut self.dlc,
+            Column::Dir | Column::Delta | Column::Length | Column::Flags => return None,
         })
     }
 
@@ -368,6 +502,10 @@ impl ModeControls {
             Column::Cycle => parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
                 .is_none()
                 .then_some(CYCLE_FILTER_ERROR),
+            Column::Dlc => parse_number_filter(&self.dlc, |value| value.parse::<u64>().ok())
+                .is_none()
+                .then_some(DLC_FILTER_ERROR),
+            Column::Dir | Column::Name | Column::Delta | Column::Length | Column::Flags => None,
         }
     }
 
@@ -386,6 +524,13 @@ impl ModeControls {
                 .ok_or(COUNT_FILTER_ERROR)?,
             cycle_ms: parse_number_filter(&self.cycle_ms, |value| value.parse::<u64>().ok())
                 .ok_or(CYCLE_FILTER_ERROR)?,
+            dir: self.dir,
+            name: {
+                let name = self.name.trim();
+                (!name.is_empty()).then(|| name.to_lowercase())
+            },
+            dlc: parse_number_filter(&self.dlc, |value| value.parse::<u64>().ok())
+                .ok_or(DLC_FILTER_ERROR)?,
         })
     }
 }
@@ -399,10 +544,14 @@ pub(crate) struct TraceFilters {
     data: Option<DataFilter>,
     count: Option<NumberFilter<u64>>,
     cycle_ms: Option<NumberFilter<u64>>,
+    dir: Option<EventDirection>,
+    /// Lower-cased substring of the DBC message name.
+    name: Option<String>,
+    dlc: Option<NumberFilter<u64>>,
 }
 
 impl TraceFilters {
-    pub(crate) fn matches(&self, row: &TraceRow<'_>) -> bool {
+    pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
         self.sequence
             .as_ref()
@@ -410,7 +559,7 @@ impl TraceFilters {
             && self
                 .time_ms
                 .as_ref()
-                .is_none_or(|filter| filter.matches(timestamp_ms(&event.timestamp)))
+                .is_none_or(|filter| filter.matches(ctx.relative_ms(&event.timestamp)))
             && self
                 .channel
                 .as_ref()
@@ -434,6 +583,40 @@ impl TraceFilters {
                 .cycle_ms
                 .as_ref()
                 .is_none_or(|filter| row.cycle_ticks.is_some_and(|cycle| filter.matches(cycle)))
+            && self.dir.is_none_or(|dir| dir == event.direction)
+            && self
+                .dlc
+                .as_ref()
+                .is_none_or(|filter| filter.matches(u64::from(event.value.dlc())))
+            && self.name.as_ref().is_none_or(|needle| {
+                // Looked up per candidate row of the bounded page, and only
+                // while a Name filter is set.
+                ctx.message_name(event.channel, event.value.id())
+                    .is_some_and(|name| name.to_lowercase().contains(needle.as_str()))
+            })
+    }
+}
+
+/// Numeric sort key of `column` for a row, or `None` where the row has no value
+/// (and for the columns sorted as byte slices or names).
+pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64> {
+    let event = row.event;
+    match column {
+        Column::Sequence => Some(event.id.sequence),
+        Column::Time => Some(event.timestamp.ticks),
+        Column::Channel => Some(u64::from(event.channel.get())),
+        Column::Id => Some(u64::from(event.value.id().raw())),
+        Column::Format => Some(u64::from(
+            event.value.flags().format == canexus_core::can::CanFormat::Fd,
+        )),
+        Column::Count => Some(row.count),
+        Column::Cycle => row.cycle_ticks,
+        Column::Delta => row.delta_ns,
+        Column::Dir => Some(u64::from(event.direction == EventDirection::Tx)),
+        Column::Dlc => Some(u64::from(event.value.dlc())),
+        Column::Length => Some(u64::from(event.value.data_len())),
+        Column::Flags => Some(flags_bits(event.value.flags())),
+        Column::Data | Column::Name => None,
     }
 }
 
@@ -710,8 +893,9 @@ mod tests {
         };
         let ms = TimestampResolution::new(1_000_000, 1).unwrap();
         let ns = TimestampResolution::new(1, 1).unwrap();
-        assert_eq!(timestamp_ms(&stamp(25, ms)), 25);
-        assert_eq!(timestamp_ms(&stamp(25_900_000, ns)), 25);
+        let ctx = ViewContext::default();
+        assert_eq!(ctx.relative_ms(&stamp(25, ms)), 25);
+        assert_eq!(ctx.relative_ms(&stamp(25_900_000, ns)), 25);
     }
     use crate::trace_projection::project_rows;
     use canexus_core::{
@@ -1078,22 +1262,34 @@ mod tests {
         };
         let filters = controls.parse_filters().unwrap();
         let mut fixed = project_rows(&events, TraceMode::Fixed);
-        fixed.retain(|row| filters.matches(row));
+        fixed.retain(|row| filters.matches(row, &ViewContext::default()));
         assert_eq!(fixed.len(), 1);
         assert_eq!(fixed[0].count, 2);
         let mut controls = controls;
         controls.data = "12 FF".into();
-        assert!(!controls.parse_filters().unwrap().matches(&fixed[0]));
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(&fixed[0], &ViewContext::default()));
         controls.data.clear();
         controls.count = "3".into();
-        assert!(!controls.parse_filters().unwrap().matches(&fixed[0]));
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(&fixed[0], &ViewContext::default()));
         controls.count.clear();
         fixed[0].cycle_ticks = None;
-        assert!(!controls.parse_filters().unwrap().matches(&fixed[0]));
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(&fixed[0], &ViewContext::default()));
         controls.cycle_ms.clear();
-        assert!(controls.parse_filters().unwrap().matches(&fixed[0]));
+        assert!(controls
+            .parse_filters()
+            .unwrap()
+            .matches(&fixed[0], &ViewContext::default()));
         assert!(project_rows(&events, TraceMode::Chronological)
             .iter()
-            .all(|row| !filters.matches(row)));
+            .all(|row| !filters.matches(row, &ViewContext::default())));
     }
 }

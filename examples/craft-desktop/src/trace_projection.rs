@@ -3,6 +3,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
+    time::EventTimestamp,
     SourceId,
 };
 
@@ -19,6 +20,9 @@ pub(crate) struct TraceRow<'a> {
     pub(crate) first_sequence: u64,
     pub(crate) count: u64,
     pub(crate) cycle_ticks: Option<u64>,
+    /// Nanoseconds since the previous frame with the same ID on the same
+    /// channel, filled by [`annotate_same_id_deltas`] when a view needs it.
+    pub(crate) delta_ns: Option<u64>,
 }
 
 impl<'a> TraceRow<'a> {
@@ -28,6 +32,7 @@ impl<'a> TraceRow<'a> {
             first_sequence: event.id.sequence,
             count: 1,
             cycle_ticks: None,
+            delta_ns: None,
         }
     }
 }
@@ -97,6 +102,30 @@ pub(crate) fn project_rows<'a>(
         }
     }
     rows
+}
+
+/// Sets `delta_ns` of chronological rows to the time since the previous frame
+/// with the same ID on the same channel. `rows` must be in capture order. The
+/// first frame of an ID, a different clock, a clock discontinuity or an
+/// out-of-order timestamp leave the delta unset. Costs O(rows) and one map
+/// bounded by the distinct IDs of the page, only while a view shows the Delta
+/// column.
+pub(crate) fn annotate_same_id_deltas(rows: &mut [TraceRow<'_>]) {
+    let mut last: HashMap<(SourceId, ChannelId, CanId), EventTimestamp> = HashMap::new();
+    for row in rows {
+        let event = row.event;
+        let key = (event.id.source, event.channel, event.value.id());
+        row.delta_ns = last
+            .insert(key, event.timestamp)
+            .and_then(|previous| event.timestamp.delta_ticks(previous))
+            .and_then(|ticks| u64::try_from(ticks).ok())
+            .and_then(|ticks| {
+                let resolution = event.timestamp.resolution;
+                let ns = u128::from(ticks) * u128::from(resolution.numerator_ns())
+                    / u128::from(resolution.denominator());
+                u64::try_from(ns).ok()
+            });
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +245,22 @@ mod tests {
 
         assert_eq!(fixed[0].count, 2);
         assert_eq!(fixed[0].cycle_ticks, None);
+    }
+
+    #[test]
+    fn same_id_deltas_are_per_channel_and_start_unset() {
+        let other = Observed {
+            channel: ChannelId::new(1),
+            ..event(2)
+        };
+        let events = [event(1), other, event(3), other, event(6)];
+        let mut rows = project_rows(&events, TraceMode::Chronological);
+        annotate_same_id_deltas(&mut rows);
+        let deltas: Vec<_> = rows.iter().map(|row| row.delta_ns).collect();
+        // Virtual ticks are milliseconds; 10 ticks per sequence step.
+        assert_eq!(
+            deltas,
+            [None, None, Some(20_000_000), Some(0), Some(30_000_000)]
+        );
     }
 }

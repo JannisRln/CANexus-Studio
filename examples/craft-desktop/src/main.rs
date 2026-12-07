@@ -28,6 +28,7 @@ mod signals;
 mod spill_pages;
 mod spill_ui;
 mod trace_controls;
+mod trace_format;
 mod trace_projection;
 mod trace_unseen;
 mod trigger_actions;
@@ -52,12 +53,12 @@ use craft_ui::{
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
-    fmt::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use trace_controls::{Column, ModeControls, TraceControls};
+use trace_format::{NumberBase, TimeMode, TimeOrigins, ViewContext};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -90,11 +91,17 @@ fn panel_label(panel: &Panel) -> &'static str {
 const SEQUENCE_WIDTH: f32 = 112.0;
 const COLUMNS: [(Column, &str, f32); 1] = [(Column::Sequence, "Sequence", SEQUENCE_WIDTH)];
 
-const OPTIONAL_COLUMNS: [(Column, &str, f32); 7] = [
-    (Column::Time, "Time (ms)", 90.0),
+const OPTIONAL_COLUMNS: [(Column, &str, f32); 13] = [
+    (Column::Time, "Time (s)", 90.0),
+    (Column::Delta, "Delta ID+ch (s)", 100.0),
     (Column::Channel, "Channel", 72.0),
+    (Column::Dir, "Dir", 52.0),
     (Column::Id, "CAN ID", 100.0),
+    (Column::Name, "Name", 150.0),
     (Column::Format, "Format", 85.0),
+    (Column::Flags, "Flags", 100.0),
+    (Column::Dlc, "DLC", 48.0),
+    (Column::Length, "Length", 64.0),
     (Column::Data, "Data", 82.0),
     (Column::Count, "Count", 72.0),
     (Column::Cycle, "Cycle (ms)", 90.0),
@@ -114,10 +121,7 @@ fn visible_columns(
         .order
         .iter()
         .filter_map(|&column| {
-            if column != Column::Sequence
-                && (!columns.visible(column)
-                    || (matches!(column, Column::Count | Column::Cycle)
-                        && mode != TraceMode::Fixed))
+            if column != Column::Sequence && (!columns.visible(column) || !column.applies_in(mode))
             {
                 return None;
             }
@@ -149,6 +153,8 @@ struct Trace {
     unseen: trace_unseen::UnseenTracker,
     /// Label of the last report, drawn while the view is not following live.
     unseen_label: Option<String>,
+    /// Measurement start of this view for relative time; see `trace_format`.
+    time_origins: TimeOrigins,
 }
 
 impl Default for Trace {
@@ -166,6 +172,7 @@ impl Default for Trace {
             columns_open: false,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
+            time_origins: TimeOrigins::default(),
         }
     }
 }
@@ -223,11 +230,28 @@ impl Trace {
         self.columns = workspace_layout::TraceColumns::default();
     }
 
+    /// Rows of the current view without DBC names or a measurement start.
+    #[cfg(test)]
     fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
+        self.rows_in(snapshot, &ViewContext::default())
+    }
+
+    /// Projects, filters and sorts the current page. DBC names are looked up
+    /// only while a Name filter or sort needs them.
+    fn rows_in<'a>(
+        &self,
+        snapshot: &'a Snapshot,
+        ctx: &ViewContext<'_>,
+    ) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let controls = self.controls.get(self.mode);
         let filters = controls.parse_filters()?;
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
-        rows.retain(|row| filters.matches(row));
+        if self.mode == TraceMode::Chronological
+            && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
+        {
+            trace_projection::annotate_same_id_deltas(&mut rows);
+        }
+        rows.retain(|row| filters.matches(row, ctx));
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
                 rows.reverse();
@@ -239,20 +263,18 @@ impl Trace {
                 (a.event.value.data(), a.first_sequence)
                     .cmp(&(b.event.value.data(), b.first_sequence))
             });
+        } else if controls.sort == Column::Name {
+            let name =
+                |row: &TraceRow<'_>| ctx.message_name(row.event.channel, row.event.value.id());
+            rows.sort_unstable_by(|a, b| {
+                (name(a), a.first_sequence).cmp(&(name(b), b.first_sequence))
+            });
         } else {
             rows.sort_unstable_by_key(|row| {
-                let event = row.event;
-                let key = match controls.sort {
-                    Column::Sequence => Some(event.id.sequence),
-                    Column::Time => Some(event.timestamp.ticks),
-                    Column::Channel => Some(u64::from(event.channel.get())),
-                    Column::Id => Some(u64::from(event.value.id().raw())),
-                    Column::Format => Some(u64::from(event.value.flags().format == CanFormat::Fd)),
-                    Column::Count => Some(row.count),
-                    Column::Cycle => row.cycle_ticks,
-                    Column::Data => unreachable!("payloads are sorted as byte slices"),
-                };
-                (key, row.first_sequence)
+                (
+                    trace_controls::numeric_sort_key(controls.sort, row),
+                    row.first_sequence,
+                )
             });
         }
         if controls.descending {
@@ -379,6 +401,8 @@ struct PresetUi<'a> {
     name: &'a mut String,
     message: &'a mut Option<String>,
     other_selected_preset: &'a mut String,
+    /// DBC slots in priority order, for the Name column (looked up per visible row).
+    dbc: &'a [dbc_library::DbcSlot],
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -401,6 +425,7 @@ impl DockContent<Panel> for Panels<'_> {
                     name: self.preset_name,
                     message: self.preset_message,
                     other_selected_preset,
+                    dbc: self.signals.dbc_library().slots(),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -467,11 +492,18 @@ impl DockContent<Panel> for Panels<'_> {
                 } else {
                     (&mut self.primary, "Trace", self.snapshot)
                 };
+                let view = ViewContext {
+                    origins: Some(&trace.time_origins),
+                    dbc: self.signals.dbc_library().slots(),
+                    base: trace.controls.display.base,
+                    ..ViewContext::default()
+                };
                 let clear_selection = inspector(
                     ui,
                     name,
                     trace.selected.is_some(),
                     trace.inspected_frame(snapshot),
+                    &view,
                 );
                 if clear_selection {
                     trace.selected = None;
@@ -680,6 +712,7 @@ impl Panels<'_> {
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
+        let dbc = preset_ui.dbc;
         if trace.filters_open {
             let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
@@ -712,6 +745,21 @@ impl Panels<'_> {
                     }
                 }
                 trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
+                trace_filter_field(ui, "DLC filter", &mut controls.dlc, "Value/range/list");
+                ui.label("Name contains").on_hover_text(
+                    "Case-insensitive part of the DBC message name; needs a loaded DBC.",
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut controls.name)
+                        .char_limit(trace_controls::NAME_FILTER_MAX)
+                        .hint_text("DBC name")
+                        .desired_width(110.0),
+                )
+                .accessible_name("Name contains");
+                ui.label("Dir");
+                ui.selectable_value(&mut controls.dir, None, "All");
+                ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
+                ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
                 if mode == TraceMode::Fixed {
                     trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
                     trace_filter_field(
@@ -823,15 +871,27 @@ impl Panels<'_> {
                     ui.label(message);
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                let display = &mut trace.controls.display;
+                ui.label("Time");
+                egui::ComboBox::from_id_salt("trace-time-mode")
+                    .selected_text(display.time_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in TimeMode::ALL {
+                            ui.selectable_value(&mut display.time_mode, mode, mode.label());
+                        }
+                    });
+                ui.label("ID and data");
+                ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
+                ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
+            });
             if ui.button("Reset columns").clicked() {
                 trace.reset_columns();
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Sequence stays selectable and can be moved.");
                     for &(column, label, _) in &OPTIONAL_COLUMNS {
-                        if matches!(column, Column::Count | Column::Cycle)
-                            && mode != TraceMode::Fixed
-                        {
+                        if !column.applies_in(mode) {
                             continue;
                         }
                         if let Some(visible) = trace.columns.visible_mut(column) {
@@ -841,9 +901,7 @@ impl Panels<'_> {
                 });
                 ui.horizontal_wrapped(|ui| {
                     for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                        if matches!(column, Column::Count | Column::Cycle)
-                            && mode != TraceMode::Fixed
-                        {
+                        if !column.applies_in(mode) {
                             continue;
                         }
                         ui.label(label);
@@ -979,7 +1037,21 @@ impl Panels<'_> {
                 }
             });
             ui.separator();
-            let rows = match trace.rows(snapshot) {
+            trace.time_origins.observe(snapshot.epoch, &snapshot.rows);
+            let view = ViewContext {
+                origins: Some(&trace.time_origins),
+                wall: None,
+                dbc,
+                time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
+                    // "Previous displayed row" only has a meaning in time order.
+                    TimeMode::Relative
+                } else {
+                    trace.controls.display.time_mode
+                },
+                base: trace.controls.display.base,
+                previous: None,
+            };
+            let rows = match trace.rows_in(snapshot, &view) {
                 Ok(rows) => rows,
                 Err(error) => {
                     trace.matching_rows = 0;
@@ -1012,8 +1084,13 @@ impl Panels<'_> {
                 scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
             }
             let scroll_output = scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
-                for row in &rows[visible] {
+                for index in visible {
+                    let row = &rows[index];
                     let event = row.event;
+                    let view = ViewContext {
+                        previous: index.checked_sub(1).map(|i| rows[i].event.timestamp),
+                        ..view
+                    };
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
                     let builder = egui::UiBuilder::new()
                         .scope_id(row_id)
@@ -1027,11 +1104,15 @@ impl Panels<'_> {
                             }
                         });
                         for &(column, _, width) in &row_columns {
-                            let cell = trace_cell(row, column);
+                            let cell = trace_cell(row, column, &view);
                             let text = egui::RichText::new(&cell);
                             let text = if matches!(
                                 column,
-                                Column::Sequence | Column::Time | Column::Id | Column::Data
+                                Column::Sequence
+                                    | Column::Time
+                                    | Column::Delta
+                                    | Column::Id
+                                    | Column::Data
                             ) {
                                 text.monospace()
                             } else {
@@ -1055,8 +1136,8 @@ impl Panels<'_> {
                             };
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
-                                let can_filter =
-                                    column != Column::Cycle || row.cycle_ticks.is_some();
+                                let can_filter = column.filterable()
+                                    && (column != Column::Cycle || row.cycle_ticks.is_some());
                                 for (label, exclude) in
                                     [("Filter to value", false), ("Exclude value", true)]
                                 {
@@ -1064,7 +1145,7 @@ impl Panels<'_> {
                                         .add_enabled(can_filter, egui::Button::new(label))
                                         .clicked()
                                     {
-                                        controls.filter_row(column, row, exclude);
+                                        controls.filter_row(column, row, exclude, &view);
                                         ui.close();
                                     }
                                 }
@@ -1078,7 +1159,7 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 if ui.button("Copy displayed row (TSV)").clicked() {
-                                    ui.ctx().copy_text(trace_row_tsv(row, &row_columns));
+                                    ui.ctx().copy_text(trace_row_tsv(row, &row_columns, &view));
                                     ui.close();
                                 }
                                 if ui.button("Select for Inspector").clicked() {
@@ -1112,10 +1193,7 @@ fn active_filter_columns(
     COLUMNS
         .iter()
         .chain(OPTIONAL_COLUMNS.iter())
-        .filter(|&&(column, _, _)| {
-            (mode == TraceMode::Fixed || !matches!(column, Column::Count | Column::Cycle))
-                && controls.column_filter_active(column)
-        })
+        .filter(|&&(column, _, _)| column.applies_in(mode) && controls.column_filter_active(column))
         .collect()
 }
 
@@ -1158,13 +1236,22 @@ fn column_filter_menu(
             let error_color = ui.visuals().error_fg_color;
             ui.label(egui::RichText::new(error).small().color(error_color));
         }
-    } else {
+    } else if column == Column::Dir {
+        let all = ui.selectable_value(&mut controls.dir, None, "All");
+        if focus_editor {
+            all.request_focus();
+        }
+        ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
+        ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
+    } else if column.filterable() {
         let all = ui.selectable_value(&mut controls.format, None, "All");
         if focus_editor {
             all.request_focus();
         }
         ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
         ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+    } else {
+        ui.label(egui::RichText::new(column_filter_help(column)).small());
     }
     if ui.button("Clear column filter").clicked() {
         controls.clear_column_filter(column);
@@ -1178,7 +1265,13 @@ fn column_filter_menu(
 fn column_filter_help(column: Column) -> &'static str {
     match column {
         Column::Sequence => "Examples: 10, 12..20, !15",
-        Column::Time => "Whole milliseconds, e.g. 10, 12..20, !15",
+        Column::Time => "Whole milliseconds since start, e.g. 10, 12..20, !15",
+        Column::Delta => "Delta has no filter; sort by it instead.",
+        Column::Dir => "Choose Rx or Tx.",
+        Column::Name => "Part of the DBC message name (case-insensitive).",
+        Column::Dlc => "Examples: 8, 9..15, !0",
+        Column::Length => "Length has no filter; filter by DLC instead.",
+        Column::Flags => "Flags have no filter; use Format for FD.",
         Column::Channel => "Examples: 1, 2..4, !3",
         Column::Id => "Hex examples: 123, 100..1FF, 120/7F0, !123",
         Column::Format => "Choose a frame format.",
@@ -1188,11 +1281,20 @@ fn column_filter_help(column: Column) -> &'static str {
     }
 }
 
-fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
+fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> String {
     let event = row.event;
     match column {
         Column::Sequence => row.first_sequence.to_string(),
-        Column::Time => trace_controls::timestamp_ms(&event.timestamp).to_string(),
+        Column::Time => view.time_cell(&event.timestamp),
+        Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
+        Column::Dir => trace_format::direction_name(event.direction).to_owned(),
+        Column::Name => view
+            .message_name(event.channel, event.value.id())
+            .unwrap_or_default()
+            .to_owned(),
+        Column::Dlc => event.value.dlc().to_string(),
+        Column::Length => trace_format::length_text(&event.value),
+        Column::Flags => trace_format::flags_text(event.value.flags()),
         Column::Channel => {
             let channel = u64::from(event.channel.get()) + 1;
             match event.direction {
@@ -1200,9 +1302,9 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
                 EventDirection::Tx => format!("CAN {channel} Tx"),
             }
         }
-        Column::Id => format!("{:X}", event.value.id().raw()),
+        Column::Id => view.id_cell(event.value.id()),
         Column::Format => format_name(event.value.flags().format).to_owned(),
-        Column::Data => payload(event.value.data()),
+        Column::Data => view.data_cell(event.value.data()),
         Column::Count => row.count.to_string(),
         Column::Cycle => row
             .cycle_ticks
@@ -1210,10 +1312,14 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
     }
 }
 
-fn trace_row_tsv(row: &TraceRow<'_>, columns: &[(Column, &str, f32)]) -> String {
+fn trace_row_tsv(
+    row: &TraceRow<'_>,
+    columns: &[(Column, &str, f32)],
+    view: &ViewContext<'_>,
+) -> String {
     columns
         .iter()
-        .map(|&(column, _, _)| trace_cell(row, column))
+        .map(|&(column, _, _)| trace_cell(row, column, view))
         .collect::<Vec<_>>()
         .join("\t")
 }
@@ -1267,7 +1373,9 @@ fn format_name(format: CanFormat) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn payload(bytes: &[u8]) -> String {
+    use std::fmt::Write;
     let mut payload = String::with_capacity(bytes.len() * 3);
     for &byte in bytes {
         if !payload.is_empty() {
@@ -1293,6 +1401,7 @@ fn inspector(
     trace_name: &str,
     has_selection: bool,
     selected: Option<&Observed<CanFrame>>,
+    view: &ViewContext<'_>,
 ) -> bool {
     let Some(event) = selected else {
         if has_selection {
@@ -1304,12 +1413,17 @@ fn inspector(
         }
         return has_selection && ui.button("Clear selection").clicked();
     };
-    ui.heading(format!("0x{:X}", event.value.id().raw()));
-    ui.label(format!(
-        "Sequence {} · {} ms",
-        event.id.sequence,
-        trace_controls::timestamp_ms(&event.timestamp)
-    ));
+    ui.heading(match view.base {
+        NumberBase::Hex => format!("0x{:X}", event.value.id().raw()),
+        NumberBase::Dec => event.value.id().raw().to_string(),
+    });
+    if let Some(name) = view.message_name(event.channel, event.value.id()) {
+        ui.label(format!("Message {name}"));
+    }
+    ui.label(format!("Sequence {}", event.id.sequence));
+    for line in trace_format::time_provenance_lines(&event.timestamp, view) {
+        ui.label(line);
+    }
     ui.label(format!(
         "CAN {} · {:?} · {}",
         u64::from(event.channel.get()) + 1,
@@ -1330,12 +1444,13 @@ fn inspector(
         event.value.data_len()
     ));
     ui.label(format!(
-        "Remote: {} · Bit rate switch: {}",
+        "Remote: {} · Bit rate switch: {} · Error state: {}",
         event.value.flags().remote,
-        event.value.flags().bit_rate_switch
+        event.value.flags().bit_rate_switch,
+        event.value.flags().error_state_indicator
     ));
     for line in event.value.data().chunks(8) {
-        ui.monospace(payload(line));
+        ui.monospace(view.data_cell(line));
     }
     false
 }
@@ -2914,15 +3029,23 @@ mod tests {
                     first_sequence: event.id.sequence,
                     count: 1,
                     cycle_ticks: None,
+                    delta_ns: None,
                 },
                 Column::Channel,
+                &ViewContext::default(),
             )
         };
         assert_eq!(cell(rx), "CAN 1");
         assert_eq!(cell(tx), "CAN 1 Tx");
         let context = egui::Context::default();
         run_ui_frame(&context, egui::RawInput::default(), |ui| {
-            assert!(!inspector(ui, "Trace", true, Some(tx)));
+            assert!(!inspector(
+                ui,
+                "Trace",
+                true,
+                Some(tx),
+                &ViewContext::default()
+            ));
         });
         assert!(tx_timestamp_note(tx)
             .unwrap()
@@ -3027,27 +3150,45 @@ mod tests {
         let row = &rows[0];
         let controls = trace.controls.get_mut(TraceMode::Chronological);
         controls.channel = "1".into();
-        controls.filter_row(Column::Id, row, false);
+        controls.filter_row(Column::Id, row, false, &ViewContext::default());
         assert_eq!(controls.id, format!("{:X}", row.event.value.id().raw()));
         assert_eq!(controls.channel, "1");
         assert!(!controls.follow);
         controls.clear_column_filter(Column::Channel);
-        assert!(controls.parse_filters().unwrap().matches(row));
-        controls.filter_row(Column::Id, row, true);
-        assert!(!controls.parse_filters().unwrap().matches(row));
+        assert!(controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
+        controls.filter_row(Column::Id, row, true, &ViewContext::default());
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
         controls.clear_column_filter(Column::Id);
-        controls.filter_row(Column::Data, row, false);
+        controls.filter_row(Column::Data, row, false, &ViewContext::default());
         assert!(controls.data.starts_with('='));
-        assert!(controls.parse_filters().unwrap().matches(row));
-        controls.filter_row(Column::Data, row, true);
-        assert!(!controls.parse_filters().unwrap().matches(row));
+        assert!(controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
+        controls.filter_row(Column::Data, row, true, &ViewContext::default());
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
         controls.clear_column_filter(Column::Data);
-        controls.filter_row(Column::Format, row, true);
-        assert!(!controls.parse_filters().unwrap().matches(row));
+        controls.filter_row(Column::Format, row, true, &ViewContext::default());
+        assert!(!controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
         controls.clear_column_filter(Column::Format);
-        controls.filter_row(Column::Cycle, row, false);
+        controls.filter_row(Column::Cycle, row, false, &ViewContext::default());
         assert!(controls.cycle_ms.is_empty());
-        assert!(controls.parse_filters().unwrap().matches(row));
+        assert!(controls
+            .parse_filters()
+            .unwrap()
+            .matches(row, &ViewContext::default()));
         assert!(trace.controls.get(TraceMode::Fixed).id.is_empty());
     }
 
@@ -3062,7 +3203,7 @@ mod tests {
             (Column::Count, "Count", 72.0),
         ];
         assert_eq!(
-            trace_row_tsv(row, &columns),
+            trace_row_tsv(row, &columns, &ViewContext::default()),
             format!(
                 "{}\t{}\t{}",
                 payload(row.event.value.data()),
@@ -3077,6 +3218,10 @@ mod tests {
         let columns = workspace_layout::TraceColumns {
             time: false,
             count: false,
+            delta: false,
+            dir: false,
+            name: false,
+            dlc: false,
             ..workspace_layout::TraceColumns::default()
         };
         let chronological = visible_columns(TraceMode::Chronological, &columns)
@@ -3741,5 +3886,220 @@ mod tests {
         let rows = trace.rows(&snapshot).unwrap();
         assert_eq!(rows[0].cycle_ticks, Some(30));
         assert!(rows[1..].iter().all(|row| row.cycle_ticks.is_none()));
+    }
+
+    fn demo_dbc_slots() -> Vec<dbc_library::DbcSlot> {
+        let mut library = dbc_library::DbcLibrary::default();
+        let id = library.allocate_id();
+        let entry = dbc_library::import_text(id, "demo".into(), None, dbc_library::DEMO_DBC, false)
+            .unwrap();
+        library.add(entry, dbc_library::ChannelScope::All).unwrap();
+        library.slots().to_vec()
+    }
+
+    #[test]
+    fn new_columns_render_direction_dlc_length_flags_and_dbc_names() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Chronological);
+        let cell = |index: usize, column| trace_cell(&rows[index], column, &view);
+        assert_eq!(cell(0, Column::Dir), "Rx");
+        assert_eq!(cell(0, Column::Name), "EngineStatus");
+        assert_eq!(cell(0, Column::Dlc), "2");
+        assert_eq!(cell(0, Column::Length), "", "length equals DLC");
+        assert_eq!(cell(0, Column::Flags), "");
+        // FD frame: DLC 15 carries 64 bytes; extended ID resolves in the DBC.
+        assert_eq!(cell(1, Column::Name), "FdSensorBlock");
+        assert_eq!(cell(1, Column::Dlc), "15");
+        assert_eq!(cell(1, Column::Length), "64");
+        assert_eq!(cell(1, Column::Flags), "FD BRS");
+        // Transmitted remote frame: no payload bytes although DLC is 8.
+        let tx = rows
+            .iter()
+            .position(|row| row.event.direction == EventDirection::Tx)
+            .unwrap();
+        assert_eq!(cell(tx, Column::Dir), "Tx");
+        assert_eq!(cell(tx, Column::Length), "0");
+        assert_eq!(cell(tx, Column::Flags), "RTR");
+        // No DBC: the Name cell is empty.
+        let none = ViewContext::default();
+        assert_eq!(trace_cell(&rows[0], Column::Name, &none), "");
+    }
+
+    #[test]
+    fn dir_name_and_dlc_filters_narrow_rows_and_survive_preferences() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        let mut trace = Trace::default();
+        let count = |trace: &Trace| trace.rows_in(&snapshot, &view).unwrap().len();
+        let total = count(&trace);
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.dir = Some(EventDirection::Tx);
+        assert_eq!(count(&trace), 1);
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.dir = None;
+        controls.name = " SENSOR ".into();
+        assert_eq!(count(&trace), 1, "case-insensitive contains");
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.name.clear();
+        controls.dlc = "8..15".into();
+        assert_eq!(count(&trace), 2);
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.dlc = "!0".into();
+        assert_eq!(count(&trace), total - 1);
+        // Name filter without a DBC matches nothing instead of everything.
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.dlc.clear();
+        controls.name = "Engine".into();
+        assert_eq!(trace.rows(&snapshot).unwrap().len(), 0);
+        assert_eq!(count(&trace), 1);
+
+        let saved = trace.controls.preferences();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(saved);
+        assert_eq!(restored.get(TraceMode::Chronological).name, "Engine");
+        assert!(restored.get(TraceMode::Fixed).name.is_empty());
+        // The right-click filter writes the same state the filter row edits.
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Chronological);
+        let mut controls = ModeControls::default();
+        controls.filter_row(Column::Dir, &rows[0], false, &view);
+        assert_eq!(controls.dir, Some(EventDirection::Rx));
+        controls.filter_row(Column::Dir, &rows[0], true, &view);
+        assert_eq!(controls.dir, Some(EventDirection::Tx));
+        controls.filter_row(Column::Name, &rows[0], false, &view);
+        assert_eq!(controls.name, "EngineStatus");
+        controls.filter_row(Column::Dlc, &rows[1], true, &view);
+        assert_eq!(controls.dlc, "!15");
+    }
+
+    #[test]
+    fn new_columns_sort_by_their_own_keys() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        let mut trace = Trace::default();
+        let sorted = |trace: &mut Trace, column, descending| {
+            let controls = trace.controls.get_mut(TraceMode::Chronological);
+            controls.sort = column;
+            controls.descending = descending;
+            trace.rows_in(&snapshot, &view).unwrap()
+        };
+        let rows = sorted(&mut trace, Column::Dlc, true);
+        assert_eq!(rows[0].event.value.dlc(), 15);
+        let rows = sorted(&mut trace, Column::Dir, true);
+        assert_eq!(rows[0].event.direction, EventDirection::Tx);
+        let rows = sorted(&mut trace, Column::Length, true);
+        assert_eq!(rows[0].event.value.data_len(), 64);
+        let rows = sorted(&mut trace, Column::Flags, true);
+        assert!(
+            rows[0].event.value.flags().remote,
+            "RTR has the highest flag bit"
+        );
+        let rows = sorted(&mut trace, Column::Flags, false);
+        assert_eq!(
+            rows[0].event.value.flags(),
+            canexus_core::can::CanFrameFlags::CLASSIC
+        );
+        // Unnamed frames sort first ascending; names compare as text.
+        let rows = sorted(&mut trace, Column::Name, false);
+        let names: Vec<_> = rows
+            .iter()
+            .map(|row| view.message_name(row.event.channel, row.event.value.id()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                None,
+                Some("BrakeStatus"),
+                Some("EngineStatus"),
+                Some("FdSensorBlock")
+            ]
+        );
+    }
+
+    #[test]
+    fn delta_column_is_chronological_only_and_per_id_and_channel() {
+        let mut snapshot = captured_fixture();
+        let mut rows: Vec<_> = snapshot.rows.to_vec();
+        // Repeat the first frame 40 ticks later on the same channel.
+        let mut again = rows[0];
+        again.id.sequence = 100;
+        again.timestamp.ticks += 40;
+        rows.push(again);
+        snapshot.rows = rows.into();
+        let mut trace = Trace::default();
+        trace.columns.delta = true;
+        let view = ViewContext::default();
+        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        let last = rows.last().unwrap();
+        assert_eq!(trace_cell(last, Column::Delta, &view), "0.040");
+        assert_eq!(trace_cell(&rows[0], Column::Delta, &view), "—");
+        let chronological = visible_columns(TraceMode::Chronological, &trace.columns);
+        assert!(chronological.iter().any(|(c, _, _)| *c == Column::Delta));
+        let fixed = visible_columns(TraceMode::Fixed, &trace.columns);
+        assert!(fixed.iter().all(|(c, _, _)| *c != Column::Delta));
+        // Sorting by Delta puts unknown deltas first, the repeated frame last.
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        controls.sort = Column::Delta;
+        let sorted = trace.rows_in(&snapshot, &view).unwrap();
+        assert_eq!(sorted.last().unwrap().event.id.sequence, 100);
+    }
+
+    #[test]
+    fn time_mode_and_radix_are_per_view_and_persist_with_preferences() {
+        let mut primary = Trace::default();
+        let comparison = Trace::default();
+        primary.controls.display.time_mode = TimeMode::Delta;
+        primary.controls.display.base = NumberBase::Dec;
+        assert_eq!(
+            comparison.controls.display,
+            trace_controls::ViewDisplay::default()
+        );
+        assert_eq!(comparison.controls.display.time_mode, TimeMode::Relative);
+        assert_eq!(comparison.controls.display.base, NumberBase::Hex);
+        let saved = primary.controls.preferences();
+        let json = serde_json::to_string(&saved).unwrap();
+        let mut restored = Trace::default();
+        restored
+            .controls
+            .restore_preferences(serde_json::from_str(&json).unwrap());
+        assert_eq!(restored.controls.display.time_mode, TimeMode::Delta);
+        assert_eq!(restored.controls.display.base, NumberBase::Dec);
+        // Preferences saved before these fields existed load with defaults.
+        let old: trace_controls::TracePreferences =
+            serde_json::from_str(r#"{"chronological":{"id":"123"}}"#).unwrap();
+        assert_eq!(old.time_mode, TimeMode::Relative);
+        assert_eq!(old.number_base, NumberBase::Hex);
+        assert_eq!(old.chronological.id, "123");
+    }
+
+    #[test]
+    fn time_filter_uses_milliseconds_since_the_views_measurement_start() {
+        let snapshot = captured_fixture();
+        let mut origins = TimeOrigins::default();
+        // The fixture starts at tick 0 (ms); an origin of 10 ms shifts the filter.
+        origins.observe(1, &snapshot.rows[1..]);
+        let view = ViewContext {
+            origins: Some(&origins),
+            ..ViewContext::default()
+        };
+        let mut trace = Trace::default();
+        trace.controls.get_mut(TraceMode::Chronological).time_ms = "15".into();
+        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event.timestamp.ticks, 25);
+        assert_eq!(trace_cell(&rows[0], Column::Time, &view), "0.015");
+        assert!(trace.rows(&snapshot).unwrap().is_empty());
     }
 }

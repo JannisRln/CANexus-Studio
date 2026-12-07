@@ -33,6 +33,14 @@ pub(crate) struct TraceColumns {
     pub(crate) data: bool,
     pub(crate) count: bool,
     pub(crate) cycle: bool,
+    // Added with REQ-TRACE-003/015; layouts saved before them lack these keys.
+    pub(crate) delta: bool,
+    pub(crate) dir: bool,
+    pub(crate) name: bool,
+    pub(crate) dlc: bool,
+    pub(crate) length: bool,
+    pub(crate) flags: bool,
+    #[serde(deserialize_with = "deserialize_order")]
     pub(crate) order: Vec<Column>,
     pub(crate) width_sequence: f32,
     pub(crate) width_time: f32,
@@ -42,18 +50,57 @@ pub(crate) struct TraceColumns {
     pub(crate) width_data: f32,
     pub(crate) width_count: f32,
     pub(crate) width_cycle: f32,
+    pub(crate) width_delta: f32,
+    pub(crate) width_dir: f32,
+    pub(crate) width_name: f32,
+    pub(crate) width_dlc: f32,
+    pub(crate) width_length: f32,
+    pub(crate) width_flags: f32,
 }
 
-const DEFAULT_COLUMN_ORDER: [Column; 8] = [
+const DEFAULT_COLUMN_ORDER: [Column; 14] = [
     Column::Sequence,
     Column::Time,
+    Column::Delta,
     Column::Channel,
+    Column::Dir,
     Column::Id,
+    Column::Name,
     Column::Format,
+    Column::Flags,
+    Column::Dlc,
+    Column::Length,
     Column::Data,
     Column::Count,
     Column::Cycle,
 ];
+
+/// Migrates a column order saved before REQ-TRACE-015 by appending the newer
+/// columns it lacks; invalid orders stay invalid and are rejected by `validate`.
+fn deserialize_order<'de, D>(deserializer: D) -> Result<Vec<Column>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut order = Vec::<Column>::deserialize(deserializer)?;
+    // Bounded before migration: a valid order never exceeds the column count.
+    if order.len() <= DEFAULT_COLUMN_ORDER.len() {
+        for column in DEFAULT_COLUMN_ORDER {
+            let newer = matches!(
+                column,
+                Column::Delta
+                    | Column::Dir
+                    | Column::Name
+                    | Column::Dlc
+                    | Column::Length
+                    | Column::Flags
+            );
+            if newer && !order.contains(&column) {
+                order.push(column);
+            }
+        }
+    }
+    Ok(order)
+}
 const MIN_COLUMN_WIDTH: f32 = 40.0;
 const MAX_COLUMN_WIDTH: f32 = 500.0;
 // Keep the dropdown bounded; the entire workspace file is capped at 16 KiB.
@@ -106,6 +153,12 @@ impl Default for TraceColumns {
             data: true,
             count: true,
             cycle: true,
+            delta: false,
+            dir: true,
+            name: true,
+            dlc: true,
+            length: false,
+            flags: false,
             order: DEFAULT_COLUMN_ORDER.to_vec(),
             width_sequence: 112.0,
             width_time: 90.0,
@@ -115,6 +168,12 @@ impl Default for TraceColumns {
             width_data: 82.0,
             width_count: 72.0,
             width_cycle: 90.0,
+            width_delta: 100.0,
+            width_dir: 52.0,
+            width_name: 150.0,
+            width_dlc: 48.0,
+            width_length: 64.0,
+            width_flags: 100.0,
         }
     }
 }
@@ -131,6 +190,12 @@ impl TraceColumns {
             Column::Data => self.data,
             Column::Count => self.count,
             Column::Cycle => self.cycle,
+            Column::Delta => self.delta,
+            Column::Dir => self.dir,
+            Column::Name => self.name,
+            Column::Dlc => self.dlc,
+            Column::Length => self.length,
+            Column::Flags => self.flags,
         }
     }
 
@@ -148,6 +213,12 @@ impl TraceColumns {
             Column::Data => Some(&mut self.data),
             Column::Count => Some(&mut self.count),
             Column::Cycle => Some(&mut self.cycle),
+            Column::Delta => Some(&mut self.delta),
+            Column::Dir => Some(&mut self.dir),
+            Column::Name => Some(&mut self.name),
+            Column::Dlc => Some(&mut self.dlc),
+            Column::Length => Some(&mut self.length),
+            Column::Flags => Some(&mut self.flags),
         }
     }
 
@@ -161,6 +232,12 @@ impl TraceColumns {
             Column::Data => self.width_data,
             Column::Count => self.width_count,
             Column::Cycle => self.width_cycle,
+            Column::Delta => self.width_delta,
+            Column::Dir => self.width_dir,
+            Column::Name => self.width_name,
+            Column::Dlc => self.width_dlc,
+            Column::Length => self.width_length,
+            Column::Flags => self.width_flags,
         }
     }
 
@@ -174,6 +251,12 @@ impl TraceColumns {
             Column::Data => &mut self.width_data,
             Column::Count => &mut self.width_count,
             Column::Cycle => &mut self.width_cycle,
+            Column::Delta => &mut self.width_delta,
+            Column::Dir => &mut self.width_dir,
+            Column::Name => &mut self.width_name,
+            Column::Dlc => &mut self.width_dlc,
+            Column::Length => &mut self.width_length,
+            Column::Flags => &mut self.width_flags,
         }
     }
 
@@ -1232,5 +1315,73 @@ mod tests {
             let recovered = load(&path).unwrap().unwrap();
             assert_eq!(recovered.layout, default_layout());
         }
+    }
+
+    #[test]
+    fn layouts_saved_before_the_new_trace_columns_still_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        let old_order = r#"["sequence","time","channel","id","format","data","count","cycle"]"#;
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"root":null,
+                "trace_columns":{{"time":false,"width_id":120.0,"order":{old_order}}},
+                "column_presets":[{{"name":"Old","columns":{{"order":{old_order}}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let saved = load(&path).unwrap().unwrap();
+        let columns = saved.trace_columns;
+        assert!(!columns.time);
+        assert_eq!(columns.width_id, 120.0);
+        // Older columns keep their order; newer ones are appended.
+        assert_eq!(
+            columns.order[..8],
+            [
+                Column::Sequence,
+                Column::Time,
+                Column::Channel,
+                Column::Id,
+                Column::Format,
+                Column::Data,
+                Column::Count,
+                Column::Cycle,
+            ]
+        );
+        assert_eq!(columns.order.len(), DEFAULT_COLUMN_ORDER.len());
+        for column in [
+            Column::Delta,
+            Column::Dir,
+            Column::Name,
+            Column::Dlc,
+            Column::Length,
+            Column::Flags,
+        ] {
+            assert!(columns.order.contains(&column), "{column:?}");
+        }
+        // Sensible defaults for the new columns.
+        assert!(columns.dir && columns.name && columns.dlc);
+        assert!(!columns.delta && !columns.length && !columns.flags);
+        assert_eq!(saved.column_presets[0].columns.order, columns.order);
+    }
+
+    #[test]
+    fn new_trace_columns_round_trip_and_partial_orders_stay_invalid() {
+        let mut columns = TraceColumns {
+            flags: true,
+            width_name: 220.0,
+            ..TraceColumns::default()
+        };
+        columns.move_column(Column::Name, Column::Time);
+        let json = serde_json::to_string(&columns).unwrap();
+        let back: TraceColumns = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, columns);
+        assert!(back.validate().is_ok());
+        let partial: TraceColumns =
+            serde_json::from_str(r#"{"order":["sequence","time","id"]}"#).unwrap();
+        assert!(partial.validate().is_err());
+        let wide: TraceColumns = serde_json::from_str(r#"{"width_flags":9999.0}"#).unwrap();
+        assert!(wide.validate().is_err());
     }
 }
