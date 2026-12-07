@@ -19,7 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use canexus_core::{recording::reader::CancelToken, trace_spill::SpillGap};
+use canexus_core::{
+    can::CanFrame, event::Observed, recording::reader::CancelToken, trace_spill::SpillGap,
+};
 use eframe::egui;
 
 use crate::{
@@ -91,10 +93,18 @@ pub(crate) struct QueryState {
     pub(crate) released_range: Option<(u64, u64)>,
     pub(crate) notes: Arc<[String]>,
     pub(crate) error: Option<String>,
+    /// Bytes held by the finished index.
     pub(crate) memory_bytes: usize,
+    /// Estimated worst case of the scan's working set.
+    pub(crate) peak_bytes: usize,
     pub(crate) scanned: u64,
     /// Whether the view refreshes by itself.
     pub(crate) auto_refresh: bool,
+    /// The truncation kept the newest matches.
+    pub(crate) kept_last: bool,
+    /// The view was frozen while a search was running; this is the last
+    /// completed result.
+    pub(crate) frozen_mid_search: bool,
 }
 
 impl QueryState {
@@ -118,8 +128,13 @@ impl QueryState {
         if self.total_matches == 0 {
             return "No matches in the retained history".to_owned();
         }
+        let hint = if self.auto_refresh {
+            " · auto-refreshes every ~1 s"
+        } else {
+            ""
+        };
         format!(
-            "Matches {}–{} of {}",
+            "Matches {}–{} of {}{hint}",
             self.from + 1,
             self.to,
             self.total_matches
@@ -130,8 +145,9 @@ impl QueryState {
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(cap) = self.truncated_at {
+            let which = if self.kept_last { "Last" } else { "First" };
             warnings.push(format!(
-                "First {cap} of {} matches kept (result limit); narrow the filters to see the rest.",
+                "{which} {cap} of {} matches kept (result limit); narrow the filters to see the rest.",
                 self.total_matches
             ));
         }
@@ -146,6 +162,12 @@ impl QueryState {
                 "Gap: {} matched events{range} were released from RAM since the search; refresh.",
                 self.released
             ));
+        }
+        if self.frozen_mid_search {
+            warnings.push(
+                "Frozen while the search was running; showing the last completed result."
+                    .to_owned(),
+            );
         }
         warnings.extend(self.notes.iter().cloned());
         warnings
@@ -171,6 +193,8 @@ struct SpecKey {
     mode: TraceMode,
     controls: ModePreferences,
     need_delta: bool,
+    /// The view follows the live end, so truncation keeps the newest rows.
+    keep_last: bool,
     /// DBC identity, only while a Name filter or sort depends on it.
     dbc: Vec<(usize, bool, String)>,
     max_results: usize,
@@ -183,6 +207,7 @@ struct Running {
     progress: Arc<Progress>,
     receiver: mpsc::Receiver<(u64, Result<QueryResult, QueryError>)>,
     refresh: bool,
+    started: Instant,
 }
 
 struct Shown {
@@ -191,6 +216,8 @@ struct Shown {
     result: Arc<QueryResult>,
     gaps: Arc<[SpillGap]>,
     finished: Instant,
+    /// How long the scan took; automatic refreshes wait twice that.
+    scan_time: Duration,
 }
 
 struct PageJob {
@@ -207,6 +234,9 @@ struct Cached {
     rows: Arc<PageRows>,
 }
 
+/// Rows and display state of a finished page.
+type LastPage = (Arc<[Observed<CanFrame>]>, Arc<QueryView>);
+
 /// Query state of one Trace view.
 pub(crate) struct ViewQuery {
     session: Option<(u64, usize)>,
@@ -219,6 +249,8 @@ pub(crate) struct ViewQuery {
     cached: Option<Cached>,
     refresh_requested: bool,
     max_results: usize,
+    /// Last page shown with a finished result, for a freeze taken mid-search.
+    last_complete: Option<LastPage>,
 }
 
 impl Default for ViewQuery {
@@ -240,6 +272,7 @@ impl ViewQuery {
             page_job: None,
             cached: None,
             refresh_requested: false,
+            last_complete: None,
             max_results: max_results.clamp(1, trace_query::MAX_RESULTS_CEILING),
         }
     }
@@ -271,8 +304,54 @@ impl ViewQuery {
         self.shown = None;
         self.cached = None;
         self.failed = None;
+        self.last_complete = None;
         self.page = 0;
         self.refresh_requested = false;
+    }
+
+    /// Makes a snapshot frozen mid-search show something useful: the last
+    /// completed page, or an explicit note when there was none.
+    pub(crate) fn patch_frozen(&self, frozen: &mut Snapshot, index: usize) {
+        let mid_search = frozen.query[index].as_ref().is_some_and(|query| {
+            let state = &query.state;
+            (state.searching.is_some() && !state.refreshing)
+                || (state.loading_page && frozen_rows(frozen, index).is_empty())
+        });
+        if !mid_search {
+            return;
+        }
+        let (events, query) = match &self.last_complete {
+            Some((events, query)) => {
+                let mut state = query.state.clone();
+                state.frozen_mid_search = true;
+                (
+                    Arc::clone(events),
+                    Arc::new(QueryView {
+                        stats: Arc::clone(&query.stats),
+                        state,
+                    }),
+                )
+            }
+            None => (
+                Arc::default(),
+                Arc::new(QueryView {
+                    stats: Arc::default(),
+                    state: QueryState {
+                        error: Some(
+                            "Frozen before the first search finished; resume to see results."
+                                .to_owned(),
+                        ),
+                        ..QueryState::default()
+                    },
+                }),
+            ),
+        };
+        if index == 0 {
+            frozen.rows = events;
+        } else {
+            frozen.comparison_rows = events;
+        }
+        frozen.query[index] = Some(query);
     }
 
     fn spec_key(&self, input: &SyncInput<'_>) -> SpecKey {
@@ -280,6 +359,7 @@ impl ViewQuery {
         let name_used = !controls.name.trim().is_empty() || controls.sort == Column::Name;
         SpecKey {
             mode: input.mode,
+            keep_last: input.follow_tail,
             need_delta: input.mode == TraceMode::Chronological
                 && (input.delta_visible || controls.sort == Column::Delta),
             dbc: if name_used {
@@ -332,6 +412,18 @@ impl ViewQuery {
             snapshot.query[index] = None;
             return;
         };
+        if input.frozen {
+            // A frozen view runs no search: stop the running one and leave
+            // the (already placed) rows of the frozen snapshot untouched.
+            if let Some(running) = self.running.take() {
+                running.cancel.cancel();
+            }
+            if let Some(job) = self.page_job.take() {
+                job.cancel.cancel();
+            }
+            snapshot.query[index] = None;
+            return;
+        }
         let live = matches!(source.ram, RamSource::Live(_));
         let key = self.spec_key(input);
         self.poll_running(live);
@@ -347,10 +439,9 @@ impl ViewQuery {
             && !input.frozen
             && (input.mode == TraceMode::Fixed || input.follow_tail)
             && newer > 0
-            && self
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.finished.elapsed() >= AUTO_REFRESH);
+            && self.shown.as_ref().is_some_and(|shown| {
+                shown.finished.elapsed() >= AUTO_REFRESH.max(shown.scan_time * 2)
+            });
         let manual = std::mem::take(&mut self.refresh_requested);
         if !same_running && (manual || !failed_here) && (!current || manual || auto) {
             if manual {
@@ -363,6 +454,7 @@ impl ViewQuery {
                 descending: input.controls.descending,
                 need_delta: key.need_delta,
                 max_results: self.max_results,
+                keep_last: input.follow_tail,
             };
             let dbc = if key.dbc.is_empty() {
                 Vec::new()
@@ -380,6 +472,17 @@ impl ViewQuery {
         }
         self.sync_page(&key, input, &source, repaint);
         self.place(&key, snapshot, index, input, live);
+        if let Some(query) = &snapshot.query[index] {
+            let state = &query.state;
+            if state.searching.is_none() && !state.loading_page && state.error.is_none() {
+                let rows = if index == 0 {
+                    &snapshot.rows
+                } else {
+                    &snapshot.comparison_rows
+                };
+                self.last_complete = Some((Arc::clone(rows), Arc::clone(query)));
+            }
+        }
         if self.running.is_some() || self.page_job.is_some() {
             if let Some(ctx) = repaint {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -422,6 +525,7 @@ impl ViewQuery {
             source,
             cancel: cancel.clone(),
             progress: Arc::clone(&progress),
+            observer: None,
         };
         let (sender, receiver) = mpsc::channel();
         let repaint = repaint.cloned();
@@ -448,6 +552,7 @@ impl ViewQuery {
                     progress,
                     receiver,
                     refresh,
+                    started: Instant::now(),
                 });
             }
             Err(error) => {
@@ -478,6 +583,7 @@ impl ViewQuery {
                             result: Arc::new(result),
                             gaps,
                             finished: Instant::now(),
+                            scan_time: running.started.elapsed(),
                         });
                     }
                     Err(QueryError::Cancelled) => {}
@@ -624,6 +730,8 @@ impl ViewQuery {
             state.newer_events = self.newer_events(snapshot, true);
             state.notes = result.notes.clone().into();
             state.memory_bytes = result.memory_bytes;
+            state.peak_bytes = result.peak_bytes;
+            state.kept_last = result.kept_last;
             state.scanned = result.scanned_events;
             state.page = self.page;
             state.pages = result.entries.len().div_ceil(ROW_LIMIT).max(1);
@@ -652,6 +760,14 @@ impl ViewQuery {
             snapshot.comparison_rows = events;
         }
         snapshot.query[index] = Some(Arc::new(QueryView { stats, state }));
+    }
+}
+
+fn frozen_rows(snapshot: &Snapshot, index: usize) -> &Arc<[Observed<CanFrame>]> {
+    if index == 0 {
+        &snapshot.rows
+    } else {
+        &snapshot.comparison_rows
     }
 }
 
@@ -845,6 +961,7 @@ mod tests {
             progress: Arc::default(),
             receiver,
             refresh: false,
+            started: Instant::now(),
         });
         view.poll_running(false);
         assert!(
@@ -1204,6 +1321,129 @@ mod tests {
         let last = output.lock().unwrap().clone();
         assert!(last.archive.is_some());
         assert!(last.retained as u64 >= state.total_matches);
+    }
+
+    #[test]
+    fn follow_with_a_truncating_cap_reports_the_last_matches() {
+        let base = archive_snapshot(3_000);
+        let mut view = ViewQuery::with_max_results(500);
+        let controls = id_filter("100..10C");
+        let follow = SyncInput {
+            follow_tail: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let done = settle(&mut view, &base, 0, &follow);
+        let state = &done.query[0].as_ref().unwrap().state;
+        assert!(state.kept_last);
+        assert_eq!(done.rows.last().unwrap().id.sequence, 2_999);
+        assert_eq!(done.rows.first().unwrap().id.sequence, 2_500);
+        assert!(state.warnings()[0].starts_with("Last 500 of 3000 matches kept"));
+    }
+
+    #[test]
+    fn a_freeze_taken_mid_search_keeps_the_last_finished_page() {
+        let base = archive_snapshot(6_000);
+        let mut view = ViewQuery::default();
+        let first = id_filter("100..103");
+        let done = settle(
+            &mut view,
+            &base,
+            0,
+            &input(&first, TraceMode::Chronological),
+        );
+        let finished_rows = done.rows.len();
+        assert!(finished_rows > 0);
+        // A new filter starts a search; freezing right then must not capture
+        // an empty "Searching" page.
+        let second = id_filter("105");
+        let mut live = base.clone();
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut live,
+            0,
+            None,
+        );
+        assert!(live.query[0].as_ref().unwrap().state.searching.is_some());
+        let mut frozen = live.clone();
+        view.patch_frozen(&mut frozen, 0);
+        let state = &frozen.query[0].as_ref().unwrap().state;
+        assert!(state.searching.is_none() && state.frozen_mid_search);
+        assert_eq!(frozen.rows.len(), finished_rows);
+        assert!(state
+            .warnings()
+            .iter()
+            .any(|w| w.starts_with("Frozen while the search was running")));
+        // Without any finished result the frozen view says so.
+        let mut fresh = ViewQuery::default();
+        let mut early = base.clone();
+        fresh.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut early,
+            0,
+            None,
+        );
+        fresh.patch_frozen(&mut early, 0);
+        let state = &early.query[0].as_ref().unwrap().state;
+        assert!(state.searching.is_none());
+        assert!(state
+            .headline()
+            .starts_with("Frozen before the first search"));
+    }
+
+    #[test]
+    fn a_frozen_view_runs_no_search_and_cancels_the_running_one() {
+        let base = archive_snapshot(30_000);
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100..103");
+        let mut snapshot = base.clone();
+        view.sync(
+            &input(&controls, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert_eq!(view.generation(), 1);
+        let frozen = SyncInput {
+            frozen: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let changed = id_filter("105");
+        let frozen_changed = SyncInput {
+            frozen: true,
+            ..input(&changed, TraceMode::Chronological)
+        };
+        let mut snapshot = base.clone();
+        view.sync(&frozen, &mut snapshot, 0, None);
+        view.sync(&frozen_changed, &mut snapshot, 0, None);
+        assert!(snapshot.query[0].is_none());
+        assert!(view.running.is_none());
+        assert_eq!(view.generation(), 1, "no query is started while frozen");
+    }
+
+    #[test]
+    fn automatic_refresh_waits_twice_the_last_scan_time() {
+        let worker = Worker::start(1_000);
+        let mut view = ViewQuery::default();
+        let controls = ModeControls::default();
+        let mode = TraceMode::Fixed;
+        settle(&mut view, &worker.snapshot(999), 0, &input(&controls, mode));
+        worker.extra.store(100, Ordering::Relaxed);
+        worker.wait_for(1_100);
+        let newer = worker.snapshot(1_099);
+        let shown = view.shown.as_mut().unwrap();
+        shown.finished = Instant::now() - Duration::from_secs(5);
+        shown.scan_time = Duration::from_secs(10);
+        view.sync(&input(&controls, mode), &mut newer.clone(), 0, None);
+        assert_eq!(view.generation(), 1, "a slow scan backs the refresh off");
+        view.shown.as_mut().unwrap().scan_time = Duration::from_millis(1);
+        let done = settle(&mut view, &newer, 0, &input(&controls, mode));
+        assert_eq!(view.generation(), 2);
+        assert!(done.query[0]
+            .as_ref()
+            .unwrap()
+            .state
+            .headline()
+            .ends_with("auto-refreshes every ~1 s"));
     }
 
     #[test]

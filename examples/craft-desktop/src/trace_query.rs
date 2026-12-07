@@ -63,6 +63,8 @@ pub(crate) const MAX_RESULTS_CEILING: usize = 4_000_000;
 const CHECK_EVERY: u64 = 4096;
 /// Most previous timestamps remembered for the Delta sort.
 const MAX_DELTA_KEYS: usize = 262_144;
+/// Most Fixed message identities aggregated (each keeps its latest frame).
+const MAX_IDENTITIES: usize = 65_536;
 /// Longest wait for the capture worker to hand over its retained batches.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Marks an entry whose event is still in RAM (fetched by sequence).
@@ -80,6 +82,10 @@ pub(crate) struct QuerySpec {
     pub(crate) need_delta: bool,
     /// Entry cap, `1..=`[`MAX_RESULTS_CEILING`].
     pub(crate) max_results: usize,
+    /// When more rows match than fit, keep the newest (highest sequence)
+    /// instead of the first in sort order. For a view that follows the live
+    /// end in ascending sequence order.
+    pub(crate) keep_last: bool,
 }
 
 /// Where the history comes from.
@@ -180,8 +186,13 @@ pub(crate) struct QueryResult {
     pub(crate) notes: Vec<String>,
     /// Entry cap the query ran with.
     pub(crate) max_results: usize,
-    /// Estimated bytes held by the index and the copied spilled events.
+    /// Truncation kept the newest rows, not the first in sort order.
+    pub(crate) kept_last: bool,
+    /// Bytes held by the finished index and the copied disk rows.
     pub(crate) memory_bytes: usize,
+    /// Estimated worst case of the scan's working set (candidates, copied
+    /// disk rows, Fixed aggregates, delta map), sampled at its peaks.
+    pub(crate) peak_bytes: usize,
 }
 
 impl QueryResult {
@@ -210,12 +221,23 @@ pub(crate) struct PageRows {
     pub(crate) released_range: Option<(u64, u64)>,
 }
 
-/// Sort key of a candidate. One variant is used per query.
+/// Sort key of a candidate. One implementation is chosen per query, so a
+/// numeric sort never pays for the 65-byte payload key.
+trait SortKey<'a>: Copy + Ord {
+    fn of(row: &TraceRow<'_>, spec: &QuerySpec, ctx: &ViewContext<'a>) -> Self;
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Key<'n> {
-    Num(Option<u64>),
-    Data(DataKey),
-    Name(Option<&'n str>),
+struct NumKey(Option<u64>);
+
+impl SortKey<'_> for NumKey {
+    fn of(row: &TraceRow<'_>, spec: &QuerySpec, _: &ViewContext<'_>) -> Self {
+        Self(match spec.sort {
+            // Fixed rows by first appearance, as the page sort does.
+            Column::Sequence if spec.mode == TraceMode::Fixed => Some(row.first_sequence),
+            column => numeric_sort_key(column, row),
+        })
+    }
 }
 
 /// Payload bytes ordered like slices (zero padded, then by length).
@@ -225,8 +247,36 @@ struct DataKey {
     len: u8,
 }
 
-struct Cand<'n> {
-    key: Key<'n>,
+impl SortKey<'_> for DataKey {
+    fn of(row: &TraceRow<'_>, _: &QuerySpec, _: &ViewContext<'_>) -> Self {
+        let data = row.event.value.data();
+        let mut bytes = [0_u8; 64];
+        let len = data.len().min(64);
+        bytes[..len].copy_from_slice(&data[..len]);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+}
+
+/// DBC message name, borrowed from the slots the query owns.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct NameKey<'a>(Option<&'a str>);
+
+impl<'a> SortKey<'a> for NameKey<'a> {
+    fn of(row: &TraceRow<'_>, _: &QuerySpec, ctx: &ViewContext<'a>) -> Self {
+        let slots: &'a [DbcSlot] = ctx.dbc;
+        Self(dbc_message_name(
+            slots,
+            row.event.channel,
+            row.event.value.id(),
+        ))
+    }
+}
+
+struct Cand<K> {
+    key: K,
     entry: Entry,
 }
 
@@ -237,14 +287,26 @@ struct Agg {
     cycle_ticks: Option<u64>,
 }
 
-struct Scanner<'a> {
+fn order<K: Ord>(a: &Cand<K>, b: &Cand<K>, reverse: bool) -> std::cmp::Ordering {
+    let ordering = (&a.key, a.entry.first).cmp(&(&b.key, b.entry.first));
+    if reverse {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
+struct Scanner<'a, K> {
     spec: &'a QuerySpec,
     ctx: ViewContext<'a>,
     cancel: &'a CancelToken,
     progress: &'a Progress,
-    /// Sequences below this come from disk.
+    /// Sequences below this are not in the RAM view (Fixed rows only).
     ram_oldest: u64,
-    cands: Vec<Cand<'a>>,
+    /// Events currently come from disk, so kept rows are copied.
+    in_spill: bool,
+    last_sequence: Option<u64>,
+    cands: Vec<Cand<K>>,
     spilled: Vec<Observed<CanFrame>>,
     total: u64,
     scanned: u64,
@@ -252,49 +314,33 @@ struct Scanner<'a> {
     delta_dropped: u64,
     aggregates: HashMap<MessageIdentity, Agg>,
     identities_dropped: u64,
+    peak_bytes: usize,
 }
 
-impl<'a> Scanner<'a> {
-    fn key(&self, row: &TraceRow<'_>) -> Key<'a> {
-        match self.spec.sort {
-            Column::Data => {
-                let data = row.event.value.data();
-                let mut bytes = [0_u8; 64];
-                let len = data.len().min(64);
-                bytes[..len].copy_from_slice(&data[..len]);
-                Key::Data(DataKey {
-                    bytes,
-                    len: len as u8,
-                })
-            }
-            Column::Name => {
-                let slots: &'a [DbcSlot] = self.ctx.dbc;
-                Key::Name(dbc_message_name(
-                    slots,
-                    row.event.channel,
-                    row.event.value.id(),
-                ))
-            }
-            // Fixed rows by first appearance, as the page sort does.
-            Column::Sequence if self.spec.mode == TraceMode::Fixed => {
-                Key::Num(Some(row.first_sequence))
-            }
-            column => Key::Num(numeric_sort_key(column, row)),
-        }
+impl<'a, K: SortKey<'a>> Scanner<'a, K> {
+    fn working_bytes(&self) -> usize {
+        self.cands.capacity() * size_of::<Cand<K>>()
+            + self.spilled.capacity() * size_of::<Observed<CanFrame>>()
+            + self.aggregates.capacity() * (size_of::<(MessageIdentity, Agg)>() + 8)
+            + self.previous.capacity()
+                * (size_of::<((SourceId, ChannelId, CanId), EventTimestamp)>() + 8)
     }
 
-    /// Keeps the best `max_results` candidates and the spilled events they use.
+    fn note_peak(&mut self) {
+        self.peak_bytes = self.peak_bytes.max(self.working_bytes());
+    }
+
+    /// Keeps the best `max_results` candidates (the newest ones when the
+    /// view keeps the live end) and the spilled events they use.
     fn shrink(&mut self) {
-        let descending = self.spec.descending;
-        self.cands.sort_unstable_by(|a, b| {
-            let ordering = (a.key, a.entry.first).cmp(&(b.key, b.entry.first));
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-        self.cands.truncate(self.spec.max_results);
+        self.note_peak();
+        let cap = self.spec.max_results;
+        if self.cands.len() > cap {
+            let reverse = self.spec.descending ^ self.spec.keep_last;
+            self.cands
+                .select_nth_unstable_by(cap - 1, |a, b| order(a, b, reverse));
+            self.cands.truncate(cap);
+        }
         if self.spilled.len() > self.cands.len() {
             let mut kept = Vec::with_capacity(self.cands.len());
             for cand in &mut self.cands {
@@ -307,20 +353,20 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn offer(&mut self, row: &TraceRow<'_>, aux: u64) {
+    fn offer(&mut self, row: &TraceRow<'_>, aux: u64, spilled: bool) {
         if !self.spec.filters.matches(row, &self.ctx) {
             return;
         }
         self.total += 1;
         let event = row.event;
-        let slot = if event.id.sequence < self.ram_oldest {
+        let slot = if spilled {
             self.spilled.push(*event);
             (self.spilled.len() - 1) as u32
         } else {
             IN_RAM
         };
-        let cand = Cand {
-            key: self.key(row),
+        self.cands.push(Cand {
+            key: K::of(row, self.spec, &self.ctx),
             entry: Entry {
                 seq: event.id.sequence,
                 first: row.first_sequence,
@@ -328,14 +374,23 @@ impl<'a> Scanner<'a> {
                 aux,
                 slot,
             },
-        };
-        self.cands.push(cand);
-        if self.cands.len() >= self.spec.max_results.saturating_mul(2) {
+        });
+        let cap = self.spec.max_results;
+        if self.cands.len() > cap.saturating_add(cap / 2) {
             self.shrink();
         }
     }
 
     fn event(&mut self, event: &Observed<CanFrame>) -> Result<(), QueryError> {
+        // Disk, the disk tail and RAM are disjoint; the guard keeps a race
+        // between them from counting an event twice.
+        if self
+            .last_sequence
+            .is_some_and(|last| event.id.sequence <= last)
+        {
+            return Ok(());
+        }
+        self.last_sequence = Some(event.id.sequence);
         self.scanned += 1;
         if self.scanned.is_multiple_of(CHECK_EVERY) {
             self.progress.done.store(self.scanned, Ordering::Relaxed);
@@ -357,7 +412,8 @@ impl<'a> Scanner<'a> {
                         self.delta_dropped += 1;
                     }
                 }
-                self.offer(&row, row.delta_ns.unwrap_or(NONE));
+                let spilled = self.in_spill;
+                self.offer(&row, row.delta_ns.unwrap_or(NONE), spilled);
             }
             TraceMode::Fixed => self.aggregate(event),
         }
@@ -374,7 +430,7 @@ impl<'a> Scanner<'a> {
                 agg.count = agg.count.saturating_add(1);
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                if identities >= self.spec.max_results {
+                if identities >= self.spec.max_results.min(MAX_IDENTITIES) {
                     self.identities_dropped += 1;
                     return;
                 }
@@ -390,6 +446,7 @@ impl<'a> Scanner<'a> {
 
     /// Fixed rows exist only after every event was aggregated.
     fn offer_aggregates(&mut self) -> Result<(), QueryError> {
+        self.note_peak();
         let aggregates = std::mem::take(&mut self.aggregates);
         for (index, agg) in aggregates.values().enumerate() {
             if (index as u64).is_multiple_of(CHECK_EVERY) && self.cancel.is_cancelled() {
@@ -402,68 +459,26 @@ impl<'a> Scanner<'a> {
                 cycle_ticks: agg.cycle_ticks,
                 delta_ns: None,
             };
-            self.offer(&row, agg.cycle_ticks.unwrap_or(NONE));
+            let spilled = agg.latest.id.sequence < self.ram_oldest;
+            self.offer(&row, agg.cycle_ticks.unwrap_or(NONE), spilled);
         }
+        // The aggregate map is gone, but its peak was already noted.
         Ok(())
     }
-}
 
-/// Everything one query run needs, owned so it can move to a worker thread.
-pub(crate) struct QueryRequest {
-    pub(crate) spec: QuerySpec,
-    pub(crate) origins: TimeOrigins,
-    pub(crate) dbc: Vec<DbcSlot>,
-    pub(crate) source: HistorySource,
-    pub(crate) cancel: CancelToken,
-    pub(crate) progress: Arc<Progress>,
-}
-
-/// Runs a query to completion or cancellation.
-pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
-    let QueryRequest {
-        spec,
-        origins,
-        dbc,
-        source,
-        cancel,
-        progress,
-    } = request;
-    let view = source.ram_view(&cancel)?;
-    let ram_oldest = view.oldest_sequence();
-    let newest_sequence = view.newest_sequence();
-    let spill_events = source
-        .spill
-        .as_ref()
-        .map_or(0, |spill| spill.stats().written_events);
-    progress
-        .total
-        .store(view.len() as u64 + spill_events, Ordering::Relaxed);
-    let ctx = ViewContext {
-        origins: Some(&origins),
-        dbc: &dbc,
-        ..ViewContext::default()
-    };
-    let mut scanner = Scanner {
-        spec: &spec,
-        ctx,
-        cancel: &cancel,
-        progress: &progress,
-        ram_oldest: ram_oldest.unwrap_or(u64::MAX),
-        cands: Vec::new(),
-        spilled: Vec::new(),
-        total: 0,
-        scanned: 0,
-        previous: HashMap::new(),
-        delta_dropped: 0,
-        aggregates: HashMap::new(),
-        identities_dropped: 0,
-    };
-    let mut gaps = Vec::new();
-    let mut notes = Vec::new();
-    if let (Some(spill), Some(last)) = (&source.spill, scanner.ram_oldest.checked_sub(1)) {
+    /// Streams `first..=last` of the disk history through the scanner.
+    fn scan_spill(
+        &mut self,
+        spill: &TraceSpill,
+        first: u64,
+        last: u64,
+        gaps: &mut Vec<SpillGap>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), QueryError> {
+        let cancel = self.cancel;
         let mut failure = None;
-        let result = spill.scan(0, last, Some(&cancel), |event| {
-            match scanner.event(&event) {
+        let result = spill.scan(first, last, Some(cancel), |event| {
+            match self.event(&event) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(error) => {
                     failure = Some(error);
@@ -475,13 +490,111 @@ pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
             return Err(error);
         }
         match result {
-            Ok(found) => gaps = found,
+            Ok(found) => gaps.extend(found),
             Err(SpillError::Cancelled) => return Err(QueryError::Cancelled),
             Err(error) => notes.push(format!(
                 "Disk history could not be searched ({error:?}); only RAM is included."
             )),
         }
+        Ok(())
     }
+}
+
+/// Phases a test observer can pause at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueryPhase {
+    /// The first disk scan is done; the RAM view is requested next.
+    BeforeRamView,
+}
+
+/// Everything one query run needs, owned so it can move to a worker thread.
+pub(crate) struct QueryRequest {
+    pub(crate) spec: QuerySpec,
+    pub(crate) origins: TimeOrigins,
+    pub(crate) dbc: Vec<DbcSlot>,
+    pub(crate) source: HistorySource,
+    pub(crate) cancel: CancelToken,
+    pub(crate) progress: Arc<Progress>,
+    /// Called at each [`QueryPhase`]; tests use it to hold a query still.
+    pub(crate) observer: Option<Arc<dyn Fn(QueryPhase) + Send + Sync>>,
+}
+
+/// Runs a query to completion or cancellation.
+pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
+    match request.spec.sort {
+        Column::Data => scan::<DataKey>(&request),
+        Column::Name => scan::<NameKey<'_>>(&request),
+        _ => scan::<NumKey>(&request),
+    }
+}
+
+fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, QueryError> {
+    let QueryRequest {
+        spec,
+        origins,
+        dbc,
+        source,
+        cancel,
+        progress,
+        observer,
+    } = request;
+    let ctx = ViewContext {
+        origins: Some(origins),
+        dbc,
+        ..ViewContext::default()
+    };
+    let mut scanner = Scanner::<K> {
+        spec,
+        ctx,
+        cancel,
+        progress,
+        ram_oldest: u64::MAX,
+        in_spill: true,
+        last_sequence: None,
+        cands: Vec::new(),
+        spilled: Vec::new(),
+        total: 0,
+        scanned: 0,
+        previous: HashMap::new(),
+        delta_dropped: 0,
+        aggregates: HashMap::new(),
+        identities_dropped: 0,
+        peak_bytes: 0,
+    };
+    let mut gaps = Vec::new();
+    let mut notes = Vec::new();
+    let mut spill_events = 0;
+    // Disk first and RAM last: the RAM view pins every batch it holds, and a
+    // batch evicted while it is pinned stays charged to the capture budget.
+    // Taking the view only after the long disk scan keeps that window to the
+    // RAM scan itself, where each batch is released as soon as it is read.
+    if let Some(spill) = &source.spill {
+        spill_events = spill.stats().written_events;
+        progress.total.store(spill_events, Ordering::Relaxed);
+        scanner.scan_spill(spill, 0, u64::MAX, &mut gaps, &mut notes)?;
+    }
+    if let Some(observer) = observer {
+        observer(QueryPhase::BeforeRamView);
+    }
+    let view = source.ram_view(cancel)?;
+    scanner.ram_oldest = view.oldest_sequence().unwrap_or(u64::MAX);
+    let newest_sequence = view.newest_sequence();
+    progress
+        .total
+        .store(spill_events + view.len() as u64, Ordering::Relaxed);
+    // Batches evicted (and written) while the first scan ran sit between its
+    // end and the RAM view; read them so the two parts join without a gap.
+    if let (Some(spill), Some(last)) = (&source.spill, scanner.ram_oldest.checked_sub(1)) {
+        let from = scanner
+            .last_sequence
+            .map_or(0, |seen| seen.saturating_add(1));
+        if from <= last {
+            scanner.scan_spill(spill, from, last, &mut gaps, &mut notes)?;
+        }
+    }
+    gaps.sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
+    gaps.dedup();
+    scanner.in_spill = false;
     // Release each batch as soon as it is scanned: evicted data must not stay
     // pinned (and charged to the capture budget) for the rest of the scan.
     for batch in view.into_batches() {
@@ -493,10 +606,14 @@ pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
         scanner.offer_aggregates()?;
     }
     scanner.shrink();
+    scanner
+        .cands
+        .sort_unstable_by(|a, b| order(a, b, spec.descending));
     if scanner.identities_dropped > 0 {
         notes.push(format!(
             "More than {} message identities: {} frames of further identities are not aggregated.",
-            spec.max_results, scanner.identities_dropped
+            spec.max_results.min(MAX_IDENTITIES),
+            scanner.identities_dropped
         ));
     }
     if scanner.delta_dropped > 0 {
@@ -508,7 +625,7 @@ pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
     progress.done.store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
     let memory_bytes = entries.capacity() * size_of::<Entry>()
-        + scanner.spilled.len() * size_of::<Observed<CanFrame>>();
+        + scanner.spilled.capacity() * size_of::<Observed<CanFrame>>();
     Ok(QueryResult {
         mode: spec.mode,
         entries,
@@ -519,7 +636,9 @@ pub(crate) fn run(request: QueryRequest) -> Result<QueryResult, QueryError> {
         gaps,
         notes,
         max_results: spec.max_results,
+        kept_last: spec.keep_last,
         memory_bytes,
+        peak_bytes: scanner.peak_bytes.max(memory_bytes),
     })
 }
 

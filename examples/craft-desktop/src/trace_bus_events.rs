@@ -62,25 +62,29 @@ impl BusEventView {
 /// inside the page's time span. Sorted by ticks, like `snapshot.bus_events`.
 pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
     let events = &*snapshot.bus_events.events;
-    let (Some(first), Some(last)) = (snapshot.rows.first(), snapshot.rows.last()) else {
+    if snapshot.rows.is_empty() {
         // No frame page: either nothing was captured (every event is shown),
         // or the page is loading or failed while frames are retained, where
         // showing only bus rows would mislead.
         return if snapshot.retained > 0 { &[] } else { events };
-    };
-    let from = if snapshot
-        .oldest
-        .is_some_and(|oldest| oldest < first.id.sequence)
-    {
-        events.partition_point(|event| event.timestamp.ticks < first.timestamp.ticks)
+    }
+    // A page of a sorted or descending search is not in capture order, so
+    // its span comes from the extremes, not from the first and last row.
+    let (mut low_seq, mut high_seq) = (u64::MAX, 0);
+    let (mut low_ticks, mut high_ticks) = (u64::MAX, 0);
+    for row in snapshot.rows.iter() {
+        low_seq = low_seq.min(row.id.sequence);
+        high_seq = high_seq.max(row.id.sequence);
+        low_ticks = low_ticks.min(row.timestamp.ticks);
+        high_ticks = high_ticks.max(row.timestamp.ticks);
+    }
+    let from = if snapshot.oldest.is_some_and(|oldest| oldest < low_seq) {
+        events.partition_point(|event| event.timestamp.ticks < low_ticks)
     } else {
         0
     };
-    let to = if snapshot
-        .newest
-        .is_some_and(|newest| last.id.sequence < newest)
-    {
-        events.partition_point(|event| event.timestamp.ticks <= last.timestamp.ticks)
+    let to = if snapshot.newest.is_some_and(|newest| high_seq < newest) {
+        events.partition_point(|event| event.timestamp.ticks <= high_ticks)
     } else {
         events.len()
     };
@@ -691,6 +695,19 @@ mod tests {
         // No frames at all: every event is shown.
         let none = snapshot_with(&[], &events, 0, 0);
         assert_eq!(window(&none).len(), 5);
+    }
+
+    #[test]
+    fn a_descending_or_sorted_page_uses_its_extremes_for_the_window() {
+        let (frames, events) = fixture(&[10, 20, 30, 40], &[1, 15, 25, 35, 99]);
+        // The same inner page as above, in descending (search) order.
+        let reversed: Vec<_> = frames[1..3].iter().rev().copied().collect();
+        let inner = snapshot_with(&reversed, &events, 0, 3);
+        let ticks: Vec<_> = window(&inner).iter().map(|e| e.timestamp.ticks).collect();
+        assert_eq!(ticks, [25]);
+        // A shuffled page that spans both ends still shows everything.
+        let shuffled = [frames[3], frames[0], frames[2], frames[1]];
+        assert_eq!(window(&snapshot_with(&shuffled, &events, 0, 3)).len(), 5);
     }
 
     #[test]

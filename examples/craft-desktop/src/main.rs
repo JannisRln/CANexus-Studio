@@ -170,6 +170,8 @@ struct Trace {
     expansion: trace_signals::Expansion,
     /// Whole-history query of this view (REQ-TRACE-048/051).
     query: trace_query_view::ViewQuery,
+    /// Whether the last frame was served by the query.
+    query_active: bool,
 }
 
 impl Default for Trace {
@@ -192,6 +194,7 @@ impl Default for Trace {
             tools: Default::default(),
             expansion: Default::default(),
             query: Default::default(),
+            query_active: false,
         }
     }
 }
@@ -702,6 +705,9 @@ impl Panels<'_> {
         ui.label(state.headline());
         for warning in state.warnings() {
             ui.label(warning);
+        }
+        if frozen {
+            ui.label("Frozen: filter and sort changes apply after Resume.");
         }
         let stale = state.newer_events > 0 || state.released > 0;
         if !state.auto_refresh && stale && ui.button("Refresh search").clicked() {
@@ -2428,14 +2434,23 @@ impl App {
     /// Freezes or resumes one Trace view (0 primary, 1 comparison) from the
     /// live snapshot. The other view, capture and recording are untouched.
     fn toggle_freeze(&mut self, view: usize, live: &Snapshot) {
-        let slot = &mut self.frozen[view];
-        *slot = if slot.is_some() {
-            None
-        } else if view == 0 {
-            Some(live.clone())
+        if self.frozen[view].is_some() {
+            self.frozen[view] = None;
+            return;
+        }
+        let mut frozen = if view == 0 {
+            live.clone()
         } else {
-            Some(live.comparison_view())
+            live.comparison_view()
         };
+        // A freeze taken while a search runs keeps the last finished page.
+        let trace = if view == 0 {
+            &self.trace
+        } else {
+            &self.comparison_trace
+        };
+        trace.query.patch_frozen(&mut frozen, view);
+        self.frozen[view] = Some(frozen);
     }
 
     fn jump_to_live(&mut self, panel: Panel) {
@@ -2548,7 +2563,6 @@ impl eframe::App for App {
             Some(ui.ctx()),
         );
         let dbc_slots = self.signals.dbc_library().slots();
-        let frozen_view = self.frozen.is_some();
         for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
             .enumerate()
@@ -2564,11 +2578,19 @@ impl eframe::App for App {
                     && controls.follow
                     && controls.sort == Column::Sequence
                     && !controls.descending,
-                frozen: frozen_view,
+                frozen: self.frozen[index].is_some(),
             };
             trace
                 .query
                 .sync(&input, &mut snapshot, index, Some(ui.ctx()));
+            // A query taking over replaces the sequence page and its
+            // unseen-event reference.
+            let active = snapshot.query[index].is_some();
+            if active && !trace.query_active {
+                trace.page_anchor = SequenceAnchor::Latest;
+                trace.reset_unseen();
+            }
+            trace.query_active = active;
         }
         let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
         if preview_frame {
@@ -2733,6 +2755,27 @@ impl eframe::App for App {
                 Err(error) => {
                     ui.label(error);
                 }
+            }
+            let (held, peak) = snapshot
+                .query
+                .iter()
+                .flatten()
+                .fold((0, 0), |(held, peak), query| {
+                    (
+                        held + query.state.memory_bytes,
+                        peak + query.state.peak_bytes,
+                    )
+                });
+            if held > 0 {
+                const MIB: f64 = 1024.0 * 1024.0;
+                ui.label(format!(
+                    "Search index {:.1} MiB (scan peak {:.1})",
+                    held as f64 / MIB,
+                    peak as f64 / MIB
+                ))
+                .on_hover_text(
+                    "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
+                );
             }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);

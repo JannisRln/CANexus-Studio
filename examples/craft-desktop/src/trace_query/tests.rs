@@ -11,7 +11,11 @@ use canexus_core::{
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, TraceHistory},
 };
-use std::{sync::atomic::AtomicBool, thread, time::Instant};
+use std::{
+    sync::{atomic::AtomicBool, Mutex},
+    thread,
+    time::Instant,
+};
 
 const SOURCE: SourceId = SourceId::new(1);
 
@@ -106,6 +110,7 @@ pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> Quer
         descending: controls.descending,
         need_delta: controls.sort == Column::Delta,
         max_results: cap,
+        keep_last: false,
     }
 }
 
@@ -117,6 +122,7 @@ pub(crate) fn request(spec: QuerySpec, source: HistorySource) -> QueryRequest {
         source,
         cancel: CancelToken::new(),
         progress: Arc::new(Progress::default()),
+        observer: None,
     }
 }
 
@@ -490,4 +496,124 @@ fn capture_loop_is_not_blocked_by_a_query_over_a_million_events() {
         "longest capture pass {longest:?}"
     );
     assert!(appended > 0);
+}
+
+#[test]
+fn follow_keeps_the_newest_matches_when_the_cap_is_exceeded() {
+    let source = archive_source(history_of(6_000, 100));
+    let view = controls(|c| c.id = "100..10C".into());
+    let mut spec = spec(TraceMode::Chronological, &view, 250);
+    spec.keep_last = true;
+    let result = run(request(spec, source.clone())).unwrap();
+    assert!(result.truncated() && result.kept_last);
+    assert_eq!(result.total_matches, 6_000);
+    let kept: Vec<u64> = all_pages(&result, &source).iter().map(|r| r.0).collect();
+    assert_eq!(kept, (5_750..6_000).collect::<Vec<_>>());
+}
+
+#[test]
+fn working_set_is_bounded_by_the_cap_and_reported() {
+    use crate::trace_query::{Cand, DataKey, NumKey};
+    assert!(size_of::<Cand<NumKey>>() < size_of::<Cand<DataKey>>());
+    let source = archive_source(history_of(6_000, 100));
+    let view = controls(|c| c.sort = Column::Id);
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 250),
+        source.clone(),
+    ))
+    .unwrap();
+    // At most cap * 1.5 candidates are alive at once.
+    let bound = (250 + 125 + 2) * size_of::<Cand<NumKey>>();
+    assert!(result.peak_bytes >= result.memory_bytes);
+    assert!(
+        result.peak_bytes <= bound.next_power_of_two() * 2,
+        "{}",
+        result.peak_bytes
+    );
+    assert!(result.peak_bytes < 6_000 * size_of::<Cand<NumKey>>());
+    let fixed = run(request(
+        spec(TraceMode::Fixed, &controls(|_| {}), 250),
+        source,
+    ))
+    .unwrap();
+    assert!(fixed.peak_bytes > fixed.memory_bytes, "aggregates count");
+}
+
+#[test]
+fn a_query_held_before_its_ram_view_pins_nothing_and_capture_is_not_refused() {
+    use canexus_core::ingest::{MemoryProfile, ResourceManager};
+    use std::sync::atomic::AtomicUsize;
+    let config = IngestConfig::new(64, 4, 1).unwrap();
+    let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+    let manager = ResourceManager::new(MemoryProfile::new(16 * charge, charge, charge).unwrap());
+    let budget = manager.capture_budget();
+    let mut ingest = BoundedIngest::with_budget(SOURCE, config, budget.clone()).unwrap();
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 4).unwrap();
+    ingest.start().unwrap();
+    let mut history =
+        TraceHistory::new(SOURCE, HistoryLimits::new(usize::MAX / 4, 4, 2048).unwrap());
+    let probe = HistoryProbe::<CanFrame>::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let appended = Arc::new(AtomicUsize::new(0));
+    let (worker_probe, worker_stop, worker_appended) =
+        (probe.clone(), Arc::clone(&stop), Arc::clone(&appended));
+    let worker = thread::spawn(move || {
+        let mut next = 0;
+        let mut refused = 0_u64;
+        while !worker_stop.load(Ordering::Relaxed) {
+            for _ in 0..64 {
+                if ingest.push(traffic(next)).is_err() {
+                    refused += 1;
+                }
+                next += 1;
+            }
+            while let Ok(batch) = receiver.try_recv() {
+                history.append(batch).unwrap();
+                worker_appended.fetch_add(1, Ordering::Relaxed);
+            }
+            if worker_probe.has_request() {
+                worker_probe.serve(&history);
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        ingest.shutdown().unwrap();
+        (refused, ingest.stats().rejected_events)
+    });
+    while appended.load(Ordering::Relaxed) < 8 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The observer stands in for a long disk scan: capture keeps evicting
+    // while the query is between its disk part and its RAM view.
+    let held = Arc::new(Mutex::new(None));
+    let (observed_budget, observed_appended, observed_held) =
+        (budget.clone(), Arc::clone(&appended), Arc::clone(&held));
+    let mut request = request(
+        spec(
+            TraceMode::Chronological,
+            &controls(|c| c.sort = Column::Id),
+            1000,
+        ),
+        HistorySource {
+            ram: RamSource::Live(probe),
+            spill: None,
+        },
+    );
+    request.observer = Some(Arc::new(move |_| {
+        let target = observed_appended.load(Ordering::Relaxed) + 60;
+        while observed_appended.load(Ordering::Relaxed) < target {
+            thread::sleep(Duration::from_millis(1));
+        }
+        *observed_held.lock().unwrap() = Some(observed_budget.live_bytes());
+    }));
+    let result = run(request).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let (refused, rejected) = worker.join().unwrap();
+    let live_during_hold = held.lock().unwrap().expect("observer ran");
+    // 4 retained batches plus at most the batch being built or queued.
+    assert!(
+        live_during_hold <= 6 * charge,
+        "{live_during_hold} bytes live, charge {charge}"
+    );
+    assert_eq!((refused, rejected), (0, 0), "capture was refused");
+    assert!(result.total_matches > 0);
 }
