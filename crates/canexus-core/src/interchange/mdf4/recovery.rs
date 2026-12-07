@@ -674,5 +674,4 @@ mod tests {
         }
         assert!(reader.next_frame().unwrap().is_none());
     }
-
 }
