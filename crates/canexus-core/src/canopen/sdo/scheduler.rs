@@ -6,7 +6,10 @@
 //! creating a new owner. This module owns no hardware or permission grants.
 
 use super::{
-    client::{self, Authorization, Completion, Config, Endpoint, Poll, Proposal, Request, Transfer, Update},
+    client::{
+        self, Authorization, Completion, Config, Endpoint, Poll, Proposal, Request, Transfer,
+        Update,
+    },
     Direction, Object, Side,
 };
 use crate::{
@@ -14,7 +17,9 @@ use crate::{
     canopen::{self, Heartbeat},
     event::{EventDirection, Observed},
     time::TimestampOrigin,
-    transmit::{JobId, RequestId, TxAuthorization, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler},
+    transmit::{
+        JobId, RequestId, TxAuthorization, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler,
+    },
 };
 use std::time::Duration;
 
@@ -135,16 +140,25 @@ impl<'a> Owner<'a> {
         if !live.transmit.covers(config.endpoint.channel) {
             return Err(Error::ContextChanged);
         }
-        let deadline = now.checked_add(config.transfer_timeout).ok_or(Error::DeadlineOverflow)?;
+        let deadline = now
+            .checked_add(config.transfer_timeout)
+            .ok_or(Error::DeadlineOverflow)?;
         let direction = request.direction();
-        let transfer = Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
+        let transfer =
+            Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
         Ok(Self {
-            config, direction, transfer,
+            config,
+            direction,
+            transfer,
             revision: live.revision,
             physical_granted: live.transmit.allow_physical(),
             stop_generation: scheduler.stop_generation(),
-            now, deadline,
-            flight: None, early: None, last_sequence: None, error: None,
+            now,
+            deadline,
+            flight: None,
+            early: None,
+            last_sequence: None,
+            error: None,
         })
     }
 
@@ -160,12 +174,10 @@ impl<'a> Owner<'a> {
         }
         match self.transfer.status() {
             client::Status::Ready => Status::Ready,
-            client::Status::WaitingConfirmation => {
-                match self.flight.map(|flight| flight.stage) {
-                    Some(Stage::Dispatched(_)) => Status::AwaitingConfirmation,
-                    _ => Status::Queued,
-                }
-            }
+            client::Status::WaitingConfirmation => match self.flight.map(|flight| flight.stage) {
+                Some(Stage::Dispatched(_)) => Status::AwaitingConfirmation,
+                _ => Status::Queued,
+            },
             client::Status::WaitingResponse => Status::AwaitingResponse,
             client::Status::Complete(done) => Status::Complete(done),
             client::Status::Failed(error) => Status::Failed(Error::Client(error)),
@@ -186,7 +198,10 @@ impl<'a> Owner<'a> {
         match self.status() {
             Status::Complete(_) | Status::Failed(_) => None,
             Status::Ready => Some(self.now),
-            _ => Some(self.flight.map_or(self.deadline, |flight| flight.deadline.min(self.deadline))),
+            _ => Some(
+                self.flight
+                    .map_or(self.deadline, |flight| flight.deadline.min(self.deadline)),
+            ),
         }
     }
 
@@ -196,7 +211,8 @@ impl<'a> Owner<'a> {
     #[must_use]
     pub fn reserves(&self, channel: crate::event::ChannelId, id: CanId) -> bool {
         let node = u32::from(self.config.endpoint.node.get());
-        channel == self.config.endpoint.channel && !id.is_extended()
+        channel == self.config.endpoint.channel
+            && !id.is_extended()
             && (id.raw() == 0x600 + node || id.raw() == 0x580 + node)
     }
 
@@ -231,7 +247,12 @@ impl<'a> Owner<'a> {
         }
     }
 
-    fn guard(&mut self, live: Live<'_>, scheduler: &mut TxScheduler, now: Duration) -> Result<(), Error> {
+    fn guard(
+        &mut self,
+        live: Live<'_>,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<(), Error> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -269,7 +290,12 @@ impl<'a> Owner<'a> {
 
     /// Drive deadlines and admit at most one frame into the central scheduler.
     /// No adapter may be called directly from the proposal.
-    pub fn drive(&mut self, live: Live<'_>, scheduler: &mut TxScheduler, now: Duration) -> Result<Drive, Error> {
+    pub fn drive(
+        &mut self,
+        live: Live<'_>,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<Drive, Error> {
         self.guard(live, scheduler, now)?;
         let poll = match self.transfer.poll(now, live.device) {
             Ok(poll) => poll,
@@ -283,13 +309,22 @@ impl<'a> Owner<'a> {
                     return self.fail(scheduler, Error::DeadlineOverflow);
                 };
                 let job = match scheduler.start(
-                    TxJobSpec::OneShot { channel: self.config.endpoint.channel, frame: proposal.frame },
-                    live.transmit, now,
+                    TxJobSpec::OneShot {
+                        channel: self.config.endpoint.channel,
+                        frame: proposal.frame,
+                    },
+                    live.transmit,
+                    now,
                 ) {
                     Ok(job) => job,
                     Err(error) => return self.fail(scheduler, Error::Scheduler(error)),
                 };
-                self.flight = Some(Flight { proposal, job, stage: Stage::Queued, deadline });
+                self.flight = Some(Flight {
+                    proposal,
+                    job,
+                    stage: Stage::Queued,
+                    deadline,
+                });
                 Ok(Drive::Queued(job))
             }
         }
@@ -297,7 +332,13 @@ impl<'a> Owner<'a> {
 
     /// Recheck the exact scheduler-produced frame and live permission at
     /// dispatch. A rejected request MUST NOT fall through to normal TX.
-    pub fn dispatch(&mut self, request: &TxRequest, live: Live<'_>, scheduler: &mut TxScheduler, now: Duration) -> Result<Dispatch, Error> {
+    pub fn dispatch(
+        &mut self,
+        request: &TxRequest,
+        live: Live<'_>,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<Dispatch, Error> {
         if self.flight.is_none_or(|flight| flight.job != request.job) {
             if self.reserves(request.channel, request.frame.id()) {
                 scheduler.withdraw_job(request.job);
@@ -316,7 +357,10 @@ impl<'a> Owner<'a> {
         if let Err(error) = scheduler.validate_dispatch(request, live.transmit) {
             return self.fail(scheduler, Error::Scheduler(error));
         }
-        self.flight = Some(Flight { stage: Stage::Dispatched(request.request), ..flight });
+        self.flight = Some(Flight {
+            stage: Stage::Dispatched(request.request),
+            ..flight
+        });
         Ok(Dispatch::Authorized)
     }
 
@@ -332,7 +376,9 @@ impl<'a> Owner<'a> {
         scheduler: &mut TxScheduler,
         now: Duration,
     ) -> Result<Report, Error> {
-        let Some(flight) = self.flight else { return Ok(Report::Unrelated); };
+        let Some(flight) = self.flight else {
+            return Ok(Report::Unrelated);
+        };
         if !matches!(flight.stage, Stage::Dispatched(id) if id == request) {
             return Ok(Report::Unrelated);
         }
@@ -352,10 +398,17 @@ impl<'a> Owner<'a> {
         if let Err(error) = scheduler.confirm(request, now, origin) {
             return self.fail(scheduler, Error::Scheduler(error));
         }
-        if let Err(error) = self.transfer.confirm(flight.proposal.token, true, now, live.device) {
+        if let Err(error) = self
+            .transfer
+            .confirm(flight.proposal.token, true, now, live.device)
+        {
             return self.fail(scheduler, Error::Client(error));
         }
-        self.flight = Some(Flight { stage: Stage::Confirmed, deadline, ..flight });
+        self.flight = Some(Flight {
+            stage: Stage::Confirmed,
+            deadline,
+            ..flight
+        });
         let response = match self.early.take() {
             Some(frame) => self.process(&frame, live, scheduler, now)?,
             None => Receive::Ignored,
@@ -363,11 +416,21 @@ impl<'a> Owner<'a> {
         Ok(Report::Confirmed(response))
     }
 
-    fn process(&mut self, frame: &Observed<CanFrame>, live: Live<'_>, scheduler: &mut TxScheduler, now: Duration) -> Result<Receive, Error> {
-        let update = match self.transfer.on_rx(self.config.endpoint.generation, frame, now, live.device) {
-            Ok(update) => update,
-            Err(error) => return self.fail(scheduler, Error::Client(error)),
-        };
+    fn process(
+        &mut self,
+        frame: &Observed<CanFrame>,
+        live: Live<'_>,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<Receive, Error> {
+        let update =
+            match self
+                .transfer
+                .on_rx(self.config.endpoint.generation, frame, now, live.device)
+            {
+                Ok(update) => update,
+                Err(error) => return self.fail(scheduler, Error::Client(error)),
+            };
         match update {
             Update::Ignored => self.fail(scheduler, Error::UnexpectedResponse),
             Update::Progress => {
@@ -403,7 +466,9 @@ impl<'a> Owner<'a> {
             return Ok(Receive::Ignored);
         }
         let heartbeat = match canopen::decode(&frame.value) {
-            Ok(Some(canopen::Message::Heartbeat(node, state))) if node == endpoint.node => Some(state),
+            Ok(Some(canopen::Message::Heartbeat(node, state))) if node == endpoint.node => {
+                Some(state)
+            }
             _ => None,
         };
         let response_id = !frame.value.id().is_extended()
@@ -412,7 +477,10 @@ impl<'a> Owner<'a> {
             return Ok(Receive::Ignored);
         }
         self.guard(live, scheduler, now)?;
-        if self.last_sequence.is_some_and(|last| frame.id.sequence <= last) {
+        if self
+            .last_sequence
+            .is_some_and(|last| frame.id.sequence <= last)
+        {
             return self.fail(scheduler, Error::StaleObservation);
         }
         self.last_sequence = Some(frame.id.sequence);
