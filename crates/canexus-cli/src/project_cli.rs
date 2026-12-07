@@ -194,6 +194,7 @@ fn resource_line(resource: &ResolvedResource) -> String {
             ResourceStatus::Missing => "missing",
             ResourceStatus::NotAFile => "not-a-file",
             ResourceStatus::Unreadable => "unreadable",
+            ResourceStatus::LinkedPath => "linked-path",
         }
     )
 }
@@ -212,6 +213,7 @@ fn code_name(code: &DiagnosticCode) -> String {
         DiagnosticCode::MalformedExpression => "malformed-expression".into(),
         DiagnosticCode::InvalidPath => "invalid-path".into(),
         DiagnosticCode::EscapesProject => "escapes-project".into(),
+        DiagnosticCode::LinkedResource => "linked-resource".into(),
         DiagnosticCode::MissingResource => "missing-resource".into(),
         DiagnosticCode::NotAFile => "not-a-file".into(),
         DiagnosticCode::Unreadable => "unreadable".into(),

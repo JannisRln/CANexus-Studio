@@ -2,7 +2,10 @@
 
 use std::{path::Path, sync::atomic::AtomicBool};
 
-use canexus_core::recording::recovery::{self, RunState, ScanReport};
+use canexus_core::{
+    interchange::mdf4::recovery as mdf4,
+    recording::recovery::{self, RunState, ScanReport},
+};
 
 pub(crate) fn inspect(path: &str) -> Result<(), String> {
     let report = recovery::inspect_file(Path::new(path), &AtomicBool::new(false))
@@ -68,5 +71,39 @@ fn print_scan(label: &str, report: ScanReport) {
         report.valid_bytes,
         report.packets,
         report.interfaces
+    );
+}
+
+pub(crate) fn inspect_mdf4(path: &str) -> Result<(), String> {
+    let report = mdf4::inspect_file(Path::new(path), &AtomicBool::new(false))
+        .map_err(|error| format!("cannot inspect unfinalized MDF4 `{path}`: {error}"))?;
+    print_mdf4("inspection", report);
+    if report.end == mdf4::RecoveryEnd::EndOfFile && report.frames() != 0 {
+        Ok(())
+    } else {
+        Err("unfinalized MDF4 has an incomplete or empty record prefix".into())
+    }
+}
+
+pub(crate) fn recover_mdf4(source: &str, destination: &str) -> Result<(), String> {
+    let report = mdf4::recover_file(
+        Path::new(source),
+        Path::new(destination),
+        &AtomicBool::new(false),
+    )
+    .map_err(|error| format!("cannot recover MDF4 `{source}` to `{destination}`: {error}"))?;
+    print_mdf4("recovered", report);
+    Ok(())
+}
+
+fn print_mdf4(label: &str, report: mdf4::RecoveryReport) {
+    println!(
+        "{label}\tformat=MDF4\toriginal_unfinalized=true\tend={:?}\tencoding={:?}\tvalid_bytes={}\tframes={}\tdata_frames={}\tremote_frames={}",
+        report.end,
+        report.time,
+        report.valid_bytes,
+        report.frames(),
+        report.data_frames,
+        report.remote_frames
     );
 }

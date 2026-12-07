@@ -162,6 +162,12 @@ jobs:
         run: |
           PATH="/usr/bin:$PATH" timeout --signal=TERM --kill-after=5 150 \
             bash packaging/run_atspi_wayland.sh installed/usr/bin/canexus-studio
+      - name: Verify floating-panel docking fallback through Wayland AT-SPI
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          PATH="/usr/bin:$PATH" timeout --signal=TERM --kill-after=5 60 \
+            bash packaging/run_atspi_wayland.sh installed/usr/bin/canexus-studio --floating-docking
       - name: Verify installation on clean Ubuntu
         if: runner.os == 'Linux'
         timeout-minutes: 5
