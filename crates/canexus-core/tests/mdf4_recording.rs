@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +14,7 @@ use canexus_core::{
     interchange::mdf4::Mdf4Reader,
     recording::{
         mdf4::{
+            inventory::{inspect_run, ReadMode, RunReader, RunState},
             rolling::{RollingMdf4Config, RollingMdf4Recorder},
             Mdf4Recorder, Mdf4RecordingConfig, Mdf4Route, Mdf4SubmitError,
             MDF4_RECORDING_BUFFER_BYTES,
@@ -648,4 +649,174 @@ fn third_party_rolling_capture() {
     assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
     recorder.publish_completion().unwrap();
     assert_eq!(recorder.progress().sealed_segments, 4);
+}
+
+fn inventory_fixture(temp: &TempDir, name: &str, commit: bool) -> PathBuf {
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let header = header_bytes(temp, input.generation());
+    let directory = temp.0.join(name);
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(directory.clone(), input.generation()),
+        rollover: RolloverPolicy {
+            max_bytes: Some(header + 86),
+            max_duration: None,
+        },
+    })
+    .unwrap();
+    for event in observations() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    if commit {
+        recorder.publish_completion().unwrap();
+    }
+    session.stop();
+    directory
+}
+
+#[test]
+fn inventory_committed_run_streams_in_segment_order_with_unique_ids() {
+    let temp = TempDir::new();
+    let path = inventory_fixture(&temp, "committed", true);
+    let cancel = AtomicBool::new(false);
+    let mut reader = RunReader::open(&path, ReadMode::CommittedOnly, &cancel).unwrap();
+    let report = reader.report();
+    assert_eq!(report.state, RunState::Committed);
+    assert_eq!(report.readable_prefix_segments, 4);
+    assert_eq!(report.sealed_segments, 4);
+    assert_eq!(report.sealed_frames, 4);
+    assert_eq!(report.sealed_bytes, report.marker.unwrap().bytes);
+    for (index, expected) in observations().iter().enumerate() {
+        let actual = reader.next_frame(&cancel).unwrap().unwrap();
+        assert_eq!(actual.id.sequence, index as u64);
+        assert_eq!(actual.value, expected.value);
+        assert_eq!(actual.channel.get(), expected.channel.get() + 5);
+        assert_eq!(actual.direction, expected.direction);
+        assert_eq!(
+            actual.timestamp.elapsed_ns(),
+            Some(100 + expected.timestamp.elapsed_ns().unwrap())
+        );
+    }
+    assert!(reader.next_frame(&cancel).unwrap().is_none());
+    assert!(reader.next_frame(&cancel).unwrap().is_none());
+}
+
+#[test]
+fn inventory_missing_marker_and_gaps_require_explicit_prefix_mode() {
+    let temp = TempDir::new();
+    let path = inventory_fixture(&temp, "gap", false);
+    let cancel = AtomicBool::new(false);
+    assert_eq!(inspect_run(&path, &cancel).unwrap().state, RunState::Incomplete);
+    fs::remove_file(segment_path(&path, 3)).unwrap();
+    let report = inspect_run(&path, &cancel).unwrap();
+    assert_eq!(report.missing_segments, 1);
+    assert_eq!(report.sealed_frames, 3);
+    assert_eq!(report.readable_prefix_segments, 2);
+    assert!(RunReader::open(&path, ReadMode::CommittedOnly, &cancel).is_err());
+    let mut reader = RunReader::open(&path, ReadMode::SealedPrefix, &cancel).unwrap();
+    assert_eq!(reader.report(), report);
+    assert!(reader.next_frame(&cancel).unwrap().is_some());
+    assert!(reader.next_frame(&cancel).unwrap().is_some());
+    assert!(reader.next_frame(&cancel).unwrap().is_none());
+}
+
+#[test]
+fn inventory_detects_corrupt_native_header_trailing_bytes_and_bad_marker() {
+    let temp = TempDir::new();
+    let path = inventory_fixture(&temp, "damaged", true);
+    let cancel = AtomicBool::new(false);
+    let second = segment_path(&path, 2);
+    let third = segment_path(&path, 3);
+    let mut data = fs::read(&second).unwrap();
+    data[16] = b'X';
+    fs::write(&second, data).unwrap();
+    let mut data = fs::read(&third).unwrap();
+    data.push(0);
+    fs::write(&third, data).unwrap();
+    let report = inspect_run(&path, &cancel).unwrap();
+    assert_eq!(report.state, RunState::Inconsistent);
+    assert_eq!(report.damaged_segments, 2);
+    assert_eq!(report.readable_prefix_segments, 1);
+    assert_eq!(report.sealed_frames, 2);
+    let marker = path.join("mdf4-recording.complete");
+    fs::write(&marker, b"canexus-recording-v1\nsegments=4\n").unwrap();
+    assert!(inspect_run(&path, &cancel).unwrap().marker.is_none());
+    fs::write(&marker, vec![b'x'; 257]).unwrap();
+    assert_eq!(
+        inspect_run(&path, &cancel).unwrap().state,
+        RunState::Inconsistent
+    );
+}
+
+#[test]
+fn inventory_never_double_counts_pending_files_and_detects_unknown_entries() {
+    let temp = TempDir::new();
+    let path = inventory_fixture(&temp, "pending", true);
+    let cancel = AtomicBool::new(false);
+    let marker = path.join("mdf4-recording.complete");
+    let pending_marker = path.join("mdf4-recording.complete.partial");
+    fs::copy(&marker, &pending_marker).unwrap();
+    assert_eq!(inspect_run(&path, &cancel).unwrap().state, RunState::Committed);
+    let segment = segment_path(&path, 1);
+    fs::copy(&segment, path.join("segment-00000000000000000001.mf4.partial")).unwrap();
+    let mut bytes = fs::read(&segment).unwrap();
+    bytes[60..62].copy_from_slice(&3_u16.to_le_bytes());
+    fs::write(path.join("segment-00000000000000000005.mf4.partial"), bytes).unwrap();
+    fs::write(path.join("segment-00000000000000000006.mf4.partial"), b"bad").unwrap();
+    fs::create_dir(path.join("unknown")).unwrap();
+    let report = inspect_run(&path, &cancel).unwrap();
+    assert_eq!(report.state, RunState::Inconsistent);
+    assert_eq!(report.sealed_frames, 4);
+    assert_eq!(report.pending_segments, 3);
+    assert_eq!(report.finalized_pending_segments, 1);
+    assert_eq!(report.unfinalized_pending_segments, 1);
+    assert_eq!(report.damaged_pending_segments, 1);
+    assert_eq!(report.unexpected_entries, 1);
+}
+
+#[test]
+fn inventory_cancel_and_extreme_index_do_not_scan_missing_range() {
+    let temp = TempDir::new();
+    let path = inventory_fixture(&temp, "extreme", true);
+    let cancel = AtomicBool::new(true);
+    assert_eq!(
+        inspect_run(&path, &cancel).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    cancel.store(false, Ordering::Relaxed);
+    fs::rename(segment_path(&path, 4), segment_path(&path, u64::MAX)).unwrap();
+    let report = inspect_run(&path, &cancel).unwrap();
+    assert_eq!(report.highest_sealed_index, u64::MAX);
+    assert_eq!(report.missing_segments, u64::MAX - 4);
+    assert_eq!(report.readable_prefix_segments, 3);
+    let mut reader = RunReader::open(&path, ReadMode::SealedPrefix, &cancel).unwrap();
+    assert!(reader.next_frame(&cancel).unwrap().is_some());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        reader.next_frame(&cancel).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    cancel.store(false, Ordering::Relaxed);
+    assert!(reader.next_frame(&cancel).is_err());
+}
+
+#[test]
+fn inventory_empty_committed_run_is_readable_without_segments() {
+    let temp = TempDir::new();
+    let session = session();
+    let path = temp.0.join("empty-run");
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(path.clone(), session.input().generation()),
+        rollover: RolloverPolicy::default(),
+    })
+    .unwrap();
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut reader = RunReader::open(&path, ReadMode::CommittedOnly, &cancel).unwrap();
+    assert_eq!(reader.report().state, RunState::Committed);
+    assert!(reader.next_frame(&cancel).unwrap().is_none());
+    session.stop();
 }

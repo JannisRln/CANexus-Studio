@@ -103,3 +103,7 @@ symlinks are rejected; this is not a filesystem sandbox or checksum.
 Cancellation is cooperative between records and directory entries.
 Unfinalized record salvage is handled separately by #238, not inferred
 from an identification flag or automatically published as a complete run.
+
+Six additional integration tests exercise real rolling output, unique imported IDs,
+missing segments, corrupted headers and extra bytes, pending duplicates, marker
+limits, cancellation, extreme segment numbers and zero-segment completion.
