@@ -141,15 +141,16 @@ impl VectorBackend {
     /// a directory would be loaded. Set `CANEXUS_VECTOR_DLL` to pin the file.
     pub(crate) unsafe fn load() -> Result<Self, Error> {
         let library = match locate_vector_dll() {
+            // A located file that fails to load (wrong bitness, missing
+            // dependency) keeps the OS error instead of reading "not found".
             // SAFETY: trust is required from the caller.
-            Some(path) => unsafe { Library::new(path) },
+            Some(path) => unsafe { Library::new(path) }.map_err(Error::Load)?,
             None if std::env::var_os(VECTOR_DLL_ENV).is_some() || !cfg!(windows) => {
                 return Err(Error::DriverNotFound)
             }
             // SAFETY: see the function documentation.
-            None => unsafe { Library::new(VECTOR_DLL_NAME) },
-        }
-        .map_err(|_| Error::DriverNotFound)?;
+            None => unsafe { Library::new(VECTOR_DLL_NAME) }.map_err(|_| Error::DriverNotFound)?,
+        };
         macro_rules! symbol {
             ($name:literal) => {
                 // SAFETY: the symbol is copied while the library is alive
