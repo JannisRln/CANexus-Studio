@@ -80,8 +80,8 @@ fn address(text: &str) -> Option<Address> {
 
 fn parse(mode: Mode, arguments: &[OsString]) -> Result<Options, String> {
     let mut options = Options::default();
-    let mut pairs = arguments.chunks_exact(2);
-    for pair in &mut pairs {
+    let (pairs, remainder) = arguments.as_chunks::<2>();
+    for pair in pairs {
         let key = pair[0].to_str().ok_or("invalid option encoding")?;
         let value = pair[1].to_str().ok_or("invalid option value encoding")?;
         let invalid = || format!("invalid or duplicate option {key:?}: {value:?}");
@@ -130,7 +130,7 @@ fn parse(mode: Mode, arguments: &[OsString]) -> Result<Options, String> {
             _ => return Err(invalid()),
         }
     }
-    if !pairs.remainder().is_empty() {
+    if !remainder.is_empty() {
         return Err("missing option value".into());
     }
     if mode == Mode::Pdo && (options.kind.is_none() || options.number.is_none()) {

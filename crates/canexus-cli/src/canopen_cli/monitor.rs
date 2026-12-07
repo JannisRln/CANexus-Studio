@@ -33,8 +33,8 @@ fn parse(arguments: &[OsString]) -> Result<Options<'_>, String> {
     let mut source = None;
     let mut channel = None;
     let mut timeout = None;
-    let mut pairs = rest.chunks_exact(2);
-    for pair in &mut pairs {
+    let (pairs, remainder) = rest.as_chunks::<2>();
+    for pair in pairs {
         let key = pair[0].to_str().ok_or("invalid option encoding")?;
         let value = pair[1].to_str().ok_or("invalid option value encoding")?;
         let invalid = || format!("invalid or duplicate option {key:?}: {value:?}");
@@ -55,7 +55,7 @@ fn parse(arguments: &[OsString]) -> Result<Options<'_>, String> {
             _ => return Err(invalid()),
         }
     }
-    if !pairs.remainder().is_empty() {
+    if !remainder.is_empty() {
         return Err("missing option value".into());
     }
     Ok(Options {
