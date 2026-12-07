@@ -37,7 +37,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_id() -> Result<u64, ServiceError> {
     NEXT_ID
-        .fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
+        .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
         .map_err(|_| ErrorKind::LimitReached.into())
 }
 
