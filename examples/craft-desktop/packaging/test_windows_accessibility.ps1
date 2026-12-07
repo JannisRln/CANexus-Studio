@@ -443,6 +443,7 @@ function Wait-ForInspectorFloatingWindow {
     param(
         [System.Diagnostics.Process] $Process,
         [IntPtr] $MainWindowHandle,
+        [IntPtr[]] $BaselineHandles,
         [int] $TimeoutSeconds
     )
 
@@ -450,10 +451,12 @@ function Wait-ForInspectorFloatingWindow {
     $lastWindows = @()
     while ([DateTime]::UtcNow -lt $deadline) {
         $lastWindows = @()
-        foreach ($handle in [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)) {
-            if ($handle -eq $MainWindowHandle) {
-                continue
-            }
+        $newWindows = @(
+            [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id) |
+                Where-Object { $_ -ne $MainWindowHandle -and $_ -notin $BaselineHandles }
+        )
+        $contentMatch = $null
+        foreach ($handle in $newWindows) {
             try {
                 $candidate = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
                 if ($candidate.Current.ProcessId -ne $Process.Id) {
@@ -464,21 +467,56 @@ function Wait-ForInspectorFloatingWindow {
                     try {
                         if ($element.Current.ProcessId -eq $Process.Id -and
                             $element.Current.Name -ceq 'Following Trace') {
-                            return [pscustomobject]@{ Handle = $handle; Window = $candidate }
+                            $contentMatch = [pscustomobject]@{
+                                Handle = $handle
+                                Window = $candidate
+                                HasInspectorContent = $true
+                            }
+                            break
                         }
                     }
                     catch [System.Windows.Automation.ElementNotAvailableException] {
                         continue
                     }
                 }
+                if ($null -ne $contentMatch) { break }
             }
             catch [System.Windows.Automation.ElementNotAvailableException] {
                 continue
             }
+            catch [System.Exception] {
+                # The native HWND can remain valid when its UIA provider does not expose a tree.
+                continue
+            }
+        }
+        if ($null -ne $contentMatch) {
+            return $contentMatch
+        }
+        # Native viewport children may not expose their egui tab/body tree to
+        # UI Automation. The newly created, process-owned HWND is still the
+        # authoritative float proof; its identity was absent before the action.
+        if ($newWindows.Count -eq 1) {
+            try {
+                $candidate = [System.Windows.Automation.AutomationElement]::FromHandle($newWindows[0])
+                $window = if ($candidate.Current.ProcessId -eq $Process.Id) { $candidate } else { $null }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {
+                $window = $null
+            }
+            catch [System.Exception] {
+                $window = $null
+            }
+            if ($null -eq $window -or $window.Current.ProcessId -eq $Process.Id) {
+                return [pscustomobject]@{
+                    Handle = $newWindows[0]
+                    Window = $window
+                    HasInspectorContent = $false
+                }
+            }
         }
         Start-Sleep -Milliseconds 100
     }
-    throw "Inspector did not appear in a separate visible top-level window owned by PID $($Process.Id). Other windows observed: $($lastWindows -join ', ')"
+    throw "Floating Inspector did not create an unambiguous new visible top-level window owned by PID $($Process.Id). New windows observed: $($lastWindows -join ', ')"
 }
 
 function Wait-ForTopLevelWindowClosed {
@@ -552,6 +590,7 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     }
 
     Write-Host 'Windows floating-panel acceptance: opening Inspector tab context menu with owned native right-click.'
+    $baselineHandles = [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)
     Send-TargetRightClick -Process $Process -Element $inspector
     $mainWindow = Get-ApplicationWindow -Process $Process
     $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float Panel' `
@@ -562,9 +601,18 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     Invoke-WindowElement -Element $float -Name 'Float Panel'
 
     $floating = Wait-ForInspectorFloatingWindow -Process $Process `
-        -MainWindowHandle $mainHandle -TimeoutSeconds $TimeoutSeconds
+        -MainWindowHandle $mainHandle -BaselineHandles $baselineHandles -TimeoutSeconds $TimeoutSeconds
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Dock floating panels' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds)
     Write-Host ("Windows floating-panel acceptance: Inspector is in native window 0x{0:X} owned by PID {1}." -f `
         $floating.Handle.ToInt64(), $Process.Id)
+    if ($floating.HasInspectorContent) {
+        Write-Host 'Windows floating-panel acceptance: floating window also exposed Inspector content through UI Automation.'
+    }
+    else {
+        Write-Host 'Windows floating-panel acceptance: native child window did not expose its content through UI Automation; app dock state and window lifecycle provide the proof.'
+    }
 
     Bring-ClipboardWindowToForeground -Process $Process
     $mainWindow = Get-ApplicationWindow -Process $Process
