@@ -614,6 +614,22 @@ fn concurrent_queries_race_writes_rollover_and_quota_eviction() {
     assert_ne!(spills[0].directory(), spills[1].directory());
 }
 
+/// Submits a batch, waiting while the bounded queue is full: a slow volume
+/// (e.g. Windows CI) must not fail a test that only needs the data on disk.
+fn submit_paced(sink: &canexus_core::trace_spill::SpillSink, batch: SharedBatch<CanFrame>) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match sink.submit(batch.clone()) {
+            Ok(()) => return,
+            Err(canexus_core::trace_spill::SpillDrop::QueueFull) => {
+                assert!(Instant::now() < deadline, "spill queue stayed full");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(other) => panic!("submit failed: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
     let root = TempRoot::new();
@@ -621,7 +637,7 @@ fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
     let sink = spill.sink();
     let mut index = 0;
     while spill.stats().segments < 2 {
-        sink.submit(batch(index)).unwrap();
+        submit_paced(&sink, batch(index));
         index += 1;
         assert!(index < 10_000);
         thread::yield_now();
@@ -644,7 +660,7 @@ fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
     while spill.stats().quota_evicted_segments == evicted_before || (cfg!(unix) && oldest.exists())
     {
         assert!(Instant::now() < deadline, "no eviction happened");
-        sink.submit(batch(index)).unwrap();
+        submit_paced(&sink, batch(index));
         index += 1;
         thread::yield_now();
     }
