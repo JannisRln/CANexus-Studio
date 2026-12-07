@@ -3,10 +3,10 @@
 //! Everything here is toolkit-light and bounded:
 //!
 //! - [`HardwareUi`] owns the capture-setup state (discovery result, selected
-//!   channel, bitrate/mode settings). Shim lookup and discovery run on a
+//!   channel, bitrate/mode settings). Driver loading and discovery run on a
 //!   short-lived worker thread; the UI thread only polls a channel.
 //! - [`HardwareRequest`] is the validated, copyable description handed to the
-//!   capture worker, which loads the shim, rediscovers, and starts the
+//!   capture worker, which loads the driver, rediscovers, and starts the
 //!   [`canexus_hardware::worker::CaptureWorker`] on its own thread.
 //! - [`TxBridge`] is the pure state machine between the transmit engine and
 //!   the adapter's per-session armed transmit queue (DEV-DEC-016). Tests drive
@@ -15,13 +15,15 @@
 //! Safety: opening never arms. Arming is an explicit per-session act that is
 //! never persisted; it is dropped on stop, disconnect, fault and new session.
 
-use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{sync::mpsc, thread, time::Duration};
 
 use canexus_core::{can::CanFrame, transmit::RequestId};
 use canexus_hardware::{
-    locate_shim, status,
+    status,
     worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
-    Adapter, Device, Error, OpenMode, Timing, Vendor, VECTOR_SHIM_ENV,
+    Adapter, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
 };
 use eframe::egui;
 
@@ -37,7 +39,7 @@ pub const CLASSIC_BITRATES: [u32; 4] = [125_000, 250_000, 500_000, 1_000_000];
 pub const FD_NOMINAL_BITRATES: [u32; 3] = [250_000, 500_000, 1_000_000];
 /// FD data bitrate presets.
 pub const FD_DATA_BITRATES: [u32; 4] = [2_000_000, 4_000_000, 5_000_000, 8_000_000];
-/// Clock of the Vector CAN FD controllers (the shim requires it).
+/// Clock of the Vector CAN FD controllers (the driver backend requires it).
 const FD_CLOCK_HZ: u32 = 80_000_000;
 /// Largest time-quanta count tried per bit for the nominal phase.
 const NOMINAL_MAX_TQ: u32 = 80;
@@ -178,8 +180,8 @@ impl ChannelRow {
 /// Validated request for the capture worker.
 #[derive(Clone, Debug)]
 pub struct HardwareRequest {
-    /// Absolute path of the trusted shim found during discovery.
-    pub shim: PathBuf,
+    /// Where the driver library comes from (found during discovery).
+    pub driver: DriverSource,
     /// Selected channel; rediscovered by identity before opening.
     pub device: Device,
     /// Bit timing.
@@ -214,10 +216,13 @@ impl HardwareRequest {
 pub fn describe_error(error: &Error) -> String {
     match error {
         Error::Driver(code) => describe_status(*code),
-        Error::Load(source) => format!("Cannot load the shim: {source}"),
-        Error::InvalidPath => "The shim path must be absolute".into(),
+        Error::DriverNotFound => driver_missing_text(),
+        Error::Load(source) => format!("Cannot load the driver library: {source}"),
+        Error::InvalidPath => "The driver library path must be absolute".into(),
         Error::Incompatible => {
-            "The shim has an incompatible ABI revision; rebuild it from this checkout".into()
+            "The driver library has an incompatible ABI revision; rebuild it from this \
+             checkout"
+                .into()
         }
         other => format!("{other:?}"),
     }
@@ -487,57 +492,73 @@ pub fn fatal_text(health: &Health) -> Option<String> {
     }
 }
 
+/// Where the adapter comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverSource {
+    /// The installed Vector driver library (`vxlapi64.dll`), loaded directly.
+    VectorDriver,
+    /// A trusted CANexus ABI shim at an absolute path (mock contract tests).
+    #[cfg(test)]
+    Shim(PathBuf),
+}
+
+impl DriverSource {
+    /// Loads the adapter.
+    ///
+    /// # Errors
+    ///
+    /// A readable message for a missing or unusable driver library.
+    pub fn load(&self) -> Result<Adapter, String> {
+        match self {
+            // SAFETY: the Vector driver library is installed by the vendor's
+            // driver setup; the lookup prefers an explicit override and
+            // System32 (see `Adapter::load_vector_driver`).
+            Self::VectorDriver => {
+                unsafe { Adapter::load_vector_driver() }.map_err(|error| describe_error(&error))
+            }
+            #[cfg(test)]
+            // SAFETY: the test supplied the shim path; loading a trusted
+            // CANexus ABI library is the hardware crate's documented contract.
+            Self::Shim(path) => unsafe { Adapter::load(path) }
+                .map_err(|error| format!("{} ({})", describe_error(&error), path.display())),
+        }
+    }
+}
+
 /// Result of one discovery run.
 #[derive(Clone, Debug)]
 pub struct Discovered {
-    /// Shim that answered.
-    pub shim: PathBuf,
+    /// Driver that answered.
+    pub driver: DriverSource,
     /// Channels found, in driver order.
     pub channels: Vec<ChannelRow>,
 }
 
-/// Message for a missing or unusable shim.
+/// Message for a missing Vector driver library.
 #[must_use]
-pub fn shim_missing_text() -> String {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.display().to_string()))
-        .unwrap_or_else(|| "the application folder".into());
-    let name = format!(
-        "{}canexus_vector{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    match std::env::var_os(VECTOR_SHIM_ENV) {
+pub fn driver_missing_text() -> String {
+    match std::env::var_os(VECTOR_DLL_ENV) {
         Some(value) => format!(
-            "Vector shim not found: {VECTOR_SHIM_ENV} is set to {:?}, which is not an existing \
-             absolute file path. Fix the variable or unset it to use {name} next to the \
-             executable ({exe_dir})",
-            value
+            "Vector driver library {VECTOR_DLL_NAME} not found: {VECTOR_DLL_ENV} is set to \
+             {value:?}, which is not an existing absolute file path. Fix or unset the variable"
         ),
         None => format!(
-            "Vector shim not found. Set {VECTOR_SHIM_ENV} to the absolute path of {name}, or \
-             place {name} next to the executable ({exe_dir}). Build it with the Vector XL \
-             driver SDK (docs/development/first-hardware-test.md)"
+            "Vector driver library {VECTOR_DLL_NAME} not found \u{2014} install the Vector \
+             driver / XL Driver Library (or set {VECTOR_DLL_ENV} to its absolute path)"
         ),
     }
 }
 
-/// Locates the shim and discovers channels. Runs on a worker thread.
+/// Loads the driver and discovers channels. Runs on a worker thread.
 ///
 /// # Errors
 ///
-/// A readable message for a missing shim, a load failure or a driver error.
-pub fn discover_with(path: Option<PathBuf>) -> Result<Discovered, String> {
-    let path = path.ok_or_else(shim_missing_text)?;
-    // SAFETY: the operator supplied the shim path (environment variable or the
-    // executable's folder); loading a trusted CANexus ABI library is the
-    // documented contract of the hardware crate.
-    let adapter = unsafe { Adapter::load(&path) }
-        .map_err(|error| format!("{} ({})", describe_error(&error), path.display()))?;
+/// A readable message for a missing driver, a load failure or a driver error.
+pub fn discover_with(driver: DriverSource) -> Result<Discovered, String> {
+    let adapter = driver.load()?;
     let devices = adapter.discover().map_err(|error| describe_error(&error))?;
     Ok(Discovered {
-        shim: path,
+        driver,
         channels: devices
             .into_iter()
             .map(|device| ChannelRow { device })
@@ -545,13 +566,13 @@ pub fn discover_with(path: Option<PathBuf>) -> Result<Discovered, String> {
     })
 }
 
-/// Discovery with the production shim lookup.
+/// Discovery against the installed Vector driver.
 ///
 /// # Errors
 ///
 /// See [`discover_with`].
 pub fn discover() -> Result<Discovered, String> {
-    discover_with(locate_shim(Vendor::Vector))
+    discover_with(DriverSource::VectorDriver)
 }
 
 /// State of the discovery.
@@ -695,7 +716,7 @@ impl HardwareUi {
             .and_then(|index| found.channels.get(index))
             .ok_or("Select a Vector channel")?;
         Ok(HardwareRequest {
-            shim: found.shim.clone(),
+            driver: found.driver.clone(),
             device: row.device,
             timing: self.bitrate.timing()?,
             mode: if self.transmit {
@@ -716,7 +737,7 @@ impl HardwareUi {
             let busy = self.is_discovering();
             let discover = ui.add_enabled(!locked && !busy, egui::Button::new("Discover"));
             if discover
-                .on_hover_text("Looks up the shim and lists Vector channels on a worker thread")
+                .on_hover_text("Loads the Vector driver and lists channels on a worker thread")
                 .clicked()
             {
                 self.start_discovery();
@@ -1094,17 +1115,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_shim_is_an_explained_state_and_blocks_start() {
+    fn missing_driver_is_an_explained_state_and_blocks_start() {
         let mut ui = HardwareUi::new();
         assert!(ui.start_blocker().unwrap().contains("Discover"));
-        ui.start_discovery_with(|| discover_with(None));
+        ui.start_discovery_with(|| Err(describe_error(&Error::DriverNotFound)));
         let began = Instant::now();
         while ui.is_discovering() && began.elapsed() < Duration::from_secs(5) {
             ui.poll();
             thread::sleep(Duration::from_millis(5));
         }
         let blocker = ui.start_blocker().unwrap();
-        assert!(blocker.contains(VECTOR_SHIM_ENV), "{blocker}");
+        assert!(blocker.contains(VECTOR_DLL_NAME), "{blocker}");
+        assert!(blocker.contains("install the Vector driver"), "{blocker}");
         assert!(ui.request().is_err());
     }
 
@@ -1140,7 +1162,7 @@ mod tests {
             capabilities: 0,
         };
         ui.set_done(Discovered {
-            shim: PathBuf::from("/x/shim"),
+            driver: DriverSource::Shim(PathBuf::from("/x/shim")),
             channels: vec![ChannelRow { device }],
         });
         let request = ui.request().unwrap();
@@ -1203,7 +1225,7 @@ mod tests {
         let Some(path) = std::env::var_os("CANEXUS_TEST_SHIM").map(PathBuf::from) else {
             return;
         };
-        let found = discover_with(Some(path)).unwrap();
+        let found = discover_with(DriverSource::Shim(path)).unwrap();
         assert!(!found.channels.is_empty());
         assert!(!found.channels[0].label().is_empty());
     }
