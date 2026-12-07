@@ -32,6 +32,8 @@ mod trace_controls;
 mod trace_export;
 mod trace_format;
 mod trace_projection;
+mod trace_query;
+mod trace_query_view;
 mod trace_search;
 mod trace_signals;
 mod trace_tools;
@@ -166,6 +168,10 @@ struct Trace {
     tools: trace_tools::TraceTools,
     /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
     expansion: trace_signals::Expansion,
+    /// Whole-history query of this view (REQ-TRACE-048/051).
+    query: trace_query_view::ViewQuery,
+    /// Whether the last frame was served by the query.
+    query_active: bool,
 }
 
 impl Default for Trace {
@@ -187,6 +193,8 @@ impl Default for Trace {
             delta_scratch: Default::default(),
             tools: Default::default(),
             expansion: Default::default(),
+            query: Default::default(),
+            query_active: false,
         }
     }
 }
@@ -247,18 +255,35 @@ impl Trace {
     /// Rows of the current view without DBC names or a measurement start.
     #[cfg(test)]
     fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
-        self.rows_in(snapshot, &ViewContext::default())
+        self.rows_in(snapshot, 0, &ViewContext::default())
     }
 
-    /// Projects, filters and sorts the current page. DBC names are looked up
+    /// Rows of view `index`. With a whole-history query the snapshot already
+    /// holds the filtered, sorted and aggregated page; otherwise this
+    /// projects, filters and sorts the current page. DBC names are looked up
     /// only while a Name filter or sort needs them.
     fn rows_in<'a>(
         &self,
         snapshot: &'a Snapshot,
+        index: usize,
         ctx: &ViewContext<'_>,
     ) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let controls = self.controls.get(self.mode);
         let filters = controls.parse_filters()?;
+        if let Some(query) = &snapshot.query[index] {
+            return Ok(snapshot
+                .rows
+                .iter()
+                .zip(query.stats.iter())
+                .map(|(event, stat)| TraceRow {
+                    event,
+                    first_sequence: stat.first_sequence,
+                    count: stat.count,
+                    cycle_ticks: stat.cycle_ticks,
+                    delta_ns: stat.delta_ns,
+                })
+                .collect());
+        }
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
         if self.mode == TraceMode::Chronological
             && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
@@ -564,6 +589,13 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
 
+/// Whether filters and Fixed counts of view `index` cover the whole retained
+/// history: a query serves it, or nothing is retained yet (for example right
+/// after a restart) so page and history are the same empty set.
+fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
+    snapshot.query[index].is_some() || snapshot.retained == 0
+}
+
 /// Accessible name of the Comparison Trace filter toggle; it reports the active count.
 fn comparison_filters_accessible_name(active: usize) -> String {
     match active {
@@ -591,6 +623,11 @@ impl Panels<'_> {
         index: usize,
         frozen: bool,
     ) {
+        if let Some(query) = snapshot.query[index].clone() {
+            Self::query_page_controls(ui, &query.state, trace, frozen);
+            Self::gap_labels(ui, &snapshot.gaps[index]);
+            return;
+        }
         let pending = snapshot.anchors[index] != trace.page_anchor;
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
@@ -628,7 +665,11 @@ impl Panels<'_> {
         } else if snapshot.retained != 0 {
             ui.label("Requested range unavailable; Jump to Live");
         }
-        let gaps = &snapshot.gaps[index];
+        Self::gap_labels(ui, &snapshot.gaps[index]);
+    }
+
+    /// Labels of unavailable disk ranges, summarised past a few.
+    fn gap_labels(ui: &mut egui::Ui, gaps: &[canexus_core::trace_spill::SpillGap]) {
         for gap in gaps.iter().take(spill_pages::MAX_GAP_LABELS) {
             ui.label(spill_pages::gap_label(gap));
         }
@@ -637,6 +678,48 @@ impl Panels<'_> {
                 "+{} more gaps",
                 gaps.len() - spill_pages::MAX_GAP_LABELS
             ));
+        }
+    }
+
+    /// Paging row of a view backed by a whole-history query: the same two
+    /// buttons step through the pages of the sorted result.
+    fn query_page_controls(
+        ui: &mut egui::Ui,
+        state: &trace_query_view::QueryState,
+        trace: &mut Trace,
+        frozen: bool,
+    ) {
+        let ready = state.searching.is_none() && !state.loading_page;
+        if ui
+            .add_enabled(
+                !frozen && ready && state.page > 0,
+                egui::Button::new("Older page"),
+            )
+            .clicked()
+        {
+            trace.query.go_page(-1);
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        if ui
+            .add_enabled(
+                !frozen && ready && state.page + 1 < state.pages,
+                egui::Button::new("Newer page"),
+            )
+            .clicked()
+        {
+            trace.query.go_page(1);
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        ui.label(state.headline());
+        for warning in state.warnings() {
+            ui.label(warning);
+        }
+        if frozen {
+            ui.label("Frozen: filter and sort changes apply after Resume.");
+        }
+        let stale = state.newer_events > 0 || state.released > 0;
+        if !state.auto_refresh && stale && ui.button("Refresh search").clicked() {
+            trace.query.request_refresh();
         }
     }
 
@@ -653,7 +736,11 @@ impl Panels<'_> {
         ui.horizontal_wrapped(|ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
-            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            // The paging status shows a varying number of labels (query
+            // warnings, gaps, wrapped lines). A scope consumes exactly one
+            // automatic id, so the mode toggles and later controls keep stable
+            // ids, and accessibility actions aimed at them are not lost.
+            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
             ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
@@ -689,7 +776,11 @@ impl Panels<'_> {
                 }
             }
             if trace.mode == TraceMode::Fixed {
-                ui.label("One row per message · counts within current page");
+                ui.label(if whole_history_scope(snapshot, page_index) {
+                    "One row per message · counts over the whole retained history"
+                } else {
+                    "One row per message · counts within current page"
+                });
             }
             ui.label(format!("Matching rows: {}", trace.matching_rows));
             if let Some(text) = &trace.unseen_label {
@@ -771,7 +862,14 @@ impl Panels<'_> {
             let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
-                ui.label("Current page");
+                ui.label(
+                    if whole_history_scope(snapshot, usize::from(*panel == Panel::ComparisonTrace))
+                    {
+                        "Whole history"
+                    } else {
+                        "Current page"
+                    },
+                );
                 for (label, value, hint) in [
                     ("CAN ID", &mut controls.id, "ID/range/mask"),
                     (
@@ -1135,7 +1233,7 @@ impl Panels<'_> {
                 base: trace.controls.display.base,
                 previous: None,
             };
-            let rows = match trace.rows_in(snapshot, &view) {
+            let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
                 Err(error) => {
                     trace.matching_rows = 0;
@@ -1143,8 +1241,14 @@ impl Panels<'_> {
                     return;
                 }
             };
-            if trace.matching_rows != rows.len() {
-                trace.matching_rows = rows.len();
+            // Whole-history results report all matches, not the page's rows.
+            let matching = snapshot.query[usize::from(*panel == Panel::ComparisonTrace)]
+                .as_ref()
+                .map_or(rows.len(), |query| {
+                    usize::try_from(query.state.total_matches).unwrap_or(usize::MAX)
+                });
+            if trace.matching_rows != matching {
+                trace.matching_rows = matching;
                 ui.ctx().request_repaint();
             }
             trace.tools.selection.sync_mode(mode);
@@ -1499,7 +1603,7 @@ fn column_tooltip(column: Column) -> &'static str {
             "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value is the time since the previous displayed frame row (bus event rows are skipped and show a dash); it follows display order and is negative when a later row is shown first.\n"
         }
         Column::Delta => {
-            "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence in this page; the delta restarts at page boundaries.\n"
+            "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
         }
         _ => "",
     }
@@ -2081,6 +2185,8 @@ impl App {
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.spill_pager.invalidate();
+        self.trace.query.reset();
+        self.comparison_trace.query.reset();
         self.reset_session_view();
         self.signals.reset_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
@@ -2358,14 +2464,23 @@ impl App {
     /// Freezes or resumes one Trace view (0 primary, 1 comparison) from the
     /// live snapshot. The other view, capture and recording are untouched.
     fn toggle_freeze(&mut self, view: usize, live: &Snapshot) {
-        let slot = &mut self.frozen[view];
-        *slot = if slot.is_some() {
-            None
-        } else if view == 0 {
-            Some(live.clone())
+        if self.frozen[view].is_some() {
+            self.frozen[view] = None;
+            return;
+        }
+        let mut frozen = if view == 0 {
+            live.clone()
         } else {
-            Some(live.comparison_view())
+            live.comparison_view()
         };
+        // A freeze taken while a search runs keeps the last finished page.
+        let trace = if view == 0 {
+            &self.trace
+        } else {
+            &self.comparison_trace
+        };
+        trace.query.patch_frozen(&mut frozen, view);
+        self.frozen[view] = Some(frozen);
     }
 
     fn jump_to_live(&mut self, panel: Panel) {
@@ -2477,7 +2592,50 @@ impl eframe::App for App {
             [self.trace.page_anchor, self.comparison_trace.page_anchor],
             Some(ui.ctx()),
         );
-        let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
+        // Raw retained rows before a query replaces the page (Fixed shows one
+        // row per identity, which can be fewer than the preview threshold).
+        let raw_rows = snapshot.rows.len();
+        let dbc_slots = self.signals.dbc_library().slots();
+        for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .enumerate()
+        {
+            let mode = trace.mode;
+            let controls = trace.controls.get(mode);
+            let input = trace_query_view::SyncInput {
+                controls,
+                mode,
+                delta_visible: trace.columns.visible(Column::Delta),
+                dbc: dbc_slots,
+                follow_tail: mode == TraceMode::Chronological
+                    && controls.follow
+                    && controls.sort == Column::Sequence
+                    && !controls.descending,
+                frozen: self.frozen[index].is_some(),
+            };
+            trace
+                .query
+                .sync(&input, &mut snapshot, index, Some(ui.ctx()));
+            // A query taking over replaces the sequence page and its
+            // unseen-event reference.
+            let active = snapshot.query[index].is_some();
+            if active && !trace.query_active {
+                trace.page_anchor = SequenceAnchor::Latest;
+                trace.reset_unseen();
+            }
+            trace.query_active = active;
+        }
+        // The preview is ready once enough frames were captured and, after the
+        // capture stopped, the primary view's query (if any) has settled.
+        let query_settled = snapshot.query[0].as_ref().is_none_or(|query| {
+            query.state.searching.is_none()
+                && !query.state.loading_page
+                && !snapshot.rows.is_empty()
+        });
+        let preview_frame = self.preview
+            && !self.preview_ready
+            && raw_rows >= 16
+            && (self.capture.is_some() || query_settled);
         if preview_frame {
             if let Some(capture) = &mut self.capture {
                 capture.stop();
@@ -2598,6 +2756,8 @@ impl eframe::App for App {
             &recording_base,
         ) {
             self.spill_pager.invalidate();
+            self.trace.query.reset();
+            self.comparison_trace.query.reset();
         }
         self.project.toolbar(
             ui,
@@ -2638,6 +2798,27 @@ impl eframe::App for App {
                 Err(error) => {
                     ui.label(error);
                 }
+            }
+            let (held, peak) = snapshot
+                .query
+                .iter()
+                .flatten()
+                .fold((0, 0), |(held, peak), query| {
+                    (
+                        held + query.state.memory_bytes,
+                        peak + query.state.peak_bytes,
+                    )
+                });
+            if held > 0 {
+                const MIB: f64 = 1024.0 * 1024.0;
+                ui.label(format!(
+                    "Search index {:.1} MiB (scan peak {:.1})",
+                    held as f64 / MIB,
+                    peak as f64 / MIB
+                ))
+                .on_hover_text(
+                    "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
+                );
             }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
@@ -4325,7 +4506,7 @@ mod tests {
             ..ViewContext::default()
         };
         let mut trace = Trace::default();
-        let count = |trace: &Trace| trace.rows_in(&snapshot, &view).unwrap().len();
+        let count = |trace: &Trace| trace.rows_in(&snapshot, 0, &view).unwrap().len();
         let total = count(&trace);
         let controls = trace.controls.get_mut(TraceMode::Chronological);
         controls.dir = Some(EventDirection::Tx);
@@ -4379,7 +4560,7 @@ mod tests {
             let controls = trace.controls.get_mut(TraceMode::Chronological);
             controls.sort = column;
             controls.descending = descending;
-            trace.rows_in(&snapshot, &view).unwrap()
+            trace.rows_in(&snapshot, 0, &view).unwrap()
         };
         let rows = sorted(&mut trace, Column::Dlc, true);
         assert_eq!(rows[0].event.value.dlc(), 15);
@@ -4427,7 +4608,7 @@ mod tests {
         let mut trace = Trace::default();
         trace.columns.delta = true;
         let view = ViewContext::default();
-        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
         let last = rows.last().unwrap();
         assert_eq!(trace_cell(last, Column::Delta, &view), "0.040");
         assert_eq!(trace_cell(&rows[0], Column::Delta, &view), "—");
@@ -4438,7 +4619,7 @@ mod tests {
         // Sorting by Delta puts unknown deltas first, the repeated frame last.
         let controls = trace.controls.get_mut(TraceMode::Chronological);
         controls.sort = Column::Delta;
-        let sorted = trace.rows_in(&snapshot, &view).unwrap();
+        let sorted = trace.rows_in(&snapshot, 0, &view).unwrap();
         assert_eq!(sorted.last().unwrap().event.id.sequence, 100);
     }
 
@@ -4482,7 +4663,7 @@ mod tests {
         };
         let mut trace = Trace::default();
         trace.controls.get_mut(TraceMode::Chronological).time_ms = "15".into();
-        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event.timestamp.ticks, 25);
         assert_eq!(trace_cell(&rows[0], Column::Time, &view), "0.015");

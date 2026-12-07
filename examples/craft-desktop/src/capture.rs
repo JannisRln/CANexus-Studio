@@ -278,6 +278,13 @@ pub struct Snapshot {
     pub(crate) spill: Option<Arc<TraceSpill>>,
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
+    /// Hand-off for whole-history Trace queries of a running capture; the
+    /// worker answers it between loop passes. `None` for stopped, imported
+    /// and replayed snapshots.
+    pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
+    /// Whole-history query state of each Trace view, set per frame by
+    /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
+    pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
     /// Bus error frames and controller state transitions of this session,
@@ -1815,8 +1822,15 @@ fn run(
         history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
         history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
     }
+    // Whole-history Trace queries ask for the retained batches through this
+    // probe; answering is a batch-handle clone, never a wait for the reader.
+    let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
+    let _probe_guard = CloseProbeOnDrop(probe.clone());
     loop {
         let now = clock.elapsed();
+        if probe.has_request() {
+            probe.serve(&history);
+        }
         if hw.is_none() && now >= next_rx {
             let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
             let scheduled = rx_index
@@ -1989,6 +2003,7 @@ fn run(
                 spill.as_ref(),
                 &time_origins,
                 bus_store.current(),
+                &probe,
             )?;
         }
         match command.try_recv() {
@@ -2079,6 +2094,7 @@ fn run(
         spill.as_ref(),
         &time_origins,
         bus_store.current(),
+        &probe,
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -2090,6 +2106,15 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Releases waiting queries when the worker ends, also on an early error.
+struct CloseProbeOnDrop(canexus_core::trace_query::HistoryProbe<CanFrame>);
+
+impl Drop for CloseProbeOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// Applies the UI's never-lost safety requests (Stop all, disarm) to the TX
@@ -2212,6 +2237,7 @@ fn publish(
     spill: Option<&Arc<TraceSpill>>,
     time_origins: &crate::trace_format::TimeOrigins,
     bus_events: BusEventSet,
+    probe: &canexus_core::trace_query::HistoryProbe<CanFrame>,
 ) -> Result<(), String> {
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
@@ -2240,6 +2266,8 @@ fn publish(
         waiting_for_release: false,
         spill: spill.cloned(),
         gaps: Default::default(),
+        probe: Some(probe.clone()),
+        query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,
     };

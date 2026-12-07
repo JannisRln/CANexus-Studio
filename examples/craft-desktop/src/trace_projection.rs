@@ -26,7 +26,7 @@ pub(crate) struct TraceRow<'a> {
 }
 
 impl<'a> TraceRow<'a> {
-    fn new(event: &'a Observed<CanFrame>) -> Self {
+    pub(crate) fn new(event: &'a Observed<CanFrame>) -> Self {
         Self {
             event,
             first_sequence: event.id.sequence,
@@ -37,8 +37,9 @@ impl<'a> TraceRow<'a> {
     }
 }
 
+/// Key of a Fixed row: what makes two frames "the same message".
 #[derive(Eq, Hash, PartialEq)]
-struct MessageIdentity {
+pub(crate) struct MessageIdentity {
     source: SourceId,
     channel: ChannelId,
     id: CanId,
@@ -84,24 +85,43 @@ pub(crate) fn project_rows<'a>(
             }
             Entry::Occupied(entry) => {
                 let row = &mut rows[*entry.get()];
-                // Whole milliseconds: the virtual source ticks in ms, hardware
-                // in its own resolution (Vector: ns).
-                let resolution = event.timestamp.resolution;
-                row.cycle_ticks = event
-                    .timestamp
-                    .delta_ticks(row.event.timestamp)
-                    .and_then(|delta| u64::try_from(delta).ok())
-                    .and_then(|delta| {
-                        let ns = u128::from(delta) * u128::from(resolution.numerator_ns())
-                            / u128::from(resolution.denominator());
-                        u64::try_from(ns / 1_000_000).ok()
-                    });
+                row.cycle_ticks = cycle_ms(row.event, event);
                 row.event = event;
                 row.count = row.count.saturating_add(1);
             }
         }
     }
     rows
+}
+
+/// Whole milliseconds between two frames of one message, or `None` across a
+/// clock change or a non-increasing timestamp. The virtual source ticks in
+/// ms, hardware in its own resolution (Vector: ns).
+pub(crate) fn cycle_ms(previous: &Observed<CanFrame>, event: &Observed<CanFrame>) -> Option<u64> {
+    let resolution = event.timestamp.resolution;
+    event
+        .timestamp
+        .delta_ticks(previous.timestamp)
+        .and_then(|delta| u64::try_from(delta).ok())
+        .and_then(|delta| {
+            let ns = u128::from(delta) * u128::from(resolution.numerator_ns())
+                / u128::from(resolution.denominator());
+            u64::try_from(ns / 1_000_000).ok()
+        })
+}
+
+/// Nanoseconds from `previous` to `timestamp`, unset across a clock change or
+/// an out-of-order timestamp.
+pub(crate) fn delta_ns(previous: EventTimestamp, timestamp: EventTimestamp) -> Option<u64> {
+    timestamp
+        .delta_ticks(previous)
+        .and_then(|ticks| u64::try_from(ticks).ok())
+        .and_then(|ticks| {
+            let resolution = timestamp.resolution;
+            let ns = u128::from(ticks) * u128::from(resolution.numerator_ns())
+                / u128::from(resolution.denominator());
+            u64::try_from(ns).ok()
+        })
 }
 
 /// Reusable map of the previous timestamp per ID and channel, so a view does
@@ -121,14 +141,7 @@ pub(crate) fn annotate_same_id_deltas(rows: &mut [TraceRow<'_>], last: &mut Delt
         let key = (event.id.source, event.channel, event.value.id());
         row.delta_ns = last
             .insert(key, event.timestamp)
-            .and_then(|previous| event.timestamp.delta_ticks(previous))
-            .and_then(|ticks| u64::try_from(ticks).ok())
-            .and_then(|ticks| {
-                let resolution = event.timestamp.resolution;
-                let ns = u128::from(ticks) * u128::from(resolution.numerator_ns())
-                    / u128::from(resolution.denominator());
-                u64::try_from(ns).ok()
-            });
+            .and_then(|previous| delta_ns(previous, event.timestamp));
     }
 }
 

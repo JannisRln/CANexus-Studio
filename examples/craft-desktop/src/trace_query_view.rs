@@ -1,0 +1,1508 @@
+//! Per-view state of the whole-history Trace query (DEV-008, REQ-TRACE-048/051).
+//!
+//! Each Trace view owns one [`ViewQuery`]. Every frame [`ViewQuery::sync`]
+//! compares the view's controls with the last query, starts a background
+//! query when they changed (cancelling the running one), adopts a finished
+//! result only if it belongs to the newest generation, loads the visible
+//! page of the result on a short worker, and finally replaces the view's rows
+//! in the frame's [`Snapshot`] with that page. Nothing here blocks the UI
+//! thread or the capture worker.
+//!
+//! Live semantics: a result is a snapshot as of query start. Events captured
+//! later are counted ("N newer events not included"); the view refreshes on
+//! request, and automatically (at most once per [`AUTO_REFRESH`]) while it
+//! shows the live end (Follow) or a Fixed table.
+
+use std::{
+    sync::{mpsc, Arc, OnceLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+use canexus_core::{
+    can::CanFrame, event::Observed, recording::reader::CancelToken, trace_spill::SpillGap,
+};
+use eframe::egui;
+
+use crate::{
+    capture::{Snapshot, ROW_LIMIT},
+    dbc_library::DbcSlot,
+    trace_controls::{Column, ModeControls, ModePreferences},
+    trace_projection::TraceMode,
+    trace_query::{
+        self, HistorySource, PageRows, Progress, QueryError, QueryRequest, QueryResult, QuerySpec,
+        RamSource, RowStat,
+    },
+};
+
+/// Shortest pause between automatic refreshes of a live view.
+pub(crate) const AUTO_REFRESH: Duration = Duration::from_secs(1);
+/// Environment variable overriding the result cap of every view.
+pub(crate) const MAX_RESULTS_ENV: &str = "CANEXUS_TRACE_QUERY_RESULTS";
+
+/// The configured result cap: the environment value when valid, else the default.
+pub(crate) fn configured_max_results() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var(MAX_RESULTS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|cap| (1..=trace_query::MAX_RESULTS_CEILING).contains(cap))
+            .unwrap_or(trace_query::DEFAULT_MAX_RESULTS)
+    })
+}
+
+/// Whether a view's controls need the whole history: Fixed aggregation, any
+/// filter, or an order other than ascending capture sequence. Plain
+/// chronological viewing keeps the indexed page path.
+pub(crate) fn needs_query(controls: &ModeControls, mode: TraceMode) -> bool {
+    mode == TraceMode::Fixed
+        || controls.any_filter_active()
+        || controls.sort != Column::Sequence
+        || controls.descending
+}
+
+/// What the view shows about its query, readable from the frame's snapshot.
+pub(crate) struct QueryView {
+    /// Numbers of the page rows now placed in the snapshot.
+    pub(crate) stats: Arc<[RowStat]>,
+    pub(crate) state: QueryState,
+}
+
+/// Display state of one view's query.
+#[derive(Clone, Default)]
+pub(crate) struct QueryState {
+    /// Progress while a query runs for the view's current controls.
+    pub(crate) searching: Option<f32>,
+    /// A newer result is being computed while the previous one stays shown.
+    pub(crate) refreshing: bool,
+    pub(crate) total_matches: u64,
+    /// Result rows `from..to` are on screen.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) page: usize,
+    pub(crate) pages: usize,
+    pub(crate) loading_page: bool,
+    /// The result cap, when matches beyond it were not kept.
+    pub(crate) truncated_at: Option<usize>,
+    /// Events captured after the result was computed.
+    pub(crate) newer_events: u64,
+    /// Entries of the page whose RAM event was released since the query.
+    pub(crate) released: u64,
+    /// Sequence range of those entries.
+    pub(crate) released_range: Option<(u64, u64)>,
+    pub(crate) notes: Arc<[String]>,
+    pub(crate) error: Option<String>,
+    /// Bytes held by the finished index.
+    pub(crate) memory_bytes: usize,
+    /// Estimated worst case of the scan's working set.
+    pub(crate) peak_bytes: usize,
+    pub(crate) scanned: u64,
+    /// Whether the view refreshes by itself.
+    pub(crate) auto_refresh: bool,
+    /// The truncation kept the newest matches.
+    pub(crate) kept_last: bool,
+    /// The view was frozen while a search was running; this is the last
+    /// completed result.
+    pub(crate) frozen_mid_search: bool,
+}
+
+impl QueryState {
+    /// Progress line, or the match range of the finished result.
+    pub(crate) fn headline(&self) -> String {
+        if let Some(fraction) = self.searching {
+            let percent = (fraction * 100.0).floor() as u32;
+            let verb = if self.refreshing {
+                "Updating"
+            } else {
+                "Searching history"
+            };
+            return format!("{verb}… {percent}%");
+        }
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        if self.loading_page {
+            return "Loading Trace page".to_owned();
+        }
+        if self.total_matches == 0 {
+            return "No matches in the retained history".to_owned();
+        }
+        let hint = if self.auto_refresh {
+            " · auto-refreshes every ~1 s"
+        } else {
+            ""
+        };
+        format!(
+            "Matches {}–{} of {}{hint}",
+            self.from + 1,
+            self.to,
+            self.total_matches
+        )
+    }
+
+    /// Explicit limits and staleness of the result, one sentence each.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(cap) = self.truncated_at {
+            let which = if self.kept_last { "Last" } else { "First" };
+            warnings.push(format!(
+                "{which} {cap} of {} matches kept (result limit); narrow the filters to see the rest.",
+                self.total_matches
+            ));
+        }
+        if self.newer_events > 0 {
+            warnings.push(format!("{} newer events not included", self.newer_events));
+        }
+        if self.released > 0 {
+            let range = self
+                .released_range
+                .map_or_else(String::new, |(a, b)| format!(" (sequence {a}–{b})"));
+            warnings.push(format!(
+                "Gap: {} matched events{range} were released from RAM since the search; refresh.",
+                self.released
+            ));
+        }
+        if self.frozen_mid_search {
+            warnings.push(
+                "Frozen while the search was running; showing the last completed result."
+                    .to_owned(),
+            );
+        }
+        warnings.extend(self.notes.iter().cloned());
+        warnings
+    }
+}
+
+/// Inputs of [`ViewQuery::sync`] taken from the view.
+pub(crate) struct SyncInput<'a> {
+    pub(crate) controls: &'a ModeControls,
+    pub(crate) mode: TraceMode,
+    /// The Delta column is visible.
+    pub(crate) delta_visible: bool,
+    pub(crate) dbc: &'a [DbcSlot],
+    /// The view follows the live end in ascending sequence order.
+    pub(crate) follow_tail: bool,
+    /// A frozen view never refreshes by itself.
+    pub(crate) frozen: bool,
+}
+
+/// What a result was computed for; any difference starts a new query.
+#[derive(Clone, PartialEq)]
+struct SpecKey {
+    mode: TraceMode,
+    controls: ModePreferences,
+    need_delta: bool,
+    /// The view follows the live end, so truncation keeps the newest rows.
+    keep_last: bool,
+    /// DBC identity, only while a Name filter or sort depends on it.
+    dbc: Vec<(usize, bool, String)>,
+    max_results: usize,
+}
+
+struct Running {
+    generation: u64,
+    key: SpecKey,
+    cancel: CancelToken,
+    progress: Arc<Progress>,
+    receiver: mpsc::Receiver<(u64, Result<QueryResult, QueryError>)>,
+    refresh: bool,
+    started: Instant,
+}
+
+struct Shown {
+    generation: u64,
+    key: SpecKey,
+    result: Arc<QueryResult>,
+    gaps: Arc<[SpillGap]>,
+    finished: Instant,
+    /// How long the scan took; automatic refreshes wait twice that.
+    scan_time: Duration,
+}
+
+struct PageJob {
+    generation: u64,
+    page: usize,
+    cancel: CancelToken,
+    receiver: mpsc::Receiver<Result<PageRows, QueryError>>,
+}
+
+struct Cached {
+    key: SpecKey,
+    generation: u64,
+    page: usize,
+    rows: Arc<PageRows>,
+}
+
+/// Rows and display state of a finished page.
+type LastPage = (Arc<[Observed<CanFrame>]>, Arc<QueryView>);
+
+/// Query state of one Trace view.
+pub(crate) struct ViewQuery {
+    session: Option<(u64, usize)>,
+    generation: u64,
+    running: Option<Running>,
+    shown: Option<Shown>,
+    failed: Option<(SpecKey, bool, String)>,
+    page: usize,
+    page_job: Option<PageJob>,
+    cached: Option<Cached>,
+    refresh_requested: bool,
+    max_results: usize,
+    /// Last page shown with a finished result, for a freeze taken mid-search.
+    last_complete: Option<LastPage>,
+}
+
+impl Default for ViewQuery {
+    fn default() -> Self {
+        Self::with_max_results(configured_max_results())
+    }
+}
+
+impl ViewQuery {
+    /// A view with an explicit result cap (tests).
+    pub(crate) fn with_max_results(max_results: usize) -> Self {
+        Self {
+            session: None,
+            generation: 0,
+            running: None,
+            shown: None,
+            failed: None,
+            page: 0,
+            page_job: None,
+            cached: None,
+            refresh_requested: false,
+            last_complete: None,
+            max_results: max_results.clamp(1, trace_query::MAX_RESULTS_CEILING),
+        }
+    }
+
+    /// Generation of the newest query started by this view.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Moves the visible page of the result by `delta` pages.
+    pub(crate) fn go_page(&mut self, delta: isize) {
+        self.page = self.page.saturating_add_signed(delta);
+    }
+
+    /// Recomputes the result at the next frame.
+    pub(crate) fn request_refresh(&mut self) {
+        self.refresh_requested = true;
+    }
+
+    /// Cancels everything and forgets every result.
+    pub(crate) fn reset(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.cancel.cancel();
+        }
+        if let Some(job) = self.page_job.take() {
+            job.cancel.cancel();
+        }
+        self.shown = None;
+        self.cached = None;
+        self.failed = None;
+        self.last_complete = None;
+        self.page = 0;
+        self.refresh_requested = false;
+    }
+
+    /// Makes a snapshot frozen mid-search show something useful: the last
+    /// completed page, or an explicit note when there was none.
+    pub(crate) fn patch_frozen(&self, frozen: &mut Snapshot, index: usize) {
+        let mid_search = frozen.query[index].as_ref().is_some_and(|query| {
+            let state = &query.state;
+            (state.searching.is_some() && !state.refreshing)
+                || (state.loading_page && frozen_rows(frozen, index).is_empty())
+        });
+        if !mid_search {
+            return;
+        }
+        let (events, query) = match &self.last_complete {
+            Some((events, query)) => {
+                let mut state = query.state.clone();
+                state.frozen_mid_search = true;
+                (
+                    Arc::clone(events),
+                    Arc::new(QueryView {
+                        stats: Arc::clone(&query.stats),
+                        state,
+                    }),
+                )
+            }
+            None => (
+                Arc::default(),
+                Arc::new(QueryView {
+                    stats: Arc::default(),
+                    state: QueryState {
+                        error: Some(
+                            "Frozen before the first search finished; resume to see results."
+                                .to_owned(),
+                        ),
+                        ..QueryState::default()
+                    },
+                }),
+            ),
+        };
+        if index == 0 {
+            frozen.rows = events;
+        } else {
+            // `comparison_view` copied the comparison rows into `rows`, which
+            // is what the comparison panel draws; keep both in step.
+            frozen.rows = Arc::clone(&events);
+            frozen.comparison_rows = events;
+        }
+        frozen.query[index] = Some(query);
+    }
+
+    fn spec_key(&self, input: &SyncInput<'_>) -> SpecKey {
+        let controls = ModePreferences::from(input.controls);
+        let name_used = !controls.name.trim().is_empty() || controls.sort == Column::Name;
+        SpecKey {
+            mode: input.mode,
+            keep_last: input.follow_tail,
+            need_delta: input.mode == TraceMode::Chronological
+                && (input.delta_visible || controls.sort == Column::Delta),
+            dbc: if name_used {
+                input
+                    .dbc
+                    .iter()
+                    .map(|slot| {
+                        (
+                            Arc::as_ptr(&slot.entry) as usize,
+                            slot.enabled,
+                            format!("{:?}", slot.scope),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            controls,
+            max_results: self.max_results,
+        }
+    }
+
+    /// Advances the query of one view and places its page into `snapshot`
+    /// (`index` 0 is the primary view, 1 the comparison view).
+    pub(crate) fn sync(
+        &mut self,
+        input: &SyncInput<'_>,
+        snapshot: &mut Snapshot,
+        index: usize,
+        repaint: Option<&egui::Context>,
+    ) {
+        let session = (
+            snapshot.epoch,
+            snapshot
+                .spill
+                .as_ref()
+                .map_or(0, |s| Arc::as_ptr(s) as usize),
+        );
+        if self.session != Some(session) {
+            self.reset();
+            self.session = Some(session);
+        }
+        let source = HistorySource::from_snapshot(snapshot);
+        let filters = input.controls.parse_filters();
+        let (Some(source), Ok(filters), true) =
+            (source, filters, needs_query(input.controls, input.mode))
+        else {
+            // The indexed page path serves this view (or reports the error).
+            self.reset();
+            snapshot.query[index] = None;
+            return;
+        };
+        if input.frozen {
+            // A frozen view runs no search: stop the running one and leave
+            // the (already placed) rows of the frozen snapshot untouched.
+            if let Some(running) = self.running.take() {
+                running.cancel.cancel();
+            }
+            if let Some(job) = self.page_job.take() {
+                job.cancel.cancel();
+            }
+            snapshot.query[index] = None;
+            return;
+        }
+        let live = matches!(source.ram, RamSource::Live(_));
+        let key = self.spec_key(input);
+        self.poll_running(live);
+
+        let same_running = self.running.as_ref().is_some_and(|run| run.key == key);
+        let current = self.shown.as_ref().is_some_and(|shown| shown.key == key);
+        let failed_here = self
+            .failed
+            .as_ref()
+            .is_some_and(|(failed, was_live, _)| *failed == key && *was_live == live);
+        let newer = self.newer_events(snapshot, current);
+        let auto = live
+            && !input.frozen
+            && (input.mode == TraceMode::Fixed || input.follow_tail)
+            && newer > 0
+            && self.shown.as_ref().is_some_and(|shown| {
+                shown.finished.elapsed() >= AUTO_REFRESH.max(shown.scan_time * 2)
+            });
+        let manual = std::mem::take(&mut self.refresh_requested);
+        if !same_running && (manual || !failed_here) && (!current || manual || auto) {
+            if manual {
+                self.failed = None;
+            }
+            let spec = QuerySpec {
+                mode: input.mode,
+                filters,
+                sort: input.controls.sort,
+                descending: input.controls.descending,
+                need_delta: key.need_delta,
+                max_results: self.max_results,
+                keep_last: input.follow_tail,
+            };
+            let dbc = if key.dbc.is_empty() {
+                Vec::new()
+            } else {
+                input.dbc.to_vec()
+            };
+            self.start(
+                spec,
+                key.clone(),
+                source.clone(),
+                (snapshot, dbc),
+                current,
+                repaint,
+            );
+        }
+        self.sync_page(&key, input, &source, repaint);
+        self.place(&key, snapshot, index, input, live);
+        if let Some(query) = &snapshot.query[index] {
+            let state = &query.state;
+            if state.searching.is_none() && !state.loading_page && state.error.is_none() {
+                let rows = if index == 0 {
+                    &snapshot.rows
+                } else {
+                    &snapshot.comparison_rows
+                };
+                self.last_complete = Some((Arc::clone(rows), Arc::clone(query)));
+            }
+        }
+        if self.running.is_some() || self.page_job.is_some() {
+            if let Some(ctx) = repaint {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn newer_events(&self, snapshot: &Snapshot, current: bool) -> u64 {
+        let (true, Some(shown)) = (current, &self.shown) else {
+            return 0;
+        };
+        match (snapshot.newest, shown.result.newest_sequence) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            (Some(now), None) => now.saturating_add(1),
+            _ => 0,
+        }
+    }
+
+    fn start(
+        &mut self,
+        spec: QuerySpec,
+        key: SpecKey,
+        source: HistorySource,
+        context: (&Snapshot, Vec<DbcSlot>),
+        refresh: bool,
+        repaint: Option<&egui::Context>,
+    ) {
+        let (snapshot, dbc) = context;
+        if let Some(running) = self.running.take() {
+            running.cancel.cancel();
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let cancel = CancelToken::new();
+        let progress = Arc::new(Progress::default());
+        let request = QueryRequest {
+            spec,
+            origins: snapshot.time_origins.clone(),
+            dbc,
+            source,
+            cancel: cancel.clone(),
+            progress: Arc::clone(&progress),
+            observer: None,
+        };
+        let (sender, receiver) = mpsc::channel();
+        let repaint = repaint.cloned();
+        let spawned = thread::Builder::new()
+            .name("trace-query".into())
+            .spawn(move || {
+                let result = trace_query::run(request);
+                let _ = sender.send((generation, result));
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                if !refresh {
+                    self.shown = None;
+                    self.cached = None;
+                    self.page = 0;
+                }
+                self.running = Some(Running {
+                    generation,
+                    key,
+                    cancel,
+                    progress,
+                    receiver,
+                    refresh,
+                    started: Instant::now(),
+                });
+            }
+            Err(error) => {
+                self.failed = Some((key, false, format!("Cannot start history search: {error}")));
+            }
+        }
+    }
+
+    fn poll_running(&mut self, live: bool) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let polled = running.receiver.try_recv();
+        match polled {
+            Ok((generation, outcome)) => {
+                let running = self.running.take().expect("polled run");
+                if generation != self.generation || generation != running.generation {
+                    // A result of a superseded query is never adopted.
+                    return;
+                }
+                match outcome {
+                    Ok(result) => {
+                        let gaps: Arc<[SpillGap]> = result.gaps.clone().into();
+                        self.failed = None;
+                        self.shown = Some(Shown {
+                            generation,
+                            key: running.key,
+                            result: Arc::new(result),
+                            gaps,
+                            finished: Instant::now(),
+                            scan_time: running.started.elapsed(),
+                        });
+                    }
+                    Err(QueryError::Cancelled) => {}
+                    Err(QueryError::Source(message)) => {
+                        self.failed = Some((running.key, live, message));
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let running = self.running.take().expect("polled run");
+                self.failed = Some((
+                    running.key,
+                    live,
+                    "History search ended unexpectedly".to_owned(),
+                ));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn sync_page(
+        &mut self,
+        key: &SpecKey,
+        input: &SyncInput<'_>,
+        source: &HistorySource,
+        repaint: Option<&egui::Context>,
+    ) {
+        if let Some(job) = &self.page_job {
+            match job.receiver.try_recv() {
+                Ok(Ok(rows)) => {
+                    let job = self.page_job.take().expect("polled job");
+                    if self
+                        .shown
+                        .as_ref()
+                        .is_some_and(|shown| shown.generation == job.generation)
+                    {
+                        self.cached = Some(Cached {
+                            key: key.clone(),
+                            generation: job.generation,
+                            page: job.page,
+                            rows: Arc::new(rows),
+                        });
+                    }
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.page_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.key != *key)
+        {
+            self.cached = None;
+        }
+        let Some(shown) = self.shown.as_ref().filter(|shown| shown.key == *key) else {
+            return;
+        };
+        let pages = shown.result.entries.len().div_ceil(ROW_LIMIT).max(1);
+        self.page = if input.follow_tail {
+            pages - 1
+        } else {
+            self.page.min(pages - 1)
+        };
+        let up_to_date = self
+            .cached
+            .as_ref()
+            .is_some_and(|c| c.generation == shown.generation && c.page == self.page);
+        let in_flight = self
+            .page_job
+            .as_ref()
+            .is_some_and(|j| j.generation == shown.generation && j.page == self.page);
+        if up_to_date || in_flight {
+            return;
+        }
+        if let Some(job) = self.page_job.take() {
+            job.cancel.cancel();
+        }
+        let cancel = CancelToken::new();
+        let (sender, receiver) = mpsc::channel();
+        let (result, source, page, worker_cancel) = (
+            Arc::clone(&shown.result),
+            source.clone(),
+            self.page,
+            cancel.clone(),
+        );
+        let repaint = repaint.cloned();
+        let spawned = thread::Builder::new()
+            .name("trace-query-page".into())
+            .spawn(move || {
+                let rows = trace_query::fetch_page(
+                    &result,
+                    &source,
+                    page * ROW_LIMIT,
+                    ROW_LIMIT,
+                    &worker_cancel,
+                );
+                let _ = sender.send(rows);
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            });
+        if spawned.is_ok() {
+            self.page_job = Some(PageJob {
+                generation: shown.generation,
+                page,
+                cancel,
+                receiver,
+            });
+        }
+    }
+
+    fn place(
+        &self,
+        key: &SpecKey,
+        snapshot: &mut Snapshot,
+        index: usize,
+        input: &SyncInput<'_>,
+        live: bool,
+    ) {
+        let mut state = QueryState {
+            auto_refresh: live && (input.mode == TraceMode::Fixed || input.follow_tail),
+            ..QueryState::default()
+        };
+        let current = self.shown.as_ref().filter(|shown| shown.key == *key);
+        if let Some(running) = &self.running {
+            state.searching = Some(running.progress.fraction());
+            state.refreshing = running.refresh && current.is_some();
+        }
+        if let Some((failed, _, message)) = &self.failed {
+            if failed == key {
+                state.error = Some(message.clone());
+            }
+        }
+        let mut events = Arc::default();
+        let mut stats: Arc<[RowStat]> = Arc::default();
+        let mut gaps: Arc<[SpillGap]> = Arc::default();
+        if let Some(shown) = current {
+            let result = &shown.result;
+            state.total_matches = result.total_matches;
+            state.truncated_at = result.truncated().then_some(result.max_results);
+            state.newer_events = self.newer_events(snapshot, true);
+            state.notes = result.notes.clone().into();
+            state.memory_bytes = result.memory_bytes;
+            state.peak_bytes = result.peak_bytes;
+            state.kept_last = result.kept_last;
+            state.scanned = result.scanned_events;
+            state.page = self.page;
+            state.pages = result.entries.len().div_ceil(ROW_LIMIT).max(1);
+            state.from = (self.page * ROW_LIMIT).min(result.entries.len());
+            state.to = ((self.page + 1) * ROW_LIMIT).min(result.entries.len());
+            gaps = Arc::clone(&shown.gaps);
+            match self
+                .cached
+                .as_ref()
+                .filter(|cached| cached.key == *key && cached.page == self.page)
+            {
+                Some(cached) => {
+                    events = Arc::clone(&cached.rows.events);
+                    stats = Arc::clone(&cached.rows.stats);
+                    state.released = cached.rows.released;
+                    state.released_range = cached.rows.released_range;
+                    state.loading_page = cached.generation != shown.generation;
+                }
+                None => state.loading_page = true,
+            }
+        }
+        snapshot.gaps[index] = gaps;
+        if index == 0 {
+            snapshot.rows = events;
+        } else {
+            snapshot.comparison_rows = events;
+        }
+        snapshot.query[index] = Some(Arc::new(QueryView { stats, state }));
+    }
+}
+
+fn frozen_rows(snapshot: &Snapshot, index: usize) -> &Arc<[Observed<CanFrame>]> {
+    if index == 0 {
+        &snapshot.rows
+    } else {
+        &snapshot.comparison_rows
+    }
+}
+
+impl HistorySource {
+    /// The queryable history of a snapshot, if its producer offers one
+    /// (offline replay windows do not).
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
+        let ram = match (&snapshot.archive, &snapshot.probe) {
+            (Some(archive), _) => RamSource::Archive(Arc::clone(archive)),
+            (None, Some(probe)) => RamSource::Live(probe.clone()),
+            (None, None) => return None,
+        };
+        Some(Self {
+            ram,
+            spill: snapshot.spill.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use crate::{
+        capture::StoppedHistory,
+        trace_query::tests::{archive_source, batch_of, history_of, traffic},
+    };
+    use canexus_core::{
+        can::CanFrame,
+        trace_history::{HistoryLimits, TraceHistory},
+        trace_query::HistoryProbe,
+        SourceId,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn archive_snapshot(count: u64) -> Snapshot {
+        let history = history_of(count, 100);
+        Snapshot {
+            retained: count as usize,
+            oldest: history.oldest().map(|id| id.sequence),
+            newest: history.newest().map(|id| id.sequence),
+            archive: Some(Arc::new(StoppedHistory::for_test(history))),
+            epoch: 1,
+            ..Snapshot::default()
+        }
+    }
+
+    fn input<'a>(controls: &'a ModeControls, mode: TraceMode) -> SyncInput<'a> {
+        SyncInput {
+            controls,
+            mode,
+            delta_visible: false,
+            dbc: &[],
+            follow_tail: false,
+            frozen: false,
+        }
+    }
+
+    /// Calls `sync` until the view stops searching and loading.
+    fn settle(
+        view: &mut ViewQuery,
+        base: &Snapshot,
+        index: usize,
+        sync_input: &SyncInput<'_>,
+    ) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut snapshot = base.clone();
+            view.sync(sync_input, &mut snapshot, index, None);
+            let state = &snapshot.query[index].as_ref().expect("query view").state;
+            if state.searching.is_none() && !state.loading_page {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "query never finished");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn id_filter(text: &str) -> ModeControls {
+        let mut controls = ModeControls::default();
+        controls.id = text.into();
+        controls
+    }
+
+    #[test]
+    fn plain_chronological_views_keep_the_indexed_page_path() {
+        let controls = ModeControls::default();
+        assert!(!needs_query(&controls, TraceMode::Chronological));
+        assert!(needs_query(&controls, TraceMode::Fixed));
+        assert!(needs_query(&id_filter("123"), TraceMode::Chronological));
+        let mut sorted = ModeControls::default();
+        sorted.sort = Column::Id;
+        assert!(needs_query(&sorted, TraceMode::Chronological));
+        let mut descending = ModeControls::default();
+        descending.descending = true;
+        assert!(needs_query(&descending, TraceMode::Chronological));
+
+        let base = archive_snapshot(500);
+        let mut view = ViewQuery::default();
+        let mut snapshot = base.clone();
+        view.sync(
+            &input(&controls, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert!(snapshot.query[0].is_none());
+        assert!(snapshot.rows.is_empty());
+    }
+
+    #[test]
+    fn snapshots_without_a_history_source_fall_back_to_the_page_path() {
+        // Offline replay windows and the empty start state have neither an
+        // archive nor a probe.
+        let controls = id_filter("100");
+        let mut snapshot = Snapshot::default();
+        let mut view = ViewQuery::default();
+        view.sync(
+            &input(&controls, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert!(snapshot.query[0].is_none());
+    }
+
+    #[test]
+    fn a_filter_change_supersedes_the_running_query_and_only_the_newest_is_shown() {
+        let base = archive_snapshot(30_000);
+        let mut view = ViewQuery::default();
+        let first = id_filter("100..103");
+        let second = id_filter("105..106");
+        let mut snapshot = base.clone();
+        view.sync(
+            &input(&first, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert_eq!(view.generation(), 1);
+        // Changed before the first finished: the second replaces it.
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert_eq!(view.generation(), 2);
+        let done = settle(
+            &mut view,
+            &base,
+            0,
+            &input(&second, TraceMode::Chronological),
+        );
+        let state = &done.query[0].as_ref().unwrap().state;
+        let expected = (0..30_000)
+            .map(traffic)
+            .filter(|e| (0x105..=0x106).contains(&e.value.id().raw()))
+            .count();
+        assert_eq!(state.total_matches as usize, expected);
+        assert_eq!(view.generation(), 2);
+        assert!(done
+            .rows
+            .iter()
+            .all(|event| (0x105..=0x106).contains(&event.value.id().raw())));
+        // An unchanged view does not start another query.
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut done.clone(),
+            0,
+            None,
+        );
+        assert_eq!(view.generation(), 2);
+    }
+
+    #[test]
+    fn a_result_of_an_older_generation_is_discarded() {
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100");
+        let key = view.spec_key(&input(&controls, TraceMode::Chronological));
+        let source = archive_source(history_of(100, 50));
+        let spec = trace_query::tests::spec(TraceMode::Chronological, &controls, 100);
+        let stale = trace_query::run(trace_query::tests::request(spec, source)).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender.send((1, Ok(stale))).unwrap();
+        view.generation = 2;
+        view.running = Some(Running {
+            generation: 2,
+            key,
+            cancel: CancelToken::new(),
+            progress: Arc::default(),
+            receiver,
+            refresh: false,
+            started: Instant::now(),
+        });
+        view.poll_running(false);
+        assert!(
+            view.shown.is_none(),
+            "the generation-1 result must not be adopted"
+        );
+        assert!(view.running.is_none());
+    }
+
+    #[test]
+    fn views_page_through_the_result_and_stay_independent() {
+        let base = archive_snapshot(6_000);
+        let mut primary = ViewQuery::default();
+        let mut comparison = ViewQuery::default();
+        let mut sorted = ModeControls::default();
+        sorted.sort = Column::Id;
+        let narrow = id_filter("100");
+        let first = settle(
+            &mut primary,
+            &base,
+            0,
+            &input(&sorted, TraceMode::Chronological),
+        );
+        assert_eq!(first.rows.len(), 2048);
+        let state = &first.query[0].as_ref().unwrap().state;
+        assert_eq!(
+            (state.pages, state.page, state.total_matches),
+            (3, 0, 6_000)
+        );
+        assert_eq!(state.headline(), "Matches 1–2048 of 6000");
+        primary.go_page(1);
+        let second = settle(
+            &mut primary,
+            &base,
+            0,
+            &input(&sorted, TraceMode::Chronological),
+        );
+        let state = &second.query[0].as_ref().unwrap().state;
+        assert_eq!(state.page, 1);
+        assert_eq!(state.headline(), "Matches 2049–4096 of 6000");
+        primary.go_page(5);
+        let last = settle(
+            &mut primary,
+            &base,
+            0,
+            &input(&sorted, TraceMode::Chronological),
+        );
+        assert_eq!(last.query[0].as_ref().unwrap().state.page, 2);
+        assert_eq!(last.rows.len(), 6_000 - 4096);
+        // The comparison view (index 1) filters on its own.
+        let other = settle(
+            &mut comparison,
+            &base,
+            1,
+            &input(&narrow, TraceMode::Chronological),
+        );
+        assert!(other
+            .comparison_rows
+            .iter()
+            .all(|e| e.value.id().raw() == 0x100));
+        assert!(other.rows.is_empty(), "the primary rows are untouched");
+        assert_eq!(primary.generation(), 3 - 2);
+    }
+
+    #[test]
+    fn follow_shows_the_last_page_of_the_result() {
+        let base = archive_snapshot(5_000);
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100..10C");
+        let follow = SyncInput {
+            follow_tail: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let done = settle(&mut view, &base, 0, &follow);
+        let state = &done.query[0].as_ref().unwrap().state;
+        assert_eq!(state.page + 1, state.pages);
+        assert_eq!(done.rows.last().unwrap().id.sequence, 4_999);
+    }
+
+    #[test]
+    fn truncation_and_staleness_are_spelled_out() {
+        let base = archive_snapshot(3_000);
+        let mut view = ViewQuery::with_max_results(1_000);
+        let controls = id_filter("100..10C");
+        let done = settle(
+            &mut view,
+            &base,
+            0,
+            &input(&controls, TraceMode::Chronological),
+        );
+        let state = &done.query[0].as_ref().unwrap().state;
+        assert_eq!(state.truncated_at, Some(1_000));
+        assert_eq!(state.total_matches, 3_000);
+        assert_eq!(
+            state.warnings(),
+            ["First 1000 of 3000 matches kept (result limit); narrow the filters to see the rest."]
+        );
+        assert_eq!(
+            QueryState {
+                searching: Some(0.426),
+                ..QueryState::default()
+            }
+            .headline(),
+            "Searching history… 42%"
+        );
+        let released = QueryState {
+            released: 3,
+            released_range: Some((4, 9)),
+            total_matches: 9,
+            ..QueryState::default()
+        };
+        assert!(released.warnings()[0].starts_with("Gap: 3 matched events (sequence 4–9)"));
+    }
+
+    /// A capture worker stand-in: owns the history, answers the probe and
+    /// appends on request.
+    struct Worker {
+        stop: Arc<AtomicBool>,
+        extra: Arc<AtomicU64>,
+        handle: Option<thread::JoinHandle<()>>,
+        probe: HistoryProbe<CanFrame>,
+    }
+
+    impl Worker {
+        fn start(initial: u64) -> Self {
+            let probe = HistoryProbe::<CanFrame>::new();
+            let stop = Arc::new(AtomicBool::new(false));
+            let extra = Arc::new(AtomicU64::new(0));
+            let (worker_probe, worker_stop, worker_extra) =
+                (probe.clone(), Arc::clone(&stop), Arc::clone(&extra));
+            let handle = thread::spawn(move || {
+                let mut history = TraceHistory::new(
+                    SourceId::new(1),
+                    HistoryLimits::new(1 << 40, 1 << 20, 2048).unwrap(),
+                );
+                let mut next = 0;
+                let mut append = |history: &mut TraceHistory<CanFrame>, to: u64| {
+                    while next < to {
+                        let end = (next + 100).min(to);
+                        let events: Vec<_> = (next..end).map(traffic).collect();
+                        history.append(batch_of(&events)).unwrap();
+                        next = end;
+                    }
+                };
+                append(&mut history, initial);
+                while !worker_stop.load(Ordering::Relaxed) {
+                    if worker_probe.has_request() {
+                        worker_probe.serve(&history);
+                    }
+                    append(&mut history, initial + worker_extra.load(Ordering::Relaxed));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                worker_probe.close();
+            });
+            Self {
+                stop,
+                extra,
+                handle: Some(handle),
+                probe,
+            }
+        }
+
+        /// Waits until the worker retains `len` events.
+        fn wait_for(&self, len: usize) {
+            let cancel = CancelToken::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                let view = self
+                    .probe
+                    .request()
+                    .unwrap()
+                    .wait(&cancel, Duration::from_secs(5))
+                    .unwrap();
+                if view.len() == len {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("worker never retained {len} events");
+        }
+
+        fn snapshot(&self, newest: u64) -> Snapshot {
+            Snapshot {
+                newest: Some(newest),
+                oldest: Some(0),
+                probe: Some(self.probe.clone()),
+                epoch: 7,
+                ..Snapshot::default()
+            }
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn live_results_are_a_snapshot_with_a_newer_events_indicator_and_refresh() {
+        let worker = Worker::start(3_000);
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100..10C");
+        let mode = TraceMode::Chronological;
+        let base = worker.snapshot(2_999);
+        let done = settle(&mut view, &base, 0, &input(&controls, mode));
+        let state = &done.query[0].as_ref().unwrap().state;
+        assert_eq!((state.total_matches, state.newer_events), (3_000, 0));
+        assert!(!state.auto_refresh);
+
+        // 500 more events are captured; the snapshot's newest sequence moves.
+        worker.extra.store(500, Ordering::Relaxed);
+        worker.wait_for(3_500);
+        let newer = worker.snapshot(3_499);
+        let mut snapshot = newer.clone();
+        view.sync(&input(&controls, mode), &mut snapshot, 0, None);
+        let state = &snapshot.query[0].as_ref().unwrap().state;
+        assert_eq!(state.newer_events, 500);
+        assert_eq!(
+            state.total_matches, 3_000,
+            "the result is a snapshot as of query start"
+        );
+        assert!(state
+            .warnings()
+            .contains(&"500 newer events not included".to_owned()));
+        assert_eq!(
+            view.generation(),
+            1,
+            "no automatic refresh in a manual view"
+        );
+
+        view.request_refresh();
+        let refreshed = settle(&mut view, &newer, 0, &input(&controls, mode));
+        let state = &refreshed.query[0].as_ref().unwrap().state;
+        assert_eq!(view.generation(), 2);
+        assert_eq!((state.total_matches, state.newer_events), (3_500, 0));
+        assert!(!state.refreshing);
+    }
+
+    #[test]
+    fn a_live_fixed_table_refreshes_by_itself_but_not_while_frozen() {
+        let worker = Worker::start(1_000);
+        let mut view = ViewQuery::default();
+        let controls = ModeControls::default();
+        let mode = TraceMode::Fixed;
+        let done = settle(&mut view, &worker.snapshot(999), 0, &input(&controls, mode));
+        assert!(done.query[0].as_ref().unwrap().state.auto_refresh);
+        worker.extra.store(200, Ordering::Relaxed);
+        worker.wait_for(1_200);
+        let newer = worker.snapshot(1_199);
+        // Too soon after the last result: no automatic refresh yet.
+        view.sync(&input(&controls, mode), &mut newer.clone(), 0, None);
+        assert_eq!(view.generation(), 1);
+        view.shown.as_mut().unwrap().finished = Instant::now() - Duration::from_secs(5);
+        let frozen = SyncInput {
+            frozen: true,
+            ..input(&controls, mode)
+        };
+        view.sync(&frozen, &mut newer.clone(), 0, None);
+        assert_eq!(
+            view.generation(),
+            1,
+            "a frozen view never refreshes by itself"
+        );
+        let refreshed = settle(&mut view, &newer, 0, &input(&controls, mode));
+        assert_eq!(view.generation(), 2);
+        let page_total: u64 = refreshed.query[0]
+            .as_ref()
+            .unwrap()
+            .stats
+            .iter()
+            .map(|stat| stat.count)
+            .sum();
+        assert_eq!(page_total, 1_200);
+    }
+
+    #[test]
+    fn a_view_adopts_the_archive_when_the_live_worker_ends() {
+        let worker = Worker::start(500);
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100..10C");
+        let mode = TraceMode::Chronological;
+        let live = worker.snapshot(499);
+        let done = settle(&mut view, &live, 0, &input(&controls, mode));
+        assert_eq!(done.query[0].as_ref().unwrap().state.total_matches, 500);
+        // The capture stops: the same session now offers an archive and the
+        // probe is closed. The result stays valid and its page is re-read
+        // from the archive.
+        drop(worker);
+        let stopped = Snapshot {
+            archive: Some(Arc::new(StoppedHistory::for_test(history_of(500, 100)))),
+            ..live
+        };
+        view.request_refresh();
+        let after = settle(&mut view, &stopped, 0, &input(&controls, mode));
+        let state = &after.query[0].as_ref().unwrap().state;
+        assert_eq!(state.total_matches, 500);
+        assert_eq!(after.rows.len(), 500);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn a_running_virtual_capture_answers_a_whole_history_query() {
+        use crate::{
+            capture::{Capture, PageRequests},
+            recording_controller::RecordingTap,
+        };
+        use canexus_core::ingest::ResourceManager;
+        use std::sync::Mutex;
+        let output = Arc::new(Mutex::new(Snapshot::default()));
+        let manager = ResourceManager::new(crate::capture::manual_profile(16).unwrap());
+        let mut capture = Capture::start(
+            Arc::clone(&output),
+            manager,
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut controls = ModeControls::default();
+        controls.sort = Column::Id;
+        controls.descending = true;
+        let mut view = ViewQuery::default();
+        let shown = loop {
+            let mut snapshot = output.lock().unwrap().clone();
+            assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+            if snapshot.probe.is_some() && snapshot.retained >= 50 {
+                view.sync(
+                    &input(&controls, TraceMode::Chronological),
+                    &mut snapshot,
+                    0,
+                    None,
+                );
+                let state = &snapshot.query[0].as_ref().unwrap().state;
+                if state.searching.is_none() && !state.loading_page {
+                    break snapshot;
+                }
+            }
+            assert!(Instant::now() < deadline, "live query never finished");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let state = &shown.query[0].as_ref().unwrap().state;
+        assert!(state.total_matches >= 50);
+        assert!(shown
+            .rows
+            .windows(2)
+            .all(|pair| pair[0].value.id().raw() >= pair[1].value.id().raw()));
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let last = output.lock().unwrap().clone();
+        assert!(last.archive.is_some());
+        assert!(last.retained as u64 >= state.total_matches);
+    }
+
+    #[test]
+    fn follow_with_a_truncating_cap_reports_the_last_matches() {
+        let base = archive_snapshot(3_000);
+        let mut view = ViewQuery::with_max_results(500);
+        let controls = id_filter("100..10C");
+        let follow = SyncInput {
+            follow_tail: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let done = settle(&mut view, &base, 0, &follow);
+        let state = &done.query[0].as_ref().unwrap().state;
+        assert!(state.kept_last);
+        assert_eq!(done.rows.last().unwrap().id.sequence, 2_999);
+        assert_eq!(done.rows.first().unwrap().id.sequence, 2_500);
+        assert!(state.warnings()[0].starts_with("Last 500 of 3000 matches kept"));
+    }
+
+    #[test]
+    fn a_freeze_taken_mid_search_keeps_the_last_finished_page() {
+        let base = archive_snapshot(6_000);
+        let mut view = ViewQuery::default();
+        let first = id_filter("100..103");
+        let done = settle(
+            &mut view,
+            &base,
+            0,
+            &input(&first, TraceMode::Chronological),
+        );
+        let finished_rows = done.rows.len();
+        assert!(finished_rows > 0);
+        // A new filter starts a search; freezing right then must not capture
+        // an empty "Searching" page.
+        let second = id_filter("105");
+        let mut live = base.clone();
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut live,
+            0,
+            None,
+        );
+        assert!(live.query[0].as_ref().unwrap().state.searching.is_some());
+        let mut frozen = live.clone();
+        view.patch_frozen(&mut frozen, 0);
+        let state = &frozen.query[0].as_ref().unwrap().state;
+        assert!(state.searching.is_none() && state.frozen_mid_search);
+        assert_eq!(frozen.rows.len(), finished_rows);
+        assert!(state
+            .warnings()
+            .iter()
+            .any(|w| w.starts_with("Frozen while the search was running")));
+        // Without any finished result the frozen view says so.
+        let mut fresh = ViewQuery::default();
+        let mut early = base.clone();
+        fresh.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut early,
+            0,
+            None,
+        );
+        fresh.patch_frozen(&mut early, 0);
+        let state = &early.query[0].as_ref().unwrap().state;
+        assert!(state.searching.is_none());
+        assert!(state
+            .headline()
+            .starts_with("Frozen before the first search"));
+    }
+
+    #[test]
+    fn a_comparison_freeze_taken_mid_search_shows_the_last_finished_page() {
+        let base = archive_snapshot(6_000);
+        let mut view = ViewQuery::default();
+        let first = id_filter("100..103");
+        let done = settle(
+            &mut view,
+            &base,
+            1,
+            &input(&first, TraceMode::Chronological),
+        );
+        let finished_rows = done.comparison_rows.len();
+        assert!(finished_rows > 0);
+        let second = id_filter("105");
+        let mut live = base.clone();
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut live,
+            1,
+            None,
+        );
+        assert!(live.query[1].as_ref().unwrap().state.searching.is_some());
+        let mut frozen = live.comparison_view();
+        view.patch_frozen(&mut frozen, 1);
+        let state = &frozen.query[1].as_ref().unwrap().state;
+        assert!(state.frozen_mid_search);
+        // The comparison panel draws `rows` of the frozen snapshot.
+        assert_eq!(frozen.rows.len(), finished_rows);
+        assert_eq!(frozen.comparison_rows.len(), finished_rows);
+    }
+
+    #[test]
+    fn a_frozen_view_runs_no_search_and_cancels_the_running_one() {
+        let base = archive_snapshot(30_000);
+        let mut view = ViewQuery::default();
+        let controls = id_filter("100..103");
+        let mut snapshot = base.clone();
+        view.sync(
+            &input(&controls, TraceMode::Chronological),
+            &mut snapshot,
+            0,
+            None,
+        );
+        assert_eq!(view.generation(), 1);
+        let frozen = SyncInput {
+            frozen: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let changed = id_filter("105");
+        let frozen_changed = SyncInput {
+            frozen: true,
+            ..input(&changed, TraceMode::Chronological)
+        };
+        let mut snapshot = base.clone();
+        view.sync(&frozen, &mut snapshot, 0, None);
+        view.sync(&frozen_changed, &mut snapshot, 0, None);
+        assert!(snapshot.query[0].is_none());
+        assert!(view.running.is_none());
+        assert_eq!(view.generation(), 1, "no query is started while frozen");
+    }
+
+    #[test]
+    fn automatic_refresh_waits_twice_the_last_scan_time() {
+        let worker = Worker::start(1_000);
+        let mut view = ViewQuery::default();
+        let controls = ModeControls::default();
+        let mode = TraceMode::Fixed;
+        settle(&mut view, &worker.snapshot(999), 0, &input(&controls, mode));
+        worker.extra.store(100, Ordering::Relaxed);
+        worker.wait_for(1_100);
+        let newer = worker.snapshot(1_099);
+        let shown = view.shown.as_mut().unwrap();
+        shown.finished = Instant::now() - Duration::from_secs(5);
+        shown.scan_time = Duration::from_secs(10);
+        view.sync(&input(&controls, mode), &mut newer.clone(), 0, None);
+        assert_eq!(view.generation(), 1, "a slow scan backs the refresh off");
+        view.shown.as_mut().unwrap().scan_time = Duration::from_millis(1);
+        let done = settle(&mut view, &newer, 0, &input(&controls, mode));
+        assert_eq!(view.generation(), 2);
+        assert!(done.query[0]
+            .as_ref()
+            .unwrap()
+            .state
+            .headline()
+            .ends_with("auto-refreshes every ~1 s"));
+    }
+
+    #[test]
+    fn the_query_page_feeds_the_trace_rows_without_further_filtering() {
+        let base = archive_snapshot(4_000);
+        let mut trace = crate::Trace::default();
+        trace.mode = TraceMode::Fixed;
+        let controls = ModeControls::default();
+        let mut snapshot = settle(
+            &mut trace.query,
+            &base,
+            0,
+            &input(&controls, TraceMode::Fixed),
+        );
+        snapshot.anchors = Default::default();
+        let rows = trace
+            .rows_in(&snapshot, 0, &crate::trace_format::ViewContext::default())
+            .unwrap();
+        let events: Vec<_> = (0..4_000).map(traffic).collect();
+        let identities = crate::trace_projection::project_rows(events.iter(), TraceMode::Fixed);
+        assert_eq!(rows.len(), identities.len());
+        assert!(
+            rows.len() < 2048,
+            "the table is no longer limited to one page of events"
+        );
+        assert_eq!(rows.iter().map(|row| row.count).sum::<u64>(), 4_000);
+    }
+}
