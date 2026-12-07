@@ -1,0 +1,266 @@
+use super::*;
+use crate::dbc_library::{import_text, ChannelScope};
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags},
+    dbc::DbcSourceId,
+    event::{EventDirection, RawEventId},
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+};
+use std::sync::Arc;
+
+const FIXTURE: &str = "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+BO_ 256 Scaled: 8 ECU\n \
+SG_ Temp : 0|16@1- (0.5,-10) [-100|100] \"degC\" ECU\n \
+SG_ Mode : 16|8@1+ (1,0) [0|3] \"\" ECU\n \
+SG_ Be : 31|16@0+ (1,0) [0|65535] \"rpm\" ECU\n\n\
+BO_ 512 Muxed: 4 ECU\n \
+SG_ Sel M : 0|8@1+ (1,0) [0|255] \"\" ECU\n \
+SG_ A m0 : 8|8@1+ (1,0) [0|255] \"A_u\" ECU\n \
+SG_ B m1 : 8|8@1+ (2,0) [0|255] \"B_u\" ECU\n\n\
+VAL_ 256 Mode 0 \"Off\" 1 \"On\" ;\n";
+
+fn slots(scope: ChannelScope, enabled: bool) -> Vec<DbcSlot> {
+    let entry = import_text(
+        DbcSourceId::new(1),
+        "fixture.dbc".into(),
+        None,
+        FIXTURE,
+        false,
+    )
+    .expect("fixture imports");
+    vec![DbcSlot {
+        entry: Arc::new(entry),
+        scope,
+        enabled,
+    }]
+}
+
+fn event(id: u16, channel: u32, data: &[u8]) -> Observed<CanFrame> {
+    let frame = CanFrame::new(
+        CanId::standard(id).unwrap(),
+        CanFrameFlags::CLASSIC,
+        data.len() as u8,
+        data,
+    )
+    .unwrap();
+    Observed {
+        id: RawEventId {
+            source: SourceId::new(1),
+            sequence: 1,
+        },
+        channel: ChannelId::new(channel),
+        timestamp: EventTimestamp::new(
+            0,
+            ClockDomainId::new(0),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: frame,
+    }
+}
+
+fn entries(signals: FrameSignals) -> (String, String, Vec<SignalEntry>) {
+    match signals {
+        FrameSignals::Matched {
+            message,
+            origin,
+            entries,
+            ..
+        } => (message, origin, entries),
+        FrameSignals::NoMatch => panic!("expected a match"),
+    }
+}
+
+#[test]
+fn scaled_signed_value_table_and_motorola() {
+    // Temp raw 0xFFF6 = -10 -> -10*0.5-10 = -15; Mode 1 = On; Be big-endian 0x1234.
+    let data = [0xF6, 0xFF, 0x01, 0x12, 0x34, 0, 0, 0];
+    let (message, origin, list) = entries(decode_frame(
+        &slots(ChannelScope::All, true),
+        &event(256, 0, &data),
+        64,
+    ));
+    assert_eq!(message, "Scaled");
+    assert!(
+        origin.contains("fixture.dbc") && origin.contains("slot 1"),
+        "{origin}"
+    );
+    assert_eq!(list[0].line(), "Temp = -15 degC");
+    assert_eq!(list[0].outcome.as_ref().unwrap().raw, "-10");
+    assert_eq!(list[1].line(), "Mode = 1 (On)");
+    assert_eq!(list[2].outcome.as_ref().unwrap().raw, "4660");
+    assert_eq!(list[2].line(), "Be = 4660 rpm");
+}
+
+#[test]
+fn only_active_multiplexed_signals_are_listed() {
+    let slots = slots(ChannelScope::All, true);
+    let (_, _, list) = entries(decode_frame(&slots, &event(512, 0, &[1, 7, 0, 0]), 64));
+    let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Sel", "B"]);
+    assert_eq!(list[1].line(), "B = 14 B_u");
+    let (_, _, list) = entries(decode_frame(&slots, &event(512, 0, &[2, 7, 0, 0]), 64));
+    assert_eq!(list.len(), 1, "no selected multiplexed signal is active");
+}
+
+#[test]
+fn short_payload_fails_per_signal_without_panic() {
+    let (_, _, list) = entries(decode_frame(
+        &slots(ChannelScope::All, true),
+        &event(256, 0, &[0xF6, 0xFF]),
+        64,
+    ));
+    assert!(list[0].outcome.is_ok());
+    let error = list[1].outcome.as_ref().unwrap_err();
+    assert!(error.contains("too short"), "{error}");
+    assert!(list[1].line().contains("unavailable"));
+}
+
+#[test]
+fn no_match_follows_enabled_scope_and_id() {
+    assert_eq!(
+        decode_frame(&slots(ChannelScope::All, true), &event(999, 0, &[0]), 8),
+        FrameSignals::NoMatch
+    );
+    assert_eq!(
+        decode_frame(&slots(ChannelScope::All, false), &event(256, 0, &[0; 8]), 8),
+        FrameSignals::NoMatch
+    );
+    assert_eq!(
+        decode_frame(
+            &slots(ChannelScope::Channel(1), true),
+            &event(256, 0, &[0; 8]),
+            8
+        ),
+        FrameSignals::NoMatch
+    );
+    assert_eq!(child_lines(&FrameSignals::NoMatch).len(), 1);
+}
+
+#[test]
+fn name_column_and_inspector_share_one_lookup() {
+    let slots = slots(ChannelScope::All, true);
+    let id = CanId::standard(256).unwrap();
+    assert_eq!(
+        crate::trace_format::dbc_message_name(&slots, ChannelId::new(0), id),
+        Some("Scaled")
+    );
+}
+
+#[test]
+fn child_lines_are_capped_and_bounded() {
+    let (_, _, list) = entries(decode_frame(
+        &slots(ChannelScope::All, true),
+        &event(256, 0, &[0; 8]),
+        2,
+    ));
+    assert_eq!(list.len(), 2);
+}
+
+#[test]
+fn expansion_is_bounded_and_cleared() {
+    let mut state = Expansion::default();
+    state.set_enabled(true);
+    for sequence in 0..(MAX_EXPANDED as u64 + 10) {
+        state.toggle((SourceId::new(1), sequence));
+    }
+    assert_eq!(state.len(), MAX_EXPANDED);
+    assert!(!state.is_expanded(&(SourceId::new(1), 0)), "oldest dropped");
+    assert!(state.is_expanded(&(SourceId::new(1), MAX_EXPANDED as u64 + 9)));
+    state.toggle((SourceId::new(1), MAX_EXPANDED as u64 + 9));
+    assert!(!state.is_expanded(&(SourceId::new(1), MAX_EXPANDED as u64 + 9)));
+    state.clear();
+    assert_eq!(state.len(), 0);
+    assert!(!state.active());
+    state.toggle((SourceId::new(1), 5));
+    state.set_enabled(false);
+    assert_eq!(state.len(), 0, "disabling drops state");
+}
+
+#[test]
+fn measured_child_count_replaces_the_estimate() {
+    let mut state = Expansion::default();
+    state.set_enabled(true);
+    let key = (SourceId::new(1), 3);
+    state.toggle(key);
+    assert_eq!(state.child_count(&key, 5), 5);
+    assert!(state.record_count(&key, 2));
+    assert!(!state.record_count(&key, 2));
+    assert_eq!(state.child_count(&key, 5), 2);
+}
+
+#[test]
+fn line_layout_maps_display_lines_to_items() {
+    // Items 0..6; item 1 has 2 children, item 3 has 1.
+    let layout = LineLayout::new(vec![
+        Block {
+            merged_index: 3,
+            children: 1,
+        },
+        Block {
+            merged_index: 1,
+            children: 2,
+        },
+    ]);
+    assert_eq!(layout.total(6), 9);
+    let owners: Vec<_> = (0..9).map(|line| layout.item_at(line)).collect();
+    assert_eq!(owners, [0, 1, 1, 1, 2, 3, 3, 4, 5]);
+    assert_eq!(layout.line_of(0), 0);
+    assert_eq!(layout.line_of(2), 4);
+    assert_eq!(layout.line_of(4), 7);
+    assert_eq!(layout.children_of(1), 2);
+    assert_eq!(layout.children_of(2), 0);
+    assert_eq!(LineLayout::default().item_at(7), 7);
+}
+
+#[test]
+fn estimate_uses_signal_count_or_one() {
+    let slots = slots(ChannelScope::All, true);
+    assert_eq!(
+        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(256).unwrap()),
+        3
+    );
+    assert_eq!(
+        estimated_child_lines(&slots, ChannelId::new(0), CanId::standard(7).unwrap()),
+        1
+    );
+}
+
+#[test]
+fn only_visible_lines_are_produced() {
+    let layout = LineLayout::new(vec![
+        Block {
+            merged_index: 10,
+            children: 5,
+        },
+        Block {
+            merged_index: 50,
+            children: 5,
+        },
+    ]);
+    let lines = layout.visible_lines(100, 0..20);
+    assert_eq!(lines.len(), 20);
+    assert!(lines.contains(&Line::Child { item: 10, index: 4 }));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| matches!(line, Line::Child { item: 50, .. })),
+        "off-screen expansion is not decoded"
+    );
+    // Window starting inside a child block resumes at the right child.
+    let lines = layout.visible_lines(100, 13..16);
+    assert_eq!(
+        lines,
+        [
+            Line::Child { item: 10, index: 2 },
+            Line::Child { item: 10, index: 3 },
+            Line::Child { item: 10, index: 4 },
+        ]
+    );
+    assert_eq!(layout.visible_lines(100, 110..120), Vec::new());
+    let tail = layout.visible_lines(100, 100..110);
+    assert_eq!(tail.len(), 10);
+    assert_eq!(tail[0], Line::Item(90));
+}
