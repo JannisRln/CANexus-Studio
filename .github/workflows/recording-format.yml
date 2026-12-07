@@ -13,6 +13,8 @@ on:
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
       - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4_live_interop.py'
+      - 'crates/canexus-core/tests/mdf4_recording.rs'
       - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
@@ -29,6 +31,8 @@ on:
       - 'scripts/asc_interop.py'
       - 'scripts/blf_interop.py'
       - 'scripts/mdf4_interop.py'
+      - 'scripts/mdf4_live_interop.py'
+      - 'crates/canexus-core/tests/mdf4_recording.rs'
       - 'scripts/mdf4-interop-requirements.txt'
       - 'scripts/asc-interop-requirements.txt'
       - '.github/workflows/recording-format.yml'
@@ -107,3 +111,5 @@ jobs:
         run: cargo build --locked -p canexus-cli
       - name: Verify MDF4 interoperability with asammdf
         run: '"$RUNNER_TEMP/mdf4-venv/bin/python" scripts/mdf4_interop.py --cli target/debug/canexus-cli'
+      - name: Verify direct live MDF4 recording with asammdf
+        run: '"$RUNNER_TEMP/mdf4-venv/bin/python" scripts/mdf4_live_interop.py'

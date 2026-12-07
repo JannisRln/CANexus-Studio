@@ -81,7 +81,12 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
     let target = Target::current().expect("supported platform");
     let build = fixture.dir(&format!("build-{variant}"));
     let binary = build.join(target.filename());
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo.rs");
+    let receiving = variant.starts_with("rx_");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(if receiving {
+        "tests/fixtures/capture.rs"
+    } else {
+        "tests/fixtures/echo.rs"
+    });
     let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
         .arg("--cfg")
@@ -100,7 +105,7 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
     let bytes = fs::read(&binary).unwrap();
     let artifact = package_dir.join(target.filename());
     fs::write(&artifact, &bytes).unwrap();
-    let value = json!({
+    let mut value = json!({
         "schema_version": SCHEMA_VERSION,
         "id": "example.echo",
         "version": [1, 0, 0],
@@ -109,7 +114,7 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
         "capabilities": {
             "discover_capture": false,
             "read_capture_health": false,
-            "receive_capture": false
+            "receive_capture": receiving
         },
         "actions": [
             {"id": "echo", "title": "Echo", "max_request_bytes": 4, "max_reply_bytes": 4},
@@ -121,6 +126,11 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
             "sha256": Sha256Digest::of(&bytes).to_string()
         }]
     });
+    if receiving {
+        value["actions"] = json!([
+            {"id": "stats", "title": "Stats", "max_request_bytes": 0, "max_reply_bytes": 64}
+        ]);
+    }
     fs::write(
         package_dir.join(MANIFEST_FILE),
         serde_json::to_vec(&value).unwrap(),
@@ -335,4 +345,183 @@ fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
         Err(plugin_host::Error::StaleHandle)
     );
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+mod capture_api {
+    use super::*;
+    use canexus_core::{
+        app_service::{AppService, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope, SessionHandle, SERVICE_VERSION},
+        event::{ethernet::synthetic::{EthernetFixture, VirtualEthernetAdapter}, ChannelId, EventDirection},
+        ingest::{BatchBudget, IngestConfig},
+        plugin_host::{self, capture::Poll, Host, Limits},
+        session::{provider::{CaptureProviders, ProviderId, StartedProvider}, FlushClock, SessionConfig},
+        time::{ClockDomainId, TimestampResolution},
+        virtual_can::{fixtures, VirtualCanAdapter},
+        SourceId,
+    };
+    use canexus_plugin_native::runtime::{Definition, FAULT_NATIVE, FAULT_UNAPPROVED};
+    use std::{sync::{Arc, RwLock}, time::{Duration, Instant}};
+
+    const SOURCE: SourceId = SourceId::new(1);
+    const OTHER: SourceId = SourceId::new(2);
+    const LIFETIME: Duration = Duration::from_secs(60);
+
+    fn service(batch_events: usize) -> AppService {
+        AppService::new(
+            CaptureProviders::new(true),
+            SessionConfig {
+                ingest: IngestConfig::new(batch_events, 4, 4).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(2 * 1024 * 1024),
+        )
+    }
+
+    fn start(service: &mut AppService, project: ProjectHandle, provider: ProviderId) -> SessionHandle {
+        let owner = service.connect(project, Origin::Cli, Instant::now() + LIFETIME).unwrap();
+        service.grant(owner, Scope::Project(project), Permission::StartCapture(provider)).unwrap();
+        let Reply::Started(session) = service.dispatch(owner, SERVICE_VERSION, Command::StartCapture { project, provider }).unwrap() else { panic!("expected capture"); };
+        service.disconnect(owner);
+        session
+    }
+
+    fn feed_can(service: &AppService, session: SessionHandle, repeat: usize) {
+        let StartedProvider::Can(can) = service.capture(session).unwrap() else { panic!("CAN"); };
+        let pattern = fixtures::mixed_classic_fd();
+        let script: Vec<_> = (0..repeat).flat_map(|index| {
+            pattern.iter().map(move |frame| {
+                let mut frame = *frame;
+                frame.at_tick += index as u64 * 30;
+                frame
+            })
+        }).collect();
+        let mut adapter = VirtualCanAdapter::new(SOURCE, ClockDomainId::new(1), TimestampResolution::new(125, 2).unwrap(), &script).unwrap();
+        adapter.start().unwrap();
+        let input = can.input();
+        for frame in &script {
+            assert!(input.poll_virtual(input.generation(), &mut adapter, frame.at_tick).unwrap());
+        }
+    }
+
+    fn feed_ethernet(service: &AppService, session: SessionHandle) {
+        let StartedProvider::Ethernet(ethernet) = service.capture(session).unwrap() else { panic!("Ethernet"); };
+        let mut bytes = [0; 60];
+        bytes[..6].fill(0xff);
+        bytes[12..14].copy_from_slice(&[8, 0]);
+        let script = [EthernetFixture { at_tick: 1, channel: ChannelId::new(1), direction: EventDirection::Rx, bytes: &bytes }];
+        let mut adapter = VirtualEthernetAdapter::new(SOURCE, ClockDomainId::new(2), TimestampResolution::new(125, 2).unwrap(), &script).unwrap();
+        adapter.start().unwrap();
+        let input = ethernet.input();
+        assert!(input.poll_virtual(input.generation(), &mut adapter, 1).unwrap());
+    }
+
+    fn stats(host: &mut Host<'_>, service: &mut AppService, handle: plugin_host::Handle) -> [u64; 8] {
+        let mut reply = [0; 64];
+        assert_eq!(host.invoke(service, handle, "stats", &[], &mut reply), Ok(64));
+        std::array::from_fn(|i| u64::from_le_bytes(reply[i*8..i*8+8].try_into().unwrap()))
+    }
+
+    #[test]
+    fn native_capture_uses_exact_grants_full_wire_metadata_and_independent_feeds() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("stage");
+        let (store, image, _) = build(&fixture, "rx_valid");
+        let image = Arc::new(image);
+        let trust = Arc::new(RwLock::new(store));
+        let definition = Definition::new(&image);
+        let mut service = service(1);
+        let project = service.open_project(&[SOURCE, OTHER]).unwrap();
+        let can = start(&mut service, project, ProviderId::VirtualCan);
+        let eth = start(&mut service, project, ProviderId::SyntheticEthernet);
+        let mut host = Host::new(project, Limits::default()).unwrap();
+        // SAFETY: trusted independently compiled fixture and private stage.
+        unsafe { definition.register(&mut host, Arc::clone(&trust), root.clone()) }.unwrap();
+        host.set_enabled(requirement().id, true).unwrap();
+        let handle = host.open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME).unwrap();
+        assert_eq!(host.subscribe_capture(&service, handle, can, SOURCE, 4), Err(plugin_host::Error::Service(ErrorKind::PermissionDenied)));
+        host.grant(&mut service, handle, Scope::Session(can), Permission::ReceiveCapture(SOURCE)).unwrap();
+        assert_eq!(host.subscribe_capture(&service, handle, can, OTHER, 4), Err(plugin_host::Error::Service(ErrorKind::PermissionDenied)));
+        assert_eq!(host.subscribe_capture(&service, handle, eth, SOURCE, 1), Err(plugin_host::Error::Service(ErrorKind::PermissionDenied)));
+        let can_feed = host.subscribe_capture(&service, handle, can, SOURCE, 4).unwrap();
+        host.grant(&mut service, handle, Scope::Session(eth), Permission::ReceiveCapture(SOURCE)).unwrap();
+        let eth_feed = host.subscribe_capture(&service, handle, eth, SOURCE, 1).unwrap();
+        assert_eq!(host.poll_capture(&service, handle, can_feed), Ok(Poll::Empty));
+        feed_can(&service, can, 2);
+        feed_ethernet(&service, eth);
+        for _ in 0..4 {
+            assert_eq!(host.poll_capture(&service, handle, can_feed), Ok(Poll::Delivered { events: 1 }));
+        }
+        assert_eq!(host.poll_capture(&service, handle, eth_feed), Ok(Poll::Delivered { events: 1 }));
+        let counts = stats(&mut host, &mut service, handle);
+        assert_eq!(&counts[..5], &[4, 1, 15, 126, 4]);
+        assert_eq!(counts[5], can.generation().get());
+        assert_eq!(counts[6], eth.generation().get());
+        assert_eq!(counts[7], 5);
+        // Revocation is checked again inside the native worker.
+        assert!(trust.write().unwrap().revoke(image.pin()));
+        feed_ethernet(&service, eth);
+        assert_eq!(host.poll_capture(&service, handle, eth_feed), Err(plugin_host::Error::Plugin(FAULT_UNAPPROVED)));
+        assert_eq!(host.poll_capture(&service, handle, eth_feed), Err(plugin_host::Error::UnknownSubscription));
+        assert!(service.capture(eth).is_some());
+        host.revoke(&mut service, handle, Scope::Session(can), Permission::ReceiveCapture(SOURCE)).unwrap();
+        assert_eq!(host.poll_capture(&service, handle, can_feed), Err(plugin_host::Error::UnknownSubscription));
+        host.close(&mut service, handle).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn native_capture_splits_large_batches_and_callback_failure_detaches_only_failed_feed() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("stage");
+        let (store, image, _) = build(&fixture, "rx_fail");
+        let image = Arc::new(image);
+        let definition = Definition::new(&image);
+        let trust = Arc::new(RwLock::new(store));
+        let mut service = service(300);
+        let project = service.open_project(&[SOURCE]).unwrap();
+        let can = start(&mut service, project, ProviderId::VirtualCan);
+        let eth = start(&mut service, project, ProviderId::SyntheticEthernet);
+        let mut host = Host::new(project, Limits::default()).unwrap();
+        // SAFETY: trusted independently compiled fixture and private stage.
+        unsafe { definition.register(&mut host, trust, root.clone()) }.unwrap();
+        host.set_enabled(requirement().id, true).unwrap();
+        let handle = host.open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME).unwrap();
+        for session in [can, eth] {
+            host.grant(&mut service, handle, Scope::Session(session), Permission::ReceiveCapture(SOURCE)).unwrap();
+        }
+        let can_feed = host.subscribe_capture(&service, handle, can, SOURCE, 1).unwrap();
+        let eth_feed = host.subscribe_capture(&service, handle, eth, SOURCE, 1).unwrap();
+        feed_can(&service, can, 75);
+        assert_eq!(host.poll_capture(&service, handle, can_feed), Ok(Poll::Delivered { events: 300 }));
+        let counts = stats(&mut host, &mut service, handle);
+        assert_eq!(counts[0], 300);
+        assert_eq!(counts[7], 2);
+        feed_ethernet(&service, eth);
+        let StartedProvider::Ethernet(session) = service.capture(eth).unwrap() else { panic!("Ethernet"); };
+        session.advance_clock(Duration::from_millis(20)).unwrap();
+        assert_eq!(host.poll_capture(&service, handle, eth_feed), Err(plugin_host::Error::Plugin(FAULT_NATIVE)));
+        assert_eq!(host.poll_capture(&service, handle, eth_feed), Err(plugin_host::Error::UnknownSubscription));
+        assert_eq!(host.poll_capture(&service, handle, can_feed), Ok(Poll::Empty));
+        assert!(service.capture(eth).is_some());
+        assert!(service.capture(can).is_some());
+        host.close(&mut service, handle).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn receive_capability_requires_abi_two_and_the_capture_symbol() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("stage");
+        for (variant, expected) in [
+            ("rx_legacy", Error::UnsupportedCapabilities),
+            ("rx_missing", Error::Symbol("cx_plugin_capture")),
+        ] {
+            let (store, image, _) = build(&fixture, variant);
+            // SAFETY: trusted fixture variants conform to exported signatures.
+            assert!(matches!(unsafe { Module::load(&store, &image, &root) }, Err(error) if error == expected));
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
 }

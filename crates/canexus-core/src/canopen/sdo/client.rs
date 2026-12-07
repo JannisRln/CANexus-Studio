@@ -11,7 +11,7 @@ use crate::{
     event::{ChannelId, EventDirection, Observed},
     SourceId,
 };
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 /// Connection and unique transaction epoch assigned by the transport owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -259,6 +259,20 @@ fn frame(node: NodeId, data: &[u8; 8]) -> Result<CanFrame, Error> {
     CanFrame::new(id, CanFrameFlags::CLASSIC, 8, data).map_err(|_| Error::Encode)
 }
 
+enum StoredRequest<'a> {
+    Upload,
+    Download(Cow<'a, [u8]>),
+}
+
+impl StoredRequest<'_> {
+    fn view(&self) -> Request<'_> {
+        match self {
+            Self::Upload => Request::Upload,
+            Self::Download(bytes) => Request::Download(bytes.as_ref()),
+        }
+    }
+}
+
 /// Single bounded SDO operation. Create a new exclusive connection epoch for
 /// another operation; there is no SDO transaction ID on the wire.
 ///
@@ -268,7 +282,7 @@ fn frame(node: NodeId, data: &[u8; 8]) -> Result<CanFrame, Error> {
 pub struct Transfer<'a> {
     config: Config,
     object: Object,
-    request: Request<'a>,
+    request: StoredRequest<'a>,
     phase: Phase,
     started: Duration,
     latest: Duration,
@@ -290,6 +304,19 @@ impl<'a> Transfer<'a> {
         authorization: Authorization,
         now: Duration,
     ) -> Result<Self, Error> {
+        let stored = match request {
+            Request::Upload => StoredRequest::Upload,
+            Request::Download(bytes) => StoredRequest::Download(Cow::Borrowed(bytes)),
+        };
+        Self::from_storage(config, object, stored, authorization, now)
+    }
+
+    fn validate(
+        config: Config,
+        object: Object,
+        request: Request<'_>,
+        authorization: Authorization,
+    ) -> Result<(), Error> {
         if config.max_payload == 0
             || u32::try_from(config.max_payload).is_err()
             || config.confirmation_timeout.is_zero()
@@ -302,16 +329,26 @@ impl<'a> Transfer<'a> {
         if !authorization.allows(config.endpoint, request.direction()) {
             return Err(Error::Unauthorized);
         }
+        if matches!(request, Request::Download(bytes) if bytes.len() > config.max_payload || u32::try_from(bytes.len()).is_err())
+        {
+            return Err(Error::CapacityExceeded);
+        }
+        Ok(())
+    }
+
+    fn from_storage(
+        config: Config,
+        object: Object,
+        request: StoredRequest<'a>,
+        authorization: Authorization,
+        now: Duration,
+    ) -> Result<Self, Error> {
+        Self::validate(config, object, request.view(), authorization)?;
         let mut upload = Vec::new();
-        match request {
-            Request::Upload => upload
+        if matches!(request, StoredRequest::Upload) {
+            upload
                 .try_reserve_exact(config.max_payload)
-                .map_err(|_| Error::AllocationFailed)?,
-            Request::Download(bytes) => {
-                if bytes.len() > config.max_payload || u32::try_from(bytes.len()).is_err() {
-                    return Err(Error::CapacityExceeded);
-                }
-            }
+                .map_err(|_| Error::AllocationFailed)?;
         }
         Ok(Self {
             config,
@@ -351,7 +388,7 @@ impl<'a> Transfer<'a> {
     /// Builds one explicit abort proposal after a correlated local protocol error.
     /// The caller still decides whether to submit it to a transport.
     pub fn propose_abort(&mut self, auth: Authorization) -> Result<Option<Proposal>, Error> {
-        if !auth.allows(self.config.endpoint, self.request.direction()) {
+        if !auth.allows(self.config.endpoint, self.request.view().direction()) {
             return Err(Error::Unauthorized);
         }
         let Some(code) = self.abort_code else {
@@ -376,7 +413,7 @@ impl<'a> Transfer<'a> {
     /// Returns reconstructed upload bytes only after final success.
     #[must_use]
     pub fn uploaded(&self) -> Option<(Completion, &[u8])> {
-        match (self.phase, self.request) {
+        match (self.phase, self.request.view()) {
             (Phase::Complete(done), Request::Upload) => Some((done, self.upload.as_slice())),
             _ => None,
         }
@@ -408,7 +445,7 @@ impl<'a> Transfer<'a> {
             Phase::Failed(error) => return Err(error),
             _ => {}
         }
-        if !auth.allows(self.config.endpoint, self.request.direction()) {
+        if !auth.allows(self.config.endpoint, self.request.view().direction()) {
             return self.fail(Error::Unauthorized);
         }
         if now < self.latest {
@@ -430,7 +467,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn proposal(&self, step: Step) -> Result<([u8; 8], Await), Error> {
-        match (step, self.request) {
+        match (step, self.request.view()) {
             (Step::Initiate, Request::Upload) => {
                 Ok((addressed(0x40, self.object), Await::UploadInit))
             }
@@ -545,7 +582,7 @@ impl<'a> Transfer<'a> {
     ) -> Update {
         let done = Completion {
             object: self.object,
-            direction: self.request.direction(),
+            direction: self.request.view().direction(),
             size,
             response: Evidence::new(observation, now, ()),
         };
@@ -592,7 +629,7 @@ impl<'a> Transfer<'a> {
             (Await::DownloadInit { expedited }, Message::DownloadResponse(object)) => {
                 self.object_matches(object)?;
                 if expedited {
-                    let Request::Download(bytes) = self.request else {
+                    let Request::Download(bytes) = self.request.view() else {
                         return Err(Error::UnexpectedMessage);
                     };
                     self.acknowledged = bytes.len();
@@ -714,5 +751,32 @@ impl<'a> Transfer<'a> {
                 self.fail(error)
             }
         }
+    }
+}
+
+impl Transfer<'static> {
+    /// Copies a bounded download payload into immutable operation-owned storage.
+    /// The caller can release or modify its input as soon as this returns.
+    /// Uploads reserve their bounded result storage as in the borrowed API.
+    pub fn new_owned(
+        config: Config,
+        object: Object,
+        request: Request<'_>,
+        authorization: Authorization,
+        now: Duration,
+    ) -> Result<Self, Error> {
+        Self::validate(config, object, request, authorization)?;
+        let stored = match request {
+            Request::Upload => StoredRequest::Upload,
+            Request::Download(bytes) => {
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| Error::AllocationFailed)?;
+                owned.extend_from_slice(bytes);
+                StoredRequest::Download(Cow::Owned(owned))
+            }
+        };
+        Self::from_storage(config, object, stored, authorization, now)
     }
 }

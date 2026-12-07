@@ -4,6 +4,7 @@
 //! initializers run before symbol negotiation; no process or OS sandbox is
 //! implied. There is deliberately no production application integration.
 
+pub mod capture;
 pub mod runtime;
 
 use canexus_core::{
@@ -25,7 +26,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub const ABI_VERSION: u32 = 1;
+/// Latest experimental ABI; revision 1 remains supported for command-only plugins.
+pub const ABI_VERSION: u32 = 2;
+pub const COMMAND_ABI_VERSION: u32 = 1;
 pub const MAX_INSTANCES: usize = 16;
 const MAX_STAGE_ATTEMPTS: usize = 128;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
@@ -36,12 +39,19 @@ type CreateFn = unsafe extern "C" fn(*mut u64) -> u32;
 type InvokeFn =
     unsafe extern "C" fn(u64, *const u8, u32, *const u8, u32, *mut u8, u32, *mut u32) -> u32;
 type DestroyFn = unsafe extern "C" fn(u64) -> u32;
+type CaptureFn = unsafe extern "C" fn(u64, *const u8, u32) -> u32;
+
+fn supported_capabilities(caps: Capabilities) -> bool {
+    !caps.discover_capture && !caps.read_capture_health
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Unapproved,
     WrongTarget,
     UnsupportedCapabilities,
+    CaptureUnavailable,
+    CaptureTooLarge,
     InvalidRoot,
     StageLimit,
     Io(io::ErrorKind),
@@ -67,7 +77,7 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Canonical metadata handshake for ABI 1, independent of Rust layout.
+/// Canonical metadata handshake for ABI 1 and 2, independent of Rust layout.
 /// All numbers are little endian; strings have a u16 byte length.
 /// Artifact hashes are excluded to avoid a self-referential binary hash.
 fn descriptor(manifest: &Manifest) -> Vec<u8> {
@@ -260,6 +270,7 @@ pub struct Module {
     create: CreateFn,
     invoke: InvokeFn,
     destroy: DestroyFn,
+    capture: Option<CaptureFn>,
     handles: RefCell<BTreeSet<u64>>,
     poisoned: Cell<bool>,
     _owner_thread: PhantomData<Rc<()>>,
@@ -285,7 +296,8 @@ impl Module {
         if Target::current() != Some(image.pin().target()) {
             return Err(Error::WrongTarget);
         }
-        if image.manifest().capabilities() != Capabilities::default() {
+        let caps = image.manifest().capabilities();
+        if !supported_capabilities(caps) {
             return Err(Error::UnsupportedCapabilities);
         }
         let stage = Stage::create(root, image)?;
@@ -295,13 +307,22 @@ impl Module {
         // SAFETY: ABI signatures are part of the caller's trust contract.
         let version: VersionFn = unsafe { symbol(&library, "cx_plugin_abi_version") }?;
         let actual = unsafe { version() };
-        if actual != ABI_VERSION {
+        if !matches!(actual, COMMAND_ABI_VERSION | ABI_VERSION) {
             return Err(Error::AbiMismatch { actual });
+        }
+        if caps.receive_capture && actual != ABI_VERSION {
+            return Err(Error::UnsupportedCapabilities);
         }
         let describe: DescribeFn = unsafe { symbol(&library, "cx_plugin_descriptor") }?;
         let create: CreateFn = unsafe { symbol(&library, "cx_plugin_create") }?;
         let invoke: InvokeFn = unsafe { symbol(&library, "cx_plugin_invoke") }?;
         let destroy: DestroyFn = unsafe { symbol(&library, "cx_plugin_destroy") }?;
+        let capture = if caps.receive_capture {
+            // SAFETY: ABI 2 declares this exact read-only callback signature.
+            Some(unsafe { symbol::<CaptureFn>(&library, "cx_plugin_capture") }?)
+        } else {
+            None
+        };
         let expected = descriptor(image.manifest());
         let mut reply = vec![0; expected.len()];
         let mut len = 0;
@@ -318,6 +339,7 @@ impl Module {
             create,
             invoke,
             destroy,
+            capture,
             handles: RefCell::new(BTreeSet::new()),
             poisoned: Cell::new(false),
             _owner_thread: PhantomData,
@@ -418,6 +440,20 @@ impl Instance<'_> {
             return Err(Error::InvalidReplyLength);
         }
         Ok(len as usize)
+    }
+
+    /// Internal worker-only path; the Core host authorizes the source before
+    /// building the chunk. The bytes are immutable and borrowed for the call.
+    fn receive_chunk(&mut self, store: &Store, bytes: &[u8]) -> Result<(), Error> {
+        self.module.authorized(store)?;
+        let capture = self.module.capture.ok_or(Error::CaptureUnavailable)?;
+        if bytes.len() > capture::MAX_CHUNK_BYTES {
+            return Err(Error::CaptureTooLarge);
+        }
+        let handle = self.handle.ok_or(Error::InvalidHandle)?;
+        // SAFETY: the trusted ABI receives only a valid read-only byte slice
+        // for the duration of this call. It may not retain the pointer.
+        status(unsafe { capture(handle, bytes.as_ptr(), bytes.len() as u32) })
     }
 
     fn destroy(&mut self) -> Result<(), Error> {

@@ -4,9 +4,11 @@
 //! makes synchronous, bounded requests from the Core worker; no capture
 //! producer, GUI callback, or independent background I/O is involved.
 
-use crate::{Error, Module};
+use crate::{capture, supported_capabilities, Error, Module};
 use canexus_core::{
-    plugin_host::{self, Action, Context, Fault, Host, Manifest, Runtime, MAX_PAYLOAD_BYTES},
+    plugin_host::{
+        self, capture::Delivery, Action, Context, Fault, Host, Manifest, Runtime, MAX_PAYLOAD_BYTES,
+    },
     plugin_package::trust::{ArtifactImage, Store},
 };
 use std::{
@@ -101,9 +103,9 @@ impl<'image> Definition<'image> {
         trust: SharedTrust,
         staging_root: PathBuf,
     ) -> Result<(), plugin_host::Error> {
-        // ABI 1 implements no host-service capabilities. Fail at registration,
-        // not only after starting a worker or loading a library.
-        if self.manifest().capabilities != plugin_host::Capabilities::default() {
+        // Only receive is implemented for ABI 2. Discovery and health
+        // callbacks remain unsupported; fail before loading a library.
+        if !supported_capabilities(self.manifest().capabilities) {
             return Err(plugin_host::Error::UndeclaredCapability);
         }
         let image = Arc::clone(self.image);
@@ -144,6 +146,7 @@ enum Request {
         bytes: Vec<u8>,
         capacity: usize,
     },
+    Capture(Vec<u8>),
     Close,
 }
 
@@ -257,6 +260,18 @@ impl Runtime for NativeRuntime {
         Ok(bytes.len())
     }
 
+    fn on_capture(&mut self, delivery: Delivery<'_>) -> Result<(), Fault> {
+        capture::deliver(delivery, |bytes| {
+            self.requests
+                .as_ref()
+                .ok_or(FAULT_WORKER)?
+                .send(Request::Capture(bytes))
+                .map_err(|_| FAULT_WORKER)?;
+            self.responses.recv().map_err(|_| FAULT_WORKER)??;
+            Ok(())
+        })
+    }
+
     fn shutdown(&mut self) -> Result<(), Fault> {
         self.stop()
     }
@@ -316,6 +331,17 @@ unsafe fn run_worker(
                         .map_err(native_fault)?;
                     reply.truncate(written);
                     Ok(reply)
+                });
+                if responses.send(result).is_err() {
+                    return;
+                }
+            }
+            Request::Capture(bytes) => {
+                let result = snapshot(&trust).and_then(|store| {
+                    instance
+                        .receive_chunk(&store, &bytes)
+                        .map(|()| Vec::new())
+                        .map_err(native_fault)
                 });
                 if responses.send(result).is_err() {
                     return;

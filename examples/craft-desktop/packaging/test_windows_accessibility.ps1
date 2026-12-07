@@ -1117,6 +1117,40 @@ function Wait-ForAcceptedEvents {
     throw "Capture did not reach $MinimumAccepted accepted events within $TimeoutSeconds seconds (last UIA value: $lastAccepted)."
 }
 
+function Wait-ForNameMatch {
+    # Waits until an element whose UIA name matches $Pattern appears (or, with
+    # -Absent, until none is left). Used for the dynamic unseen-count label.
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string] $Pattern,
+        [switch] $Absent,
+        [int] $TimeoutSeconds
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $window = Get-ApplicationWindow -Process $Process
+        if ($null -ne $window) {
+            $found = $null
+            foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+                try {
+                    if ($element.Current.Name -match $Pattern) {
+                        $found = $element.Current.Name
+                        break
+                    }
+                }
+                catch [System.Windows.Automation.ElementNotAvailableException] {
+                }
+            }
+            if ($Absent -and $null -eq $found) { return }
+            if (!$Absent -and $null -ne $found) { return $found }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    $expected = if ($Absent) { 'to disappear' } else { 'to appear' }
+    throw "Timed out after $TimeoutSeconds seconds waiting for a name matching '$Pattern' $expected in CANexus Studio."
+}
+
 function Wait-ForInspectorSelection {
     param(
         [System.Diagnostics.Process] $Process,
@@ -1298,6 +1332,11 @@ function Invoke-KeyboardOnlyAcceptance {
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'View frozen' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    # A frozen view is paused: capture keeps accepting events and the view
+    # shows an unseen count (REQ-TRACE-023/054).
+    $unseen = Wait-ForNameMatch -Process $Process -Pattern '^\d+ new since pause' -TimeoutSeconds $TimeoutSeconds
+    [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted ($accepted + 4) -TimeoutSeconds $TimeoutSeconds)
+    Write-Host ("Keyboard acceptance: frozen view shows unseen count '{0}' while capture continues." -f $unseen)
 
     # Reset focus to egui's first interested widget before moving into Trace.
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
@@ -1310,6 +1349,20 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Focus-TargetByTab -Process $Process -Name $sequenceHeaderName `
         -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -TimeoutSeconds $canIdNavigationTimeout)
+    # Sort through the keyboard: Space on the focused header toggles the
+    # direction, a second Space restores it (same widget, renamed on change).
+    $descendingHeaderName = 'Sequence ' + [char] 0x2193
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Wait-ForApplicationElement -Process $Process -Name $descendingHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys ' '
+    # The Comparison panel (when shown) also has an ascending Sequence header,
+    # so require the descending name to be gone before trusting the ascending one.
+    Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) -Name $descendingHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds
+    [void] (Wait-ForApplicationElement -Process $Process -Name $sequenceHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Keyboard acceptance: Space on the Sequence header sorted descending and back.'
     Send-TargetKey -Process $Process -Keys '+{F10}'
     [void] (Wait-ForFocusedNamedElement -Process $Process `
         -ExpectedValue 'Column filter expression' `
@@ -1350,6 +1403,8 @@ function Invoke-KeyboardOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted ($beforeJump + 2) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForMatchingRows -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    # Jump to Live resumes following, so the unseen count must be gone.
+    Wait-ForNameMatch -Process $Process -Pattern '^(Up to )?\d+ new since pause' -Absent -TimeoutSeconds $TimeoutSeconds
     Write-Host 'Keyboard acceptance: Jump to Live resumed the view without stopping capture.'
 
     # In pinned egui, Escape clears widget focus and the following Tab with no
