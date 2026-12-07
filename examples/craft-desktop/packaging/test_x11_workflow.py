@@ -930,6 +930,128 @@ def verify_trace_preferences_restart():
     print("Passed independent Trace filter and sort preferences for both modes across restart")
 
 
+def visible_x11_windows(process_id):
+    result = subprocess.run(
+        ["xdotool", "search", "--onlyvisible", "--pid", str(process_id)],
+        check=False, capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode not in (0, 1):
+        raise AssertionError(f"xdotool could not list app windows: {result.stderr}")
+    return {window for window in result.stdout.splitlines() if window}
+
+
+def verify_floating_panels(app):
+    find("Trace", "page tab")
+    find("Comparison Trace", "page tab")
+    find("Inspector", "page tab")
+    main_windows = poll(
+        lambda _nodes: visible_x11_windows(app.pid) or None,
+        "no visible CANexus X11 window",
+        process=app,
+    )
+    if len(main_windows) != 1:
+        raise AssertionError(f"expected one root window before floating, found {main_windows}")
+
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
+         "fewer than eight captured frames")
+    click("Stop")
+    find("Stopped", "label")
+
+    sequence_x, comparison_header_y = trace_header_position("comparison", "Sequence")
+
+    def comparison_row_position(nodes):
+        for role, name, node in nodes:
+            if role != "toggle button" or not name.isdigit():
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            row_y = rect.y + rect.height // 2
+            if (
+                rect.width > 0
+                and rect.height > 0
+                and trace_panel_contains_y("comparison", row_y)
+                and row_y >= comparison_header_y + 25
+            ):
+                return sequence_x, row_y
+
+    row_x, row_y = poll(comparison_row_position, "no visible Comparison Trace row to select")
+    subprocess.run(
+        ["xdotool", "mousemove", str(row_x), str(row_y), "click", "1"],
+        check=True, timeout=5,
+    )
+
+    def selected_sequence(nodes):
+        return next(
+            (name for role, name, _ in nodes
+             if role == "label" and re.fullmatch(r"Sequence \d+ · \d+ ms", name)),
+            None,
+        )
+
+    selection = poll(selected_sequence, "Inspector did not show a selected Trace row")
+
+    click_at_screen_position("Comparison Trace", "page tab", 3)
+    click_at_screen_position("Float Panel", "button")
+    def one_floating_window(_nodes):
+        windows = visible_x11_windows(app.pid)
+        if len(windows) == len(main_windows) + 1 and main_windows <= windows:
+            return windows
+
+    floating_windows = poll(
+        one_floating_window,
+        "Floating Comparison Trace did not create its own visible X11 window",
+        process=app,
+    )
+    if len(floating_windows - main_windows) != 1:
+        raise AssertionError(f"expected one native floating window, found {floating_windows}")
+    poll(
+        lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
+        "Inspector selection changed while Comparison Trace floated",
+    )
+
+    click("Save layout")
+    find("Layout saved", "label")
+    saved_layout = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
+    assert saved_layout.is_file(), f"saved layout was not created at {saved_layout}"
+
+    click("Dock floating panels", "button")
+    poll(
+        lambda _nodes: True if visible_x11_windows(app.pid) == main_windows else None,
+        "floating X11 window did not disappear after redocking into Trace",
+        process=app,
+    )
+    find("Comparison Trace", "page tab")
+    find("Inspector", "page tab")
+    click("Restore layout")
+    find("Layout restored", "label")
+    restored_windows = poll(
+        one_floating_window,
+        "restoring the saved floating layout did not recreate its X11 window",
+        process=app,
+    )
+    if len(restored_windows - main_windows) != 1:
+        raise AssertionError(f"expected one restored native floating window, found {restored_windows}")
+    poll(
+        lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
+        "Inspector selection changed after restoring the floating layout",
+    )
+    click("Dock floating panels", "button")
+    poll(
+        lambda _nodes: True if visible_x11_windows(app.pid) == main_windows else None,
+        "restored floating X11 window did not redock",
+        process=app,
+    )
+    click("Trace", "page tab")
+    poll(
+        lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
+        "root Trace/Inspector state did not survive redocking",
+    )
+    print("Passed Craft panel float/redock, layout save/restore, and Inspector selection")
+
+
 def trace_drag(source, target):
     sx, sy, sw, sh = source[:4]
     tx, ty, tw, th = target[:4]
@@ -1062,6 +1184,8 @@ def run_on_display(binary, phase):
                 verify_trace_columns(app)
             elif phase == "trace-preferences":
                 verify_trace_preferences(app)
+            elif phase == "floating-panels":
+                verify_floating_panels(app)
             else:
                 {"workflow": verify_workflow, "restart": verify_restart,
                  "trace-filters": verify_trace_filters, "corruption": verify_corruption,
@@ -1171,7 +1295,8 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
-                                             "trace-preferences", "trace-preferences-restart"),
+                                             "trace-preferences", "trace-preferences-restart",
+                                             "floating-panels"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1179,6 +1304,8 @@ def main():
                         help="run native Trace filter expressions and cell actions")
     parser.add_argument("--trace-preferences", action="store_true",
                         help="run Trace filter, sort, and mode preference save/restore UI E2E")
+    parser.add_argument("--floating-panels", action="store_true",
+                        help="run Craft native X11 panel float/redock acceptance")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
@@ -1195,6 +1322,11 @@ def main():
             state_path = Path(directory)
             run_isolated(binary, "trace-preferences", state_path)
             run_isolated(binary, "trace-preferences-restart", state_path)
+        return
+
+    if args.floating_panels:
+        with TemporaryDirectory(prefix="canexus-x11-floating-panels-") as directory:
+            run_isolated(binary, "floating-panels", Path(directory))
         return
 
     if args.trace_columns:
