@@ -11,8 +11,7 @@ use canexus_core::{
 use canexus_plugin_native::{Error, Module, MAX_INSTANCES};
 use serde_json::json;
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -38,10 +37,8 @@ impl Fixture {
     fn new() -> Self {
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "canexus-native-test-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("canexus-native-test-{}-{id}", std::process::id()));
             match private_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -207,7 +204,10 @@ fn rejects_bad_abi_missing_symbol_and_mismatched_metadata() {
         // SAFETY: all variants use the documented function signatures and
         // trusted test code; they intentionally return incompatible metadata.
         let result = unsafe { Module::load(&store, &image, &root) };
-        assert!(matches!(result, Err(error) if error == expected), "{variant}");
+        assert!(
+            matches!(result, Err(error) if error == expected),
+            "{variant}"
+        );
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 }

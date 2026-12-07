@@ -536,7 +536,9 @@ impl<'project> Host<'project> {
         let instance = self.instances.get_mut(&handle).ok_or(Error::StaleHandle)?;
         service.revoke(instance.client, scope, permission);
         if let (Scope::Session(session), Permission::ReceiveCapture(source)) = (scope, permission) {
-            instance.feeds.retain(|_, feed| feed.session != session || feed.source != source);
+            instance
+                .feeds
+                .retain(|_, feed| feed.session != session || feed.source != source);
         }
         Ok(())
     }
@@ -547,7 +549,10 @@ impl<'project> Host<'project> {
     pub fn commands(&self, service: &AppService) -> Vec<CommandBinding> {
         let mut commands = Vec::new();
         for (&handle, instance) in &self.instances {
-            if service.validate_plugin_client(self.project, instance.client).is_err() {
+            if service
+                .validate_plugin_client(self.project, instance.client)
+                .is_err()
+            {
                 continue;
             }
             if let Some(entry) = self.plugins.get(instance.plugin_id) {
@@ -570,7 +575,10 @@ impl<'project> Host<'project> {
         request: &[u8],
         reply: &mut [u8],
     ) -> Result<usize, Error> {
-        let instance = self.instances.get(&binding.instance).ok_or(Error::StaleHandle)?;
+        let instance = self
+            .instances
+            .get(&binding.instance)
+            .ok_or(Error::StaleHandle)?;
         if instance.plugin_id != binding.plugin_id {
             return Err(Error::UnknownAction);
         }

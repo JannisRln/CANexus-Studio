@@ -556,7 +556,10 @@ impl AppService {
         self.validate_scope(Scope::Session(session))
             .map_err(|error| error.kind())?;
         let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
-        if !client.grants.contains(&(Scope::Session(session), Permission::ReceiveCapture(source))) {
+        if !client
+            .grants
+            .contains(&(Scope::Session(session), Permission::ReceiveCapture(source)))
+        {
             return Err(ErrorKind::PermissionDenied);
         }
         Ok(())
@@ -629,7 +632,11 @@ impl AppService {
             return Err(ErrorKind::Unavailable.into());
         }
         if let Permission::ReceiveCapture(source) = permission {
-            if !self.projects.get(&scope.project()).is_some_and(|sources| sources.contains(&source)) {
+            if !self
+                .projects
+                .get(&scope.project())
+                .is_some_and(|sources| sources.contains(&source))
+            {
                 return Err(ErrorKind::InvalidSources.into());
             }
         }

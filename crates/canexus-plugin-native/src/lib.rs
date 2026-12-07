@@ -31,7 +31,8 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 type VersionFn = unsafe extern "C" fn() -> u32;
 type DescribeFn = unsafe extern "C" fn(*mut u8, u32, *mut u32) -> u32;
 type CreateFn = unsafe extern "C" fn(*mut u64) -> u32;
-type InvokeFn = unsafe extern "C" fn(u64, *const u8, u32, *const u8, u32, *mut u8, u32, *mut u32) -> u32;
+type InvokeFn =
+    unsafe extern "C" fn(u64, *const u8, u32, *const u8, u32, *mut u8, u32, *mut u32) -> u32;
 type DestroyFn = unsafe extern "C" fn(u64) -> u32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
