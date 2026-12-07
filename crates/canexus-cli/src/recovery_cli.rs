@@ -107,3 +107,29 @@ fn print_mdf4(label: &str, report: mdf4::RecoveryReport) {
         report.remote_frames
     );
 }
+
+pub(crate) fn inspect_mdf4_run(directory: &str) -> Result<(), String> {
+    use canexus_core::recording::mdf4::inventory;
+
+    let report = inventory::inspect_run(Path::new(directory), &AtomicBool::new(false))
+        .map_err(|error| format!("cannot inspect MDF4 run `{directory}`: {error}"))?;
+    println!(
+        "run\tformat=MDF4\tstate={:?}\tsealed_segments={}\tsealed_frames={}\tsealed_bytes={}\thighest_sealed_index={}\tmissing_segments={}\treadable_prefix_segments={}\tdamaged_segments={}\tpending_segments={}\tfinalized_pending_segments={}\tunfinalized_pending_segments={}\tdamaged_pending_segments={}\tunexpected_entries={}\tpending_marker={}",
+        report.state, report.sealed_segments, report.sealed_frames, report.sealed_bytes,
+        report.highest_sealed_index, report.missing_segments, report.readable_prefix_segments,
+        report.damaged_segments, report.pending_segments, report.finalized_pending_segments,
+        report.unfinalized_pending_segments, report.damaged_pending_segments,
+        report.unexpected_entries, report.pending_marker
+    );
+    if let Some(marker) = report.marker {
+        println!(
+            "marker\tsegments={}\trecorded={}\tfiltered={}\tbytes={}",
+            marker.segments, marker.recorded, marker.filtered, marker.bytes
+        );
+    }
+    if report.state == inventory::RunState::Committed {
+        Ok(())
+    } else {
+        Err(format!("MDF4 run `{directory}` is {:?}", report.state))
+    }
+}

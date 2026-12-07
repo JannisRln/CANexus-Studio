@@ -14,10 +14,11 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    fs::File,
+    fs::{self, File},
     io::{BufReader, Write},
     path::Path,
     process::ExitCode,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,7 @@ use canexus_core::{
     event::{ChannelId, Observed},
     interchange::TimeOrigin,
     recording::{
+        mdf4::index::{load_or_build, IndexConfig as Mdf4IndexConfig, IndexOrigin, IndexedReader, RunIndex},
         reader::{
             build_index, CancelToken, FileSource, IndexConfig, PcapNgReader, ReadError,
             ReadErrorKind, ReaderLimits, RecordedFrame,
@@ -61,6 +63,7 @@ struct Options {
     map: BTreeMap<u32, u32>,
     json: bool,
     output: Option<(String, LogFormat)>,
+    index_cache: Option<String>,
 }
 
 pub(crate) fn run(arguments: &[std::ffi::OsString]) -> ExitCode {
@@ -77,7 +80,7 @@ pub(crate) fn run(arguments: &[std::ffi::OsString]) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Usage(message)) => {
-            eprintln!("canexus-cli: {message}\n\nusage: canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N] [--channel-map FILE_CH=VIRT_CH ...] [--output FILE] [--json]");
+            eprintln!("canexus-cli: {message}\n\nusage: canexus-cli replay <INPUT> [--speed X | --max] [--range START_S END_S] [--loop N] [--channel-map FILE_CH=VIRT_CH ...] [--output FILE] [--mdf4-index-cache FILE.cnxmfi] [--json]");
             ExitCode::from(2)
         }
         Err(Runtime(message)) => {
@@ -95,6 +98,7 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
     let mut map = BTreeMap::new();
     let mut json = false;
     let mut output = None;
+    let mut index_cache = None;
     let mut iter = args.iter().peekable();
     let number = |value: Option<&String>, what: &str| -> Result<f64, Failure> {
         let value = value.ok_or_else(|| Usage(format!("{what} needs a value")))?;
@@ -107,6 +111,15 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--mdf4-index-cache" => {
+                let path = iter.next().ok_or_else(|| Usage("--mdf4-index-cache needs a file".into()))?;
+                if Path::new(path).extension().and_then(|ext| ext.to_str()) != Some("cnxmfi") {
+                    return Err(Usage("--mdf4-index-cache requires .cnxmfi".into()));
+                }
+                if index_cache.replace(path.clone()).is_some() {
+                    return Err(Usage("--mdf4-index-cache given twice".into()));
+                }
+            }
             "--output" => {
                 let path = iter
                     .next()
@@ -204,6 +217,7 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
         map,
         json,
         output,
+        index_cache,
     })
 }
 
@@ -213,6 +227,7 @@ struct Diagnostics {
     skipped: u64,
     unsupported: u64,
     issues: Vec<String>,
+    index_origin: Option<&'static str>,
 }
 
 /// Forward-only interchange source: rewinds by reopening the file.
@@ -326,6 +341,7 @@ impl CoreFrameSource for Interchange {
 enum Source {
     File(Box<FileSource<BufReader<File>>>),
     Set(Box<SegmentReader>),
+    Mdf4(Box<IndexedReader>),
     Interchange(Box<Interchange>),
 }
 
@@ -334,6 +350,7 @@ impl CoreFrameSource for Source {
         match self {
             Self::File(s) => s.next_frame(),
             Self::Set(s) => s.next_frame(),
+            Self::Mdf4(s) => s.next_frame(),
             Self::Interchange(s) => s.next_frame(),
         }
     }
@@ -342,6 +359,7 @@ impl CoreFrameSource for Source {
         match self {
             Self::File(s) => s.seek_to_time(timeline_ns),
             Self::Set(s) => s.seek_to_time(timeline_ns),
+            Self::Mdf4(s) => s.seek_to_time(timeline_ns),
             Self::Interchange(s) => s.seek_to_time(timeline_ns),
         }
     }
@@ -350,15 +368,89 @@ impl CoreFrameSource for Source {
         match self {
             Self::File(s) => s.bounds(),
             Self::Set(s) => s.bounds(),
+            Self::Mdf4(s) => s.bounds(),
             Self::Interchange(s) => s.bounds(),
         }
     }
 }
 
-fn open_source(input: &str) -> Result<(Source, Diagnostics), String> {
+/// Identifies native MDF4 directory artifacts even if the final marker is
+/// missing. Never fall back to PCAPNG for an interrupted MDF4 run.
+fn is_mdf4_run(path: &Path) -> Result<bool, String> {
+    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| {
+            name == "mdf4-recording.complete"
+                || name == "mdf4-recording.complete.partial"
+                || (name.starts_with("segment-")
+                    && (name.ends_with(".mf4") || name.ends_with(".mf4.partial")))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_external_output(directory: &Path, output: &str) -> Result<(), String> {
+    let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
+    let parent = Path::new(output).parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent).map_err(|error| error.to_string())?;
+    if parent.starts_with(directory) {
+        return Err("MDF4 replay output must be outside the recording directory".into());
+    }
+    Ok(())
+}
+
+fn open_mdf4_run(options: &Options, path: &Path, cancel: CancelToken) -> Result<(Source, Diagnostics), String> {
+    if let Some((output, _)) = &options.output {
+        check_external_output(path, output)?;
+    }
+    let config = Mdf4IndexConfig::default();
+    let (index, origin) = if let Some(cache) = &options.index_cache {
+        let loaded = load_or_build(path, Path::new(cache), config, &cancel)
+            .map_err(|error| format!("cannot index MDF4 run: {error}"))?;
+        if let Some(error) = loaded.save_error {
+            return Err(format!("cannot save requested MDF4 index cache: {error}"));
+        }
+        let origin = match loaded.origin {
+            IndexOrigin::Cache => "cache",
+            IndexOrigin::Rebuilt(_) => "rebuilt",
+        };
+        (loaded.index, origin)
+    } else {
+        let index = RunIndex::build(path, config, &cancel)
+            .map_err(|error| format!("cannot index MDF4 run: {error}"))?;
+        (Arc::new(index), "built")
+    };
+    if index.frames() == 0 {
+        return Err("MDF4 run contains no CAN frames".into());
+    }
+    // Time ranges and loops require a nondecreasing replay timeline. Do
+    // not silently reorder discontinuous native observations.
+    if !index.ordered() {
+        return Err("MDF4 run has unordered timestamps; timed replay is unavailable".into());
+    }
+    let diagnostics = Diagnostics {
+        index_origin: Some(origin),
+        ..Diagnostics::default()
+    };
+    Ok((Source::Mdf4(Box::new(index.cursor(cancel))), diagnostics))
+}
+
+fn open_source(options: &Options) -> Result<(Source, Diagnostics), String> {
+    let input = &options.input;
     let path = Path::new(input);
     let cancel = CancelToken::new();
     if path.is_dir() {
+        if is_mdf4_run(path)? {
+            return open_mdf4_run(options, path, cancel);
+        }
+        if options.index_cache.is_some() {
+            return Err("--mdf4-index-cache is only for native MDF4 recording directories".into());
+        }
         let set = SegmentSet::open(path)
             .map_err(|error| format!("cannot open recording `{input}`: {error:?}"))?;
         let index = set
@@ -380,6 +472,9 @@ fn open_source(input: &str) -> Result<(Source, Diagnostics), String> {
         let reader = SegmentReader::new(&set, index, ReaderLimits::default())
             .map_err(|error| format!("cannot read recording `{input}`: {error:?}"))?;
         return Ok((Source::Set(Box::new(reader)), diagnostics));
+    }
+    if options.index_cache.is_some() {
+        return Err("--mdf4-index-cache is only for native MDF4 recording directories".into());
     }
     let format = log_format(input).ok_or_else(|| {
         format!("unsupported input `{input}`: expected .pcapng, .asc, .blf, .mf4 or a directory")
@@ -446,7 +541,7 @@ fn replay(options: &Options) -> Result<(), Failure> {
 }
 
 fn replay_inner(options: &Options, created: &mut bool) -> Result<(), Failure> {
-    let (source, diagnostics) = open_source(&options.input).map_err(Runtime)?;
+    let (source, diagnostics) = open_source(options).map_err(Runtime)?;
     let mut engine = ReplayEngine::new(source, BATCH).map_err(|e| Runtime(format!("{e:?}")))?;
     let (first, last) = engine
         .source()
@@ -629,6 +724,9 @@ fn finish(
         diagnostics.skipped,
         diagnostics.unsupported
     );
+    if let Some(origin) = diagnostics.index_origin {
+        eprintln!("replay: MDF4 index={origin}");
+    }
     for (channel, count) in &totals.per_channel {
         eprintln!("replay: channel {channel} frames={count}");
     }
@@ -676,7 +774,7 @@ fn finish(
             json_string(issue)
         );
     }
-    json.push_str("]}\n");
+    let _ = write!(json, "],\"index_origin\":{} }}\n", diagnostics.index_origin.map_or_else(|| "null".to_owned(), json_string));
     std::io::stdout()
         .lock()
         .write_all(json.as_bytes())
