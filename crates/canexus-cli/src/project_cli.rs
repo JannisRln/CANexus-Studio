@@ -3,6 +3,8 @@
 //! Stdout carries the report; stderr carries usage and load errors.
 //! Exit codes: 0 no error diagnostics, 1 error diagnostics, 2 load or usage failure.
 
+mod elf;
+
 use std::{
     ffi::OsString,
     fmt::Write as _,
@@ -19,11 +21,17 @@ use canexus_project::{
 pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
     match arguments {
         [sub, path] if sub == "check" => check(Path::new(path)),
+        [sub, rest @ ..] if sub == "elf-list" => elf::list(rest),
+        [sub, rest @ ..] if sub == "elf-resolve" => elf::resolve(rest),
+        [sub] if sub == "--help" || sub == "help" => {
+            println!("{help}\n{}", elf::HELP);
+            ExitCode::SUCCESS
+        }
         [sub, path, flag, store] if sub == "channels" && flag == "--map-store" => {
             channels(Path::new(path), Path::new(store))
         }
         _ => {
-            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}");
+            eprintln!("canexus-cli: usage: project check <PATH_TO_CANEXUS_TOML> | project channels <PATH_TO_CANEXUS_TOML> --map-store <FILE>\n\n{help}\n{}", elf::HELP);
             ExitCode::from(2)
         }
     }
