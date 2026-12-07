@@ -72,6 +72,30 @@ reported `Disarmed` without being sent. A worker opened with
 - Errors: bus-off is a health report (not a fatal capture fault) and makes
   further transmissions fail with `TxFault::BusOff`; unplugged hardware maps
   to `Disconnected`; other statuses are `Driver(code)`.
+- Opening in transmit mode sets NORMAL output at open: from then on the
+  controller ACKs other nodes' frames even while the host is disarmed. No
+  frame of ours is sent before an explicit arm (DEV-DEC-016); this is a bus
+  side effect to know about on a live bus.
+- Disarm/re-arm: every arm and disarm bumps a generation counter stored in
+  each queued job; the worker re-checks it immediately before the driver call,
+  so frames queued before a disarm are reported `Disarmed` and never sent
+  after a re-arm. `closed` is checked and set under the queue lock, so every
+  submitted job is either refused or reported (also if the worker panics: an
+  end guard flushes the queue and marks the worker faulted).
+  `CaptureWorker::drop` only requests stop (no join, a hung driver must not
+  block the caller); use `stop()` for a joined shutdown.
+- Overflow: an overflow indication arrives on a valid event; the shim returns
+  that event and reports the overflow on the next read. `XL_CAN_QUEUE_OVERFLOW`
+  is UNVERIFIED (python-can does not use it); check against the real header.
+  A V4 `TX_OK` with the TE flag is reported as bus health, not as a Tx echo.
+  Transmit mode also calls `xlCanSetChannelMode(tx=1)` (TX receipts, V3 and
+  V4) and fails the open if it is refused; `xlCanRequestChipState` is sent
+  after activation so an already bus-off channel is noticed.
+- Timestamps: one clock domain per capture: Classic ports deliver the raw
+  event `timeStamp`, FD ports `timeStampSync`; do not compare them across
+  Classic and FD captures.
+- Listen-only is silent only when init access is granted; in shared mode the
+  owner's output mode applies and the shim changes nothing.
 - Transmit mode sets normal output mode explicitly (the driver may keep a
   previous silent mode); listen mode sets silent mode explicitly when init
   access is granted.
@@ -118,8 +142,13 @@ cmake --build build/native --config Release
 # -> build\native\Release\canexus_vector.dll
 ```
 
-The shim imports `vxlapi64.dll` at load time; if it is missing,
-`Adapter::load` fails with a load error instead of crashing.
+The shim imports `vxlapi64.dll` at load time. Because the shim is loaded by
+absolute path, `vxlapi64.dll` must be resolvable by the Windows loader: it is
+installed by the Vector driver setup (System32), or copy it next to the shim.
+If it is missing, `Adapter::load` fails with a load error instead of crashing.
+CI only compiles `vector.cpp` against a clearly marked test stub
+(`native/test-stub/`, not vendor content); the build against the real header
+is the owner's first check.
 
 How Rust finds the shim: `locate_shim(Vendor::Vector)` uses, in order, the
 absolute path in `CANEXUS_VECTOR_SHIM`, otherwise `canexus_vector.dll` next to

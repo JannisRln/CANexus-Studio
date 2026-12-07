@@ -26,6 +26,10 @@ struct Context {
     bool v4;
     uint32_t caps;
     bool bus_off;
+    // An overflow indication arrives on a valid event. The event is returned
+    // first; the overflow is reported by the next cx_read call.
+    bool overflow_pending;
+    uint32_t overflow_status;
 };
 std::mutex gate;
 unsigned users = 0;
@@ -159,9 +163,12 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t m
         *status = xlCanSetChannelOutput(port, mask,
                                         tx ? XL_OUTPUT_MODE_NORMAL : XL_OUTPUT_MODE_SILENT);
         if (*status != XL_SUCCESS) return fail();
-        // Best effort: ask for TX completion events on Classic ports. Their
-        // absence only removes the echo from the trace; it is not an error.
-        if (tx && !fd) xlCanSetChannelMode(port, mask, 1, 0);
+        // Transmit receipts (TX echo events) for V3 and V4 ports alike
+        // (tx = 1, txrq = 0), as the vendor examples and python-can do.
+        if (tx) {
+            *status = xlCanSetChannelMode(port, mask, 1, 0);
+            if (*status != XL_SUCCESS) return fail();
+        }
     } else if (tx) {
         // Transmission without init access would depend on another
         // application's bus configuration and ACK behaviour: refuse clearly.
@@ -174,7 +181,11 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t m
     }
     *status = xlActivateChannel(port, mask, XL_BUS_TYPE_CAN, XL_ACTIVATE_NONE);
     if (*status != XL_SUCCESS) return fail();
-    auto* context = new (std::nothrow) Context{port, mask, fd, caps, false};
+    // Best effort: request the chip state so a channel that is already
+    // bus-off at open is reported by the first CHIP_STATE event. A failure
+    // here only delays that detection, so it is not fatal.
+    xlCanRequestChipState(port, mask);
+    auto* context = new (std::nothrow) Context{port, mask, fd, caps, false, false, 0};
     if (!context) { xlDeactivateChannel(port, mask); return fail(); }
     *handle = context;
     return 0;
@@ -184,14 +195,22 @@ CX_EXPORT uint32_t cx_caps(void* handle) { return static_cast<Context*>(handle)-
 
 CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
     auto* context = static_cast<Context*>(handle);
+    if (context->overflow_pending) {
+        context->overflow_pending = false;
+        *status = context->overflow_status;
+        return 2;
+    }
     if (context->v4) {
         XLcanRxEvent event{};
         *status = xlCanReceive(context->port, &event);
         if (*status == XL_ERR_QUEUE_IS_EMPTY) return 0;
         if (*status != XL_SUCCESS) return -1;
+        // XL_CAN_QUEUE_OVERFLOW is UNVERIFIED (not used by python-can): check
+        // against the real header. The event itself is still valid and is
+        // returned; the overflow follows on the next call.
         if (event.flagsChip & XL_CAN_QUEUE_OVERFLOW) {
-            *status = event.flagsChip;
-            return 2;
+            context->overflow_pending = true;
+            context->overflow_status = event.flagsChip;
         }
         if (event.tag == XL_CAN_EV_TAG_CHIP_STATE) {
             *status = event.tagData.canChipState.busStatus;
@@ -209,6 +228,12 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         const auto& msg = event.tag == XL_CAN_EV_TAG_RX_OK
                         ? event.tagData.canRxOkMsg : event.tagData.canTxOkMsg;
         if (msg.msgFlags & XL_CAN_RXMSG_FLAG_EF) {
+            *status = msg.msgFlags;
+            return 3;
+        }
+        // A TX_OK carrying the TE flag is a failed transmission, not a frame
+        // that reached the bus: report health instead of a Tx echo.
+        if (event.tag == XL_CAN_EV_TAG_TX_OK && (msg.msgFlags & XL_CAN_RXMSG_FLAG_TE)) {
             *status = msg.msgFlags;
             return 3;
         }
@@ -230,8 +255,8 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
         if (*status != XL_SUCCESS) return -1;
         if (!count) return 0;
         if (event.flags & XL_EVENT_FLAG_OVERRUN) {
-            *status = event.flags;
-            return 2;
+            context->overflow_pending = true;
+            context->overflow_status = event.flags;
         }
         if (event.tag == XL_CHIP_STATE) {
             *status = event.tagData.chipState.busStatus;

@@ -31,6 +31,13 @@ jobs:
         run: |
           cmake -S crates/canexus-hardware/native -B build/native-contract -DCX_MOCK=ON
           cmake --build build/native-contract --config Release
+      - name: Compile-only check of the Vector shim against a test stub
+        # The stub header is NOT the vendor header; this only checks syntax
+        # and internal signature consistency. Building against the real
+        # vxlapi.h on a machine with the XL SDK remains the first hardware check.
+        run: |
+          cmake -S crates/canexus-hardware/native -B build/vector-stub -DCX_VECTOR_STUB_CHECK=ON
+          cmake --build build/vector-stub --config Release
       - name: Exercise actual dynamic ABI
         shell: bash
         run: |
