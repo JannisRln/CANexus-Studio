@@ -409,11 +409,22 @@ impl Object {
         use std::cmp::Ordering::{Greater, Less};
 
         let value = self.evaluate(property, node)?;
-        let low = self.low_limit.as_ref().map(|p| self.evaluate(p, node)).transpose()?;
-        let high = self.high_limit.as_ref().map(|p| self.evaluate(p, node)).transpose()?;
+        let low = self
+            .low_limit
+            .as_ref()
+            .map(|p| self.evaluate(p, node))
+            .transpose()?;
+        let high = self
+            .high_limit
+            .as_ref()
+            .map(|p| self.evaluate(p, node))
+            .transpose()?;
         if let (Some(low), Some(high)) = (low, high) {
             if compare_values(low, high) == Some(Greater) {
-                return Err(error(self.high_limit.as_ref().map_or(self.line, |p| p.line), Problem::InvertedLimits));
+                return Err(error(
+                    self.high_limit.as_ref().map_or(self.line, |p| p.line),
+                    Problem::InvertedLimits,
+                ));
             }
         }
         if low.is_some_and(|low| compare_values(value, low) == Some(Less))

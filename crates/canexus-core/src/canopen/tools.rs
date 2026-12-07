@@ -4,7 +4,9 @@ use super::{
     dictionary::{Access, Address, Value, ValueError},
     eds::{Description, Error as EdsError, Property},
     sdo::{
-        client::{self, Authorization, Config, Endpoint, Permission, Poll, Request, Transfer, Update},
+        client::{
+            self, Authorization, Config, Endpoint, Permission, Poll, Request, Transfer, Update,
+        },
         virtual_node::{self, Fixture, Length, Node},
         Object,
     },
@@ -163,19 +165,15 @@ fn exchange(
                     // segmented writes only the final segment's ACK is final.
                     let data = proposal.frame.data();
                     let last_write = matches!(request, Request::Download(_))
-                        && ((data[0] & 0xe2 == 0x22)
-                            || (data[0] & 0xe1 == 1));
+                        && ((data[0] & 0xe2 == 0x22) || (data[0] & 0xe1 == 1));
                     if fault == Fault::LostAck && last_write {
                         continue;
                     }
                     *tick += 1;
                     let reply = observation(reply, *tick);
-                    if let Update::Complete(_) = transfer.on_rx(
-                        generation,
-                        &reply,
-                        Duration::from_millis(*tick),
-                        auth,
-                    )? {
+                    if let Update::Complete(_) =
+                        transfer.on_rx(generation, &reply, Duration::from_millis(*tick), auth)?
+                    {
                         return Ok(transfer.uploaded().map(|(_, data)| data.to_vec()));
                     }
                 }
@@ -198,23 +196,36 @@ pub fn simulate_scalar(
     fault: Fault,
 ) -> Result<Report, Error> {
     let node = description.node().ok_or(Error::MissingNode)?;
-    let object = description.object(address).ok_or(Error::MissingObject(address))?;
+    let object = description
+        .object(address)
+        .ok_or(Error::MissingObject(address))?;
     let entry = object.entry().ok_or(Error::UnsupportedType(address))?;
-    if entry.access == Access::WriteOnly
-        || (write.is_some() && entry.access != Access::ReadWrite)
-    {
+    if entry.access == Access::WriteOnly || (write.is_some() && entry.access != Access::ReadWrite) {
         return Err(Error::AccessDenied(address));
     }
     if write.is_none() && fault != Fault::None {
         return Err(Error::FaultWithoutWrite);
     }
-    let initial = object.effective(description.format()).ok_or(Error::MissingValue(address))?;
+    let initial = object
+        .effective(description.format())
+        .ok_or(Error::MissingValue(address))?;
     let expected = object.checked_value(initial, Some(node))?;
-    let requested = write.map(|value| {
-        object.checked_value(&Property { value: value.to_owned(), line: 0 }, Some(node))
-    }).transpose()?;
+    let requested = write
+        .map(|value| {
+            object.checked_value(
+                &Property {
+                    value: value.to_owned(),
+                    line: 0,
+                },
+                Some(node),
+            )
+        })
+        .transpose()?;
     let initial = entry.data_type.encode(expected)?;
-    let wire_address = Object { index: address.index, subindex: address.subindex };
+    let wire_address = Object {
+        index: address.index,
+        subindex: address.subindex,
+    };
     let mut device = Node::new(
         virtual_node::Config {
             node,
@@ -238,17 +249,38 @@ pub fn simulate_scalar(
     )?;
     let _ = device.poll_heartbeat(Duration::ZERO)?;
     let mut tick = 0;
-    let before = exchange(&mut device, wire_address, Request::Upload, Fault::None, 1, &mut tick)?
-        .ok_or(Error::VerificationMismatch)?;
+    let before = exchange(
+        &mut device,
+        wire_address,
+        Request::Upload,
+        Fault::None,
+        1,
+        &mut tick,
+    )?
+    .ok_or(Error::VerificationMismatch)?;
     let before = entry.data_type.decode(&before)?;
     if before != expected {
         return Err(Error::VerificationMismatch);
     }
     let verified = if let Some(value) = requested {
         let bytes = entry.data_type.encode(value)?;
-        exchange(&mut device, wire_address, Request::Download(bytes.bytes()), fault, 2, &mut tick)?;
-        let read = exchange(&mut device, wire_address, Request::Upload, Fault::None, 3, &mut tick)?
-            .ok_or(Error::VerificationMismatch)?;
+        exchange(
+            &mut device,
+            wire_address,
+            Request::Download(bytes.bytes()),
+            fault,
+            2,
+            &mut tick,
+        )?;
+        let read = exchange(
+            &mut device,
+            wire_address,
+            Request::Upload,
+            Fault::None,
+            3,
+            &mut tick,
+        )?
+        .ok_or(Error::VerificationMismatch)?;
         let read = entry.data_type.decode(&read)?;
         if read != value {
             return Err(Error::VerificationMismatch);
@@ -257,5 +289,9 @@ pub fn simulate_scalar(
     } else {
         before
     };
-    Ok(Report { before, requested, verified })
+    Ok(Report {
+        before,
+        requested,
+        verified,
+    })
 }

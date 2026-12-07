@@ -54,7 +54,13 @@ fn stderr(output: &Output) -> String {
 }
 
 fn status(output: &Output, expected: i32) {
-    assert_eq!(output.status.code(), Some(expected), "{}{}", stdout(output), stderr(output));
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{}{}",
+        stdout(output),
+        stderr(output)
+    );
 }
 
 #[test]
@@ -74,7 +80,10 @@ fn inspect_lists_values_and_unsupported_types_without_touching_input() {
 #[test]
 fn inspect_reports_invalid_values_and_unresolved_node_expressions() {
     let dir = Dir::new();
-    let file = dir.write("invalid.eds", &EDS.replace("HighLimit=100", "HighLimit=-10"));
+    let file = dir.write(
+        "invalid.eds",
+        &EDS.replace("HighLimit=100", "HighLimit=-10"),
+    );
     let result = run("inspect", &file, &["--node", "3"]);
     status(&result, 1);
     assert!(stdout(&result).contains("OutOfRange"));
@@ -88,14 +97,26 @@ fn inspect_reports_invalid_values_and_unresolved_node_expressions() {
 fn pdo_tool_decodes_non_byte_aligned_values() {
     let dir = Dir::new();
     let file = dir.write("pdo.eds", EDS);
-    let result = run("pdo", &file, &["--node", "3", "--kind", "tx", "--number", "1", "--data", "FDFFFF01"]);
+    let result = run(
+        "pdo",
+        &file,
+        &[
+            "--node", "3", "--kind", "tx", "--number", "1", "--data", "FDFFFF01",
+        ],
+    );
     status(&result, 0);
     let text = stdout(&result);
     assert!(text.contains("id=0x183 extended=false bits=25 bytes=4"));
     assert!(text.contains("slot=2 address=2000:00 bit=1 width=24"));
     assert!(text.contains("value slot=1 address=2001:00 value=true"));
     assert!(text.contains("value slot=2 address=2000:00 value=-2"));
-    let bad = run("pdo", &file, &["--node", "3", "--kind", "tx", "--number", "1", "--data", "FF"]);
+    let bad = run(
+        "pdo",
+        &file,
+        &[
+            "--node", "3", "--kind", "tx", "--number", "1", "--data", "FF",
+        ],
+    );
     status(&bad, 1);
     assert!(stderr(&bad).contains("Length"));
 }
@@ -108,9 +129,19 @@ fn disabled_pdo_does_not_decode_and_missing_mapping_is_error() {
     let result = run("pdo", &file, &args);
     status(&result, 0);
     assert!(stdout(&result).contains("disabled or unmapped"));
-    let result = run("pdo", &file, &["--node", "3", "--kind", "tx", "--number", "1", "--data", "00"]);
+    let result = run(
+        "pdo",
+        &file,
+        &[
+            "--node", "3", "--kind", "tx", "--number", "1", "--data", "00",
+        ],
+    );
     status(&result, 1);
-    let result = run("pdo", &file, &["--node", "3", "--kind", "tx", "--number", "2"]);
+    let result = run(
+        "pdo",
+        &file,
+        &["--node", "3", "--kind", "tx", "--number", "2"],
+    );
     status(&result, 1);
     assert!(stderr(&result).contains("MissingPdoValue"));
 }
@@ -136,7 +167,10 @@ fn simulate_errors_never_print_verified_success() {
     for (extra, expected) in [
         (vec!["--write", "101"], "OutOfRange"),
         (vec!["--write", "1", "--fault", "disconnect"], "Cancelled"),
-        (vec!["--write", "1", "--fault", "lost-ack"], "ResponseTimeout"),
+        (
+            vec!["--write", "1", "--fault", "lost-ack"],
+            "ResponseTimeout",
+        ),
     ] {
         let mut args = vec!["--node", "3", "--object", "2000:0"];
         args.extend(extra);
@@ -161,9 +195,23 @@ fn malformed_options_and_files_are_rejected() {
         status(&run("inspect", &file, &args), 2);
     }
     status(&run("simulate", &file, &["--object", "0:0"]), 2);
-    status(&run("simulate", &file, &["--object", "2000:0", "--fault", "lost-ack"]), 2);
+    status(
+        &run(
+            "simulate",
+            &file,
+            &["--object", "2000:0", "--fault", "lost-ack"],
+        ),
+        2,
+    );
     status(&run("pdo", &file, &["--kind", "tx", "--number", "513"]), 2);
-    status(&run("pdo", &file, &["--kind", "tx", "--number", "1", "--data", "aé"]), 2);
+    status(
+        &run(
+            "pdo",
+            &file,
+            &["--kind", "tx", "--number", "1", "--data", "aé"],
+        ),
+        2,
+    );
     status(&run("inspect", &dir.0.join("missing.eds"), &[]), 1);
     let bad = dir.write("bad.eds", "[broken");
     status(&run("inspect", &bad, &[]), 1);

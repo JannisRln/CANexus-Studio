@@ -50,7 +50,9 @@ struct Options {
 }
 
 fn hex(text: &str) -> &str {
-    text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text)
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text)
 }
 
 fn payload(text: &str) -> Option<Vec<u8>> {
@@ -58,7 +60,10 @@ fn payload(text: &str) -> Option<Vec<u8>> {
     if text.len() > 16 || !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i+2], 16).ok()).collect()
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn address(text: &str) -> Option<Address> {
@@ -77,7 +82,13 @@ fn parse(mode: Mode, arguments: &[OsString]) -> Result<Options, String> {
         let invalid = || format!("invalid or duplicate option {key:?}: {value:?}");
         match key {
             "--node" if options.node.is_none() => {
-                options.node = Some(value.parse::<u8>().ok().and_then(NodeId::new).ok_or_else(invalid)?);
+                options.node = Some(
+                    value
+                        .parse::<u8>()
+                        .ok()
+                        .and_then(NodeId::new)
+                        .ok_or_else(invalid)?,
+                );
             }
             "--kind" if mode == Mode::Pdo && options.kind.is_none() => {
                 options.kind = Some(match value {
@@ -87,7 +98,13 @@ fn parse(mode: Mode, arguments: &[OsString]) -> Result<Options, String> {
                 });
             }
             "--number" if mode == Mode::Pdo && options.number.is_none() => {
-                options.number = Some(value.parse::<u16>().ok().and_then(Number::new).ok_or_else(invalid)?);
+                options.number = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .and_then(Number::new)
+                        .ok_or_else(invalid)?,
+                );
             }
             "--data" if mode == Mode::Pdo && options.data.is_none() => {
                 options.data = Some(payload(value).ok_or_else(invalid)?);
@@ -158,41 +175,70 @@ fn address_text(address: Address) -> String {
 }
 
 fn inspect(out: &mut impl Write, description: &Description) -> std::io::Result<bool> {
-    writeln!(out, "format={:?} node={:?} source=description-not-live", description.format(), description.node().map(NodeId::get))?;
-    writeln!(out, "address\ttype\taccess\tpdo\tname\tselected_expression\tvalue")?;
+    writeln!(
+        out,
+        "format={:?} node={:?} source=description-not-live",
+        description.format(),
+        description.node().map(NodeId::get)
+    )?;
+    writeln!(
+        out,
+        "address\ttype\taccess\tpdo\tname\tselected_expression\tvalue"
+    )?;
     for object in description.objects() {
-        let raw = object.effective(description.format()).map(|p| p.value.as_str());
+        let raw = object
+            .effective(description.format())
+            .map(|p| p.value.as_str());
         let value = match object.value(description.format(), description.node()) {
             Ok(Some(value)) => value_text(value),
             Ok(None) => "missing".into(),
             Err(error) => format!("invalid:{:?}", error.problem),
         };
-        writeln!(out, "{}\t0x{:04X}\t{:?}\t{:?}\t{:?}\t{:?}\t{}",
-            address_text(object.address), object.type_code, object.access, object.pdo,
-            object.name, raw, value)?;
+        writeln!(
+            out,
+            "{}\t0x{:04X}\t{:?}\t{:?}\t{:?}\t{:?}\t{}",
+            address_text(object.address),
+            object.type_code,
+            object.access,
+            object.pdo,
+            object.name,
+            raw,
+            value
+        )?;
     }
     let diagnostics = description.validate();
     let mut errors = 0;
     for diagnostic in &diagnostics {
         let unsupported = diagnostic.error.problem == Problem::Unsupported;
         errors += usize::from(!unsupported);
-        writeln!(out, "{} line={} object={} problem={:?}",
+        writeln!(
+            out,
+            "{} line={} object={} problem={:?}",
             if unsupported { "warning" } else { "error" },
             diagnostic.error.line,
             diagnostic.address.map_or_else(|| "-".into(), address_text),
-            diagnostic.error.problem)?;
+            diagnostic.error.problem
+        )?;
     }
-    writeln!(out, "summary objects={} errors={} warnings={}", description.objects().count(), errors, diagnostics.len()-errors)?;
+    writeln!(
+        out,
+        "summary objects={} errors={} warnings={}",
+        description.objects().count(),
+        errors,
+        diagnostics.len() - errors
+    )?;
     Ok(errors == 0)
 }
 
 fn pdo(out: &mut impl Write, description: &Description, options: Options) -> Result<(), String> {
     let kind = options.kind.ok_or("missing --kind")?;
     let number = options.number.ok_or("missing --number")?;
-    let mapping = description.compile_pdo(SourceId::new(1), ChannelId::new(1), kind, number, 0)
+    let mapping = description
+        .compile_pdo(SourceId::new(1), ChannelId::new(1), kind, number, 0)
         .map_err(|e| format!("PDO mapping: {e:?}"))?;
     let Some(mapping) = mapping else {
-        writeln!(out, "PDO disabled or unmapped; source=description-not-live").map_err(|e| e.to_string())?;
+        writeln!(out, "PDO disabled or unmapped; source=description-not-live")
+            .map_err(|e| e.to_string())?;
         if options.data.is_some() {
             return Err("cannot decode a disabled or unmapped PDO".into());
         }
@@ -203,24 +249,45 @@ fn pdo(out: &mut impl Write, description: &Description, options: Options) -> Res
         route.node.get(), route.kind, route.number.get(), route.id.raw(), route.id.is_extended(),
         mapping.payload_bits(), mapping.payload_len()).map_err(|e| e.to_string())?;
     for (i, field) in mapping.fields().enumerate() {
-        writeln!(out, "slot={} address={} bit={} width={} dummy={}", i+1, address_text(field.descriptor.address),
-            field.bit_offset, field.descriptor.bits, field.entry.is_none()).map_err(|e| e.to_string())?;
+        writeln!(
+            out,
+            "slot={} address={} bit={} width={} dummy={}",
+            i + 1,
+            address_text(field.descriptor.address),
+            field.bit_offset,
+            field.descriptor.bits,
+            field.entry.is_none()
+        )
+        .map_err(|e| e.to_string())?;
     }
     if let Some(bytes) = options.data {
         let frame = CanFrame::new(route.id, CanFrameFlags::CLASSIC, bytes.len() as u8, &bytes)
             .map_err(|e| format!("PDO frame: {e:?}"))?;
         let event = tools::observation(frame, 0);
-        let decoded = mapping.decode(&event, Duration::ZERO)
-            .map_err(|e| format!("PDO decode: {e:?}"))?.ok_or("PDO route mismatch")?;
+        let decoded = mapping
+            .decode(&event, Duration::ZERO)
+            .map_err(|e| format!("PDO decode: {e:?}"))?
+            .ok_or("PDO route mismatch")?;
         for sample in decoded.samples() {
-            writeln!(out, "value slot={} address={} value={}", sample.slot,
-                address_text(sample.entry.address), value_text(sample.value)).map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "value slot={} address={} value={}",
+                sample.slot,
+                address_text(sample.entry.address),
+                value_text(sample.value)
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-fn execute(out: &mut impl Write, mode: Mode, path: &Path, options: Options) -> Result<bool, String> {
+fn execute(
+    out: &mut impl Write,
+    mode: Mode,
+    path: &Path,
+    options: Options,
+) -> Result<bool, String> {
     let description = read(path, options.node)?;
     match mode {
         Mode::Inspect => inspect(out, &description).map_err(|e| e.to_string()),
@@ -230,12 +297,20 @@ fn execute(out: &mut impl Write, mode: Mode, path: &Path, options: Options) -> R
         }
         Mode::Simulate => {
             let report = tools::simulate_scalar(
-                &description, options.address.ok_or("missing --object")?,
-                options.write.as_deref(), options.fault.unwrap_or_default(),
-            ).map_err(|e| format!("virtual SDO: {e:?}; no successful write verified"))?;
-            writeln!(out, "virtual-only before={} requested={} verified={}", value_text(report.before),
-                report.requested.map_or_else(|| "-".into(), value_text), value_text(report.verified))
-                .map_err(|e| e.to_string())?;
+                &description,
+                options.address.ok_or("missing --object")?,
+                options.write.as_deref(),
+                options.fault.unwrap_or_default(),
+            )
+            .map_err(|e| format!("virtual SDO: {e:?}; no successful write verified"))?;
+            writeln!(
+                out,
+                "virtual-only before={} requested={} verified={}",
+                value_text(report.before),
+                report.requested.map_or_else(|| "-".into(), value_text),
+                value_text(report.verified)
+            )
+            .map_err(|e| e.to_string())?;
             Ok(true)
         }
     }
