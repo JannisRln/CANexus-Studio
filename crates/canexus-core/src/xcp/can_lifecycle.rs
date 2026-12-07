@@ -184,6 +184,21 @@ impl<'a> CanCalibration<'a> {
         self.flight.map(|flight| flight.deadline)
     }
 
+    /// The currently admitted job, including its response-wait phase.
+    #[must_use]
+    pub(super) fn job(&self) -> Option<JobId> {
+        self.flight.map(|flight| flight.job)
+    }
+
+    /// The dispatched request awaiting its adapter report.
+    #[must_use]
+    pub(super) fn awaiting_report(&self) -> Option<RequestId> {
+        match self.flight.map(|flight| flight.stage) {
+            Some(Stage::Dispatched(request)) => Some(request),
+            _ => None,
+        }
+    }
+
     /// Withdraw this owner's work only. Permanently invalidate correlation,
     /// including any prepared write. Invoke on capture loss, adapter
     /// disconnect, project close, global stop, or ownership change.
