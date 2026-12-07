@@ -16,7 +16,7 @@ use canexus_core::{
 use eframe::egui;
 use std::{
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::Duration,
