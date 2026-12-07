@@ -20,7 +20,7 @@ pub enum ProviderId {
 }
 
 /// Transport capabilities exposed by a built-in provider.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Transport {
     /// CAN Classic and CAN FD observations.
     Can,
