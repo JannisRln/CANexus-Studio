@@ -2150,7 +2150,10 @@ fn apply_safety_flags(
         }
     }
     if flags & SAFETY_STOP_ALL != 0 {
-        engine.apply(TxCommand::StopAll, now);
+        match bridge {
+            Some(bridge) => bridge.apply(engine, TxCommand::StopAll, now),
+            None => engine.apply(TxCommand::StopAll, now),
+        }
     }
     true
 }
