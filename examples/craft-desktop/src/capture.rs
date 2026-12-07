@@ -1219,7 +1219,6 @@ fn project_pages(
 mod tests {
     use super::*;
     use canexus_core::can::CanFormat;
-    #[cfg(target_os = "linux")]
     use std::fs;
     use std::time::Instant;
 
