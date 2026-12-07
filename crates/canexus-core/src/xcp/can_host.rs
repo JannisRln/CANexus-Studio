@@ -98,6 +98,9 @@ pub struct Notice {
     pub frame: Observed<CanFrame>,
 }
 
+// Keep the bounded original CAN observation inline instead of allocating
+// for every received or confirmed packet on the capture path.
+#[allow(clippy::large_enum_variant, reason = "Bounded inline observation; no per-packet heap allocation")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Receive {
     Unrelated,
@@ -114,6 +117,9 @@ pub enum Dispatch {
     Xcp { endpoint: u64 },
 }
 
+// Keep the bounded original CAN observation inline instead of allocating
+// for every received or confirmed packet on the capture path.
+#[allow(clippy::large_enum_variant, reason = "Bounded inline observation; no per-packet heap allocation")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Report {
     /// Not a currently dispatched XCP request. Never treat this as an XCP
