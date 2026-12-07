@@ -32,7 +32,7 @@ use canexus_core::{
     SourceId,
 };
 
-use canexus_project::ProjectInput;
+use canexus_project::RevisionedInput;
 
 /// Upper bound for the number of DBC files loaded at once.
 pub const MAX_DBC_FILES: usize = 16;
@@ -369,7 +369,7 @@ pub fn read_text(path: &Path) -> Result<(String, bool), String> {
     read_open_file(file, path)
 }
 
-fn read_open_file(file: File, path: &Path) -> Result<(String, bool), String> {
+fn read_open_file(file: impl Read, path: &Path) -> Result<(String, bool), String> {
     let mut bytes = Vec::new();
     file.take(MAX_DBC_TEXT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -415,19 +415,23 @@ impl DbcLoadJob {
     }
 
     /// Opens a scoped project input on the worker, rechecking links at use time.
-    pub fn start_project_file(id: DbcSourceId, input: ProjectInput, scope: ChannelScope) -> Self {
+    pub fn start_project_file(id: DbcSourceId, input: RevisionedInput, scope: ChannelScope) -> Self {
         let label = input.path().display().to_string();
         Self::spawn(label, scope, move || {
             let path = input.path();
-            let file = input
+            let mut file = input
                 .open()
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            let (text, lossy) = read_open_file(file, path)?;
+            let (text, lossy) = read_open_file(&mut file, path)?;
             let name = path.file_name().map_or_else(
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into(),
             );
-            import_text(id, name, Some(path.to_path_buf()), &text, lossy)
+            let entry = import_text(id, name, Some(path.to_path_buf()), &text, lossy)?;
+            input
+                .verify(&file)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(entry)
         })
     }
 

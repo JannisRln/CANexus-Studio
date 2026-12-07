@@ -21,7 +21,7 @@ use canexus_core::{
         DbcSourceId,
     },
 };
-use canexus_project::ProjectInput;
+use canexus_project::RevisionedInput;
 use eframe::egui;
 
 use crate::{
@@ -245,7 +245,7 @@ pub struct SignalWorkspace {
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
     /// Project DBC files still to be imported, in project order.
-    project_queue: VecDeque<ProjectInput>,
+    project_queue: VecDeque<RevisionedInput>,
     /// Incremented per project application; stale project jobs are dropped.
     project_generation: u64,
     /// Project generation of the running job, `None` for a manual load.
@@ -347,7 +347,7 @@ impl SignalWorkspace {
     /// time through the normal [`DbcLoadJob`] path from [`Self::poll`]; a
     /// failing file is reported in [`Self::project_notes`] and does not stop
     /// the others (REQ-PATH-012).
-    pub fn apply_project_dbcs(&mut self, inputs: Vec<ProjectInput>) {
+    pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
         let old = std::mem::take(&mut self.project_ids);
         for id in &old {
             self.library.remove(DbcSourceId::new(*id));

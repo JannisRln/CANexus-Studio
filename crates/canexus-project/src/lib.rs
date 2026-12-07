@@ -13,6 +13,7 @@ mod diagnostic;
 mod expression;
 mod input;
 mod parse;
+mod revision;
 
 use std::fmt;
 use std::fs;
@@ -33,6 +34,7 @@ pub use definition::{
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use input::ProjectInput;
 pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
+pub use revision::{FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput};
 
 /// Largest accepted project file in bytes (1 MiB).
 pub const MAX_PROJECT_FILE_BYTES: u64 = 1_048_576;
@@ -170,6 +172,8 @@ pub struct ResolvedResource {
     pub path: PathBuf,
     /// Existence check result at load time.
     pub status: ResourceStatus,
+    /// Metadata revision observed together with the load-time status.
+    pub revision: ResourceRevision,
 }
 
 /// A successfully opened project. May still carry diagnostics.
@@ -253,7 +257,9 @@ pub fn resolve_resources(
                     continue;
                 }
             };
-            let status = ProjectInput::new(instance.context().project_dir(), path.clone()).status();
+            let revision =
+                ProjectInput::new(instance.context().project_dir(), path.clone()).revision();
+            let status = revision.status();
             let (code, text) = match status {
                 ResourceStatus::Present => (None, ""),
                 ResourceStatus::Missing => {
@@ -282,6 +288,7 @@ pub fn resolve_resources(
                 expression: expression.clone(),
                 path,
                 status,
+                revision,
             });
         }
     }

@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::ResourceStatus;
+use crate::{FileRevision, ResourceRevision, ResourceStatus, RevisionedInput};
 
 /// A lexically resolved input scoped to one project directory.
 ///
@@ -41,49 +41,77 @@ impl ProjectInput {
     /// No file contents are opened or read.
     #[must_use]
     pub fn status(&self) -> ResourceStatus {
+        match self.inspect() {
+            Ok(_) => ResourceStatus::Present,
+            Err(status) => status,
+        }
+    }
+
+    /// Observes a lightweight metadata revision without reading file contents.
+    #[must_use]
+    pub fn revision(&self) -> ResourceRevision {
+        match self.inspect() {
+            Ok(metadata) => match FileRevision::from_metadata(&metadata) {
+                Ok(revision) => ResourceRevision::Present(revision),
+                Err(_) => ResourceRevision::Unavailable(ResourceStatus::Unreadable),
+            },
+            Err(status) => ResourceRevision::Unavailable(status),
+        }
+    }
+
+    /// Binds a present revision to this project-scoped input.
+    #[must_use]
+    pub fn at_revision(self, revision: ResourceRevision) -> Option<RevisionedInput> {
+        match revision {
+            ResourceRevision::Present(revision) => Some(RevisionedInput::new(self, revision)),
+            ResourceRevision::Unavailable(_) => None,
+        }
+    }
+
+    fn inspect(&self) -> Result<Metadata, ResourceStatus> {
         let Ok(relative) = self.path.strip_prefix(&self.root) else {
-            return ResourceStatus::Unreadable;
+            return Err(ResourceStatus::Unreadable);
         };
         let mut parts = relative.components().peekable();
         if parts.peek().is_none() {
-            return ResourceStatus::NotAFile;
+            return Err(ResourceStatus::NotAFile);
         }
 
         let mut current = self.root.clone();
         let root_metadata = match fs::symlink_metadata(&current) {
             Ok(metadata) => metadata,
-            Err(error) => return error_status(&error),
+            Err(error) => return Err(error_status(&error)),
         };
         if is_link(&root_metadata) {
-            return ResourceStatus::LinkedPath;
+            return Err(ResourceStatus::LinkedPath);
         }
         if !root_metadata.is_dir() {
-            return ResourceStatus::NotAFile;
+            return Err(ResourceStatus::NotAFile);
         }
         while let Some(part) = parts.next() {
             let Component::Normal(name) = part else {
-                return ResourceStatus::Unreadable;
+                return Err(ResourceStatus::Unreadable);
             };
             current.push(name);
             let metadata = match fs::symlink_metadata(&current) {
                 Ok(metadata) => metadata,
-                Err(error) => return error_status(&error),
+                Err(error) => return Err(error_status(&error)),
             };
             if is_link(&metadata) {
-                return ResourceStatus::LinkedPath;
+                return Err(ResourceStatus::LinkedPath);
             }
             if parts.peek().is_none() {
                 return if metadata.is_file() {
-                    ResourceStatus::Present
+                    Ok(metadata)
                 } else {
-                    ResourceStatus::NotAFile
+                    Err(ResourceStatus::NotAFile)
                 };
             }
             if !metadata.is_dir() {
-                return ResourceStatus::NotAFile;
+                return Err(ResourceStatus::NotAFile);
             }
         }
-        ResourceStatus::NotAFile
+        Err(ResourceStatus::NotAFile)
     }
 
     /// Opens a read-only regular file, rechecking the path immediately before
