@@ -732,4 +732,39 @@ mod tests {
         assert_eq!(reports[0].result, Err(TxFault::Disconnected));
         assert_eq!(tx.queued(), 0);
     }
+
+    #[test]
+    fn scheduler_withdrawal_removes_only_unclaimed_frames() {
+        let tx = handle();
+        tx.arm().unwrap();
+        let channel = ChannelId::new(1);
+        let (_, frame) = request();
+        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        scheduler.register_channel(channel, TargetKind::Physical).unwrap();
+        let auth = TxAuthorization::new([channel]).with_allow_physical(true);
+        for _ in 0..3 {
+            scheduler.start(TxJobSpec::OneShot { channel, frame }, &auth, Duration::ZERO).unwrap();
+        }
+        let requests = scheduler.poll(Duration::ZERO).unwrap();
+        for request in &requests {
+            tx.submit(request.request, request.frame).unwrap();
+        }
+        // Simulate a worker which has already claimed the first request.
+        let claimed = lock(&tx.0.queue).pop_front().unwrap();
+        assert_eq!(claimed.request, requests[0].request);
+        scheduler.withdraw_job(requests[0].job);
+        scheduler.withdraw_job(requests[1].job);
+        // Notification delivery is not required for safe queue reconciliation.
+        scheduler.drain_cancelled();
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
+        assert_eq!(tx.queued(), 1);
+        assert_eq!(lock(&tx.0.queue).front().unwrap().request, requests[2].request);
+        assert!(tx.take_reports(8).is_empty());
+        assert!(tx.is_armed());
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 0);
+        scheduler.stop_all();
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
+        assert_eq!(tx.queued(), 0);
+    }
+
 }
