@@ -55,6 +55,8 @@ impl Column {
 pub(crate) struct ViewDisplay {
     pub(crate) time_mode: TimeMode,
     pub(crate) base: NumberBase,
+    /// Absolute time in UTC instead of the host's local zone.
+    pub(crate) utc: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +74,8 @@ pub(crate) struct TracePreferences {
     pub(crate) fixed: ModePreferences,
     pub(crate) time_mode: TimeMode,
     pub(crate) number_base: NumberBase,
+    /// Absolute time in UTC (default: host local zone).
+    pub(crate) time_utc: bool,
     /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
     /// milliseconds since the first frame. Old expressions are dropped on load.
     pub(crate) time_filter_version: u8,
@@ -158,6 +162,7 @@ impl TraceControls {
             fixed: ModePreferences::from(self.get(TraceMode::Fixed)),
             time_mode: self.display.time_mode,
             number_base: self.display.base,
+            time_utc: self.display.utc,
             time_filter_version: TIME_FILTER_VERSION,
         }
     }
@@ -178,6 +183,7 @@ impl TraceControls {
         self.display = ViewDisplay {
             time_mode: preferences.time_mode,
             base: preferences.number_base,
+            utc: preferences.time_utc,
         };
     }
 

@@ -401,6 +401,40 @@ impl Object {
         Ok(value)
     }
 
+    /// Evaluates a scalar expression and enforces the declared inclusive limits.
+    ///
+    /// An invalid or inverted limit is a failure, never an omitted constraint.
+    /// The caller still owns SDO access and live transmission authorization.
+    pub fn checked_value(&self, property: &Property, node: Option<NodeId>) -> Result<Value, Error> {
+        use std::cmp::Ordering::{Greater, Less};
+
+        let value = self.evaluate(property, node)?;
+        let low = self
+            .low_limit
+            .as_ref()
+            .map(|p| self.evaluate(p, node))
+            .transpose()?;
+        let high = self
+            .high_limit
+            .as_ref()
+            .map(|p| self.evaluate(p, node))
+            .transpose()?;
+        if let (Some(low), Some(high)) = (low, high) {
+            if compare_values(low, high) == Some(Greater) {
+                return Err(error(
+                    self.high_limit.as_ref().map_or(self.line, |p| p.line),
+                    Problem::InvertedLimits,
+                ));
+            }
+        }
+        if low.is_some_and(|low| compare_values(value, low) == Some(Less))
+            || high.is_some_and(|high| compare_values(value, high) == Some(Greater))
+        {
+            return Err(error(property.line, Problem::OutOfRange));
+        }
+        Ok(value)
+    }
+
     /// Evaluates the selected value, preserving absence versus invalid data.
     pub fn value(&self, format: Format, node: Option<NodeId>) -> Result<Option<Value>, Error> {
         self.effective(format)

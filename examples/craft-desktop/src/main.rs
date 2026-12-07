@@ -542,6 +542,7 @@ impl DockContent<Panel> for Panels<'_> {
                     origins: Some(&snapshot.time_origins),
                     dbc: self.signals.dbc_library().slots(),
                     base: trace.controls.display.base,
+                    zone: trace_format::Zone::for_view(trace.controls.display.utc),
                     ..ViewContext::default()
                 };
                 if let Some(event) = trace.bus_events.selected {
@@ -1036,6 +1037,12 @@ impl Panels<'_> {
                             ui.selectable_value(&mut display.time_mode, mode, mode.label());
                         }
                     });
+                if display.time_mode == TimeMode::Absolute {
+                    ui.checkbox(&mut display.utc, "UTC").on_hover_text(
+                        "Show wall-clock time in UTC instead of the host's local zone. \
+                         ASC dates carry no zone and are shown as written.",
+                    );
+                }
                 ui.label("ID and data");
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
                 ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
@@ -1211,7 +1218,7 @@ impl Panels<'_> {
             ui.separator();
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
-                wall: None,
+                zone: trace_format::Zone::for_view(trace.controls.display.utc),
                 dbc,
                 time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
                     // "Previous displayed row" only has a meaning in time order.
@@ -1420,6 +1427,17 @@ impl Panels<'_> {
                                     [width, 25.0],
                                     egui::Label::new(text).sense(egui::Sense::CLICK),
                                 )
+                            };
+                            let response = if column == Column::Time
+                                && view.time_mode == TimeMode::Absolute
+                            {
+                                response.on_hover_ui(|ui| {
+                                    if let Some(tip) = view.time_hover(&event.timestamp) {
+                                        ui.label(tip);
+                                    }
+                                })
+                            } else {
+                                response
                             };
                             if response.clicked() {
                                 let kind = trace_tools::ClickKind::from_modifiers(
