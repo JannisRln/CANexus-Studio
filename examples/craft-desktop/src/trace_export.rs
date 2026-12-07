@@ -757,8 +757,8 @@ fn stream_history(
 /// whole-history query: the disk history first with no RAM batch held, a short
 /// tail scan of what was evicted meanwhile, then the RAM batches, each dropped
 /// as soon as it is written. A pinned batch keeps its memory charge, so RAM is
-/// only held for the final short phase and capture is never refused or blocked
-/// by the export. Ranges at or below the bound that no source could serve are
+/// taken in chunks of `RAM_CHUNK_BATCHES`: the pin is narrowed to a few
+/// batches, not eliminated. Ranges at or below the bound that no source could serve are
 /// returned as `unretained`; nothing is claimed complete beyond that.
 fn stream_live(
     input: &LiveInput,
