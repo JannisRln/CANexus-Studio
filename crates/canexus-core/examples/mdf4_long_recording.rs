@@ -273,7 +273,9 @@ fn run(work: &Path, target: u64, segment_bytes: u64, seeks: usize) -> Result<ser
         let acknowledged = events.saturating_sub((QUEUE as u64 - 1) * BATCH as u64);
         wait_written(&recorder, acknowledged)?;
         for ordinal in events..events + BATCH as u64 {
-            input.submit(generation, fixture(ordinal)).map_err(debug_error)?;
+            input
+                .submit(generation, fixture(ordinal))
+                .map_err(debug_error)?;
         }
         let delivery = routing.recv_timeout(WAIT).map_err(debug_error)?;
         let traced = trace.recv_timeout(WAIT).map_err(debug_error)?;
@@ -424,12 +426,16 @@ fn run(work: &Path, target: u64, segment_bytes: u64, seeks: usize) -> Result<ser
         };
         let started = Instant::now();
         reader.seek_ordinal(ordinal)?;
-        let frame = reader.read_next()?.ok_or_else(|| std::io::Error::other("seek EOF"))?;
+        let frame = reader
+            .read_next()?
+            .ok_or_else(|| std::io::Error::other("seek EOF"))?;
         ordinals.push(elapsed_ns(started));
         verify(&frame.frame.observed, ordinal)?;
         let started = Instant::now();
         reader.seek_time(ordinal * 1000 + 100)?;
-        let frame = reader.read_next()?.ok_or_else(|| std::io::Error::other("time seek EOF"))?;
+        let frame = reader
+            .read_next()?
+            .ok_or_else(|| std::io::Error::other("time seek EOF"))?;
         times.push(elapsed_ns(started));
         verify(&frame.frame.observed, ordinal)?;
     }
@@ -465,7 +471,10 @@ fn run(work: &Path, target: u64, segment_bytes: u64, seeks: usize) -> Result<ser
 fn main() -> ExitCode {
     let result = (|| -> Result<serde_json::Value> {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
-        ensure(args.len() == 4, "usage: mdf4_long_recording NEW_DIRECTORY TARGET_BYTES SEGMENT_BYTES SEEKS")?;
+        ensure(
+            args.len() == 4,
+            "usage: mdf4_long_recording NEW_DIRECTORY TARGET_BYTES SEGMENT_BYTES SEEKS",
+        )?;
         let work = PathBuf::from(&args[0]);
         let target: u64 = args[1].to_string_lossy().parse()?;
         let segment: u64 = args[2].to_string_lossy().parse()?;
@@ -486,7 +495,10 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("MDF4 qualification failed: {error}");
-            println!("{}", serde_json::json!({"ok": false, "error": error.to_string()}));
+            println!(
+                "{}",
+                serde_json::json!({"ok": false, "error": error.to_string()})
+            );
             ExitCode::FAILURE
         }
     }

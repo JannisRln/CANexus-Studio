@@ -78,20 +78,23 @@ def main():
     parser.add_argument("--summary", type=Path, required=True)
     parser.add_argument("--temp-root", type=Path, required=True)
     args = parser.parse_args()
-    check(0 < args.bytes <= 16 * 2**30, "invalid target")
-    check(2**20 <= args.segment_bytes <= 64 * 2**20, "invalid segment size")
-    check(2 <= args.seeks <= 100_000, "invalid seek count")
-    check(shutil.disk_usage(args.temp_root).free >= args.bytes + 3 * 2**30, "insufficient disk space")
     summary = {"ok": False}
     try:
+        check(0 < args.bytes <= 16 * 2**30, "invalid target")
+        check(2**20 <= args.segment_bytes <= 64 * 2**20, "invalid segment size")
+        check(2 <= args.seeks <= 100_000, "invalid seek count")
+        free = shutil.disk_usage(args.temp_root).free
+        need = args.bytes + 3 * 2**30
+        print(f"Free disk: {free / 2**30:.2f} GiB; required: {need / 2**30:.2f} GiB", flush=True)
+        check(free >= need, "insufficient disk space")
         with tempfile.TemporaryDirectory(prefix="canexus-mdf4-", dir=args.temp_root) as root:
             work = Path(root) / "run"
             result = subprocess.run(
                 [str(args.binary.resolve()), str(work), str(args.bytes), str(args.segment_bytes), str(args.seeks)],
-                stdout=subprocess.PIPE, text=True, check=True,
+                stdout=subprocess.PIPE, text=True, check=False,
             )
             summary = json.loads(result.stdout)
-            check(summary["ok"], "Rust qualification failed")
+            check(result.returncode == 0 and summary["ok"], f"Rust qualification failed: {summary.get('error', result.returncode)}")
             summary["ok"] = False
             directory = work / "recording"
             segments = sorted(directory.glob("segment-*.mf4"))
@@ -117,6 +120,9 @@ def main():
                 independent_read_ms=round((time.monotonic() - started) * 1000),
             )
             print(json.dumps(summary, sort_keys=True))
+    except Exception as error:
+        summary.update(ok=False, error=f"{type(error).__name__}: {error}")
+        raise
     finally:
         args.summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 

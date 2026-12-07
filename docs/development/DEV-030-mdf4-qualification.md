@@ -26,14 +26,16 @@ Cache is outside the recording. Only the JSON summary is uploaded; the
 temporary run is removed even on verification failure.
 
 CI: `MDF4 recording qualification` runs an 8 MiB target, 1 MiB segments,
-128 seeks per mode on qualifying PRs. Manual dispatch defaults to 8 GiB,
-32 MiB segments and 1024 seeks. Independent package pins currently cover
-Linux x86_64 only. Rust builds/tests on Windows remain covered by workspace
-CI; a Windows large-volume run, SSD qualification, unpaced sustained
+128 seeks per mode on qualifying PRs, plus the same native-only release
+run on Windows. Manual dispatch defaults to 8 GiB, 32 MiB segments and 1024
+seeks. Applying the explicit PR label `mdf4-8gib-qualification` also requests
+that exact large profile; ordinary PR updates stay small even if the label
+is present. Independent package pins currently cover Linux x86_64 only.
+A Windows large-volume run, SSD qualification, unpaced sustained
 hardware/reference rate, injected physical disk exhaustion and full
 REQ-LOG-006 combinations with MDF4 remain separate acceptance work.
 No final standard-format decision. Do not equate small fixture success
-with 8 GiB acceptance. No manual dispatch capability is assumed.
+with 8 GiB acceptance. The PR label is an explicit opt-in for environments without a dispatch API.
 
 Local Linux invocation after installing the existing pinned dependencies:
 
