@@ -134,6 +134,19 @@ impl<'a> Owner<'a> {
         scheduler: &TxScheduler,
         now: Duration,
     ) -> Result<Self, Error> {
+        let direction = request.direction();
+        let transfer = Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
+        Self::from_transfer(config, direction, transfer, live, scheduler, now)
+    }
+
+    fn from_transfer(
+        config: Config,
+        direction: Direction,
+        transfer: Transfer<'a>,
+        live: Live<'_>,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<Self, Error> {
         if scheduler.is_disposed() {
             return Err(Error::SchedulerLost);
         }
@@ -143,9 +156,6 @@ impl<'a> Owner<'a> {
         let deadline = now
             .checked_add(config.transfer_timeout)
             .ok_or(Error::DeadlineOverflow)?;
-        let direction = request.direction();
-        let transfer =
-            Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
         Ok(Self {
             config,
             direction,
@@ -507,6 +517,24 @@ impl<'a> Owner<'a> {
             Some(Stage::Confirmed) => self.process(frame, live, scheduler, now),
             _ => self.fail(scheduler, Error::UnexpectedResponse),
         }
+    }
+}
+
+impl Owner<'static> {
+    /// Snapshot a bounded request so the capture worker need not borrow a
+    /// command message or hold self-referential buffers between callbacks.
+    pub fn new_owned(
+        config: Config,
+        object: Object,
+        request: Request<'_>,
+        live: Live<'_>,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<Self, Error> {
+        let direction = request.direction();
+        let transfer = Transfer::new_owned(config, object, request, live.device, now)
+            .map_err(Error::Client)?;
+        Self::from_transfer(config, direction, transfer, live, scheduler, now)
     }
 }
 

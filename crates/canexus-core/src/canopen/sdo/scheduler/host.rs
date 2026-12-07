@@ -27,6 +27,8 @@ pub enum Error {
     Capacity,
     RouteConflict(Endpoint),
     UnknownEndpoint,
+    RouteStillActive,
+    InvalidReplacement,
     MissingContext,
     Owner(OwnerError),
 }
@@ -51,9 +53,9 @@ pub enum Routed<T> {
 }
 
 /// One bounded lifetime of reservations. Finished and failed owners retain
-/// their IDs and payload budget until the host is retired. No implicit route
-/// reuse: the caller must cancel all work and drain the transport before
-/// replacing this host. Downloads borrow immutable caller-owned bytes.
+/// their IDs and payload budget until explicit drained replacement or host
+/// retirement. No implicit route reuse. Downloads may borrow immutable
+/// caller-owned bytes or use an owned bounded snapshot.
 pub struct Host<'a> {
     owners: Vec<Owner<'a>>,
     capacity: usize,
@@ -94,6 +96,15 @@ impl<'a> Host<'a> {
         scheduler: &TxScheduler,
         now: Duration,
     ) -> Result<(), Failure> {
+        let bytes = self.registration_budget(config)?;
+        let owner = Owner::new(config, object, request, live, scheduler, now)
+            .map_err(|error| Failure::new(config.endpoint, Error::Owner(error)))?;
+        self.owners.push(owner);
+        self.reserved_bytes = bytes;
+        Ok(())
+    }
+
+    fn registration_budget(&self, config: Config) -> Result<usize, Failure> {
         let endpoint = config.endpoint;
         if let Some(owner) = self.owners.iter().find(|owner| {
             let other = owner.endpoint();
@@ -104,14 +115,51 @@ impl<'a> Host<'a> {
                 Error::RouteConflict(owner.endpoint()),
             ));
         }
-        let bytes = self
+        self
             .reserved_bytes
             .checked_add(config.max_payload)
             .filter(|&bytes| bytes <= self.payload_budget && self.owners.len() < self.capacity)
-            .ok_or_else(|| Failure::new(endpoint, Error::Capacity))?;
+            .ok_or_else(|| Failure::new(endpoint, Error::Capacity))
+    }
+
+    fn replacement_budget(&self, previous: Endpoint, config: Config) -> Result<(usize, usize), Failure> {
+        let index = self.owners.iter().position(|owner| owner.endpoint() == previous)
+            .ok_or_else(|| Failure::new(previous, Error::UnknownEndpoint))?;
+        let owner = &self.owners[index];
+        if owner.active() {
+            return Err(Failure::new(previous, Error::RouteStillActive));
+        }
+        let next = config.endpoint;
+        if next.source != previous.source || next.channel != previous.channel
+            || next.node != previous.node || next.generation <= previous.generation
+        {
+            return Err(Failure::new(previous, Error::InvalidReplacement));
+        }
+        let bytes = (self.reserved_bytes - owner.config.max_payload)
+            .checked_add(config.max_payload).filter(|bytes| *bytes <= self.payload_budget)
+            .ok_or_else(|| Failure::new(previous, Error::Capacity))?;
+        Ok((index, bytes))
+    }
+
+    /// Replace a terminal route after the external transport owner has
+    /// verifiably drained/cancelled old requests and fenced all delayed RX.
+    /// This method cannot establish that physical/adapter fence itself.
+    /// The previous result remains intact if registration fails. Generation
+    /// must strictly increase; old observations remain unrelated.
+    pub fn replace_drained(
+        &mut self,
+        previous: Endpoint,
+        config: Config,
+        object: Object,
+        request: Request<'a>,
+        live: Live<'_>,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        let (index, bytes) = self.replacement_budget(previous, config)?;
         let owner = Owner::new(config, object, request, live, scheduler, now)
-            .map_err(|error| Failure::new(endpoint, Error::Owner(error)))?;
-        self.owners.push(owner);
+            .map_err(|error| Failure::new(config.endpoint, Error::Owner(error)))?;
+        self.owners[index] = owner;
         self.reserved_bytes = bytes;
         Ok(())
     }
@@ -317,5 +365,45 @@ impl<'a> Host<'a> {
         for owner in &mut self.owners {
             owner.cancel(scheduler);
         }
+    }
+}
+
+impl Host<'static> {
+    /// Register using operation-owned immutable payload storage.
+    pub fn register_owned(
+        &mut self,
+        config: Config,
+        object: Object,
+        request: Request<'_>,
+        live: Live<'_>,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        let bytes = self.registration_budget(config)?;
+        let owner = Owner::new_owned(config, object, request, live, scheduler, now)
+            .map_err(|error| Failure::new(config.endpoint, Error::Owner(error)))?;
+        self.owners.push(owner);
+        self.reserved_bytes = bytes;
+        Ok(())
+    }
+
+    /// Owned counterpart of replace_drained. The external transport fence
+    /// is a precondition, not an outcome of this method.
+    pub fn replace_drained_owned(
+        &mut self,
+        previous: Endpoint,
+        config: Config,
+        object: Object,
+        request: Request<'_>,
+        live: Live<'_>,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        let (index, bytes) = self.replacement_budget(previous, config)?;
+        let owner = Owner::new_owned(config, object, request, live, scheduler, now)
+            .map_err(|error| Failure::new(config.endpoint, Error::Owner(error)))?;
+        self.owners[index] = owner;
+        self.reserved_bytes = bytes;
+        Ok(())
     }
 }
