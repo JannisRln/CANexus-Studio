@@ -154,9 +154,11 @@ impl Default for TraceColumns {
             count: true,
             cycle: true,
             delta: false,
-            dir: true,
-            name: true,
-            dlc: true,
+            // Hidden by default: opt-in via Columns, so existing views keep
+            // their row shape. Enabled columns persist with the layout.
+            dir: false,
+            name: false,
+            dlc: false,
             length: false,
             flags: false,
             order: DEFAULT_COLUMN_ORDER.to_vec(),
@@ -1361,8 +1363,11 @@ mod tests {
             assert!(columns.order.contains(&column), "{column:?}");
         }
         // Sensible defaults for the new columns.
-        assert!(columns.dir && columns.name && columns.dlc);
-        assert!(!columns.delta && !columns.length && !columns.flags);
+        assert!(!columns.dir && !columns.name && !columns.dlc);
+        assert!(
+            !columns.delta && !columns.length && !columns.flags,
+            "new columns are opt-in"
+        );
         assert_eq!(saved.column_presets[0].columns.order, columns.order);
     }
 

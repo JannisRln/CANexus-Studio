@@ -766,6 +766,11 @@ impl Panels<'_> {
                     }
                 }
                 trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
+                ui.small("Time filter: ms since first frame");
+                ui.label("Frame format");
+                ui.selectable_value(&mut controls.format, None, "All");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+                ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
                 trace_filter_field(ui, "DLC filter", &mut controls.dlc, "Value/range/list");
                 ui.label("Name contains").on_hover_text(
                     "Case-insensitive part of the DBC message name; needs a loaded DBC.",
@@ -790,11 +795,6 @@ impl Panels<'_> {
                         "Value/range/list",
                     );
                 }
-                ui.small("Time filter: ms since first frame");
-                ui.label("Frame format");
-                ui.selectable_value(&mut controls.format, None, "All");
-                ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-                ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
                 let response = ui.add_enabled(
                     mode == TraceMode::Chronological,
                     egui::Checkbox::new(&mut controls.follow, "Follow"),
@@ -923,7 +923,7 @@ impl Panels<'_> {
                 });
                 ui.horizontal_wrapped(|ui| {
                     for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                        if !column.applies_in(mode) {
+                        if !column.applies_in(mode) || !trace.columns.visible(column) {
                             continue;
                         }
                         ui.label(label);
@@ -1501,7 +1501,13 @@ fn inspector(
     if let Some(name) = view.message_name(event.channel, event.value.id()) {
         ui.label(format!("Message {name}"));
     }
-    ui.label(format!("Sequence {}", event.id.sequence));
+    let (relative_ns, exact) = view.relative_ns(&event.timestamp);
+    ui.label(format!(
+        "Sequence {} · {}{} ms",
+        event.id.sequence,
+        if exact { "" } else { "~" },
+        relative_ns / 1_000_000
+    ));
     for line in trace_format::time_provenance_lines(&event.timestamp, view) {
         ui.label(line);
     }

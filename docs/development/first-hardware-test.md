@@ -45,7 +45,8 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    **Columns** panel selects the time mode (relative, absolute wall clock,
    delta to the previous row) and Hex/Dec for ID and data. Absolute shows `n/a`
    because no source provides a wall-clock mapping yet; hardware time is the
-   driver clock (arbitrary epoch). Optional columns: Delta (to the previous
+   driver clock (arbitrary epoch). Optional columns (hidden by default; enable
+   them under **Columns**): Delta (to the previous
    frame with the same ID on the same channel, chronological only), Dir, Name
    (DBC message), DLC, Length (only where it differs from DLC), Flags
    (FD/BRS/ESI/RTR). Cycle stays whole ms. The Delta column restarts at page
