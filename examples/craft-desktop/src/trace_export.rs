@@ -32,6 +32,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
@@ -64,6 +65,10 @@ const CANCEL_STRIDE: u64 = 256;
 const MAX_REPORT_GAPS: usize = 4096;
 /// Gap lines written as a trailing ASC comment.
 const MAX_GAP_COMMENTS: usize = 16;
+/// Longest wait for the spill writer to drain its queue before gaps are computed.
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+/// RAM batches pinned at once while they are written (live export).
+const RAM_CHUNK_BATCHES: usize = 4;
 /// Gap labels spelled out in the result message.
 const MAX_GAP_LABELS: usize = 3;
 /// Unscanned sequences below which the RAM view is taken without a tail scan.
@@ -159,6 +164,8 @@ pub(crate) enum LivePhase {
     Bound(Option<u64>),
     /// The first disk scan is done; the RAM view is requested next.
     BeforeRamView,
+    /// A chunk of RAM batches is pinned and about to be written.
+    RamChunk(u32),
 }
 
 /// Retained history of a capture that may still be running.
@@ -305,11 +312,19 @@ pub(crate) struct LiveFacts {
     pub(crate) unretained: Vec<(u64, u64)>,
     /// The disk history could not be read; only RAM is in the file.
     pub(crate) disk_error: Option<String>,
+    /// Gap or range entries beyond the report cap that are not listed.
+    pub(crate) gaps_dropped: u64,
+    /// Sequences went backwards (capture cleared or restarted); the file
+    /// stops there.
+    pub(crate) restarted: bool,
 }
 
 impl LiveFacts {
     fn incomplete(&self) -> bool {
-        !self.unretained.is_empty() || self.disk_error.is_some()
+        !self.unretained.is_empty()
+            || self.disk_error.is_some()
+            || self.restarted
+            || self.gaps_dropped > 0
     }
 
     /// Sentences common to the dialog text and the ASC comments.
@@ -333,6 +348,18 @@ impl LiveFacts {
                 "Disk history could not be read ({error}); only RAM is included"
             ));
         }
+        if self.restarted {
+            out.push(
+                "The capture was cleared or restarted during the export (sequences went backwards); events after that point are not included"
+                    .to_owned(),
+            );
+        }
+        if self.gaps_dropped > 0 {
+            out.push(format!(
+                "+{} more gaps are not listed (report limit)",
+                self.gaps_dropped
+            ));
+        }
         for &(first, last) in self.unretained.iter().take(MAX_GAP_LABELS) {
             out.push(unretained_label(first, last));
         }
@@ -348,7 +375,7 @@ impl LiveFacts {
 
 fn unretained_label(first: u64, last: u64) -> String {
     format!(
-        "Not retained: sequence {first}\u{2013}{last} was evicted from RAM and is not on disk (not yet written or no disk history)"
+        "Not retained: sequence {first}\u{2013}{last} was evicted from RAM and is not on disk (not retained, or not yet written to the disk history)"
     )
 }
 
@@ -791,63 +818,136 @@ fn stream_live(
         disk_ok = scan.spill(spill, 0, bound, &mut disk_gaps, &mut facts)?;
     }
     observe(LivePhase::BeforeRamView);
-    let mut round = 0;
-    let view = loop {
-        let view = source.ram_view(scan.sink.cancel).map_err(ram_error)?;
-        let (Some(spill), Some(oldest), true) = (&source.spill, view.oldest_sequence(), disk_ok)
-        else {
-            break view;
+    // Sequence ranges found missing, before subtracting the disk gaps.
+    let mut holes: Vec<(u64, u64)> = Vec::new();
+    let mut chunk_index: u32 = 0;
+    // RAM is taken in chunks: each pass takes a fresh view, keeps only the
+    // next few batches, writes them and releases them, so a slow writer never
+    // pins more than `RAM_CHUNK_BATCHES` batches (and their budget charge).
+    loop {
+        let mut round = 0;
+        let view = loop {
+            if let Some(spill) = &source.spill {
+                wait_for_spill_drain(spill, scan.sink.cancel);
+            }
+            let view = source.ram_view(scan.sink.cancel).map_err(ram_error)?;
+            let (Some(spill), Some(oldest), true) =
+                (&source.spill, view.oldest_sequence(), disk_ok)
+            else {
+                break view;
+            };
+            let from = scan.next_unseen();
+            if round >= MAX_TAIL_ROUNDS || oldest.saturating_sub(from) <= SMALL_TAIL {
+                break view;
+            }
+            drop(view);
+            round += 1;
+            let upper = (oldest - 1).min(bound);
+            disk_ok = scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
         };
-        let from = scan.next_unseen();
-        if round >= MAX_TAIL_ROUNDS || oldest.saturating_sub(from) <= SMALL_TAIL {
-            break view;
+        if view
+            .newest_sequence()
+            .is_some_and(|newest| scan.last.is_some_and(|last| newest < last))
+        {
+            // The capture was cleared or restarted: sequences went backwards.
+            facts.restarted = true;
+            break;
         }
-        drop(view);
-        round += 1;
-        let upper = (oldest - 1).min(bound);
-        disk_ok = scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
-    };
-    let ram_oldest = view.oldest_sequence();
-    // Batches evicted (and written) while the last scan ran sit between its
-    // end and the RAM view; read them so the two parts join without a gap.
-    if let (true, Some(spill), Some(oldest)) = (disk_ok, &source.spill, ram_oldest) {
-        let from = scan.next_unseen();
-        let upper = (oldest - 1).min(bound);
-        if oldest > 0 && from <= upper {
-            scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
+        let ram_oldest = view.oldest_sequence();
+        // Batches evicted (and written) meanwhile sit between the last scan's
+        // end and the RAM view; read them so the parts join without a gap.
+        if let (true, Some(spill), Some(oldest)) = (disk_ok, &source.spill, ram_oldest) {
+            let from = scan.next_unseen();
+            let upper = (oldest - 1).min(bound);
+            if oldest > 0 && from <= upper {
+                scan.spill(spill, from, upper, &mut disk_gaps, &mut facts)?;
+            }
+        }
+        // Whatever lies between the disk part and the RAM window (or below
+        // it, without a disk history) was evicted and could not be read back.
+        let hole_end = match ram_oldest {
+            Some(0) => None,
+            Some(oldest) => Some((oldest - 1).min(bound)),
+            None => Some(bound),
+        };
+        if let Some(end) = hole_end {
+            let from = scan.next_unseen();
+            if from <= end {
+                holes.push((from, end));
+                scan.last = Some(end);
+            }
+        }
+        let mut batches = view.into_batches();
+        // Skip batches already written, then keep one chunk.
+        let done = scan.last;
+        let skip = batches
+            .iter()
+            .take_while(|batch| {
+                batch
+                    .events()
+                    .last()
+                    .is_some_and(|event| done.is_some_and(|last| event.id.sequence <= last))
+            })
+            .count();
+        batches.drain(..skip);
+        let more = batches.len() > RAM_CHUNK_BATCHES;
+        // Dropping the rest releases their pin at once.
+        batches.truncate(RAM_CHUNK_BATCHES);
+        if batches.is_empty() {
+            break;
+        }
+        observe(LivePhase::RamChunk(chunk_index));
+        chunk_index += 1;
+        let mut reached_bound = false;
+        for batch in batches {
+            for event in batch.events() {
+                if event.id.sequence > bound {
+                    reached_bound = true;
+                    break;
+                }
+                scan.event(event)?;
+            }
+            // `batch` is released here, before the next one is written.
+            if reached_bound {
+                break;
+            }
+        }
+        if reached_bound || !more || scan.last.is_some_and(|last| last >= bound) {
+            break;
         }
     }
-    // Whatever lies between the disk part and the RAM window (or below it,
-    // without a disk history) was evicted and could not be read back.
-    let hole_end = match ram_oldest {
-        Some(0) => None,
-        Some(oldest) => Some((oldest - 1).min(bound)),
-        None => Some(bound),
-    };
     disk_gaps.sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
     disk_gaps.dedup();
     for gap in &disk_gaps {
         if gaps.len() < MAX_REPORT_GAPS {
             gaps.insert((gap.first_sequence, gap.last_sequence), *gap);
+        } else {
+            facts.gaps_dropped += 1;
         }
     }
-    if let Some(end) = hole_end {
-        let from = scan.next_unseen();
-        if from <= end {
-            facts.unretained = subtract(from, end, &disk_gaps);
-            facts.unretained.truncate(MAX_REPORT_GAPS);
-        }
+    for (from, end) in holes {
+        facts.unretained.extend(subtract(from, end, &disk_gaps));
     }
-    // RAM last; each batch is released as soon as it is written.
-    'ram: for batch in view.into_batches() {
-        for event in batch.events() {
-            if event.id.sequence > bound {
-                break 'ram;
-            }
-            scan.event(event)?;
-        }
+    if facts.unretained.len() > MAX_REPORT_GAPS {
+        facts.gaps_dropped += (facts.unretained.len() - MAX_REPORT_GAPS) as u64;
+        facts.unretained.truncate(MAX_REPORT_GAPS);
     }
     Ok(facts)
+}
+
+/// Waits (bounded) until the spill writer has handled every batch accepted so
+/// far, so evictions still queued are not mistaken for lost history.
+fn wait_for_spill_drain(spill: &TraceSpill, cancel: &CancelToken) {
+    let target = spill.stats().accepted_events;
+    let deadline = Instant::now() + DRAIN_WAIT;
+    loop {
+        let stats = spill.stats();
+        let handled = stats.written_events.saturating_add(stats.failed_events);
+        if handled >= target || cancel.is_cancelled() || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Sequence ranges of `first..=last` not covered by any of `gaps` (sorted).
@@ -1827,12 +1927,19 @@ mod tests {
         assert!(report.message().contains("Not retained"));
     }
 
-    #[test]
-    fn live_export_under_a_tight_budget_never_pins_ram_and_capture_is_not_refused() {
+    /// Runs a live export against a budgeted capture, holding it at `hold`
+    /// while capture evicts 60 more batches, and returns the live bytes seen
+    /// there, the charge of one batch and the refused/rejected counts.
+    fn tight_budget_export(
+        retained: usize,
+        budget_batches: usize,
+        hold: fn(LivePhase) -> bool,
+    ) -> (usize, usize, (u64, u64), ExportReport) {
         let config = IngestConfig::new(64, 4, 1).unwrap();
         let charge = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
-        let manager =
-            ResourceManager::new(MemoryProfile::new(16 * charge, charge, charge).unwrap());
+        let manager = ResourceManager::new(
+            MemoryProfile::new(budget_batches * charge, charge, charge).unwrap(),
+        );
         let budget = manager.capture_budget();
         let mut ingest =
             BoundedIngest::with_budget(SourceId::new(1), config, budget.clone()).unwrap();
@@ -1840,7 +1947,7 @@ mod tests {
         ingest.start().unwrap();
         let mut history = TraceHistory::new(
             SourceId::new(1),
-            HistoryLimits::new(usize::MAX / 4, 4, 2048).unwrap(),
+            HistoryLimits::new(usize::MAX / 4, retained, 2048).unwrap(),
         );
         let probe = HistoryProbe::<CanFrame>::new();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1878,7 +1985,7 @@ mod tests {
         let observer: Arc<dyn Fn(LivePhase) + Send + Sync> = Arc::new(move |phase| {
             // Stands in for a long disk scan between the disk part and the
             // RAM view; capture keeps evicting meanwhile.
-            if phase == LivePhase::BeforeRamView {
+            if hold(phase) {
                 let target = observed_appended.load(Ordering::Relaxed) + 60;
                 while observed_appended.load(Ordering::Relaxed) < target {
                     thread::sleep(Duration::from_millis(1));
@@ -1900,20 +2007,32 @@ mod tests {
         let (refused, rejected) = worker.join().unwrap();
         let held = held.lock().unwrap().clone();
         assert_eq!(held.len(), 1, "observer ran");
-        // 4 retained batches plus at most the batch being built or queued.
-        assert!(
-            held[0] <= 6 * charge,
-            "{} bytes live, charge {charge}",
-            held[0]
-        );
-        assert_eq!((refused, rejected), (0, 0), "capture was refused");
-        // Without a disk history everything evicted meanwhile is named, and
-        // what was written plus what was named is exactly the bounded range.
-        let facts = report.live.unwrap();
+        let facts = report.live.clone().unwrap();
         let named: u64 = facts.unretained.iter().map(|&(a, b)| range_len(a, b)).sum();
         assert_eq!(report.frames + named, facts.bound.unwrap() + 1);
         let sequences = sequences_of(&path);
         assert!(sequences.windows(2).all(|w| w[0] < w[1]));
+        (held[0], charge, (refused, rejected), report)
+    }
+
+    #[test]
+    fn live_export_under_a_tight_budget_does_not_pin_ram_between_phases() {
+        let (live, charge, refusals, _) =
+            tight_budget_export(4, 16, |phase| phase == LivePhase::BeforeRamView);
+        // 4 retained batches plus at most the batch being built or queued.
+        assert!(live <= 6 * charge, "{live} bytes live, charge {charge}");
+        assert_eq!(refusals, (0, 0), "capture was refused");
+    }
+
+    #[test]
+    fn live_export_pins_at_most_one_ram_chunk_while_writing_and_capture_is_not_refused() {
+        // 12 retained batches plus a full pin of the window would need 24 of
+        // the 28 budgeted batches before any new batch is built; a chunk of
+        // RAM_CHUNK_BATCHES keeps it near 16 even while the writer stalls.
+        let (live, charge, refusals, _) =
+            tight_budget_export(12, 28, |phase| matches!(phase, LivePhase::RamChunk(0)));
+        assert!(live <= 19 * charge, "{live} bytes live, charge {charge}");
+        assert_eq!(refusals, (0, 0), "capture was refused");
     }
 
     #[test]
