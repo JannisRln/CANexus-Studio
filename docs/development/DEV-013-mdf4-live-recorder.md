@@ -78,3 +78,28 @@ Five new tests cover size/age, exact timestamps, filter, loss, collisions
 and empty output. A second opt-in fixture validates each of four independently
 readable segments against asammdf, including exact timestamps and the
 completion marker's totals. No GUI or shared status changes.
+
+## Offline inventory and ordered prefix access (DEV-030/031 increment)
+
+`recording::mdf4::inventory` scans inactive rolling directories without a
+retained path list or a file-sized allocation. Exact canonical integer-master
+headers and file lengths are reconstructed from native counts, then every
+record is read through the bounded MDF4 reader. Foreign headers, trailing
+bytes, empty segments and skipped records cannot be committed. A marker is
+reconciled against contiguous sealed indices, counts and bytes. Pending
+files are classified separately (finalized/readable, unfinalized flag, or
+damaged); pending duplicates are never counted as sealed. The filtered
+count is marker metadata, not independently verifiable. A matching pending
+marker duplicate is tolerated, not a pending segment.
+
+`RunReader` requires committed input by default through explicit
+`ReadMode::CommittedOnly`; explicit `SealedPrefix` permits the consecutive
+validated sealed prefix, never gaps or pending files. It retains one
+reader, preserves file order and reference timestamps and assigns unique
+run-local imported sequence IDs. The full inventory is scanned before
+streaming, so startup is O(file bytes); no random seek/index or GUI/CLI
+integration in this increment. A source must remain unchanged, and direct
+symlinks are rejected; this is not a filesystem sandbox or checksum.
+Cancellation is cooperative between records and directory entries.
+Unfinalized record salvage is handled separately by #238, not inferred
+from an identification flag or automatically published as a complete run.
