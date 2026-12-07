@@ -172,8 +172,12 @@ fn parse_selector(args: &[OsString]) -> Result<SymbolKey, Failure> {
     let [root, rest @ ..] = args else {
         return Err(Failure::Usage("expected exact root variable name"));
     };
+    let root = text(root)?;
+    if root.len() > MAX_FILTER_BYTES {
+        return Err(Failure::Usage("root name exceeds 512 bytes"));
+    }
     let mut selector = SymbolKey {
-        root: text(root)?.to_owned(),
+        root: root.to_owned(),
         unit: None,
         scope: None,
         steps: Vec::new(),
@@ -262,6 +266,8 @@ fn name(value: Option<&[u8]>) -> String {
 
 fn context(catalog: &Catalog<'_>, node: &Node<'_>) -> (String, String) {
     let mut scope = Vec::new();
+    let mut scope_bytes = 0usize;
+    let mut scope_omitted = false;
     let mut parent = node.parent;
     let mut unit = String::from("<unknown>");
     // DWARF parser bounds depth to 128; no traversal of type references.
@@ -273,11 +279,25 @@ fn context(catalog: &Catalog<'_>, node: &Node<'_>) -> (String, String) {
             unit = name(ancestor.name);
             break;
         }
-        scope.push(name(ancestor.name));
+        if !scope_omitted {
+            let part = name(ancestor.name);
+            scope_bytes += part.len() + 2;
+            if scope_bytes > 4096 {
+                scope_omitted = true;
+                scope.clear();
+            } else {
+                scope.push(part);
+            }
+        }
         parent = ancestor.parent;
     }
     scope.reverse();
-    (unit, format!("[{}]", scope.join(", ")))
+    let scope = if scope_omitted {
+        "<scope-too-long>".into()
+    } else {
+        format!("[{}]", scope.join(", "))
+    };
+    (unit, scope)
 }
 
 fn header(
