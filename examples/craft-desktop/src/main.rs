@@ -29,9 +29,12 @@ mod spill_pages;
 mod spill_ui;
 mod trace_bus_events;
 mod trace_controls;
+mod trace_export;
 mod trace_format;
 mod trace_projection;
+mod trace_search;
 mod trace_signals;
+mod trace_tools;
 mod trace_unseen;
 mod trigger_actions;
 mod trigger_host;
@@ -159,6 +162,8 @@ struct Trace {
     unseen_label: Option<String>,
     /// Reused by the Delta column so no map is allocated per frame.
     delta_scratch: std::cell::RefCell<trace_projection::DeltaScratch>,
+    /// Selection, search and export of this view (REQ-TRACE-012/013/017).
+    tools: trace_tools::TraceTools,
     /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
     expansion: trace_signals::Expansion,
 }
@@ -180,6 +185,7 @@ impl Default for Trace {
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
+            tools: Default::default(),
             expansion: Default::default(),
         }
     }
@@ -639,6 +645,7 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
         jump_to_live: &mut Option<Panel>,
     ) {
+        trace_tools::TraceTools::note_hover(ui, *panel);
         ui.horizontal_wrapped(|ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -713,6 +720,8 @@ impl Panels<'_> {
                 *panel == Panel::ComparisonTrace,
                 snapshot.bus_events.dropped,
             );
+            // Last toolbar item: existing Tab paths only gain one stop here.
+            trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
@@ -1112,6 +1121,19 @@ impl Panels<'_> {
                 trace.matching_rows = rows.len();
                 ui.ctx().request_repaint();
             }
+            trace.tools.selection.sync_mode(mode);
+            let row_columns = visible_columns(mode, &trace.columns);
+            let search_scroll = trace.tools.frame(
+                ui,
+                &trace_tools::FrameInput {
+                    panel: *panel,
+                    snapshot,
+                    page_index: usize::from(*panel == Panel::ComparisonTrace),
+                    rows: &rows,
+                    columns: &row_columns,
+                    view: &view,
+                },
+            );
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
             let descending = trace.controls.get(mode).descending;
@@ -1130,12 +1152,15 @@ impl Panels<'_> {
                 ui.label("No frames match the current view.");
                 return;
             }
+            if search_scroll.is_some() {
+                // Stepping to a match leaves the live end, like a manual scroll.
+                trace.controls.get_mut(mode).follow = false;
+            }
             let controls = trace.controls.get(mode);
             let follow = mode == TraceMode::Chronological
                 && controls.follow
                 && controls.sort == Column::Sequence
                 && !controls.descending;
-            let row_columns = visible_columns(mode, &trace.columns);
             // Each mode keeps its own scroll state: a Fixed offset must never be
             // inherited by a following chronological view, where it would read as
             // a manual scroll away from the live end and pause Follow.
@@ -1150,6 +1175,12 @@ impl Panels<'_> {
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
+            }
+            if let Some(frame_index) = search_scroll {
+                // Map row -> merged position -> line (child lines shift rows).
+                let height = 25.0 + ui.spacing().item_spacing.y;
+                let line = layout.line_of(merged.position_of_frame(frame_index));
+                scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
             let scroll_output = scroll.show_rows(ui, 25.0, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
@@ -1219,7 +1250,8 @@ impl Panels<'_> {
                     let builder = egui::UiBuilder::new()
                         .scope_id(row_id)
                         .layout(egui::Layout::left_to_right(egui::Align::Center));
-                    ui.scope_builder(builder, |ui| {
+                    let background = ui.painter().add(egui::Shape::Noop);
+                    let scope = ui.scope_builder(builder, |ui| {
                         let selected = trace.selected.as_ref().is_some_and(|row| {
                             if trace.mode == TraceMode::Fixed {
                                 same_identity(row, event)
@@ -1270,6 +1302,15 @@ impl Panels<'_> {
                                     egui::Label::new(text).sense(egui::Sense::CLICK),
                                 )
                             };
+                            if response.clicked() {
+                                let kind = trace_tools::ClickKind::from_modifiers(
+                                    &ui.input(|input| input.modifiers),
+                                );
+                                trace
+                                    .tools
+                                    .selection
+                                    .click(row.first_sequence, kind, &rows);
+                            }
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
                                 let can_filter = column.filterable()
@@ -1304,9 +1345,20 @@ impl Panels<'_> {
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
+                                let base = ViewContext {
+                                    previous: None,
+                                    ..view
+                                };
+                                trace
+                                    .tools
+                                    .context_items(ui, &rows, &row_columns, &base);
                             });
                         }
                     });
+                    if let Some(fill) = trace.tools.row_fill(row.first_sequence, ui.visuals()) {
+                        ui.painter()
+                            .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
+                    }
                     let key = (event.id.source, row.first_sequence);
                     if trace_signals::draw_children(ui, &lines, this_item, event, key, dbc, &mut trace.expansion) {
                         ui.ctx().request_repaint();
@@ -2310,6 +2362,8 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
+        self.trace.tools.reset_session();
+        self.comparison_trace.tools.reset_session();
         self.trace.bus_events.selected = None;
         self.comparison_trace.bus_events.selected = None;
         self.trace.jump_to_live_pending = false;
