@@ -322,9 +322,11 @@ impl RecordingUi {
         self.open_message = None;
         self.open_job = None;
         let path = PathBuf::from(self.open_path.trim());
+        // Imported logs replay from a temporary conversion whose sequence
+        // determinism is unverified: their bookmarks stay session-only.
         self.pending_identity = crate::trace_bookmarks::RecordingKey::of(&path)
             .ok()
-            .filter(|_| path.is_file());
+            .filter(|_| path.is_file() && crate::import::format_of(&path).is_none());
         match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),

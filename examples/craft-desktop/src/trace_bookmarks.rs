@@ -37,7 +37,11 @@ pub(crate) const MAX_NOTE_CHARS: usize = 80;
 /// Most recordings remembered in the state file; the oldest are dropped.
 const MAX_RECORDINGS: usize = 32;
 /// Largest accepted state file.
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+///
+/// Compact JSON of the worst case (32 recordings x 500 bookmarks with
+/// full-width numbers and 80-character notes) is about 5.3 MB, so the
+/// writer additionally trims the oldest recordings until the file fits.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// File name inside the user state directory.
 pub(crate) const FILE_NAME: &str = "trace-bookmarks.json";
 const FILE_VERSION: u32 = 1;
@@ -299,7 +303,12 @@ pub(crate) struct BookmarkStore {
     path: Option<PathBuf>,
     dirty: bool,
     pending_jump: Option<JumpRequest>,
-    message: Option<(String, Instant)>,
+    message: Option<(String, Instant, Option<Panel>)>,
+    /// Recordings this process changed; merged into the file on every save so
+    /// entries written by another instance survive.
+    touched: Vec<RecordingKey>,
+    /// Set when the state file was too large to read: nothing is written.
+    persistence_disabled: bool,
     edit: Option<((u64, u64), String)>,
     export_path: String,
     export_overwrite: bool,
@@ -316,6 +325,8 @@ impl Default for BookmarkStore {
             dirty: false,
             pending_jump: None,
             message: None,
+            touched: Vec::new(),
+            persistence_disabled: false,
             edit: None,
             export_path: String::new(),
             export_overwrite: false,
@@ -412,8 +423,18 @@ impl BookmarkStore {
     }
 
     fn changed(&mut self) {
-        if matches!(self.scope, Scope::Recording(_)) {
+        if let Scope::Recording(key) = &self.scope {
+            let key = key.clone();
+            self.touch(&key);
             self.dirty = true;
+        }
+    }
+
+    fn touch(&mut self, key: &RecordingKey) {
+        self.touched.retain(|known| known != key);
+        self.touched.push(key.clone());
+        while self.touched.len() > MAX_RECORDINGS * 2 {
+            self.touched.remove(0);
         }
     }
 
@@ -434,10 +455,15 @@ impl BookmarkStore {
         if let Scope::Recording(key) = &scope {
             // A file with the same path but another size or time is a
             // different file: its old bookmarks would point at other rows.
-            let before = self.archive.len();
-            self.archive
-                .retain(|entry| entry.key.path != key.path || entry.key == *key);
-            if self.archive.len() != before {
+            let stale: Vec<RecordingKey> = self
+                .archive
+                .iter()
+                .filter(|entry| entry.key.path == key.path && entry.key != *key)
+                .map(|entry| entry.key.clone())
+                .collect();
+            for old in &stale {
+                self.archive.retain(|entry| entry.key != *old);
+                self.touch(old);
                 self.dirty = true;
             }
             if let Some(entry) = self.archive.iter().find(|entry| entry.key == *key) {
@@ -461,7 +487,7 @@ impl BookmarkStore {
                 self.archive.remove(0);
             }
         }
-        self.dirty = true;
+        // Item edits already marked the store dirty; stashing changes nothing.
     }
 
     /// Requests a jump of `panel` to `sequence`, run by the app next frame.
@@ -476,63 +502,60 @@ impl BookmarkStore {
 
     /// Shows `text` next to the toolbar for a few seconds.
     pub(crate) fn notify(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), Instant::now()));
+        self.message = Some((text.into(), Instant::now(), None));
     }
 
-    /// Serializes the state file including the current recording's bookmarks.
+    /// Like [`notify`](Self::notify) but shown only in the toolbar of `panel`.
+    pub(crate) fn notify_in(&mut self, panel: Panel, text: impl Into<String>) {
+        self.message = Some((text.into(), Instant::now(), Some(panel)));
+    }
+
+    /// Serializes the full state (all remembered recordings plus the current
+    /// one) as compact JSON, trimmed to fit [`MAX_FILE_BYTES`].
+    #[cfg(test)]
     pub(crate) fn to_file_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut recordings = self.archive.clone();
+        merge_and_trim(Vec::new(), self.snapshot_all())
+    }
+
+    #[cfg(test)]
+    fn snapshot_all(&self) -> Vec<(RecordingKey, Vec<Bookmark>)> {
+        let mut all: Vec<(RecordingKey, Vec<Bookmark>)> = self
+            .archive
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.bookmarks.clone()))
+            .collect();
         if let Scope::Recording(key) = &self.scope {
-            recordings.retain(|entry| entry.key != *key);
-            if !self.items.is_empty() {
-                recordings.push(ArchivedRecording {
-                    key: key.clone(),
-                    bookmarks: self.items.clone(),
-                });
-            }
+            all.retain(|(known, _)| known != key);
+            all.push((key.clone(), self.items.clone()));
         }
-        while recordings.len() > MAX_RECORDINGS {
-            recordings.remove(0);
-        }
-        serde_json::to_vec_pretty(&FileModel {
-            version: FILE_VERSION,
-            recordings,
-        })
-        .map_err(|error| error.to_string())
+        all
+    }
+
+    /// Current content of every recording this process changed (empty list =
+    /// deleted). Cumulative, so a skipped older save loses nothing.
+    fn updates(&self) -> Vec<(RecordingKey, Vec<Bookmark>)> {
+        self.touched
+            .iter()
+            .map(|key| {
+                let items = match &self.scope {
+                    Scope::Recording(current) if current == key => self.items.clone(),
+                    _ => self
+                        .archive
+                        .iter()
+                        .find(|entry| entry.key == *key)
+                        .map(|entry| entry.bookmarks.clone())
+                        .unwrap_or_default(),
+                };
+                (key.clone(), items)
+            })
+            .collect()
     }
 
     /// Replaces the remembered recordings from state-file bytes. Invalid
     /// bookmarks are dropped, all limits are enforced; a malformed file is an
     /// error and leaves the store unchanged.
     pub(crate) fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err("bookmark file is too large".into());
-        }
-        let model: FileModel = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        if model.version != FILE_VERSION {
-            return Err(format!(
-                "unsupported bookmark file version {}",
-                model.version
-            ));
-        }
-        let mut archive = Vec::new();
-        for entry in model.recordings.into_iter().take(MAX_RECORDINGS) {
-            let mut items: Vec<Bookmark> = entry
-                .bookmarks
-                .into_iter()
-                .filter_map(Bookmark::sanitized)
-                .collect();
-            items.sort_by_key(Bookmark::key);
-            items.dedup_by_key(|bookmark| bookmark.key());
-            items.truncate(MAX_BOOKMARKS);
-            if !items.is_empty() {
-                archive.push(ArchivedRecording {
-                    key: entry.key,
-                    bookmarks: items,
-                });
-            }
-        }
-        self.archive = archive;
+        self.archive = parse_archive(bytes)?;
         Ok(())
     }
 
@@ -554,6 +577,14 @@ impl BookmarkStore {
         self.path = Some(path.clone());
         match loaded {
             Ok(()) => None,
+            Err(error) if error == TOO_LARGE => {
+                // Not written by this version (it never writes more than the
+                // cap): leave it untouched and do not overwrite it.
+                self.persistence_disabled = true;
+                Some(format!(
+                    "Bookmark file is larger than {MAX_FILE_BYTES} bytes and was left untouched; bookmarks are not saved this session."
+                ))
+            }
             Err(error) => {
                 let mut aside = path.clone().into_os_string();
                 aside.push(".bad");
@@ -574,10 +605,10 @@ impl BookmarkStore {
         let Some(path) = self.path.clone() else {
             return;
         };
-        match self.to_file_bytes() {
-            Ok(bytes) => save_in_background(path, bytes),
-            Err(error) => self.notify(format!("Bookmarks not saved: {error}")),
+        if self.persistence_disabled || self.touched.is_empty() {
+            return;
         }
+        save_in_background(path, self.updates());
     }
 
     /// CSV text of the current bookmarks (header plus one line per bookmark).
@@ -633,11 +664,77 @@ pub(crate) fn write_csv(path: &Path, text: &str, overwrite: bool) -> Result<(), 
     })
 }
 
-/// Serialises writers so an older save never lands after a newer one.
+/// Message of a file over the size cap.
+const TOO_LARGE: &str = "bookmark file is too large";
+
+fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchivedRecording>, String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    let model: FileModel = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if model.version != FILE_VERSION {
+        return Err(format!(
+            "unsupported bookmark file version {}",
+            model.version
+        ));
+    }
+    let mut archive = Vec::new();
+    for entry in model.recordings.into_iter().take(MAX_RECORDINGS) {
+        let mut items: Vec<Bookmark> = entry
+            .bookmarks
+            .into_iter()
+            .filter_map(Bookmark::sanitized)
+            .collect();
+        items.sort_by_key(Bookmark::key);
+        items.dedup_by_key(|bookmark| bookmark.key());
+        items.truncate(MAX_BOOKMARKS);
+        if !items.is_empty() {
+            archive.push(ArchivedRecording {
+                key: entry.key,
+                bookmarks: items,
+            });
+        }
+    }
+    Ok(archive)
+}
+
+/// Merges `updates` into `existing` (per recording key: an update replaces the
+/// entry, an empty update deletes it, other entries stay untouched, a stale
+/// entry of the same path with another identity is dropped), then serializes
+/// compact JSON, dropping the oldest recordings until it fits the cap.
+fn merge_and_trim(
+    mut existing: Vec<ArchivedRecording>,
+    updates: Vec<(RecordingKey, Vec<Bookmark>)>,
+) -> Result<Vec<u8>, String> {
+    for (key, bookmarks) in updates {
+        if bookmarks.is_empty() {
+            existing.retain(|entry| entry.key != key);
+        } else {
+            existing.retain(|entry| entry.key.path != key.path);
+            existing.push(ArchivedRecording { key, bookmarks });
+        }
+    }
+    while existing.len() > MAX_RECORDINGS {
+        existing.remove(0);
+    }
+    loop {
+        let bytes = serde_json::to_vec(&FileModel {
+            version: FILE_VERSION,
+            recordings: existing.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 <= MAX_FILE_BYTES || existing.is_empty() {
+            return Ok(bytes);
+        }
+        existing.remove(0);
+    }
+}
+
+/// Serialises writers inside this process; `last` is the newest ticket written.
 static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 static SAVE_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn save_in_background(path: PathBuf, bytes: Vec<u8>) {
+fn save_in_background(path: PathBuf, updates: Vec<(RecordingKey, Vec<Bookmark>)>) {
     let ticket = SAVE_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new()
         .name("bookmark-save".into())
@@ -645,14 +742,62 @@ fn save_in_background(path: PathBuf, bytes: Vec<u8>) {
             let Ok(mut last) = SAVE_LOCK.lock() else {
                 return;
             };
+            // Updates are cumulative, so a superseded save can be skipped.
             if ticket < *last {
                 return;
             }
             *last = ticket;
             // Best effort: a failed save only loses bookmarks of this change.
-            let _ = save_file(&path, &bytes);
+            let _ = save_merged(&path, updates);
         });
     drop(spawned);
+}
+
+/// Re-reads the file under an advisory lock (`<file>.lock`, also excluding
+/// other instances), merges `updates` into it and replaces it atomically.
+/// Entries of recordings this process did not change are kept as found. The
+/// lock is advisory and best effort: where the platform refuses it, the merge
+/// still narrows the lost-update window to the read-merge-rename interval.
+pub(crate) fn save_merged(
+    path: &Path,
+    updates: Vec<(RecordingKey, Vec<Bookmark>)>,
+) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
+    fs::create_dir_all(directory)?;
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(lock_name))?;
+    let _ = lock.lock();
+    let existing = match fs::File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            match parse_archive(&bytes) {
+                Ok(archive) => archive,
+                Err(error) if error == TOO_LARGE => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+                Err(_) => {
+                    let mut aside = path.as_os_str().to_owned();
+                    aside.push(".bad");
+                    let _ = fs::rename(path, PathBuf::from(aside));
+                    Vec::new()
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let bytes = merge_and_trim(existing, updates)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    save_file(path, &bytes)
 }
 
 pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -684,15 +829,21 @@ pub(crate) fn paint_marker(ui: &egui::Ui, cell: egui::Rect) {
 
 impl BookmarkStore {
     /// Toggles the bookmark of `event` and reports through the notice line.
-    pub(crate) fn toggle_event(&mut self, event: &Observed<CanFrame>, rel_ns: Option<i64>) {
+    pub(crate) fn toggle_event(
+        &mut self,
+        panel: Panel,
+        event: &Observed<CanFrame>,
+        rel_ns: Option<i64>,
+    ) {
         let text = self.toggle(Bookmark::from_event(event, rel_ns));
-        self.notify(text);
+        self.notify_in(panel, text);
     }
 
     /// Ctrl+B on the selected row of the Trace view under the pointer.
     pub(crate) fn shortcut(
         &mut self,
         ctx: &egui::Context,
+        panel: Panel,
         active: bool,
         selected: Option<(&Observed<CanFrame>, Option<i64>)>,
     ) {
@@ -707,9 +858,12 @@ impl BookmarkStore {
         });
         if pressed {
             if let Some((event, rel)) = selected {
-                self.toggle_event(event, rel);
+                self.toggle_event(panel, event, rel);
             } else {
-                self.notify("Select a row first, then press Ctrl+B to bookmark it.");
+                self.notify_in(
+                    panel,
+                    "Select a row first, then press Ctrl+B to bookmark it.",
+                );
             }
         }
     }
@@ -727,12 +881,13 @@ impl BookmarkStore {
     pub(crate) fn action_button(
         &mut self,
         ui: &mut egui::Ui,
+        panel: Panel,
         event: &Observed<CanFrame>,
         rel_ns: Option<i64>,
     ) -> bool {
         let clicked = ui.button(self.action_label(event)).clicked();
         if clicked {
-            self.toggle_event(event, rel_ns);
+            self.toggle_event(panel, event, rel_ns);
         }
         clicked
     }
@@ -741,9 +896,11 @@ impl BookmarkStore {
     /// Bookmarks list. No bookmark means no new focusable control.
     pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, panel: Panel) {
         self.poll_export();
-        if let Some((text, at)) = &self.message {
+        if let Some((text, at, target)) = &self.message {
             if at.elapsed() < Duration::from_secs(MESSAGE_SECONDS) {
-                ui.label(text);
+                if target.is_none_or(|target| target == panel) {
+                    ui.label(text);
+                }
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             } else {
                 self.message = None;
@@ -1215,5 +1372,106 @@ mod tests {
         store.request_jump(Panel::Trace, 4);
         store.switch_scope(Scope::Live);
         assert_eq!(store.take_jump(), None, "a source change cancels the jump");
+    }
+
+    fn worst_bookmark(sequence: u64) -> Bookmark {
+        Bookmark {
+            source: u64::MAX,
+            sequence: u64::MAX - sequence,
+            ticks: u64::MAX,
+            domain: u64::MAX,
+            res_num: u64::MAX,
+            res_den: u64::MAX,
+            id: u32::MAX,
+            extended: true,
+            rel_ns: Some(i64::MIN),
+            note: "\u{10FFFF}".repeat(MAX_NOTE_CHARS),
+        }
+    }
+
+    #[test]
+    fn worst_case_state_is_compact_and_fits_the_load_cap() {
+        let all: Vec<(RecordingKey, Vec<Bookmark>)> = (0..MAX_RECORDINGS as u64)
+            .map(|index| {
+                (
+                    RecordingKey {
+                        path: format!("/{index}/{}", "p".repeat(200)),
+                        size: u64::MAX,
+                        modified_ns: Some(u64::MAX),
+                    },
+                    (0..MAX_BOOKMARKS as u64).map(worst_bookmark).collect(),
+                )
+            })
+            .collect();
+        let bytes = merge_and_trim(Vec::new(), all).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_FILE_BYTES,
+            "{} bytes exceed the load cap",
+            bytes.len()
+        );
+        assert!(!bytes.contains(&b'\n'), "compact JSON");
+        let mut store = BookmarkStore::default();
+        store.load_bytes(&bytes).expect("own file must load again");
+        assert!(!store.archive.is_empty());
+    }
+
+    #[test]
+    fn trimming_drops_the_oldest_recordings_when_the_cap_is_exceeded() {
+        let huge_path = "x".repeat(MAX_FILE_BYTES as usize / 4);
+        let all: Vec<(RecordingKey, Vec<Bookmark>)> = (0..6)
+            .map(|index| (key(&format!("{index}{huge_path}"), 1), vec![bookmark(1)]))
+            .collect();
+        let bytes = merge_and_trim(Vec::new(), all).unwrap();
+        assert!(bytes.len() as u64 <= MAX_FILE_BYTES);
+        let kept = parse_archive(&bytes).unwrap();
+        assert!(kept.len() < 6 && !kept.is_empty());
+        assert!(kept.last().unwrap().key.path.starts_with('5'));
+    }
+
+    #[test]
+    fn saving_merges_with_entries_written_by_another_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        // Instance B wrote a recording meanwhile.
+        save_merged(&path, vec![(key("/b", 1), vec![bookmark(9)])]).unwrap();
+        // Instance A only changed /a and deleted nothing else.
+        let mut a = BookmarkStore::default();
+        a.attach_file(path.clone());
+        assert!(a.archive.len() == 1);
+        a.archive.clear(); // A started before B wrote.
+        a.switch_scope(Scope::Recording(key("/a", 1)));
+        a.add(bookmark(3));
+        a.flush();
+        assert!(a.touched.len() == 1);
+        save_merged(&path, a.updates()).unwrap();
+        let merged = parse_archive(&fs::read(&path).unwrap()).unwrap();
+        let paths: Vec<&str> = merged.iter().map(|e| e.key.path.as_str()).collect();
+        assert_eq!(paths, ["/b", "/a"]);
+        // Deleting A's last bookmark removes only A's entry.
+        a.remove(1, 3);
+        save_merged(&path, a.updates()).unwrap();
+        let merged = parse_archive(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].key.path, "/b");
+    }
+
+    #[test]
+    fn stashing_alone_never_marks_the_store_dirty_and_oversized_files_are_kept() {
+        let mut store = BookmarkStore::default();
+        store.switch_scope(Scope::Recording(key("/a", 1)));
+        assert!(!store.dirty);
+        store.switch_scope(Scope::Live);
+        assert!(!store.dirty, "no change, no write");
+        store.switch_scope(Scope::Recording(key("/a", 1)));
+        store.add(bookmark(1));
+        assert!(store.dirty);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        fs::write(&path, vec![b' '; MAX_FILE_BYTES as usize + 1]).unwrap();
+        let mut big = BookmarkStore::default();
+        assert!(big.attach_file(path.clone()).is_some());
+        assert!(path.exists(), "oversized file is not moved to .bad");
+        assert!(big.persistence_disabled);
     }
 }

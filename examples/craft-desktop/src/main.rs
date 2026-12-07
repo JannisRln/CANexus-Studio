@@ -567,7 +567,12 @@ impl DockContent<Panel> for Panels<'_> {
                     }
                     if let Some(event) = trace.inspected_frame(snapshot) {
                         let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
-                        trace.bookmarks.borrow_mut().action_button(ui, event, rel);
+                        trace.bookmarks.borrow_mut().action_button(
+                            ui,
+                            *self.inspector_source,
+                            event,
+                            rel,
+                        );
                     }
                 }
                 ui.label(format!("Following {}", name));
@@ -1280,7 +1285,7 @@ impl Panels<'_> {
                     .as_ref()
                     .map(|event| (event, trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp))));
                 let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
-                trace.bookmarks.borrow_mut().shortcut(ui.ctx(), active, selected);
+                trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
             }
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
@@ -1519,7 +1524,7 @@ impl Panels<'_> {
                                     .tools
                                     .context_items(ui, &rows, &row_columns, &base);
                                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
-                                if trace.bookmarks.borrow_mut().action_button(ui, event, rel) {
+                                if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
                                 }
                             });
@@ -2569,6 +2574,24 @@ impl App {
         let bookmarks = Rc::clone(&self.trace.bookmarks);
         let request = bookmarks.borrow_mut().take_jump();
         if let Some(request) = request {
+            let view = usize::from(request.panel == Panel::ComparisonTrace);
+            // A frozen view keeps its freeze, and a whole-history query is
+            // not paged by sequence: say so and leave Follow and freeze alone.
+            if self.frozen[view].is_some() {
+                bookmarks
+                    .borrow_mut()
+                    .notify_in(request.panel, "Resume the view to jump to this bookmark.");
+                bookmarks.borrow_mut().flush();
+                return;
+            }
+            if snapshot.query[view].is_some() {
+                bookmarks.borrow_mut().notify_in(
+                    request.panel,
+                    "Clear filters/sort to jump to this bookmark.",
+                );
+                bookmarks.borrow_mut().flush();
+                return;
+            }
             let retention = trace_bookmarks::Retention {
                 ram_oldest: snapshot.oldest,
                 ram_newest: snapshot.newest,
@@ -2585,7 +2608,7 @@ impl App {
                 }
                 other => {
                     if let Some(text) = other.failure_text() {
-                        bookmarks.borrow_mut().notify(text);
+                        bookmarks.borrow_mut().notify_in(request.panel, text);
                     }
                 }
             }
@@ -3699,7 +3722,7 @@ mod tests {
             &app.trace.bookmarks,
             &app.comparison_trace.bookmarks
         ));
-        app.frozen = [Some(Snapshot::default()), Some(Snapshot::default())];
+        app.frozen = [Some(Snapshot::default()), None];
         let snapshot = Snapshot {
             oldest: Some(100),
             newest: Some(200),
@@ -3715,7 +3738,7 @@ mod tests {
             SequenceAnchor::AtOrAfter(150)
         );
         assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
-        assert!(app.frozen[0].is_some() && app.frozen[1].is_none());
+        assert!(app.frozen[0].is_some(), "other view keeps its freeze");
         assert!(
             !app.comparison_trace
                 .controls
@@ -3724,14 +3747,41 @@ mod tests {
         );
         assert!(app.trace.controls.get_mut(app.trace.mode).follow);
 
+        // A frozen view is not jumped: freeze and Follow stay as they were.
+        bookmarks.borrow_mut().request_jump(Panel::Trace, 150);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen[0].is_some());
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+
+        // Evicted: no paging.
+        app.frozen[0] = None;
         bookmarks.borrow_mut().request_jump(Panel::Trace, 5);
         app.apply_bookmark_requests(&snapshot);
-        assert_eq!(
-            app.trace.page_anchor,
-            SequenceAnchor::Latest,
-            "evicted: no paging"
-        );
-        assert!(app.frozen[0].is_some());
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+    }
+
+    #[test]
+    fn bookmark_jump_with_an_active_query_changes_nothing() {
+        let mut app = App::new(false, None);
+        let mut snapshot = Snapshot {
+            oldest: Some(100),
+            newest: Some(200),
+            ..Snapshot::default()
+        };
+        snapshot.query[0] = Some(Arc::new(trace_query_view::QueryView {
+            stats: Arc::from(Vec::new()),
+            state: Default::default(),
+        }));
+        app.trace
+            .bookmarks
+            .borrow_mut()
+            .request_jump(Panel::Trace, 150);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+        assert!(app.frozen[0].is_none());
     }
 
     #[test]
