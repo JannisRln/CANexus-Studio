@@ -18,7 +18,7 @@ use canexus_core::{
 
 use crate::{
     diagnostics::parse_hex_bytes,
-    send_engine::{RowId, RowJob, Schedule, VIRTUAL_CHANNELS},
+    send_engine::{RowId, RowJob, Schedule, MAX_DESKTOP_CHANNELS, VIRTUAL_CHANNELS},
 };
 
 /// Maximum rows in the frame list.
@@ -268,8 +268,8 @@ impl SendRow {
         if !self.enabled {
             return Err("Row is disabled".into());
         }
-        if !VIRTUAL_CHANNELS.contains(&self.channel) {
-            return Err("Only virtual channels can transmit".into());
+        if self.channel >= MAX_DESKTOP_CHANNELS {
+            return Err(format!("CAN {} is not a desktop channel", self.channel + 1));
         }
         let channel = ChannelId::new(self.channel);
         let schedule = self.schedule()?;

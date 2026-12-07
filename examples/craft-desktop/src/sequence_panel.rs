@@ -310,6 +310,7 @@ impl SequencePanel {
     ) -> Option<SeqAction> {
         let id = self.sequences[index].id;
         let blocker = self.start_blocker(index, rows, armed, link);
+        let channels = link.map_or_else(|| VIRTUAL_CHANNELS.to_vec(), |l| l.target().channels());
         let active = self.is_active(id);
         let status = self.status.get(&id).cloned();
         let validation = self.sequences[index].validate(rows);
@@ -352,7 +353,7 @@ impl SequencePanel {
             if let Some(error) = &validation.definition {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            steps_ui(ui, sequence, rows, &validation, library, filter);
+            steps_ui(ui, sequence, rows, &channels, &validation, library, filter);
             status_ui(ui, status.as_ref());
         });
         action
@@ -409,6 +410,7 @@ fn steps_ui(
     ui: &mut egui::Ui,
     sequence: &mut SequenceDraft,
     rows: &[SendRow],
+    channels: &[u32],
     validation: &Validation,
     library: &DbcLibrary,
     filter: &mut String,
@@ -421,7 +423,16 @@ fn steps_ui(
         ui.push_id(("step", index), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("{number}."));
-                step_fields(ui, step, rows, count, library, filter, (&name, number));
+                step_fields(
+                    ui,
+                    step,
+                    rows,
+                    channels,
+                    count,
+                    library,
+                    filter,
+                    (&name, number),
+                );
                 let up = ui.add_enabled(index > 0, egui::Button::new("Up"));
                 let up = up.accessible_name(format!("Move step {number} of {name} up"));
                 if up.clicked() {
@@ -462,17 +473,19 @@ fn steps_ui(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_fields(
     ui: &mut egui::Ui,
     step: &mut StepDraft,
     rows: &[SendRow],
+    channels: &[u32],
     count: usize,
     library: &DbcLibrary,
     filter: &mut String,
     (name, number): (&str, usize),
 ) {
     match step {
-        StepDraft::Send(source) => send_fields(ui, source, rows, (name, number)),
+        StepDraft::Send(source) => send_fields(ui, source, rows, channels, (name, number)),
         StepDraft::Wait { ms } => {
             ui.label("Wait");
             ui.add(
@@ -526,6 +539,7 @@ fn send_fields(
     ui: &mut egui::Ui,
     source: &mut FrameSource,
     rows: &[SendRow],
+    channels: &[u32],
     (name, number): (&str, usize),
 ) {
     ui.label("Send");
@@ -558,7 +572,7 @@ fn send_fields(
             .selected_text(format!("CAN {}", row.channel + 1))
             .width(70.0)
             .show_ui(ui, |ui| {
-                for channel in VIRTUAL_CHANNELS {
+                for channel in channels.iter().copied() {
                     ui.selectable_value(&mut row.channel, channel, format!("CAN {}", channel + 1));
                 }
             });

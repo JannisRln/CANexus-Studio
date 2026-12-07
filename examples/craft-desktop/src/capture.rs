@@ -1,6 +1,9 @@
 use crate::{
-    hardware_source::{fatal_text, HardwareRequest, HardwareStatus, TxBridge, HARDWARE_CHANNEL},
-    recording_controller::{CaptureClock, RecordingTap, CHANNELS, CLOCK_DOMAIN},
+    hardware_source::{
+        fatal_text, new_bus_off, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
+        TxBridge,
+    },
+    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
@@ -21,10 +24,7 @@ use canexus_core::{
     virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
 };
-use canexus_hardware::{
-    worker::{CaptureWorker, WorkerConfig},
-    OpenMode,
-};
+use canexus_hardware::worker::{CaptureWorker, Phase, WorkerConfig};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -308,10 +308,10 @@ pub struct TxLink {
     safety: Arc<AtomicU8>,
     /// Where this session transmits.
     target: TxTarget,
-    /// The adapter's transmit handle once a hardware worker runs. Disarming
-    /// through it is an atomic store plus a thread wake (never a driver
-    /// call), so the UI thread may do it directly.
-    adapter: Arc<Mutex<Option<canexus_hardware::worker::TxHandle>>>,
+    /// The adapters' transmit handles once the hardware workers run (one per
+    /// channel). Disarming through them is an atomic store plus a thread wake
+    /// (never a driver call), so the UI thread may do it directly.
+    adapters: Arc<Mutex<Vec<canexus_hardware::worker::TxHandle>>>,
 }
 
 /// Safety flag: stop every job.
@@ -365,13 +365,13 @@ impl TxLink {
     /// Requests disarming (and stopping every job). Never lost, see
     /// [`Self::request_stop_all`].
     pub fn request_disarm(&self) {
-        // Stop the adapter first: frames already queued are reported
+        // Stop every adapter first: frames already queued are reported
         // `Disarmed` without being sent, before the capture thread reacts.
-        if let Some(handle) = self
-            .adapter
+        for handle in self
+            .adapters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
+            .iter()
         {
             handle.disarm();
         }
@@ -406,7 +406,7 @@ impl TxLink {
             jobs: JobRegistry::default(),
             safety: Arc::new(AtomicU8::new(0)),
             target: TxTarget::Virtual,
-            adapter: Arc::default(),
+            adapters: Arc::default(),
         };
         (link, receiver)
     }
@@ -527,7 +527,7 @@ pub struct Capture {
     thread: JoinHandle<()>,
     tx: TxLink,
     triggers: TriggerLink,
-    hardware: Arc<Mutex<Option<HardwareStatus>>>,
+    hardware: Arc<Mutex<Vec<HardwareStatus>>>,
 }
 
 impl Capture {
@@ -581,9 +581,9 @@ impl Capture {
             CaptureSource::Hardware(request) => request.target(),
         };
         let worker_target = target.clone();
-        let adapter_slot: Arc<Mutex<Option<canexus_hardware::worker::TxHandle>>> = Arc::default();
+        let adapter_slot: Arc<Mutex<Vec<canexus_hardware::worker::TxHandle>>> = Arc::default();
         let worker_adapter = Arc::clone(&adapter_slot);
-        let hardware = Arc::new(Mutex::new(None));
+        let hardware = Arc::new(Mutex::new(Vec::new()));
         let worker_hardware = Arc::clone(&hardware);
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
@@ -607,7 +607,7 @@ impl Capture {
                     status: &worker_status,
                     safety: &worker_safety,
                     jobs: &worker_jobs,
-                    adapter: &worker_adapter,
+                    adapters: &worker_adapter,
                 };
                 let triggers = TriggerPort {
                     commands: &trigger_receiver,
@@ -642,7 +642,7 @@ impl Capture {
                 jobs,
                 safety,
                 target,
-                adapter: adapter_slot,
+                adapters: adapter_slot,
             },
             hardware,
             triggers: TriggerLink {
@@ -660,9 +660,18 @@ impl Capture {
         self.tx.clone()
     }
 
-    /// Latest hardware health, if this session captures from an adapter.
+    /// Latest health of the first hardware channel, if this session captures
+    /// from an adapter.
+    #[cfg(test)]
     #[must_use]
     pub fn hardware_status(&self) -> Option<HardwareStatus> {
+        self.hardware_statuses().into_iter().next()
+    }
+
+    /// Latest health of every hardware channel (empty for a virtual session),
+    /// in assignment order.
+    #[must_use]
+    pub fn hardware_statuses(&self) -> Vec<HardwareStatus> {
         self.hardware
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -702,7 +711,7 @@ struct TxPort<'a> {
     status: &'a Mutex<TxStatus>,
     safety: &'a AtomicU8,
     jobs: &'a JobRegistry,
-    adapter: &'a Mutex<Option<canexus_hardware::worker::TxHandle>>,
+    adapters: &'a Mutex<Vec<canexus_hardware::worker::TxHandle>>,
 }
 
 /// Worker-side ends of the trigger channel and status slot.
@@ -878,6 +887,7 @@ fn start_spill(
     request: &SpillRequest,
     anchor_unix_ns: u64,
     capture_clock: CaptureClock,
+    channels: &[u32],
 ) -> Result<TraceSpill, String> {
     let clock = PcapNgClock {
         domain: CLOCK_DOMAIN,
@@ -888,7 +898,7 @@ fn start_spill(
     TraceSpill::start(SpillConfig {
         directory: request.directory.clone(),
         source: SOURCE,
-        interfaces: CHANNELS
+        interfaces: channels
             .iter()
             .map(|&channel| PcapNgInterface {
                 source: SOURCE,
@@ -909,54 +919,360 @@ fn start_spill(
     })
 }
 
-/// The running hardware channel of a session (worker-thread owned).
-struct HardwareRuntime {
+/// Source ids of the per-channel relay sessions of a multi-channel hardware
+/// capture (the main session keeps [`SOURCE`]).
+const RELAY_SOURCE_BASE: u64 = 100;
+/// Longest wait for one channel to open before the start is abandoned.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Poll period while waiting for a channel to open.
+const OPEN_POLL: Duration = Duration::from_millis(2);
+/// Flush period of a relay session (the main session adds its own).
+const RELAY_FLUSH: Duration = Duration::from_millis(3);
+
+/// One hardware channel of a session (worker-thread owned).
+struct ChannelRuntime {
     worker: CaptureWorker,
+    request: ChannelRequest,
+    /// Receiver side of this channel's relay session; `None` when the worker
+    /// feeds the main session directly (single channel).
+    relay: Option<RelayLeg>,
+    bus_reports: u64,
+}
+
+impl ChannelRuntime {
+    fn status(&self, health: canexus_hardware::worker::Health) -> HardwareStatus {
+        HardwareStatus {
+            health,
+            mode: self.request.mode,
+            label: self.request.device_label(),
+            desktop_channel: self.request.desktop_channel,
+        }
+    }
+}
+
+/// A private capture session of one channel of a multi-channel capture. The
+/// vendor sequence numbers of channels are independent and the trace history
+/// accepts one monotonic sequence per source, so the capture thread merges
+/// the channels into the main session with fresh sequence numbers.
+struct RelayLeg {
+    session: CaptureSession,
+    receiver: Subscription,
+}
+
+/// The running hardware channels of a session (worker-thread owned).
+struct HardwareRuntime {
+    channels: Vec<ChannelRuntime>,
     bridge: TxBridge<canexus_hardware::worker::TxHandle>,
-    mode: OpenMode,
-    label: String,
-    seen_frames: u64,
+    /// Next sequence number of the main session (relay mode only).
+    relay_sequence: u64,
+    /// Events the relay could not admit to the main session.
+    relay_rejected: u64,
+    /// Frames received by all channels at the last publication.
+    seen_total: u64,
     last_publish: Duration,
 }
 
-/// Loads the driver, rediscovers the channel by identity and starts the
-/// hardware worker. Runs on the capture thread; the UI never waits for it.
+/// Why opening the hardware channels failed.
+fn start_failure(channel: &ChannelRequest, reason: &str, closed: usize) -> String {
+    if closed == 0 {
+        format!("{}: {reason}", channel.label())
+    } else {
+        format!(
+            "{}: {reason}. The {closed} channel(s) opened before it were closed again; \
+             nothing was captured",
+            channel.label()
+        )
+    }
+}
+
+/// Creates the private session of one channel of a multi-channel capture.
+fn relay_leg(
+    config: &SessionConfig,
+    budget: &BatchBudget,
+    source: SourceId,
+) -> Result<RelayLeg, String> {
+    let relay_config = SessionConfig {
+        flush_after: RELAY_FLUSH,
+        ..*config
+    };
+    let session = CaptureSession::start(relay_config, budget.clone(), &[source])
+        .map_err(|error| format!("Cannot start the channel's capture queue: {error:?}"))?;
+    let receiver = session
+        .subscribe(source, CAPTURE_QUEUE_BATCHES)
+        .map_err(|error| format!("Cannot start the channel's capture queue: {error:?}"))?;
+    Ok(RelayLeg { session, receiver })
+}
+
+/// Stops (and joins) every worker started so far. Used by the all-or-nothing
+/// start, so no channel stays open after a failed start.
+fn close_all(started: &mut [ChannelRuntime]) {
+    for channel in started.iter() {
+        channel.worker.request_stop();
+    }
+    for channel in started.iter_mut() {
+        let _ = channel.worker.stop();
+    }
+}
+
+/// Waits until the worker has opened its channel. `Err` carries the vendor
+/// reason (open failed) or a cancellation/timeout text.
+fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(), String> {
+    let began = Instant::now();
+    loop {
+        let health = worker.health();
+        // The capabilities are published only by a successful open.
+        if health.caps.is_some() {
+            return Ok(());
+        }
+        if health.phase != Phase::Starting {
+            return Err(fatal_text(&health).unwrap_or_else(|| "the channel did not open".into()));
+        }
+        match command.recv_timeout(OPEN_POLL) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the capture was stopped while the channel was opening".into());
+            }
+        }
+        if began.elapsed() >= OPEN_TIMEOUT {
+            return Err(format!(
+                "the driver did not open the channel within {} s",
+                OPEN_TIMEOUT.as_secs()
+            ));
+        }
+    }
+}
+
+/// Loads the driver, rediscovers every channel by identity and starts one
+/// hardware worker per channel, one after the other. All-or-nothing: when a
+/// channel fails to open, the ones already opened are closed again and the
+/// error names the failed channel and the reason. Runs on the capture
+/// thread; the UI never waits for it.
 fn start_hardware(
     request: &HardwareRequest,
-    input: canexus_core::session::TypedCaptureInput<CanFrame>,
+    input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+    config: &SessionConfig,
+    budget: &BatchBudget,
+    command: &mpsc::Receiver<()>,
 ) -> Result<HardwareRuntime, String> {
-    let adapter = request.driver.load()?;
-    let devices = adapter
+    request.validate()?;
+    let first = request.driver.load()?;
+    let devices = first
         .discover()
         .map_err(|error| crate::hardware_source::describe_error(&error))?;
-    let device = devices
-        .into_iter()
-        .find(|d| {
-            d.channel == request.device.channel
-                && d.device_id == request.device.device_id
-                && d.controller == request.device.controller
-        })
-        .ok_or_else(|| {
-            crate::hardware_source::describe_status(canexus_hardware::status::NOT_FOUND)
-        })?;
-    let config = WorkerConfig {
-        device,
-        timing: request.timing,
-        mode: request.mode,
-        source: SOURCE,
-        channel: ChannelId::new(HARDWARE_CHANNEL),
-        domain: CLOCK_DOMAIN,
-    };
-    let worker = CaptureWorker::start(adapter, config, input)
-        .map_err(|error| format!("Cannot start the hardware worker: {error}"))?;
+    // Resolve every identity before anything is opened.
+    let mut resolved = Vec::with_capacity(request.channels.len());
+    for channel in &request.channels {
+        let device = devices
+            .iter()
+            .copied()
+            .find(|d| {
+                d.channel == channel.device.channel
+                    && d.device_id == channel.device.device_id
+                    && d.controller == channel.device.controller
+            })
+            .ok_or_else(|| {
+                start_failure(
+                    channel,
+                    &crate::hardware_source::describe_status(canexus_hardware::status::NOT_FOUND),
+                    0,
+                )
+            })?;
+        resolved.push(device);
+    }
+    let relay = request.channels.len() > 1;
+    let mut adapter = Some(first);
+    let mut started: Vec<ChannelRuntime> = Vec::with_capacity(request.channels.len());
+    for (index, (channel, device)) in request.channels.iter().zip(resolved).enumerate() {
+        let opened = started.len();
+        let adapter = match adapter.take() {
+            Some(adapter) => adapter,
+            None => match request.driver.load() {
+                Ok(adapter) => adapter,
+                Err(reason) => {
+                    close_all(&mut started);
+                    return Err(start_failure(channel, &reason, opened));
+                }
+            },
+        };
+        let (leg, worker_input, source) = if relay {
+            let source = SourceId::new(RELAY_SOURCE_BASE + u64::try_from(index).unwrap_or(0));
+            match relay_leg(config, budget, source) {
+                Ok(leg) => {
+                    let worker_input = leg.session.input();
+                    (Some(leg), worker_input, source)
+                }
+                Err(reason) => {
+                    close_all(&mut started);
+                    return Err(start_failure(channel, &reason, opened));
+                }
+            }
+        } else {
+            (None, input.clone(), SOURCE)
+        };
+        let worker_config = WorkerConfig {
+            device,
+            timing: channel.timing,
+            mode: channel.mode,
+            source,
+            channel: ChannelId::new(channel.desktop_channel),
+            domain: CLOCK_DOMAIN,
+        };
+        let worker = match CaptureWorker::start(adapter, worker_config, worker_input) {
+            Ok(worker) => worker,
+            Err(error) => {
+                close_all(&mut started);
+                return Err(start_failure(
+                    channel,
+                    &format!("Cannot start the hardware worker: {error}"),
+                    opened,
+                ));
+            }
+        };
+        if let Err(reason) = wait_open(&worker, command) {
+            let mut worker = worker;
+            let _ = worker.stop();
+            close_all(&mut started);
+            return Err(start_failure(channel, &reason, opened));
+        }
+        started.push(ChannelRuntime {
+            worker,
+            request: *channel,
+            relay: leg,
+            bus_reports: 0,
+        });
+    }
+    let bridge = TxBridge::with_channels(
+        started
+            .iter()
+            .map(|c| BridgeChannel {
+                channel: c.request.desktop_channel,
+                label: c.request.device_label(),
+                transmit: c.request.transmit(),
+                backend: c.worker.tx(),
+            })
+            .collect(),
+    );
     Ok(HardwareRuntime {
-        bridge: TxBridge::new(worker.tx()),
-        worker,
-        mode: request.mode,
-        label: request.label(),
-        seen_frames: 0,
+        channels: started,
+        bridge,
+        relay_sequence: 0,
+        relay_rejected: 0,
+        seen_total: 0,
         last_publish: Duration::ZERO,
     })
+}
+
+impl HardwareRuntime {
+    /// Whether the channels feed the main session through relay sessions.
+    fn relays(&self) -> bool {
+        self.channels.iter().any(|c| c.relay.is_some())
+    }
+
+    /// Events lost between the channels and the main session (relay mode):
+    /// relay ingest rejections, relay queue drops and main-session refusals.
+    fn relay_loss(&self) -> u64 {
+        self.channels.iter().filter_map(|c| c.relay.as_ref()).fold(
+            self.relay_rejected,
+            |total, leg| {
+                total
+                    .saturating_add(
+                        leg.session
+                            .status()
+                            .sources
+                            .first()
+                            .map_or(0, |source| source.ingest.rejected_events),
+                    )
+                    .saturating_add(
+                        leg.receiver
+                            .status()
+                            .map_or(0, |status| status.delivery.dropped_events),
+                    )
+            },
+        )
+    }
+
+    /// Moves the events the relay sessions published into the main session,
+    /// merged by hardware timestamp and renumbered. Bounded by the relay
+    /// queues; never blocks.
+    fn pump_relay(
+        &mut self,
+        input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+    ) -> Result<(), String> {
+        let mut events: Vec<Observed<CanFrame>> = Vec::new();
+        for leg in self.channels.iter().filter_map(|c| c.relay.as_ref()) {
+            while let Ok(delivery) = leg.receiver.recv_timeout(Duration::ZERO) {
+                events.extend_from_slice(delivery.batch.events());
+            }
+        }
+        self.relay_events(input, events)
+    }
+
+    fn relay_events(
+        &mut self,
+        input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+        mut events: Vec<Observed<CanFrame>>,
+    ) -> Result<(), String> {
+        // One adapter, one clock: a stable sort by ticks restores the bus
+        // order across channels within this pass.
+        events.sort_by_key(|event| event.timestamp.ticks);
+        for mut event in events {
+            event.id.source = SOURCE;
+            event.id.sequence = self.relay_sequence;
+            self.relay_sequence = self
+                .relay_sequence
+                .checked_add(1)
+                .ok_or("Capture sequence exhausted")?;
+            match input.submit(input.generation(), event) {
+                Ok(()) => {}
+                Err(SessionError::Ingest(
+                    IngestError::BatchBudgetExhausted | IngestError::BatchAllocationFailed,
+                )) => self.relay_rejected = self.relay_rejected.saturating_add(1),
+                Err(error) => return Err(format!("Capture input failed: {error:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Joins every worker (closing the channels) and drains the relay
+    /// sessions into the main session. The main session must outlive this.
+    fn stop(
+        &mut self,
+        input: &canexus_core::session::TypedCaptureInput<CanFrame>,
+        grace: Duration,
+    ) -> Result<(), String> {
+        for channel in &self.channels {
+            channel.worker.request_stop();
+        }
+        for channel in &mut self.channels {
+            let _ = channel.worker.stop();
+        }
+        let mut result = Ok(());
+        for index in 0..self.channels.len() {
+            let Some(leg) = self.channels[index].relay.take() else {
+                continue;
+            };
+            let mut events: Vec<Observed<CanFrame>> = Vec::new();
+            thread::scope(|scope| {
+                scope.spawn(|| leg.session.stop());
+                while let Ok(delivery) = leg.receiver.recv_timeout(grace) {
+                    events.extend_from_slice(delivery.batch.events());
+                }
+            });
+            if let Err(error) = self.relay_events(input, events) {
+                result = Err(error);
+            }
+            self.channels[index].relay = Some(leg);
+        }
+        result
+    }
+
+    /// Latest health of every channel.
+    fn statuses(&self) -> Vec<HardwareStatus> {
+        self.channels
+            .iter()
+            .map(|c| c.status(c.worker.health()))
+            .collect()
+    }
 }
 
 /// Hardware timestamps are raw driver ticks: anchor the recording and spill
@@ -978,7 +1294,12 @@ fn adopt_hardware_clock(
     tap.mark_epoch_now();
     tap.set_awaiting_first_frame(false);
     if let Some(request) = spill_request {
-        let started = Arc::new(start_spill(request, tap.epoch().unwrap_or(0), tap.clock())?);
+        let started = Arc::new(start_spill(
+            request,
+            tap.epoch().unwrap_or(0),
+            tap.clock(),
+            &tap.channels(),
+        )?);
         history.set_eviction_sink(Some(started.sink().into_eviction_sink()));
         history.set_pressure_loss_sink(Some(started.sink().into_pressure_sink()));
         *spill = Some(started);
@@ -1008,7 +1329,7 @@ const HARDWARE_WAIT: Duration = Duration::from_millis(2);
 fn run(
     source: &CaptureSource,
     target: &TxTarget,
-    hardware_status: &Mutex<Option<HardwareStatus>>,
+    hardware_status: &Mutex<Vec<HardwareStatus>>,
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
@@ -1041,7 +1362,15 @@ fn run(
     } else {
         0
     };
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches)
+    // Every channel of a multi-channel capture owns a relay queue that
+    // charges the same budget.
+    let relay_batches = match source {
+        CaptureSource::Hardware(request) if request.channels.len() > 1 => {
+            request.channels.len() * (CAPTURE_QUEUE_BATCHES + 2)
+        }
+        _ => 0,
+    };
+    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches)
         .checked_mul(batch_bytes)
         .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
@@ -1062,11 +1391,18 @@ fn run(
     let input = session.input();
     let mut hw = match source {
         CaptureSource::Virtual => None,
-        CaptureSource::Hardware(request) => Some(start_hardware(request, session.input())?),
+        CaptureSource::Hardware(request) => {
+            Some(start_hardware(request, &input, &config, &budget, command)?)
+        }
     };
     if let Some(hw) = &hw {
-        *tx.adapter.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(hw.bridge.backend_handle());
+        *tx.adapters.lock().unwrap_or_else(PoisonError::into_inner) = hw.bridge.backend_handles();
+        tap.set_channels(
+            hw.channels
+                .iter()
+                .map(|c| c.request.desktop_channel)
+                .collect(),
+        );
         tap.set_awaiting_first_frame(true);
     }
     let mut hw_error: Option<String> = None;
@@ -1104,6 +1440,7 @@ fn run(
                 request,
                 tap.epoch().unwrap_or(0),
                 tap.clock(),
+                &tap.channels(),
             )?));
         }
     }
@@ -1198,22 +1535,41 @@ fn run(
         if let Some(hw) = &mut hw {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
+            if hw.relays() {
+                hw.pump_relay(&input)?;
+            }
             if now >= hw.last_publish + STATUS_INTERVAL {
                 hw.last_publish = now;
-                let health = hw.worker.health();
-                if health.received_frames != hw.seen_frames {
-                    hw.seen_frames = health.received_frames;
+                let mut fatal = None;
+                let mut received = 0_u64;
+                let mut statuses = Vec::with_capacity(hw.channels.len());
+                let mut bus_off = None;
+                for channel in &mut hw.channels {
+                    let health = channel.worker.health();
+                    received = received.saturating_add(health.received_frames);
+                    if fatal.is_none() {
+                        fatal = fatal_text(&health)
+                            .map(|text| format!("{}: {text}", channel.request.label()));
+                    }
+                    if new_bus_off(&health, channel.bus_reports) {
+                        bus_off.get_or_insert(channel.request.desktop_channel);
+                    }
+                    channel.bus_reports = health.bus_status_reports;
+                    statuses.push(channel.status(health));
+                }
+                if let Some(channel) = bus_off {
+                    hw.bridge.bus_off(&mut runtime.engine, channel, now);
+                }
+                if received != hw.seen_total {
+                    hw.seen_total = received;
                     publish_at.get_or_insert(now + PUBLISH_DELAY);
                 }
-                let fatal = fatal_text(&health);
                 *hardware_status
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(HardwareStatus {
-                    health,
-                    mode: hw.mode,
-                    label: hw.label.clone(),
-                });
+                    .unwrap_or_else(PoisonError::into_inner) = statuses;
                 if let Some(text) = fatal {
+                    // A fault on any channel ends the capture and, through
+                    // the disarm below, all transmission.
                     hw_error = Some(text);
                     break;
                 }
@@ -1238,7 +1594,10 @@ fn run(
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
             }
-            tap.note_loss(upstream_loss(&session, &receiver));
+            tap.note_loss(
+                upstream_loss(&session, &receiver)
+                    .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+            );
             history
                 .trim_for_headroom(
                     &budget,
@@ -1294,17 +1653,15 @@ fn run(
     }
     drop(runtime);
     if let Some(hw) = &mut hw {
-        // Closes the channel and joins the hardware thread; the session must
-        // outlive it so no frame is submitted into a stopped session.
-        let _ = hw.worker.stop();
-        let final_health = hw.worker.health();
+        // Closes the channels and joins the hardware threads; the session must
+        // outlive them so no frame is submitted into a stopped session. A
+        // multi-channel capture then drains its relay queues into the main
+        // session.
+        let drained = hw.stop(&input, config.stop_grace);
         *hardware_status
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(HardwareStatus {
-            health: final_health,
-            mode: hw.mode,
-            label: hw.label.clone(),
-        });
+            .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
+        drained?;
     }
     thread::scope(|scope| {
         scope.spawn(|| session.stop());
@@ -2756,7 +3113,7 @@ mod tests {
                 status: &status,
                 safety: &link.safety,
                 jobs: &link.jobs,
-                adapter: &link.adapter,
+                adapters: &link.adapters,
             };
             publish_test_row(&link, Schedule::OneShot);
             let mut engine = TxEngine::new();
@@ -2828,29 +3185,43 @@ mod tests {
 
     // ---- Hardware path against the mock shim (CANEXUS_TEST_SHIM) ----
 
-    use canexus_hardware::{worker::Phase, Device, Timing};
+    use crate::hardware_source::{ChannelRequest, HARDWARE_CHANNEL};
+    use canexus_hardware::{worker::Phase, Device, OpenMode, Timing};
 
-    fn mock_request(mode: OpenMode) -> HardwareRequest {
+    /// One mock channel per mode; the mock lists a single device, which the
+    /// test opens once per desktop channel (CAN 1, CAN 2, ...).
+    fn mock_request(modes: &[OpenMode]) -> HardwareRequest {
         let shim = std::env::var_os("CANEXUS_TEST_SHIM")
             .map(PathBuf::from)
             .expect("CANEXUS_TEST_SHIM names the mock shim");
         HardwareRequest {
             driver: crate::hardware_source::DriverSource::Shim(shim),
-            device: Device {
-                channel: 42,
-                device_id: 123,
-                controller: 1,
-                capabilities: 1,
-            },
-            timing: Timing {
-                nominal_bitrate: 500_000,
-                ..Timing::default()
-            },
-            mode,
+            channels: modes
+                .iter()
+                .zip(0_u32..)
+                .map(|(&mode, desktop_channel)| ChannelRequest {
+                    device: Device {
+                        channel: 42,
+                        device_id: 123,
+                        controller: 1,
+                        capabilities: 1,
+                    },
+                    timing: Timing {
+                        nominal_bitrate: 500_000,
+                        ..Timing::default()
+                    },
+                    mode,
+                    desktop_channel,
+                })
+                .collect(),
         }
     }
 
     fn start_hardware_capture(mode: OpenMode) -> (Capture, Arc<Mutex<Snapshot>>) {
+        start_multi_capture(&[mode])
+    }
+
+    fn start_multi_capture(modes: &[OpenMode]) -> (Capture, Arc<Mutex<Snapshot>>) {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let capture = Capture::start_with_source(
             Arc::clone(&snapshot),
@@ -2859,7 +3230,7 @@ mod tests {
             RecordingTap::new(),
             None,
             None,
-            CaptureSource::Hardware(mock_request(mode)),
+            CaptureSource::Hardware(mock_request(modes)),
         )
         .unwrap();
         (capture, snapshot)
@@ -2936,7 +3307,13 @@ mod tests {
         });
         // The UI-side disarm reaches the adapter at once (no capture-thread
         // round trip): the handle is disarmed before the call returns.
-        let handle = tx.adapter.lock().unwrap().clone().expect("adapter handle");
+        let handle = tx
+            .adapters
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("adapter handle");
         assert!(handle.is_armed());
         tx.request_disarm();
         assert!(!handle.is_armed(), "adapter disarmed synchronously");
@@ -2954,5 +3331,89 @@ mod tests {
         let status = capture.hardware_status().unwrap();
         assert!(!status.health.tx_armed);
         assert!(tx.status().disposed && !tx.status().armed);
+    }
+
+    fn frame_start(row: RowId, channel: u32) -> TxCommand {
+        TxCommand::Start {
+            row,
+            job: RowJob::Frame {
+                channel: ChannelId::new(channel),
+                frame: CanFrame::new(
+                    CanId::standard(TEST_ID).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[7],
+                )
+                .unwrap(),
+                schedule: Schedule::OneShot,
+            },
+        }
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn two_channels_round_trip_with_one_arm_and_distinct_channels() {
+        let (mut capture, snapshot) =
+            start_multi_capture(&[OpenMode::Transmit, OpenMode::Transmit]);
+        let tx = capture.tx();
+        assert_eq!(tx.target().channels(), vec![0, 1]);
+        assert_eq!(capture.hardware_statuses().len().max(2), 2);
+        // One arm covers both channels.
+        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("armed", || tx.status().armed);
+        wait_until("both adapters armed", || {
+            let statuses = capture.hardware_statuses();
+            statuses.len() == 2 && statuses.iter().all(|s| s.health.tx_armed)
+        });
+        tx.send(frame_start(1, 0)).unwrap();
+        tx.send(frame_start(2, 1)).unwrap();
+        // Each echo carries the channel of its row.
+        wait_until("an echo on each channel", || {
+            let snapshot = snapshot.lock().unwrap();
+            [0_u32, 1].iter().all(|channel| {
+                snapshot.rows.iter().any(|row| {
+                    row.direction == EventDirection::Tx && row.channel == ChannelId::new(*channel)
+                })
+            })
+        });
+        // A channel without hardware is refused per row.
+        tx.send(frame_start(3, 2)).unwrap();
+        wait_until("the row refusal", || {
+            tx.status()
+                .rows
+                .get(&3)
+                .and_then(|row| row.error.clone())
+                .is_some_and(|error| error.contains("not assigned"))
+        });
+        // The UI-side disarm reaches every adapter before the call returns.
+        let handles = tx.adapters.lock().unwrap().clone();
+        assert_eq!(handles.len(), 2);
+        assert!(handles.iter().all(|h| h.is_armed()));
+        tx.request_disarm();
+        assert!(handles.iter().all(|h| !h.is_armed()));
+        stop_and_wait(&mut capture);
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn failed_open_of_a_later_channel_rolls_everything_back() {
+        let mut request = mock_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
+        // The mock refuses unknown identities when opening.
+        request.channels[1].device.channel = 7;
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start_with_source(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            None,
+            CaptureSource::Hardware(request),
+        )
+        .unwrap();
+        wait_until("the capture to end", || capture.is_finished());
+        let error = snapshot.lock().unwrap().error.clone().unwrap();
+        assert!(error.contains("CAN 2"), "{error}");
+        assert!(snapshot.lock().unwrap().rows.is_empty());
     }
 }
