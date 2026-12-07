@@ -771,8 +771,16 @@ mod tests {
         );
         let emissions = engine.step(at(0), 8);
         assert_eq!(emissions.len(), 2);
-        let pending = emissions.iter().find(|e| e.frame.id().raw() == 0x100).unwrap().request;
-        let other = emissions.iter().find(|e| e.frame.id().raw() == 0x200).unwrap().request;
+        let pending = emissions
+            .iter()
+            .find(|e| e.frame.id().raw() == 0x100)
+            .unwrap()
+            .request;
+        let other = emissions
+            .iter()
+            .find(|e| e.frame.id().raw() == 0x200)
+            .unwrap()
+            .request;
         assert!(engine.may_dispatch(pending));
         engine.apply(TxCommand::SeqStop(1), at(1));
         assert_eq!(state(&engine), SeqState::Cancelled);
