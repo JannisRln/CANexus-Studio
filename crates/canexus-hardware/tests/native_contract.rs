@@ -56,6 +56,8 @@ fn dynamic_driver_lifecycle() {
     };
     assert_eq!(third.timestamp.quality, TimestampQuality::Discontinuous);
     assert!(matches!(port.poll(), Ok(Poll::BusStatus(8))));
+    // ABI 2 carries no event payload: shim adapters report no typed bus event.
+    assert!(port.take_bus_event().is_none());
     assert!(matches!(port.poll(), Ok(Poll::Empty)));
     assert!(matches!(port.poll(), Err(Error::Driver(99))));
     assert!(matches!(port.poll(), Err(Error::Faulted)));
@@ -119,6 +121,10 @@ fn worker_routes_frames_and_reports_driver_loss_out_of_band() {
     assert_eq!(health.submitted_frames, 3);
     assert_eq!(health.driver_overflow_reports, 1);
     assert_eq!(health.bus_status_reports, 1);
+    // Shim adapters surface no typed bus events (nothing queued, nothing lost).
+    let mut seen = 0;
+    worker.drain_bus_events(16, |_| seen += 1);
+    assert_eq!((seen, worker.bus_events_dropped()), (0, 0));
     assert_eq!(health.fault, Some(Fault::Driver(99)));
     assert_eq!(health.close_fault, None);
     assert_eq!(session.stop().sources[0].ingest.accepted_events, 3);

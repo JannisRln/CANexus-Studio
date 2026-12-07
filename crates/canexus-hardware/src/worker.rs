@@ -12,8 +12,8 @@ use std::{
 };
 
 use canexus_core::{
-    can::{CanFrame, CanFrameError},
-    event::ChannelId,
+    can::{bus_event::CanBusEvent, CanFrame, CanFrameError},
+    event::{ChannelId, Observed},
     ingest::IngestError,
     session::{CaptureInput, SessionError},
     time::ClockDomainId,
@@ -29,6 +29,10 @@ const MAX_TX_PER_ITERATION: usize = 32;
 pub const TX_QUEUE_CAPACITY: usize = 256;
 /// Maximum unread reports; older ones are dropped and counted.
 pub const TX_REPORT_CAPACITY: usize = 1024;
+/// Maximum unread bus events (error frames, state transitions) per worker.
+/// An error storm overflows this queue; the newest events are dropped and
+/// counted (see [`CaptureWorker::bus_events_dropped`]).
+pub const BUS_EVENT_CAPACITY: usize = 1024;
 const IDLE_WAIT: Duration = Duration::from_millis(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,6 +85,32 @@ pub struct TxReport {
     pub request: RequestId,
     pub at: Instant,
     pub result: Result<(), TxFault>,
+}
+
+/// Bounded hand-off of bus events from the worker thread to the consumer.
+struct BusEventShared {
+    queue: Mutex<VecDeque<Observed<CanBusEvent>>>,
+    dropped: AtomicU64,
+}
+
+impl BusEventShared {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(BUS_EVENT_CAPACITY)),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Never blocks beyond the short queue lock; a full queue drops the new
+    /// event and counts it.
+    fn push(&self, event: Observed<CanBusEvent>) {
+        let mut queue = lock(&self.queue);
+        if queue.len() >= BUS_EVENT_CAPACITY {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            queue.push_back(event);
+        }
+    }
 }
 
 struct TxJob {
@@ -321,6 +351,7 @@ pub struct CaptureWorker {
     cancel: Arc<AtomicBool>,
     health: Arc<Mutex<Health>>,
     tx: TxHandle,
+    bus_events: Arc<BusEventShared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -342,6 +373,8 @@ impl CaptureWorker {
             worker: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
+        let bus_events = Arc::new(BusEventShared::new());
+        let worker_bus_events = Arc::clone(&bus_events);
         let thread = thread::Builder::new()
             .name("canexus-hardware".into())
             .spawn(move || {
@@ -352,6 +385,7 @@ impl CaptureWorker {
                     &worker_cancel,
                     &worker_health,
                     &worker_shared,
+                    &worker_bus_events,
                 );
             })?;
         *lock(&shared.worker) = Some(thread.thread().clone());
@@ -359,6 +393,7 @@ impl CaptureWorker {
             cancel,
             health,
             tx: TxHandle(shared),
+            bus_events,
             thread: Some(thread),
         })
     }
@@ -366,6 +401,23 @@ impl CaptureWorker {
     /// Transmission control surface; clone it into the scheduler host.
     pub fn tx(&self) -> TxHandle {
         self.tx.clone()
+    }
+
+    /// Hands at most `max` pending bus events (error frames and chip-state
+    /// transitions, oldest first) to `sink`. Never blocks on the driver. The
+    /// Vector backend reports them; the PCAN and mock shims report none.
+    pub fn drain_bus_events(&self, max: usize, mut sink: impl FnMut(Observed<CanBusEvent>)) {
+        let mut queue = lock(&self.bus_events.queue);
+        let count = max.min(queue.len());
+        for event in queue.drain(..count) {
+            sink(event);
+        }
+    }
+
+    /// Bus events lost because the hand-off queue was full (monotonic).
+    #[must_use]
+    pub fn bus_events_dropped(&self) -> u64 {
+        self.bus_events.dropped.load(Ordering::Relaxed)
     }
 
     /// Reads the latest health even when subscriber queues are full.
@@ -508,6 +560,7 @@ fn run(
     cancel: &AtomicBool,
     shared: &Mutex<Health>,
     tx: &TxShared,
+    bus_events: &BusEventShared,
 ) {
     let _end = EndGuard { tx, health: shared };
     let mut health = Health::default();
@@ -579,6 +632,9 @@ fn run(
                     health.last_driver_status = Some(status);
                 }
                 Ok(Poll::BusStatus(status)) => {
+                    if let Some(event) = channel.take_bus_event() {
+                        bus_events.push(event);
+                    }
                     // The periodic chip-state reply repeats the known state;
                     // it must neither inflate the report count nor hide an
                     // earlier overflow/other status. State changes, error
