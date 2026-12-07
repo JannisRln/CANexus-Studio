@@ -2,7 +2,7 @@
 //! Logical selectors never persist artifact-local offsets or authorize XCP.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     path::Path,
     process::ExitCode,
@@ -95,13 +95,13 @@ fn finish(result: Result<(), Failure>) -> ExitCode {
     }
 }
 
-fn text(value: &OsString) -> Result<&str, Failure> {
+fn text(value: &OsStr) -> Result<&str, Failure> {
     value
         .to_str()
         .ok_or(Failure::Usage("option values must be UTF-8"))
 }
 
-fn number(value: &OsString) -> Result<usize, Failure> {
+fn number(value: &OsStr) -> Result<usize, Failure> {
     text(value)?
         .parse()
         .map_err(|_| Failure::Usage("expected a nonnegative integer"))
@@ -193,7 +193,10 @@ fn parse_selector(args: &[OsString]) -> Result<SymbolKey, Failure> {
             selector.scope = Some(Vec::new());
             continue;
         }
-        let value = text(args.next().ok_or(Failure::Usage("missing selector option value"))?)?;
+        let value = text(
+            args.next()
+                .ok_or(Failure::Usage("missing selector option value"))?,
+        )?;
         // Bound each argument before allocating selector parts.
         if value.len() > MAX_FILTER_BYTES {
             return Err(Failure::Usage("selector component exceeds 512 bytes"));
@@ -300,17 +303,17 @@ fn context(catalog: &Catalog<'_>, node: &Node<'_>) -> (String, String) {
     (unit, scope)
 }
 
-fn header(
-    out: &mut impl Write,
-    artifact: &ElfArtifact,
-    index: usize,
-) -> Result<(), Failure> {
+fn header(out: &mut impl Write, artifact: &ElfArtifact, index: usize) -> Result<(), Failure> {
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| Failure::Resource(format!("ELF build identity: {error:?}")))?;
     artifact
         .verify_contents()
         .map_err(|error| Failure::Resource(format!("ELF snapshot no longer current: {error:?}")))?;
-    write!(out, "elf-index={index} bytes={} build-id=", artifact.revision().length())?;
+    write!(
+        out,
+        "elf-index={index} bytes={} build-id=",
+        artifact.revision().length()
+    )?;
     if let Some(id) = build_id {
         for byte in id {
             write!(out, "{byte:02x}")?;
@@ -319,7 +322,10 @@ fn header(
     } else {
         writeln!(out, "unavailable")?;
     }
-    writeln!(out, "offline snapshot; addresses are candidates, not XCP bindings")?;
+    writeln!(
+        out,
+        "offline snapshot; addresses are candidates, not XCP bindings"
+    )?;
     Ok(())
 }
 
@@ -364,9 +370,16 @@ fn list_dwarf(
         )?;
         shown += 1;
     }
-    writeln!(out, "summary: matched={total} shown={shown} offset={}", options.offset)?;
+    writeln!(
+        out,
+        "summary: matched={total} shown={shown} offset={}",
+        options.offset
+    )?;
     if catalog.nodes().is_empty() {
-        writeln!(out, "DWARF unavailable or empty; use --table elf for named ELF symbols")?;
+        writeln!(
+            out,
+            "DWARF unavailable or empty; use --table elf for named ELF symbols"
+        )?;
     }
     Ok(())
 }
@@ -380,10 +393,19 @@ fn list_elf(
     let catalog = symbols::Catalog::parse(artifact.bytes(), symbols::Limits::default())
         .map_err(|error| Failure::Resource(format!("ELF symbol catalog: {error:?}")))?;
     header(out, artifact, index)?;
-    writeln!(out, "table=elf source={:?} byte-order={:?}", catalog.table_kind(), catalog.byte_order())?;
+    writeln!(
+        out,
+        "table=elf source={:?} byte-order={:?}",
+        catalog.table_kind(),
+        catalog.byte_order()
+    )?;
     let mut total = 0;
     let mut shown = 0;
-    for symbol in catalog.symbols().iter().filter(|s| matches(s.name, options.filter)) {
+    for symbol in catalog
+        .symbols()
+        .iter()
+        .filter(|s| matches(s.name, options.filter))
+    {
         let position = total;
         total += 1;
         if position < options.offset || shown == options.limit {
@@ -401,7 +423,11 @@ fn list_elf(
         )?;
         shown += 1;
     }
-    writeln!(out, "summary: matched={total} shown={shown} offset={}", options.offset)?;
+    writeln!(
+        out,
+        "summary: matched={total} shown={shown} offset={}",
+        options.offset
+    )?;
     Ok(())
 }
 

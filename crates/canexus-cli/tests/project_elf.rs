@@ -165,7 +165,13 @@ fn append_section(bytes: &mut Vec<u8>, index: usize, name: u64, kind: u64, data:
 
 fn symbol_fixture() -> Vec<u8> {
     let mut bytes = elf_header(5, 1);
-    append_section(&mut bytes, 1, 1, 3, b"\0.shstrtab\0.data\0.strtab\0.symtab\0");
+    append_section(
+        &mut bytes,
+        1,
+        1,
+        3,
+        b"\0.shstrtab\0.data\0.strtab\0.symtab\0",
+    );
     append_section(&mut bytes, 2, 11, 1, &[0; 16]);
     put(&mut bytes, 52 + 2 * 40 + 8, 3, 4);
     put(&mut bytes, 52 + 2 * 40 + 12, 0x3000, 4);
@@ -204,18 +210,21 @@ fn dwarf_listing_filters_pages_and_keeps_unavailable_and_duplicate_entries() {
         &dir.0,
         &path,
         "elf-list",
-        &["0", "--filter", "duplicate", "--limit", "1", "--offset", "1"],
+        &[
+            "0",
+            "--filter",
+            "duplicate",
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+        ],
     ));
     assert!(first.contains("summary: matched=2 shown=1 offset=0"));
     assert!(second.contains("summary: matched=2 shown=1 offset=1"));
     assert!(first.contains("StaticCandidate(8200)"));
     assert!(second.contains("StaticCandidate(8204)"));
-    let empty = success(&run(
-        &dir.0,
-        &path,
-        "elf-list",
-        &["0", "--offset", "99"],
-    ));
+    let empty = success(&run(&dir.0, &path, "elf-list", &["0", "--offset", "99"]));
     assert!(empty.contains("summary: matched=4 shown=0 offset=99"));
 }
 
@@ -226,7 +235,15 @@ fn exact_member_resolution_and_independent_worktrees() {
     let unrelated = Dir::new();
     let pa = a.project(&dwarf_fixture(0x2000));
     let pb = b.project(&dwarf_fixture(0x4000));
-    let args = ["0", "motor", "--unit", "motor.c", "--root-scope", "--member", "speed"];
+    let args = [
+        "0",
+        "motor",
+        "--unit",
+        "motor.c",
+        "--root-scope",
+        "--member",
+        "speed",
+    ];
     let left = success(&run(&unrelated.0, &pa, "elf-resolve", &args));
     let right = success(&run(&unrelated.0, &pb, "elf-resolve", &args));
     assert!(left.contains("address-candidate=0x2004 size=4 type=BaseType"));
@@ -259,12 +276,7 @@ fn stripped_elf_symbol_table_and_raw_names_are_explicit() {
     let path = dir.project(&symbol_fixture());
     let dwarf = success(&run(&dir.0, &path, "elf-list", &["0"]));
     assert!(dwarf.contains("DWARF unavailable or empty"));
-    let symbols = success(&run(
-        &dir.0,
-        &path,
-        "elf-list",
-        &["0", "--table", "elf"],
-    ));
+    let symbols = success(&run(&dir.0, &path, "elf-list", &["0", "--table", "elf"]));
     assert!(symbols.contains("table=elf source=Static"));
     assert!(symbols.contains("name=\"counter\""));
     assert!(symbols.contains("name=\"\\xffraw\""));
@@ -308,11 +320,7 @@ fn linked_elf_is_rejected_without_access_to_external_file() {
     let path = dir.project(&dwarf_fixture(0x2000));
     foreign.project(&dwarf_fixture(0x4000));
     fs::remove_file(dir.0.join("firmware.elf")).unwrap();
-    std::os::unix::fs::symlink(
-        foreign.0.join("firmware.elf"),
-        dir.0.join("firmware.elf"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(foreign.0.join("firmware.elf"), dir.0.join("firmware.elf")).unwrap();
     let result = run(&dir.0, &path, "elf-list", &["0"]);
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
