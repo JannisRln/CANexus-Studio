@@ -260,7 +260,11 @@ fn incomplete_and_mixed_mdf4_runs_fail_closed_without_output() {
     fail(&args);
     assert!(!output.exists());
     fs::remove_file(directory.join("segment-00000000000000000003.mf4.partial")).unwrap();
-    fs::write(directory.join("segment-00000000000000000003.pcapng"), b"mixed").unwrap();
+    fs::write(
+        directory.join("segment-00000000000000000003.pcapng"),
+        b"mixed",
+    )
+    .unwrap();
     fail(&args);
     assert!(!output.exists());
 }
