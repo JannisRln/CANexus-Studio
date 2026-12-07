@@ -117,6 +117,10 @@ pub struct SequenceHost {
     log: VecDeque<SeqLogEntry>,
     limits: SequenceLimits,
     dirty: bool,
+    /// Channels the runners may target.
+    channels: Vec<ChannelId>,
+    /// Whether the channels are physical (needs the confirmed arm).
+    physical: bool,
 }
 
 impl Default for SequenceHost {
@@ -125,9 +129,11 @@ impl Default for SequenceHost {
     }
 }
 
-/// The authorization of this panel: the virtual channels only.
-fn authorization() -> TxAuthorization {
-    TxAuthorization::new(VIRTUAL_CHANNELS.map(ChannelId::new))
+/// The authorization of this panel: the registered channels of the active
+/// target. Physical targets are covered only through the engine's explicit,
+/// per-session arming (a sequence cannot start while disarmed).
+fn authorization(channels: &[ChannelId], physical: bool) -> TxAuthorization {
+    TxAuthorization::new(channels.iter().copied()).with_allow_physical(physical)
 }
 
 impl SequenceHost {
@@ -140,7 +146,17 @@ impl SequenceHost {
             log: VecDeque::new(),
             limits: SequenceLimits::default(),
             dirty: true,
+            channels: VIRTUAL_CHANNELS.map(ChannelId::new).to_vec(),
+            physical: false,
         }
+    }
+
+    /// Selects the channels sequences may target and whether they are
+    /// physical. Physical authorization is only ever used for sequences that
+    /// started while the engine was armed.
+    pub fn set_target(&mut self, channels: Vec<ChannelId>, physical: bool) {
+        self.channels = channels;
+        self.physical = physical;
     }
 
     /// Whether a sequence is executing.
@@ -211,7 +227,11 @@ impl SequenceHost {
             }
         };
         self.insert_status(id, SeqStatus::default());
-        runner.start(now, scheduler, &authorization());
+        runner.start(
+            now,
+            scheduler,
+            &authorization(&self.channels, self.physical),
+        );
         self.runners.insert(id, runner);
         self.collect(id, now);
     }
@@ -236,7 +256,7 @@ impl SequenceHost {
         if self.runners.is_empty() {
             return;
         }
-        let auth = authorization();
+        let auth = authorization(&self.channels, self.physical);
         for id in self.runners.keys().copied().collect::<Vec<_>>() {
             if let Some(runner) = self.runners.get_mut(&id) {
                 runner.on_time(now, scheduler, &auth);
@@ -255,7 +275,7 @@ impl SequenceHost {
         if !self.has_waiting() {
             return;
         }
-        let auth = authorization();
+        let auth = authorization(&self.channels, self.physical);
         for frame in frames {
             for id in self.runners.keys().copied().collect::<Vec<_>>() {
                 if let Some(runner) = self.runners.get_mut(&id) {

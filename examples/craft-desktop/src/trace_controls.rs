@@ -18,6 +18,15 @@ pub(crate) enum Column {
     Cycle,
 }
 
+/// Whole milliseconds of a timestamp. The virtual source counts milliseconds
+/// directly; hardware sources tick in their own resolution (Vector: ns since
+/// the driver epoch), so the value is converted through the resolution.
+pub(crate) fn timestamp_ms(timestamp: &canexus_core::time::EventTimestamp) -> u64 {
+    timestamp
+        .elapsed_ns()
+        .map_or(timestamp.ticks, |ns| ns / 1_000_000)
+}
+
 #[derive(Default)]
 pub(crate) struct TraceControls {
     chronological: ModeControls,
@@ -242,7 +251,7 @@ impl ModeControls {
         let event = row.event;
         match column {
             Column::Sequence => self.sequence = format!("{prefix}{}", row.first_sequence),
-            Column::Time => self.time_ms = format!("{prefix}{}", event.timestamp.ticks),
+            Column::Time => self.time_ms = format!("{prefix}{}", timestamp_ms(&event.timestamp)),
             Column::Channel => {
                 self.channel = format!("{prefix}{}", u64::from(event.channel.get()) + 1);
             }
@@ -401,7 +410,7 @@ impl TraceFilters {
             && self
                 .time_ms
                 .as_ref()
-                .is_none_or(|filter| filter.matches(event.timestamp.ticks))
+                .is_none_or(|filter| filter.matches(timestamp_ms(&event.timestamp)))
             && self
                 .channel
                 .as_ref()
@@ -684,6 +693,26 @@ fn parse_range<T: Copy + Ord>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_column_converts_hardware_nanosecond_ticks_to_milliseconds() {
+        use canexus_core::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        let stamp = |ticks, res| {
+            EventTimestamp::new(
+                ticks,
+                ClockDomainId::new(1),
+                res,
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            )
+        };
+        let ms = TimestampResolution::new(1_000_000, 1).unwrap();
+        let ns = TimestampResolution::new(1, 1).unwrap();
+        assert_eq!(timestamp_ms(&stamp(25, ms)), 25);
+        assert_eq!(timestamp_ms(&stamp(25_900_000, ns)), 25);
+    }
     use crate::trace_projection::project_rows;
     use canexus_core::{
         can::{CanFrame, CanFrameFlags, CanId},

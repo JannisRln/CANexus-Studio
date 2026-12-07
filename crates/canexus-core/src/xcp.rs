@@ -7,6 +7,9 @@
 /// Artifact-scoped typed calibration owner.
 pub mod calibration;
 
+/// CAN Classic and CAN FD XCP transport framing and route selection.
+pub mod can_transport;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 

@@ -66,6 +66,32 @@ pub struct RecordingTap {
     epoch_unix_ns: AtomicU64,
     /// Last observed monotonic upstream loss total.
     observed_loss: AtomicU64,
+    /// A hardware capture runs but has not delivered its first frame, so the
+    /// clock is not anchored yet.
+    awaiting_first_frame: std::sync::atomic::AtomicBool,
+    /// Tick anchor and resolution of the capture clock.
+    clock: Mutex<CaptureClock>,
+}
+
+/// Clock of the running capture: which tick of which resolution sits at the
+/// wall-clock epoch. The virtual source uses millisecond ticks from zero;
+/// hardware uses the driver's raw ticks anchored at the first frame.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureClock {
+    /// Tick that corresponds to the epoch.
+    pub anchor_ticks: u64,
+    /// Duration of one tick.
+    pub resolution: TimestampResolution,
+}
+
+impl Default for CaptureClock {
+    fn default() -> Self {
+        Self {
+            anchor_ticks: 0,
+            resolution: TimestampResolution::new(1_000_000, 1)
+                .unwrap_or_else(|| unreachable!("constant resolution is valid")),
+        }
+    }
 }
 
 impl RecordingTap {
@@ -79,6 +105,30 @@ impl RecordingTap {
     pub fn reset_epoch(&self) {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
         self.observed_loss.store(0, Ordering::SeqCst);
+        *lock(&self.clock) = CaptureClock::default();
+        self.awaiting_first_frame.store(false, Ordering::SeqCst);
+    }
+
+    /// Marks a hardware capture that still waits for its first frame.
+    pub fn set_awaiting_first_frame(&self, waiting: bool) {
+        self.awaiting_first_frame.store(waiting, Ordering::SeqCst);
+    }
+
+    /// Whether the clock anchor waits for the first hardware frame.
+    #[must_use]
+    pub fn is_awaiting_first_frame(&self) -> bool {
+        self.awaiting_first_frame.load(Ordering::SeqCst)
+    }
+
+    /// Sets the tick anchor and resolution; call before [`Self::set_epoch`].
+    pub fn set_clock(&self, clock: CaptureClock) {
+        *lock(&self.clock) = clock;
+    }
+
+    /// The capture clock mapping.
+    #[must_use]
+    pub fn clock(&self) -> CaptureClock {
+        *lock(&self.clock)
     }
 
     /// Maps tick 0 of the capture clock to the current wall clock.
@@ -353,20 +403,24 @@ impl RecordingController {
             return;
         }
         let Some(anchor_unix_ns) = self.tap.epoch() else {
-            self.state = failed("Start a capture before recording".into());
+            self.state = failed(
+                if self.tap.is_awaiting_first_frame() {
+                    "Waiting for the first hardware frame; start recording once traffic arrives"
+                } else {
+                    "Start a capture before recording"
+                }
+                .into(),
+            );
             return;
         };
-        let Some(resolution) = TimestampResolution::new(1_000_000, 1) else {
-            self.state = failed("invalid clock".into());
-            return;
-        };
+        let capture_clock = self.tap.clock();
         self.runs = self.runs.saturating_add(1);
         let stamp = anchor_unix_ns / 1_000_000_000;
         let directory = Path::new(&base).join(format!("recording-{stamp}-{}", self.runs));
         let clock = PcapNgClock {
             domain: CLOCK_DOMAIN,
-            resolution,
-            anchor_ticks: 0,
+            resolution: capture_clock.resolution,
+            anchor_ticks: capture_clock.anchor_ticks,
             anchor_unix_ns,
         };
         let config = RollingConfig {

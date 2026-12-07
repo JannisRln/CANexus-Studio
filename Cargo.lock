@@ -539,6 +539,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-hardware"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
+ "libloading",
+]
+
+[[package]]
 name = "canexus-project"
 version = "0.1.0"
 dependencies = [
@@ -552,6 +560,7 @@ name = "canexus-studio"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "canexus-hardware",
  "canexus-project",
  "craft-ui",
  "eframe",

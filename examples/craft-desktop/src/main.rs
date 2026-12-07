@@ -4,6 +4,7 @@ mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
+mod hardware_source;
 mod import;
 mod native_renderer;
 mod offline_source;
@@ -1178,7 +1179,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column) -> String {
     let event = row.event;
     match column {
         Column::Sequence => row.first_sequence.to_string(),
-        Column::Time => event.timestamp.ticks.to_string(),
+        Column::Time => trace_controls::timestamp_ms(&event.timestamp).to_string(),
         Column::Channel => {
             let channel = u64::from(event.channel.get()) + 1;
             match event.direction {
@@ -1293,7 +1294,8 @@ fn inspector(
     ui.heading(format!("0x{:X}", event.value.id().raw()));
     ui.label(format!(
         "Sequence {} · {} ms",
-        event.id.sequence, event.timestamp.ticks
+        event.id.sequence,
+        trace_controls::timestamp_ms(&event.timestamp)
     ));
     ui.label(format!(
         "CAN {} · {:?} · {}",
@@ -1352,6 +1354,10 @@ struct App {
     resource_manager: Result<ResourceManager, String>,
     frozen: Option<Snapshot>,
     capture: Option<Capture>,
+    /// Source of the next capture (a running capture keeps its own).
+    source_choice: SourceChoice,
+    /// Vector XL setup; probed only when the source is selected.
+    hardware: hardware_source::HardwareUi,
     error: Option<String>,
     smoke: bool,
     smoke_stopped: bool,
@@ -1364,6 +1370,16 @@ struct App {
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
     palette_had_focus: bool,
+}
+
+/// Frame source selectable in the capture setup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SourceChoice {
+    /// Built-in virtual CAN / CAN FD demo traffic.
+    #[default]
+    Virtual,
+    /// Vector XL hardware channel.
+    Vector,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1560,6 +1576,8 @@ impl App {
             resource_manager: capture::configured_manager(),
             frozen: None,
             capture: None,
+            source_choice: SourceChoice::Virtual,
+            hardware: hardware_source::HardwareUi::new(),
             error: None,
             smoke,
             smoke_stopped: false,
@@ -1671,13 +1689,24 @@ impl App {
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
-        match Capture::start_with_spill(
+        let source = match self.source_choice {
+            SourceChoice::Virtual => capture::CaptureSource::Virtual,
+            SourceChoice::Vector => match self.hardware.request() {
+                Ok(request) => capture::CaptureSource::Hardware(request),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
+        };
+        match Capture::start_with_source(
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
             self.recording.tap(),
             self.signals.feed(signal_store::FeedOrigin::Live),
             spill,
+            source,
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1687,6 +1716,13 @@ impl App {
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
         if id == CommandId::DockFloatingPanels && self.layout.floating.is_empty() {
             return Some("No floating panels to dock.");
+        }
+        if id == CommandId::StartCapture
+            && self.capture.is_none()
+            && self.source_choice == SourceChoice::Vector
+            && self.hardware.start_blocker().is_some()
+        {
+            return Some("Complete the Vector channel setup below first.");
         }
         if id == CommandId::StartCapture && self.capture.is_none() {
             if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
@@ -2014,7 +2050,35 @@ impl eframe::App for App {
         ui.horizontal_wrapped(|ui| {
             ui.heading("CANexus Studio");
             ui.separator();
-            ui.label("Virtual CAN / CAN FD");
+            let selectable = self.capture.is_none();
+            let before = self.source_choice;
+            ui.add_enabled_ui(selectable, |ui| {
+                egui::ComboBox::from_id_salt("capture-source")
+                    .selected_text(match self.source_choice {
+                        SourceChoice::Virtual => "Virtual CAN / CAN FD (demo)",
+                        SourceChoice::Vector => "Vector (XL)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.source_choice,
+                            SourceChoice::Virtual,
+                            "Virtual CAN / CAN FD (demo)",
+                        );
+                        ui.selectable_value(
+                            &mut self.source_choice,
+                            SourceChoice::Vector,
+                            "Vector (XL)",
+                        );
+                    })
+                    .response
+                    .on_hover_text("Frame source of the next capture");
+            });
+            if before != self.source_choice
+                && self.source_choice == SourceChoice::Vector
+                && self.hardware.is_idle()
+            {
+                self.hardware.start_discovery();
+            }
             let start_reason = self.command_availability(CommandId::StartCapture);
             let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
             if let Some(reason) = start_reason {
@@ -2055,6 +2119,17 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
+        if self.source_choice == SourceChoice::Vector {
+            self.hardware.ui(ui, self.capture.is_some());
+        }
+        if let Some(status) = self.capture.as_ref().and_then(Capture::hardware_status) {
+            let line = status.line();
+            if status.health.tx_armed {
+                ui.colored_label(ui.visuals().warn_fg_color, line);
+            } else {
+                ui.label(line);
+            }
+        }
         let recorder_budget = self
             .resource_manager
             .as_ref()
@@ -2742,7 +2817,7 @@ mod tests {
         let mut adapter = VirtualCanAdapter::new(
             SourceId::new(1),
             ClockDomainId::new(1),
-            TimestampResolution::new(1, 1).unwrap(),
+            TimestampResolution::new(1_000_000, 1).unwrap(),
             &fixture,
         )
         .unwrap();

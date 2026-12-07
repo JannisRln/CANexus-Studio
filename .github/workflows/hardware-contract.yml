@@ -1,0 +1,49 @@
+name: Native hardware ABI contract
+
+on:
+  pull_request:
+    paths:
+      - "crates/canexus-hardware/**"
+      - ".github/workflows/hardware-contract.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  push:
+    branches: [main]
+    paths:
+      - "crates/canexus-hardware/**"
+      - ".github/workflows/hardware-contract.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+jobs:
+  native-contract:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Build hardware-free native test library
+        run: |
+          cmake -S crates/canexus-hardware/native -B build/native-contract -DCX_MOCK=ON
+          cmake --build build/native-contract --config Release
+      - name: Compile-only check of the Vector shim against a test stub
+        # The stub header is NOT the vendor header; this only checks syntax
+        # and internal signature consistency. Building against the real
+        # vxlapi.h on a machine with the XL SDK remains the first hardware check.
+        run: |
+          cmake -S crates/canexus-hardware/native -B build/vector-stub -DCX_VECTOR_STUB_CHECK=ON
+          cmake --build build/vector-stub --config Release
+      - name: Exercise actual dynamic ABI
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            export CANEXUS_TEST_SHIM="$PWD/build/native-contract/Release/canexus_mock.dll"
+          else
+            export CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so"
+          fi
+          cargo test --locked -p canexus-hardware --test native_contract -- --ignored

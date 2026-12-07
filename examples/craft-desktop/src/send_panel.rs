@@ -32,7 +32,7 @@ use crate::{
     dbc_library::DbcLibrary,
     diagnostics::hex,
     send_engine::{
-        RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, LATE_TOLERANCE,
+        RowDefinition, RowId, RowState, RowStatus, TxCommand, TxStatus, TxTarget, LATE_TOLERANCE,
         VIRTUAL_CHANNELS,
     },
     send_list_file,
@@ -78,6 +78,10 @@ pub struct SendPanel {
     rows: Vec<SendRow>,
     next_id: RowId,
     armed: bool,
+    /// Forced disarms already applied (see `TxStatus::forced_disarms`).
+    seen_forced: u32,
+    /// Refused arms already applied (see `TxStatus::refused_arms`).
+    seen_refused: u32,
     message: Option<String>,
     picker_filter: String,
     /// Path typed for the send list file buttons.
@@ -117,6 +121,8 @@ impl SendPanel {
             rows: Vec::new(),
             next_id: 1,
             armed: false,
+            seen_forced: 0,
+            seen_refused: 0,
             message: None,
             picker_filter: String::new(),
             list_path: String::new(),
@@ -139,6 +145,8 @@ impl SendPanel {
     /// Forgets the session: transmission is disarmed (REQ-TX-008).
     pub fn reset_session(&mut self) {
         self.armed = false;
+        self.seen_forced = 0;
+        self.seen_refused = 0;
         self.status = TxStatus::default();
         self.sequences.reset_session();
         self.published_rows.clear();
@@ -398,6 +406,14 @@ impl SendPanel {
         if !self.armed {
             return Some("Arm transmission first".into());
         }
+        if let Some(link) = link {
+            if !link.target().channels().contains(&row.channel) {
+                return Some(format!(
+                    "CAN {} does not exist on this capture; choose CAN 1",
+                    row.channel + 1
+                ));
+            }
+        }
         row.build_job().err()
     }
 
@@ -455,9 +471,16 @@ impl SendPanel {
 
     /// Adopts a status snapshot (normally fetched from the link each frame).
     pub fn set_status(&mut self, status: TxStatus) {
-        if status.disposed {
+        if status.disposed || status.forced_disarms != self.seen_forced {
             self.armed = false;
         }
+        self.seen_forced = status.forced_disarms;
+        if status.refused_arms != self.seen_refused {
+            // The adapter refused the optimistic arm: reset the checkbox.
+            self.armed = false;
+            self.message = status.notice.clone();
+        }
+        self.seen_refused = status.refused_arms;
         self.sequences.set_status(&status);
         self.status = status;
     }
@@ -536,15 +559,29 @@ impl SendPanel {
     fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
         ui.horizontal_wrapped(|ui| {
             let mut armed = self.armed;
+            let target = link.map(|link| link.target().clone());
+            let physical = target.as_ref().is_some_and(TxTarget::is_physical);
+            let can_arm = target.as_ref().is_some_and(TxTarget::can_arm);
             let toggle = ui
                 .add_enabled(
-                    link.is_some(),
-                    egui::Checkbox::new(&mut armed, "Arm transmission"),
+                    link.is_some() && can_arm,
+                    egui::Checkbox::new(
+                        &mut armed,
+                        if physical {
+                            "Arm TX (real bus)"
+                        } else {
+                            "Arm transmission"
+                        },
+                    ),
                 )
-                .on_hover_text(
+                .on_hover_text(if physical {
+                    "Nothing is sent until you arm. Arming sends frames to the REAL bus, applies \
+                     to this capture session only, is never saved and is dropped on stop, \
+                     disconnect or fault."
+                } else {
                     "Nothing is sent until you arm transmission. Arming applies to this \
-                     capture session only and is never saved. Virtual channels only.",
-                );
+                     capture session only and is never saved. Virtual channels only."
+                });
             if toggle.changed() {
                 self.set_armed(link, armed);
             }
@@ -555,12 +592,20 @@ impl SendPanel {
                 self.stop_all(link);
             }
             let text = if link.is_none() {
-                "Start the virtual capture to transmit".to_owned()
+                "Start a capture to transmit".to_owned()
+            } else if !can_arm {
+                "Listen-only capture: restart as Receive + Transmit to send".to_owned()
             } else if self.armed && self.status.armed {
-                format!(
-                    "ARMED (virtual channels only) · {} active job(s)",
-                    self.status.active.len()
-                )
+                match &target {
+                    Some(TxTarget::Physical { label, .. }) => format!(
+                        "ARMED: frames go to the REAL bus via {label} · {} active job(s)",
+                        self.status.active.len()
+                    ),
+                    _ => format!(
+                        "ARMED (virtual channels only) · {} active job(s)",
+                        self.status.active.len()
+                    ),
+                }
             } else if self.armed {
                 "Arming...".to_owned()
             } else {
@@ -687,6 +732,7 @@ impl SendPanel {
         let status = self.status.rows.get(&self.rows[index].id).cloned();
         let mut action = None;
         let mut signals_changed = false;
+        let channels = link.map_or_else(|| VIRTUAL_CHANNELS.to_vec(), |l| l.target().channels());
         let row = &mut self.rows[index];
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -702,7 +748,7 @@ impl SendPanel {
                     .selected_text(format!("CAN {}", row.channel + 1))
                     .width(70.0)
                     .show_ui(ui, |ui| {
-                        for channel in VIRTUAL_CHANNELS {
+                        for channel in channels.iter().copied() {
                             ui.selectable_value(
                                 &mut row.channel,
                                 channel,
@@ -1067,6 +1113,21 @@ mod tests {
             message.can_id,
             std::sync::Arc::clone(&message.message),
         )
+    }
+
+    #[test]
+    fn a_refused_arm_resets_the_checkbox_and_shows_the_reason() {
+        let (link, _receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.set_armed(Some(&link), true);
+        assert!(panel.armed, "optimistic until the worker answers");
+        panel.set_status(TxStatus {
+            refused_arms: 1,
+            notice: Some("listen-only".into()),
+            ..TxStatus::default()
+        });
+        assert!(!panel.armed);
+        assert_eq!(panel.message.as_deref(), Some("listen-only"));
     }
 
     #[test]
