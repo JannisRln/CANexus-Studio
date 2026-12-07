@@ -47,7 +47,8 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    disarmed: refused. Arm: the line turns to `ARMED: frames go to the REAL bus
    via Vector SN ... ch ...`.
 7. Single raw frame (row on CAN 1; CAN 2 does not exist on hardware): Send.
-   Then a cyclic raw row, Start/Stop; **Stop all**.
+   Then a cyclic raw row, Start/Stop; **Stop all**. (With several channels:
+   section 2a.)
 8. DBC-encoded row: add from the DBC picker, edit a signal, Send/Start.
 9. Sequence: run a short sequence (send + wait steps) from the Sequences
    section.
@@ -61,6 +62,38 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
     starts disarmed. A bus-off report also disarms with a notice.
 12. Optional: unplug the cable (bus status events grow), unplug the device
     (capture stops with a fault message; TX is disarmed).
+
+## 2a. Multi-channel steps (VN16xx, 2 to 4 CAN channels)
+
+1. Discover lists every channel. Tick each channel to capture. Per channel
+   choose the **Desktop channel** (CAN 1, CAN 2, ...; must be unique, the
+   panel marks duplicates and Start stays disabled), Classic/FD bitrate and
+   **Listen-only** or **Receive + Transmit**. "Apply the first selected
+   channel's bitrate and mode to all selected" copies the settings.
+2. Start is all-or-nothing: channels open one after the other. If one fails
+   (for example `No init access` on CAN 2) the already opened ones are closed
+   again, nothing is captured and the error names the failed desktop channel,
+   device and reason.
+3. The status area shows one health line per channel: `CAN n Vector SN .. ch ..:
+   running (mode) | RX | driver overflow reports | bus status events (BUS-OFF)
+   | TX ... accepted/failed/queue-full`.
+4. Cross-connect two channels (or each to a second node). Trace shows frames
+   with the desktop channel of the receiving hardware channel (`CAN 1`,
+   `CAN 2`, ...); DBC channel scoping, Plot, recording and the disk history use
+   the same channel ids (the recording has one interface per channel).
+5. Arm: ONE **Arm TX (real bus)** checkbox arms every Receive + Transmit
+   channel; the line lists them. If one channel refuses, none is armed.
+   Listen-only channels are never armed.
+6. Send rows, sequences (inline-frame channel combo lists only the assigned
+   channels) and triggers go to the hardware channel of their CAN n. A row on
+   a listen-only or unassigned channel fails with its own reason ("CAN 2 ... is
+   listen-only", "CAN 5 is not assigned to a hardware channel"); a sequence
+   with such a step is refused before it sends anything.
+7. Send on CAN 1 and see the frame arrive as Rx on CAN 2 (and the Tx echo on
+   CAN 1), then the reverse.
+8. A fault, disconnect or bus-off on ANY channel disarms ALL channels (a
+   fault also ends the capture with an error naming the channel).
+9. Mixed adapters are refused at selection ("Select channels of one adapter").
 
 ## 3. What to record when something fails
 
@@ -78,7 +111,9 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
 
 - Classic CAN passes only the bitrate (driver default sample point); FD
   computes explicit segments for the 80 MHz controller clock.
-- One hardware channel per session; it appears as desktop channel CAN 1.
+- Up to eight channels of ONE adapter per session (see section 2a); each
+  appears as its own desktop channel. Channels of different adapters are
+  refused (their clocks are not synchronized). The setup is not persisted.
 - Recording and the temporary disk history anchor their wall clock at the
   first received frame (approximate).
 - The fake-driver and mock tests prove the host and backend logic only; the
