@@ -1327,4 +1327,6 @@ impl<'a> Worker<'a> {
 }
 
 #[cfg(test)]
+mod cross_process_tests;
+#[cfg(test)]
 mod fault_tests;

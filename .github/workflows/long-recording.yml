@@ -1,0 +1,68 @@
+name: Long recording qualification
+# Opt-in only (DEV-030): streams synthetic CAN/CAN FD traffic through the real
+# rolling PCAPNG recorder and verifies it with an independent streaming read.
+# Never runs on push or pull request. The recording is kept complete for the
+# independent read pass, so the runner needs about `size` of free disk space
+# (ubuntu-latest has roughly 14 GB free on /, windows-latest has more on the
+# D: drive that RUNNER_TEMP points to); the free space is printed and checked.
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: 'Recording size (for example 8GiB, 512MiB)'
+        required: true
+        default: '8GiB'
+      rollover:
+        description: 'Segment size (rollover)'
+        required: true
+        default: '64MiB'
+      spill_quota:
+        description: 'Optional Trace spill quota to qualify independently (empty = off)'
+        required: false
+        default: '64MiB'
+permissions:
+  contents: read
+jobs:
+  long-recording:
+    name: long recording (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Build the qualification tool
+        run: cargo build --release --locked -p canexus-core --example long_recording
+      - name: Check free disk space
+        shell: bash
+        env:
+          SIZE: ${{ inputs.size }}
+        run: |
+          df -h "$RUNNER_TEMP"
+          echo "requested size: $SIZE"
+      - name: Run qualification
+        shell: bash
+        env:
+          SIZE: ${{ inputs.size }}
+          ROLLOVER: ${{ inputs.rollover }}
+          SPILL_QUOTA: ${{ inputs.spill_quota }}
+        run: |
+          extra=()
+          if [ -n "$SPILL_QUOTA" ]; then extra=(--spill-quota "$SPILL_QUOTA"); fi
+          mkdir -p "$RUNNER_TEMP/long-recording"
+          ./target/release/examples/long_recording \
+            --bytes "$SIZE" --rollover "$ROLLOVER" "${extra[@]}" \
+            --dir "$RUNNER_TEMP/long-recording" | tee summary.json
+          tail -n 1 summary.json | grep -q '"ok":true'
+      - name: Upload summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-recording-${{ matrix.os }}
+          path: summary.json
+          if-no-files-found: ignore

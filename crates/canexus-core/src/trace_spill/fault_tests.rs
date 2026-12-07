@@ -25,13 +25,13 @@ use crate::{
     SourceId,
 };
 
-const SOURCE: SourceId = SourceId::new(7);
-const DOMAIN: ClockDomainId = ClockDomainId::new(9);
-const WAIT: Duration = Duration::from_secs(10);
-const PER_BATCH: u64 = 8;
+pub(super) const SOURCE: SourceId = SourceId::new(7);
+pub(super) const DOMAIN: ClockDomainId = ClockDomainId::new(9);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(super) const PER_BATCH: u64 = 8;
 const CHILD_DIR: &str = "CANEXUS_SPILL_FAULT_CHILD_DIR";
 
-fn clock() -> PcapNgClock {
+pub(super) fn clock() -> PcapNgClock {
     PcapNgClock {
         domain: DOMAIN,
         resolution: TimestampResolution::new(125, 2).unwrap(),
@@ -40,7 +40,7 @@ fn clock() -> PcapNgClock {
     }
 }
 
-fn config(directory: &Path) -> SpillConfig {
+pub(super) fn config(directory: &Path) -> SpillConfig {
     SpillConfig {
         directory: directory.to_path_buf(),
         source: SOURCE,
@@ -56,7 +56,7 @@ fn config(directory: &Path) -> SpillConfig {
     }
 }
 
-fn event(sequence: u64) -> Observed<CanFrame> {
+pub(super) fn event(sequence: u64) -> Observed<CanFrame> {
     Observed {
         id: RawEventId {
             source: SOURCE,
@@ -92,7 +92,7 @@ fn batch(index: u64) -> SharedBatch<CanFrame> {
     receiver.recv_timeout(WAIT).unwrap()
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool) {
     let started = Instant::now();
     while !condition() {
         assert!(started.elapsed() < WAIT, "condition not reached in time");
@@ -100,10 +100,10 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
-struct TempRoot(PathBuf);
+pub(super) struct TempRoot(pub(super) PathBuf);
 
 impl TempRoot {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "canexus-spill-fault-{}-{}",
@@ -290,7 +290,7 @@ fn sweep_removes_only_exact_pattern_directories_and_respects_age() {
     assert!(loose.exists());
 }
 
-struct ChildGuard(Child);
+pub(super) struct ChildGuard(pub(super) Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
