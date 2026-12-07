@@ -211,23 +211,6 @@ pub(crate) fn rows_tsv(
     }
 }
 
-/// Index of frame row `frame_index` in the merged display list (frames plus
-/// bus events), found by walking the list once.
-pub(crate) fn display_index(
-    merged: &crate::trace_bus_events::Merged<'_, '_>,
-    frame_index: usize,
-) -> usize {
-    let mut window = merged.window(0..merged.len());
-    let mut position = 0;
-    while window.next().is_some() {
-        if window.frame_position() > frame_index {
-            return position;
-        }
-        position += 1;
-    }
-    position.saturating_sub(1)
-}
-
 /// Export dialog state of one view.
 pub(crate) struct ExportUi {
     open: bool,
@@ -456,6 +439,14 @@ impl TraceTools {
         self.notify(notice);
     }
 
+    /// Forgets everything tied to the previous session's row identities
+    /// (sequences restart per session): selection, search and notices.
+    pub(crate) fn reset_session(&mut self) {
+        self.selection.clear();
+        self.search.close();
+        self.notice = None;
+    }
+
     /// Per-frame work after the rows were computed: shortcuts, the search
     /// bar and the export dialog. Returns the display index of a frame row
     /// to scroll into view.
@@ -601,8 +592,13 @@ impl TraceTools {
             input.view.dbc.len().hash(&mut hasher);
             hasher.finish()
         };
-        self.search
-            .refresh(input.rows, input.columns, input.view, format_key);
+        if self
+            .search
+            .refresh(input.rows, input.columns, input.view, format_key)
+        {
+            ui.ctx()
+                .request_repaint_after(crate::trace_search::REFRESH_INTERVAL);
+        }
         if first_match {
             self.search.step(true);
         } else if previous {
@@ -693,7 +689,7 @@ impl TraceTools {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "Frames are written in capture order with their original timestamps and channels. Bus error and state events are not included.",
+                            "Frames are written in capture order from the source clock (ASC rounds to microseconds, BLF and CSV keep nanoseconds) with their channels. Displayed and selected rows in Fixed mode export the latest frame of each message. Bus error and state events are not included.",
                         )
                         .small(),
                     );
@@ -774,11 +770,14 @@ impl TraceTools {
             frames.sort_by_key(|event| event.id.sequence);
             frames
         };
+        let mut selected_in_page = 0;
         let data = match scope {
             ExportScope::Displayed => ExportInput::Frames(frames(&|_| true)),
             ExportScope::Selected => {
                 let selection = &self.selection;
-                ExportInput::Frames(frames(&|row| selection.contains(row.first_sequence)))
+                let list = frames(&|row| selection.contains(row.first_sequence));
+                selected_in_page = list.len();
+                ExportInput::Frames(list)
             }
             ExportScope::AllRetained => match &snapshot.archive {
                 Some(archive) => ExportInput::History(HistoryInput {
@@ -804,6 +803,11 @@ impl TraceTools {
                 evicted: snapshot.evicted,
                 disk_history: snapshot.spill.is_some(),
                 page_gaps: snapshot.gaps[input.page_index.min(1)].to_vec(),
+                skipped_selected: if scope == ExportScope::Selected {
+                    self.selection.len().saturating_sub(selected_in_page)
+                } else {
+                    0
+                },
             },
             allow_project: export.allow_project,
             overwrite: export.overwrite,
@@ -1111,5 +1115,22 @@ mod tests {
         assert!(message.contains("Exported 40 frames"), "{message}");
         let text = std::fs::read_to_string(dir.path().join("view.csv")).unwrap();
         assert_eq!(text.lines().count(), 41);
+    }
+
+    #[test]
+    fn session_reset_drops_selection_and_search() {
+        let events: Vec<_> = (0..4).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut tools = TraceTools::default();
+        tools.selection.sync_mode(TraceMode::Chronological);
+        tools.selection.click(2, ClickKind::Plain, &rows);
+        tools.search.open();
+        tools.search.query = "02".into();
+        tools.notify("x".into());
+        tools.reset_session();
+        assert!(tools.selection.is_empty());
+        assert!(!tools.search.open && !tools.search.is_match(2));
+        assert!(tools.notice.is_none());
+        assert!(tools.row_fill(2, &egui::Visuals::dark()).is_none());
     }
 }

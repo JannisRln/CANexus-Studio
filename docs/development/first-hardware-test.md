@@ -197,7 +197,7 @@ time. Vector only; PCAN and the mock shim report none.
 6. Bus events are **not recorded**: a BLF/PCAPNG recording of the same session
    contains the frames only.
 
-## 2d. Trace export, copy and search (REQ-TRACE-012/013/017)
+## 2e. Trace export, copy and search (REQ-TRACE-012/013/017)
 
 Try these on a stopped capture and again while capturing. None of them changes
 capture or recording.
@@ -234,6 +234,24 @@ capture or recording.
 Keyboard order: the search bar exists only after Ctrl+F and sits between the
 column headers and the rows; **Export...** is the last toolbar item, so Tab
 reaches the filter fields one stop later than before.
+## 2d. Decoded DBC signals in the Trace (REQ-TRACE-014/056)
+
+Load a DBC in the Signals panel (enabled slot, channel scope and priority
+decide the match, exactly as for the Trace Name column).
+
+- Select a frame: the Inspector lists the DBC message, its origin (file, slot,
+  scope) and each active signal as `name = value unit` with raw value and
+  value-table text. Multiplexed messages show only the active signals. A
+  payload shorter than a signal needs marks that signal "unavailable"; a frame
+  without a DBC match says so.
+- Columns > "Expandable signal rows" (per view, off by default) adds a
+  disclosure triangle to frames that have a DBC message. Expanding inserts
+  fixed-height child lines; only visible expanded frames are decoded. At most
+  64 frames stay expanded per view (the oldest collapses) and a new capture or
+  source switch collapses all of them. Frames with more than 64 active signals
+  show "+N more signals" (the Inspector lists up to 512).
+- With the option off the Trace rows, Tab order and accessibility tree are
+  unchanged.
 
 ## 3. What to record when something fails
 

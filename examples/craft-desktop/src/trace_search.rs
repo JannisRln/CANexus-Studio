@@ -97,8 +97,10 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(needle)
 }
 
+/// Row-change recomputation interval while capturing (about 4 Hz).
+pub(crate) const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Search box state of one Trace view.
-#[derive(Default)]
 pub(crate) struct SearchState {
     /// Whether the search bar is shown.
     pub(crate) open: bool,
@@ -117,9 +119,39 @@ pub(crate) struct SearchState {
     /// Frame index (in display order) to scroll into view.
     scroll_to: Option<usize>,
     signature: Option<u64>,
+    /// Hash of query, mode, columns and formatting only (no rows).
+    config_signature: Option<u64>,
+    /// When the matches were last recomputed.
+    refreshed: Option<std::time::Instant>,
+    /// Shortest time between recomputations caused by row changes alone;
+    /// query, mode and column changes always apply at once.
+    pub(crate) min_interval: std::time::Duration,
     /// Lowercased text query, reused between refreshes.
     needle: String,
     hex: Vec<Option<u8>>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            focus_request: false,
+            query: String::new(),
+            mode: SearchMode::Text,
+            matches: Vec::new(),
+            sorted: Vec::new(),
+            overflow: 0,
+            current: None,
+            error: None,
+            scroll_to: None,
+            signature: None,
+            config_signature: None,
+            refreshed: None,
+            min_interval: REFRESH_INTERVAL,
+            needle: String::new(),
+            hex: Vec::new(),
+        }
+    }
 }
 
 impl SearchState {
@@ -139,6 +171,8 @@ impl SearchState {
         self.current = None;
         self.scroll_to = None;
         self.signature = None;
+        self.config_signature = None;
+        self.refreshed = None;
         self.error = None;
     }
 
@@ -208,6 +242,9 @@ impl SearchState {
     }
 
     /// Recomputes the matches if the query, rows or formatting changed.
+    /// Row-only changes are throttled to [`Self::min_interval`]; returns
+    /// `true` when a recomputation is pending and the caller should repaint
+    /// later.
     ///
     /// `format_key` must change whenever cell texts change for the same rows
     /// (time mode, number base, loaded DBC set).
@@ -217,14 +254,25 @@ impl SearchState {
         columns: &[(Column, &str, f32)],
         view: &ViewContext<'_>,
         format_key: u64,
-    ) {
+    ) -> bool {
         if !self.open {
-            return;
+            return false;
         }
         let signature = self.signature_of(rows, columns, format_key);
         if self.signature == Some(signature) {
-            return;
+            return false;
         }
+        let config = self.config_of(columns, format_key);
+        if self.config_signature == Some(config) {
+            if let Some(at) = self.refreshed {
+                if at.elapsed() < self.min_interval {
+                    // Only the rows changed (live capture): try again later.
+                    return true;
+                }
+            }
+        }
+        self.config_signature = Some(config);
+        self.refreshed = Some(std::time::Instant::now());
         self.signature = Some(signature);
         let previous = self
             .current
@@ -237,7 +285,7 @@ impl SearchState {
         if query.is_empty() {
             self.sorted.clear();
             self.current = None;
-            return;
+            return false;
         }
         match self.mode {
             SearchMode::Hex => match parse_hex_pattern(query) {
@@ -246,7 +294,7 @@ impl SearchState {
                     self.error = Some(error);
                     self.sorted.clear();
                     self.current = None;
-                    return;
+                    return false;
                 }
             },
             SearchMode::Text => {
@@ -286,6 +334,18 @@ impl SearchState {
         self.sorted.sort_unstable();
         // Keep the user's position when the same row still matches.
         self.current = previous.and_then(|key| self.matches.iter().position(|k| *k == key));
+        false
+    }
+
+    fn config_of(&self, columns: &[(Column, &str, f32)], format_key: u64) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.query.trim().hash(&mut hasher);
+        self.mode.hash_into(&mut hasher);
+        format_key.hash(&mut hasher);
+        for (column, _, _) in columns {
+            std::mem::discriminant(column).hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Forgets the position so the next [`Self::step`] starts at an end.
@@ -338,7 +398,10 @@ mod tests {
     }
 
     fn open_state(query: &str, mode: SearchMode) -> SearchState {
-        let mut state = SearchState::default();
+        let mut state = SearchState {
+            min_interval: std::time::Duration::ZERO,
+            ..SearchState::default()
+        };
         state.open();
         state.query = query.to_owned();
         state.mode = mode;
@@ -465,5 +528,26 @@ mod tests {
         state.step(true);
         assert_eq!(state.take_scroll(&rows), Some(2), "row 7 of 0..10 reversed");
         assert_eq!(state.take_scroll(&rows), None, "request is consumed");
+    }
+
+    #[test]
+    fn row_only_changes_are_throttled_but_query_changes_are_not() {
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let mut state = open_state("02 03", SearchMode::Hex);
+        state.min_interval = std::time::Duration::from_secs(3600);
+        let columns = visible_columns(
+            TraceMode::Chronological,
+            &crate::workspace_layout::TraceColumns::default(),
+        );
+        let view = ViewContext::default();
+        assert!(!state.refresh(&rows_of(&events[..5]), &columns, &view, 0));
+        assert_eq!(state.match_count(), 5);
+        // More rows arrive: deferred, matches stay as computed.
+        assert!(state.refresh(&rows_of(&events), &columns, &view, 0));
+        assert_eq!(state.match_count(), 5);
+        // A new query applies at once.
+        state.query = "09 02".into();
+        assert!(!state.refresh(&rows_of(&events), &columns, &view, 0));
+        assert_eq!(state.match_count(), 1);
     }
 }

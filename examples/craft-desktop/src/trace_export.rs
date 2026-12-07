@@ -11,7 +11,7 @@
 //!   elapsed time of the original clock domain unchanged; channels are kept.
 //! * Frames are written in capture (source sequence) order, independent of
 //!   the view's sort. Bus-error and state events are not part of these formats.
-//! * The file is first written to a sibling `.<name>.canexus-part` file and
+//! * The file is first written to a sibling `.<name>.<pid>-<n>.canexus-part` file and
 //!   renamed over the destination only after a successful finish. A cancelled
 //!   or failed export removes that temporary file, so no partial file ever
 //!   appears under the chosen name (a crash of the whole process can leave a
@@ -134,6 +134,49 @@ pub(crate) struct ExportNotes {
     pub(crate) disk_history: bool,
     /// Unavailable ranges of the page shown by the view.
     pub(crate) page_gaps: Vec<SpillGap>,
+    /// Selected rows that are not in the loaded page and were skipped.
+    pub(crate) skipped_selected: usize,
+}
+
+/// Timestamp irregularities seen while streaming; the file keeps the
+/// frames' elapsed times unchanged, so these are reported, not repaired.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TimeNotes {
+    /// Frames from more than one clock domain (times are not comparable).
+    pub(crate) mixed_domains: bool,
+    /// Frames whose timestamp quality is `Discontinuous`.
+    pub(crate) discontinuous: u64,
+    /// Frames earlier than their predecessor in the file.
+    pub(crate) backwards: u64,
+}
+
+impl TimeNotes {
+    fn any(&self) -> bool {
+        self.mixed_domains || self.discontinuous > 0 || self.backwards > 0
+    }
+
+    fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if self.mixed_domains {
+            parts.push(
+                "frames come from more than one clock domain, so their times are not comparable"
+                    .to_owned(),
+            );
+        }
+        if self.discontinuous > 0 {
+            parts.push(format!(
+                "{} frames have a discontinuous clock (reset or wrap)",
+                self.discontinuous
+            ));
+        }
+        if self.backwards > 0 {
+            parts.push(format!(
+                "{} frames are timestamped earlier than the frame before them",
+                self.backwards
+            ));
+        }
+        parts.join("; ")
+    }
 }
 
 /// One export request.
@@ -185,12 +228,15 @@ pub(crate) struct ExportReport {
     pub(crate) missing: u64,
     pub(crate) gaps: Vec<SpillGap>,
     notes: ExportNotes,
+    time: TimeNotes,
 }
 
 impl ExportReport {
     /// Whether the report carries any gap or loss statement.
     fn has_gaps(&self) -> bool {
         self.missing > 0
+            || self.time.any()
+            || self.notes.skipped_selected > 0
             || !self.gaps.is_empty()
             || !self.notes.page_gaps.is_empty()
             || (self.notes.evicted > 0 && !self.notes.disk_history)
@@ -215,6 +261,15 @@ impl ExportReport {
             text.push_str(&format!(
                 " {} captured events are not in the file (evicted without disk history or lost on disk).",
                 self.missing
+            ));
+        }
+        if self.time.any() {
+            text.push_str(&format!(" Timestamp warning: {}.", self.time.text()));
+        }
+        if self.notes.skipped_selected > 0 {
+            text.push_str(&format!(
+                " {} selected rows were outside the loaded page and are not in the file.",
+                self.notes.skipped_selected
             ));
         }
         let mut gaps: Vec<&SpillGap> = self.gaps.iter().chain(&self.notes.page_gaps).collect();
@@ -254,6 +309,15 @@ impl ExportReport {
             lines.push(format!(
                 "// {} captured events are not in this file",
                 self.missing
+            ));
+        }
+        if self.time.any() {
+            lines.push(format!("// timestamp warning: {}", self.time.text()));
+        }
+        if self.notes.skipped_selected > 0 {
+            lines.push(format!(
+                "// {} selected rows were outside the loaded page and are not in this file",
+                self.notes.skipped_selected
             ));
         }
         let all = self.gaps.iter().chain(&self.notes.page_gaps);
@@ -331,7 +395,12 @@ pub(crate) fn check_destination(
     }
     let mut part_name = OsString::from(".");
     part_name.push(name);
-    part_name.push(".canexus-part");
+    static EXPORTS: AtomicU64 = AtomicU64::new(0);
+    part_name.push(format!(
+        ".{}-{}.canexus-part",
+        std::process::id(),
+        EXPORTS.fetch_add(1, Ordering::Relaxed)
+    ));
     Ok((path.to_path_buf(), parent.join(part_name)))
 }
 
@@ -386,6 +455,7 @@ struct Streamed {
     frames: u64,
     gaps: BTreeMap<(u64, u64), SpillGap>,
     admitted: Option<u64>,
+    time: TimeNotes,
 }
 
 struct Sink<'a> {
@@ -393,6 +463,9 @@ struct Sink<'a> {
     progress: &'a Progress,
     cancel: &'a CancelToken,
     frames: u64,
+    time: TimeNotes,
+    domain: Option<canexus_core::time::ClockDomainId>,
+    last_ns: Option<u64>,
 }
 
 impl Sink<'_> {
@@ -401,6 +474,21 @@ impl Sink<'_> {
             return Err(ExportError::Cancelled);
         }
         self.writer.write(event).map_err(failed)?;
+        let stamp = &event.timestamp;
+        match self.domain {
+            None => self.domain = Some(stamp.domain),
+            Some(domain) if domain != stamp.domain => self.time.mixed_domains = true,
+            Some(_) => {}
+        }
+        if stamp.quality == canexus_core::time::TimestampQuality::Discontinuous {
+            self.time.discontinuous += 1;
+        }
+        if let Some(ns) = stamp.elapsed_ns() {
+            if self.last_ns.is_some_and(|last| ns < last) {
+                self.time.backwards += 1;
+            }
+            self.last_ns = Some(ns);
+        }
         self.frames += 1;
         self.progress.done.store(self.frames, Ordering::Relaxed);
         Ok(())
@@ -501,6 +589,7 @@ pub(crate) fn run_export(
             .map_or(0, |admitted| admitted.saturating_sub(streamed.frames)),
         gaps: streamed.gaps.into_values().collect(),
         notes: request.notes,
+        time: streamed.time,
     };
     if report.scope != ExportScope::AllRetained {
         report.missing = 0;
@@ -522,13 +611,38 @@ pub(crate) fn run_export(
                 file.sync_all().map_err(failed)?;
             }
         }
-        fs::rename(&part, &target).map_err(failed)
+        publish(&part, &target, request.overwrite)
     })();
     if let Err(error) = finish {
         let _ = fs::remove_file(&part);
         return Err(error);
     }
     Ok(report)
+}
+
+/// Moves the finished temporary file to its final name. Without `overwrite`
+/// the target is claimed atomically (a hard link fails if it exists), so a
+/// file created meanwhile is never replaced.
+fn publish(part: &Path, target: &Path, overwrite: bool) -> Result<(), ExportError> {
+    const APPEARED: &str =
+        "The file appeared while exporting; enable \"Replace existing file\" to overwrite it";
+    if overwrite {
+        return fs::rename(part, target).map_err(failed);
+    }
+    match fs::hard_link(part, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(part);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(failed(APPEARED)),
+        Err(_) => {
+            // No hard links on this file system: best-effort check and rename.
+            if target.exists() {
+                return Err(failed(APPEARED));
+            }
+            fs::rename(part, target).map_err(failed)
+        }
+    }
 }
 
 fn write_part(
@@ -544,6 +658,9 @@ fn write_part(
         progress,
         cancel,
         frames: 0,
+        time: TimeNotes::default(),
+        domain: None,
+        last_ns: None,
     };
     let mut streamed = Streamed::default();
     match &request.input {
@@ -576,6 +693,7 @@ fn write_part(
         }
     }
     streamed.frames = sink.frames;
+    streamed.time = sink.time;
     let mut out = sink.writer.finish().map_err(failed)?;
     out.flush().map_err(failed)?;
     out.into_inner()
@@ -867,6 +985,7 @@ mod tests {
             evicted: admitted - 32,
             disk_history: false,
             page_gaps: Vec::new(),
+            skipped_selected: 0,
         };
         let report = export(req).unwrap();
         assert_eq!(report.frames, 32, "four 8-event batches stay in RAM");
@@ -971,5 +1090,96 @@ mod tests {
         assert!(export(build(PathBuf::from("relative.csv"))).is_err());
         assert!(export(build(dir.path().join("missing").join("a.csv"))).is_err());
         assert!(export(build(dir.path().to_path_buf())).is_err());
+    }
+
+    #[test]
+    fn mixed_domains_discontinuities_and_backwards_time_are_reported() {
+        use canexus_core::time::{ClockDomainId, EventTimestamp, TimestampQuality};
+        let mut list = frames(6);
+        let stamp = |event: &Observed<CanFrame>, domain, quality| {
+            EventTimestamp::new(
+                event.timestamp.ticks,
+                domain,
+                event.timestamp.resolution,
+                event.timestamp.origin,
+                quality,
+            )
+        };
+        list[2].timestamp = stamp(
+            &list[2],
+            ClockDomainId::new(2),
+            TimestampQuality::Uncorrelated,
+        );
+        list[4].timestamp = stamp(
+            &list[4],
+            list[0].timestamp.domain,
+            TimestampQuality::Discontinuous,
+        );
+        list[5].timestamp.ticks = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.asc");
+        let mut req = request(
+            ExportFormat::Asc,
+            path.clone(),
+            ExportInput::Frames(list),
+            ExportScope::Displayed,
+        );
+        req.notes.skipped_selected = 0;
+        let report = export(req).unwrap();
+        let message = report.message();
+        assert!(message.contains("more than one clock domain"), "{message}");
+        assert!(
+            message.contains("1 frames have a discontinuous clock"),
+            "{message}"
+        );
+        assert!(
+            message.contains("earlier than the frame before"),
+            "{message}"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// timestamp warning"), "{text}");
+        // A clean export carries no warning.
+        let clean = export(request(
+            ExportFormat::Csv,
+            dir.path().join("c.csv"),
+            ExportInput::Frames(frames(4)),
+            ExportScope::Displayed,
+        ))
+        .unwrap();
+        assert!(!clean.message().contains("warning"));
+    }
+
+    #[test]
+    fn skipped_selection_is_reported_and_publish_never_replaces_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(
+            ExportFormat::Csv,
+            dir.path().join("s.csv"),
+            ExportInput::Frames(frames(2)),
+            ExportScope::Selected,
+        );
+        req.notes.skipped_selected = 3;
+        let message = export(req).unwrap().message();
+        assert!(
+            message.contains("3 selected rows were outside the loaded page"),
+            "{message}"
+        );
+
+        let part = dir.path().join("p.part");
+        let target = dir.path().join("t.out");
+        fs::write(&part, b"new").unwrap();
+        fs::write(&target, b"raced").unwrap();
+        assert!(publish(&part, &target, false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"raced");
+        publish(&part, &target, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        // Temporary names are unique per export.
+        let a = check_destination(&dir.path().join("x.asc"), false, false)
+            .unwrap()
+            .1;
+        let b = check_destination(&dir.path().join("x.asc"), false, false)
+            .unwrap()
+            .1;
+        assert_ne!(a, b);
     }
 }

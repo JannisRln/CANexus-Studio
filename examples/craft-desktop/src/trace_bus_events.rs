@@ -194,6 +194,22 @@ impl<'a, 's> Merged<'a, 's> {
         low
     }
 
+    /// Index in the merged list of the frame row `frame` (an index into the
+    /// frame rows). `frame` must be below the number of frame rows.
+    pub(crate) fn position_of_frame(&self, frame: usize) -> usize {
+        let mut low = frame;
+        let mut high = frame + self.events.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.frames_before(mid + 1) > frame {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    }
+
     /// The displayed rows of `range` (clamped to the list), without
     /// allocating.
     pub(crate) fn window(&self, range: Range<usize>) -> Window<'_, 'a, 's> {
@@ -464,6 +480,33 @@ mod tests {
             value: CanBusEvent::ErrorFrame {
                 kind: CanErrorKind::Stuff,
             },
+        }
+    }
+
+    #[test]
+    fn position_of_frame_inverts_the_merge() {
+        let frames: Vec<_> = [1, 3, 3, 8, 9]
+            .iter()
+            .zip(0..)
+            .map(|(&t, n)| frame(t, n))
+            .collect();
+        let events = [bus(2, 10), bus(3, 11), bus(10, 12)];
+        for descending in [false, true] {
+            let mut ordered: Vec<_> = frames.iter().collect();
+            if descending {
+                ordered.reverse();
+            }
+            let rows = project_rows(ordered, crate::trace_projection::TraceMode::Chronological);
+            let merged = Merged::new(&rows, &events, descending);
+            let mut seen = 0;
+            for index in 0..merged.len() {
+                if let Some(Item::Frame(row)) = merged.window(index..index + 1).next() {
+                    assert_eq!(merged.position_of_frame(seen), index);
+                    assert_eq!(row.first_sequence, rows[seen].first_sequence);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, rows.len());
         }
     }
 
