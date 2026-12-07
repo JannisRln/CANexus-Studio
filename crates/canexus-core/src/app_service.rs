@@ -245,6 +245,8 @@ pub enum Command {
         provider: ProviderId,
     },
     /// Starts one capture over an authorized set of physical endpoints.
+    /// The descriptor permission is a summary naming the first endpoint;
+    /// dispatch checks a grant for every selected endpoint.
     StartPhysical {
         project: ProjectHandle,
         selection: PhysicalSelection,
@@ -366,9 +368,10 @@ pub enum AuditAction {
 
 /// A bounded audit entry contains identities, the typed request and its outcome.
 ///
-/// Accepted commands and every owner mutation are kept in one ring; rejected
-/// client commands in another, so denied or unknown clients cannot evict
-/// owner or accepted entries. `seq` orders entries across both rings.
+/// Owner mutations (including failed ones) and accepted mutating commands
+/// share a control ring; accepted read-only commands and rejected client
+/// commands have their own rings, so polling or denied/unknown clients cannot
+/// evict grant, start or stop records. `seq` orders entries across rings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
@@ -400,11 +403,14 @@ pub struct AppService {
     clients: HashMap<ClientHandle, Client>,
     sessions: HashMap<SessionHandle, StartedProvider>,
     physical: HashMap<&'static str, Box<dyn PhysicalStarter>>,
-    /// Accepted commands and owner mutations.
+    /// Owner mutations and accepted mutating commands (control ring).
     audit: VecDeque<AuditEntry>,
+    /// Accepted read-only commands such as health polling and discovery.
+    audit_routine: VecDeque<AuditEntry>,
     /// Rejected client commands (denied, unknown or failing clients).
     audit_rejected: VecDeque<AuditEntry>,
     audit_dropped: u64,
+    audit_dropped_routine: u64,
     audit_dropped_rejected: u64,
     audit_seq: u64,
 }
@@ -422,8 +428,10 @@ impl AppService {
             sessions: HashMap::new(),
             physical: HashMap::new(),
             audit: VecDeque::new(),
+            audit_routine: VecDeque::new(),
             audit_rejected: VecDeque::new(),
             audit_dropped: 0,
+            audit_dropped_routine: 0,
             audit_dropped_rejected: 0,
             audit_seq: 0,
         }
@@ -671,9 +679,16 @@ impl AppService {
             session,
             outcome: result.as_ref().map(|_| ()).map_err(ServiceError::kind),
         };
-        // Rejected client commands cannot evict accepted or owner entries.
-        if result.is_ok() {
+        // Rejected and routine read-only commands cannot evict owner or
+        // accepted mutating entries.
+        if result.is_ok() && command.descriptor().mutates {
             push_ring(&mut self.audit, &mut self.audit_dropped, entry);
+        } else if result.is_ok() {
+            push_ring(
+                &mut self.audit_routine,
+                &mut self.audit_dropped_routine,
+                entry,
+            );
         } else {
             push_ring(
                 &mut self.audit_rejected,
@@ -685,26 +700,36 @@ impl AppService {
     }
 
     /// Owner-only: reads retained audit records in chronological order across
-    /// both rings.
+    /// all three rings.
     pub fn audit(&self) -> impl Iterator<Item = &AuditEntry> {
-        let mut accepted = self.audit.iter().peekable();
-        let mut rejected = self.audit_rejected.iter().peekable();
-        std::iter::from_fn(move || match (accepted.peek(), rejected.peek()) {
-            (Some(a), Some(r)) if a.seq < r.seq => accepted.next(),
-            (Some(_), None) => accepted.next(),
-            (_, Some(_)) => rejected.next(),
-            (None, None) => None,
+        let mut rings = [
+            self.audit.iter().peekable(),
+            self.audit_routine.iter().peekable(),
+            self.audit_rejected.iter().peekable(),
+        ];
+        std::iter::from_fn(move || {
+            let next = (0..rings.len())
+                .filter_map(|i| rings[i].peek().map(|e| (e.seq, i)))
+                .min()?;
+            rings[next.1].next()
         })
     }
 
-    /// Number of overwritten audit records in both rings, not hidden.
+    /// Number of overwritten audit records in all rings, not hidden.
     #[must_use]
     pub const fn audit_dropped(&self) -> u64 {
         self.audit_dropped
+            .saturating_add(self.audit_dropped_routine)
             .saturating_add(self.audit_dropped_rejected)
     }
 
-    /// Overwritten accepted/owner records.
+    /// Overwritten routine read-only command records.
+    #[must_use]
+    pub const fn audit_dropped_routine(&self) -> u64 {
+        self.audit_dropped_routine
+    }
+
+    /// Overwritten owner and accepted mutating records (control ring).
     #[must_use]
     pub const fn audit_dropped_accepted(&self) -> u64 {
         self.audit_dropped
@@ -780,7 +805,8 @@ impl AppService {
         }
         self.validate_scope(scope)?;
         let granted = match command {
-            // One explicit grant per endpoint; none implies another.
+            // One explicit grant per endpoint; none implies another. The
+            // descriptor below is only a summary (first endpoint).
             Command::StartPhysical { selection, .. } => selection.endpoints().iter().all(|e| {
                 client
                     .grants

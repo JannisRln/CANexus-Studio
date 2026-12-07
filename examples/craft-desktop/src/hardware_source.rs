@@ -281,6 +281,9 @@ impl HardwareRequest {
         self.validate()?;
         // Authorization is per endpoint: several desktop channels fed by one
         // device channel need a single grant.
+        // Endpoints are equal only if their open mode (`transmit_capable`)
+        // also matches, so a listen-only and a transmit-capable channel of
+        // one device channel need two separate grants.
         let mut endpoints: Vec<PhysicalEndpoint> = Vec::with_capacity(self.channels.len());
         for endpoint in self.channels.iter().map(ChannelRequest::endpoint) {
             if !endpoints.contains(&endpoint) {

@@ -652,3 +652,37 @@ fn owner_mutations_are_audited_and_floods_cannot_evict_them() {
         AuditAction::CloseProject(project)
     );
 }
+
+#[test]
+fn routine_health_polling_cannot_evict_owner_and_start_records() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let scope = Scope::Project(project);
+    host.grant(
+        client,
+        scope,
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let handle = start(&mut host, client, project, ProviderId::VirtualCan);
+    host.grant(client, Scope::Session(handle), Permission::ReadHealth)
+        .unwrap();
+    for _ in 0..3000 {
+        run(&mut host, client, Command::ReadHealth(handle)).unwrap();
+    }
+    assert_eq!(host.audit_dropped_routine(), 3000 - 1024);
+    assert_eq!(host.audit_dropped_accepted(), 0);
+    host.stop_capture(handle).unwrap();
+    let actions: Vec<_> = host.audit().map(|e| e.action).collect();
+    assert!(actions.contains(&AuditAction::Grant(
+        scope,
+        Permission::StartCapture(ProviderId::VirtualCan)
+    )));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, AuditAction::Command(Command::StartCapture { .. }))));
+    assert!(actions.contains(&AuditAction::OwnerStop(handle)));
+    let seqs: Vec<_> = host.audit().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+}

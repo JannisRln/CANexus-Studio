@@ -88,11 +88,17 @@ must be verified separately.
   stops, off the UI thread, with relay merge, bus statistics and recording tap.
 - The service gains no arm, transmit or active-diagnostic command. TX
   arming stays governed by DEV-DEC-016 in the scheduler and hardware bridge.
-- Audit is two bounded rings of 1024: accepted commands plus all owner
-  mutations (`grant`, `revoke`, `disconnect`, `stop_capture`, `close_project`),
-  and rejected client commands. Denied or unknown clients cannot evict owner
-  or accepted entries. Entries carry a global sequence number; overwrite is
-  counted per ring and in total.
+- Audit is three bounded rings of 1024: a control ring (every owner mutation
+  `grant`, `revoke`, `disconnect`, `stop_capture`, `close_project`, including
+  failed ones, plus accepted mutating commands such as start/stop), a routine
+  ring for accepted read-only commands (health, discovery) and a rejected ring
+  for denied/unknown/failing client commands. Polling or a denied-client flood
+  cannot evict grant, start or stop records. Entries carry a global sequence
+  number; overwrite is counted per ring and in total.
+- `Command::descriptor` for `StartPhysical` is a summary naming the first
+  endpoint; dispatch requires a grant for every selected endpoint. Endpoint
+  identity includes `transmit_capable`, so a listen-only and a transmit-capable
+  open of one device channel need separate grants.
 
 ## Known gaps (independent review)
 
