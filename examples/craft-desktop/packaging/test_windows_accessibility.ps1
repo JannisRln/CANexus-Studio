@@ -1356,6 +1356,10 @@ function Invoke-KeyboardOnlyAcceptance {
     [void] (Wait-ForApplicationElement -Process $Process -Name $descendingHeaderName `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Send-TargetKey -Process $Process -Keys ' '
+    # The Comparison panel (when shown) also has an ascending Sequence header,
+    # so require the descending name to be gone before trusting the ascending one.
+    Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) -Name $descendingHeaderName `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds
     [void] (Wait-ForApplicationElement -Process $Process -Name $sequenceHeaderName `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     Write-Host 'Keyboard acceptance: Space on the Sequence header sorted descending and back.'

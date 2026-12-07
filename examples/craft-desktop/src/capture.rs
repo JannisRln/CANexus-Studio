@@ -116,6 +116,19 @@ pub fn configured_manager() -> Result<ResourceManager, String> {
 /// budget, and an invalid or zero value is ignored.
 pub(crate) const RETENTION_TEST_ENV: &str = "CANEXUS_TEST_RETENTION_BATCHES";
 
+/// Status text while the test-only retention cap is set, so a stray
+/// environment variable is visible in the UI. Read once per process.
+pub(crate) fn retention_test_cap_label() -> Option<&'static str> {
+    static LABEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            let value = std::env::var(RETENTION_TEST_ENV).ok()?;
+            (apply_retention_test_cap(usize::MAX, 1, Some(&value)) != usize::MAX)
+                .then(|| format!("Test retention cap active: {value} batches"))
+        })
+        .as_deref()
+}
+
 /// Lowers `retention_bytes` to `batches` ingest batches when `value` parses
 /// to a positive count; otherwise returns it unchanged.
 pub(crate) fn apply_retention_test_cap(

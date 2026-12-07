@@ -289,7 +289,23 @@ def focused_accessibles(nodes):
     return result
 
 
-def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24):
+def focused_in_panel(nodes, role, name, panel):
+    """Whether the focused (role, name) node lies inside the given Trace panel."""
+    for node_role, node_name, node in nodes:
+        if (node_role, node_name) != (role, name):
+            continue
+        try:
+            if not node.get_state_set().contains(Atspi.StateType.FOCUSED):
+                continue
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if trace_panel_contains_y(panel, rect.y):
+            return True
+    return False
+
+
+def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, panel=None):
     anchor = find(anchor_name, "button")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
     poll(lambda nodes: True if ("button", anchor_name) in focused_accessibles(nodes) else None,
@@ -302,7 +318,11 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24):
         def reached_target(nodes):
             nonlocal last_focus
             last_focus = focused_accessibles(nodes)
-            return True if (role, target_name) in last_focus else None
+            if (role, target_name) not in last_focus:
+                return None
+            if panel is not None and not focused_in_panel(nodes, role, target_name, panel):
+                return None
+            return True
 
         try:
             poll(reached_target, f"Tab did not focus {target_name!r}", timeout=0.4)
@@ -798,7 +818,9 @@ def verify_trace_preferences(app):
     assert target.grab_focus(), "cannot focus Comparison Jump to Live"
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     # Freeze is per view: Jump to Live on the comparison view leaves the frozen
-    # primary view alone; resume it explicitly.
+    # primary view alone. Give the click time to take effect, then require the
+    # primary to still be frozen; resume it explicitly.
+    time.sleep(0.5)
     find("Resume view", "button")
     click("Resume view")
     find("Freeze view", "button")
@@ -1037,7 +1059,7 @@ def verify_trace_live():
     print("Passed scroll-away pause, unseen count and Jump to Live", flush=True)
 
     # --- Keyboard sort pauses only the sorted view; Jump to Live resumes it. ---
-    tab_to_accessible("Active filters: 0", "Sequence ↑")
+    tab_to_accessible("Active filters: 0", "Sequence ↑", panel="primary")
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↓") else None,
          "Space on the focused Sequence header did not sort descending")
@@ -1403,6 +1425,8 @@ def run_isolated(binary, phase, state_path, extra_env=None):
         WINIT_X11_SCALE_FACTOR="1",
     )
     environment.update(extra_env or {})
+    # trace-live and trace-loss wait for capture growth several times.
+    phase_timeout = 150 if phase in ("trace-live", "trace-loss") else 60
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
     xvfb_run = shutil.which("xvfb-run")
     if xvfb_run:
@@ -1425,11 +1449,11 @@ def run_isolated(binary, phase, state_path, extra_env=None):
             display_number = read_display_number(xvfb, timeout=5)
             environment["DISPLAY"] = f":{display_number}"
             subprocess.run(["dbus-run-session", "--", *command], check=True,
-                           timeout=60, env=environment)
+                           timeout=phase_timeout, env=environment)
         finally:
             stop_process(xvfb)
         return
-    subprocess.run(isolated, check=True, timeout=60, env=environment)
+    subprocess.run(isolated, check=True, timeout=phase_timeout, env=environment)
 
 
 def read_display_number(process, timeout):

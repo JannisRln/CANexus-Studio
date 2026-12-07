@@ -2535,6 +2535,7 @@ impl eframe::App for App {
                 } else {
                     "Freeze view"
                 })
+                .on_hover_text("Freezes the primary Trace; the Comparison Trace has its own button")
                 .clicked()
             {
                 self.toggle_freeze(0, &snapshot);
@@ -2597,6 +2598,10 @@ impl eframe::App for App {
             ui.strong(state);
             if snapshot.waiting_for_release {
                 ui.label("Waiting for previous capture memory release");
+            }
+            if let Some(cap) = capture::retention_test_cap_label() {
+                // A stray test variable must never silently shrink retention.
+                ui.label(cap);
             }
             ui.label(format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
