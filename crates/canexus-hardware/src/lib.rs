@@ -12,7 +12,10 @@ use canexus_core::{
 };
 use libloading::Library;
 
+pub mod vector;
 pub mod worker;
+
+pub use vector::{locate_vector_dll, VECTOR_DLL_ENV, VECTOR_DLL_NAME};
 
 const ABI: u32 = 2;
 
@@ -53,8 +56,44 @@ pub mod status {
     }
 }
 
-const CAP_TX: u32 = 1;
-const CAP_NO_INIT: u32 = 2;
+/// CAN controller error state as reported by the chip.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BusState {
+    /// No chip-state report received yet, or the adapter does not report one.
+    #[default]
+    Unknown,
+    /// Normal operation (error counters below the warning level).
+    ErrorActive,
+    /// At least one error counter reached the warning level (96).
+    ErrorWarning,
+    /// At least one error counter exceeded 127.
+    ErrorPassive,
+    /// The controller left the bus (transmit error counter above 255).
+    BusOff,
+}
+
+/// Per-channel controller health, fed by chip-state events and error frames.
+///
+/// `Unknown` with zero counters means "not reported" (for example the mock
+/// and PCAN shim paths); it must not be shown as a healthy bus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BusHealth {
+    /// Latest controller state.
+    pub state: BusState,
+    /// Transmit error counter (TEC) of the latest chip-state report.
+    pub tx_errors: u8,
+    /// Receive error counter (REC) of the latest chip-state report.
+    pub rx_errors: u8,
+    /// Error frames observed on the bus since the channel was opened.
+    pub error_frames: u64,
+    /// Number of chip-state reports received (event or requested).
+    pub chip_state_reports: u64,
+    /// Hardware timestamp ticks of the latest chip-state report.
+    pub last_chip_state_ticks: Option<u64>,
+}
+
+pub(crate) const CAP_TX: u32 = 1;
+pub(crate) const CAP_NO_INIT: u32 = 2;
 
 /// How a channel is opened. Opening never arms transmission.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -78,21 +117,21 @@ pub struct ChannelCaps {
 }
 const MAX_CHANNELS: usize = 256;
 
-/// Environment variable naming the absolute path of the Vector shim.
-pub const VECTOR_SHIM_ENV: &str = "CANEXUS_VECTOR_SHIM";
 /// Environment variable naming the absolute path of the PCAN shim.
 pub const PCAN_SHIM_ENV: &str = "CANEXUS_PCAN_SHIM";
 
 /// Finds the native shim of a vendor: the environment variable
-/// ([`VECTOR_SHIM_ENV`] / [`PCAN_SHIM_ENV`]) wins; otherwise the library
-/// next to the running executable (`canexus_vector.dll`,
+/// ([`PCAN_SHIM_ENV`]) wins; otherwise the library
+/// next to the running executable (`canexus_pcan.dll`,
 /// `libcanexus_pcan.so`, ...). Returns an absolute path of an existing file
 /// or `None`. It never searches PATH or the working directory, so a planted
 /// library cannot be picked up implicitly. Loading it is still `unsafe`.
 #[must_use]
 pub fn locate_shim(vendor: Vendor) -> Option<std::path::PathBuf> {
     let (variable, stem) = match vendor {
-        Vendor::Vector => (VECTOR_SHIM_ENV, "canexus_vector"),
+        // Vector has no shim: it is loaded directly, see
+        // [`Adapter::load_vector_driver`].
+        Vendor::Vector => return None,
         Vendor::Pcan => (PCAN_SHIM_ENV, "canexus_pcan"),
     };
     if let Some(value) = std::env::var_os(variable) {
@@ -186,13 +225,13 @@ impl Timing {
 }
 
 #[repr(C)]
-struct Record {
-    ticks: u64,
-    id: u32,
-    flags: u8,
-    dlc: u8,
-    data: [u8; 64],
-    reserved: [u8; 2],
+pub(crate) struct Record {
+    pub(crate) ticks: u64,
+    pub(crate) id: u32,
+    pub(crate) flags: u8,
+    pub(crate) dlc: u8,
+    pub(crate) data: [u8; 64],
+    pub(crate) reserved: [u8; 2],
 }
 
 impl Default for Record {
@@ -226,6 +265,8 @@ type Close = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32;
 #[derive(Debug)]
 pub enum Error {
     Load(libloading::Error),
+    /// The Vector driver library (`vxlapi64.dll`) was not found.
+    DriverNotFound,
     InvalidPath,
     Incompatible,
     InvalidTiming,
@@ -265,7 +306,38 @@ pub enum Poll {
     Other(u32),
 }
 
-struct Api {
+/// Internal driver backend: the C ABI shim (PCAN, mock) or the direct Vector
+/// XL backend. All calls run on a non-GUI worker.
+pub(crate) trait Backend: Send + Sync {
+    fn vendor(&self) -> Vendor;
+    /// Lists channels into `out`; `Err` carries the vendor/adapter status.
+    fn discover(&self, out: &mut [Device]) -> Result<usize, u32>;
+    /// Opens a channel; `Err` carries the vendor/adapter status.
+    fn open(
+        &self,
+        device: &Device,
+        timing: &Timing,
+        mode: OpenMode,
+    ) -> Result<Box<dyn Handle>, u32>;
+}
+
+/// One opened native channel, owned by exactly one [`Channel`].
+pub(crate) trait Handle {
+    fn caps(&self) -> u32;
+    /// Same status values as `cx_read` (0 empty, 1 frame, 2 overflow, 3 bus
+    /// health, 4 other, -1 fatal) with the vendor status.
+    fn read(&mut self, out: &mut Record) -> (i32, u32);
+    /// Same values as `cx_transmit` (0 accepted, 1 queue full, -1 error).
+    fn transmit(&mut self, frame: &Record) -> (i32, u32);
+    fn close(&mut self) -> Result<(), u32>;
+    /// Latest controller health; adapters without chip-state support keep
+    /// the default (`Unknown`).
+    fn bus_health(&self) -> BusHealth {
+        BusHealth::default()
+    }
+}
+
+struct ShimApi {
     _library: Library,
     discover: Discover,
     open: Open,
@@ -276,11 +348,109 @@ struct Api {
     vendor: Vendor,
 }
 
-/// Optional driver library loaded from an explicitly selected absolute path.
-pub struct Adapter(Arc<Api>);
+/// Backend over a C ABI shim library (`cx_*` functions).
+struct ShimBackend(Arc<ShimApi>);
+
+impl Backend for ShimBackend {
+    fn vendor(&self) -> Vendor {
+        self.0.vendor
+    }
+
+    fn discover(&self, out: &mut [Device]) -> Result<usize, u32> {
+        let capacity = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let (mut count, mut status) = (0, 0);
+        // SAFETY: the array has the exact advertised capacity.
+        let result =
+            unsafe { (self.0.discover)(out.as_mut_ptr(), capacity, &mut count, &mut status) };
+        if result != 0 {
+            return Err(status);
+        }
+        if count as usize > out.len() {
+            return Err(status::CAPACITY);
+        }
+        Ok(count as usize)
+    }
+
+    fn open(
+        &self,
+        device: &Device,
+        timing: &Timing,
+        mode: OpenMode,
+    ) -> Result<Box<dyn Handle>, u32> {
+        let mut handle = std::ptr::null_mut();
+        let mut status = 0;
+        let native_mode = u32::from(mode == OpenMode::Transmit);
+        // SAFETY: input and output objects live through the synchronous call.
+        let result =
+            unsafe { (self.0.open)(device, timing, native_mode, &mut handle, &mut status) };
+        if result != 0 {
+            return Err(status);
+        }
+        let handle = NonNull::new(handle).ok_or(status::UNSUPPORTED)?;
+        Ok(Box::new(ShimHandle {
+            api: Arc::clone(&self.0),
+            handle: Some(handle),
+        }))
+    }
+}
+
+struct ShimHandle {
+    api: Arc<ShimApi>,
+    handle: Option<NonNull<std::ffi::c_void>>,
+}
+
+impl Handle for ShimHandle {
+    fn caps(&self) -> u32 {
+        // SAFETY: the handle was returned by this library's open.
+        self.handle
+            .map_or(0, |handle| unsafe { (self.api.caps)(handle.as_ptr()) })
+    }
+
+    fn read(&mut self, out: &mut Record) -> (i32, u32) {
+        let Some(handle) = self.handle else {
+            return (-1, status::UNSUPPORTED);
+        };
+        let mut status = 0;
+        // SAFETY: the handle is uniquely owned and the output buffer is live.
+        let result = unsafe { (self.api.read)(handle.as_ptr(), out, &mut status) };
+        (result, status)
+    }
+
+    fn transmit(&mut self, frame: &Record) -> (i32, u32) {
+        let Some(handle) = self.handle else {
+            return (-1, status::UNSUPPORTED);
+        };
+        let mut status = 0;
+        // SAFETY: the handle is uniquely owned; the record outlives the call.
+        let result = unsafe { (self.api.transmit)(handle.as_ptr(), frame, &mut status) };
+        (result, status)
+    }
+
+    fn close(&mut self) -> Result<(), u32> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        let mut status = 0;
+        // SAFETY: ownership is consumed exactly once, even on cleanup failure.
+        if unsafe { (self.api.close)(handle.as_ptr(), &mut status) } != 0 {
+            return Err(status);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ShimHandle {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Optional driver backend: a native shim library loaded from an explicitly
+/// selected absolute path, or the installed Vector driver loaded directly.
+pub struct Adapter(Arc<dyn Backend>);
 
 impl Adapter {
-    /// Loads a trusted CANexus native adapter, not an arbitrary vendor DLL.
+    /// Loads a trusted CANexus native adapter (shim), not an arbitrary vendor DLL.
     ///
     /// # Safety
     /// The caller must trust the library and its dependencies to implement
@@ -321,7 +491,7 @@ impl Adapter {
             2 => Vendor::Pcan,
             _ => return Err(Error::Incompatible),
         };
-        Ok(Self(Arc::new(Api {
+        Ok(Self(Arc::new(ShimBackend(Arc::new(ShimApi {
             _library: library,
             discover,
             open,
@@ -330,33 +500,36 @@ impl Adapter {
             caps,
             transmit,
             vendor,
-        })))
+        })))))
+    }
+
+    /// Loads the installed Vector XL driver library (`vxlapi64.dll`)
+    /// directly; no shim, SDK or compiler is involved. The lookup order is
+    /// [`VECTOR_DLL_ENV`] (absolute path), `%SystemRoot%\System32`, then the
+    /// plain name through the Windows loader. Returns
+    /// [`Error::DriverNotFound`] when the Vector driver is not installed.
+    ///
+    /// # Safety
+    /// Loading runs the vendor library's initialisation code. The plain-name
+    /// fallback uses the Windows default DLL search, so a planted
+    /// `vxlapi64.dll` in the application directory or `PATH` could be loaded;
+    /// pin the file with [`VECTOR_DLL_ENV`] where that matters.
+    pub unsafe fn load_vector_driver() -> Result<Self, Error> {
+        // SAFETY: forwarded to the caller.
+        let backend = unsafe { vector::VectorBackend::load() }?;
+        Ok(Self(Arc::new(backend)))
     }
 
     pub fn vendor(&self) -> Vendor {
-        self.0.vendor
+        self.0.vendor()
     }
 
     /// Lists at most MAX_CHANNELS native CAN channels.
     pub fn discover(&self) -> Result<Vec<Device>, Error> {
-        let mut devices = [Device::default(); MAX_CHANNELS];
-        let (mut count, mut status) = (0, 0);
-        // SAFETY: the array has the exact advertised capacity.
-        let result = unsafe {
-            (self.0.discover)(
-                devices.as_mut_ptr(),
-                MAX_CHANNELS as u32,
-                &mut count,
-                &mut status,
-            )
-        };
-        if result != 0 {
-            return Err(Error::Driver(status));
-        }
-        if count as usize > MAX_CHANNELS {
-            return Err(Error::InvalidRecord);
-        }
-        Ok(devices[..count as usize].to_vec())
+        let mut devices = vec![Device::default(); MAX_CHANNELS];
+        let count = self.0.discover(&mut devices).map_err(Error::Driver)?;
+        devices.truncate(count);
+        Ok(devices)
     }
 
     /// Opens a listen-only physical channel; use a fresh source and clock domain
@@ -396,20 +569,10 @@ impl Adapter {
         if !timing.valid() || (timing.data_bitrate != 0 && !device.supports_fd()) {
             return Err(Error::InvalidTiming);
         }
-        let mut handle = std::ptr::null_mut();
-        let mut status = 0;
-        let native_mode = u32::from(mode == OpenMode::Transmit);
-        // SAFETY: input and output objects live through the synchronous call.
-        let result =
-            unsafe { (self.0.open)(&device, &timing, native_mode, &mut handle, &mut status) };
-        if result != 0 {
-            return Err(Error::Driver(status));
-        }
-        let handle = NonNull::new(handle).ok_or(Error::InvalidRecord)?;
-        // SAFETY: the handle was just returned by this library's open.
-        let bits = unsafe { (self.0.caps)(handle.as_ptr()) };
+        let handle = self.0.open(&device, &timing, mode).map_err(Error::Driver)?;
+        let bits = handle.caps();
         let mut port = Channel {
-            api: Arc::clone(&self.0),
+            vendor: self.0.vendor(),
             handle: Some(handle),
             source,
             channel,
@@ -439,8 +602,8 @@ impl Adapter {
 
 /// Single-owner receive/transmit context. Construct and use it on the worker.
 pub struct Channel {
-    api: Arc<Api>,
-    handle: Option<NonNull<std::ffi::c_void>>,
+    vendor: Vendor,
+    handle: Option<Box<dyn Handle>>,
     source: SourceId,
     channel: ChannelId,
     domain: ClockDomainId,
@@ -457,6 +620,14 @@ impl Channel {
     /// Capabilities negotiated at open.
     pub fn caps(&self) -> ChannelCaps {
         self.caps
+    }
+
+    /// Latest controller health reported by the driver (cheap copy; the
+    /// worker publishes it with its health snapshot).
+    pub fn bus_health(&self) -> BusHealth {
+        self.handle
+            .as_ref()
+            .map_or_else(BusHealth::default, |handle| handle.bus_health())
     }
 
     /// Whether transmission is armed on this channel object.
@@ -482,7 +653,9 @@ impl Channel {
     /// Hands one frame to the driver without blocking. Refused unless the
     /// channel was opened with [`OpenMode::Transmit`] and armed.
     pub fn transmit(&mut self, frame: &CanFrame) -> Result<TxOutcome, Error> {
-        let handle = self.handle.ok_or(Error::Closed)?;
+        if self.handle.is_none() {
+            return Err(Error::Closed);
+        }
         if self.faulted {
             return Err(Error::Faulted);
         }
@@ -508,25 +681,22 @@ impl Channel {
         };
         let data = frame.data();
         record.data[..data.len()].copy_from_slice(data);
-        let mut status = 0;
-        // SAFETY: the handle is uniquely owned; the record outlives the call.
-        match unsafe { (self.api.transmit)(handle.as_ptr(), &record, &mut status) } {
-            0 => Ok(TxOutcome::Accepted),
-            1 => Ok(TxOutcome::QueueFull),
-            _ => Err(Error::Driver(status)),
+        let handle = self.handle.as_mut().ok_or(Error::Closed)?;
+        match handle.transmit(&record) {
+            (0, _) => Ok(TxOutcome::Accepted),
+            (1, _) => Ok(TxOutcome::QueueFull),
+            (_, status) => Err(Error::Driver(status)),
         }
     }
 
     /// Polls one driver event without waiting for a frame.
     pub fn poll(&mut self) -> Result<Poll, Error> {
-        let handle = self.handle.ok_or(Error::Closed)?;
+        let handle = self.handle.as_mut().ok_or(Error::Closed)?;
         if self.faulted {
             return Err(Error::Faulted);
         }
         let mut record = Record::default();
-        let mut status = 0;
-        // SAFETY: the handle is uniquely owned and the output buffer is live.
-        let result = unsafe { (self.api.read)(handle.as_ptr(), &mut record, &mut status) };
+        let (result, status) = handle.read(&mut record);
         match result {
             0 => Ok(Poll::Empty),
             1 => {
@@ -541,7 +711,7 @@ impl Channel {
                 } else {
                     TimestampQuality::Uncorrelated
                 };
-                let resolution = match self.api.vendor {
+                let resolution = match self.vendor {
                     Vendor::Vector => 1,
                     Vendor::Pcan => 1000,
                 };
@@ -595,15 +765,11 @@ impl Channel {
 
     /// Explicit shutdown reports the vendor's cleanup status.
     pub fn close(&mut self) -> Result<(), Error> {
-        let Some(handle) = self.handle.take() else {
+        let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
-        let mut status = 0;
-        // SAFETY: ownership is consumed exactly once, even on cleanup failure.
-        if unsafe { (self.api.close)(handle.as_ptr(), &mut status) } != 0 {
-            return Err(Error::Driver(status));
-        }
-        Ok(())
+        // Ownership is consumed exactly once, even on cleanup failure.
+        handle.close().map_err(Error::Driver)
     }
 }
 

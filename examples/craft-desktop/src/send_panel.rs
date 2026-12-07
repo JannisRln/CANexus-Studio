@@ -407,11 +407,8 @@ impl SendPanel {
             return Some("Arm transmission first".into());
         }
         if let Some(link) = link {
-            if !link.target().channels().contains(&row.channel) {
-                return Some(format!(
-                    "CAN {} does not exist on this capture; choose CAN 1",
-                    row.channel + 1
-                ));
+            if let Some(reason) = link.target().channel_problem(row.channel) {
+                return Some(reason);
             }
         }
         row.build_job().err()
@@ -597,8 +594,9 @@ impl SendPanel {
                 "Listen-only capture: restart as Receive + Transmit to send".to_owned()
             } else if self.armed && self.status.armed {
                 match &target {
-                    Some(TxTarget::Physical { label, .. }) => format!(
-                        "ARMED: frames go to the REAL bus via {label} · {} active job(s)",
+                    Some(physical @ TxTarget::Physical { .. }) => format!(
+                        "ARMED: frames go to the REAL bus via {} · {} active job(s)",
+                        physical.describe(),
                         self.status.active.len()
                     ),
                     _ => format!(

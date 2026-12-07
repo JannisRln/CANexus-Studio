@@ -30,40 +30,65 @@ use canexus_core::{
     event::{ChannelId, Observed},
     time::TimestampOrigin,
     transmit::{
-        sequence::SequenceDefinition, DisposeReason, JobId, RequestId, TargetKind, TxAuthorization,
-        TxConfig, TxEvent, TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler,
-        TxTimestampKind,
+        sequence::{SequenceDefinition, SequenceStep},
+        DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
+        TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
     },
 };
 
 /// Virtual channels the desktop capture exposes as transmit targets.
 pub const VIRTUAL_CHANNELS: [u32; 2] = [0, 1];
 
-/// Where the transmit engine sends: the virtual demo channels or one real
-/// adapter channel (DEV-DEC-016: physical needs the explicit per-session arm).
+/// Upper bound of desktop channel ids a physical capture can assign
+/// (CAN 1..CAN 8).
+pub const MAX_DESKTOP_CHANNELS: u32 = 8;
+
+/// One hardware channel of a physical transmit target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PhysicalChannel {
+    /// Desktop channel id the hardware channel is mapped to.
+    pub channel: u32,
+    /// Human-readable device description for the arm indicator and refusals.
+    pub label: String,
+    /// Whether the channel was opened receive+transmit capable. A
+    /// listen-only channel can never be armed or addressed by a row.
+    pub transmit: bool,
+}
+
+/// Where the transmit engine sends: the virtual demo channels or the real
+/// adapter channels of one capture (DEV-DEC-016: physical needs the explicit
+/// per-session arm, which covers every transmit-capable channel at once).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TxTarget {
     /// The virtual demo channels [`VIRTUAL_CHANNELS`].
     Virtual,
-    /// One physical hardware channel, mapped to desktop channel `channel`.
+    /// One or more physical hardware channels with distinct desktop ids.
     Physical {
-        /// Desktop channel id of the hardware channel.
-        channel: u32,
-        /// Human-readable device description for the arm indicator.
-        label: String,
-        /// Whether the channel was opened receive+transmit capable. A
-        /// listen-only channel can never be armed.
-        transmit: bool,
+        /// The assigned hardware channels, in assignment order.
+        channels: Vec<PhysicalChannel>,
     },
 }
 
 impl TxTarget {
-    /// Desktop channel ids that exist for this target.
+    /// Desktop channel ids that exist for this target (listen-only included).
     #[must_use]
     pub fn channels(&self) -> Vec<u32> {
         match self {
             Self::Virtual => VIRTUAL_CHANNELS.to_vec(),
-            Self::Physical { channel, .. } => vec![*channel],
+            Self::Physical { channels } => channels.iter().map(|c| c.channel).collect(),
+        }
+    }
+
+    /// Desktop channel ids that can transmit once armed.
+    #[must_use]
+    pub fn transmit_channels(&self) -> Vec<u32> {
+        match self {
+            Self::Virtual => VIRTUAL_CHANNELS.to_vec(),
+            Self::Physical { channels } => channels
+                .iter()
+                .filter(|c| c.transmit)
+                .map(|c| c.channel)
+                .collect(),
         }
     }
 
@@ -73,12 +98,54 @@ impl TxTarget {
         matches!(self, Self::Physical { .. })
     }
 
-    /// Whether arming can ever succeed for this target.
+    /// Whether arming can ever succeed for this target (at least one
+    /// transmit-capable channel).
     #[must_use]
-    pub const fn can_arm(&self) -> bool {
+    pub fn can_arm(&self) -> bool {
         match self {
             Self::Virtual => true,
-            Self::Physical { transmit, .. } => *transmit,
+            Self::Physical { channels } => channels.iter().any(|c| c.transmit),
+        }
+    }
+
+    /// Short description of the real devices for the arm indicator.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Virtual => "virtual channels".to_owned(),
+            Self::Physical { channels } => channels
+                .iter()
+                .filter(|c| c.transmit)
+                .map(|c| format!("CAN {} {}", c.channel + 1, c.label))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    /// Why a row or step addressing `channel` cannot transmit on this target,
+    /// or `None` when the channel can send once armed.
+    #[must_use]
+    pub fn channel_problem(&self, channel: u32) -> Option<String> {
+        match self {
+            Self::Virtual => (!VIRTUAL_CHANNELS.contains(&channel)).then(|| {
+                format!(
+                    "CAN {} does not exist on this capture; choose CAN 1",
+                    channel + 1
+                )
+            }),
+            Self::Physical { channels } => match channels.iter().find(|c| c.channel == channel) {
+                None => Some(format!(
+                    "CAN {} is not assigned to a hardware channel in this capture",
+                    channel + 1
+                )),
+                Some(c) if !c.transmit => Some(format!(
+                    "CAN {} ({}) is listen-only; restart the capture with Receive + Transmit \
+                     on that channel to send",
+                    channel + 1,
+                    c.label
+                )),
+                Some(_) => None,
+            },
         }
     }
 }
@@ -434,6 +501,8 @@ pub struct TxEngine {
     sequences: SequenceHost,
     /// Whether the registered channels are physical.
     physical: bool,
+    /// The target of this engine, for per-row channel refusals.
+    target: TxTarget,
     forced_disarms: u32,
     refused_arms: u32,
 }
@@ -472,7 +541,12 @@ impl TxEngine {
         } else {
             TargetKind::Virtual
         };
-        let channels: Vec<ChannelId> = target.channels().into_iter().map(ChannelId::new).collect();
+        // Listen-only channels are never registered: nothing can address them.
+        let channels: Vec<ChannelId> = target
+            .transmit_channels()
+            .into_iter()
+            .map(ChannelId::new)
+            .collect();
         let config = TxConfig {
             late_tolerance: LATE_TOLERANCE,
             ..TxConfig::default()
@@ -499,6 +573,7 @@ impl TxEngine {
             now: Duration::ZERO,
             sequences,
             physical,
+            target: target.clone(),
             forced_disarms: 0,
             refused_arms: 0,
         }
@@ -596,8 +671,24 @@ impl TxEngine {
             TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
             TxCommand::SeqStart { id, def } => {
                 let armed = self.is_armed();
-                self.sequences
-                    .start(id, *def, armed, &mut self.scheduler, self.now);
+                // A step on a listen-only or unassigned hardware channel
+                // refuses the whole sequence before it sends anything.
+                let problem = if self.physical {
+                    def.steps().iter().find_map(|step| match step {
+                        SequenceStep::Send { channel, .. } => {
+                            self.target.channel_problem(channel.get())
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                match problem {
+                    Some(reason) if armed => self.sequences.refuse_start(id, &reason, self.now),
+                    _ => self
+                        .sequences
+                        .start(id, *def, armed, &mut self.scheduler, self.now),
+                }
             }
             TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
         }
@@ -757,6 +848,12 @@ impl TxEngine {
             return;
         }
         let channel = job_channel(&job);
+        if self.physical {
+            if let Some(reason) = self.target.channel_problem(channel.get()) {
+                self.reject(row, &reason);
+                return;
+            }
+        }
         let (spec, dbc) = match build_spec(job) {
             Ok(built) => built,
             Err(message) => {

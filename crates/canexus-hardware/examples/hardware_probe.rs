@@ -30,6 +30,9 @@ fn describe(error: &Error) -> String {
             Some(text) => format!("{text} (status {code:#x})"),
             None => format!("vendor driver status {code}"),
         },
+        Error::DriverNotFound => {
+            "Vector driver library vxlapi64.dll not found: install the Vector driver / XL Driver Library".into()
+        }
         other => format!("{other:?}"),
     }
 }
@@ -43,15 +46,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     [channel device-id controller bitrate seconds [--tx [--arm-tx]]]"
             .into());
     }
-    let path = match args[0].as_str() {
-        "vector" => {
-            locate_shim(Vendor::Vector).ok_or("Vector shim not found (CANEXUS_VECTOR_SHIM)")?
+    let adapter = match args[0].as_str() {
+        // SAFETY: loads the installed Vector driver library (see the
+        // documentation of `load_vector_driver` for the lookup order).
+        "vector" => unsafe { Adapter::load_vector_driver() }.map_err(|error| describe(&error))?,
+        other => {
+            let path = match other {
+                "pcan" => {
+                    locate_shim(Vendor::Pcan).ok_or("PCAN shim not found (CANEXUS_PCAN_SHIM)")?
+                }
+                other => fs::canonicalize(other)?,
+            };
+            // SAFETY: the operator explicitly supplies a trusted CANexus ABI library.
+            unsafe { Adapter::load(&path) }.map_err(|error| format!("{error:?}"))?
         }
-        "pcan" => locate_shim(Vendor::Pcan).ok_or("PCAN shim not found (CANEXUS_PCAN_SHIM)")?,
-        other => fs::canonicalize(other)?,
     };
-    // SAFETY: the operator explicitly supplies a trusted CANexus ABI library.
-    let adapter = unsafe { Adapter::load(&path) }.map_err(|error| format!("{error:?}"))?;
     let devices = adapter.discover().map_err(|error| describe(&error))?;
     if args.len() == 1 {
         println!("{:?}: {devices:#?}", adapter.vendor());

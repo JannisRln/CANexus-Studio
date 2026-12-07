@@ -4,32 +4,31 @@ Owner checklist for the first real run (DEV-010 GUI integration). Use a bench
 bus with a second node (ACK, termination), never a vehicle. Transmission is
 disarmed at every session start and never persisted (DEV-DEC-016).
 
-## 1. Build (Windows x64)
+## 1. Install and start (Windows x64, no SDK, MSVC or CMake)
 
-Prerequisites (`vxlapi64.dll` must be resolvable by the Windows loader, see
-the Windows developer guide in DEV-010-vector-pcan.md): Vector driver + XL Driver Library runtime (`vxlapi64.dll`),
-Vector XL Driver Library SDK (headers, `vxlapi64.lib`), Visual Studio 2022
-Build Tools, CMake >= 3.18, Rust 1.100.
+Prerequisite on the PC: the **Vector driver setup**, which provides
+`vxlapi64.dll`. If the DLL is not present, install the free "XL Driver
+Library" from Vector, or set `CANEXUS_VECTOR_DLL` to the absolute path of
+`vxlapi64.dll`. CANexus Studio loads the DLL at runtime and bundles nothing
+from Vector.
 
-```powershell
-$sdk = "C:\Users\Public\Documents\Vector\XL Driver Library 20.30.14\bin"
-cmake -S crates/canexus-hardware/native -B build/native -A x64 `
-  -DCX_VECTOR=ON -DVECTOR_INCLUDE_DIR="$sdk" -DVECTOR_LIBRARY="$sdk\vxlapi64.lib"
-cmake --build build/native --config Release
-$env:CANEXUS_VECTOR_SHIM = "$PWD\build\native\Release\canexus_vector.dll"
-cargo run -p canexus-studio --release
-```
+1. GitHub -> Actions -> **Virtual desktop app** -> the latest successful run on
+   `main` (after the direct-backend PR is merged) -> Artifacts ->
+   **CANexus-Studio-windows-latest**. Download and unzip it.
+2. Run the `*-setup.exe` (per-user install).
+3. Start **CANexus Studio**.
 
-The shim may instead sit next to `canexus-studio.exe`. Sanity check without the
-GUI (prints channels): `cargo run --locked -p canexus-hardware --example
-hardware_probe -- vector`.
+Sanity check without the GUI is only available from a source checkout (needs
+Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
+-- vector` (prints channels).
 
 ## 2. Test steps
 
 1. Source selector (toolbar): choose **Vector (XL)**. Discovery runs on a
    worker thread. Expected: channel list with `SN <serial> / HW channel <n> /
-   CAN FD capable|Classic only`. If the shim is missing the panel names
-   `CANEXUS_VECTOR_SHIM` and the expected file name; Start stays disabled.
+   CAN FD capable|Classic only`. If the driver library is missing the panel
+   says "Vector driver library vxlapi64.dll not found - install the Vector
+   driver / XL Driver Library"; Start stays disabled.
 2. Listen-only RX: pick the channel, bitrate (Classic 125k/250k/500k/1M, or
    CAN FD nominal + data with sample points), mode **Listen-only**, Start.
    Check the health line: `running (Listen-only) | RX n | driver overflow
@@ -48,7 +47,8 @@ hardware_probe -- vector`.
    disarmed: refused. Arm: the line turns to `ARMED: frames go to the REAL bus
    via Vector SN ... ch ...`.
 7. Single raw frame (row on CAN 1; CAN 2 does not exist on hardware): Send.
-   Then a cyclic raw row, Start/Stop; **Stop all**.
+   Then a cyclic raw row, Start/Stop; **Stop all**. (With several channels:
+   section 2a.)
 8. DBC-encoded row: add from the DBC picker, edit a signal, Send/Start.
 9. Sequence: run a short sequence (send + wait steps) from the Sequences
    section.
@@ -63,11 +63,91 @@ hardware_probe -- vector`.
 12. Optional: unplug the cable (bus status events grow), unplug the device
     (capture stops with a fault message; TX is disarmed).
 
+## 2a. Multi-channel steps (VN16xx, 2 to 4 CAN channels)
+
+1. Discover lists every channel. Tick each channel to capture. Per channel
+   choose the **Desktop channel** (CAN 1, CAN 2, ...; must be unique, the
+   panel marks duplicates and Start stays disabled), Classic/FD bitrate and
+   **Listen-only** or **Receive + Transmit**. "Apply the first selected
+   channel's bitrate and mode to all selected" copies the settings.
+2. Start is all-or-nothing: channels open one after the other. If one fails
+   (for example `No init access` on CAN 2) the already opened ones are closed
+   again, nothing is captured and the error names the failed desktop channel,
+   device and reason.
+3. The status area shows one health line per channel: `CAN n Vector SN .. ch ..:
+   running (mode) | RX | driver overflow reports | bus status events (BUS-OFF)
+   | TX ... accepted/failed/queue-full`.
+4. Cross-connect two channels (or each to a second node). Trace shows frames
+   with the desktop channel of the receiving hardware channel (`CAN 1`,
+   `CAN 2`, ...); DBC channel scoping, Plot, recording and the disk history use
+   the same channel ids (the recording has one interface per channel).
+5. Arm: ONE **Arm TX (real bus)** checkbox arms every Receive + Transmit
+   channel; the line lists them. If one channel refuses, none is armed.
+   Listen-only channels are never armed.
+6. Send rows, sequences (inline-frame channel combo lists only the assigned
+   channels) and triggers go to the hardware channel of their CAN n. A row on
+   a listen-only or unassigned channel fails with its own reason ("CAN 2 ... is
+   listen-only", "CAN 5 is not assigned to a hardware channel"); a sequence
+   with such a step is refused before it sends anything.
+7. Send on CAN 1 and see the frame arrive as Rx on CAN 2 (and the Tx echo on
+   CAN 1), then the reverse.
+8. A fault, disconnect or bus-off on ANY channel disarms ALL channels (a
+   fault also ends the capture with an error naming the channel).
+9. Cross-channel order: frames of all channels reach Trace in hardware
+   timestamp order (one adapter, one clock). The merge waits at most 8 ms for
+   a quiet channel, so a busy channel is delayed by at most that long when the
+   other channels are silent. A frame of a channel that was silent for more
+   than 8 ms can, in rare cases, appear after newer frames of another channel
+   (inversion bounded by 8 ms); nothing is dropped by the merge. The sequence
+   column is the merged arrival order, not a per-channel vendor sequence.
+10. Stop pressed while channels are still opening is a normal stop (no error).
+11. Mixed adapters are refused at selection ("Select channels of one adapter").
+
+## 2b. Bus Statistics panel (REQ-CAN-013)
+
+Open it from the layout buttons (**Show Bus Statistics**) or the command
+palette (Ctrl+K, "Show Bus Statistics"). It is part of the default layout
+(tab group with Inspector/Send); an older saved layout does not contain it
+until you open it. One row per desktop channel, refreshed about twice a second.
+
+1. Start a capture with 1 to N channels. Expected: a row per channel that
+   delivered a frame (hardware channels are listed from the start), `RX rate`
+   and `TX rate` in fps (TX = bus echoes), running `RX frames` / `TX frames`
+   totals. Compare the RX rate with the known cycle times of the second node
+   (e.g. 100 frames at 10 ms -> about 100 fps) and with CANoe/CANalyzer's
+   statistics window on the same bus if available.
+2. **Bus load (est.)**: with a known bit rate it shows a percentage. Check it
+   against a reference tool: expect agreement within a few percent on
+   typical traffic, not exact (bit stuffing is estimated; differences of
+   several percent of the load value are plausible; a single 0.5 s window can
+   be bursty, judge the average over several windows; see
+   `docs/development/REQ-CAN-013-bus-statistics.md`). It shows an em dash for
+   a channel opened **Listen-only in shared mode** (another application owns
+   the bit rate) and for virtual sources.
+3. **Bus state** shows `Error active (TEC 0, REC 0)` on a healthy bus. Expect
+   `not reported` only if the driver never delivered a chip-state report
+   (should not happen: the app requests it at open and every 500 ms). A
+   report without error bits (`busStatus` 0) is shown as Error active.
+4. **Error frames / bus state fault injection** (bench only): disconnect the
+   second node or the termination while transmitting (Receive + Transmit):
+   TEC should climb, state moves Error active -> Error warning -> Error
+   passive, and may reach Bus-off (the app then disarms TX with a notice).
+   Reconnect: counters decay/recover. Error frames counts increase when
+   corrupted frames are seen. Record the observed states and counters.
+5. **Driver overflows** counts driver receive-queue overflow reports; it must
+   stay 0 at normal load. The footer shows capture loss (upstream, rejected,
+   evicted from history) of the whole session.
+6. Stop: totals of the last session stay, rates read 0.0 fps. Start again: all
+   counters begin at zero.
+7. Virtual source: rates only; bus load, error frames, bus state and driver
+   overflows show an em dash.
+
 ## 3. What to record when something fails
 
-- The full health line (copy from the status bar) and any red/yellow message
+- A screenshot of the Bus Statistics panel, the full health line (copy from the status bar) and any red/yellow message
   (Send panel notice, capture error).
-- `hardware_probe -- vector` output (discovery), and for RX/TX smoke:
+- Where available (source checkout): `hardware_probe -- vector` output
+  (discovery), and for RX/TX smoke:
   `hardware_probe -- vector <ch> <serial> <ctrl> <bitrate> 10 [--tx --arm-tx]`.
 - Vector driver/library version, VN model + firmware, Windows version, whether
   CANoe/other tools were running, bitrate settings, Classic vs FD.
@@ -78,8 +158,13 @@ hardware_probe -- vector`.
 
 - Classic CAN passes only the bitrate (driver default sample point); FD
   computes explicit segments for the 80 MHz controller clock.
-- One hardware channel per session; it appears as desktop channel CAN 1.
+- Up to eight channels of ONE adapter per session (see section 2a); each
+  appears as its own desktop channel. Channels of different adapters are
+  refused (their clocks are not synchronized). The setup is not persisted.
 - Recording and the temporary disk history anchor their wall clock at the
   first received frame (approximate).
-- Mock-shim tests prove the host logic only; the real driver, timestamps and
-  bus-off behaviour are unverified until this run.
+- The fake-driver and mock tests prove the host and backend logic only; the
+  real driver's acceptance of the struct layouts, timestamps and bus-off
+  behaviour are unverified until this run. The same holds for chip-state
+  event layout/semantics (TEC/REC, bus state) and the periodic chip-state
+  request.
