@@ -338,6 +338,18 @@ impl<W: Write + Seek> Mdf4Writer<W> {
         Ok(self.dt_offset + BLOCK_HEADER as u64 + self.data_bytes)
     }
 
+    pub(crate) fn recording_header_bytes() -> u64 {
+        build_head(Mdf4TimeEncoding::Uint64Nanoseconds).bytes.len() as u64
+    }
+
+    pub(crate) fn recording_record_bytes(frame: &CanFrame) -> u64 {
+        (1 + if frame.flags().remote {
+            REMOTE_RECORD_BYTES
+        } else {
+            DATA_RECORD_BYTES
+        }) as u64
+    }
+
     pub(crate) fn recording_buffer_capacity(&self) -> usize {
         self.pending.capacity()
     }

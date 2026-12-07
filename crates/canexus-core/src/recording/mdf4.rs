@@ -5,6 +5,8 @@
 //! never silently combine raw ticks from unrelated devices. Original clock
 //! provenance, uncertainty and source IDs are not encoded in this dialect.
 
+pub mod rolling;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -16,7 +18,7 @@ use std::{
 
 use crate::{
     can::CanFrame,
-    event::ChannelId,
+    event::{ChannelId, Observed},
     ingest::{BatchBudget, MemoryReservation, SharedBatch},
     interchange::{
         mdf4::{Mdf4TimeEncoding, Mdf4Writer, Mdf4WriterOptions, DEFAULT_BUFFER_BYTES},
@@ -164,6 +166,39 @@ fn prepare(config: &Mdf4RecordingConfig) -> io::Result<Routes> {
     Ok(routes)
 }
 
+fn map_event(
+    routes: &Routes,
+    reference: ClockEpoch,
+    event: &Observed<CanFrame>,
+) -> io::Result<Observed<CanFrame>> {
+    let route = routes
+        .get(&(event.id.source, event.channel))
+        .ok_or_else(|| invalid_data("unknown MDF4 recording route"))?;
+    let correlated = route
+        .correlation
+        .map(route.epoch, event.timestamp)
+        .map_err(|_| invalid_data("incompatible MDF4 recording clock"))?;
+    let (lower, upper) = correlated.bounds_ns();
+    let lower = u64::try_from(lower)
+        .map_err(|_| invalid_data("MDF4 relative clock bounds out of range"))?;
+    let upper = u64::try_from(upper)
+        .map_err(|_| invalid_data("MDF4 relative clock bounds out of range"))?;
+    // Integer midpoint, rounded toward the earlier nanosecond.
+    // This represents a calibrated estimate, not the uncertainty
+    // interval or original counter; neither is serialized by MDF4.
+    let ns = lower + (upper - lower) / 2;
+    let mut mapped = *event;
+    mapped.channel = route.output;
+    mapped.timestamp = EventTimestamp::new(
+        ns,
+        reference.domain,
+        TimestampResolution::new(1, 1).expect("positive resolution"),
+        TimestampOrigin::Synthetic,
+        TimestampQuality::Estimated,
+    );
+    Ok(mapped)
+}
+
 struct Writer {
     writer: Option<Mdf4Writer<File>>,
     routes: Routes,
@@ -186,32 +221,7 @@ impl RecordingWriter<CanFrame> for Writer {
                 filtered += 1;
                 continue;
             }
-            let route = self
-                .routes
-                .get(&(event.id.source, event.channel))
-                .ok_or_else(|| invalid_data("unknown MDF4 recording route"))?;
-            let correlated = route
-                .correlation
-                .map(route.epoch, event.timestamp)
-                .map_err(|_| invalid_data("incompatible MDF4 recording clock"))?;
-            let (lower, upper) = correlated.bounds_ns();
-            let lower = u64::try_from(lower)
-                .map_err(|_| invalid_data("MDF4 relative clock bounds out of range"))?;
-            let upper = u64::try_from(upper)
-                .map_err(|_| invalid_data("MDF4 relative clock bounds out of range"))?;
-            // Integer midpoint, rounded toward the earlier nanosecond.
-            // This represents a calibrated estimate, not the uncertainty
-            // interval or original counter; neither is serialized by MDF4.
-            let ns = lower + (upper - lower) / 2;
-            let mut mapped = *event;
-            mapped.channel = route.output;
-            mapped.timestamp = EventTimestamp::new(
-                ns,
-                self.reference.domain,
-                TimestampResolution::new(1, 1).expect("positive resolution"),
-                TimestampOrigin::Synthetic,
-                TimestampQuality::Estimated,
-            );
+            let mapped = map_event(&self.routes, self.reference, event)?;
             writer.write_frame(&mapped)?;
             recorded += 1;
         }

@@ -14,10 +14,11 @@ use canexus_core::{
     interchange::mdf4::Mdf4Reader,
     recording::{
         mdf4::{
+            rolling::{RollingMdf4Config, RollingMdf4Recorder},
             Mdf4Recorder, Mdf4RecordingConfig, Mdf4Route, Mdf4SubmitError,
             MDF4_RECORDING_BUFFER_BYTES,
         },
-        pcapng::rolling::CanRecordingFilter,
+        pcapng::rolling::{CanRecordingFilter, RolloverPolicy},
         RecordingFailure, RecordingPhase,
     },
     session::{CaptureBatch, CaptureSession, FlushClock, Generation, SessionConfig},
@@ -373,4 +374,238 @@ fn third_party_live_capture() {
     assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
     recorder.publish_completion().unwrap();
     assert_eq!(recorder.progress().recorded_events, 4);
+}
+
+fn header_bytes(temp: &TempDir, generation: Generation) -> u64 {
+    let mut recorder = Mdf4Recorder::start(config(temp.0.join("header.mf4"), generation)).unwrap();
+    let bytes = recorder.progress().written_bytes;
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    bytes
+}
+
+fn segment_path(directory: &std::path::Path, index: u64) -> PathBuf {
+    directory.join(format!("segment-{index:020}.mf4"))
+}
+
+fn wait_rolling(recorder: &RollingMdf4Recorder, count: u64) {
+    let start = Instant::now();
+    while recorder.status().written_events < count {
+        assert_eq!(recorder.status().phase, RecordingPhase::Recording);
+        assert!(start.elapsed() < WAIT);
+        thread::yield_now();
+    }
+}
+
+fn submit_rolling(
+    recorder: &mut RollingMdf4Recorder,
+    session: &CaptureSession,
+    routing: &canexus_core::session::Subscription,
+    event: Observed<CanFrame>,
+) {
+    let input = session.input();
+    input.submit(input.generation(), event).unwrap();
+    session.advance_clock(Duration::from_millis(1)).unwrap();
+    recorder
+        .try_submit(routing.recv_timeout(WAIT).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn rolling_exact_size_keeps_reference_times_and_one_buffer() {
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let header = header_bytes(&temp, input.generation());
+    let limit = header + 86;
+    let directory = temp.0.join("rolling");
+    let config = config(directory.clone(), input.generation());
+    let budget = config.buffer_budget.clone();
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config,
+        rollover: RolloverPolicy {
+            max_bytes: Some(limit),
+            max_duration: None,
+        },
+    })
+    .unwrap();
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    for (index, event) in observations().into_iter().enumerate() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+        wait_rolling(&recorder, index as u64 + 1);
+    }
+    assert!(recorder.progress().sealed_segments >= 2);
+    assert!(recorder.publish_completion().is_err());
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    let progress = recorder.progress();
+    assert_eq!(progress.sealed_segments, 4);
+    assert_eq!(progress.sealed_events, 4);
+    assert_eq!(progress.active_bytes, 0);
+    assert_eq!(progress.active_flushed_bytes, 0);
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), MDF4_RECORDING_BUFFER_BYTES);
+    assert!(!directory.join("mdf4-recording.complete").exists());
+    recorder.publish_completion().unwrap();
+    recorder.publish_completion().unwrap();
+    let mut bytes = 0;
+    for (index, expected) in observations().iter().enumerate() {
+        let path = segment_path(&directory, index as u64 + 1);
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(size, header + if expected.value.flags().remote { 19 } else { 86 });
+        assert!(size <= limit);
+        bytes += size;
+        let actual = read(&path);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].value, expected.value);
+        assert_eq!(actual[0].direction, expected.direction);
+        assert_eq!(actual[0].channel.get(), expected.channel.get() + 5);
+        assert_eq!(
+            actual[0].timestamp.elapsed_ns(),
+            Some(100 + expected.timestamp.elapsed_ns().unwrap())
+        );
+    }
+    assert_eq!(bytes, progress.sealed_bytes);
+    assert_eq!(
+        fs::read_to_string(directory.join("mdf4-recording.complete")).unwrap(),
+        format!("canexus-mdf4-recording-v1\nsegments=4\nrecorded=4\nfiltered=0\nbytes={bytes}\n")
+    );
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 5);
+    session.stop();
+}
+
+#[test]
+fn rolling_time_limit_is_lazy_and_filter_does_not_create_empty_segments() {
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let mut config = config(temp.0.join("time"), input.generation());
+    config.filter.direction = Some(EventDirection::Rx);
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config,
+        rollover: RolloverPolicy {
+            max_bytes: None,
+            max_duration: Some(Duration::from_nanos(1)),
+        },
+    })
+    .unwrap();
+    for (index, event) in observations().into_iter().enumerate() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+        wait_rolling(&recorder, index as u64 + 1);
+        thread::sleep(Duration::from_millis(2));
+        if index == 2 {
+            assert_eq!(recorder.progress().sealed_segments, 1);
+        }
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(recorder.progress().sealed_segments, 3);
+    assert_eq!(recorder.progress().filtered_events, 1);
+    recorder.publish_completion().unwrap();
+    session.stop();
+}
+
+#[test]
+fn rolling_failure_keeps_sealed_prefix_without_completion_marker() {
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let header = header_bytes(&temp, input.generation());
+    let directory = temp.0.join("loss");
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(directory.clone(), input.generation()),
+        rollover: RolloverPolicy {
+            max_bytes: Some(header + 86),
+            max_duration: None,
+        },
+    })
+    .unwrap();
+    for (index, event) in observations().into_iter().take(2).enumerate() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+        wait_rolling(&recorder, index as u64 + 1);
+    }
+    assert_eq!(recorder.progress().sealed_segments, 1);
+    assert!(recorder.report_upstream_loss(1));
+    assert_eq!(
+        recorder.finish(WAIT).phase,
+        RecordingPhase::Incomplete(RecordingFailure::UpstreamLoss)
+    );
+    assert!(recorder.publish_completion().is_err());
+    assert_eq!(read(&segment_path(&directory, 1)).len(), 1);
+    assert!(directory.join("segment-00000000000000000002.mf4.partial").exists());
+    assert!(!directory.join("mdf4-recording.complete").exists());
+    session.stop();
+}
+
+#[test]
+fn rolling_rejects_bad_limits_and_does_not_overwrite_existing_files() {
+    let temp = TempDir::new();
+    let session = session();
+    let generation = session.input().generation();
+    let header = header_bytes(&temp, generation);
+    let directory = temp.0.join("invalid");
+    for policy in [
+        RolloverPolicy {
+            max_bytes: Some(header),
+            max_duration: None,
+        },
+        RolloverPolicy {
+            max_bytes: None,
+            max_duration: Some(Duration::ZERO),
+        },
+    ] {
+        assert!(RollingMdf4Recorder::start(RollingMdf4Config {
+            recording: config(directory.clone(), generation),
+            rollover: policy,
+        })
+        .is_err());
+        assert!(!directory.exists());
+    }
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(directory.clone(), generation),
+        rollover: RolloverPolicy::default(),
+    })
+    .unwrap();
+    submit_rolling(&mut recorder, &session, &routing, observations()[0]);
+    wait_rolling(&recorder, 1);
+    let destination = segment_path(&directory, 1);
+    fs::write(&destination, b"preserve").unwrap();
+    assert_eq!(
+        recorder.finish(WAIT).phase,
+        RecordingPhase::Incomplete(RecordingFailure::Finalize(io::ErrorKind::AlreadyExists))
+    );
+    assert_eq!(fs::read(destination).unwrap(), b"preserve");
+    assert!(recorder.publish_completion().is_err());
+    session.stop();
+}
+
+#[test]
+fn rolling_all_filtered_publishes_zero_segments() {
+    let temp = TempDir::new();
+    let session = session();
+    let generation = session.input().generation();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let directory = temp.0.join("empty");
+    let mut cfg = config(directory.clone(), generation);
+    cfg.filter.channel = Some(ChannelId::new(99));
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: cfg,
+        rollover: RolloverPolicy::default(),
+    })
+    .unwrap();
+    for (index, event) in observations().into_iter().enumerate() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+        wait_rolling(&recorder, index as u64 + 1);
+    }
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(recorder.progress().filtered_events, 4);
+    assert_eq!(recorder.progress().sealed_segments, 0);
+    recorder.publish_completion().unwrap();
+    assert_eq!(
+        fs::read_to_string(directory.join("mdf4-recording.complete")).unwrap(),
+        "canexus-mdf4-recording-v1\nsegments=0\nrecorded=0\nfiltered=4\nbytes=0\n"
+    );
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    session.stop();
 }

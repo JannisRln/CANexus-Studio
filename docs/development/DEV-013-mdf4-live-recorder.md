@@ -56,3 +56,23 @@ decision remain open. No requirement or DEV task marked Done.
 REQ-LOG-001/002/003/004/006, REQ-TX-014/015 and REQ-TIME-001:
 partial evidence only. Exact-head Windows/Linux CI must confirm tests.
 No local Rust toolchain is available to this author.
+
+## Rolling MDF4 (REQ-LOG-005)
+
+The same PR adds `recording::mdf4::rolling`: exclusive directory, lazy
+independently readable segments, exact size limit including header and
+record bytes, writer-monotonic age evaluated before the next selected
+record (no idle or filtered empty segments). All files use the same
+reference timeline, without resetting timestamps at rollover. One
+reserved encoder buffer is reused in sequence; no segment list retained.
+Each sealed segment is synced and published by a no-replace hard link.
+A separate `mdf4-recording.complete` version-one marker includes counts
+and byte totals, only after successful drain and explicit publication.
+It is intentionally distinct from the existing PCAPNG marker, so PCAPNG
+readers cannot interpret MDF4 runs as committed PCAPNG sets.
+Pending or sealed files from failed runs remain intact. The marker is
+not an authentication mechanism or directory-entry durability guarantee.
+MDF4 run inventory/replay integration, recovery of pending segments
+and persisted original provenance remain separate acceptance work.
+Five new tests cover size/age, exact timestamps, filter, loss, collisions
+and empty output. No GUI or shared status changes.
