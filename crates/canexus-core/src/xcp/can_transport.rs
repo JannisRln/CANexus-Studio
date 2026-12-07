@@ -85,8 +85,8 @@ impl CanEndpoint {
         if config.format == CanFormat::Classic && config.bit_rate_switch {
             return Err(Error::InvalidFlags);
         }
-        let capacity = payload_len_from_dlc(config.format, config.max_dlc)
-            .ok_or(Error::InvalidDlc)?;
+        let capacity =
+            payload_len_from_dlc(config.format, config.max_dlc).ok_or(Error::InvalidDlc)?;
         if capacity < 8 {
             return Err(Error::InsufficientCapacity);
         }
@@ -163,9 +163,8 @@ impl CanEndpoint {
                 (self.config.max_dlc, byte)
             }
         };
-        let len = usize::from(
-            payload_len_from_dlc(self.config.format, dlc).ok_or(Error::InvalidDlc)?,
-        );
+        let len =
+            usize::from(payload_len_from_dlc(self.config.format, dlc).ok_or(Error::InvalidDlc)?);
         if len > maximum {
             return Err(Error::UnrepresentableLength {
                 actual: len,
