@@ -8,7 +8,10 @@ use canexus_core::{
     can::{CanFormat, CanFrame},
     event::{EventDirection, Observed},
     ingest::BudgetedBytes,
-    plugin_host::{capture::{Batch, Delivery}, Fault},
+    plugin_host::{
+        capture::{Batch, Delivery},
+        Fault,
+    },
     time::{TimestampOrigin, TimestampQuality},
 };
 
@@ -196,7 +199,10 @@ mod tests {
 
     fn observation(bytes: BudgetedBytes, sequence: u64) -> Observed<BudgetedBytes> {
         Observed {
-            id: RawEventId { source: SourceId::new(1), sequence },
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence,
+            },
             channel: ChannelId::new(2),
             timestamp: EventTimestamp::new(
                 sequence,
@@ -211,7 +217,13 @@ mod tests {
     }
 
     fn header() -> Header {
-        Header { transport: 2, generation: 1, subscription: 2, source: 1, counters: [0; 9] }
+        Header {
+            transport: 2,
+            generation: 1,
+            subscription: 2,
+            source: 1,
+            counters: [0; 9],
+        }
     }
 
     #[test]
@@ -221,7 +233,13 @@ mod tests {
         let large = BudgetedBytes::try_from_slice(&budget, &vec![0; MAX_CHUNK_BYTES]).unwrap();
         let events = [observation(small, 0), observation(large, 1)];
         let mut calls = 0;
-        assert_eq!(encode(header(), &events, |_| { calls += 1; Ok(()) }), Err(FAULT_BOUNDS));
+        assert_eq!(
+            encode(header(), &events, |_| {
+                calls += 1;
+                Ok(())
+            }),
+            Err(FAULT_BOUNDS)
+        );
         assert_eq!(calls, 0);
     }
 
@@ -229,20 +247,32 @@ mod tests {
     fn byte_limit_splits_without_truncating_or_reordering() {
         let budget = BatchBudget::new(2 * MAX_CHUNK_BYTES);
         let events = [
-            observation(BudgetedBytes::try_from_slice(&budget, &vec![1; 600_000]).unwrap(), 10),
-            observation(BudgetedBytes::try_from_slice(&budget, &vec![2; 600_000]).unwrap(), 11),
+            observation(
+                BudgetedBytes::try_from_slice(&budget, &vec![1; 600_000]).unwrap(),
+                10,
+            ),
+            observation(
+                BudgetedBytes::try_from_slice(&budget, &vec![2; 600_000]).unwrap(),
+                11,
+            ),
         ];
         let mut count = 0u32;
         encode(header(), &events, |chunk| {
             assert_eq!(chunk.len(), HEADER_BYTES + RECORD_BYTES + 600_000);
             assert_eq!(u32::from_le_bytes(chunk[36..40].try_into().unwrap()), count);
             assert_eq!(u32::from_le_bytes(chunk[40..44].try_into().unwrap()), 1);
-            assert_eq!(u64::from_le_bytes(chunk[120..128].try_into().unwrap()), 10 + u64::from(count));
+            assert_eq!(
+                u64::from_le_bytes(chunk[120..128].try_into().unwrap()),
+                10 + u64::from(count)
+            );
             assert_eq!(chunk[132..136], [1, 3, 1, 0]);
-            assert!(chunk[HEADER_BYTES + RECORD_BYTES..].iter().all(|&b| b == (count + 1) as u8));
+            assert!(chunk[HEADER_BYTES + RECORD_BYTES..]
+                .iter()
+                .all(|&b| b == (count + 1) as u8));
             count += 1;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(count, 2);
     }
 }

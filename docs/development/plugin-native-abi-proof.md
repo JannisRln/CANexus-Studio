@@ -1,5 +1,9 @@
 # Experimental trusted native plugin ABI proof
 
+Superseding increment: [native capture ABI 2](plugin-native-capture.md)
+adds an optional receive capability. The original ABI 1 proof below
+remains the command-only compatibility baseline.
+
 Status: in progress, branch feat/plugin-native-abi-proof, stacked on
 PR #242 at 34d49cd (host contract revision 2). This is a **proposal/proof**,
 not a stable public SDK or production activation policy. No XCP, CANopen,

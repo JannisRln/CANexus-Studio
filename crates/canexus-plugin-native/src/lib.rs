@@ -259,7 +259,7 @@ fn status(code: u32) -> Result<(), Error> {
     }
 }
 
-/// A trusted ABI-1 library, owner-thread only, never on the hot path.
+/// A trusted ABI-1 or ABI-2 library, owner-thread only, never on the hot path.
 /// Instances borrow this module, so unloading cannot invalidate live handles.
 pub struct Module {
     // Field order: unload the library before deleting its staged file.
@@ -288,7 +288,7 @@ impl Module {
     /// and protected from other writers for the entire module lifetime
     /// (including Windows ACLs). A content pin alone is not this guarantee.
     /// No in-process native code can be sandboxed by this API. Use only on
-    /// a host worker; this proof does not expose application-service grants.
+    /// a host worker; capture delivery uses the separate scoped runtime bridge.
     pub unsafe fn load(store: &Store, image: &ArtifactImage, root: &Path) -> Result<Self, Error> {
         if !store.is_approved(image.pin()) {
             return Err(Error::Unapproved);

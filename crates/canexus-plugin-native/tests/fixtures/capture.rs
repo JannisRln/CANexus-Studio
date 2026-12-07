@@ -98,6 +98,10 @@ pub unsafe extern "C" fn cx_plugin_capture(handle: u64, bytes: *const u8, length
         }
         if u64_at(rec, 24) != u64::from(transport) { return 13; }
         if transport == 1 {
+            let sequence = u64_at(rec, 0);
+            let ticks = sequence / 4 * 30 + [0, 10, 10, 25][(sequence % 4) as usize];
+            if sequence != updated[0] || u64_at(rec, 16) != ticks { return 17; }
+            if cfg!(rx_fail) && (total != 300 || (offset, count) != if updated[7] == 0 { (0, 256) } else { (256, 44) }) { return 18; }
             let id = u32_at(rec, 52);
             match (id, rec[56], rec[57]) {
                 (0x123, 0, 2) if payload == [0x12, 0x34] && rec[12] == 0 && u32_at(rec, 8) == 0 => updated[2] |= 1,

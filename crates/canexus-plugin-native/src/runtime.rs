@@ -1,4 +1,4 @@
-//! Bridge trusted native plugin-local commands into the scoped Core host.
+//! Bridge trusted native commands and read-only capture into the scoped Core host.
 //!
 //! The native module and its instance stay on one owner thread. The adapter
 //! makes synchronous, bounded requests from the Core worker; no capture
@@ -36,7 +36,7 @@ pub const FAULT_BOUNDS: Fault = Fault(0x4e00_0006);
 fn native_fault(error: Error) -> Fault {
     match error {
         Error::Unapproved => FAULT_UNAPPROVED,
-        Error::UnknownAction | Error::RequestTooLarge | Error::ReplyBufferTooSmall => FAULT_BOUNDS,
+        Error::UnknownAction | Error::RequestTooLarge | Error::ReplyBufferTooSmall | Error::CaptureTooLarge => FAULT_BOUNDS,
         _ => FAULT_NATIVE,
     }
 }

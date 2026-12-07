@@ -1,5 +1,9 @@
 # Native plugin runtime bridge (experimental)
 
+Superseding increment: [native capture ABI 2](plugin-native-capture.md)
+adds authorized native capture callbacks to this bridge. ABI 1 stays
+command-only; native discovery/health and TX remain unsupported.
+
 In progress on feat/plugin-native-abi-proof / PR #260, stacked on #242.
 The experimental native ABI is not changed or stabilized. No XCP, CANopen,
 GUI or capture producer changes.
