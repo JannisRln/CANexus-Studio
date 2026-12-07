@@ -200,6 +200,19 @@ impl TxHandle {
         Ok(())
     }
 
+    /// Withdraw requests that are no longer pending in the owning scheduler.
+    /// The predicate must be a nonblocking, non-reentrant lookup. The queue
+    /// lock serializes withdrawal with worker dequeue: removed frames cannot
+    /// be claimed by the worker. Already claimed or driver-accepted frames
+    /// cannot be recalled here. The scheduler has already ended the removed
+    /// requests, so no additional adapter completion is generated.
+    pub fn withdraw_stale(&self, mut pending: impl FnMut(RequestId) -> bool) -> usize {
+        let mut queue = lock(&self.0.queue);
+        let before = queue.len();
+        queue.retain(|job| pending(job.request));
+        before - queue.len()
+    }
+
     /// Takes at most `max` reports, oldest first.
     pub fn take_reports(&self, max: usize) -> Vec<TxReport> {
         let mut reports = lock(&self.0.reports);
