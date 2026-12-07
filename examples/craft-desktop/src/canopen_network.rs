@@ -275,10 +275,18 @@ impl Network {
         let Ok(index) = self.index(node) else {
             return false;
         };
-        let report = self.monitor.node(node).and_then(|row| row.heartbeat).map(|event| event.value);
-        matches!(self.monitor.presence(node, self.now, TIMEOUT), Ok(Presence::Fresh { .. }))
-            && matches!(report, Some(Heartbeat::PreOperational | Heartbeat::Operational))
-            && report == self.devices[index].node.state()
+        let report = self
+            .monitor
+            .node(node)
+            .and_then(|row| row.heartbeat)
+            .map(|event| event.value);
+        matches!(
+            self.monitor.presence(node, self.now, TIMEOUT),
+            Ok(Presence::Fresh { .. })
+        ) && matches!(
+            report,
+            Some(Heartbeat::PreOperational | Heartbeat::Operational)
+        ) && report == self.devices[index].node.state()
     }
 
     pub(crate) fn now(&self) -> Duration {
@@ -574,7 +582,15 @@ impl Network {
         fault: Fault,
     ) -> Result<Verified, OperationError> {
         let result = self.write_scalar(node, address, value, fault);
-        self.audit(node, address, AuditResult::Write { requested: value, fault, result });
+        self.audit(
+            node,
+            address,
+            AuditResult::Write {
+                requested: value,
+                fault,
+                result,
+            },
+        );
         result
     }
 
@@ -755,14 +771,21 @@ mod tests {
         let entry = *network.history().next_back().unwrap();
         assert_eq!(entry.node, id(1));
         assert_eq!(entry.address, POSITION);
-        assert!(matches!(entry.result, AuditResult::Write {
-            requested: 55, result: Err(OperationError::Protocol(client::Error::ResponseTimeout)), ..
-        }));
+        assert!(matches!(
+            entry.result,
+            AuditResult::Write {
+                requested: 55,
+                result: Err(OperationError::Protocol(client::Error::ResponseTimeout)),
+                ..
+            }
+        ));
         let report = network.write(id(1), POSITION, 56, Fault::None).unwrap();
         assert_eq!(report.before, 55);
-        assert!(matches!(network.history().next_back().unwrap().result, AuditResult::Write {
-            requested: 56, result: Ok(verified), .. 
-        } if verified.readback == 56));
+        assert!(
+            matches!(network.history().next_back().unwrap().result, AuditResult::Write {
+            requested: 56, result: Ok(verified), ..
+        } if verified.readback == 56)
+        );
         for _ in 0..HISTORY_LIMIT {
             network.read(id(2), POSITION).unwrap();
         }

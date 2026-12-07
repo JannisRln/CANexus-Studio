@@ -1098,11 +1098,9 @@ mod tests {
 
         let floating = Layout {
             root: None,
-            floating: vec![Floating::single(
-                vec![Panel::Canopen],
-                0,
-                [60.0, 70.0, 480.0, 320.0],
-            ).with_id(51)],
+            floating: vec![
+                Floating::single(vec![Panel::Canopen], 0, [60.0, 70.0, 480.0, 320.0]).with_id(51),
+            ],
         };
         save_layout(&path, &floating).unwrap();
         assert_eq!(loaded_layout(&path).unwrap(), Some(floating));

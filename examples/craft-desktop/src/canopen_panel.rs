@@ -3,7 +3,9 @@
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 
-use crate::canopen_network::{emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION};
+use crate::canopen_network::{
+    emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
+};
 
 pub(crate) struct CanopenPanel {
     network: Result<Network, OperationError>,
