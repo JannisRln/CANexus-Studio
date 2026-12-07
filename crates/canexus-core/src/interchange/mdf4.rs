@@ -330,6 +330,18 @@ impl<W: Write + Seek> Mdf4Writer<W> {
         self.data_frames + self.remote_frames
     }
 
+    /// Flushes a live recorder batch and reports bytes passed to the destination.
+    /// This is not a storage durability guarantee.
+    pub(crate) fn flush_recording_batch(&mut self) -> io::Result<u64> {
+        self.flush_pending()?;
+        self.out.flush()?;
+        Ok(self.dt_offset + BLOCK_HEADER as u64 + self.data_bytes)
+    }
+
+    pub(crate) fn recording_buffer_capacity(&self) -> usize {
+        self.pending.capacity()
+    }
+
     fn flush_pending(&mut self) -> io::Result<()> {
         self.out.write_all(&self.pending)?;
         self.data_bytes += self.pending.len() as u64;

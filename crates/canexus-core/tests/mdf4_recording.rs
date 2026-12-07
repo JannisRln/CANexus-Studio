@@ -1,0 +1,347 @@
+use std::{
+    fs::{self, File},
+    io,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use canexus_core::{
+    can::CanFrame,
+    event::{ChannelId, EventDirection, Observed},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    interchange::mdf4::Mdf4Reader,
+    recording::{
+        mdf4::{
+            Mdf4Recorder, Mdf4RecordingConfig, Mdf4Route, Mdf4SubmitError,
+            MDF4_RECORDING_BUFFER_BYTES,
+        },
+        pcapng::rolling::CanRecordingFilter,
+        RecordingFailure, RecordingPhase,
+    },
+    session::{CaptureBatch, CaptureSession, FlushClock, Generation, SessionConfig},
+    time::{
+        correlation::{ClockCalibration, ClockEpoch},
+        ClockDomainId, TimestampQuality, TimestampResolution,
+    },
+    virtual_can::{fixtures, VirtualCanAdapter},
+    SourceId,
+};
+
+const SOURCE: SourceId = SourceId::new(7);
+const DOMAIN: ClockDomainId = ClockDomainId::new(9);
+const REFERENCE: ClockEpoch = ClockEpoch {
+    domain: ClockDomainId::new(42),
+    generation: 1,
+};
+const WAIT: Duration = Duration::from_secs(10);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "canexus-mdflive-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("temporary directory: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolution() -> TimestampResolution {
+    TimestampResolution::new(125, 2).unwrap()
+}
+
+fn session() -> CaptureSession {
+    let config = SessionConfig {
+        ingest: IngestConfig::new(2, 2, 4).unwrap(),
+        flush_after: Duration::from_millis(1),
+        stop_grace: WAIT,
+        clock: FlushClock::Manual,
+    };
+    let bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+    CaptureSession::start(config, BatchBudget::new(bytes * 8), &[SOURCE]).unwrap()
+}
+
+fn config(path: PathBuf, generation: Generation) -> Mdf4RecordingConfig {
+    let routes = [0, 1]
+        .map(|channel| Mdf4Route {
+            source: SOURCE,
+            channel: ChannelId::new(channel),
+            output_channel: ChannelId::new(channel + 5),
+            calibration: ClockCalibration {
+                source: generation.clock_epoch(DOMAIN),
+                source_resolution: resolution(),
+                reference: REFERENCE,
+                anchor_tick: 0,
+                anchor_ns: 100,
+                rate: resolution(),
+                valid_ticks: 0..=25,
+                uncertainty_ns: 0,
+            },
+        })
+        .to_vec();
+    Mdf4RecordingConfig {
+        destination: path,
+        generation,
+        reference: REFERENCE,
+        routes,
+        filter: CanRecordingFilter::default(),
+        buffer_budget: BatchBudget::new(MDF4_RECORDING_BUFFER_BYTES),
+        queue_batches: 4,
+        max_events_per_batch: 2,
+    }
+}
+
+fn observations() -> Vec<Observed<CanFrame>> {
+    let script = fixtures::mixed_classic_fd();
+    let mut adapter = VirtualCanAdapter::new(SOURCE, DOMAIN, resolution(), &script).unwrap();
+    adapter.start().unwrap();
+    adapter.advance_to(25).unwrap();
+    (0..script.len())
+        .map(|_| adapter.next_due().unwrap().unwrap())
+        .collect()
+}
+
+fn wait_written(recorder: &Mdf4Recorder, count: u64) {
+    let start = Instant::now();
+    loop {
+        let status = recorder.status();
+        if status.written_events == count {
+            return;
+        }
+        assert_eq!(status.phase, RecordingPhase::Recording);
+        assert!(start.elapsed() < WAIT);
+        thread::yield_now();
+    }
+}
+
+fn read(path: &std::path::Path) -> Vec<Observed<CanFrame>> {
+    let mut reader = Mdf4Reader::new(File::open(path).unwrap()).unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    frames
+}
+
+#[test]
+fn live_capture_writes_directly_before_stop_and_preserves_independent_trace() {
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let trace = session.subscribe(SOURCE, 4).unwrap();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let path = temp.0.join("live.mf4");
+    let mut config = config(path.clone(), input.generation());
+    config.filter.direction = Some(EventDirection::Rx);
+    let budget = config.buffer_budget.clone();
+    let mut recorder = Mdf4Recorder::start(config).unwrap();
+    assert_eq!(budget.live_bytes(), MDF4_RECORDING_BUFFER_BYTES);
+    let initial = recorder.progress().written_bytes;
+    assert!(initial > 0);
+    assert!(!path.exists());
+    assert!(recorder.publish_completion().is_err());
+
+    let events = observations();
+    input.submit(input.generation(), events[0]).unwrap();
+    session.advance_clock(Duration::from_millis(1)).unwrap();
+    let delivery = routing.recv_timeout(WAIT).unwrap();
+    let displayed = trace.recv_timeout(WAIT).unwrap();
+    assert!(delivery.batch.shares_storage_with(&displayed.batch));
+    recorder.try_submit(delivery).unwrap();
+    assert_eq!(displayed.batch.events(), &events[..1]);
+    wait_written(&recorder, 1);
+    assert!(recorder.progress().written_bytes > initial);
+    assert_eq!(
+        fs::metadata(recorder.pending_path()).unwrap().len(),
+        recorder.progress().written_bytes
+    );
+    assert!(Mdf4Reader::new(File::open(recorder.pending_path()).unwrap()).is_err());
+
+    for event in &events[1..] {
+        input.submit(input.generation(), *event).unwrap();
+    }
+    session.advance_clock(Duration::from_millis(2)).unwrap();
+    for count in [2, 1] {
+        let delivery = routing.recv_timeout(WAIT).unwrap();
+        let displayed = trace.recv_timeout(WAIT).unwrap();
+        assert_eq!(delivery.batch.len(), count);
+        assert!(delivery.batch.shares_storage_with(&displayed.batch));
+        recorder.try_submit(delivery).unwrap();
+    }
+    let stopped = session.stop();
+    assert!(!stopped.incomplete_delivery);
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    assert_eq!(recorder.progress().recorded_events, 3);
+    assert_eq!(recorder.progress().filtered_events, 1);
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), MDF4_RECORDING_BUFFER_BYTES);
+    assert!(!path.exists());
+    recorder.publish_completion().unwrap();
+    recorder.publish_completion().unwrap();
+    assert!(!recorder.pending_path().exists());
+    let actual = read(&path);
+    let expected: Vec<_> = events
+        .iter()
+        .filter(|event| event.direction == EventDirection::Rx)
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (frame, event) in actual.iter().zip(expected) {
+        assert_eq!(frame.value, event.value);
+        assert_eq!(frame.channel.get(), event.channel.get() + 5);
+        assert_eq!(frame.direction, event.direction);
+        assert_eq!(
+            frame.timestamp.elapsed_ns(),
+            Some(100 + event.timestamp.elapsed_ns().unwrap())
+        );
+    }
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+}
+
+#[test]
+fn stale_generation_is_rejected_before_admission() {
+    let temp = TempDir::new();
+    let first = session();
+    let second = session();
+    let input = first.input();
+    let subscription = first.subscribe(SOURCE, 1).unwrap();
+    let event = observations()[0];
+    input.submit(input.generation(), event).unwrap();
+    first.advance_clock(Duration::from_millis(1)).unwrap();
+    let mut recorder = Mdf4Recorder::start(config(
+        temp.0.join("stale.mf4"),
+        second.input().generation(),
+    ))
+    .unwrap();
+    assert_eq!(
+        recorder.try_submit(subscription.recv_timeout(WAIT).unwrap()),
+        Err(Mdf4SubmitError::StaleGeneration)
+    );
+    assert_eq!(recorder.status().accepted_events, 0);
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    assert!(read(recorder.destination()).is_empty());
+    first.stop();
+    second.stop();
+}
+
+#[test]
+fn invalid_clock_or_route_fails_closed_and_upstream_loss_never_publishes() {
+    let temp = TempDir::new();
+    for case in 0..3 {
+        let session = session();
+        let input = session.input();
+        let routing = session.subscribe(SOURCE, 2).unwrap();
+        let mut recorder = Mdf4Recorder::start(config(
+            temp.0.join(format!("case-{case}.mf4")),
+            input.generation(),
+        ))
+        .unwrap();
+        let mut event = observations()[0];
+        if case == 0 {
+            event.timestamp.quality = TimestampQuality::Discontinuous;
+        } else if case == 1 {
+            event.channel = ChannelId::new(99);
+        }
+        input.submit(input.generation(), event).unwrap();
+        session.advance_clock(Duration::from_millis(1)).unwrap();
+        recorder.try_submit(routing.recv_timeout(WAIT).unwrap()).unwrap();
+        if case == 2 {
+            wait_written(&recorder, 1);
+            assert!(recorder.report_upstream_loss(1));
+        }
+        let status = recorder.finish(WAIT);
+        let failure = if case == 2 {
+            RecordingFailure::UpstreamLoss
+        } else {
+            RecordingFailure::Write(io::ErrorKind::InvalidData)
+        };
+        assert_eq!(status.phase, RecordingPhase::Incomplete(failure));
+        assert!(recorder.publish_completion().is_err());
+        assert!(!recorder.destination().exists());
+        assert!(recorder.pending_path().exists());
+        session.stop();
+    }
+}
+
+#[test]
+fn configuration_and_budget_rejected_before_file_creation_and_publish_never_overwrites() {
+    let temp = TempDir::new();
+    let session = session();
+    let generation = session.input().generation();
+    for case in 0..5 {
+        let mut config = config(temp.0.join(format!("invalid-{case}.mf4")), generation);
+        match case {
+            0 => config.routes[1].output_channel = config.routes[0].output_channel,
+            1 => config.routes[1].output_channel = ChannelId::new(u16::MAX.into()),
+            2 => config.routes[1].calibration.reference.generation += 1,
+            3 => config.buffer_budget = BatchBudget::new(MDF4_RECORDING_BUFFER_BYTES - 1),
+            _ => config.queue_batches = 0,
+        }
+        assert!(Mdf4Recorder::start(config).is_err());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    }
+
+    let path = temp.0.join("collision.mf4");
+    let mut recorder = Mdf4Recorder::start(config(path.clone(), generation)).unwrap();
+    assert!(Mdf4Recorder::start(config(path.clone(), generation)).is_err());
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    fs::write(&path, b"preserve").unwrap();
+    assert_eq!(
+        recorder.publish_completion().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(path).unwrap(), b"preserve");
+    assert!(recorder.pending_path().exists());
+    session.stop();
+}
+
+#[test]
+fn two_independent_clock_domains_require_explicit_common_reference_and_distinct_channels() {
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 2).unwrap();
+    let mut config = config(temp.0.join("clocks.mf4"), input.generation());
+    let second_domain = ClockDomainId::new(10);
+    config.routes[1].calibration.source = input.generation().clock_epoch(second_domain);
+    config.routes[1].calibration.anchor_ns = 1000;
+    config.routes[1].calibration.rate = TimestampResolution::new(10, 1).unwrap();
+    config.routes[1].calibration.uncertainty_ns = 5;
+    let mut recorder = Mdf4Recorder::start(config).unwrap();
+    let mut events = observations();
+    events[1].timestamp.domain = second_domain;
+    for event in &events[..2] {
+        input.submit(input.generation(), *event).unwrap();
+    }
+    let delivery = routing.recv_timeout(WAIT).unwrap();
+    recorder.try_submit(CaptureBatch {
+        generation: delivery.generation,
+        batch: delivery.batch,
+    }).unwrap();
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    let frames = read(recorder.destination());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].timestamp.elapsed_ns(), Some(100));
+    assert_eq!(frames[1].timestamp.elapsed_ns(), Some(1100));
+    assert_eq!(frames[0].channel, ChannelId::new(5));
+    assert_eq!(frames[1].channel, ChannelId::new(6));
+    session.stop();
+}
