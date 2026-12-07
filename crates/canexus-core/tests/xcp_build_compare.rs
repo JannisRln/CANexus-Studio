@@ -209,7 +209,10 @@ fn firmware(config: Build) -> Vec<u8> {
     if !config.enum_missing_base {
         push(&mut info, enum_base, 4, big);
     }
-    let mut values = [(b"Fault".as_slice(), 0x7f), (b"Run".as_slice(), config.enum_value)];
+    let mut values = [
+        (b"Fault".as_slice(), 0x7f),
+        (b"Run".as_slice(), config.enum_value),
+    ];
     if config.reverse_members {
         values.reverse();
     }
@@ -232,7 +235,15 @@ fn firmware(config: Build) -> Vec<u8> {
         variable(&mut info, b"motor", structure, config.address + 64, big);
     }
     for (name, ty, offset) in [
-        (&b"value"[..], if config.volatile_value { volatile } else { alias }, 16),
+        (
+            &b"value"[..],
+            if config.volatile_value {
+                volatile
+            } else {
+                alias
+            },
+            16,
+        ),
         (&b"table"[..], array, 24),
         (&b"active"[..], pointer, 64),
         (&b"constant"[..], constant, 72),
@@ -450,11 +461,18 @@ fn unsupported_types_and_invalid_budgets_are_never_reported_as_equal() {
     );
     assert_eq!(
         compare_builds(
-            Build { missing_pointee: true, ..a },
-            Build { missing_pointee: true, ..a },
+            Build {
+                missing_pointee: true,
+                ..a
+            },
+            Build {
+                missing_pointee: true,
+                ..a
+            },
             &key("active"),
             Limits::default(),
-        ).outcome,
+        )
+        .outcome,
         Outcome::Indeterminate {
             before: Some(LayoutError::Unsupported),
             after: Some(LayoutError::Unsupported),
@@ -514,7 +532,10 @@ fn explicit_enum_values_and_representation_are_compared_semantically() {
         compare_builds(a, changed, &key("mode"), Limits::default()).outcome,
         Outcome::TypeOrLayoutChanged
     );
-    let missing = Build { enum_missing_base: true, ..a };
+    let missing = Build {
+        enum_missing_base: true,
+        ..a
+    };
     assert_eq!(
         compare_builds(a, missing, &key("mode"), Limits::default()).outcome,
         Outcome::Indeterminate {
@@ -523,7 +544,10 @@ fn explicit_enum_values_and_representation_are_compared_semantically() {
         }
     );
     // The fixture contains -1, invalid for this explicitly unsigned base.
-    let invalid = Build { enum_encoding: 7, ..a };
+    let invalid = Build {
+        enum_encoding: 7,
+        ..a
+    };
     assert_eq!(
         compare_builds(a, invalid, &key("mode"), Limits::default()).outcome,
         Outcome::Indeterminate {
@@ -535,14 +559,24 @@ fn explicit_enum_values_and_representation_are_compared_semantically() {
 
 #[test]
 fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() {
-    let a = Build { bitfield: true, ..Build::default() };
-    let relocated = Build { address: 0x4000, extra_type: true, ..a };
+    let a = Build {
+        bitfield: true,
+        ..Build::default()
+    };
+    let relocated = Build {
+        address: 0x4000,
+        extra_type: true,
+        ..a
+    };
     assert_eq!(
         compare_builds(a, relocated, &key("motor"), Limits::default()).outcome,
         Outcome::AddressOnly
     );
     for b in [
-        Build { bit_offset: 65, ..a },
+        Build {
+            bit_offset: 65,
+            ..a
+        },
         Build { bit_width: 4, ..a },
     ] {
         assert_eq!(
@@ -551,7 +585,10 @@ fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() 
         );
     }
     for b in [
-        Build { bit_offset: 127, ..a },
+        Build {
+            bit_offset: 127,
+            ..a
+        },
         Build { bit_width: 0, ..a },
         Build { bit_width: 33, ..a },
     ] {
@@ -564,7 +601,9 @@ fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() 
         );
     }
     let mut flags = key("motor");
-    flags.steps.push(Step::Member { name: "flags".into() });
+    flags.steps.push(Step::Member {
+        name: "flags".into(),
+    });
     assert_eq!(
         compare_builds(a, a, &flags, Limits::default()).outcome,
         Outcome::Unresolved
@@ -573,20 +612,34 @@ fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() 
 
 #[test]
 fn recursive_pointer_graphs_are_structurally_compared_without_dereferencing() {
-    let a = Build { recursive: true, ..Build::default() };
-    let b = Build { address: 0x4000, extra_type: true, reverse_members: true, ..a };
+    let a = Build {
+        recursive: true,
+        ..Build::default()
+    };
+    let b = Build {
+        address: 0x4000,
+        extra_type: true,
+        reverse_members: true,
+        ..a
+    };
     for root in ["motor", "active"] {
         assert_eq!(
             compare_builds(a, b, &key(root), Limits::default()).outcome,
             Outcome::AddressOnly
         );
-        let changed = Build { member_offset: 8, ..a };
+        let changed = Build {
+            member_offset: 8,
+            ..a
+        };
         assert_eq!(
             compare_builds(a, changed, &key(root), Limits::default()).outcome,
             Outcome::TypeOrLayoutChanged
         );
     }
-    let invalid = Build { by_value_cycle: true, ..a };
+    let invalid = Build {
+        by_value_cycle: true,
+        ..a
+    };
     assert_eq!(
         compare_builds(a, invalid, &key("motor"), Limits::default()).outcome,
         Outcome::Indeterminate {
@@ -595,7 +648,9 @@ fn recursive_pointer_graphs_are_structurally_compared_without_dereferencing() {
         }
     );
     let mut implicit_deref = key("active");
-    implicit_deref.steps.push(Step::Member { name: "speed".into() });
+    implicit_deref.steps.push(Step::Member {
+        name: "speed".into(),
+    });
     assert_eq!(
         compare_builds(a, b, &implicit_deref, Limits::default()).outcome,
         Outcome::Unresolved
@@ -605,7 +660,10 @@ fn recursive_pointer_graphs_are_structurally_compared_without_dereferencing() {
 #[test]
 fn selected_type_qualifiers_are_not_discarded_by_comparison() {
     let a = Build::default();
-    let b = Build { volatile_value: true, ..a };
+    let b = Build {
+        volatile_value: true,
+        ..a
+    };
     assert_eq!(
         compare_builds(a, b, &key("value"), Limits::default()).outcome,
         Outcome::TypeOrLayoutChanged

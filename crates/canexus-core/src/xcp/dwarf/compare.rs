@@ -492,9 +492,7 @@ impl<'elf> Builder<'_, 'elf> {
             .catalog
             .underlying_type(id)
             .map_err(|_| LayoutError::Unsupported)?;
-        if base.kind != Kind::BaseType
-            || !matches!(base.encoding, Fact::Value(5 | 6 | 7 | 8))
-        {
+        if base.kind != Kind::BaseType || !matches!(base.encoding, Fact::Value(5 | 6 | 7 | 8)) {
             return Err(LayoutError::Unsupported);
         }
         self.emit(Token::Bitfield {
