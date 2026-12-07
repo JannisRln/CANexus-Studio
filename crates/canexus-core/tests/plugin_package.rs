@@ -57,7 +57,8 @@ fn manifest(id: &str) -> Value {
         "kind": "panel",
         "capabilities": {
             "discover_capture": true,
-            "read_capture_health": false
+            "read_capture_health": false,
+            "receive_capture": false
         },
         "actions": [{
             "id": "inspect",

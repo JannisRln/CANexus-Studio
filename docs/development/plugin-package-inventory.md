@@ -20,11 +20,12 @@ Example plugin.json (illustrative, sizes and SHA-256 digests must match actual f
   "schema_version": 2,
   "id": "example.inspector",
   "version": [1, 2, 3],
-  "host_contract": 1,
+  "host_contract": 2,
   "kind": "panel",
   "capabilities": {
     "discover_capture": true,
-    "read_capture_health": false
+    "read_capture_health": false,
+    "receive_capture": false
   },
   "actions": [
     {

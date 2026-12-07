@@ -25,7 +25,8 @@ modify any XCP or CANopen implementation, adapter, or existing fixture.
   capabilities using existing project/session scopes. Context checks
   the declared capability and dispatches through the same AppService,
   which enforces the real grant. Only capture discovery and capture
-  health are exposed. Start/stop/physical/TX/resource writes are denied;
+  health are exposed through Context; typed RX is delivered separately
+  through the owner-bound capture API. Start/stop/physical/TX/resource writes are denied;
   capability declarations are not authorizations. The internal
   preflight also fences pure local actions on project close or expiry.
 - Plugin local actions are distinct from AppService operations. They

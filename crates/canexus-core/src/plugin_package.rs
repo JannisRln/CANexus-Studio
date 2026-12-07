@@ -167,6 +167,7 @@ impl From<Role> for Kind {
 struct DeclaredCapabilities {
     discover_capture: bool,
     read_capture_health: bool,
+    receive_capture: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,6 +343,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
         capabilities: Capabilities {
             discover_capture: raw.capabilities.discover_capture,
             read_capture_health: raw.capabilities.read_capture_health,
+            receive_capture: raw.capabilities.receive_capture,
         },
         actions: raw.actions,
         artifacts: raw.artifacts,

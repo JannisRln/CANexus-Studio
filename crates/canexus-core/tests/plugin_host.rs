@@ -37,6 +37,7 @@ const MANIFEST: Manifest = Manifest {
     capabilities: Capabilities {
         discover_capture: true,
         read_capture_health: false,
+        receive_capture: false,
     },
     actions: &[ACTION],
 };
@@ -701,6 +702,7 @@ fn health_grants_are_generation_scoped_for_both_transport_providers() {
             capabilities: Capabilities {
                 discover_capture: false,
                 read_capture_health: true,
+                receive_capture: false,
             },
             ..MANIFEST
         },

@@ -195,6 +195,8 @@ pub enum Permission {
     /// It never implies transmission, arming or any other active operation.
     StartPhysical(PhysicalEndpoint),
     ReadHealth,
+    /// Receive observations from exactly one source in an authorized session.
+    ReceiveCapture(SourceId),
     StopCapture,
 }
 
@@ -221,7 +223,7 @@ impl Scope {
                 Permission::Discover | Permission::StartCapture(_) | Permission::StartPhysical(_)
             ) | (
                 Self::Session(_),
-                Permission::ReadHealth | Permission::StopCapture
+                Permission::ReadHealth | Permission::ReceiveCapture(_) | Permission::StopCapture
             )
         )
     }
@@ -542,6 +544,24 @@ impl AppService {
         Ok(())
     }
 
+    /// Internal plugin data-plane authorization, checked before each delivery.
+    /// No producer or subscription handle crosses the plugin boundary.
+    pub(crate) fn authorize_plugin_receive(
+        &self,
+        client: ClientHandle,
+        session: SessionHandle,
+        source: SourceId,
+    ) -> Result<(), ErrorKind> {
+        self.validate_plugin_client(session.project, client)?;
+        self.validate_scope(Scope::Session(session))
+            .map_err(|error| error.kind())?;
+        let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
+        if !client.grants.contains(&(Scope::Session(session), Permission::ReceiveCapture(source))) {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        Ok(())
+    }
+
     /// Owner-only: registers the start hook of one physical backend.
     ///
     /// Registration does not probe or open any device. Only registered
@@ -569,7 +589,10 @@ impl AppService {
                 .physical
                 .get(endpoint.backend)
                 .is_some_and(|starter| starter.transport() == endpoint.transport),
-            Permission::Discover | Permission::ReadHealth | Permission::StopCapture => true,
+            Permission::Discover
+            | Permission::ReadHealth
+            | Permission::ReceiveCapture(_)
+            | Permission::StopCapture => true,
         }
     }
 
@@ -604,6 +627,11 @@ impl AppService {
         }
         if !self.target_enabled(permission) {
             return Err(ErrorKind::Unavailable.into());
+        }
+        if let Permission::ReceiveCapture(source) = permission {
+            if !self.projects.get(&scope.project()).is_some_and(|sources| sources.contains(&source)) {
+                return Err(ErrorKind::InvalidSources.into());
+            }
         }
         let client = self
             .clients

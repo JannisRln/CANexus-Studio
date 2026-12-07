@@ -1,7 +1,9 @@
 //! Project-scoped, toolkit-independent plugin control plane.
 //!
 //! Internal, trusted Rust only. Do not expose this Rust ABI to DLLs/SOs or
-//! treat an in-process plugin as sandboxed. The typed data plane stays separate.
+//! treat an in-process plugin as sandboxed. Typed data delivery uses shared batches.
+
+pub mod capture;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Permission, ProjectHandle, Reply, Scope,
@@ -17,7 +19,7 @@ use std::{
 };
 
 /// Internal host contract revision; not a public SDK compatibility promise.
-pub const CONTRACT_VERSION: u16 = 1;
+pub const CONTRACT_VERSION: u16 = 2;
 pub const MAX_PLUGINS: usize = 128;
 pub const MAX_INSTANCES: usize = 128;
 pub const MAX_ACTIONS: usize = 64;
@@ -48,6 +50,7 @@ pub enum Kind {
 pub struct Capabilities {
     pub discover_capture: bool,
     pub read_capture_health: bool,
+    pub receive_capture: bool,
 }
 
 impl Capabilities {
@@ -55,6 +58,7 @@ impl Capabilities {
         match permission {
             Permission::Discover => self.discover_capture,
             Permission::ReadHealth => self.read_capture_health,
+            Permission::ReceiveCapture(_) => self.receive_capture,
             _ => false,
         }
     }
@@ -79,6 +83,14 @@ pub struct Manifest {
     pub kind: Kind,
     pub capabilities: Capabilities,
     pub actions: &'static [Action],
+}
+
+/// Toolkit-neutral command contribution bound to a single live instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommandBinding {
+    pub instance: Handle,
+    pub plugin_id: &'static str,
+    pub action: Action,
 }
 
 /// A project dependency, independent of an installed version.
@@ -139,6 +151,11 @@ pub enum Error {
     InvalidReplyLength,
     UndeclaredCapability,
     ServiceCallLimit,
+    SubscriptionLimit,
+    DuplicateSubscription,
+    UnknownSubscription,
+    SubscriptionClosed,
+    SubscriptionFailed,
     Service(ErrorKind),
     Plugin(Fault),
 }
@@ -188,6 +205,13 @@ pub trait Runtime: Send {
         context: &mut Context<'_>,
     ) -> Result<usize, Fault>;
 
+    /// Process a borrowed typed batch on the owner worker. No owned queue
+    /// handle, producer or service context is exposed to the plugin.
+    /// Implement this method when declaring receive_capture.
+    fn on_capture(&mut self, _delivery: capture::Delivery<'_>) -> Result<(), Fault> {
+        Err(Fault(0))
+    }
+
     /// Release local runtime resources after application-service revocation.
     fn shutdown(&mut self) -> Result<(), Fault> {
         Ok(())
@@ -208,6 +232,7 @@ pub enum Event {
     Opened,
     OpenFailed(Error),
     InvocationFailed(Error),
+    CaptureFailed(Error),
     Closed,
     ShutdownFailed(Fault),
 }
@@ -249,6 +274,7 @@ struct Instance<'project> {
     client: ClientHandle,
     // Drop the lease before dropping plugin state, even on implicit disposal.
     lease: Arc<()>,
+    feeds: BTreeMap<capture::FeedId, capture::Feed>,
     runtime: Box<dyn Runtime + 'project>,
     health: Health,
 }
@@ -462,6 +488,7 @@ impl<'project> Host<'project> {
                 plugin_id: manifest.id,
                 client,
                 lease,
+                feeds: BTreeMap::new(),
                 runtime,
                 health: Health::default(),
             },
@@ -500,15 +527,54 @@ impl<'project> Host<'project> {
 
     /// Owner-only: removes a grant immediately using the same service.
     pub fn revoke(
-        &self,
+        &mut self,
         service: &mut AppService,
         handle: Handle,
         scope: Scope,
         permission: Permission,
     ) -> Result<(), Error> {
-        let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
+        let instance = self.instances.get_mut(&handle).ok_or(Error::StaleHandle)?;
         service.revoke(instance.client, scope, permission);
+        if let (Scope::Session(session), Permission::ReceiveCapture(source)) = (scope, permission) {
+            instance.feeds.retain(|_, feed| feed.session != session || feed.source != source);
+        }
         Ok(())
+    }
+
+    /// Enumerate live instance actions with stable qualified command identities.
+    /// GUI, CLI and automation can build their presentation from the same
+    /// metadata. Disabled or expired instances do not contribute commands.
+    pub fn commands(&self, service: &AppService) -> Vec<CommandBinding> {
+        let mut commands = Vec::new();
+        for (&handle, instance) in &self.instances {
+            if service.validate_plugin_client(self.project, instance.client).is_err() {
+                continue;
+            }
+            if let Some(entry) = self.plugins.get(instance.plugin_id) {
+                commands.extend(entry.manifest.actions.iter().map(|action| CommandBinding {
+                    instance: handle,
+                    plugin_id: instance.plugin_id,
+                    action: *action,
+                }));
+            }
+        }
+        commands
+    }
+
+    /// Invoke a previously selected qualified binding. A different or stale
+    /// instance cannot inherit a command binding after close/reopen.
+    pub fn invoke_command(
+        &mut self,
+        service: &mut AppService,
+        binding: CommandBinding,
+        request: &[u8],
+        reply: &mut [u8],
+    ) -> Result<usize, Error> {
+        let instance = self.instances.get(&binding.instance).ok_or(Error::StaleHandle)?;
+        if instance.plugin_id != binding.plugin_id {
+            return Err(Error::UnknownAction);
+        }
+        self.invoke(service, binding.instance, binding.action.id, request, reply)
     }
 
     /// Invokes one declared action on the owner worker. The output slice
@@ -578,6 +644,7 @@ impl<'project> Host<'project> {
         let mut instance = self.instances.remove(&handle).ok_or(Error::StaleHandle)?;
         service.disconnect(instance.client);
         drop(instance.lease);
+        instance.feeds.clear();
         let result = instance.runtime.shutdown();
         let entry = self
             .plugins
