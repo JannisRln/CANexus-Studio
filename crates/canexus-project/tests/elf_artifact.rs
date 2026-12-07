@@ -258,10 +258,7 @@ fn background_monitor_wakes_host_and_withdraws_only_changed_artifact() {
     })
     .unwrap();
     let mut host = CanHost::new();
-    for (route, artifact, endpoint) in [
-        (route_a, &artifact_a, 5),
-        (route_b, &artifact_b, 6),
-    ] {
+    for (route, artifact, endpoint) in [(route_a, &artifact_a, 5), (route_b, &artifact_b, 6)] {
         host.register_guarded(
             route,
             artifact.guarded(),
@@ -292,10 +289,22 @@ fn background_monitor_wakes_host_and_withdraws_only_changed_artifact() {
         ..tx_a
     };
     let job_a = host
-        .submit(Operation::Connect, tx_a, &mut scheduler, &auth, Duration::ZERO)
+        .submit(
+            Operation::Connect,
+            tx_a,
+            &mut scheduler,
+            &auth,
+            Duration::ZERO,
+        )
         .unwrap();
     let job_b = host
-        .submit(Operation::Connect, tx_b, &mut scheduler, &auth, Duration::ZERO)
+        .submit(
+            Operation::Connect,
+            tx_b,
+            &mut scheduler,
+            &auth,
+            Duration::ZERO,
+        )
         .unwrap();
     let requests = scheduler.poll(Duration::ZERO).unwrap();
     let request_a = requests.iter().find(|r| r.job == job_a).unwrap();
