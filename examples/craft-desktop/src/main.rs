@@ -736,7 +736,11 @@ impl Panels<'_> {
         ui.horizontal_wrapped(|ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
-            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            // The paging status shows a varying number of labels (query
+            // warnings, gaps, wrapped lines). A scope consumes exactly one
+            // automatic id, so the mode toggles and later controls keep stable
+            // ids, and accessibility actions aimed at them are not lost.
+            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
             ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
