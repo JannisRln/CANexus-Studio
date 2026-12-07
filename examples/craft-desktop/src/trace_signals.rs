@@ -1,0 +1,585 @@
+//! Decoded DBC signals in the Trace (REQ-TRACE-014, REQ-TRACE-056).
+//!
+//! Two consumers share one decoder: the Inspector lists every active signal of
+//! the selected frame, and optional expandable rows list `signal = value unit`
+//! children below a frame row. Decoding runs per visible expanded row or per
+//! selected frame only, never per stored frame, and never panics: a payload
+//! that is too short fails the affected signals individually.
+//!
+//! Row expansion keeps fixed-height child lines that are counted in the row
+//! total of the virtualized list. A child line count is known without decoding
+//! only for the first frame, so it starts from the message's signal count and
+//! is replaced by the real active-signal count once the row was drawn.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use eframe::egui;
+
+use crate::{trace_bus_events::Merged, trace_projection::TraceRow};
+use canexus_core::{
+    can::{CanFrame, CanId},
+    dbc::{
+        import::DbcMessage,
+        signal::{DbcDecodeError, DbcRawValue, DbcSignalRaw},
+    },
+    event::{ChannelId, Observed},
+    SourceId,
+};
+
+use crate::dbc_library::{DbcMessageRef, DbcSlot};
+
+/// Most frames expanded at once in one view; the oldest expansion is dropped.
+pub(crate) const MAX_EXPANDED: usize = 64;
+/// Most child lines drawn below one expanded frame.
+pub(crate) const MAX_CHILD_LINES: usize = 64;
+/// Most signals listed by the Inspector for one frame.
+pub(crate) const MAX_INSPECTOR_SIGNALS: usize = 512;
+/// Height in points of a frame row and of a child line.
+pub(crate) const LINE_HEIGHT: f32 = 25.0;
+/// Width in points of the disclosure cell.
+pub(crate) const DISCLOSURE_WIDTH: f32 = 22.0;
+
+/// Identity of an expandable row: source and first sequence of the row.
+pub(crate) type FrameKey = (SourceId, u64);
+
+/// First enabled DBC in priority order whose scope covers `channel` and that
+/// defines `id`; the one rule shared by the Name column, the Signals catalog,
+/// the Inspector and expanded rows.
+pub(crate) fn find_message(
+    slots: &[DbcSlot],
+    channel: ChannelId,
+    id: CanId,
+) -> Option<(&DbcSlot, &DbcMessageRef)> {
+    slots
+        .iter()
+        .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
+        .find_map(|slot| slot.entry.message(id).map(|message| (slot, message)))
+}
+
+/// One decoded (or failed) signal ready for display.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SignalEntry {
+    pub(crate) name: String,
+    pub(crate) unit: String,
+    pub(crate) outcome: Result<SignalValue, String>,
+}
+
+/// Value of a successfully decoded signal.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SignalValue {
+    pub(crate) physical: String,
+    pub(crate) raw: String,
+    pub(crate) label: Option<String>,
+}
+
+impl SignalEntry {
+    /// `signal = value unit` (value-table text in parentheses) or the error.
+    pub(crate) fn line(&self) -> String {
+        match &self.outcome {
+            Ok(value) => {
+                let unit = if self.unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", self.unit)
+                };
+                match &value.label {
+                    Some(label) => format!("{} = {}{unit} ({label})", self.name, value.physical),
+                    None => format!("{} = {}{unit}", self.name, value.physical),
+                }
+            }
+            Err(error) => format!("{} = unavailable: {error}", self.name),
+        }
+    }
+}
+
+/// Decoded view of one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FrameSignals {
+    /// No enabled DBC defines the frame for its channel.
+    NoMatch,
+    /// A DBC message matched.
+    Matched {
+        message: String,
+        /// DBC file label, slot position and channel scope.
+        origin: String,
+        /// Active signals in definition order, capped at the requested limit.
+        entries: Vec<SignalEntry>,
+        /// Active signals beyond the cap.
+        truncated: usize,
+        /// Whole-frame failure, e.g. a remote frame.
+        frame_error: Option<String>,
+    },
+}
+
+fn describe_error(error: DbcDecodeError) -> String {
+    match error {
+        DbcDecodeError::TruncatedPayload { required, actual } => {
+            format!("payload too short (needs {required} bytes, has {actual})")
+        }
+        DbcDecodeError::RemoteFrame => "remote frame carries no data".to_owned(),
+        DbcDecodeError::OutOfFrame => "signal lies outside the frame".to_owned(),
+        DbcDecodeError::NonFiniteResult => "value is not finite".to_owned(),
+        other => format!("cannot decode ({other:?})"),
+    }
+}
+
+/// Physical value without trailing zeros: `12.5`, `3`, `0.001`.
+fn format_physical(value: f64) -> String {
+    if value == value.trunc() && value.abs() < 1e15 {
+        return format!("{value:.0}");
+    }
+    let text = format!("{value:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" || text.is_empty() {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn format_raw(raw: DbcSignalRaw) -> String {
+    match raw {
+        DbcSignalRaw::Integer(DbcRawValue::Unsigned(value)) => value.to_string(),
+        DbcSignalRaw::Integer(DbcRawValue::Signed(value)) => value.to_string(),
+        DbcSignalRaw::Float(value) => format!("{value}"),
+    }
+}
+
+/// Decodes the active signals of `message` for `event`, at most `limit`.
+fn decode_message(
+    message: &DbcMessage,
+    event: &Observed<CanFrame>,
+    limit: usize,
+) -> (Vec<SignalEntry>, usize, Option<String>) {
+    let outcomes = match message.decode_signals(&event.value) {
+        Ok(outcomes) => outcomes,
+        Err(error) => return (Vec::new(), 0, Some(describe_error(error))),
+    };
+    let truncated = outcomes.len().saturating_sub(limit);
+    let entries = outcomes
+        .into_iter()
+        .take(limit)
+        .map(|outcome| SignalEntry {
+            name: outcome.signal.name.clone(),
+            unit: outcome.signal.unit.clone(),
+            outcome: match outcome.result {
+                Ok(value) => Ok(SignalValue {
+                    physical: format_physical(value.physical),
+                    raw: format_raw(value.raw),
+                    label: value.label.map(str::to_owned),
+                }),
+                Err(error) => Err(describe_error(error)),
+            },
+        })
+        .collect();
+    (entries, truncated, None)
+}
+
+/// Decodes `event` against the Signals catalog. Call for visible or selected
+/// frames only.
+pub(crate) fn decode_frame(
+    slots: &[DbcSlot],
+    event: &Observed<CanFrame>,
+    limit: usize,
+) -> FrameSignals {
+    let Some((slot, found)) = find_message(slots, event.channel, event.value.id()) else {
+        return FrameSignals::NoMatch;
+    };
+    let position = slots
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, slot))
+        .map_or(0, |index| index + 1);
+    let scope = slot.scope.label();
+    let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
+    FrameSignals::Matched {
+        message: found.message.name.clone(),
+        origin: format!("{} (slot {position}, {scope})", slot.entry.label),
+        entries,
+        truncated,
+        frame_error,
+    }
+}
+
+/// Number of child lines to reserve for an expanded frame before it was
+/// decoded: its message's signal count, one line without a DBC match.
+pub(crate) fn estimated_child_lines(slots: &[DbcSlot], channel: ChannelId, id: CanId) -> usize {
+    find_message(slots, channel, id)
+        .map_or(1, |(_, found)| found.message.signals.len())
+        .clamp(1, MAX_CHILD_LINES + 1)
+}
+
+/// Child lines of one expanded frame: decoded entries, a truncation note, or
+/// a single explanatory line.
+pub(crate) fn child_lines(signals: &FrameSignals) -> Vec<String> {
+    match signals {
+        FrameSignals::NoMatch => vec!["No DBC message for this frame".to_owned()],
+        FrameSignals::Matched {
+            entries,
+            truncated,
+            frame_error,
+            ..
+        } => {
+            if let Some(error) = frame_error {
+                return vec![format!("Cannot decode: {error}")];
+            }
+            let mut lines: Vec<String> = entries
+                .iter()
+                .take(MAX_CHILD_LINES)
+                .map(SignalEntry::line)
+                .collect();
+            let hidden = entries.len().saturating_sub(MAX_CHILD_LINES) + truncated;
+            if hidden > 0 {
+                lines.push(format!("+{hidden} more signals (see Inspector)"));
+            }
+            if lines.is_empty() {
+                lines.push("No active signals".to_owned());
+            }
+            lines
+        }
+    }
+}
+
+/// Per-view expansion state: option flag, bounded expanded set and the last
+/// measured child line count of each expanded frame.
+#[derive(Debug, Default)]
+pub(crate) struct Expansion {
+    pub(crate) enabled: bool,
+    order: VecDeque<FrameKey>,
+    counts: HashMap<FrameKey, usize>,
+}
+
+impl Expansion {
+    /// Whether any frame is expanded and the option is on.
+    pub(crate) fn active(&self) -> bool {
+        self.enabled && !self.order.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub(crate) fn is_expanded(&self, key: &FrameKey) -> bool {
+        self.enabled && self.counts.contains_key(key)
+    }
+
+    /// Expands or collapses `key`; the oldest expansion is dropped at the cap.
+    pub(crate) fn toggle(&mut self, key: FrameKey) {
+        if self.counts.remove(&key).is_some() {
+            self.order.retain(|candidate| *candidate != key);
+            return;
+        }
+        if self.order.len() >= MAX_EXPANDED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.counts.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.counts.insert(key, 0);
+    }
+
+    /// Forgets every expansion, e.g. on a new capture.
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.counts.clear();
+    }
+
+    /// Switches the option; turning it off also drops all expansions.
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    /// Whether `key` is expanded (regardless of the option), for scans.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &FrameKey> {
+        self.order.iter()
+    }
+
+    /// Child lines reserved for `key`: the measured count or `estimate`.
+    pub(crate) fn child_count(&self, key: &FrameKey, estimate: usize) -> usize {
+        match self.counts.get(key) {
+            Some(0) | None => estimate,
+            Some(&count) => count,
+        }
+    }
+
+    /// Stores the measured line count; returns whether the layout changed.
+    pub(crate) fn record_count(&mut self, key: &FrameKey, count: usize) -> bool {
+        match self.counts.get_mut(key) {
+            Some(slot) if *slot != count => {
+                *slot = count;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One expanded frame in the displayed list: merged index and child lines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Block {
+    pub(crate) merged_index: usize,
+    pub(crate) children: usize,
+}
+
+/// Maps display lines of the virtualized list to merged items and children.
+/// Blocks must be sorted by `merged_index`.
+#[derive(Debug, Default)]
+pub(crate) struct LineLayout {
+    blocks: Vec<Block>,
+}
+
+impl LineLayout {
+    pub(crate) fn new(mut blocks: Vec<Block>) -> Self {
+        blocks.sort_by_key(|block| block.merged_index);
+        blocks.dedup_by_key(|block| block.merged_index);
+        Self { blocks }
+    }
+
+    /// Total display lines for `items` merged items.
+    pub(crate) fn total(&self, items: usize) -> usize {
+        items
+            + self
+                .blocks
+                .iter()
+                .map(|block| block.children)
+                .sum::<usize>()
+    }
+
+    /// Child lines below merged item `merged_index`, zero when collapsed.
+    pub(crate) fn children_of(&self, merged_index: usize) -> usize {
+        self.blocks
+            .binary_search_by_key(&merged_index, |block| block.merged_index)
+            .map_or(0, |at| self.blocks[at].children)
+    }
+
+    /// Display line of the frame row of merged item `merged_index`.
+    pub(crate) fn line_of(&self, merged_index: usize) -> usize {
+        merged_index
+            + self
+                .blocks
+                .iter()
+                .take_while(|block| block.merged_index < merged_index)
+                .map(|block| block.children)
+                .sum::<usize>()
+    }
+
+    /// Merged item that owns display `line` (a child line belongs to its
+    /// parent frame).
+    pub(crate) fn item_at(&self, line: usize) -> usize {
+        let mut extra = 0;
+        for block in &self.blocks {
+            let start = block.merged_index + extra;
+            if line <= start {
+                break;
+            }
+            if line <= start + block.children {
+                return block.merged_index;
+            }
+            extra += block.children;
+        }
+        line - extra
+    }
+}
+
+/// Scroll offset that lands at the live end of `total_lines` display lines
+/// (frame rows plus child lines) of `row_height` points each.
+pub(crate) fn live_end_offset(total_lines: usize, row_height: f32) -> f32 {
+    total_lines as f32 * row_height
+}
+
+/// One visible display line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Line {
+    /// Frame (or bus event) row of merged item `0`.
+    Item(usize),
+    /// Child line `index` of the expanded frame at merged item `item`.
+    Child { item: usize, index: usize },
+}
+
+impl LineLayout {
+    /// The lines inside `visible`, in order, for a list of `items` merged
+    /// items. Only these lines (and so only the frames owning a child line
+    /// among them) are decoded and drawn.
+    pub(crate) fn visible_lines(&self, items: usize, visible: std::ops::Range<usize>) -> Vec<Line> {
+        let end = visible.end.min(self.total(items));
+        let mut lines = Vec::with_capacity(end.saturating_sub(visible.start));
+        if visible.start >= end {
+            return lines;
+        }
+        let mut item = self.item_at(visible.start);
+        let mut line = self.line_of(item);
+        while line < end && item < items {
+            if line >= visible.start {
+                lines.push(Line::Item(item));
+            }
+            line += 1;
+            for index in 0..self.children_of(item) {
+                if line >= end {
+                    break;
+                }
+                if line >= visible.start {
+                    lines.push(Line::Child { item, index });
+                }
+                line += 1;
+            }
+            item += 1;
+        }
+        lines
+    }
+}
+
+/// Builds the line layout of the expanded frames present in `rows`. Frames
+/// not in this page or filtered out are skipped. Costs one hash lookup per
+/// row while something is expanded and nothing otherwise.
+pub(crate) fn build_layout(
+    expansion: &Expansion,
+    rows: &[TraceRow<'_>],
+    merged: &Merged<'_, '_>,
+    slots: &[DbcSlot],
+) -> LineLayout {
+    if !expansion.active() {
+        return LineLayout::default();
+    }
+    let keys: HashSet<FrameKey> = expansion.keys().copied().collect();
+    let mut blocks = Vec::with_capacity(keys.len());
+    for (index, row) in rows.iter().enumerate() {
+        let key = (row.event.id.source, row.first_sequence);
+        if !keys.contains(&key) {
+            continue;
+        }
+        let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
+        blocks.push(Block {
+            merged_index: merged.position_of_frame(index),
+            children: expansion.child_count(&key, estimate),
+        });
+    }
+    LineLayout::new(blocks)
+}
+
+/// Draws the disclosure cell of a frame row; returns whether it was clicked.
+/// A row without a DBC match gets an empty cell of the same width.
+pub(crate) fn disclosure(
+    ui: &mut egui::Ui,
+    expandable: bool,
+    expanded: bool,
+    sequence: u64,
+) -> bool {
+    let sense = if expandable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (_, response) = ui.allocate_exact_size(egui::vec2(DISCLOSURE_WIDTH, LINE_HEIGHT), sense);
+    if !expandable {
+        return false;
+    }
+    let response = response.on_hover_text("Show decoded signals");
+    egui::collapsing_header::paint_default_icon(ui, if expanded { 1.0 } else { 0.0 }, &response);
+    response.clone().accessible_name(if expanded {
+        format!("Collapse signals of frame {sequence}")
+    } else {
+        format!("Expand signals of frame {sequence}")
+    });
+    response.clicked()
+}
+
+/// Draws the visible child lines of the frame at merged item `item`. The frame
+/// is decoded only when at least one of its child lines is visible. Returns
+/// whether the reserved line count changed, so the caller repaints.
+pub(crate) fn draw_children(
+    ui: &mut egui::Ui,
+    lines: &[Line],
+    item: usize,
+    event: &Observed<CanFrame>,
+    key: FrameKey,
+    slots: &[DbcSlot],
+    expansion: &mut Expansion,
+) -> bool {
+    let visible: Vec<usize> = lines
+        .iter()
+        .filter_map(|line| match *line {
+            Line::Child { item: owner, index } if owner == item => Some(index),
+            _ => None,
+        })
+        .collect();
+    if visible.is_empty() {
+        return false;
+    }
+    let text = child_lines(&decode_frame(slots, event, MAX_CHILD_LINES + 1));
+    let changed = expansion.record_count(&key, text.len());
+    for index in visible {
+        let id = ui.make_persistent_id(("signal-child", key, index));
+        let builder = egui::UiBuilder::new()
+            .scope_id(id)
+            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(builder, |ui| {
+            ui.add_space(DISCLOSURE_WIDTH * 2.0);
+            let line = text.get(index).map_or("", String::as_str);
+            let width = ui.available_width().max(120.0);
+            ui.add_sized(
+                [width, LINE_HEIGHT],
+                egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
+            );
+        });
+    }
+    changed
+}
+
+/// Inspector section for a selected frame (REQ-TRACE-014).
+pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, slots: &[DbcSlot]) {
+    ui.separator();
+    ui.strong("Decoded signals");
+    match decode_frame(slots, event, MAX_INSPECTOR_SIGNALS) {
+        FrameSignals::NoMatch => {
+            ui.label(
+                "No DBC message matches this frame (no enabled DBC defines it for this channel).",
+            );
+        }
+        FrameSignals::Matched {
+            message,
+            origin,
+            entries,
+            truncated,
+            frame_error,
+        } => {
+            ui.label(format!("DBC message {message}"));
+            ui.label(format!("DBC origin {origin}"));
+            if let Some(error) = &frame_error {
+                ui.label(format!("Cannot decode: {error}"));
+            } else if entries.is_empty() {
+                ui.label("No active signals");
+            }
+            for entry in &entries {
+                match &entry.outcome {
+                    Ok(value) => {
+                        let unit = if entry.unit.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", entry.unit)
+                        };
+                        let label = value
+                            .label
+                            .as_ref()
+                            .map_or(String::new(), |label| format!(" · {label}"));
+                        ui.label(format!(
+                            "{} = {}{unit} · raw {}{label}",
+                            entry.name, value.physical, value.raw
+                        ));
+                    }
+                    Err(error) => {
+                        ui.label(format!("{} = unavailable: {error}", entry.name));
+                    }
+                }
+            }
+            if truncated > 0 {
+                ui.label(format!("+{truncated} more signals not shown"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

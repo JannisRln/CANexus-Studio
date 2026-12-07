@@ -8,16 +8,20 @@
 use crate::plugin_host::{
     Capabilities, Kind, Requirement, Version, CONTRACT_VERSION, MAX_ACTIONS, MAX_PAYLOAD_BYTES,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    fmt,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub const SCHEMA_VERSION: u16 = 1;
+pub mod trust;
+
+pub const SCHEMA_VERSION: u16 = 2;
 pub const MANIFEST_FILE: &str = "plugin.json";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
@@ -28,7 +32,7 @@ const STAGE_PREFIX: &str = ".canexus-stage-";
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 
 /// Explicit target of a packaged native artifact, not proof of loadability.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Target {
     #[serde(rename = "linux-x86_64")]
     LinuxX86_64,
@@ -68,11 +72,59 @@ impl Target {
     }
 }
 
+/// SHA-256 digest encoded as exactly 64 lowercase hexadecimal characters.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Sha256Digest([u8; 32]);
+
+impl Sha256Digest {
+    /// Hash bytes using RustCrypto, not a bespoke cryptographic implementation.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    /// Strict canonical wire encoding; no alternate spellings are accepted.
+    pub fn parse(hex: &str) -> Result<Self, Problem> {
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+            return Err(Problem::InvalidDigest);
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| Problem::InvalidDigest)?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Sha256Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let hex = String::deserialize(deserializer)?;
+        Self::parse(&hex).map_err(|_| serde::de::Error::custom("invalid SHA-256 digest"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub target: Target,
     pub size: u64,
+    pub sha256: Sha256Digest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -189,6 +241,9 @@ pub enum Problem {
     InvalidId,
     InvalidAction,
     InvalidArtifact,
+    InvalidDigest,
+    DigestMismatch(Target),
+    ManifestChanged,
     UnexpectedEntry,
     WrongDirectoryId,
     SizeMismatch,
@@ -232,6 +287,14 @@ fn valid_id(id: &str) -> bool {
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(Problem::ManifestTooLarge);
+    }
+    #[derive(Deserialize)]
+    struct Schema {
+        schema_version: u16,
+    }
+    let schema: Schema = serde_json::from_slice(bytes).map_err(|_| Problem::MalformedManifest)?;
+    if schema.schema_version != SCHEMA_VERSION {
+        return Err(Problem::UnsupportedSchema(schema.schema_version));
     }
     let raw: RawManifest = serde_json::from_slice(bytes).map_err(|_| Problem::MalformedManifest)?;
     if raw.schema_version != SCHEMA_VERSION {
@@ -345,6 +408,7 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, Problem> {
 pub struct Package {
     directory: PathBuf,
     manifest: Manifest,
+    manifest_digest: Sha256Digest,
 }
 
 impl Package {
@@ -356,6 +420,12 @@ impl Package {
     #[must_use]
     pub const fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Digest of the exact on-disk manifest bytes, including formatting.
+    #[must_use]
+    pub const fn manifest_digest(&self) -> Sha256Digest {
+        self.manifest_digest
     }
 
     /// Returns only a metadata compatibility result. A future loader must
@@ -391,7 +461,9 @@ impl Package {
 }
 
 fn inspect(directory: PathBuf, expected_id: Option<&str>) -> Result<Package, Problem> {
-    let manifest = parse_manifest(&read_manifest(&directory.join(MANIFEST_FILE))?)?;
+    let bytes = read_manifest(&directory.join(MANIFEST_FILE))?;
+    let manifest = parse_manifest(&bytes)?;
+    let manifest_digest = Sha256Digest::of(&bytes);
     if expected_id.is_some_and(|id| id != manifest.id) {
         return Err(Problem::WrongDirectoryId);
     }
@@ -423,6 +495,7 @@ fn inspect(directory: PathBuf, expected_id: Option<&str>) -> Result<Package, Pro
     Ok(Package {
         directory,
         manifest,
+        manifest_digest,
     })
 }
 
@@ -638,15 +711,63 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
     Ok(())
 }
 
-fn copy_artifact(source: &Path, destination: &Path, artifact: Artifact) -> Result<(), Problem> {
-    if regular(source)?.len() != artifact.size {
+fn open_artifact(path: &Path, artifact: Artifact) -> Result<File, Problem> {
+    if regular(path)?.len() != artifact.size {
         return Err(Problem::SizeMismatch);
     }
-    let input = File::open(source)?;
+    let input = File::open(path)?;
     let metadata = input.metadata()?;
     if !metadata.is_file() || metadata.len() != artifact.size {
         return Err(Problem::SizeMismatch);
     }
+    Ok(input)
+}
+
+/// Stream and validate a single declared artifact, without retaining its bytes.
+fn verify_digest(path: &Path, artifact: Artifact) -> Result<(), Problem> {
+    let mut input = open_artifact(path, artifact)?.take(artifact.size + 1);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut count = 0;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        count += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    if count != artifact.size {
+        return Err(Problem::SizeMismatch);
+    }
+    if Sha256Digest(hasher.finalize().into()) != artifact.sha256 {
+        return Err(Problem::DigestMismatch(artifact.target));
+    }
+    Ok(())
+}
+
+/// Reinspect against the exact manifest identity observed in the catalog.
+fn refresh(package: &Package) -> Result<Package, Problem> {
+    let current = inspect(directory(&package.directory)?, Some(package.manifest.id()))?;
+    if current.manifest_digest != package.manifest_digest {
+        return Err(Problem::ManifestChanged);
+    }
+    Ok(current)
+}
+
+/// Verify all declared artifact digests against the observed manifest.
+/// No trust or permission is granted; the source can change after this call.
+pub fn verify_integrity(package: &Package) -> Result<(), Problem> {
+    let current = refresh(package)?;
+    for artifact in current.manifest.artifacts() {
+        verify_digest(&current.directory.join(artifact.target.filename()), *artifact)?;
+    }
+    refresh(package)?;
+    Ok(())
+}
+
+fn copy_artifact(source: &Path, destination: &Path, artifact: Artifact) -> Result<(), Problem> {
+    let input = open_artifact(source, artifact)?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -697,8 +818,8 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
     fs::create_dir(&stage).map_err(Problem::from)?;
     let result = (|| {
         let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
-        if parse_manifest(&bytes)? != source.manifest {
-            return Err(Problem::VersionChanged);
+        if Sha256Digest::of(&bytes) != source.manifest_digest {
+            return Err(Problem::ManifestChanged);
         }
         write_new(&stage.join(MANIFEST_FILE), &bytes)?;
         for artifact in source.manifest.artifacts() {
@@ -706,6 +827,7 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
             copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
         }
         let mut package = inspect(stage.clone(), Some(source.manifest.id()))?;
+        verify_integrity(&package)?;
         ensure_absent(&destination)?;
         fs::rename(&stage, &destination)?;
         package.directory = destination;

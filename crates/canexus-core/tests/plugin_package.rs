@@ -50,7 +50,7 @@ impl Drop for Fixture {
 
 fn manifest(id: &str) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "id": id,
         "version": VERSION,
         "host_contract": CONTRACT_VERSION,
@@ -66,8 +66,8 @@ fn manifest(id: &str) -> Value {
             "max_reply_bytes": 8
         }],
         "artifacts": [
-            {"target": "linux-x86_64", "size": 5},
-            {"target": "windows-x86_64", "size": 5}
+            {"target": "linux-x86_64", "size": 5, "sha256": plugin_package::Sha256Digest::of(b"probe").to_string()},
+            {"target": "windows-x86_64", "size": 5, "sha256": plugin_package::Sha256Digest::of(b"probe").to_string()}
         ]
     })
 }
@@ -111,8 +111,8 @@ fn strict_metadata_has_versioned_roles_capabilities_and_actions() {
     assert_eq!(parsed.artifacts().len(), 2);
 
     let mut value = original.clone();
-    value["schema_version"] = json!(2);
-    assert_eq!(parse(&value), Err(Problem::UnsupportedSchema(2)));
+    value["schema_version"] = json!(1);
+    assert_eq!(parse(&value), Err(Problem::UnsupportedSchema(1)));
     let mut value = original.clone();
     value["extra"] = json!(true);
     assert_eq!(parse(&value), Err(Problem::MalformedManifest));
@@ -471,4 +471,160 @@ fn target_names_are_explicit_and_portable() {
     assert_eq!(Target::current(), Some(Target::LinuxX86_64));
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     assert_eq!(Target::current(), Some(Target::WindowsX86_64));
+}
+
+#[test]
+fn sha256_uses_the_canonical_known_answer_and_rejects_bad_encodings() {
+    use plugin_package::Sha256Digest;
+
+    let known = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(Sha256Digest::of(b"abc").to_string(), known);
+    assert_eq!(Sha256Digest::parse(known).unwrap(), Sha256Digest::of(b"abc"));
+    for invalid in ["", "abc", &known.to_ascii_uppercase(), &"g".repeat(64)] {
+        assert_eq!(Sha256Digest::parse(invalid), Err(Problem::InvalidDigest));
+    }
+    let mut value = manifest(ID);
+    value["artifacts"][0]["sha256"] = json!("invalid");
+    assert_eq!(parse(&value), Err(Problem::MalformedManifest));
+    let mut value = manifest(ID);
+    value["artifacts"][0].as_object_mut().unwrap().remove("sha256");
+    assert_eq!(parse(&value), Err(Problem::MalformedManifest));
+}
+
+#[test]
+fn installation_rejects_same_length_tampering_and_cleans_stage() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    let root = fixture.dir("root");
+    write_package(&source, ID);
+    fs::write(source.join(Target::LinuxX86_64.filename()), b"other").unwrap();
+    let package = plugin_package::inspect_package(&source).unwrap();
+    assert_eq!(
+        plugin_package::verify_integrity(&package),
+        Err(Problem::DigestMismatch(Target::LinuxX86_64))
+    );
+    let error = plugin_package::install(&root, &source).unwrap_err();
+    assert_eq!(error.problem, Problem::DigestMismatch(Target::LinuxX86_64));
+    assert_eq!(error.retained_stage, None);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(source.join(Target::LinuxX86_64.filename())).unwrap(),
+        b"other"
+    );
+}
+
+#[test]
+fn owner_pins_bind_exact_manifest_version_target_and_artifact_bytes() {
+    use plugin_package::trust::{Pin, Store, TrustError};
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let source = fixture.0.join("source");
+    write_package(&source, ID);
+    let package = plugin_package::install(&root, &source).unwrap();
+    let mut store = Store::default();
+    let linux = Pin::candidate(&package, Target::LinuxX86_64).unwrap();
+    let windows = Pin::candidate(&package, Target::WindowsX86_64).unwrap();
+    assert!(matches!(
+        store.prepare(&package, requirement(), Target::LinuxX86_64),
+        Err(TrustError::Unapproved)
+    ));
+    store.approve(linux.clone()).unwrap();
+    assert!(!store.is_approved(&windows));
+    assert!(matches!(
+        store.prepare(&package, requirement(), Target::WindowsX86_64),
+        Err(TrustError::Unapproved)
+    ));
+    let image = store
+        .prepare(&package, requirement(), Target::LinuxX86_64)
+        .unwrap();
+    assert_eq!(image.bytes(), b"probe");
+    assert_eq!(image.pin(), &linux);
+    let path = package.directory().join(Target::LinuxX86_64.filename());
+    fs::write(&path, b"other").unwrap();
+    assert!(matches!(
+        store.prepare(&package, requirement(), Target::LinuxX86_64),
+        Err(TrustError::Package(Problem::DigestMismatch(Target::LinuxX86_64)))
+    ));
+    assert_eq!(image.bytes(), b"probe");
+    fs::write(&path, b"probe").unwrap();
+    // Even formatting-only changes invalidate a previously approved identity.
+    let manifest_path = package.directory().join(MANIFEST_FILE);
+    let mut original = fs::read(&manifest_path).unwrap();
+    original.push(b' ');
+    fs::write(&manifest_path, original).unwrap();
+    assert!(matches!(
+        store.prepare(&package, requirement(), Target::LinuxX86_64),
+        Err(TrustError::Package(Problem::ManifestChanged))
+    ));
+    let changed = plugin_package::inspect_package(package.directory()).unwrap();
+    assert!(matches!(
+        store.prepare(&changed, requirement(), Target::LinuxX86_64),
+        Err(TrustError::Unapproved)
+    ));
+    let changed_pin = Pin::candidate(&changed, Target::LinuxX86_64).unwrap();
+    assert_eq!(
+        store.approve(changed_pin.clone()),
+        Err(TrustError::ConflictingApproval)
+    );
+    assert!(store.revoke(&linux));
+    store.approve(changed_pin.clone()).unwrap();
+    assert!(store
+        .prepare(&changed, requirement(), Target::LinuxX86_64)
+        .is_ok());
+    assert!(store.revoke(&changed_pin));
+    assert!(matches!(
+        store.prepare(&changed, requirement(), Target::LinuxX86_64),
+        Err(TrustError::Unapproved)
+    ));
+}
+
+#[test]
+fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
+    use plugin_package::{
+        trust::{Pin, Store, TrustError, MAX_APPROVALS, MAX_STORE_BYTES},
+        Sha256Digest,
+    };
+
+    let make = |id: &str, version| {
+        Pin::new(id, version, Target::LinuxX86_64, Sha256Digest::of(b"manifest")).unwrap()
+    };
+    let a = make("example.a", VERSION);
+    let b = make("example.b", VERSION);
+    let mut first = Store::default();
+    first.approve(b.clone()).unwrap();
+    first.approve(a.clone()).unwrap();
+    first.approve(a.clone()).unwrap();
+    let mut second = Store::default();
+    second.approve(a).unwrap();
+    second.approve(b).unwrap();
+    let bytes = first.encode().unwrap();
+    assert_eq!(bytes, second.encode().unwrap());
+    assert_eq!(Store::decode(&bytes).unwrap(), first);
+    assert_eq!(
+        Store::decode(&vec![b' '; MAX_STORE_BYTES + 1]),
+        Err(TrustError::Limit)
+    );
+    let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+    let first_pin = value["approvals"][0].clone();
+    value["approvals"].as_array_mut().unwrap().push(first_pin);
+    assert_eq!(
+        Store::decode(&serde_json::to_vec(&value).unwrap()),
+        Err(TrustError::DuplicateApproval)
+    );
+    let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+    value["approvals"][0]["id"] = json!("../bad");
+    assert_eq!(
+        Store::decode(&serde_json::to_vec(&value).unwrap()),
+        Err(TrustError::InvalidPin)
+    );
+    let mut store = Store::default();
+    for index in 0..MAX_APPROVALS {
+        store.approve(make(&format!("example.p{index}"), VERSION)).unwrap();
+    }
+    assert_eq!(
+        store.approve(make("example.overflow", VERSION)),
+        Err(TrustError::Limit)
+    );
+    assert_eq!(Store::decode(&store.encode().unwrap()).unwrap(), store);
 }

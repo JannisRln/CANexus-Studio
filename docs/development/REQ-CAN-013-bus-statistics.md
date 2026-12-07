@@ -86,3 +86,57 @@ refused by the driver as bus-off (`Handle::transmit`, covered by
 `classic_bus_off_chip_state_blocks_transmit_and_other_events_pass`) and fails
 the row with a bus error. Tests: `vector_bus_off_is_detected_from_the_structured_state`,
 `bus_off_on_any_channel_disarms_all_and_repeats_do_not_retrigger`.
+
+## Bus events in the Trace (REQ-TRACE-019 / REQ-TRACE-050, DEV-010 package C)
+
+Besides the counters above, the Vector backend now surfaces typed bus events
+so the Trace can show them. Requirement statuses are unchanged.
+
+Design (the frame hot path and `TraceHistory<CanFrame>` are untouched):
+
+| Part | Where |
+|---|---|
+| Typed events: `CanBusEvent::{ErrorFrame{kind}, StateChange{state,tec,rec}}`, `CanErrorKind`, `CanBusState`, bounded `BusEventRing`, `BusEventSet` | `canexus-core` `can::bus_event` |
+| Vector decoding: `XL_CAN_EV_TAG_RX_ERROR`/`TX_ERROR` (`errorCode`, python-can `XL_CANFD_RX_EV_ERROR_errorCode`: 1 bit, 2 form, 3 stuff, 4 other, 5 CRC, 6 ACK, 7 NACK, 8 overload, 9 exception), the `EF` flag of an Rx/Tx event and the classic `ERROR_FRAME` flag (class `Unspecified`); chip-state transitions with TEC/REC | `canexus-hardware` `vector/mod.rs` |
+| Hand-off: `Channel::take_bus_event()` after a `Poll::BusStatus`; worker queue of `BUS_EVENT_CAPACITY` (1024) events, overflow counted | `canexus-hardware` `lib.rs`, `worker.rs` |
+| Per-session ring of `BUS_EVENT_RING_CAPACITY` (4096) events, overflow counted, copied into `Snapshot::bus_events` only when changed | desktop `capture.rs` (`BusEventStore`) |
+| Merge into the visible rows, toggle, Inspector | desktop `trace_bus_events.rs` |
+
+Rules:
+
+- Events carry the hardware timestamp of the event, the desktop channel and
+  direction (TX_ERROR is Tx). `Poll::BusStatus` and the health counters are
+  unchanged, so statistics, the periodic-reply filter and the bus-off TX
+  disarm behave as before.
+- A state event is produced only when the state changes. The first report is a
+  baseline: Error active at start is silent, any other first state is reported.
+  Unrecognised status bits never produce a state event.
+- Loss is explicit: events dropped by the worker queue or evicted from the
+  ring are summed in `BusEventSet::dropped` and shown in the Trace toolbar
+  ("Bus events lost: N"). Frames are never affected by bus-event loss.
+- Display: Chronological mode only, merged by timestamp into the visible
+  window (binary merge-path search plus a two-pointer walk, no allocation).
+  Ties: a frame is shown before an event with the same tick. They are hidden
+  when any filter is active or the sort is neither Sequence nor Time, and in
+  Fixed mode (tooltip says so). Per-view toggle, default on. The page bounds
+  of the frame window select the events (an event is shown if it lies in the
+  page's time span; a page reaching the oldest or newest retained frame also
+  shows earlier or later events).
+- Not recorded: recording formats (BLF, PCAPNG, spill cache) are unchanged and
+  do not contain error events or state changes yet; imported files have none.
+- Which adapters report what: Vector (direct XL backend): error frames and
+  chip-state transitions. PCAN shim and mock shim (ABI 2, no event payload):
+  none (`take_bus_event()` is always `None`; their bus health stays
+  `Unknown`). Virtual and imported sources: none. Adding events to the shim
+  ABI needs a version bump and is not part of this change.
+
+Verification: fake-driver tests (raw `XLcanRxEvent`/`XLevent` error and chip
+events, transition order, repeat suppression, baseline, TX_ERROR direction,
+unknown codes, bounded worker queue with drop count, bus-off transmit blocking
+unchanged), core ring tests (overflow accounting, tick ordering, versioning),
+desktop merge tests (ties, empty windows, every window equals the slice of the
+full merge, descending is the exact reverse, toggle, filter/sort hiding, page
+bounds) and a render test. Unverified until the bench test
+(`first-hardware-test.md` section 2c): that the real driver emits
+`XL_CAN_EV_TAG_RX_ERROR` events with these error codes for a bit-rate mismatch
+or open bus, and the exact ordering of bursts.

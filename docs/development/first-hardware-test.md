@@ -34,9 +34,25 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    Check the health line: `running (Listen-only) | RX n | driver overflow
    reports 0 | bus status events ...`. Rows must appear in Trace.
 3. Trace: switch chronological and fixed mode; column filters (ID, channel,
-   time); sorting; **Freeze view** / Resume; **Follow**. Time and Cycle columns are
-   whole ms (converted from the clock resolution, also for imported files);
-   hardware time is the driver clock (arbitrary epoch), not wall clock.
+   time, Dir, DLC, Name contains); sorting; **Freeze view** / Resume; **Follow**.
+   Time is in seconds since the first frame of the capture (one origin per clock,
+   shared by all views and never moved by paging), with the precision of the
+   source clock (3 decimals for ms sources, up to 6 for ns hardware ticks; the
+   Inspector shows the full precision and the clock provenance). A `~` prefix
+   marks a frame whose clock has no known first frame or is discontinuous. The
+   time filter takes whole milliseconds since the first frame (time filters
+   saved by older versions are dropped on load). The
+   **Columns** panel selects the time mode (relative, absolute wall clock,
+   delta to the previous row) and Hex/Dec for ID and data. Absolute shows `n/a`
+   because no source provides a wall-clock mapping yet; hardware time is the
+   driver clock (arbitrary epoch). Optional columns (hidden by default; enable
+   them under **Columns**): Delta (to the previous
+   frame with the same ID on the same channel, chronological only), Dir, Name
+   (DBC message), DLC, Length (only where it differs from DLC), Flags
+   (FD/BRS/ESI/RTR). Cycle stays whole ms. The Delta column restarts at page
+   boundaries: `—` means no previous occurrence in the displayed page. The
+   Delta time mode follows display order, so it is negative when a view sorted
+   descending shows a later frame first.
 4. Project DBC: open the project (`canexus.toml`) with its DBC; confirm
    decoded signals (Signals panel, Plot) match a reference tool (CANoe/CANalyzer
    on the same bus, or a known generator).
@@ -141,6 +157,64 @@ until you open it. One row per desktop channel, refreshed about twice a second.
    counters begin at zero.
 7. Virtual source: rates only; bus load, error frames, bus state and driver
    overflows show an em dash.
+
+## 2c. Bus errors and state changes in the Trace (REQ-TRACE-019)
+
+Chronological Trace rows in italics, coloured, with "Bus" in the first column,
+show CAN error frames and controller state changes next to the frames
+(`Error frame (Stuff error)`, `State: Error passive (TEC 128, REC 0)`). They
+use the adapter's hardware timestamp and are merged into the visible rows by
+time. Vector only; PCAN and the mock shim report none.
+
+1. Healthy bus: no bus rows appear (a first "Error active" report is only a
+   baseline, not a transition). The **Bus events** toggle in the Trace toolbar
+   is on.
+2. **Provoke error frames by a bit-rate mismatch**: with a second node running
+   at 500 kbit/s, open the channel at another rate (e.g. 250 kbit/s) as the
+   only init-access application. Expect `Error frame (...)` rows (typically
+   Bit/Form/Stuff/CRC errors) at the time the node transmits, the Bus
+   Statistics `Error frames` counter rising together, and
+   `State: Error warning` and/or `Error passive` (with TEC/REC). A listening
+   channel's receive counter rarely reaches bus-off, so **Bus-off is not a
+   pass criterion**: pass = error-frame rows appear with plausible classes
+   and at least one state transition is shown or the counters move; Bus-off
+   (which also disarms TX) only appears when the node transmits. Alternatively remove the termination or the second node
+   while transmitting (Receive + Transmit): ACK errors and the same state
+   progression. Restore the setup: expect `State: Error active (TEC .., REC ..)`.
+3. Click a bus row: the Inspector shows the class, TEC/REC, channel,
+   direction and timestamp. Compare error classes and the state order with
+   CANoe/CANalyzer on the same bus; record any class the app labels
+   `Unknown error code N` (the Vector code table is taken from python-can and
+   is unverified against hardware).
+4. Toggle **Bus events** off: only frames remain, the filter/sort state is
+   untouched. Switch to **Fixed**: the toggle is disabled and its tooltip says
+   bus events are shown in Chronological mode only. Setting any filter or
+   sorting by another column than Sequence/Time also hides them (they have no
+   ID or payload).
+5. Error storm: with the mismatch left running for minutes the toolbar shows
+   `Bus events lost: N` once the bounded queues overflow (frames are not
+   affected). Record whether it appears and how fast the UI stays.
+6. Bus events are **not recorded**: a BLF/PCAPNG recording of the same session
+   contains the frames only.
+
+## 2d. Decoded DBC signals in the Trace (REQ-TRACE-014/056)
+
+Load a DBC in the Signals panel (enabled slot, channel scope and priority
+decide the match, exactly as for the Trace Name column).
+
+- Select a frame: the Inspector lists the DBC message, its origin (file, slot,
+  scope) and each active signal as `name = value unit` with raw value and
+  value-table text. Multiplexed messages show only the active signals. A
+  payload shorter than a signal needs marks that signal "unavailable"; a frame
+  without a DBC match says so.
+- Columns > "Expandable signal rows" (per view, off by default) adds a
+  disclosure triangle to frames that have a DBC message. Expanding inserts
+  fixed-height child lines; only visible expanded frames are decoded. At most
+  64 frames stay expanded per view (the oldest collapses) and a new capture or
+  source switch collapses all of them. Frames with more than 64 active signals
+  show "+N more signals" (the Inspector lists up to 512).
+- With the option off the Trace rows, Tab order and accessibility tree are
+  unchanged.
 
 ## 3. What to record when something fails
 

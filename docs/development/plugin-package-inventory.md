@@ -2,7 +2,8 @@
 
 In progress on feat/protocol-plugin-host / PR #242. This is a proposed
 implementation format, **not** a stabilized SDK, trust policy or dynamic ABI.
-No XCP or CANopen code, adapters or tests change. No new dependencies.
+No XCP or CANopen code, adapters or tests change. The integrity follow-up
+uses the pinned RustCrypto sha2 dependency.
 
 ## Package layout
 
@@ -12,11 +13,11 @@ no default search path, environment lookup, recursive scan or automatic
 installation. Root choice and permissions remain owner/application policy.
 A package is flat: plugin.json plus exactly the declared artifact files.
 
-Example plugin.json (illustrative, sizes must match actual files):
+Example plugin.json (illustrative, sizes and SHA-256 digests must match actual files):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "example.inspector",
   "version": [1, 2, 3],
   "host_contract": 1,
@@ -34,8 +35,8 @@ Example plugin.json (illustrative, sizes must match actual files):
     }
   ],
   "artifacts": [
-    { "target": "linux-x86_64", "size": 12345 },
-    { "target": "windows-x86_64", "size": 12345 }
+    { "target": "linux-x86_64", "size": 12345, "sha256": "<64 lowercase hex characters>" },
+    { "target": "windows-x86_64", "size": 12345, "sha256": "<64 lowercase hex characters>" }
   ]
 }
 ```
@@ -64,14 +65,16 @@ independently versioned; matching metadata does not verify a binary ABI.
 - Manifest limit 64 KiB, at most 64 actions with bounded 64 KiB request
   and response sizes, at most four artifacts of 64 MiB each. Discovery
   checks regular-file type and declared size but never reads binary
-  payloads. Symlinks and Windows reparse points are rejected at the
+  payloads. Schema 2 requires per-artifact SHA-256; schema 1 is explicitly
+  rejected rather than silently accepting unsigned digest-less metadata. Symlinks and Windows reparse points are rejected at the
   package directory, manifest and artifact. The root is caller-chosen.
 - Local installation copies only declared files from an explicit package
   directory into an existing root. It does not execute content, overwrite
   an existing ID or create directories in a project. A create-new
   cooperative root lock prevents concurrent cooperating mutations; a
   unique reserved stage is populated with bounded copies and validated
-  before same-root directory rename. Failures remove only known staged
+  (including streaming SHA-256 for every staged artifact) before same-root
+  directory rename. Failures remove only known staged
   files and report a retained stage if cleanup fails. Discovery ignores
   reserved stage names but counts them toward its budget. A present
   lock blocks discovery; a scan is not an atomic snapshot across roots,
@@ -91,9 +94,9 @@ against hostile concurrent writers. Portable std filesystem metadata and
 path checks do not eliminate TOCTOU, hard links or malicious ancestor
 changes. A future loader needs access-time identity binding, platform
 containment, integrity and authenticity checks, dependency resolution,
-actual ABI validation, trust approval and safe execution policy. Size
-validation is not a cryptographic checksum or signature. Neither a
-manifest nor matching platform/contract grants RX/TX or resource access.
+actual ABI validation, trust approval and safe execution policy. SHA-256 proves content consistency, not publisher identity. See
+[plugin trust and integrity](plugin-package-trust.md). Neither a manifest
+nor matching platform/contract grants RX/TX or resource access.
 The installer is not wired to live runtime ownership and must not be used
 to replace/remove a loaded module; no execution path exists here.
 
