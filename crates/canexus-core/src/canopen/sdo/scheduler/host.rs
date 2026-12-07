@@ -7,7 +7,10 @@
 use super::{Dispatch, Drive, Error as OwnerError, Live, Owner, Receive, Report, Status};
 use crate::{
     can::{CanFrame, CanId},
-    canopen::sdo::{client::{Completion, Config, Endpoint, Request}, Object},
+    canopen::sdo::{
+        client::{Completion, Config, Endpoint, Request},
+        Object,
+    },
     event::{ChannelId, EventDirection, Observed},
     time::TimestampOrigin,
     transmit::{RequestId, TxFailure, TxRequest, TxScheduler},
@@ -60,14 +63,23 @@ pub struct Host<'a> {
 
 impl<'a> Host<'a> {
     pub fn new(capacity: usize, payload_budget: usize) -> Result<Self, Error> {
-        if capacity == 0 || capacity > MAX_ROUTES
-            || payload_budget == 0 || payload_budget > MAX_PAYLOAD_BYTES
+        if capacity == 0
+            || capacity > MAX_ROUTES
+            || payload_budget == 0
+            || payload_budget > MAX_PAYLOAD_BYTES
         {
             return Err(Error::Capacity);
         }
         let mut owners = Vec::new();
-        owners.try_reserve_exact(capacity).map_err(|_| Error::Capacity)?;
-        Ok(Self { owners, capacity, payload_budget, reserved_bytes: 0 })
+        owners
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::Capacity)?;
+        Ok(Self {
+            owners,
+            capacity,
+            payload_budget,
+            reserved_bytes: 0,
+        })
     }
 
     /// Register a single exclusive transaction. The scheduler channel is
@@ -87,9 +99,14 @@ impl<'a> Host<'a> {
             let other = owner.endpoint();
             other.channel == endpoint.channel && other.node == endpoint.node
         }) {
-            return Err(Failure::new(endpoint, Error::RouteConflict(owner.endpoint())));
+            return Err(Failure::new(
+                endpoint,
+                Error::RouteConflict(owner.endpoint()),
+            ));
         }
-        let bytes = self.reserved_bytes.checked_add(config.max_payload)
+        let bytes = self
+            .reserved_bytes
+            .checked_add(config.max_payload)
             .filter(|&bytes| bytes <= self.payload_budget && self.owners.len() < self.capacity)
             .ok_or_else(|| Failure::new(endpoint, Error::Capacity))?;
         let owner = Owner::new(config, object, request, live, scheduler, now)
@@ -121,12 +138,18 @@ impl<'a> Host<'a> {
 
     #[must_use]
     pub fn status(&self, endpoint: Endpoint) -> Option<Status> {
-        self.owners.iter().find(|owner| owner.endpoint() == endpoint).map(Owner::status)
+        self.owners
+            .iter()
+            .find(|owner| owner.endpoint() == endpoint)
+            .map(Owner::status)
     }
 
     #[must_use]
     pub fn uploaded(&self, endpoint: Endpoint) -> Option<(Completion, &[u8])> {
-        self.owners.iter().find(|owner| owner.endpoint() == endpoint)?.uploaded()
+        self.owners
+            .iter()
+            .find(|owner| owner.endpoint() == endpoint)?
+            .uploaded()
     }
 
     #[must_use]
@@ -160,9 +183,11 @@ impl<'a> Host<'a> {
                 continue;
             }
             let endpoint = owner.endpoint();
-            let result = Self::context(owner, context_for(endpoint), scheduler)
-                .and_then(|live| owner.drive(live, scheduler, now)
-                    .map_err(|error| Failure::new(endpoint, Error::Owner(error))));
+            let result = Self::context(owner, context_for(endpoint), scheduler).and_then(|live| {
+                owner
+                    .drive(live, scheduler, now)
+                    .map_err(|error| Failure::new(endpoint, Error::Owner(error)))
+            });
             outcome(endpoint, result);
         }
     }
@@ -178,18 +203,28 @@ impl<'a> Host<'a> {
     ) -> Result<Routed<Dispatch>, Failure> {
         // Match job identity first, so a tampered frame cannot bypass its
         // actual owner's verification by matching a different reservation.
-        if let Some(owner) = self.owners.iter_mut().find(|owner| {
-            owner.flight.is_some_and(|flight| flight.job == request.job)
-        }) {
+        if let Some(owner) = self
+            .owners
+            .iter_mut()
+            .find(|owner| owner.flight.is_some_and(|flight| flight.job == request.job))
+        {
             let endpoint = owner.endpoint();
             let live = Self::context(owner, context_for(endpoint), scheduler)?;
-            let result = owner.dispatch(request, live, scheduler, now)
+            let result = owner
+                .dispatch(request, live, scheduler, now)
                 .map_err(|error| Failure::new(endpoint, Error::Owner(error)))?;
             return Ok(Routed::Endpoint { endpoint, result });
         }
-        if let Some(owner) = self.owners.iter().find(|owner| owner.reserves(request.channel, request.frame.id())) {
+        if let Some(owner) = self
+            .owners
+            .iter()
+            .find(|owner| owner.reserves(request.channel, request.frame.id()))
+        {
             scheduler.withdraw_job(request.job);
-            return Err(Failure::new(owner.endpoint(), Error::Owner(OwnerError::ReservedRoute)));
+            return Err(Failure::new(
+                owner.endpoint(),
+                Error::Owner(OwnerError::ReservedRoute),
+            ));
         }
         Ok(Routed::Unrelated)
     }
@@ -205,13 +240,16 @@ impl<'a> Host<'a> {
         now: Duration,
     ) -> Result<Routed<Report>, Failure> {
         let Some(owner) = self.owners.iter_mut().find(|owner| {
-            owner.flight.is_some_and(|flight| matches!(flight.stage, super::Stage::Dispatched(id) if id == request))
+            owner.flight.is_some_and(
+                |flight| matches!(flight.stage, super::Stage::Dispatched(id) if id == request),
+            )
         }) else {
             return Ok(Routed::Unrelated);
         };
         let endpoint = owner.endpoint();
         let live = Self::context(owner, context_for(endpoint), scheduler)?;
-        let result = owner.report(request, result, live, scheduler, now)
+        let result = owner
+            .report(request, result, live, scheduler, now)
             .map_err(|error| Failure::new(endpoint, Error::Owner(error)))?;
         Ok(Routed::Endpoint { endpoint, result })
     }
@@ -234,14 +272,18 @@ impl<'a> Host<'a> {
         let Some(owner) = self.owners.iter_mut().find(|owner| {
             let endpoint = owner.endpoint();
             let node = u32::from(endpoint.node.get());
-            owner.active() && endpoint.source == frame.id.source && endpoint.channel == frame.channel
-                && endpoint.generation == generation && (raw == 0x580 + node || raw == 0x700 + node)
+            owner.active()
+                && endpoint.source == frame.id.source
+                && endpoint.channel == frame.channel
+                && endpoint.generation == generation
+                && (raw == 0x580 + node || raw == 0x700 + node)
         }) else {
             return Ok(Routed::Unrelated);
         };
         let endpoint = owner.endpoint();
         let live = Self::context(owner, context_for(endpoint), scheduler)?;
-        let result = owner.receive(generation, frame, live, scheduler, now)
+        let result = owner
+            .receive(generation, frame, live, scheduler, now)
             .map_err(|error| Failure::new(endpoint, Error::Owner(error)))?;
         Ok(Routed::Endpoint { endpoint, result })
     }
@@ -256,8 +298,15 @@ impl<'a> Host<'a> {
         }
     }
 
-    pub fn cancel(&mut self, endpoint: Endpoint, scheduler: &mut TxScheduler) -> Result<(), Failure> {
-        let owner = self.owners.iter_mut().find(|owner| owner.endpoint() == endpoint)
+    pub fn cancel(
+        &mut self,
+        endpoint: Endpoint,
+        scheduler: &mut TxScheduler,
+    ) -> Result<(), Failure> {
+        let owner = self
+            .owners
+            .iter_mut()
+            .find(|owner| owner.endpoint() == endpoint)
             .ok_or_else(|| Failure::new(endpoint, Error::UnknownEndpoint))?;
         owner.cancel(scheduler);
         Ok(())
