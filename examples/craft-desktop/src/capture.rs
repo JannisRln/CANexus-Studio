@@ -15,7 +15,10 @@ use canexus_core::{
         AppService, Command, Origin, Permission, PhysicalStartError, PhysicalStartRequest,
         PhysicalStarter, Reply, Scope, ServiceError, SessionHandle, SERVICE_VERSION,
     },
-    can::CanFrame,
+    can::{
+        bus_event::{BusEventRing, BusEventSet},
+        CanFrame,
+    },
     event::{ChannelId, EventDirection, Observed},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
@@ -73,6 +76,11 @@ const TRIGGER_BACKLOG_LIMIT: usize = 512;
 const MAX_WAIT: Duration = Duration::from_millis(10);
 /// Delay between a new observation and the next Trace publication.
 const PUBLISH_DELAY: Duration = Duration::from_millis(20);
+/// Bus events retained per session (error frames and state transitions are
+/// rare next to frames; a storm overwrites the oldest and is counted).
+pub const BUS_EVENT_RING_CAPACITY: usize = 4096;
+/// Bus events moved from one worker per loop pass.
+const BUS_EVENT_DRAIN: usize = 256;
 /// Transmit frames emitted per worker iteration.
 const TX_BATCH: usize = 16;
 /// Minimum spacing of published transmit status snapshots.
@@ -237,6 +245,11 @@ pub struct Snapshot {
     pub(crate) spill: Option<Arc<TraceSpill>>,
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
+    /// Bus error frames and controller state transitions of this session,
+    /// ordered by hardware time (REQ-TRACE-019). Kept beside, never inside,
+    /// the frame history. Empty for virtual, imported and shim-adapter
+    /// sessions; not recorded (recording formats are unchanged).
+    pub bus_events: BusEventSet,
 }
 
 impl Snapshot {
@@ -1686,6 +1699,7 @@ fn run(
         tap.set_awaiting_first_frame(true);
     }
     let mut hw_error: Option<String> = None;
+    let mut bus_store = BusEventStore::new();
     let mut clock_ready = hw.is_none();
     // Fresh per session, so a new capture never inherits counts.
     let mut bus_stats = PublishOnDrop::new(
@@ -1837,6 +1851,9 @@ fn run(
         if let Some(hw) = &mut hw {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
+            if bus_store.drain(hw) {
+                publish_at.get_or_insert(now + PUBLISH_DELAY);
+            }
             if hw.relays() {
                 hw.pump_relay(&input, now)?;
             }
@@ -1919,6 +1936,7 @@ fn run(
                 pages,
                 epoch,
                 spill.as_ref(),
+                bus_store.current(),
             )?;
         }
         match command.try_recv() {
@@ -1963,6 +1981,8 @@ fn run(
         // multi-channel capture then drains its relay queues into the main
         // session.
         let drained = hw.stop(&input, config.stop_grace);
+        // Events queued between the last pass and the join.
+        bus_store.drain(hw);
         *hardware_status
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -2005,6 +2025,7 @@ fn run(
         pages,
         epoch,
         spill.as_ref(),
+        bus_store.current(),
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -2129,6 +2150,7 @@ fn publish(
     pages: &Mutex<PageRequests>,
     epoch: u64,
     spill: Option<&Arc<TraceSpill>>,
+    bus_events: BusEventSet,
 ) -> Result<(), String> {
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
@@ -2157,8 +2179,52 @@ fn publish(
         waiting_for_release: false,
         spill: spill.cloned(),
         gaps: Default::default(),
+        bus_events,
     };
     Ok(())
+}
+
+/// The session's bounded bus-event ring plus a cached immutable copy for the
+/// snapshot, rebuilt only when the ring changed.
+struct BusEventStore {
+    ring: BusEventRing,
+    published: Option<u64>,
+    set: BusEventSet,
+}
+
+impl BusEventStore {
+    fn new() -> Self {
+        Self {
+            ring: BusEventRing::new(BUS_EVENT_RING_CAPACITY),
+            published: None,
+            set: BusEventSet::default(),
+        }
+    }
+
+    /// Moves pending events of every hardware channel into the ring; returns
+    /// whether anything arrived.
+    fn drain(&mut self, hw: &HardwareRuntime) -> bool {
+        let before = self.ring.version();
+        let mut upstream = 0_u64;
+        for channel in &hw.channels {
+            channel
+                .worker
+                .drain_bus_events(BUS_EVENT_DRAIN, |event| self.ring.push(event));
+            upstream = upstream.saturating_add(channel.worker.bus_events_dropped());
+        }
+        self.ring.set_upstream_dropped(upstream);
+        self.ring.version() != before
+    }
+
+    /// Cheap clone of the current set (`Arc` bump unless the ring changed).
+    fn current(&mut self) -> BusEventSet {
+        let version = self.ring.version();
+        if self.published != Some(version) {
+            self.set = self.ring.snapshot();
+            self.published = Some(version);
+        }
+        self.set.clone()
+    }
 }
 
 type ProjectedRows = Arc<[Observed<CanFrame>]>;
@@ -2451,6 +2517,83 @@ mod tests {
                 .sum::<u64>()
                 > 0
         );
+    }
+
+    fn bus_event(ticks: u64, sequence: u64) -> Observed<canexus_core::can::bus_event::CanBusEvent> {
+        use canexus_core::{
+            can::bus_event::{CanBusEvent, CanErrorKind},
+            event::RawEventId,
+            time::{EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        };
+        Observed {
+            id: RawEventId {
+                source: SOURCE,
+                sequence,
+            },
+            channel: ChannelId::new(0),
+            timestamp: EventTimestamp::new(
+                ticks,
+                CLOCK_DOMAIN,
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanBusEvent::ErrorFrame {
+                kind: CanErrorKind::Crc,
+            },
+        }
+    }
+
+    #[test]
+    fn bus_event_store_is_bounded_counts_overflow_and_reuses_unchanged_copies() {
+        let mut store = BusEventStore::new();
+        let empty = store.current();
+        assert!(empty.events.is_empty() && empty.dropped == 0);
+        let total = BUS_EVENT_RING_CAPACITY as u64 + 10;
+        for index in 0..total {
+            store.ring.push(bus_event(index, index));
+        }
+        let first = store.current();
+        assert_eq!(first.events.len(), BUS_EVENT_RING_CAPACITY);
+        assert_eq!(first.dropped, 10);
+        assert_eq!(first.events[0].timestamp.ticks, 10);
+        // Unchanged ring: the published copy is shared, not rebuilt.
+        assert!(Arc::ptr_eq(&first.events, &store.current().events));
+        store.ring.push(bus_event(total, total));
+        let next = store.current();
+        assert!(!Arc::ptr_eq(&first.events, &next.events));
+        assert_eq!(next.dropped, 11);
+        // The earlier snapshot is immutable.
+        assert_eq!(first.dropped, 10);
+    }
+
+    #[test]
+    fn a_virtual_capture_has_no_bus_events() {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start(
+            Arc::clone(&snapshot),
+            manager,
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while snapshot.lock().unwrap().rows.is_empty() {
+            assert!(Instant::now() < deadline, "no frames published");
+            thread::sleep(Duration::from_millis(10));
+        }
+        capture.stop();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !capture.is_finished() {
+            assert!(Instant::now() < end, "capture did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let published = snapshot.lock().unwrap().bus_events.clone();
+        assert!(published.events.is_empty());
+        assert_eq!(published.dropped, 0);
     }
 
     #[test]

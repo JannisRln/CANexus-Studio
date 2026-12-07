@@ -142,6 +142,42 @@ until you open it. One row per desktop channel, refreshed about twice a second.
 7. Virtual source: rates only; bus load, error frames, bus state and driver
    overflows show an em dash.
 
+## 2c. Bus errors and state changes in the Trace (REQ-TRACE-019)
+
+Chronological Trace rows in italics, coloured, with "Bus" in the first column,
+show CAN error frames and controller state changes next to the frames
+(`Error frame (Stuff error)`, `State: Error passive (TEC 128, REC 0)`). They
+use the adapter's hardware timestamp and are merged into the visible rows by
+time. Vector only; PCAN and the mock shim report none.
+
+1. Healthy bus: no bus rows appear (a first "Error active" report is only a
+   baseline, not a transition). The **Bus events** toggle in the Trace toolbar
+   is on.
+2. **Provoke error frames by a bit-rate mismatch**: with a second node running
+   at 500 kbit/s, open the channel at another rate (e.g. 250 kbit/s) as the
+   only init-access application. Expect `Error frame (...)` rows (typically
+   Bit/Form/Stuff/CRC errors) at the time the node transmits, the Bus
+   Statistics `Error frames` counter rising together, and
+   `State: Error warning`, then `Error passive`, possibly `Bus-off`
+   (with TEC/REC). Alternatively remove the termination or the second node
+   while transmitting (Receive + Transmit): ACK errors and the same state
+   progression. Restore the setup: expect `State: Error active (TEC .., REC ..)`.
+3. Click a bus row: the Inspector shows the class, TEC/REC, channel,
+   direction and timestamp. Compare error classes and the state order with
+   CANoe/CANalyzer on the same bus; record any class the app labels
+   `Unknown error code N` (the Vector code table is taken from python-can and
+   is unverified against hardware).
+4. Toggle **Bus events** off: only frames remain, the filter/sort state is
+   untouched. Switch to **Fixed**: the toggle is disabled and its tooltip says
+   bus events are shown in Chronological mode only. Setting any filter or
+   sorting by another column than Sequence/Time also hides them (they have no
+   ID or payload).
+5. Error storm: with the mismatch left running for minutes the toolbar shows
+   `Bus events lost: N` once the bounded queues overflow (frames are not
+   affected). Record whether it appears and how fast the UI stays.
+6. Bus events are **not recorded**: a BLF/PCAPNG recording of the same session
+   contains the frames only.
+
 ## 3. What to record when something fails
 
 - A screenshot of the Bus Statistics panel, the full health line (copy from the status bar) and any red/yellow message
