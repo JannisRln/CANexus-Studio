@@ -740,10 +740,14 @@ mod tests {
         let channel = ChannelId::new(1);
         let (_, frame) = request();
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-        scheduler.register_channel(channel, TargetKind::Physical).unwrap();
+        scheduler
+            .register_channel(channel, TargetKind::Physical)
+            .unwrap();
         let auth = TxAuthorization::new([channel]).with_allow_physical(true);
         for _ in 0..3 {
-            scheduler.start(TxJobSpec::OneShot { channel, frame }, &auth, Duration::ZERO).unwrap();
+            scheduler
+                .start(TxJobSpec::OneShot { channel, frame }, &auth, Duration::ZERO)
+                .unwrap();
         }
         let requests = scheduler.poll(Duration::ZERO).unwrap();
         for request in &requests {
@@ -758,7 +762,10 @@ mod tests {
         scheduler.drain_cancelled();
         assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
         assert_eq!(tx.queued(), 1);
-        assert_eq!(lock(&tx.0.queue).front().unwrap().request, requests[2].request);
+        assert_eq!(
+            lock(&tx.0.queue).front().unwrap().request,
+            requests[2].request
+        );
         assert!(tx.take_reports(8).is_empty());
         assert!(tx.is_armed());
         assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 0);
@@ -766,5 +773,4 @@ mod tests {
         assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
         assert_eq!(tx.queued(), 0);
     }
-
 }
