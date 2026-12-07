@@ -22,6 +22,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
+    ops::ControlFlow,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
@@ -707,6 +708,68 @@ impl TraceSpill {
         if query.limit == 0 || query.limit > self.shared.max_page_rows {
             return Err(SpillError::InvalidLimit);
         }
+        let mut page = SpilledPage::default();
+        let outcome = self.scan_segments(
+            query.first_sequence,
+            query.last_sequence,
+            query.cancel.as_ref(),
+            |event| {
+                if query.filter.is_some_and(|filter| !filter.matches(&event)) {
+                    return ControlFlow::Continue(());
+                }
+                let sequence = event.id.sequence;
+                page.rows.push(event);
+                if page.rows.len() == query.limit {
+                    page.next_sequence = sequence.checked_add(1);
+                    return ControlFlow::Break(sequence);
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        page.scanned_through = outcome.stopped_at.unwrap_or(query.last_sequence);
+        page.gaps = outcome.gaps_through(query.first_sequence, page.scanned_through);
+        Ok(page)
+    }
+
+    /// Streams every spilled observation of `first_sequence..=last_sequence`
+    /// to `visit` in ascending sequence order with one pass per segment.
+    ///
+    /// Unlike repeated [`TraceSpill::query`] pages this never rescans a
+    /// segment, so whole-history queries stay linear. `visit` may return
+    /// [`ControlFlow::Break`] to stop early. Unavailable ranges intersecting
+    /// the scanned range are returned, never skipped silently; cancellation
+    /// is checked between blocks.
+    pub fn scan<F>(
+        &self,
+        first_sequence: u64,
+        last_sequence: u64,
+        cancel: Option<&CancelToken>,
+        mut visit: F,
+    ) -> Result<Vec<SpillGap>, SpillError>
+    where
+        F: FnMut(Observed<CanFrame>) -> ControlFlow<()>,
+    {
+        let outcome = self.scan_segments(first_sequence, last_sequence, cancel, |event| {
+            let sequence = event.id.sequence;
+            match visit(event) {
+                ControlFlow::Continue(()) => ControlFlow::Continue(()),
+                ControlFlow::Break(()) => ControlFlow::Break(sequence),
+            }
+        })?;
+        let through = outcome.stopped_at.unwrap_or(last_sequence);
+        Ok(outcome.gaps_through(first_sequence, through))
+    }
+
+    fn scan_segments<F>(
+        &self,
+        first_sequence: u64,
+        last_sequence: u64,
+        cancel: Option<&CancelToken>,
+        mut visit: F,
+    ) -> Result<ScanOutcome, SpillError>
+    where
+        F: FnMut(Observed<CanFrame>) -> ControlFlow<u64>,
+    {
         let (segments, gaps) = {
             let state = self.shared.lock();
             let segments: Vec<_> = state
@@ -714,8 +777,8 @@ impl TraceSpill {
                 .iter()
                 .filter(|segment| {
                     segment.events > 0
-                        && segment.last_sequence >= query.first_sequence
-                        && segment.first_sequence <= query.last_sequence
+                        && segment.last_sequence >= first_sequence
+                        && segment.first_sequence <= last_sequence
                 })
                 .map(|segment| {
                     (
@@ -729,10 +792,7 @@ impl TraceSpill {
                 .collect();
             (segments, state.gaps.iter().copied().collect::<Vec<_>>())
         };
-        let mut page = SpilledPage {
-            scanned_through: query.last_sequence,
-            ..SpilledPage::default()
-        };
+        let mut stopped_at = None;
         let mut extra = Vec::new();
         let mut stats_errors = 0_u64;
         'segments: for (path, seg_first, seg_last, events, bytes) in segments {
@@ -762,7 +822,7 @@ impl TraceSpill {
             };
             let mut reader =
                 PcapNgReader::new(BufReader::with_capacity(BUFFER_BYTES, file.take(bytes)));
-            if let Some(token) = &query.cancel {
+            if let Some(token) = cancel {
                 reader.set_cancel(token.clone());
             }
             loop {
@@ -770,19 +830,14 @@ impl TraceSpill {
                     Ok(Some(frame)) => {
                         let event = frame.observed;
                         let sequence = event.id.sequence;
-                        if sequence < query.first_sequence {
+                        if sequence < first_sequence {
                             continue;
                         }
-                        if sequence > query.last_sequence {
+                        if sequence > last_sequence {
                             break 'segments;
                         }
-                        if query.filter.is_some_and(|filter| !filter.matches(&event)) {
-                            continue;
-                        }
-                        page.rows.push(event);
-                        if page.rows.len() == query.limit {
-                            page.scanned_through = sequence;
-                            page.next_sequence = sequence.checked_add(1);
+                        if let ControlFlow::Break(at) = visit(event) {
+                            stopped_at = Some(at);
                             break 'segments;
                         }
                     }
@@ -805,15 +860,29 @@ impl TraceSpill {
         if stats_errors > 0 {
             self.shared.lock().stats.write_errors += stats_errors;
         }
-        let (first, last) = (query.first_sequence, page.scanned_through);
-        page.gaps = gaps
+        Ok(ScanOutcome {
+            stopped_at,
+            gaps: gaps.into_iter().chain(extra).collect(),
+        })
+    }
+}
+
+/// Result of one segment pass: where the visitor stopped and every known
+/// unavailable range (not yet narrowed to the scanned span).
+struct ScanOutcome {
+    stopped_at: Option<u64>,
+    gaps: Vec<SpillGap>,
+}
+
+impl ScanOutcome {
+    fn gaps_through(self, first: u64, last: u64) -> Vec<SpillGap> {
+        let mut gaps: Vec<_> = self
+            .gaps
             .into_iter()
-            .chain(extra)
             .filter(|gap| gap.last_sequence >= first && gap.first_sequence <= last)
             .collect();
-        page.gaps
-            .sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
-        Ok(page)
+        gaps.sort_by_key(|gap| (gap.first_sequence, gap.last_sequence));
+        gaps
     }
 }
 

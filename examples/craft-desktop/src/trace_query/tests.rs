@@ -1,0 +1,493 @@
+use super::*;
+use crate::{
+    spill_pages::fixture::{evicted_history, BATCH_EVENTS, RAM_BATCHES},
+    trace_controls::ModeControls,
+    trace_projection::project_rows,
+};
+use canexus_core::{
+    can::{CanFormat, CanFrameFlags},
+    event::{EventDirection, RawEventId},
+    ingest::{BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
+    time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
+    trace_history::{HistoryLimits, TraceHistory},
+};
+use std::{sync::atomic::AtomicBool, thread, time::Instant};
+
+const SOURCE: SourceId = SourceId::new(1);
+
+/// Deterministic traffic with several IDs, channels, payloads, formats and
+/// directions, so every filter and sort column has distinct values.
+pub(crate) fn traffic(sequence: u64) -> Observed<CanFrame> {
+    let id = 0x100 + (sequence * 7) % 13;
+    let fd = sequence.is_multiple_of(11);
+    let len = if fd { 12 } else { (sequence % 8) as usize };
+    let data: Vec<u8> = (0..len)
+        .map(|i| (sequence.wrapping_mul(31) as u8).wrapping_add(i as u8 * 3))
+        .collect();
+    Observed {
+        id: RawEventId {
+            source: SOURCE,
+            sequence,
+        },
+        channel: ChannelId::new((sequence % 3) as u32),
+        direction: if sequence.is_multiple_of(5) {
+            EventDirection::Tx
+        } else {
+            EventDirection::Rx
+        },
+        timestamp: EventTimestamp::new(
+            10 * sequence + sequence % 4,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1_000_000, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        value: CanFrame::new(
+            CanId::standard(id as u16).unwrap(),
+            if fd {
+                CanFrameFlags::FD
+            } else {
+                CanFrameFlags::CLASSIC
+            },
+            if fd { 9 } else { len as u8 },
+            &data,
+        )
+        .unwrap(),
+    }
+}
+
+pub(crate) fn batch_of(events: &[Observed<CanFrame>]) -> SharedBatch<CanFrame> {
+    let config = IngestConfig::new(events.len(), 1, 1).unwrap();
+    let mut ingest = BoundedIngest::new(SOURCE, config);
+    let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 1).unwrap();
+    ingest.start().unwrap();
+    for event in events {
+        ingest.push(*event).unwrap();
+    }
+    ingest.shutdown().unwrap();
+    receiver.recv().unwrap()
+}
+
+fn limits() -> HistoryLimits {
+    HistoryLimits::new(1 << 40, 1 << 20, 2048).unwrap()
+}
+
+pub(crate) fn history_of(count: u64, batch: u64) -> TraceHistory<CanFrame> {
+    history_range(0..count, batch)
+}
+
+fn history_range(range: std::ops::Range<u64>, batch: u64) -> TraceHistory<CanFrame> {
+    let mut history = TraceHistory::new(SOURCE, limits());
+    let events: Vec<_> = range.map(traffic).collect();
+    for chunk in events.chunks(batch as usize) {
+        history.append(batch_of(chunk)).unwrap();
+    }
+    history
+}
+
+pub(crate) fn archive_source(history: TraceHistory<CanFrame>) -> HistorySource {
+    HistorySource {
+        ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+        spill: None,
+    }
+}
+
+fn controls(edit: impl FnOnce(&mut ModeControls)) -> ModeControls {
+    let mut controls = ModeControls::default();
+    edit(&mut controls);
+    controls
+}
+
+pub(crate) fn spec(mode: TraceMode, controls: &ModeControls, cap: usize) -> QuerySpec {
+    QuerySpec {
+        mode,
+        filters: controls.parse_filters().unwrap(),
+        sort: controls.sort,
+        descending: controls.descending,
+        need_delta: controls.sort == Column::Delta,
+        max_results: cap,
+    }
+}
+
+pub(crate) fn request(spec: QuerySpec, source: HistorySource) -> QueryRequest {
+    QueryRequest {
+        spec,
+        origins: TimeOrigins::default(),
+        dbc: Vec::new(),
+        source,
+        cancel: CancelToken::new(),
+        progress: Arc::new(Progress::default()),
+    }
+}
+
+/// The reference implementation: project, filter and sort the whole event
+/// list with the same primitives the single-page path uses.
+fn brute_force(
+    events: &[Observed<CanFrame>],
+    mode: TraceMode,
+    controls: &ModeControls,
+) -> Vec<(u64, u64, u64)> {
+    let filters = controls.parse_filters().unwrap();
+    let ctx = ViewContext::default();
+    let mut rows = project_rows(events.iter(), mode);
+    if mode == TraceMode::Chronological && controls.sort == Column::Delta {
+        crate::trace_projection::annotate_same_id_deltas(&mut rows, &mut Default::default());
+    }
+    rows.retain(|row| filters.matches(row, &ctx));
+    let first = |row: &TraceRow<'_>| row.first_sequence;
+    match controls.sort {
+        Column::Data => rows.sort_by(|a, b| {
+            (a.event.value.data(), first(a)).cmp(&(b.event.value.data(), first(b)))
+        }),
+        Column::Sequence if mode == TraceMode::Fixed => rows.sort_by_key(first),
+        column => rows.sort_by_key(|row| (numeric_sort_key(column, row), first(row))),
+    }
+    if controls.descending {
+        rows.reverse();
+    }
+    rows.iter()
+        .map(|row| (row.event.id.sequence, row.first_sequence, row.count))
+        .collect()
+}
+
+fn all_pages(result: &QueryResult, source: &HistorySource) -> Vec<(u64, u64, u64)> {
+    let cancel = CancelToken::new();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < result.entries.len() {
+        let page = fetch_page(result, source, start, 2048, &cancel).unwrap();
+        assert_eq!(page.released, 0);
+        out.extend(
+            page.events
+                .iter()
+                .zip(page.stats.iter())
+                .map(|(event, stat)| (event.id.sequence, stat.first_sequence, stat.count)),
+        );
+        start += 2048;
+    }
+    out
+}
+
+fn sort_cases(delta: bool) -> Vec<(Column, bool)> {
+    [
+        Column::Sequence,
+        Column::Time,
+        Column::Channel,
+        Column::Id,
+        Column::Format,
+        Column::Data,
+        Column::Dir,
+        Column::Dlc,
+        Column::Length,
+        Column::Flags,
+        Column::Delta,
+    ]
+    .into_iter()
+    .filter(|column| delta || *column != Column::Delta)
+    .flat_map(|column| [(column, false), (column, true)])
+    .collect()
+}
+
+#[test]
+fn chronological_query_matches_a_brute_force_filter_and_sort_beyond_one_page() {
+    let count = 6_000;
+    let events: Vec<_> = (0..count).map(traffic).collect();
+    let source = archive_source(history_of(count, 100));
+    let filters: [fn(&mut ModeControls); 4] = [
+        |_| {},
+        |c| c.id = "100..107".into(),
+        |c| {
+            c.channel = "2".into();
+            c.dir = Some(EventDirection::Rx);
+        },
+        |c| c.format = Some(CanFormat::Fd),
+    ];
+    for (filter_index, filter) in filters.iter().enumerate() {
+        for (sort, descending) in sort_cases(true) {
+            let view = controls(|c| {
+                filter(c);
+                c.sort = sort;
+                c.descending = descending;
+            });
+            let result = run(request(
+                spec(TraceMode::Chronological, &view, 10_000),
+                source.clone(),
+            ))
+            .unwrap();
+            let expected = brute_force(&events, TraceMode::Chronological, &view);
+            assert!(filter_index != 0 || expected.len() > 2048);
+            assert_eq!(result.total_matches as usize, expected.len());
+            assert!(!result.truncated());
+            assert_eq!(result.scanned_events, count);
+            assert_eq!(
+                all_pages(&result, &source)
+                    .iter()
+                    .map(|row| row.0)
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|row| row.0).collect::<Vec<_>>(),
+                "filter {filter_index} sort {sort:?} descending {descending}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fixed_query_aggregates_the_whole_history_not_one_page() {
+    let count = 6_000;
+    let events: Vec<_> = (0..count).map(traffic).collect();
+    let source = archive_source(history_of(count, 128));
+    for (sort, descending) in sort_cases(false) {
+        for filter in [
+            (|_: &mut ModeControls| {}) as fn(&mut ModeControls),
+            |c: &mut ModeControls| c.count = "400..2000".into(),
+        ] {
+            let view = controls(|c| {
+                filter(c);
+                c.sort = sort;
+                c.descending = descending;
+            });
+            let result = run(request(
+                spec(TraceMode::Fixed, &view, 10_000),
+                source.clone(),
+            ))
+            .unwrap();
+            let expected = brute_force(&events, TraceMode::Fixed, &view);
+            assert_eq!(all_pages(&result, &source), expected);
+        }
+    }
+    // Counts span all 6000 events, far beyond one 2048-row page.
+    let view = controls(|_| {});
+    let result = run(request(spec(TraceMode::Fixed, &view, 1000), source.clone())).unwrap();
+    let page = fetch_page(&result, &source, 0, 2048, &CancelToken::new()).unwrap();
+    assert_eq!(page.stats.iter().map(|stat| stat.count).sum::<u64>(), count);
+    assert!(page.stats.iter().any(|stat| stat.cycle_ticks.is_some()));
+}
+
+#[test]
+fn spilled_and_ram_history_are_searched_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spill, history) = evicted_history(dir.path(), 40, 16 << 20);
+    let total = 40 * BATCH_EVENTS as u64;
+    let ram_oldest = total - (RAM_BATCHES * BATCH_EVENTS) as u64;
+    assert_eq!(history.oldest().unwrap().sequence, ram_oldest);
+    let source = HistorySource {
+        ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+        spill: Some(spill),
+    };
+    // The fixture's payload is the low byte of the sequence.
+    let view = controls(|c| {
+        c.sort = Column::Data;
+        c.descending = true;
+        c.data = "!=00".into();
+    });
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 10_000),
+        source.clone(),
+    ))
+    .unwrap();
+    let mut expected: Vec<u64> = (0..total).filter(|sequence| sequence % 256 != 0).collect();
+    expected.sort_by_key(|sequence| (*sequence as u8, *sequence));
+    expected.reverse();
+    assert_eq!(result.scanned_events, total);
+    assert_eq!(result.total_matches, expected.len() as u64);
+    assert!(result.gaps.is_empty());
+    let got: Vec<u64> = all_pages(&result, &source)
+        .iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(got, expected);
+    // Disk rows were copied, RAM rows stay references.
+    assert!(result.entries.iter().any(|entry| entry.slot != IN_RAM));
+    assert!(result.entries.iter().any(|entry| entry.slot == IN_RAM));
+    assert!(result.memory_bytes >= result.entries.len() * size_of::<Entry>());
+}
+
+#[test]
+fn quota_evicted_disk_ranges_are_reported_as_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spill, history) = evicted_history(dir.path(), 400, 16 * 1024);
+    let source = HistorySource {
+        ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+        spill: Some(spill),
+    };
+    let view = controls(|_| {});
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 10_000),
+        source,
+    ))
+    .unwrap();
+    assert!(
+        result
+            .gaps
+            .iter()
+            .any(|gap| gap.reason == canexus_core::trace_spill::GapReason::QuotaEvicted),
+        "a quota-limited cache must report where data was deleted"
+    );
+    assert!(result.total_matches < 400 * BATCH_EVENTS as u64);
+    assert_eq!(result.total_matches, result.scanned_events);
+}
+
+#[test]
+fn entries_released_from_ram_after_the_query_show_as_a_gap() {
+    let source = archive_source(history_of(1_000, 50));
+    let view = controls(|c| c.sort = Column::Id);
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 10_000),
+        source,
+    ))
+    .unwrap();
+    // The same history later lost its oldest 500 events.
+    let later = archive_source(history_range(500..1_000, 50));
+    let page = fetch_page(&result, &later, 0, 2048, &CancelToken::new()).unwrap();
+    assert_eq!(page.released, 500);
+    assert_eq!(page.events.len(), 500);
+    assert_eq!(page.stats.len(), 500);
+    assert_eq!(page.released_range, Some((0, 499)));
+    assert!(page.events.iter().all(|event| event.id.sequence >= 500));
+}
+
+#[test]
+fn result_cap_keeps_the_first_n_in_sort_order_and_reports_every_match() {
+    let count = 6_000;
+    let events: Vec<_> = (0..count).map(traffic).collect();
+    let source = archive_source(history_of(count, 100));
+    for (sort, descending) in [
+        (Column::Id, false),
+        (Column::Id, true),
+        (Column::Data, true),
+        (Column::Sequence, true),
+        (Column::Time, false),
+    ] {
+        let view = controls(|c| {
+            c.sort = sort;
+            c.descending = descending;
+        });
+        let result = run(request(
+            spec(TraceMode::Chronological, &view, 250),
+            source.clone(),
+        ))
+        .unwrap();
+        let expected = brute_force(&events, TraceMode::Chronological, &view);
+        assert_eq!(result.total_matches as usize, expected.len());
+        assert!(result.truncated());
+        assert_eq!(result.entries.len(), 250);
+        assert_eq!(
+            all_pages(&result, &source)
+                .iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .take(250)
+                .map(|row| row.0)
+                .collect::<Vec<_>>(),
+            "sort {sort:?} descending {descending}"
+        );
+        assert!(result.memory_bytes <= 250 * (size_of::<Entry>() + 8));
+    }
+    // Fixed identities beyond the cap are reported, not silently dropped.
+    let view = controls(|_| {});
+    let result = run(request(spec(TraceMode::Fixed, &view, 5), source)).unwrap();
+    assert_eq!(result.entries.len(), 5);
+    assert!(result.notes.iter().any(|note| note.contains("identities")));
+}
+
+#[test]
+fn name_filter_and_sort_without_a_dbc_match_nothing_and_keep_capture_order() {
+    let source = archive_source(history_of(300, 50));
+    let view = controls(|c| c.name = "speed".into());
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 100),
+        source.clone(),
+    ))
+    .unwrap();
+    assert_eq!(result.total_matches, 0);
+    let sorted = controls(|c| c.sort = Column::Name);
+    let result = run(request(
+        spec(TraceMode::Chronological, &sorted, 1000),
+        source,
+    ))
+    .unwrap();
+    let order: Vec<u64> = result.entries.iter().map(|entry| entry.seq).collect();
+    assert_eq!(order, (0..300).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_cancelled_query_ends_without_a_result() {
+    let source = archive_source(history_of(20_000, 500));
+    let view = controls(|_| {});
+    let request = request(spec(TraceMode::Chronological, &view, 100), source);
+    request.cancel.cancel();
+    assert_eq!(run(request).err(), Some(QueryError::Cancelled));
+}
+
+#[test]
+fn capture_loop_is_not_blocked_by_a_query_over_a_million_events() {
+    const PREFILL: u64 = 1_000_000;
+    let mut history = history_of(PREFILL, 1024);
+    let probe = HistoryProbe::<CanFrame>::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (worker_probe, worker_stop) = (probe.clone(), Arc::clone(&stop));
+    // The worker mimics the capture loop: append small batches, answer the
+    // probe, and record the longest pass and when each pass ran.
+    let worker = thread::spawn(move || {
+        let mut next = PREFILL;
+        let mut longest = Duration::ZERO;
+        let mut passes = Vec::new();
+        while !worker_stop.load(Ordering::Relaxed) {
+            let pass = Instant::now();
+            let events: Vec<_> = (next..next + 64).map(traffic).collect();
+            history.append(batch_of(&events)).unwrap();
+            next += 64;
+            if worker_probe.has_request() {
+                worker_probe.serve(&history);
+            }
+            longest = longest.max(pass.elapsed());
+            passes.push(Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        (longest, next - PREFILL, passes)
+    });
+    let view = controls(|c| {
+        c.id = "100..103".into();
+        c.sort = Column::Data;
+        c.descending = true;
+    });
+    let source = HistorySource {
+        ram: RamSource::Live(probe),
+        spill: None,
+    };
+    let begin = Instant::now();
+    let result = run(request(
+        spec(TraceMode::Chronological, &view, 50_000),
+        source,
+    ))
+    .unwrap();
+    let end = Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    let (longest, appended, passes) = worker.join().unwrap();
+    assert!(result.scanned_events >= PREFILL);
+    assert!(result.newest_sequence.unwrap() >= PREFILL - 1);
+    let during = passes
+        .iter()
+        .filter(|at| **at >= begin && **at <= end)
+        .count();
+    eprintln!(
+        "query over {} events took {:?}; {during} capture passes during it, longest pass \
+         {longest:?}, {appended} events appended",
+        result.scanned_events,
+        end - begin
+    );
+    // Ingest kept running while the query scanned, and no pass waited for it.
+    // The bound is loose on purpose for shared CI machines: a blocked loop
+    // would stall for the query's whole duration.
+    assert!(
+        during >= 3,
+        "capture only ran {during} passes during the query"
+    );
+    assert!(
+        longest < Duration::from_millis(400),
+        "longest capture pass {longest:?}"
+    );
+    assert!(appended > 0);
+}
