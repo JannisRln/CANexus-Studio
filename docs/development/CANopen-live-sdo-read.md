@@ -16,6 +16,8 @@ reads reject index zero, absent entries, write-only objects and mismatched
 node bindings. A readable object does not need a default or configured
 value. Unsupported scalar metadata allows only raw-byte interpretation.
 Descriptions do not grant transmission permission or establish device identity.
+A worker with an explicitly bound description must use described selection;
+manual raw selection is not a fallback for a known write-only entry.
 
 `start` registers an ordinary upload through the existing `Host`, without
 polling it or opening an adapter. The caller supplies existing `Live` and
@@ -64,11 +66,12 @@ The next worker increment must:
 | Requirement | Increment | Test evidence requested |
 | --- | --- | --- |
 | REQ-OPEN-002/006/007/008 | Shared manual/EDS-backed SDO read selection and result view | Address/access/node validation, raw fallback, expedited and segmented reads, scalar decoding |
-| REQ-TX-001/007/008/009/010 | Existing scheduler host only, explicit authorization, original completion evidence | No emission on registration, missing permissions, physical confirmation, early RX, abort and central stop, fenced virtual replacement |
+| REQ-TX-001/007/008/009/010 | Existing scheduler host only, explicit authorization, original completion evidence | No emission on registration, missing permissions, physical confirmation, early RX, abort, timeout, capture loss and central stop, fenced virtual replacement |
 | ADR-012 | Headless toolkit-neutral API | Existing Windows/Linux workspace CI; no GUI changes |
 
-Seven new integration tests in `canopen_live_read.rs` use the real
+Eight new integration tests in `canopen_live_read.rs` use the real
 scheduler and host with synthetic responses. They do not execute hardware,
 and the virtual route replacement test does not prove a physical fence.
-Local toolchain unavailable; Rustfmt, Clippy, build and test evidence must
-come from exact-head CI. No requirement or backlog status promotion.
+Local toolchain unavailable. Initial hosted Rustfmt failed; its diagnostics
+were applied in subsequent commits. Exact-head Rustfmt, Clippy, build and
+test evidence remain required. No requirement or backlog status promotion.
