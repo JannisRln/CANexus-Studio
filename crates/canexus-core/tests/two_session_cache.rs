@@ -31,7 +31,7 @@ use canexus_core::{
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, TraceHistory},
-    trace_spill::{GapReason, SpillConfig, SpillGap, SpillQuery, TraceSpill},
+    trace_spill::{GapReason, SpillConfig, SpillGap, SpillQuery, SpillSink, TraceSpill},
     SourceId,
 };
 
@@ -614,20 +614,16 @@ fn concurrent_queries_race_writes_rollover_and_quota_eviction() {
     assert_ne!(spills[0].directory(), spills[1].directory());
 }
 
-/// Submits a batch, waiting while the bounded queue is full: a slow volume
-/// (e.g. Windows CI) must not fail a test that only needs the data on disk.
-fn submit_paced(sink: &canexus_core::trace_spill::SpillSink, batch: SharedBatch<CanFrame>) {
+/// Submits a batch after the worker has drained the queue. A refused batch
+/// becomes a permanent gap (it cannot be resubmitted), so a slow volume such
+/// as Windows CI must be paced before submitting, not retried after.
+fn submit_paced(spill: &TraceSpill, sink: &SpillSink, batch: SharedBatch<CanFrame>) {
     let deadline = Instant::now() + WAIT;
-    loop {
-        match sink.submit(batch.clone()) {
-            Ok(()) => return,
-            Err(canexus_core::trace_spill::SpillDrop::QueueFull) => {
-                assert!(Instant::now() < deadline, "spill queue stayed full");
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(other) => panic!("submit failed: {other:?}"),
-        }
+    while spill.stats().queued_batches > 0 {
+        assert!(Instant::now() < deadline, "spill queue did not drain");
+        thread::sleep(Duration::from_millis(1));
     }
+    sink.submit(batch).unwrap();
 }
 
 #[test]
@@ -637,7 +633,7 @@ fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
     let sink = spill.sink();
     let mut index = 0;
     while spill.stats().segments < 2 {
-        submit_paced(&sink, batch(index));
+        submit_paced(&spill, &sink, batch(index));
         index += 1;
         assert!(index < 10_000);
         thread::yield_now();
@@ -660,7 +656,7 @@ fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
     while spill.stats().quota_evicted_segments == evicted_before || (cfg!(unix) && oldest.exists())
     {
         assert!(Instant::now() < deadline, "no eviction happened");
-        submit_paced(&sink, batch(index));
+        submit_paced(&spill, &sink, batch(index));
         index += 1;
         thread::yield_now();
     }
