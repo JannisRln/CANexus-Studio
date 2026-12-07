@@ -68,8 +68,8 @@ pub(crate) enum NumberBase {
 pub(crate) enum WallSource {
     /// Host `SystemTime` read when the first frame of the clock was received
     /// by the capture worker. Not the instant the frame was on the bus: the
-    /// absolute error is the receive latency (driver queue, ingest hand-off,
-    /// scheduling), roughly milliseconds. Offsets between frames keep the
+    /// absolute error includes driver and queue latency up to the worker
+    /// dequeue (typically milliseconds, not bounded). Offsets between frames keep the
     /// source clock precision.
     HostReceive,
     /// Unix time stored in the file as UTC (BLF header start, MDF4 start,
@@ -86,11 +86,16 @@ impl WallSource {
     pub(crate) const fn description(self) -> &'static str {
         match self {
             Self::HostReceive => {
-                "host clock read when the first frame of this clock arrived; \
-                 absolute error is the host receive latency (about milliseconds), \
-                 offsets between frames keep the source precision"
+                "host clock read when the capture worker took the batch holding the \
+                 first frame of this clock; error includes driver and queue latency \
+                 (typically milliseconds, not bounded), offsets between frames keep \
+                 the source precision"
             }
-            Self::FileUtc => "start or packet time stored in the file (UTC), not verified",
+            Self::FileUtc => {
+                "start or packet time stored in the file (UTC), not verified; in a \
+                 CANexus-written PCAPNG it is the host-estimated receive time of the \
+                 recording (milliseconds, not bounded)"
+            }
             Self::FileLocalUnzoned => {
                 "ASC date line: local time of the logging machine, time zone not recorded"
             }
@@ -302,21 +307,28 @@ impl Zone {
     /// Seconds east of UTC in effect at `unix_ns`. A host that cannot resolve
     /// its zone yields UTC (offset 0).
     fn offset_at(self, unix_ns: i128) -> i32 {
-        use chrono::{Local, Offset, TimeZone};
         match self {
             Self::Utc => 0,
             Self::Fixed(seconds) => seconds,
-            Self::Local => i64::try_from(unix_ns.div_euclid(NS_PER_S))
-                .ok()
-                .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-                .map_or(0, |time| time.offset().fix().local_minus_utc()),
+            Self::Local => self.local_offset(unix_ns).unwrap_or(0),
         }
+    }
+
+    /// Host offset at `unix_ns`; `None` if the OS zone cannot be resolved.
+    fn local_offset(self, unix_ns: i128) -> Option<i32> {
+        use chrono::{Local, Offset, TimeZone};
+        let seconds = i64::try_from(unix_ns.div_euclid(NS_PER_S)).ok()?;
+        let time = Local.timestamp_opt(seconds, 0).single()?;
+        Some(time.offset().fix().local_minus_utc())
     }
 
     /// `UTC` or `local, UTC+02:00` for the offset in effect at `unix_ns`.
     fn label_at(self, unix_ns: i128) -> String {
         if self == Self::Utc {
             return "UTC".to_owned();
+        }
+        if self == Self::Local && self.local_offset(unix_ns).is_none() {
+            return "UTC (local zone unavailable)".to_owned();
         }
         let seconds = self.offset_at(unix_ns);
         let sign = if seconds < 0 { '-' } else { '+' };
@@ -1008,6 +1020,9 @@ mod tests {
         let wall = &lines[3];
         assert!(wall.contains("2026-12-07 15:03:21.123"), "{wall}");
         assert!(wall.contains("UTC+01:00"), "{wall}");
-        assert!(wall.contains("receive latency"), "{wall}");
+        assert!(
+            wall.contains("queue latency") && wall.contains("not bounded"),
+            "{wall}"
+        );
     }
 }

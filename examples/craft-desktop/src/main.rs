@@ -1309,9 +1309,16 @@ impl Panels<'_> {
                                     egui::Label::new(text).sense(egui::Sense::CLICK),
                                 )
                             };
-                            let response = match (column, view.time_hover(&event.timestamp)) {
-                                (Column::Time, Some(tip)) => response.on_hover_text(tip),
-                                _ => response,
+                            let response = if column == Column::Time
+                                && view.time_mode == TimeMode::Absolute
+                            {
+                                response.on_hover_ui(|ui| {
+                                    if let Some(tip) = view.time_hover(&event.timestamp) {
+                                        ui.label(tip);
+                                    }
+                                })
+                            } else {
+                                response
                             };
                             if response.clicked() {
                                 let kind = trace_tools::ClickKind::from_modifiers(

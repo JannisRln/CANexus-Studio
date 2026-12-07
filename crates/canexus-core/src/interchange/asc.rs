@@ -325,6 +325,7 @@ pub struct AscReader<R> {
     failed: bool,
     resolution: TimestampResolution,
     start_unix_ns: Option<i128>,
+    date_seen: bool,
 }
 
 /// Parses the fields after `date`: `Thu Jan 01 12:00:00.000 am 1970`
@@ -334,14 +335,17 @@ fn parse_date(fields: &[&str]) -> Option<i128> {
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
-    // Weekday is optional noise; the month name anchors the layout.
-    let at = fields
-        .iter()
-        .position(|f| f.len() >= 3 && MONTHS.iter().any(|m| f[..3].eq_ignore_ascii_case(m)))?;
-    let month = MONTHS
-        .iter()
-        .position(|m| fields[at][..3].eq_ignore_ascii_case(m))? as u32
-        + 1;
+    // Weekday is optional noise; the month name anchors the layout. Tokens
+    // come from untrusted files: compare bytes, never slice at a fixed index
+    // (which would split a multi-byte character).
+    let month_of = |field: &str| {
+        let prefix = field.as_bytes().get(..3)?;
+        MONTHS
+            .iter()
+            .position(|m| prefix.eq_ignore_ascii_case(m.as_bytes()))
+    };
+    let at = fields.iter().position(|f| month_of(f).is_some())?;
+    let month = month_of(fields[at])? as u32 + 1;
     let day: u32 = fields.get(at + 1)?.parse().ok()?;
     let (clock, rest) = fields.get(at + 2..)?.split_first()?;
     let mut parts = clock.split(':');
@@ -391,6 +395,7 @@ impl<R: BufRead> AscReader<R> {
             failed: false,
             resolution: TimestampResolution::new(1, 1).expect("nonzero resolution"),
             start_unix_ns: None,
+            date_seen: false,
         }
     }
 
@@ -589,7 +594,11 @@ impl<R: BufRead> AscReader<R> {
             return Ok(Outcome::Header);
         }
         if is("date") {
-            self.start_unix_ns = parse_date(&fields[1..]);
+            // Only the first `date` line before any frame defines the start.
+            if !self.date_seen && self.sequence == 0 {
+                self.date_seen = true;
+                self.start_unix_ns = parse_date(&fields[1..]);
+            }
             return Ok(Outcome::Header);
         }
         if is("begin") || is("end") || is("no") || is("internal") {
@@ -938,6 +947,47 @@ mod tests {
             assert_eq!(start_of(bad), None, "{bad}");
         }
         assert_eq!(start_of("base hex"), None);
+    }
+
+    #[test]
+    fn hostile_date_lines_never_panic() {
+        for bad in [
+            "date Mon éé 07 02:03:21 pm 2026",
+            "date Mon é 07 02:03:21 pm 2026",
+            "date é\u{301}c 07 02:03:21 2026",
+            "date Dеc 07 02:03:21 pm 2026",
+            "date Dec",
+            "date Dec 07",
+            "date Dec 07 :",
+            "date Dec 07 ::: 2026",
+            "date Dec 07 02:03:21:00 2026",
+            "date Dec 07 02:03:21.é 2026",
+            "date Dec 07 02:03:99 pm 2026",
+            "date Dec 07 02:03:21 pm 99999999999999999999",
+            "date Dec -7 02:03:21 pm 2026",
+            "date Dec 07 02:03:21 pm 2026 extra",
+            "date \u{1F600}\u{1F600}\u{1F600} 07 02:03:21 2026",
+            "date Dec 0x7 02:03:21 2026",
+        ] {
+            assert_eq!(start_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_first_date_line_before_any_frame_counts() {
+        let text = "date Mon Dec 07 12:00:00 am 2026\ndate Mon Jan 01 12:00:00 am 2030\n\
+                    base hex  timestamps absolute\n";
+        let mut reader = AscReader::new(text.as_bytes());
+        while reader.next_frame().unwrap().is_some() {}
+        assert_eq!(
+            reader.start_naive_unix_ns(),
+            crate::interchange::civil_to_unix_ns(2026, 12, 7, 0, 0, 0, 0)
+        );
+        // A later unparsable first date is not replaced by a second one.
+        assert_eq!(
+            start_of("date nonsense\ndate Mon Dec 07 12:00:00 am 2026"),
+            None
+        );
     }
 
     #[test]

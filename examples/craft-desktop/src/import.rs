@@ -39,7 +39,11 @@ use canexus_core::{
     can::CanFrame,
     event::{ChannelId, Observed},
     ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
-    interchange::{asc::AscReader, blf::BlfReader, mdf4::Mdf4Reader},
+    interchange::{
+        asc::AscReader,
+        blf::BlfReader,
+        mdf4::{Mdf4Reader, Mdf4StartTime},
+    },
     recording::{
         pcapng::{PcapNgClock, PcapNgInterface, PcapNgWriter},
         reader::CancelToken,
@@ -264,10 +268,10 @@ impl LogReader {
         let (unix_ns, source) = match self {
             Self::Asc(reader) => (reader.start_naive_unix_ns()?, WallSource::FileLocalUnzoned),
             Self::Blf(reader) => (reader.header().start.unix_ns_utc()?, WallSource::FileUtc),
-            Self::Mdf4(reader) => (
-                i128::from(reader.header().start_unix_ns()?),
-                WallSource::FileUtc,
-            ),
+            Self::Mdf4(reader) => match reader.header().start_time()? {
+                Mdf4StartTime::Utc(ns) => (ns, WallSource::FileUtc),
+                Mdf4StartTime::LocalUnknownZone(ns) => (ns, WallSource::FileLocalUnzoned),
+            },
         };
         (unix_ns >= MIN_PLAUSIBLE_UNIX_NS).then_some(ImportWall { unix_ns, source })
     }

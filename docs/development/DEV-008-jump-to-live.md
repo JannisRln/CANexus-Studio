@@ -25,15 +25,17 @@ Design. `TimeOrigins` (first frame per clock domain and resolution, already publ
 
 | Source | Mapping | Accuracy claim |
 |---|---|---|
-| Live capture (virtual and Vector) | `SystemTime::now()` taken by the capture worker when it takes the batch holding the first frame of a clock domain, once per domain per capture epoch | Host-estimated: error is the receive latency (driver queue, ingest hand-off, scheduling), about milliseconds. Not a bus-time measurement. Relative precision stays the source precision. |
+| Live capture (virtual and Vector) | `SystemTime::now()` taken by the capture worker when it takes the batch holding the first frame of a clock domain, once per domain per capture epoch | Host-estimated: error includes driver and queue latency up to the worker dequeue (typically milliseconds, not bounded; a backlog adds to it). Not a bus-time measurement. Relative precision stays the source precision. |
 | BLF import | Header measurement start (`SYSTEMTIME`, read as UTC) | As recorded; not verified. Zero start means none. |
-| MDF4 import | `##HD` start time (ns since 1970 UTC) | As recorded. Zero means none. |
+| MDF4 import | `##HD` start time; if `time_flags` bit 0 (local) and bit 1 (offsets valid) are set, UTC = value - (tz + dst) minutes; local without valid offsets is shown as written like ASC | As recorded. Zero means none. |
 | ASC import | `date` line, English layouts only | No zone in the file: shown as written, never shifted by the UTC/local option, labelled "logger's local time". |
 | PCAPNG replay (own recordings or others) | Packet timestamp of the first frame, if at or after 2000-01-01 | CANexus recordings store the host-estimated live mapping. Values below the floor are treated as not real. |
 
+ASC uses only the first `date` line before any frame. CANexus-written PCAPNG carries the host-estimated live mapping, which the tooltip says. A host whose zone cannot be resolved is labelled "UTC (local zone unavailable)".
+
 Files with a start before 2000-01-01 (writer placeholders such as CANexus ASC `date` default and zero BLF `SYSTEMTIME`) count as having none. Imports pass the start to the player (`ImportWall`); the temporary PCAPNG still stores ticks as time, so it is never mistaken for a wall clock.
 
-Not used: Vector `timeStampSync` is a hardware sync flag, not a mapping to UTC, and no NTP/PTP or cross-device sync is inferred. Two live clock domains each get their own host reading, so their absolute values must not be compared more precisely than the receive latency.
+Not used: Vector `timeStampSync` is a hardware sync flag, not a mapping to UTC, and no NTP/PTP or cross-device sync is inferred. Two live clock domains each get their own host reading, so their absolute values must not be compared more precisely than that latency.
 
 Display. Local zone is the default per view, `UTC` checkbox per view (persisted with the view preferences as `time_utc`). The local offset comes from `chrono` (`default-features = false`, features `clock` and `std`; MIT OR Apache-2.0, pulls `iana-time-zone` and OS bindings) and is resolved per displayed timestamp, so DST transitions are followed. No subprocess is started. If the OS zone cannot be resolved, chrono yields UTC and the label then reads local, UTC+00:00. There is no `cargo-deny` or license allowlist in the repository; `packaging/package.py` inventories licenses from locked Cargo metadata, so the new crates appear in `THIRD-PARTY.txt` automatically. The cell tooltip (Absolute mode) and the Inspector state mapping source, zone and uncertainty.
 

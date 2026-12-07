@@ -48,7 +48,7 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    in the host's local zone; the **UTC** checkbox next to the mode switches that
    view to UTC. For a live capture the mapping is the host clock read when the
    first frame of each clock was received, so the absolute value can be off by
-   the host receive latency (about milliseconds); differences between frames
+   driver and queue latency (typically milliseconds, not bounded); differences between frames
    keep the source precision. Hardware time itself stays the driver clock
    (arbitrary epoch); Vector `timeStampSync` only flags hardware-synchronised
    timestamps and is not a wall-clock source, so it is not used. The cell
