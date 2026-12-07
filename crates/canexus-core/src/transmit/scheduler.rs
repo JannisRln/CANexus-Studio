@@ -81,6 +81,7 @@ struct JobEntry {
 struct Pending {
     job: JobId,
     channel: ChannelId,
+    frame: CanFrame,
     requested_at: u64,
 }
 
@@ -291,6 +292,7 @@ impl TxScheduler {
                 Pending {
                     job: id,
                     channel,
+                    frame,
                     requested_at: now_ns,
                 },
             );
@@ -458,7 +460,7 @@ impl TxScheduler {
             return Err(TxError::Disposed);
         }
         if !self.pending.get(&request.request).is_some_and(|p| {
-            p.job == request.job && p.channel == request.channel
+            p.job == request.job && p.channel == request.channel && p.frame == request.frame
         }) {
             return Err(TxError::UnknownRequest(request.request));
         }
