@@ -236,7 +236,7 @@ pub fn simulate_scalar(
         }],
         Duration::ZERO,
     )?;
-    device.poll_heartbeat(Duration::ZERO)?;
+    let _ = device.poll_heartbeat(Duration::ZERO)?;
     let mut tick = 0;
     let before = exchange(&mut device, wire_address, Request::Upload, Fault::None, 1, &mut tick)?
         .ok_or(Error::VerificationMismatch)?;
