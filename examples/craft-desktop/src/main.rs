@@ -588,6 +588,13 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
 
+/// Whether filters and Fixed counts of view `index` cover the whole retained
+/// history: a query serves it, or nothing is retained yet (for example right
+/// after a restart) so page and history are the same empty set.
+fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
+    snapshot.query[index].is_some() || snapshot.retained == 0
+}
+
 /// Accessible name of the Comparison Trace filter toggle; it reports the active count.
 fn comparison_filters_accessible_name(active: usize) -> String {
     match active {
@@ -764,7 +771,7 @@ impl Panels<'_> {
                 }
             }
             if trace.mode == TraceMode::Fixed {
-                ui.label(if snapshot.query[page_index].is_some() {
+                ui.label(if whole_history_scope(snapshot, page_index) {
                     "One row per message · counts over the whole retained history"
                 } else {
                     "One row per message · counts within current page"
@@ -851,7 +858,8 @@ impl Panels<'_> {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 ui.label(
-                    if snapshot.query[usize::from(*panel == Panel::ComparisonTrace)].is_some() {
+                    if whole_history_scope(snapshot, usize::from(*panel == Panel::ComparisonTrace))
+                    {
                         "Whole history"
                     } else {
                         "Current page"

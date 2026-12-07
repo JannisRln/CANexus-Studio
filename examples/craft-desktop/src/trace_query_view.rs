@@ -349,6 +349,9 @@ impl ViewQuery {
         if index == 0 {
             frozen.rows = events;
         } else {
+            // `comparison_view` copied the comparison rows into `rows`, which
+            // is what the comparison panel draws; keep both in step.
+            frozen.rows = Arc::clone(&events);
             frozen.comparison_rows = events;
         }
         frozen.query[index] = Some(query);
@@ -1388,6 +1391,37 @@ mod tests {
         assert!(state
             .headline()
             .starts_with("Frozen before the first search"));
+    }
+
+    #[test]
+    fn a_comparison_freeze_taken_mid_search_shows_the_last_finished_page() {
+        let base = archive_snapshot(6_000);
+        let mut view = ViewQuery::default();
+        let first = id_filter("100..103");
+        let done = settle(
+            &mut view,
+            &base,
+            1,
+            &input(&first, TraceMode::Chronological),
+        );
+        let finished_rows = done.comparison_rows.len();
+        assert!(finished_rows > 0);
+        let second = id_filter("105");
+        let mut live = base.clone();
+        view.sync(
+            &input(&second, TraceMode::Chronological),
+            &mut live,
+            1,
+            None,
+        );
+        assert!(live.query[1].as_ref().unwrap().state.searching.is_some());
+        let mut frozen = live.comparison_view();
+        view.patch_frozen(&mut frozen, 1);
+        let state = &frozen.query[1].as_ref().unwrap().state;
+        assert!(state.frozen_mid_search);
+        // The comparison panel draws `rows` of the frozen snapshot.
+        assert_eq!(frozen.rows.len(), finished_rows);
+        assert_eq!(frozen.comparison_rows.len(), finished_rows);
     }
 
     #[test]

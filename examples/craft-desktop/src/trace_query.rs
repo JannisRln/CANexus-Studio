@@ -68,6 +68,11 @@ const MAX_IDENTITIES: usize = 65_536;
 /// Longest wait for the capture worker to hand over its retained batches.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Marks an entry whose event is still in RAM (fetched by sequence).
+/// Tail scans without a RAM view before one is taken regardless.
+const MAX_TAIL_ROUNDS: u32 = 2;
+/// Unscanned sequences below which the RAM view is taken without a tail scan.
+const SMALL_TAIL: u64 = 8192;
+
 const IN_RAM: u32 = u32::MAX;
 /// Marks an absent optional number inside an [`Entry`].
 const NONE: u64 = u64::MAX;
@@ -349,6 +354,10 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                     cand.entry.slot = (kept.len() - 1) as u32;
                 }
             }
+            // The compacted copy coexists with the old vector until here.
+            self.peak_bytes = self
+                .peak_bytes
+                .max(self.working_bytes() + kept.capacity() * size_of::<Observed<CanFrame>>());
             self.spilled = kept;
         }
     }
@@ -474,7 +483,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
         last: u64,
         gaps: &mut Vec<SpillGap>,
         notes: &mut Vec<String>,
-    ) -> Result<(), QueryError> {
+    ) -> Result<bool, QueryError> {
         let cancel = self.cancel;
         let mut failure = None;
         let result = spill.scan(first, last, Some(cancel), |event| {
@@ -492,11 +501,14 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
         match result {
             Ok(found) => gaps.extend(found),
             Err(SpillError::Cancelled) => return Err(QueryError::Cancelled),
-            Err(error) => notes.push(format!(
-                "Disk history could not be searched ({error:?}); only RAM is included."
-            )),
+            Err(error) => {
+                notes.push(format!(
+                    "Disk history could not be searched ({error:?}); only RAM is included."
+                ));
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -543,6 +555,15 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         dbc,
         ..ViewContext::default()
     };
+    // `keep_last` selects the highest sequences, which only equals "newest"
+    // for an ascending Sequence sort in Chronological mode.
+    debug_assert!(
+        !spec.keep_last
+            || (spec.mode == TraceMode::Chronological
+                && spec.sort == Column::Sequence
+                && !spec.descending),
+        "keep_last needs an ascending Sequence sort in Chronological mode"
+    );
     let mut scanner = Scanner::<K> {
         spec,
         ctx,
@@ -566,25 +587,47 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     let mut spill_events = 0;
     // Disk first and RAM last: the RAM view pins every batch it holds, and a
     // batch evicted while it is pinned stays charged to the capture budget.
-    // Taking the view only after the long disk scan keeps that window to the
-    // RAM scan itself, where each batch is released as soon as it is read.
+    // The long disk scan therefore runs with no view held. Batches evicted
+    // meanwhile are read by short tail scans, again without a view; a view is
+    // kept only once the unscanned tail is small (or after MAX_TAIL_ROUNDS),
+    // which narrows the pinned window to that tail plus the RAM scan itself.
+    let mut spill_ok = true;
     if let Some(spill) = &source.spill {
         spill_events = spill.stats().written_events;
         progress.total.store(spill_events, Ordering::Relaxed);
-        scanner.scan_spill(spill, 0, u64::MAX, &mut gaps, &mut notes)?;
+        spill_ok = scanner.scan_spill(spill, 0, u64::MAX, &mut gaps, &mut notes)?;
     }
     if let Some(observer) = observer {
         observer(QueryPhase::BeforeRamView);
     }
-    let view = source.ram_view(cancel)?;
+    let mut round = 0;
+    let view = loop {
+        let view = source.ram_view(cancel)?;
+        let (Some(spill), Some(oldest), true) = (&source.spill, view.oldest_sequence(), spill_ok)
+        else {
+            break view;
+        };
+        let from = scanner
+            .last_sequence
+            .map_or(0, |seen| seen.saturating_add(1));
+        if round >= MAX_TAIL_ROUNDS || oldest.saturating_sub(from) <= SMALL_TAIL {
+            break view;
+        }
+        drop(view);
+        round += 1;
+        spill_ok = scanner.scan_spill(spill, from, oldest - 1, &mut gaps, &mut notes)?;
+    };
     scanner.ram_oldest = view.oldest_sequence().unwrap_or(u64::MAX);
     let newest_sequence = view.newest_sequence();
     progress
         .total
         .store(spill_events + view.len() as u64, Ordering::Relaxed);
-    // Batches evicted (and written) while the first scan ran sit between its
+    // Batches evicted (and written) while the last scan ran sit between its
     // end and the RAM view; read them so the two parts join without a gap.
-    if let (Some(spill), Some(last)) = (&source.spill, scanner.ram_oldest.checked_sub(1)) {
+    // A failed disk scan already reported itself; do not repeat it.
+    if let (true, Some(spill), Some(last)) =
+        (spill_ok, &source.spill, scanner.ram_oldest.checked_sub(1))
+    {
         let from = scanner
             .last_sequence
             .map_or(0, |seen| seen.saturating_add(1));

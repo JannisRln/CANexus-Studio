@@ -540,7 +540,7 @@ fn working_set_is_bounded_by_the_cap_and_reported() {
 }
 
 #[test]
-fn a_query_held_before_its_ram_view_pins_nothing_and_capture_is_not_refused() {
+fn a_query_held_before_its_ram_view_does_not_pin_the_disk_scan_and_capture_is_not_refused() {
     use canexus_core::ingest::{MemoryProfile, ResourceManager};
     use std::sync::atomic::AtomicUsize;
     let config = IngestConfig::new(64, 4, 1).unwrap();
