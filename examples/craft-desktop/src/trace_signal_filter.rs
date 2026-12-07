@@ -391,20 +391,22 @@ fn visibility_note(slots: &[DbcSlot], message: &str) -> Option<String> {
     None
 }
 
+type Outcome = Result<Option<Resolved>, String>;
+
 type CacheKey = (String, Vec<(u64, bool, ChannelScope)>);
 
 /// Most (text, DBC set) results kept per thread.
 const CACHE_ENTRIES: usize = 8;
 
 thread_local! {
-    static CACHE: std::cell::RefCell<Vec<(CacheKey, Result<Option<Resolved>, String>)>> =
+    static CACHE: std::cell::RefCell<Vec<(CacheKey, Outcome)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Parse and resolve `text` against `slots`, remembering the outcome per
 /// (text, DBC set generation) so a frame that did not change either costs a
 /// lookup, not a scan of every message and signal.
-fn cached(text: &str, slots: &[DbcSlot]) -> Result<Option<Resolved>, String> {
+fn cached(text: &str, slots: &[DbcSlot]) -> Outcome {
     let key: CacheKey = (text.trim().to_owned(), set_key(slots));
     if let Some(hit) = CACHE.with(|cache| {
         cache
@@ -420,7 +422,7 @@ fn cached(text: &str, slots: &[DbcSlot]) -> Result<Option<Resolved>, String> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= CACHE_ENTRIES {
-            cache.remove(0);
+            let _ = cache.remove(0);
         }
         cache.push((key, result.clone()));
     });
