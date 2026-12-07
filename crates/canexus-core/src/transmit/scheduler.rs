@@ -413,6 +413,67 @@ impl TxScheduler {
         self.stop_every(StopReason::StopAll)
     }
 
+    /// Whether a job still has scheduled or unconfirmed work. A one-shot
+    /// job can have completed scheduling while its adapter request is pending.
+    #[must_use]
+    pub fn has_job_work(&self, job: JobId) -> bool {
+        self.jobs.contains_key(&job) || self.pending.values().any(|p| p.job == job)
+    }
+
+    /// Withdraw this job's remaining work, including pending requests of an
+    /// already completed one-shot job. Does not stop any unrelated job.
+    /// The adapter must discard withdrawn requests not yet executed.
+    pub fn withdraw_job(&mut self, job: JobId) -> bool {
+        let active = self.jobs.remove(&job).is_some();
+        if active {
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::JobStopped {
+                    job,
+                    reason: StopReason::User,
+                },
+            );
+        }
+        let ids: Vec<RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.job == job)
+            .map(|(id, _)| *id)
+            .collect();
+        let withdrawn = active || !ids.is_empty();
+        self.cancel(&ids);
+        withdrawn
+    }
+
+    /// Recheck live channel authorization and pending request identity
+    /// immediately before adapter dispatch. Admission is not durable consent.
+    /// The caller must pass the original scheduler-produced request.
+    pub fn validate_dispatch(
+        &self,
+        request: &TxRequest,
+        auth: &TxAuthorization,
+    ) -> Result<(), TxError> {
+        if self.disposed {
+            return Err(TxError::Disposed);
+        }
+        if !self.pending.get(&request.request).is_some_and(|p| {
+            p.job == request.job && p.channel == request.channel
+        }) {
+            return Err(TxError::UnknownRequest(request.request));
+        }
+        let Some((_, kind)) = self.channels.iter().find(|(c, _)| *c == request.channel) else {
+            return Err(TxError::Denied(TxDenial::UnknownChannel(request.channel)));
+        };
+        if !auth.covers(request.channel) {
+            return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(request.channel)));
+        }
+        if *kind == TargetKind::Physical && !auth.allow_physical() {
+            return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(request.channel)));
+        }
+        Ok(())
+    }
+
     /// Stops all jobs for a lifecycle reason and refuses further starts
     /// (REQ-TX-009). Idempotent. Unreported requests are cancelled.
     pub fn dispose(&mut self, reason: DisposeReason) -> usize {
