@@ -8,8 +8,8 @@
 //! confirmed action which this command does not offer).
 //!
 //! Interchange inputs (ASC, BLF, MF4) are read by a forward-only source that
-//! rewinds by reopening the file; no temporary files are ever created, so
-//! there is nothing to clean up on error or interruption.
+//! rewinds by reopening the file. Native MDF4 recording directories use
+//! sparse indexed access and an optional explicitly requested external cache.
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +27,9 @@ use canexus_core::{
     event::{ChannelId, Observed},
     interchange::TimeOrigin,
     recording::{
-        mdf4::index::{load_or_build, IndexConfig as Mdf4IndexConfig, IndexOrigin, IndexedReader, RunIndex},
+        mdf4::index::{
+            load_or_build, IndexConfig as Mdf4IndexConfig, IndexOrigin, IndexedReader, RunIndex,
+        },
         reader::{
             build_index, CancelToken, FileSource, IndexConfig, PcapNgReader, ReadError,
             ReadErrorKind, ReaderLimits, RecordedFrame,
@@ -112,7 +114,9 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
         match arg.as_str() {
             "--json" => json = true,
             "--mdf4-index-cache" => {
-                let path = iter.next().ok_or_else(|| Usage("--mdf4-index-cache needs a file".into()))?;
+                let path = iter
+                    .next()
+                    .ok_or_else(|| Usage("--mdf4-index-cache needs a file".into()))?;
                 if Path::new(path).extension().and_then(|ext| ext.to_str()) != Some("cnxmfi") {
                     return Err(Usage("--mdf4-index-cache requires .cnxmfi".into()));
                 }
@@ -394,7 +398,8 @@ fn is_mdf4_run(path: &Path) -> Result<bool, String> {
 
 fn check_external_output(directory: &Path, output: &str) -> Result<(), String> {
     let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    let parent = Path::new(output).parent()
+    let parent = Path::new(output)
+        .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent = fs::canonicalize(parent).map_err(|error| error.to_string())?;
@@ -404,7 +409,11 @@ fn check_external_output(directory: &Path, output: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_mdf4_run(options: &Options, path: &Path, cancel: CancelToken) -> Result<(Source, Diagnostics), String> {
+fn open_mdf4_run(
+    options: &Options,
+    path: &Path,
+    cancel: CancelToken,
+) -> Result<(Source, Diagnostics), String> {
     if let Some((output, _)) = &options.output {
         check_external_output(path, output)?;
     }
@@ -774,7 +783,11 @@ fn finish(
             json_string(issue)
         );
     }
-    let _ = write!(json, "],\"index_origin\":{} }}\n", diagnostics.index_origin.map_or_else(|| "null".to_owned(), json_string));
+    json.push(']');
+    if let Some(origin) = diagnostics.index_origin {
+        let _ = write!(json, ",\"index_origin\":{}", json_string(origin));
+    }
+    json.push_str("}\n");
     std::io::stdout()
         .lock()
         .write_all(json.as_bytes())

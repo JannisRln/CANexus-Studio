@@ -67,7 +67,12 @@ fn ok(args: &[&str]) -> String {
 
 fn fail(args: &[&str]) -> Output {
     let output = cli(args);
-    assert_eq!(output.status.code(), Some(1), "{args:?}: {}", stderr(&output));
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{args:?}: {}",
+        stderr(&output)
+    );
     output
 }
 
@@ -94,7 +99,10 @@ fn fixture(directory: &Path, times: [u64; 4]) {
             let flags = if ordinal == 1 {
                 CanFrameFlags::FD
             } else if ordinal == 2 {
-                CanFrameFlags { remote: true, ..CanFrameFlags::CLASSIC }
+                CanFrameFlags {
+                    remote: true,
+                    ..CanFrameFlags::CLASSIC
+                }
             } else {
                 CanFrameFlags::CLASSIC
             };
@@ -107,7 +115,10 @@ fn fixture(directory: &Path, times: [u64; 4]) {
                 (2, &payload[..2])
             };
             let event = Observed {
-                id: RawEventId { source: SourceId::new(1), sequence: ordinal },
+                id: RawEventId {
+                    source: SourceId::new(1),
+                    sequence: ordinal,
+                },
                 channel: ChannelId::new((ordinal / 2) as u32),
                 timestamp: EventTimestamp::new(
                     times[ordinal as usize],
@@ -116,11 +127,18 @@ fn fixture(directory: &Path, times: [u64; 4]) {
                     TimestampOrigin::Synthetic,
                     TimestampQuality::Estimated,
                 ),
-                direction: if ordinal == 2 { EventDirection::Tx } else { EventDirection::Rx },
+                direction: if ordinal == 2 {
+                    EventDirection::Tx
+                } else {
+                    EventDirection::Rx
+                },
                 value: CanFrame::new(
                     CanId::standard(0x123 + ordinal as u16).unwrap(),
-                    flags, dlc, data,
-                ).unwrap(),
+                    flags,
+                    dlc,
+                    data,
+                )
+                .unwrap(),
             };
             writer.write_frame(&event).unwrap();
         }
@@ -130,7 +148,8 @@ fn fixture(directory: &Path, times: [u64; 4]) {
     fs::write(
         directory.join("mdf4-recording.complete"),
         format!("canexus-mdf4-recording-v1\nsegments=2\nrecorded=4\nfiltered=0\nbytes={bytes}\n"),
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 const TIMES: [u64; 4] = [1_000_000_000, 1_100_000_000, 1_200_000_000, 1_300_000_000];
@@ -154,7 +173,14 @@ fn committed_mdf4_run_replay_reuses_cache_and_supports_segment_crossing_range_lo
 
     let cache = temp.0.join("run.cnxmfi");
     let cache_path = cache.to_str().unwrap();
-    let args = ["replay", path, "--max", "--json", "--mdf4-index-cache", cache_path];
+    let args = [
+        "replay",
+        path,
+        "--max",
+        "--json",
+        "--mdf4-index-cache",
+        cache_path,
+    ];
     assert!(ok(&args).contains("\"index_origin\":\"rebuilt\""));
     let cached = ok(&args);
     assert!(cached.contains("\"index_origin\":\"cache\""));
@@ -164,17 +190,39 @@ fn committed_mdf4_run_replay_reuses_cache_and_supports_segment_crossing_range_lo
 
     let output = temp.0.join("selected.csv");
     let json = ok(&[
-        "replay", path, "--max", "--json", "--mdf4-index-cache", cache_path,
-        "--range", "0.1", "0.2", "--loop", "3", "--channel-map", "0=7", "1=8",
-        "--output", output.to_str().unwrap(),
+        "replay",
+        path,
+        "--max",
+        "--json",
+        "--mdf4-index-cache",
+        cache_path,
+        "--range",
+        "0.1",
+        "0.2",
+        "--loop",
+        "3",
+        "--channel-map",
+        "0=7",
+        "1=8",
+        "--output",
+        output.to_str().unwrap(),
     ]);
     assert!(json.contains("\"frames_emitted\":6"));
     assert!(json.contains("\"loop_iterations\":3"));
     assert!(json.contains("\"7\":3") && json.contains("\"8\":3"));
     assert!(json.contains("\"index_origin\":\"cache\""));
-    assert!(output.is_file());
+    let exported = fs::read_to_string(&output).unwrap();
+    let rows: Vec<_> = exported.lines().skip(1).collect();
+    let expected = [
+        "1.100000000,8,124,0,fd,Rx,9,12,0,0,0,010101010101010101010101",
+        "1.200000000,9,125,0,classic,Tx,8,0,0,0,1,",
+    ];
+    assert_eq!(rows, expected.repeat(3));
     assert_eq!(fs::read(segment_path(&directory, 1)).unwrap(), before);
-    assert_eq!(fs::read(directory.join("mdf4-recording.complete")).unwrap(), marker);
+    assert_eq!(
+        fs::read(directory.join("mdf4-recording.complete")).unwrap(),
+        marker
+    );
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
 }
 
@@ -191,14 +239,28 @@ fn incomplete_and_mixed_mdf4_runs_fail_closed_without_output() {
     assert!(stdout(&inspection).contains("state=Incomplete"));
     assert!(stdout(&inspection).contains("readable_prefix_segments=2"));
     let output = temp.0.join("forbidden.csv");
-    let args = ["replay", path, "--max", "--output", output.to_str().unwrap()];
+    let args = [
+        "replay",
+        path,
+        "--max",
+        "--output",
+        output.to_str().unwrap(),
+    ];
     assert!(stderr(&fail(&args)).contains("cannot index MDF4 run"));
     assert!(!output.exists());
     fs::write(&marker, marker_bytes).unwrap();
-    fs::write(directory.join("segment-00000000000000000003.mf4.partial"), b"broken").unwrap();
+    fs::write(
+        directory.join("segment-00000000000000000003.mf4.partial"),
+        b"broken",
+    )
+    .unwrap();
     let inspection = fail(&["recording-inspect-mdf4-run", path]);
     assert!(stdout(&inspection).contains("state=Inconsistent"));
     assert!(stdout(&inspection).contains("pending_segments=1"));
+    fail(&args);
+    assert!(!output.exists());
+    fs::remove_file(directory.join("segment-00000000000000000003.mf4.partial")).unwrap();
+    fs::write(directory.join("segment-00000000000000000003.pcapng"), b"mixed").unwrap();
     fail(&args);
     assert!(!output.exists());
 }
@@ -211,22 +273,41 @@ fn replay_rejects_source_directory_mutation_and_unordered_time() {
     let path = directory.to_str().unwrap();
     let output = directory.join("output.csv");
     assert!(stderr(&fail(&[
-        "replay", path, "--max", "--output", output.to_str().unwrap()
-    ])).contains("outside the recording directory"));
+        "replay",
+        path,
+        "--max",
+        "--output",
+        output.to_str().unwrap()
+    ]))
+    .contains("outside the recording directory"));
     let cache = directory.join("run.cnxmfi");
-    fail(&["replay", path, "--max", "--mdf4-index-cache", cache.to_str().unwrap()]);
+    fail(&[
+        "replay",
+        path,
+        "--max",
+        "--mdf4-index-cache",
+        cache.to_str().unwrap(),
+    ]);
     assert!(!output.exists() && !cache.exists());
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
 
     let unordered = temp.0.join("unordered");
     fixture(&unordered, [TIMES[0], TIMES[2], TIMES[1], TIMES[3]]);
-    assert!(stderr(&fail(&["replay", unordered.to_str().unwrap(), "--max"])).contains("unordered timestamps"));
+    assert!(
+        stderr(&fail(&["replay", unordered.to_str().unwrap(), "--max"]))
+            .contains("unordered timestamps")
+    );
 
     let single = segment_path(&directory, 1);
     let external = temp.0.join("single.cnxmfi");
     assert!(stderr(&fail(&[
-        "replay", single.to_str().unwrap(), "--max", "--mdf4-index-cache", external.to_str().unwrap()
-    ])).contains("only for native MDF4 recording directories"));
+        "replay",
+        single.to_str().unwrap(),
+        "--max",
+        "--mdf4-index-cache",
+        external.to_str().unwrap()
+    ]))
+    .contains("only for native MDF4 recording directories"));
     assert!(!external.exists());
     let usage = cli(&["replay", path, "--mdf4-index-cache", "invalid.mf4"]);
     assert_eq!(usage.status.code(), Some(2));
