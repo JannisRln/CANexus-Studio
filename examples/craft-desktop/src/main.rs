@@ -2049,6 +2049,10 @@ impl eframe::App for App {
             self.bus_stats = capture.bus_statistics();
         }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
+            // The final snapshot may have been published after the fetch above.
+            if let Some(capture) = &self.capture {
+                self.bus_stats = capture.bus_statistics();
+            }
             self.capture = None;
         }
         let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());

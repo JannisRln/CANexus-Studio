@@ -17,8 +17,11 @@ Chip-state decoding follows python-can `xldefine.py` / `xlclass.py`:
 `XL_CHIPSTAT_BUSOFF=1`, `ERROR_PASSIVE=2`, `ERROR_WARNING=4`,
 `ERROR_ACTIVE=8`; `busStatus`, `txErrorCounter`, `rxErrorCounter` are bytes in
 both `s_xl_chip_state` (classic `XLevent`) and `s_xl_can_ev_chip_state`
-(`XLcanRxEvent`). The most severe bit wins; no known bit means `Unknown`
-("not reported", never shown as healthy). The existing bus-off disarm logic
+(`XLcanRxEvent`). The most severe bit wins; a report with `busStatus` 0 means
+Error active; unrecognised bits give `Unknown`; before the first report the
+state is `Unknown` ("not reported", never shown as healthy). Periodic replies
+that repeat the known state do not increase `bus_status_reports` and do not
+overwrite `last_driver_status`. The existing bus-off disarm logic
 (`Poll::BusStatus` reports) is unchanged. Error frames are counted from
 `XL_CAN_EV_TAG_RX_ERROR`/`TX_ERROR`, the `EF` flag of an Rx event and the
 classic `ERROR_FRAME` flag; a failed transmission (`TE`) is not counted.
@@ -60,6 +63,9 @@ tool.
 
 ## Known limits
 
+- A 0.5 s load window can be bursty; the average over time is the
+  meaningful value. The nominal stuffing convention is not validated against
+  a reference tool; V4 `totalBitCnt` is not used.
 - Rates are per capture-thread window of delivered observations, not device
   timestamps, so a stalled capture reads low rather than showing bus truth.
 - Replay/imported files are not routed through this panel yet.

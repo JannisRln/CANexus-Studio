@@ -290,6 +290,57 @@ impl BusStatsCollector {
     }
 }
 
+/// Publishes the final (not live) snapshot when dropped, so every exit of the
+/// capture thread, including an early error return, clears stale live rates.
+pub struct PublishOnDrop<'a> {
+    collector: BusStatsCollector,
+    output: &'a std::sync::Mutex<BusStatsSnapshot>,
+}
+
+impl<'a> PublishOnDrop<'a> {
+    /// Wraps `collector`; the last snapshot goes to `output` on drop.
+    #[must_use]
+    pub fn new(
+        collector: BusStatsCollector,
+        output: &'a std::sync::Mutex<BusStatsSnapshot>,
+    ) -> Self {
+        Self { collector, output }
+    }
+
+    /// Publishes a periodic snapshot when a window is complete.
+    pub fn publish_tick(&mut self, now: Duration) {
+        if let Some(snapshot) = self.collector.tick(now) {
+            *self
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        }
+    }
+}
+
+impl std::ops::Deref for PublishOnDrop<'_> {
+    type Target = BusStatsCollector;
+    fn deref(&self) -> &Self::Target {
+        &self.collector
+    }
+}
+
+impl std::ops::DerefMut for PublishOnDrop<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.collector
+    }
+}
+
+impl Drop for PublishOnDrop<'_> {
+    fn drop(&mut self) {
+        let last = self.collector.finish();
+        *self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = last;
+    }
+}
+
 /// Text of a rate cell.
 #[must_use]
 pub fn fps_text(fps: f64) -> String {
@@ -479,6 +530,27 @@ mod tests {
         let snapshot = second.tick(ms(1000)).unwrap();
         assert_eq!(snapshot.channels.len(), MAX_CHANNELS);
         assert_eq!(snapshot.unattributed_frames, 4);
+    }
+
+    #[test]
+    fn dropping_the_guard_on_an_error_exit_clears_live_rates() {
+        let output = std::sync::Mutex::new(BusStatsSnapshot::default());
+        {
+            let mut guard = PublishOnDrop::new(
+                BusStatsCollector::new(vec![setup(0, Some(500_000))], Duration::ZERO),
+                &output,
+            );
+            guard.observe(&[event(0, EventDirection::Rx, 0)]);
+            guard.publish_tick(ms(500));
+            let live = output.lock().unwrap().clone();
+            assert!(live.live && live.channels[0].rx_fps > 0.0);
+            // Leaving the scope models an early `?` return of the worker.
+        }
+        let last = output.lock().unwrap().clone();
+        assert!(!last.live);
+        assert_eq!(last.channels[0].rx_fps, 0.0);
+        assert_eq!(last.channels[0].bus_load_percent, None);
+        assert_eq!(last.channels[0].rx_total, 1);
     }
 
     #[test]

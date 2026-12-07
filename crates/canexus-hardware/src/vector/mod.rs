@@ -44,11 +44,16 @@ const MAX_DEVICES: usize = 64;
 
 /// Interval of the periodic `xlCanRequestChipState` call that keeps TEC/REC
 /// current while the chip raises no state-change event. Tests shorten it.
+/// Reads between clock consultations while frames keep arriving.
+const CLOCK_CHECK_READS: u32 = 64;
+
 static CHIP_REQUEST_INTERVAL_MS: AtomicU64 = AtomicU64::new(500);
 
 /// Maps the `busStatus` bit set of a chip-state report to a [`BusState`]
-/// (`XL_CHIPSTAT_*`, python-can `xldefine.py`). The most severe bit wins;
-/// no known bit means `Unknown`.
+/// (`XL_CHIPSTAT_*`, python-can `xldefine.py`). The most severe bit wins.
+/// A report with no error bit set (0) means "no error": `ErrorActive`.
+/// Only unrecognised bits give `Unknown`; "no report yet" is the default
+/// `BusHealth` and never goes through this function.
 fn bus_state(bits: u8) -> BusState {
     let bits = u32::from(bits);
     if bits & XL_CHIPSTAT_BUSOFF != 0 {
@@ -57,7 +62,7 @@ fn bus_state(bits: u8) -> BusState {
         BusState::ErrorPassive
     } else if bits & XL_CHIPSTAT_ERROR_WARNING != 0 {
         BusState::ErrorWarning
-    } else if bits & XL_CHIPSTAT_ERROR_ACTIVE != 0 {
+    } else if bits == 0 || bits & XL_CHIPSTAT_ERROR_ACTIVE != 0 {
         BusState::ErrorActive
     } else {
         BusState::Unknown
@@ -391,6 +396,7 @@ impl Backend for VectorBackend {
             bus_off: false,
             health: BusHealth::default(),
             last_chip_request: Instant::now(),
+            reads_since_clock_check: 0,
             overflow_pending: false,
             overflow_status: 0,
             closed: false,
@@ -409,6 +415,8 @@ struct VectorHandle {
     bus_off: bool,
     health: BusHealth,
     last_chip_request: Instant,
+    /// Reads since the clock was last consulted (see `CLOCK_CHECK_READS`).
+    reads_since_clock_check: u32,
     /// An overflow arrives on a valid event: the event is returned first and
     /// the overflow is reported by the next `read`.
     overflow_pending: bool,
@@ -448,7 +456,17 @@ impl VectorHandle {
     /// Asks the driver for a chip-state event at most every
     /// [`CHIP_REQUEST_INTERVAL_MS`]; the answer arrives through the normal
     /// receive queue. Best effort, one non-blocking call, no allocation.
-    fn request_chip_state_if_due(&mut self) {
+    fn request_chip_state_if_due(&mut self, queue_empty: bool) {
+        // Under load every read returns a frame: consult the clock only
+        // every CLOCK_CHECK_READS reads; an empty queue checks every time.
+        self.reads_since_clock_check = self.reads_since_clock_check.wrapping_add(1);
+        if !queue_empty
+            && !self
+                .reads_since_clock_check
+                .is_multiple_of(CLOCK_CHECK_READS)
+        {
+            return;
+        }
         let interval = Duration::from_millis(CHIP_REQUEST_INTERVAL_MS.load(Ordering::Relaxed));
         if self.last_chip_request.elapsed() < interval {
             return;
@@ -595,12 +613,13 @@ impl Handle for VectorHandle {
             self.overflow_pending = false;
             return (2, self.overflow_status);
         }
-        self.request_chip_state_if_due();
-        if self.v4 {
+        let result = if self.v4 {
             self.read_v4(out)
         } else {
             self.read_v3(out)
-        }
+        };
+        self.request_chip_state_if_due(result.0 == 0);
+        result
     }
 
     fn bus_health(&self) -> BusHealth {

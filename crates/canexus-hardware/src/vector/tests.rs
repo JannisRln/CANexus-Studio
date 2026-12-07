@@ -787,9 +787,13 @@ fn fd_health_maps_chip_state_and_counts_error_events() {
     assert_eq!((health.tx_errors, health.rx_errors), (130, 9));
     assert_eq!(health.error_frames, 2);
     assert_eq!(health.last_chip_state_ticks, Some(77));
-    // Unknown status bits do not claim a state.
+    // Unrecognised status bits do not claim a state.
     assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
     assert_eq!(channel.bus_health().state, BusState::Unknown);
+    // A report without any error bit means no error.
+    fake().rx_v4.push_back(v4_chip_state(0));
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    assert_eq!(channel.bus_health().state, BusState::ErrorActive);
 }
 
 #[test]
@@ -807,6 +811,18 @@ fn chip_state_is_requested_periodically_off_the_receive_path() {
         assert!(matches!(channel.poll(), Ok(Poll::Empty)));
     }
     assert_eq!(count("xlCanRequestChipState"), 4);
+    // Under load the clock is consulted only every CLOCK_CHECK_READS reads.
+    {
+        let mut state = fake();
+        for n in 0..70 {
+            state.rx_v3.push_back(v3_msg(0x10, 0, 1, &[1], n));
+        }
+    }
+    for _ in 0..70 {
+        assert!(matches!(channel.poll(), Ok(Poll::Frame(_))));
+    }
+    // 3 empty polls above counted 3 reads; the 64th read overall adds one.
+    assert_eq!(count("xlCanRequestChipState"), 5);
     CHIP_REQUEST_INTERVAL_MS.store(500, Ordering::Relaxed);
 }
 

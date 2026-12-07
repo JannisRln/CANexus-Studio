@@ -118,13 +118,16 @@ until you open it. One row per desktop channel, refreshed about twice a second.
    statistics window on the same bus if available.
 2. **Bus load (est.)**: with a known bit rate it shows a percentage. Check it
    against a reference tool: expect agreement within a few percent on
-   typical traffic, not exact (bit stuffing is estimated, see
+   typical traffic, not exact (bit stuffing is estimated; differences of
+   several percent of the load value are plausible; a single 0.5 s window can
+   be bursty, judge the average over several windows; see
    `docs/development/REQ-CAN-013-bus-statistics.md`). It shows an em dash for
    a channel opened **Listen-only in shared mode** (another application owns
    the bit rate) and for virtual sources.
 3. **Bus state** shows `Error active (TEC 0, REC 0)` on a healthy bus. Expect
    `not reported` only if the driver never delivered a chip-state report
-   (should not happen: the app requests it at open and every 500 ms).
+   (should not happen: the app requests it at open and every 500 ms). A
+   report without error bits (`busStatus` 0) is shown as Error active.
 4. **Error frames / bus state fault injection** (bench only): disconnect the
    second node or the termination while transmitting (Receive + Transmit):
    TEC should climb, state moves Error active -> Error warning -> Error

@@ -27,7 +27,15 @@
 //! of `g` bits is `floor((g - 1) / 4)` (Tindell/Davis). The default
 //! [`StuffEstimate::Nominal`] uses **half** of that bound (rounded down): a
 //! documented convention between "no stuffing" and the bound, neither of
-//! which is typical; real traffic depends on payload bits.
+//! which is typical; real traffic depends on payload bits. The accuracy of
+//! this convention is not established: expect the estimate to differ from a
+//! reference tool by several percent of the load value, in either direction,
+//! depending on the payload bit patterns. The bound variants bracket it.
+//!
+//! The load of one short window can be bursty (cyclic frames bunch up); only
+//! the average over several windows approximates the sustained load. The V4
+//! `totalBitCnt` field of the Vector driver is not used (its exact
+//! semantics are unverified), so the estimate does not depend on it.
 //!
 //! CAN FD (ISO 11898-1:2015). Arbitration fields up to and including BRS:
 //! 17 bits (11-bit ID) or 36 bits (29-bit ID); ESI + DLC + payload add

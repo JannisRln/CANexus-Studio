@@ -1,5 +1,5 @@
 use crate::{
-    bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup},
+    bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
     hardware_source::{
         fatal_text, new_bus_off, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
         TxBridge,
@@ -1619,23 +1619,26 @@ fn run(
     let mut hw_error: Option<String> = None;
     let mut clock_ready = hw.is_none();
     // Fresh per session, so a new capture never inherits counts.
-    let mut bus_stats = BusStatsCollector::new(
-        match source {
-            CaptureSource::Virtual => Vec::new(),
-            CaptureSource::Hardware(request) => request
-                .channels
-                .iter()
-                .map(|c| ChannelSetup {
-                    channel: c.desktop_channel,
-                    label: c.device_label(),
-                    rates: Some(BusBitrates {
-                        nominal: c.timing.nominal_bitrate,
-                        data: Some(c.timing.data_bitrate).filter(|rate| *rate != 0),
-                    }),
-                })
-                .collect(),
-        },
-        Duration::ZERO,
+    let mut bus_stats = PublishOnDrop::new(
+        BusStatsCollector::new(
+            match source {
+                CaptureSource::Virtual => Vec::new(),
+                CaptureSource::Hardware(request) => request
+                    .channels
+                    .iter()
+                    .map(|c| ChannelSetup {
+                        channel: c.desktop_channel,
+                        label: c.device_label(),
+                        rates: Some(BusBitrates {
+                            nominal: c.timing.nominal_bitrate,
+                            data: Some(c.timing.data_bitrate).filter(|rate| *rate != 0),
+                        }),
+                    })
+                    .collect(),
+            },
+            Duration::ZERO,
+        ),
+        bus_stats_output,
     );
     let mut runtime = TxRuntime {
         engine: TxEngine::with_target(target),
@@ -1807,11 +1810,7 @@ fn run(
             }
         }
         runtime.publish(now, false);
-        if let Some(snapshot) = bus_stats.tick(now) {
-            *bus_stats_output
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = snapshot;
-        }
+        bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
@@ -1921,9 +1920,8 @@ fn run(
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
-    *bus_stats_output
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = bus_stats.finish();
+    // Final (not live) snapshot; an early error return publishes it on drop.
+    drop(bus_stats);
     if let Some(spill) = &spill {
         // Bounded: a stuck disk must not keep the worker from finishing. The
         // timeout is reported by the health counters.

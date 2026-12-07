@@ -406,6 +406,15 @@ impl Drop for CaptureWorker {
     }
 }
 
+/// Whether a bus-status poll only repeated the known controller state (the
+/// answer to the periodic chip-state request): a chip-state report arrived but
+/// neither the state nor the error-frame count changed.
+fn is_periodic_repeat(before: &crate::BusHealth, after: &crate::BusHealth) -> bool {
+    after.chip_state_reports != before.chip_state_reports
+        && after.state == before.state
+        && after.error_frames == before.error_frames
+}
+
 fn publish(shared: &Mutex<Health>, health: Health) {
     *lock(shared) = health;
 }
@@ -570,8 +579,17 @@ fn run(
                     health.last_driver_status = Some(status);
                 }
                 Ok(Poll::BusStatus(status)) => {
-                    health.bus_status_reports = health.bus_status_reports.saturating_add(1);
-                    health.last_driver_status = Some(status);
+                    // The periodic chip-state reply repeats the known state;
+                    // it must neither inflate the report count nor hide an
+                    // earlier overflow/other status. State changes, error
+                    // frames and non-chip-state reports still count.
+                    let bus = channel.bus_health();
+                    let repeat = is_periodic_repeat(&health.bus, &bus);
+                    health.bus = bus;
+                    if !repeat {
+                        health.bus_status_reports = health.bus_status_reports.saturating_add(1);
+                        health.last_driver_status = Some(status);
+                    }
                 }
                 Ok(Poll::Other(status)) => {
                     health.other_reports = health.other_reports.saturating_add(1);
@@ -637,6 +655,40 @@ mod tests {
             .unwrap();
         let request = scheduler.poll(Duration::ZERO).unwrap().remove(0);
         (request.request, frame)
+    }
+
+    #[test]
+    fn periodic_chip_state_replies_are_not_new_bus_status() {
+        use crate::{BusHealth, BusState};
+        let known = BusHealth {
+            state: BusState::ErrorActive,
+            chip_state_reports: 1,
+            ..BusHealth::default()
+        };
+        let again = BusHealth {
+            chip_state_reports: 2,
+            tx_errors: 3,
+            ..known
+        };
+        assert!(is_periodic_repeat(&known, &again));
+        let changed = BusHealth {
+            state: BusState::ErrorPassive,
+            ..again
+        };
+        assert!(!is_periodic_repeat(&again, &changed));
+        let first = BusHealth {
+            state: BusState::ErrorActive,
+            chip_state_reports: 1,
+            ..BusHealth::default()
+        };
+        assert!(!is_periodic_repeat(&BusHealth::default(), &first));
+        let error_frame = BusHealth {
+            error_frames: 1,
+            ..again
+        };
+        assert!(!is_periodic_repeat(&again, &error_frame));
+        // A non-chip-state report (for example a failed transmission flag).
+        assert!(!is_periodic_repeat(&again, &again));
     }
 
     #[test]
