@@ -202,7 +202,7 @@ impl Registry {
         }
         let state = P::create(config).map_err(OpenError::Factory)?;
         let id = NEXT_HANDLE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| OpenError::Host(Error::HandleExhausted))?;
         let handle = Handle(id);
         self.instances.insert(
