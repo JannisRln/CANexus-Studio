@@ -610,6 +610,19 @@ pub struct Mdf4Header {
     pub start_time_ns: u64,
 }
 
+impl Mdf4Header {
+    /// Declared absolute start time in nanoseconds since the Unix epoch (UTC),
+    /// or `None` when the producer wrote zero (unknown).
+    #[must_use]
+    pub const fn start_unix_ns(&self) -> Option<u64> {
+        if self.start_time_ns == 0 {
+            None
+        } else {
+            Some(self.start_time_ns)
+        }
+    }
+}
+
 /// A channel group that was not read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SkippedGroup {
@@ -2051,6 +2064,19 @@ mod tests {
         let (read, stats) = read_all(&empty);
         assert!(read.is_empty());
         assert_eq!(stats.channel_groups, 1);
+    }
+
+    #[test]
+    fn declared_start_time_is_exposed_and_zero_means_unknown() {
+        let mut bytes = write(&sample(), &Mdf4WriterOptions::default());
+        let reader = Mdf4Reader::new(Cursor::new(&bytes[..])).unwrap();
+        assert_eq!(reader.header().start_unix_ns(), None);
+        // ##HD data follows the 24-byte block header and its six links.
+        let at = HD_OFFSET as usize + 24 + 6 * 8;
+        let start = 1_796_652_201_123_456_789_u64;
+        bytes[at..at + 8].copy_from_slice(&start.to_le_bytes());
+        let reader = Mdf4Reader::new(Cursor::new(&bytes[..])).unwrap();
+        assert_eq!(reader.header().start_unix_ns(), Some(start));
     }
 
     #[test]

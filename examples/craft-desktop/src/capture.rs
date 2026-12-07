@@ -2150,7 +2150,12 @@ fn append(
     origins: &mut crate::trace_format::TimeOrigins,
     batch: canexus_core::ingest::SharedBatch<CanFrame>,
 ) -> Result<(), String> {
-    origins.record_first(batch.events());
+    // The host clock is read once per newly seen clock domain, right as the
+    // worker takes the batch: the closest point the Trace path has to the
+    // frame's arrival. Frames of known clocks never call it.
+    origins.record_first_with(batch.events(), &mut |ts| {
+        crate::trace_format::WallClock::host_receive(ts, std::time::SystemTime::now())
+    });
     history
         .append(batch)
         .map_err(|error| format!("Trace history: {error:?}"))?;
@@ -2468,6 +2473,41 @@ mod tests {
         };
         // The first retained frame is at or after the origin and is exact.
         assert!(ctx.relative_ms(&first).is_some());
+    }
+
+    #[test]
+    fn live_capture_records_one_host_wall_reading_per_clock_domain() {
+        use crate::trace_format::{TimeMode, WallSource, Zone};
+        let before = std::time::SystemTime::now();
+        let result = run_to_stop(None);
+        let after = std::time::SystemTime::now();
+        let rows = &result.rows;
+        let first = rows.first().expect("rows").timestamp;
+        let wall = result
+            .time_origins
+            .wall_clock(&first)
+            .expect("wall reading of the capture clock");
+        assert_eq!(wall.source, WallSource::HostReceive);
+        let unix = |t| crate::trace_format::system_time_unix_ns(t).unwrap();
+        assert!((unix(before)..=unix(after)).contains(&wall.anchor_unix_ns));
+        // Every later frame of the same clock maps through that one reading.
+        let ctx = crate::trace_format::ViewContext {
+            origins: Some(&result.time_origins),
+            time_mode: TimeMode::Absolute,
+            zone: Zone::Utc,
+            ..Default::default()
+        };
+        let last = rows.last().unwrap().timestamp;
+        assert_ne!(ctx.time_cell(&first), "n/a");
+        let (a, _) = result.time_origins.wall_unix_ns(&first).unwrap();
+        let (b, _) = result.time_origins.wall_unix_ns(&last).unwrap();
+        assert_eq!(
+            b - a,
+            crate::trace_format::ticks_to_ns(
+                i128::from(last.ticks) - i128::from(first.ticks),
+                last.resolution,
+            )
+        );
     }
 
     #[test]

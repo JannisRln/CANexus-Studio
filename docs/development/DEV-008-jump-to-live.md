@@ -15,3 +15,28 @@ The operation is view-only. A retained filter may exclude the latest captured fr
 Initial exact-head CI (47302765475) failed Rustfmt on the new capture assertion; both project-state jobs passed. The reported formatting correction is committed. Desktop run 47302765375 was cancelled by subsequent pushes. Exact-head `00cfa0a` passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47306152395) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47306152759) on Windows and Linux after the #114 fixture reconciliation. Windows logged “Jump to Live resumed the view without stopping capture.” Merged as `9562e83` with the same tested tree; exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47306855881) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47306855932) passed.
 
 Remaining gates: full native scroll and focus acceptance on Windows/X11/Wayland beyond the automated fixtures, manual scroll/search/sort auto-follow pause, unseen count, independent display pause, native floating lifecycle (DEV-022), full screen-reader/scale acceptance, large bounded asynchronous queries and performance profile (DEV-008/009), and full DEV-024/025 cutover. No local Rust compiler, rustfmt or subagent available in this session. Do not mark requirements Verified or tasks Done before exact-head and main evidence.
+
+
+## Wall-clock mapping for Absolute time (REQ-TRACE-015)
+
+Scope: partial DEV-008 / REQ-TRACE-015; no requirement status change. Local tests only (no CI run claimed).
+
+Design. `TimeOrigins` (first frame per clock domain and resolution, already published in the snapshot) now stores a `WallClock` next to each origin: an anchor tick, the Unix time of that tick and a `WallSource`. Absolute time is `anchor_unix + (ticks - anchor_tick) x resolution` (signed), so earlier frames work and every view shows the same value. No mapping, a foreign clock domain or resolution, or a `Discontinuous` timestamp shows `n/a`.
+
+| Source | Mapping | Accuracy claim |
+|---|---|---|
+| Live capture (virtual and Vector) | `SystemTime::now()` taken by the capture worker when it takes the batch holding the first frame of a clock domain, once per domain per capture epoch | Host-estimated: error is the receive latency (driver queue, ingest hand-off, scheduling), about milliseconds. Not a bus-time measurement. Relative precision stays the source precision. |
+| BLF import | Header measurement start (`SYSTEMTIME`, read as UTC) | As recorded; not verified. Zero start means none. |
+| MDF4 import | `##HD` start time (ns since 1970 UTC) | As recorded. Zero means none. |
+| ASC import | `date` line, English layouts only | No zone in the file: shown as written, never shifted by the UTC/local option, labelled "logger's local time". |
+| PCAPNG replay (own recordings or others) | Packet timestamp of the first frame, if at or after 2000-01-01 | CANexus recordings store the host-estimated live mapping. Values below the floor are treated as not real. |
+
+Files with a start before 2000-01-01 (writer placeholders such as CANexus ASC `date` default and zero BLF `SYSTEMTIME`) count as having none. Imports pass the start to the player (`ImportWall`); the temporary PCAPNG still stores ticks as time, so it is never mistaken for a wall clock.
+
+Not used: Vector `timeStampSync` is a hardware sync flag, not a mapping to UTC, and no NTP/PTP or cross-device sync is inferred. Two live clock domains each get their own host reading, so their absolute values must not be compared more precisely than the receive latency.
+
+Display. Local zone is the default per view, `UTC` checkbox per view (persisted with the view preferences as `time_utc`). Core has no timezone library and unsafe code is forbidden, so the host UTC offset is probed once at start on a background thread (`date +%z`, PowerShell `TimeZoneInfo` on Windows). It is a fixed offset: a DST change during a session is not followed, and while the probe is pending or failed the view shows UTC and says "Local zone unknown". The cell tooltip (Absolute mode) and the Inspector state mapping source, zone and uncertainty.
+
+Core additions: `interchange::civil_to_unix_ns`, `BlfSystemTime::unix_ns_utc`, `Mdf4Header::start_unix_ns`, `AscReader::start_naive_unix_ns`.
+
+Tests: mapping arithmetic (forward, negative offsets, midnight/year rollover), unknown domain/resolution/discontinuous, fixed-offset zone formatting independent of the host TZ, once-per-domain origin reading (unit and virtual capture), start-time extraction per format with fixtures, n/a without start time, PCAPNG replay mapping. Open: native verification on Vector hardware and Windows probe execution.

@@ -324,6 +324,51 @@ pub struct AscReader<R> {
     stats: AscStats,
     failed: bool,
     resolution: TimestampResolution,
+    start_unix_ns: Option<i128>,
+}
+
+/// Parses the fields after `date`: `Thu Jan 01 12:00:00.000 am 1970`
+/// (12-hour clock with `am`/`pm`) or `Thu Jan 01 14:00:00.000 1970`.
+/// Only English month names are understood; anything else is `None`.
+fn parse_date(fields: &[&str]) -> Option<i128> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    // Weekday is optional noise; the month name anchors the layout.
+    let at = fields
+        .iter()
+        .position(|f| f.len() >= 3 && MONTHS.iter().any(|m| f[..3].eq_ignore_ascii_case(m)))?;
+    let month = MONTHS
+        .iter()
+        .position(|m| fields[at][..3].eq_ignore_ascii_case(m))? as u32
+        + 1;
+    let day: u32 = fields.get(at + 1)?.parse().ok()?;
+    let (clock, rest) = fields.get(at + 2..)?.split_first()?;
+    let mut parts = clock.split(':');
+    let mut hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let seconds = parts.next().unwrap_or("0");
+    if parts.next().is_some() {
+        return None;
+    }
+    let (second, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let second: u32 = second.parse().ok()?;
+    let digits: String = fraction.chars().take(3).collect();
+    let millisecond: u32 = format!("{digits:0<3}").parse().ok()?;
+    let (meridiem, year) = match rest {
+        [year] => (None, *year),
+        [meridiem, year] => (Some(*meridiem), *year),
+        _ => return None,
+    };
+    if let Some(meridiem) = meridiem {
+        let pm = meridiem.eq_ignore_ascii_case("pm");
+        if !pm && !meridiem.eq_ignore_ascii_case("am") || !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    let year: i32 = year.parse().ok()?;
+    super::civil_to_unix_ns(year, month, day, hour, minute, second, millisecond)
 }
 
 impl<R: BufRead> AscReader<R> {
@@ -345,7 +390,21 @@ impl<R: BufRead> AscReader<R> {
             stats: AscStats::default(),
             failed: false,
             resolution: TimestampResolution::new(1, 1).expect("nonzero resolution"),
+            start_unix_ns: None,
         }
+    }
+
+    /// Start time from the `date` header line, as nanoseconds since the Unix
+    /// epoch **reading the written clock fields as UTC**.
+    ///
+    /// ASC carries no time zone: the text is the local time of the logging
+    /// machine, so the value may be offset from true UTC by the unknown zone.
+    /// `None` until a parsable `date` line was read (call after the first
+    /// frame) and for unsupported layouts. The writer's fixed placeholder
+    /// (1970) parses too; callers must reject implausible dates.
+    #[must_use]
+    pub const fn start_naive_unix_ns(&self) -> Option<i128> {
+        self.start_unix_ns
     }
 
     /// Counters and diagnostics collected so far.
@@ -529,7 +588,11 @@ impl<R: BufRead> AscReader<R> {
             self.clock_ns = 0;
             return Ok(Outcome::Header);
         }
-        if is("date") || is("begin") || is("end") || is("no") || is("internal") {
+        if is("date") {
+            self.start_unix_ns = parse_date(&fields[1..]);
+            return Ok(Outcome::Header);
+        }
+        if is("begin") || is("end") || is("no") || is("internal") {
             return Ok(Outcome::Header);
         }
         Ok(Outcome::Skip("unrecognized line"))
@@ -834,6 +897,47 @@ mod tests {
             frames.push(frame);
         }
         (frames, reader.stats().clone())
+    }
+
+    fn start_of(date_line: &str) -> Option<i128> {
+        let text = format!("{date_line}\nbase hex  timestamps absolute\n");
+        let mut reader = AscReader::new(text.as_bytes());
+        while reader.next_frame().unwrap().is_some() {}
+        reader.start_naive_unix_ns()
+    }
+
+    #[test]
+    fn date_line_gives_the_start_time_or_nothing() {
+        let expect = crate::interchange::civil_to_unix_ns;
+        assert_eq!(
+            start_of("date Mon Dec 07 02:03:21.123 pm 2026"),
+            expect(2026, 12, 7, 14, 3, 21, 123)
+        );
+        assert_eq!(
+            start_of("date Mon Dec 07 12:00:00 am 2026"),
+            expect(2026, 12, 7, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            start_of("date Mon Dec 07 12:00:00.5 pm 2026"),
+            expect(2026, 12, 7, 12, 0, 0, 500)
+        );
+        assert_eq!(
+            start_of("date Mon Dec 07 14:03:21.123 2026"),
+            expect(2026, 12, 7, 14, 3, 21, 123)
+        );
+        // The writer's placeholder parses; plausibility is the caller's job.
+        assert_eq!(start_of("date Thu Jan 01 12:00:00.000 am 1970"), Some(0));
+        for bad in [
+            "date",
+            "date custom date",
+            "date Mi Mrz 04 14:15:30.000 2024",
+            "date Mon Dec 32 02:03:21 pm 2026",
+            "date Mon Dec 07 13:03:21 pm 2026",
+            "date Mon Dec 07 02:03 xm 2026",
+        ] {
+            assert_eq!(start_of(bad), None, "{bad}");
+        }
+        assert_eq!(start_of("base hex"), None);
     }
 
     #[test]

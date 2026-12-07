@@ -50,9 +50,10 @@ use canexus_core::{
 };
 
 use crate::offline_source::{
-    io_error, open_file, Counting, ImportedSource, OpenError, OpenedRecording, Phase, Progress,
-    RecordingSource,
+    io_error, open_file, Counting, ImportWall, ImportedSource, OpenError, OpenedRecording, Phase,
+    Progress, RecordingSource,
 };
+use crate::trace_format::{WallSource, MIN_PLAUSIBLE_UNIX_NS};
 
 /// Frames per written batch.
 pub const BATCH_FRAMES: usize = 256;
@@ -256,6 +257,21 @@ impl LogReader {
         }
     }
 
+    /// Start time stored in the log, if the format has one and it is plausible
+    /// (a writer's zero or 1970 placeholder is not a wall clock). ASC dates are
+    /// read after the frames, which guarantees the header line was seen.
+    fn start_wall(&self) -> Option<ImportWall> {
+        let (unix_ns, source) = match self {
+            Self::Asc(reader) => (reader.start_naive_unix_ns()?, WallSource::FileLocalUnzoned),
+            Self::Blf(reader) => (reader.header().start.unix_ns_utc()?, WallSource::FileUtc),
+            Self::Mdf4(reader) => (
+                i128::from(reader.header().start_unix_ns()?),
+                WallSource::FileUtc,
+            ),
+        };
+        (unix_ns >= MIN_PLAUSIBLE_UNIX_NS).then_some(ImportWall { unix_ns, source })
+    }
+
     /// Skipped-record warnings, e.g. "ASC: 12 lines skipped (first: ...)".
     fn warnings(&self) -> Vec<String> {
         let more = |total: u64, listed: usize| {
@@ -414,6 +430,7 @@ pub(crate) fn open_import_in(
         }
     }
     check_cancel(cancel)?;
+    let wall = reader.start_wall();
     drop(reader);
     if frames == 0 {
         return Err(OpenError::Failed(format!(
@@ -499,7 +516,7 @@ pub(crate) fn open_import_in(
     warnings.append(&mut opened.warnings);
     let source = match opened.source {
         RecordingSource::File(source) => {
-            RecordingSource::Imported(Box::new(ImportedSource::new(source, temp)))
+            RecordingSource::Imported(Box::new(ImportedSource::new(source, wall, temp)))
         }
         other => other,
     };
@@ -515,7 +532,7 @@ pub(crate) fn open_import_in(
 mod tests {
     use std::{
         fs,
-        io::{BufWriter, Write},
+        io::{BufWriter, Cursor, Write},
         path::PathBuf,
         thread,
         time::Instant,
@@ -524,7 +541,7 @@ mod tests {
     use canexus_core::{
         interchange::{
             asc::{AscWriter, AscWriterOptions},
-            blf::{BlfWriter, BlfWriterOptions},
+            blf::{BlfSystemTime, BlfWriter, BlfWriterOptions},
             mdf4::{Mdf4Writer, Mdf4WriterOptions},
             TimeOrigin,
         },
@@ -904,6 +921,121 @@ mod tests {
         // No polling: the worker has already removed its directory.
         assert_eq!(entries(temp.path()), 0);
         assert!(job.wait_finished(Duration::ZERO), "finished stays finished");
+    }
+
+    /// Writes a log of `COUNT` frames whose header carries 2026-12-07
+    /// 14:03:21.123 (ASC: written as a 12-hour local date line).
+    fn write_dated_log(dir: &Path, format: ImportFormat) -> PathBuf {
+        let path = dir.join(match format {
+            ImportFormat::Asc => "dated.asc",
+            ImportFormat::Blf => "dated.blf",
+            ImportFormat::Mdf4 => "dated.mf4",
+        });
+        let origin = TimeOrigin::FirstFrame;
+        let frames: Vec<_> = (0..20).map(frame).collect();
+        match format {
+            ImportFormat::Asc => {
+                let options = AscWriterOptions {
+                    origin,
+                    date: Some("Mon Dec 07 02:03:21.123 pm 2026".into()),
+                };
+                let mut writer = AscWriter::new(Vec::new(), &options).unwrap();
+                frames.iter().for_each(|f| writer.write_frame(f).unwrap());
+                fs::write(&path, writer.finish().unwrap()).unwrap();
+            }
+            ImportFormat::Blf => {
+                let options = BlfWriterOptions {
+                    origin,
+                    start: BlfSystemTime {
+                        year: 2026,
+                        month: 12,
+                        day_of_week: 1,
+                        day: 7,
+                        hour: 14,
+                        minute: 3,
+                        second: 21,
+                        millisecond: 123,
+                    },
+                    ..BlfWriterOptions::default()
+                };
+                let mut writer = BlfWriter::new(Cursor::new(Vec::new()), &options).unwrap();
+                frames.iter().for_each(|f| writer.write_frame(f).unwrap());
+                fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+            }
+            ImportFormat::Mdf4 => {
+                let options = Mdf4WriterOptions {
+                    origin,
+                    ..Mdf4WriterOptions::default()
+                };
+                let mut writer = Mdf4Writer::new(Cursor::new(Vec::new()), &options).unwrap();
+                frames.iter().for_each(|f| writer.write_frame(f).unwrap());
+                let mut bytes = writer.finish().unwrap().into_inner();
+                // The writer stores no start; patch ##HD data (block offset 64,
+                // 24-byte header, six links) like a recorder that knows it.
+                let start = 1_796_652_201_123_000_000_u64;
+                bytes[136..144].copy_from_slice(&start.to_le_bytes());
+                fs::write(&path, bytes).unwrap();
+            }
+        }
+        path
+    }
+
+    #[test]
+    fn logs_with_a_start_time_map_absolute_time_and_others_do_not() {
+        use crate::{
+            offline_source::OfflinePlayer,
+            trace_format::{TimeMode, ViewContext, Zone},
+        };
+        for format in [ImportFormat::Asc, ImportFormat::Blf, ImportFormat::Mdf4] {
+            let dir = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let log = write_dated_log(dir.path(), format);
+            let opened = open_in(&log, temp.path(), &CancelToken::new()).unwrap();
+            let hint = opened
+                .source
+                .wall_hint()
+                .unwrap_or_else(|| panic!("{format:?}"));
+            assert_eq!(
+                hint.source,
+                if format == ImportFormat::Asc {
+                    WallSource::FileLocalUnzoned
+                } else {
+                    WallSource::FileUtc
+                }
+            );
+            let mut player =
+                OfflinePlayer::with_wall_hint(opened.source, opened.frames, 64, Some(hint))
+                    .unwrap();
+            player.set_speed(
+                Duration::ZERO,
+                canexus_core::recording::replay::Speed::Unbounded,
+            );
+            player.play(Duration::ZERO);
+            for _ in 0..10_000 {
+                player.poll(Duration::ZERO);
+            }
+            let snapshot = player.snapshot(Default::default());
+            assert!(!snapshot.rows.is_empty(), "{format:?}: no rows");
+            let ctx = ViewContext {
+                origins: Some(&snapshot.time_origins),
+                time_mode: TimeMode::Absolute,
+                zone: Zone::Utc,
+                ..ViewContext::default()
+            };
+            let first = snapshot.rows.first().unwrap();
+            let cell = ctx.time_cell(&first.timestamp);
+            // Frame 0 is the origin of the file: its time is the start time.
+            assert_eq!(cell, "2026-12-07 14:03:21.123000", "{format:?}");
+        }
+        // Writers without a start time (placeholder date, zero SYSTEMTIME,
+        // zero MDF4 start) give no mapping.
+        for format in [ImportFormat::Asc, ImportFormat::Blf, ImportFormat::Mdf4] {
+            let dir = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let log = write_log(dir.path(), format, 20);
+            let opened = open_in(&log, temp.path(), &CancelToken::new()).unwrap();
+            assert_eq!(opened.source.wall_hint(), None, "{format:?}");
+        }
     }
 
     #[test]

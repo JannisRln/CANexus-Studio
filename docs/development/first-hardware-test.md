@@ -43,9 +43,22 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    time filter takes whole milliseconds since the first frame (time filters
    saved by older versions are dropped on load). The
    **Columns** panel selects the time mode (relative, absolute wall clock,
-   delta to the previous row) and Hex/Dec for ID and data. Absolute shows `n/a`
-   because no source provides a wall-clock mapping yet; hardware time is the
-   driver clock (arbitrary epoch). Optional columns (hidden by default; enable
+   delta to the previous row) and Hex/Dec for ID and data. Absolute shows the
+   date and time (`2026-12-07 14:03:21.123456`, precision of the source clock)
+   in the host's local zone; the **UTC** checkbox next to the mode switches that
+   view to UTC. For a live capture the mapping is the host clock read when the
+   first frame of each clock was received, so the absolute value can be off by
+   the host receive latency (about milliseconds); differences between frames
+   keep the source precision. Hardware time itself stays the driver clock
+   (arbitrary epoch); Vector `timeStampSync` only flags hardware-synchronised
+   timestamps and is not a wall-clock source, so it is not used. The cell
+   tooltip and the Inspector name the mapping and its uncertainty. Check on
+   hardware: Absolute of the first row is within a few hundred ms of the PC
+   clock at start, later rows advance with the Relative column. Replays and
+   imports use the file's own start time (BLF header, MDF4 start, ASC `date`
+   line which has no zone and is shown as written, PCAPNG packet time); a file
+   without one shows `n/a` with an explanation. The Time filter and copy/export
+   are unchanged (relative time filter; copy uses what the view shows). Optional columns (hidden by default; enable
    them under **Columns**): Delta (to the previous
    frame with the same ID on the same channel, chronological only), Dir, Name
    (DBC message), DLC, Length (only where it differs from DLC), Flags
