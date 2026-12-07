@@ -485,7 +485,8 @@ impl AppService {
         if expires_at <= now {
             return Err(ErrorKind::ExpiredClient.into());
         }
-        self.clients.retain(|_, client| client.check_live(now).is_ok());
+        self.clients
+            .retain(|_, client| client.check_live(now).is_ok());
         if self.clients.len() == MAX_CLIENTS {
             return Err(ErrorKind::LimitReached.into());
         }

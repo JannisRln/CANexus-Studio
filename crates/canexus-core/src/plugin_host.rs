@@ -248,7 +248,7 @@ struct Instance<'project> {
     plugin_id: &'static str,
     client: ClientHandle,
     // Drop the lease before dropping plugin state, even on implicit disposal.
-    _lease: Arc<()>,
+    lease: Arc<()>,
     runtime: Box<dyn Runtime + 'project>,
     health: Health,
 }
@@ -461,7 +461,7 @@ impl<'project> Host<'project> {
             Instance {
                 plugin_id: manifest.id,
                 client,
-                _lease: lease,
+                lease,
                 runtime,
                 health: Health::default(),
             },
@@ -577,6 +577,7 @@ impl<'project> Host<'project> {
     pub fn close(&mut self, service: &mut AppService, handle: Handle) -> Result<(), Error> {
         let mut instance = self.instances.remove(&handle).ok_or(Error::StaleHandle)?;
         service.disconnect(instance.client);
+        drop(instance.lease);
         let result = instance.runtime.shutdown();
         let entry = self
             .plugins

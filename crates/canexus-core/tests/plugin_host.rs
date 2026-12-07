@@ -3,7 +3,7 @@
 use canexus_core::{
     app_service::{
         AppService, AuditAction, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply,
-        Scope, SERVICE_VERSION,
+        Scope, SessionHandle, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
@@ -642,4 +642,127 @@ fn action_service_quota_resets_and_implicit_disposal_releases_client_capacity() 
         2 * MAX_SERVICE_CALLS_PER_ACTION
     );
     assert_eq!(host.close_all(&mut service).closed, 1);
+}
+
+struct HealthProbe {
+    sessions: [SessionHandle; 2],
+}
+
+impl Runtime for HealthProbe {
+    fn invoke(
+        &mut self,
+        _: &str,
+        request: &[u8],
+        reply: &mut [u8],
+        context: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        let index = usize::from(request.first().copied().unwrap_or(0));
+        let session = self.sessions.get(index).ok_or(Fault(14))?;
+        reply[0] = match context.dispatch(Command::ReadHealth(*session)) {
+            Ok(Reply::Health(status)) if status.generation == session.generation() => 1,
+            Err(Error::Service(ErrorKind::PermissionDenied)) => 2,
+            Err(Error::Service(ErrorKind::StaleHandle)) => 3,
+            _ => return Err(Fault(15)),
+        };
+        Ok(1)
+    }
+}
+
+#[test]
+fn health_grants_are_generation_scoped_for_both_transport_providers() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + LIFETIME)
+        .unwrap();
+    let sessions = [ProviderId::VirtualCan, ProviderId::SyntheticEthernet].map(|provider| {
+        service
+            .grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(provider),
+            )
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                owner,
+                SERVICE_VERSION,
+                Command::StartCapture { project, provider },
+            )
+            .unwrap()
+        else {
+            panic!("expected capture session");
+        };
+        session
+    });
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(
+        Manifest {
+            capabilities: Capabilities {
+                discover_capture: false,
+                read_capture_health: true,
+            },
+            ..MANIFEST
+        },
+        || Ok(HealthProbe { sessions }),
+    )
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handle = host
+        .open(&mut service, requirement(), CONTRACT_VERSION, LIFETIME)
+        .unwrap();
+    assert_eq!(
+        host.grant(
+            &mut service,
+            handle,
+            Scope::Project(project),
+            Permission::Discover
+        ),
+        Err(Error::UndeclaredCapability)
+    );
+    let mut output = [0; 4];
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[0], &mut output),
+        Ok(1)
+    );
+    assert_eq!(output[0], 2);
+    host.grant(
+        &mut service,
+        handle,
+        Scope::Session(sessions[0]),
+        Permission::ReadHealth,
+    )
+    .unwrap();
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[0], &mut output),
+        Ok(1)
+    );
+    assert_eq!(output[0], 1);
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[1], &mut output),
+        Ok(1)
+    );
+    assert_eq!(output[0], 2);
+    host.grant(
+        &mut service,
+        handle,
+        Scope::Session(sessions[1]),
+        Permission::ReadHealth,
+    )
+    .unwrap();
+    service.stop_capture(sessions[0]).unwrap();
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[0], &mut output),
+        Ok(1)
+    );
+    assert_eq!(output[0], 3);
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[1], &mut output),
+        Ok(1)
+    );
+    assert_eq!(output[0], 1);
+    host.close_all(&mut service);
+    assert!(service.capture(sessions[1]).is_some());
+    service.stop_capture(sessions[1]).unwrap();
+    service.close_project(project);
 }

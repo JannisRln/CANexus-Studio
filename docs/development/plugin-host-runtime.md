@@ -74,7 +74,8 @@ They cover metadata and dependency rejection without factory execution,
 borrowed resources and independent instances, input/output bounds,
 diagnostic overwrite, real AppService permission/denial/revoke/audit,
 project close, failed factory cleanup, implicit disposal, bounded service
-attempts and shutdown errors. A service unit test proves dropped and expired
+attempts, exact generation-scoped health grants across virtual CAN and
+synthetic Ethernet, and shutdown errors. A service unit test proves dropped and expired
 lease denial without time-dependent sleeps. Run the
 locked Windows/Linux workspace CI; no local Rust toolchain is available.
 No task or requirement is marked Done/Verified.
