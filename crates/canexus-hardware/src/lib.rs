@@ -14,8 +14,99 @@ use libloading::Library;
 
 pub mod worker;
 
-const ABI: u32 = 1;
+const ABI: u32 = 2;
+
+/// Status codes the native adapters report in addition to vendor statuses
+/// (mirrors `CX_ERR_*` in `native/adapter.h`).
+pub mod status {
+    pub const UNSUPPORTED: u32 = 0xC000_0001;
+    pub const NO_INIT_ACCESS: u32 = 0xC000_0002;
+    pub const NOT_FOUND: u32 = 0xC000_0003;
+    pub const BAD_TIMING: u32 = 0xC000_0004;
+    pub const TX_DISABLED: u32 = 0xC000_0005;
+    pub const BAD_FRAME: u32 = 0xC000_0006;
+    pub const BUS_OFF: u32 = 0xC000_0007;
+    pub const CAPACITY: u32 = 0xC000_0008;
+    pub const DISCONNECTED: u32 = 0xC000_0009;
+    pub const IN_USE: u32 = 0xC000_000A;
+
+    /// Short human-readable text for an adapter-defined status; `None` for
+    /// vendor-defined values, which must be looked up in the vendor SDK.
+    #[must_use]
+    pub const fn describe(status: u32) -> Option<&'static str> {
+        Some(match status {
+            UNSUPPORTED => "not supported by this adapter",
+            NO_INIT_ACCESS => {
+                "channel is configured by another application (no init access); \
+                 close it or use listen-only"
+            }
+            NOT_FOUND => "channel not found; rediscover devices",
+            BAD_TIMING => "timing rejected by the adapter",
+            TX_DISABLED => "channel was not opened for transmission",
+            BAD_FRAME => "frame cannot be sent on this channel",
+            BUS_OFF => "controller is bus-off",
+            CAPACITY => "adapter capacity exceeded",
+            DISCONNECTED => "hardware is not present",
+            IN_USE => "channel is in use",
+            _ => return None,
+        })
+    }
+}
+
+const CAP_TX: u32 = 1;
+const CAP_NO_INIT: u32 = 2;
+
+/// How a channel is opened. Opening never arms transmission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpenMode {
+    /// Receive only; the controller stays silent (no ACK, no frames).
+    #[default]
+    ListenOnly,
+    /// Receive and transmit capable. Needs exclusive configuration rights;
+    /// transmission still requires an explicit per-session arm.
+    Transmit,
+}
+
+/// Properties of an opened channel.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChannelCaps {
+    /// The channel can transmit (still subject to arming).
+    pub transmit: bool,
+    /// Another application configures the channel: the requested timing was
+    /// not applied and the data shown is whatever that application set up.
+    pub shared_without_init: bool,
+}
 const MAX_CHANNELS: usize = 256;
+
+/// Environment variable naming the absolute path of the Vector shim.
+pub const VECTOR_SHIM_ENV: &str = "CANEXUS_VECTOR_SHIM";
+/// Environment variable naming the absolute path of the PCAN shim.
+pub const PCAN_SHIM_ENV: &str = "CANEXUS_PCAN_SHIM";
+
+/// Finds the native shim of a vendor: the environment variable
+/// ([`VECTOR_SHIM_ENV`] / [`PCAN_SHIM_ENV`]) wins; otherwise the library
+/// next to the running executable (`canexus_vector.dll`,
+/// `libcanexus_pcan.so`, ...). Returns an absolute path of an existing file
+/// or `None`. It never searches PATH or the working directory, so a planted
+/// library cannot be picked up implicitly. Loading it is still `unsafe`.
+#[must_use]
+pub fn locate_shim(vendor: Vendor) -> Option<std::path::PathBuf> {
+    let (variable, stem) = match vendor {
+        Vendor::Vector => (VECTOR_SHIM_ENV, "canexus_vector"),
+        Vendor::Pcan => (PCAN_SHIM_ENV, "canexus_pcan"),
+    };
+    if let Some(value) = std::env::var_os(variable) {
+        let path = std::path::PathBuf::from(value);
+        return (path.is_absolute() && path.is_file()).then_some(path);
+    }
+    let name = format!(
+        "{}{stem}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let path = std::env::current_exe().ok()?.parent()?.join(name);
+    path.is_file().then_some(path)
+}
 
 /// Manufacturer of the loaded adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,8 +210,15 @@ impl Default for Record {
 
 type Version = unsafe extern "C" fn() -> u32;
 type Discover = unsafe extern "C" fn(*mut Device, u32, *mut u32, *mut u32) -> i32;
-type Open =
-    unsafe extern "C" fn(*const Device, *const Timing, *mut *mut std::ffi::c_void, *mut u32) -> i32;
+type Open = unsafe extern "C" fn(
+    *const Device,
+    *const Timing,
+    u32,
+    *mut *mut std::ffi::c_void,
+    *mut u32,
+) -> i32;
+type Caps = unsafe extern "C" fn(*mut std::ffi::c_void) -> u32;
+type Transmit = unsafe extern "C" fn(*mut std::ffi::c_void, *const Record, *mut u32) -> i32;
 type Read = unsafe extern "C" fn(*mut std::ffi::c_void, *mut Record, *mut u32) -> i32;
 type Close = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32;
 
@@ -138,6 +236,23 @@ pub enum Error {
     Closed,
     Faulted,
     Session(SessionError),
+    /// Transmission was not armed for this channel in this session.
+    TxDisarmed,
+    /// The channel was opened listen-only (or the adapter has no TX).
+    TxUnavailable,
+    /// The frame cannot be sent on this channel (for example FD on Classic).
+    FrameNotSupported,
+}
+
+/// Result of handing a frame to the driver without blocking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxOutcome {
+    /// Accepted by the driver transmit queue. This is not bus completion;
+    /// the completion arrives as a Tx-direction frame from [`Channel::poll`].
+    Accepted,
+    /// The driver queue is full; nothing was queued. The caller reports the
+    /// failure and does not spin.
+    QueueFull,
 }
 
 /// Receive result. Overflow and bus errors are not ordinary CAN frames.
@@ -156,6 +271,8 @@ struct Api {
     open: Open,
     read: Read,
     close: Close,
+    caps: Caps,
+    transmit: Transmit,
     vendor: Vendor,
 }
 
@@ -175,7 +292,7 @@ impl Adapter {
         // SAFETY: trust and ABI compatibility are required from the caller.
         let library = unsafe { Library::new(path) }.map_err(Error::Load)?;
         // SAFETY: symbols are copied while the owning library remains alive.
-        let (version, vendor, discover, open, read, close) = unsafe {
+        let (version, vendor, discover, open, read, close, caps, transmit) = unsafe {
             (
                 *library
                     .get::<Version>(b"cx_version\0")
@@ -189,6 +306,10 @@ impl Adapter {
                 *library.get::<Open>(b"cx_open\0").map_err(Error::Load)?,
                 *library.get::<Read>(b"cx_read\0").map_err(Error::Load)?,
                 *library.get::<Close>(b"cx_close\0").map_err(Error::Load)?,
+                *library.get::<Caps>(b"cx_caps\0").map_err(Error::Load)?,
+                *library
+                    .get::<Transmit>(b"cx_transmit\0")
+                    .map_err(Error::Load)?,
             )
         };
         // SAFETY: the trusted adapter provides the version and vendor functions.
@@ -206,6 +327,8 @@ impl Adapter {
             open,
             read,
             close,
+            caps,
+            transmit,
             vendor,
         })))
     }
@@ -236,7 +359,7 @@ impl Adapter {
         Ok(devices[..count as usize].to_vec())
     }
 
-    /// Opens a receive-only physical channel; use a fresh source and clock domain
+    /// Opens a listen-only physical channel; use a fresh source and clock domain
     /// per capture lifetime. Run all native calls on a non-GUI worker.
     pub fn open(
         &self,
@@ -246,18 +369,48 @@ impl Adapter {
         channel: ChannelId,
         domain: ClockDomainId,
     ) -> Result<Channel, Error> {
+        self.open_with_mode(
+            device,
+            timing,
+            OpenMode::ListenOnly,
+            source,
+            channel,
+            domain,
+        )
+    }
+
+    /// Opens a physical channel. [`OpenMode::Transmit`] never arms the channel:
+    /// call [`Channel::arm_tx`] explicitly, per session, before sending.
+    /// Listen-only opens on a channel owned by another application succeed in
+    /// shared mode ([`ChannelCaps::shared_without_init`]); transmit opens fail
+    /// with [`status::NO_INIT_ACCESS`].
+    pub fn open_with_mode(
+        &self,
+        device: Device,
+        timing: Timing,
+        mode: OpenMode,
+        source: SourceId,
+        channel: ChannelId,
+        domain: ClockDomainId,
+    ) -> Result<Channel, Error> {
         if !timing.valid() || (timing.data_bitrate != 0 && !device.supports_fd()) {
             return Err(Error::InvalidTiming);
         }
         let mut handle = std::ptr::null_mut();
         let mut status = 0;
+        let native_mode = u32::from(mode == OpenMode::Transmit);
         // SAFETY: input and output objects live through the synchronous call.
-        if unsafe { (self.0.open)(&device, &timing, &mut handle, &mut status) } != 0 {
+        let result =
+            unsafe { (self.0.open)(&device, &timing, native_mode, &mut handle, &mut status) };
+        if result != 0 {
             return Err(Error::Driver(status));
         }
-        Ok(Channel {
+        let handle = NonNull::new(handle).ok_or(Error::InvalidRecord)?;
+        // SAFETY: the handle was just returned by this library's open.
+        let bits = unsafe { (self.0.caps)(handle.as_ptr()) };
+        let mut port = Channel {
             api: Arc::clone(&self.0),
-            handle: Some(NonNull::new(handle).ok_or(Error::InvalidRecord)?),
+            handle: Some(handle),
             source,
             channel,
             domain,
@@ -265,11 +418,26 @@ impl Adapter {
             last_ticks: None,
             discontinuous: false,
             faulted: false,
-        })
+            fd: timing.data_bitrate != 0,
+            caps: ChannelCaps {
+                transmit: bits & CAP_TX != 0,
+                shared_without_init: bits & CAP_NO_INIT != 0,
+            },
+            armed: false,
+        };
+        if mode == OpenMode::Transmit && !port.caps.transmit {
+            // Dropping closes the handle; never hand out a channel that
+            // silently lacks the requested capability.
+            return Err(Error::Driver(status::UNSUPPORTED));
+        }
+        if mode == OpenMode::ListenOnly {
+            port.caps.transmit = false;
+        }
+        Ok(port)
     }
 }
 
-/// Single-owner receive context. Construct and use it on the capture worker.
+/// Single-owner receive/transmit context. Construct and use it on the worker.
 pub struct Channel {
     api: Arc<Api>,
     handle: Option<NonNull<std::ffi::c_void>>,
@@ -280,9 +448,75 @@ pub struct Channel {
     last_ticks: Option<u64>,
     discontinuous: bool,
     faulted: bool,
+    fd: bool,
+    caps: ChannelCaps,
+    armed: bool,
 }
 
 impl Channel {
+    /// Capabilities negotiated at open.
+    pub fn caps(&self) -> ChannelCaps {
+        self.caps
+    }
+
+    /// Whether transmission is armed on this channel object.
+    pub fn is_tx_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Explicitly arms transmission for the lifetime of this channel object.
+    /// Never called implicitly; a new channel is always disarmed (DEV-DEC-016).
+    pub fn arm_tx(&mut self) -> Result<(), Error> {
+        if !self.caps.transmit {
+            return Err(Error::TxUnavailable);
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    /// Disarms transmission; always possible.
+    pub fn disarm_tx(&mut self) {
+        self.armed = false;
+    }
+
+    /// Hands one frame to the driver without blocking. Refused unless the
+    /// channel was opened with [`OpenMode::Transmit`] and armed.
+    pub fn transmit(&mut self, frame: &CanFrame) -> Result<TxOutcome, Error> {
+        let handle = self.handle.ok_or(Error::Closed)?;
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
+        if !self.caps.transmit {
+            return Err(Error::TxUnavailable);
+        }
+        if !self.armed {
+            return Err(Error::TxDisarmed);
+        }
+        let flags = frame.flags();
+        let fd = flags.format == CanFormat::Fd;
+        if (fd && !self.fd) || flags.error_state_indicator {
+            return Err(Error::FrameNotSupported);
+        }
+        let mut record = Record {
+            id: frame.id().raw(),
+            dlc: frame.dlc(),
+            flags: u8::from(frame.id().is_extended())
+                | if fd { 2 } else { 0 }
+                | if flags.bit_rate_switch { 4 } else { 0 }
+                | if flags.remote { 32 } else { 0 },
+            ..Record::default()
+        };
+        let data = frame.data();
+        record.data[..data.len()].copy_from_slice(data);
+        let mut status = 0;
+        // SAFETY: the handle is uniquely owned; the record outlives the call.
+        match unsafe { (self.api.transmit)(handle.as_ptr(), &record, &mut status) } {
+            0 => Ok(TxOutcome::Accepted),
+            1 => Ok(TxOutcome::QueueFull),
+            _ => Err(Error::Driver(status)),
+        }
+    }
+
     /// Polls one driver event without waiting for a frame.
     pub fn poll(&mut self) -> Result<Poll, Error> {
         let handle = self.handle.ok_or(Error::Closed)?;

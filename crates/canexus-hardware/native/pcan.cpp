@@ -32,7 +32,7 @@ int32_t discover(Device* devices, uint32_t capacity, uint32_t* count, uint32_t* 
     *count = 0;
     *status = CAN_GetValue(PCAN_NONEBUS, PCAN_ATTACHED_CHANNELS_COUNT, &n, sizeof(n));
     if (*status != PCAN_ERROR_OK) return -1;
-    if (n > capacity || n > 256) return -1;
+    if (n > capacity || n > 256) { *status = CX_ERR_CAPACITY; return -1; }
     if (n == 0) return 0;
     TPCANChannelInformation info[256]{};
     *status = CAN_GetValue(PCAN_NONEBUS, PCAN_ATTACHED_CHANNELS, info,
@@ -71,7 +71,7 @@ int32_t read_status(uint32_t status) {
     return -1;
 }
 }
-CX_EXPORT uint32_t cx_version() { return 1; }
+CX_EXPORT uint32_t cx_version() { return 2; }
 CX_EXPORT uint32_t cx_vendor() { return 2; }
 
 CX_EXPORT int32_t cx_discover(Device* devices, uint32_t capacity, uint32_t* count,
@@ -80,10 +80,14 @@ CX_EXPORT int32_t cx_discover(Device* devices, uint32_t capacity, uint32_t* coun
     return discover(devices, capacity, count, status);
 }
 
-CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, void** handle,
-                          uint32_t* status) {
+CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t mode,
+                          void** handle, uint32_t* status) {
     std::lock_guard<std::mutex> lock(gate);
     *handle = nullptr;
+    *status = 0;
+    // PCAN transmission is intentionally not implemented: the channel is
+    // always opened listen-only and verified. Refuse clearly, never silently.
+    if (mode != CX_MODE_LISTEN_ONLY) { *status = CX_ERR_UNSUPPORTED; return -1; }
     Device devices[256]{};
     uint32_t count = 0;
     if (discover(devices, 256, &count, status)) return -1;
@@ -94,17 +98,21 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, void** han
             d.controller == device->controller && (!timing->data_bitrate || d.capabilities))
             found = true;
     }
-    if (!found || device->channel > 0xffff || device->channel == PCAN_NONEBUS) return -1;
+    if (!found || device->channel > 0xffff || device->channel == PCAN_NONEBUS) {
+        *status = CX_ERR_NOT_FOUND;
+        return -1;
+    }
     auto channel = static_cast<TPCANHandle>(device->channel);
     unsigned slot = 256;
     for (unsigned i = 0; i < 256; ++i) {
-        if (active[i] == channel) return -1;
+        if (active[i] == channel) { *status = CX_ERR_IN_USE; return -1; }
         if (active[i] == 0 && slot == 256) slot = i;
     }
-    if (slot == 256) return -1;
+    if (slot == 256) { *status = CX_ERR_CAPACITY; return -1; }
     DWORD condition = 0;
     *status = CAN_GetValue(channel, PCAN_CHANNEL_CONDITION, &condition, sizeof(condition));
-    if (*status || condition != PCAN_CHANNEL_AVAILABLE) return -1;
+    if (*status) return -1;
+    if (condition != PCAN_CHANNEL_AVAILABLE) { *status = CX_ERR_IN_USE; return -1; }
     DWORD listen = PCAN_PARAMETER_ON;
     *status = CAN_SetValue(channel, PCAN_LISTEN_ONLY, &listen, sizeof(listen));
     if (*status) return -1;
@@ -117,11 +125,14 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, void** han
             timing->clock_hz, timing->nominal_brp, timing->nominal_tseg1,
             timing->nominal_tseg2, timing->nominal_sjw, timing->data_brp,
             timing->data_tseg1, timing->data_tseg2, timing->data_sjw);
-        if (n < 0 || static_cast<unsigned>(n) >= sizeof(config)) return -1;
+        if (n < 0 || static_cast<unsigned>(n) >= sizeof(config)) {
+            *status = CX_ERR_BAD_TIMING;
+            return -1;
+        }
         *status = CAN_InitializeFD(channel, config);
     } else {
         auto baud = classic_rate(timing->nominal_bitrate);
-        if (baud == 0xffff) return -1;
+        if (baud == 0xffff) { *status = CX_ERR_BAD_TIMING; return -1; }
         *status = CAN_Initialize(channel, baud, 0, 0, 0);
     }
     if (*status != PCAN_ERROR_OK) {
@@ -131,14 +142,22 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, void** han
     listen = 0;
     *status = CAN_GetValue(channel, PCAN_LISTEN_ONLY, &listen, sizeof(listen));
     if (*status || listen != PCAN_PARAMETER_ON) {
+        if (!*status) *status = CX_ERR_UNSUPPORTED;
         CAN_Uninitialize(channel);
         return -1;
     }
     auto* context = new (std::nothrow) Context{channel, fd};
-    if (!context) { CAN_Uninitialize(channel); return -1; }
+    if (!context) { CAN_Uninitialize(channel); *status = CX_ERR_CAPACITY; return -1; }
     active[slot] = channel;
     *handle = context;
     return 0;
+}
+
+CX_EXPORT uint32_t cx_caps(void*) { return 0; }
+
+CX_EXPORT int32_t cx_transmit(void*, const Record*, uint32_t* status) {
+    *status = CX_ERR_TX_DISABLED;
+    return -1;
 }
 
 CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {

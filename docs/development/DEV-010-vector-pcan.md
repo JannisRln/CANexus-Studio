@@ -14,8 +14,12 @@ types confined to C++. Only the hardware crate contains Rust unsafe code;
 the Core's existing forbid-unsafe policy remains unchanged. This is in-process,
 not an isolation/security boundary. No Python or IPC in the receive path.
 
-- Vector XL: Windows; XL driver enumeration, exclusive init permission, Classic
-  and ISO FD timing, silent mode, raw driver nanoseconds.
+- Vector XL: Windows; XL driver enumeration, init-access permission, Classic
+  and ISO FD timing, silent mode (listen) or normal mode (transmit), raw
+  driver nanoseconds. If another application (for example CANoe) owns the
+  channel, a listen-only open joins it in shared mode without applying the
+  requested timing (`ChannelCaps::shared_without_init`); a transmit open fails
+  with `status::NO_INIT_ACCESS`.
 - PEAK: Windows/Linux with installed PCAN-Basic API and compatible driver;
   attached channel enumeration, available-channel check, listen-only mode
   before initialization and verified afterwards, Classic and ISO FD,
@@ -30,10 +34,134 @@ not an isolation/security boundary. No Python or IPC in the receive path.
   on fatal status.
   Driver-reported overflow has unknown count; if a frame arrives with a Vector
   overflow flag it is discarded conservatively and not reported as a frame.
-- No physical TX API is exposed: DEV-017/012 permission/scheduler integration
-  and hardware safety acceptance remain pending. No automatic reconnect.
+- Vector transmission (ABI revision 2): see "Transmission" below. PCAN
+  transmission is deliberately not implemented and refused with
+  `status::UNSUPPORTED`. No automatic reconnect.
   Clock origin comes from vendor timestamps; synchronization, accuracy and
   hardware-vs-driver implementation must be confirmed on each device.
+
+## Transmission (Vector, ABI revision 2)
+
+Layering: the scheduler (`canexus_core::transmit`, sans-IO) produces
+`TxRequest`s; the host passes them to `worker::TxHandle::submit`; the
+hardware worker thread (the only thread that touches the driver) executes
+them and returns `TxReport`s which the host feeds back through
+`TxScheduler::confirm` / `fail`. The UI thread never calls the driver.
+
+Safety (DEV-DEC-016): `CaptureWorker` always starts disarmed, `open` never
+arms, nothing arms implicitly or persists. `TxHandle::arm()` is the explicit
+per-session act (the UI's per-channel physical confirmation maps to
+`TxAuthorization::with_allow_physical`). Arming is re-checked by the worker
+before every frame; `disarm()` is always possible and queued frames are then
+reported `Disarmed` without being sent. A worker opened with
+`OpenMode::ListenOnly` refuses `arm()` (`TxFault::RxOnly`).
+
+- Frames: Classic and FD, standard/extended, RTR (Classic), BRS. ESI is
+  refused; FD frames are refused on a Classic-timed channel before the driver.
+  Classic ports transmit with `xlCanTransmit`; FD ports with
+  `xlCanTransmitEx` (it requires a V4 port, so it is not used for Classic).
+- Non-blocking: the driver queue being full is reported as
+  `TxFault::QueueFull` (nothing queued, no retry or spin); the host queue is
+  bounded (`TX_QUEUE_CAPACITY`), reports are bounded (`TX_REPORT_CAPACITY`,
+  drops are counted in `Health::tx_reports_dropped`).
+- Meaning of success: `TxReport::result == Ok` means the driver queue
+  accepted the frame. The bus-level result is the Tx-direction echo
+  (`XL_CAN_EV_TAG_TX_OK` / `XL_CAN_MSG_FLAG_TX_COMPLETED`) that arrives through
+  the normal receive path with a hardware timestamp. Confirm the scheduler
+  with `TimestampOrigin::Host` and do not synthesize a second Tx event.
+- Errors: bus-off is a health report (not a fatal capture fault) and makes
+  further transmissions fail with `TxFault::BusOff`; unplugged hardware maps
+  to `Disconnected`; other statuses are `Driver(code)`.
+- Transmit mode sets normal output mode explicitly (the driver may keep a
+  previous silent mode); listen mode sets silent mode explicitly when init
+  access is granted.
+- PCAN: `Transmit` open returns `status::UNSUPPORTED` (the shim opens listen-only
+  and verifies it). CAN_Write/CAN_WriteFD needs listen-only handling, echo
+  frame configuration and bus-load limits that cannot be validated here.
+
+### API for the GUI/session layer
+
+```rust
+let adapter = unsafe { Adapter::load(&locate_shim(Vendor::Vector).ok_or(..)?) }?;
+let devices = adapter.discover()?;                 // Vec<Device>, rediscover before open
+let mut worker = CaptureWorker::start(adapter, WorkerConfig {
+    device, timing, mode: OpenMode::Transmit /* or ListenOnly */,
+    source, channel, domain }, session.input())?;
+let tx = worker.tx();          // cloneable TxHandle; hand to the scheduler host
+tx.arm()?;                     // explicit, per session; tx.disarm() always works
+tx.submit(request.request, request.frame)?;      // Err(Disarmed|QueueFull|RxOnly|..)
+for r in tx.take_reports(64) {                   // feed the scheduler
+    match r.result { Ok(()) => scheduler.confirm(r.request, now, TimestampOrigin::Host),
+                     Err(f) => scheduler.fail(r.request, f.failure()) }
+}
+let health = worker.health();  // phase, caps, tx_armed, tx_accepted, tx_failed, ...
+worker.stop()?;                // closes the channel; joins the thread
+```
+
+Open failures arrive asynchronously in `health().fault` (with
+`last_driver_status`; `status::describe` renders adapter statuses).
+
+## Windows developer guide (Vector VN16xx)
+
+Prerequisites: Windows 10/11 x64; Vector driver and XL Driver Library runtime
+(`vxlapi64.dll`, installed with the Vector Driver Setup) and a VN16xx
+connected; Vector XL Driver Library SDK (headers and `vxlapi64.lib`, from
+Vector's download area; not redistributed here); Visual Studio 2022 Build
+Tools (MSVC x64), CMake >= 3.18, Rust 1.100 (the CI toolchain).
+
+```powershell
+# 1. Build the shim (x64 Developer PowerShell). Adjust the SDK path.
+$sdk = "C:\Users\Public\Documents\Vector\XL Driver Library 20.30.14\bin"
+cmake -S crates/canexus-hardware/native -B build/native -A x64 `
+  -DCX_VECTOR=ON -DVECTOR_INCLUDE_DIR="$sdk" -DVECTOR_LIBRARY="$sdk\vxlapi64.lib"
+cmake --build build/native --config Release
+# -> build\native\Release\canexus_vector.dll
+```
+
+The shim imports `vxlapi64.dll` at load time; if it is missing,
+`Adapter::load` fails with a load error instead of crashing.
+
+How Rust finds the shim: `locate_shim(Vendor::Vector)` uses, in order, the
+absolute path in `CANEXUS_VECTOR_SHIM`, otherwise `canexus_vector.dll` next to
+the running executable. PATH and the working directory are never searched.
+`Adapter::load` itself requires an absolute path and is `unsafe` (trusted
+library).
+
+```powershell
+$env:CANEXUS_VECTOR_SHIM = "$PWD\build\native\Release\canexus_vector.dll"
+# Discover (prints channel index, serial number as device-id, controller):
+cargo run --locked -p canexus-hardware --example hardware_probe -- vector
+# RX smoke (listen-only, silent): channel device-id controller bitrate seconds
+cargo run --locked -p canexus-hardware --example hardware_probe -- vector 0 12345 0 500000 10
+# TX smoke: opens in normal mode, shows the disarmed refusal, then (only with
+# --arm-tx) sends one frame 0x123 DE AD BE EF and prints the Tx echo.
+# Use a bench bus with a second node (ACK) and termination, never a vehicle.
+cargo run --locked -p canexus-hardware --example hardware_probe -- vector 0 12345 0 500000 5 --tx --arm-tx
+```
+
+If CANoe/another tool has the channel open, the RX run still works in shared
+mode (the probe prints a note and the bitrate is the other tool's); `--tx`
+fails with "no init access": close the other application or use another
+channel.
+
+Native contract (no SDK, any OS), as run by the CI workflow:
+
+```sh
+cmake -S crates/canexus-hardware/native -B build/native-contract -DCX_MOCK=ON
+cmake --build build/native-contract --config Release
+CANEXUS_TEST_SHIM=$PWD/build/native-contract/libcanexus_mock.so \
+  cargo test --locked -p canexus-hardware -- --include-ignored
+```
+
+Verified without hardware: the Rust ABI, arming rules, worker/scheduler
+round trip, shared-mode and error mapping against the mock;
+`vector.cpp` was only syntax-checked against a hand-written stub, never
+compiled against the real `vxlapi.h`. Unverified until a VN16xx run:
+real struct/constant names, V4 receive-queue size (256 KiB requested for FD;
+may need tuning), whether `xlCanSetChannelMode` TX acknowledges apply on the
+used firmware, timestamp domain (`timeStampSync` for FD vs raw `timeStamp`
+for Classic), echo events, bus-off recovery, behaviour at high load and
+shared-channel semantics with CANoe.
 
 ## Build and verification
 
@@ -56,13 +184,12 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-No local Rust toolchain, vendor SDK or physical hardware available in the
-authoring environment. CI and native SDK compilation are not yet verified.
-Do not mark DEV-010 Done. Before physical acceptance, build both shims with
+No vendor SDK or physical hardware was available while authoring. Do not
+mark DEV-010 Done. Before physical acceptance, build both shims with
 the actual SDKs, exercise discovery and removal on named VN and PCAN models,
 connect a controlled test bus with another node generating Classic and FD
 traffic (including BRS, RTR and 64 bytes), compare with reference capture,
-verify no ACK/TX from the silent adapter, force overflow, bus-off/disconnect,
+verify no ACK/TX from the silent (listen-only) adapter, then TX single/cyclic/FD with a second node, queue-full and bus-off behaviour, force overflow, bus-off/disconnect,
 close/reopen, independent channel clocks, and benchmark loss and latency.
 No blanket Vector Linux claim.
 
@@ -70,7 +197,7 @@ No blanket Vector Linux claim.
 |---|---|---|
 | REQ-HAL-001/003/007 | Native discovery, RX, lifecycle, two vendors | Partial; SDK compilation, physical validation, TX and SocketCAN pending |
 | REQ-HAL-004/005 | Native status, timing, timestamps, silent mode | Partial; dedicated hardware health snapshot, vendor fault testing pending |
-| REQ-HAL-006 | Listen-only, init permission, explicit close | Partial; hardware TX authorization remains absent |
+| REQ-HAL-006 / REQ-TX | Listen-only, init permission, explicit close; Vector TX behind per-session arm (DEV-DEC-016) | Partial; hardware acceptance pending; GUI integration pending |
 | REQ-HAL-008 | Device identity rechecked, logical channel supplied by caller | Partial; local mapping persistence DEV-029 |
 | REQ-CORE-004 / REQ-TIME-001 | Raw clock ticks, domain, direction, typed ID | Partial; decode tests added, physical clock evidence pending |
 | REQ-CORE-002/003 | Existing bounded CaptureInput | Partial; dedicated worker and separate health, performance evidence pending |

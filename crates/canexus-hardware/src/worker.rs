@@ -1,34 +1,211 @@
 //! Dedicated receive worker and independent hardware health snapshot.
 
 use std::{
+    collections::VecDeque,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
-    thread::{self, JoinHandle},
-    time::Duration,
+    thread::{self, JoinHandle, Thread},
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
-    can::CanFrameError,
+    can::{CanFrame, CanFrameError},
     event::ChannelId,
     ingest::IngestError,
     session::{CaptureInput, SessionError},
     time::ClockDomainId,
+    transmit::{RequestId, TxFailure},
     SourceId,
 };
 
-use crate::{Adapter, Device, Error, Poll, Timing};
+use crate::{status, Adapter, ChannelCaps, Device, Error, OpenMode, Poll, Timing, TxOutcome};
 
 const MAX_DRAIN: usize = 256;
+const MAX_TX_PER_ITERATION: usize = 32;
+/// Maximum frames waiting for the worker; further submissions are refused.
+pub const TX_QUEUE_CAPACITY: usize = 256;
+/// Maximum unread reports; older ones are dropped and counted.
+pub const TX_REPORT_CAPACITY: usize = 1024;
 const IDLE_WAIT: Duration = Duration::from_millis(1);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A poisoned lock only means another thread panicked; the bounded queues
+    // stay structurally valid, so keep going instead of panicking here.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Why a frame was not (or could not be) transmitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxFault {
+    /// Transmission is not armed (never armed, disarmed, or worker ended).
+    Disarmed,
+    /// The worker was opened listen-only.
+    RxOnly,
+    /// The host-side queue or the driver queue is full; nothing was sent.
+    QueueFull,
+    /// The controller is bus-off.
+    BusOff,
+    /// The hardware is gone or the worker has stopped.
+    Disconnected,
+    /// The frame cannot be sent on this channel.
+    InvalidFrame,
+    /// Vendor or adapter status.
+    Driver(u32),
+}
+
+impl TxFault {
+    /// Maps to the scheduler's failure vocabulary.
+    #[must_use]
+    pub const fn failure(self) -> TxFailure {
+        match self {
+            Self::BusOff => TxFailure::BusError,
+            Self::Disconnected => TxFailure::Disconnected,
+            _ => TxFailure::Rejected,
+        }
+    }
+}
+
+/// Outcome of one request, to be fed back to the scheduler
+/// (`confirm` with `TimestampOrigin::Host`, or `fail(request, fault.failure())`).
+///
+/// `Ok` means the driver accepted the frame, not that it reached the bus; the
+/// bus-level completion is the Tx-direction frame delivered through the
+/// capture path with a hardware timestamp. Do not synthesize a second Tx event.
+#[derive(Clone, Copy, Debug)]
+pub struct TxReport {
+    pub request: RequestId,
+    pub at: Instant,
+    pub result: Result<(), TxFault>,
+}
+
+struct TxJob {
+    request: RequestId,
+    frame: CanFrame,
+}
+
+struct TxShared {
+    /// Whether the worker was opened with [`OpenMode::Transmit`].
+    allowed: bool,
+    armed: AtomicBool,
+    closed: AtomicBool,
+    queue: Mutex<VecDeque<TxJob>>,
+    reports: Mutex<VecDeque<TxReport>>,
+    dropped_reports: Mutex<u64>,
+    worker: Mutex<Option<Thread>>,
+}
+
+impl TxShared {
+    fn wake(&self) {
+        if let Some(thread) = lock(&self.worker).as_ref() {
+            thread.unpark();
+        }
+    }
+
+    fn report(&self, request: RequestId, result: Result<(), TxFault>) {
+        let mut reports = lock(&self.reports);
+        if reports.len() >= TX_REPORT_CAPACITY {
+            reports.pop_front();
+            let mut dropped = lock(&self.dropped_reports);
+            *dropped = dropped.saturating_add(1);
+        }
+        reports.push_back(TxReport {
+            request,
+            at: Instant::now(),
+            result,
+        });
+    }
+}
+
+/// Thread-safe control surface for transmission. The UI and the scheduler
+/// host use it; they never call the driver. Every worker starts disarmed and
+/// nothing arms it implicitly (DEV-DEC-016); arming is per session and is not
+/// persisted.
+#[derive(Clone)]
+pub struct TxHandle(Arc<TxShared>);
+
+impl TxHandle {
+    /// Whether this worker can ever transmit (opened with `OpenMode::Transmit`).
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.0.allowed && !self.0.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether transmission is currently armed.
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.0.armed.load(Ordering::Acquire) && self.is_available()
+    }
+
+    /// Arms transmission for this session. Fails for listen-only workers and
+    /// after the worker ended.
+    pub fn arm(&self) -> Result<(), TxFault> {
+        if !self.0.allowed {
+            return Err(TxFault::RxOnly);
+        }
+        if self.0.closed.load(Ordering::Acquire) {
+            return Err(TxFault::Disconnected);
+        }
+        self.0.armed.store(true, Ordering::Release);
+        self.0.wake();
+        Ok(())
+    }
+
+    /// Disarms immediately; queued frames are reported as `Disarmed` without
+    /// being sent. Always available.
+    pub fn disarm(&self) {
+        self.0.armed.store(false, Ordering::Release);
+        self.0.wake();
+    }
+
+    /// Queues one frame for the worker. Never blocks and never touches the
+    /// driver. Refused unless armed.
+    pub fn submit(&self, request: RequestId, frame: CanFrame) -> Result<(), TxFault> {
+        if !self.0.allowed {
+            return Err(TxFault::RxOnly);
+        }
+        if self.0.closed.load(Ordering::Acquire) {
+            return Err(TxFault::Disconnected);
+        }
+        if !self.0.armed.load(Ordering::Acquire) {
+            return Err(TxFault::Disarmed);
+        }
+        {
+            let mut queue = lock(&self.0.queue);
+            if queue.len() >= TX_QUEUE_CAPACITY {
+                return Err(TxFault::QueueFull);
+            }
+            queue.push_back(TxJob { request, frame });
+        }
+        self.0.wake();
+        Ok(())
+    }
+
+    /// Takes at most `max` reports, oldest first.
+    pub fn take_reports(&self, max: usize) -> Vec<TxReport> {
+        let mut reports = lock(&self.0.reports);
+        let count = max.min(reports.len());
+        reports.drain(..count).collect()
+    }
+
+    /// Frames waiting for the worker.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        lock(&self.0.queue).len()
+    }
+}
 
 /// Resolved physical-to-logical mapping for one capture lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkerConfig {
     pub device: Device,
     pub timing: Timing,
+    /// `ListenOnly` never transmits; `Transmit` still starts disarmed.
+    pub mode: OpenMode,
     pub source: SourceId,
     pub channel: ChannelId,
     pub domain: ClockDomainId,
@@ -81,6 +258,18 @@ pub struct Health {
     pub last_driver_status: Option<u32>,
     pub fault: Option<Fault>,
     pub close_fault: Option<Fault>,
+    /// Negotiated channel properties once the channel is open.
+    pub caps: Option<ChannelCaps>,
+    pub tx_armed: bool,
+    /// Frames the driver accepted (not bus completions).
+    pub tx_accepted: u64,
+    /// Frames refused or failed (including disarmed and queue full).
+    pub tx_failed: u64,
+    /// Subset of `tx_failed`: the driver queue was full.
+    pub tx_queue_full: u64,
+    /// Reports dropped because they were not read in time.
+    pub tx_reports_dropped: u64,
+    pub last_tx_status: Option<u32>,
 }
 
 impl Default for Health {
@@ -96,6 +285,13 @@ impl Default for Health {
             last_driver_status: None,
             fault: None,
             close_fault: None,
+            caps: None,
+            tx_armed: false,
+            tx_accepted: 0,
+            tx_failed: 0,
+            tx_queue_full: 0,
+            tx_reports_dropped: 0,
+            last_tx_status: None,
         }
     }
 }
@@ -105,6 +301,7 @@ impl Default for Health {
 pub struct CaptureWorker {
     cancel: Arc<AtomicBool>,
     health: Arc<Mutex<Health>>,
+    tx: TxHandle,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -115,19 +312,48 @@ impl CaptureWorker {
         let health = Arc::new(Mutex::new(Health::default()));
         let worker_cancel = Arc::clone(&cancel);
         let worker_health = Arc::clone(&health);
+        let shared = Arc::new(TxShared {
+            allowed: config.mode == OpenMode::Transmit,
+            armed: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+            reports: Mutex::new(VecDeque::new()),
+            dropped_reports: Mutex::new(0),
+            worker: Mutex::new(None),
+        });
+        let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
-            .name("canexus-hardware-rx".into())
-            .spawn(move || run(adapter, config, input, &worker_cancel, &worker_health))?;
+            .name("canexus-hardware".into())
+            .spawn(move || {
+                run(
+                    adapter,
+                    config,
+                    input,
+                    &worker_cancel,
+                    &worker_health,
+                    &worker_shared,
+                );
+            })?;
+        *lock(&shared.worker) = Some(thread.thread().clone());
         Ok(Self {
             cancel,
             health,
+            tx: TxHandle(shared),
             thread: Some(thread),
         })
     }
 
+    /// Transmission control surface; clone it into the scheduler host.
+    pub fn tx(&self) -> TxHandle {
+        self.tx.clone()
+    }
+
     /// Reads the latest health even when subscriber queues are full.
     pub fn health(&self) -> Health {
-        *self.health.lock().expect("hardware health")
+        let mut health = *lock(&self.health);
+        health.tx_armed = self.tx.is_armed();
+        health.tx_reports_dropped = *lock(&self.tx.0.dropped_reports);
+        health
     }
 
     /// Requests cancellation without blocking the caller.
@@ -158,7 +384,69 @@ impl Drop for CaptureWorker {
 }
 
 fn publish(shared: &Mutex<Health>, health: Health) {
-    *shared.lock().expect("hardware health") = health;
+    *lock(shared) = health;
+}
+
+/// Executes queued frames on the worker thread, the only place that calls
+/// the driver transmit function. Arming is re-checked before every frame.
+fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) {
+    for _ in 0..MAX_TX_PER_ITERATION {
+        let Some(job) = lock(&tx.queue).pop_front() else {
+            break;
+        };
+        let armed = tx.armed.load(Ordering::Acquire);
+        if !armed {
+            channel.disarm_tx();
+            health.tx_failed = health.tx_failed.saturating_add(1);
+            tx.report(job.request, Err(TxFault::Disarmed));
+            continue;
+        }
+        if !channel.is_tx_armed() && channel.arm_tx().is_err() {
+            health.tx_failed = health.tx_failed.saturating_add(1);
+            tx.report(job.request, Err(TxFault::RxOnly));
+            continue;
+        }
+        let result = match channel.transmit(&job.frame) {
+            Ok(TxOutcome::Accepted) => {
+                health.tx_accepted = health.tx_accepted.saturating_add(1);
+                Ok(())
+            }
+            Ok(TxOutcome::QueueFull) => {
+                health.tx_queue_full = health.tx_queue_full.saturating_add(1);
+                Err(TxFault::QueueFull)
+            }
+            Err(Error::Driver(code)) => {
+                health.last_tx_status = Some(code);
+                Err(match code {
+                    status::BUS_OFF => TxFault::BusOff,
+                    status::DISCONNECTED => TxFault::Disconnected,
+                    status::BAD_FRAME => TxFault::InvalidFrame,
+                    other => TxFault::Driver(other),
+                })
+            }
+            Err(Error::TxDisarmed) => Err(TxFault::Disarmed),
+            Err(Error::TxUnavailable) => Err(TxFault::RxOnly),
+            Err(Error::FrameNotSupported) => Err(TxFault::InvalidFrame),
+            Err(_) => Err(TxFault::Disconnected),
+        };
+        if result.is_err() {
+            health.tx_failed = health.tx_failed.saturating_add(1);
+        }
+        tx.report(job.request, result);
+    }
+}
+
+/// Reports every still-queued frame as failed; used when the worker ends.
+fn flush_tx(tx: &TxShared, health: &mut Health) {
+    tx.armed.store(false, Ordering::Release);
+    tx.closed.store(true, Ordering::Release);
+    loop {
+        let Some(job) = lock(&tx.queue).pop_front() else {
+            break;
+        };
+        health.tx_failed = health.tx_failed.saturating_add(1);
+        tx.report(job.request, Err(TxFault::Disconnected));
+    }
 }
 
 fn run(
@@ -167,16 +455,19 @@ fn run(
     input: CaptureInput,
     cancel: &AtomicBool,
     shared: &Mutex<Health>,
+    tx: &TxShared,
 ) {
     let mut health = Health::default();
     if cancel.load(Ordering::Acquire) {
         health.phase = Phase::Stopped;
+        flush_tx(tx, &mut health);
         publish(shared, health);
         return;
     }
-    let mut channel = match adapter.open(
+    let mut channel = match adapter.open_with_mode(
         config.device,
         config.timing,
+        config.mode,
         config.source,
         config.channel,
         config.domain,
@@ -184,16 +475,22 @@ fn run(
         Ok(channel) => channel,
         Err(error) => {
             health.phase = Phase::Faulted;
+            if let Error::Driver(code) = &error {
+                health.last_driver_status = Some(*code);
+            }
             health.fault = Some(error.into());
+            flush_tx(tx, &mut health);
             publish(shared, health);
             return;
         }
     };
     let generation = input.generation();
+    health.caps = Some(channel.caps());
     health.phase = Phase::Running;
     publish(shared, health);
 
     'capture: while !cancel.load(Ordering::Acquire) {
+        service_tx(&mut channel, tx, &mut health);
         let mut idle = false;
         for _ in 0..MAX_DRAIN {
             if cancel.load(Ordering::Acquire) {
@@ -243,11 +540,12 @@ fn run(
             }
         }
         publish(shared, health);
-        if idle {
+        if idle && lock(&tx.queue).is_empty() {
             thread::park_timeout(IDLE_WAIT);
         }
     }
 
+    flush_tx(tx, &mut health);
     if let Err(error) = channel.close() {
         health.close_fault = Some(error.into());
     }
