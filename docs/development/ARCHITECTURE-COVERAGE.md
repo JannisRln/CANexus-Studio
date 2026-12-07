@@ -73,6 +73,14 @@ Checkpoint: [`3a7540c`](https://github.com/JannisRln/CANexus-Studio/commit/3a754
 |---|---|---|
 | REQ-PATH-001/003/004 (Proposed) | [CLI integration test](../../crates/canexus-cli/tests/project_check.rs) opens two identical project definitions from a third directory and confirms each resolves its own resource. Removing one resource produces a missing-file diagnostic for only that copy. The fixture uses no Git metadata. [#191 workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47671087153) passed on Windows and Linux. | Partial. Concurrent desktop project lifecycles and native worktree acceptance remain open. |
 
+## DEV-029 scoped resources and semantic build comparison
+
+| Requirement IDs | Integrated evidence | Remaining acceptance |
+|---|---|---|
+| REQ-PATH-003/007/012, REQ-PROJ-003/007, REQ-UX-011 | [#236](https://github.com/JannisRln/CANexus-Studio/pull/236): scoped resource inputs, revision checks, worker-based change monitoring and project-owned ELF lifetime. See [containment](DEV-029-project-input-containment.md), [revisions](DEV-029-resource-revisions.md) and [artifact lifetime](DEV-029-xcp-artifact-lifetime.md). | Partial; no atomic adversarial filesystem boundary; non-DBC workflows and full native acceptance open. |
+| REQ-ELF-004/005/006/008 | [#257](https://github.com/JannisRln/CANexus-Studio/pull/257), [#264](https://github.com/JannisRln/CANexus-Studio/pull/264): bounded comparison of selected symbol types and layouts, including explicit integral enums, modern bitfields and recursive pointer graphs; [exact-head CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47879097069) passed Windows/Linux. [Design and limits](DEV-029-elf-build-comparison.md). | Partial; complete catalog comparison, legacy bit offsets, incomplete type information and GUI exposure remain open. Static comparison is not runtime compatibility proof. |
+| REQ-XCP-ELF-001 | [#236](https://github.com/JannisRln/CANexus-Studio/pull/236): revision-guarded ELF snapshots and bounded invalidation worker. | Partial; production capture-worker integration depends on #244; physical dispatch and ECU acceptance remain open. |
+
 ## Contracts for the first integrated analyzer
 
 1. **Session and time.** The runtime owns start, timed sparse flush, subscription changes, stop/drain and generation invalidation. Every asynchronous result carries a generation. Reconnect creates a fresh generation even for the same adapter. Publication and subscription changes have a defined ordering. On stop, fence intake, flush accepted events, drain or report the recorder incomplete, then invalidate remaining work. Bound drain time. Queues may fill, so final health and known loss ranges must remain readable outside data queues.

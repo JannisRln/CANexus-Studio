@@ -4,6 +4,7 @@
 //! treat an in-process plugin as sandboxed. Typed data delivery uses shared batches.
 
 pub mod capture;
+pub mod panel;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Permission, ProjectHandle, Reply, Scope,
