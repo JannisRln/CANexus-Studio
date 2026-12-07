@@ -168,7 +168,12 @@ impl Registry {
     /// Changes availability. Live instances must be closed first.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
         let plugin = self.plugins.get_mut(id).ok_or(Error::UnknownPlugin)?;
-        if !enabled && self.instances.values().any(|instance| instance.plugin_id == id) {
+        if !enabled
+            && self
+                .instances
+                .values()
+                .any(|instance| instance.plugin_id == id)
+        {
             return Err(Error::Busy);
         }
         plugin.enabled = enabled;

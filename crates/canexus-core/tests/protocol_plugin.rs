@@ -93,7 +93,10 @@ impl ProtocolPlugin for Incompatible {
 fn discovery_compatibility_and_independent_registration() {
     let mut registry = registry();
     assert_eq!(
-        registry.discover().map(|manifest| manifest.id).collect::<Vec<_>>(),
+        registry
+            .discover()
+            .map(|manifest| manifest.id)
+            .collect::<Vec<_>>(),
         ["org.canexus.canopen", "org.canexus.xcp"]
     );
     assert_eq!(
@@ -115,7 +118,10 @@ fn discovery_compatibility_and_independent_registration() {
     );
     let handle = registry.open::<Independent>(CONTRACT_VERSION, 7).unwrap();
     assert_eq!(registry.get::<Independent>(handle), Ok(&7));
-    assert_eq!(registry.get::<Collision>(handle), Err(Error::WrongPluginType));
+    assert_eq!(
+        registry.get::<Collision>(handle),
+        Err(Error::WrongPluginType)
+    );
     *registry.get_mut::<Independent>(handle).unwrap() = 8;
     assert_eq!(registry.get::<Independent>(handle), Ok(&8));
 }
@@ -129,14 +135,22 @@ fn bounded_lifecycle_and_stale_handles() {
         registry.open::<Canopen>(99, canopen_config()),
         Err(OpenError::Host(Error::IncompatibleVersion { .. }))
     ));
-    let first = registry.open::<Canopen>(CONTRACT_VERSION, canopen_config()).unwrap();
+    let first = registry
+        .open::<Canopen>(CONTRACT_VERSION, canopen_config())
+        .unwrap();
     assert_eq!(
         registry.open::<Canopen>(CONTRACT_VERSION, canopen_config()),
         Err(OpenError::Host(Error::InstanceLimit))
     );
-    assert_eq!(registry.set_enabled(Canopen::MANIFEST.id, false), Err(Error::Busy));
+    assert_eq!(
+        registry.set_enabled(Canopen::MANIFEST.id, false),
+        Err(Error::Busy)
+    );
     registry.close(first).unwrap();
-    assert!(matches!(registry.get::<Canopen>(first), Err(Error::StaleHandle)));
+    assert!(matches!(
+        registry.get::<Canopen>(first),
+        Err(Error::StaleHandle)
+    ));
     assert_eq!(registry.close(first), Err(Error::StaleHandle));
     registry.set_enabled(Canopen::MANIFEST.id, false).unwrap();
     assert_eq!(registry.discover().count(), 0);
@@ -145,18 +159,28 @@ fn bounded_lifecycle_and_stale_handles() {
         Err(OpenError::Host(Error::Disabled))
     );
     registry.set_enabled(Canopen::MANIFEST.id, true).unwrap();
-    let second = registry.open::<Canopen>(CONTRACT_VERSION, canopen_config()).unwrap();
+    let second = registry
+        .open::<Canopen>(CONTRACT_VERSION, canopen_config())
+        .unwrap();
     assert_ne!(first, second);
     let mut other = Registry::new(1, 1);
     other.register::<Canopen>().unwrap();
-    let foreign = other.open::<Canopen>(CONTRACT_VERSION, canopen_config()).unwrap();
+    let foreign = other
+        .open::<Canopen>(CONTRACT_VERSION, canopen_config())
+        .unwrap();
     assert_ne!(foreign, second);
-    assert!(matches!(other.get::<Canopen>(second), Err(Error::StaleHandle)));
+    assert!(matches!(
+        other.get::<Canopen>(second),
+        Err(Error::StaleHandle)
+    ));
 }
 
 fn heartbeat(source: SourceId, channel: ChannelId) -> Observed<CanFrame> {
     Observed {
-        id: RawEventId { source, sequence: 1 },
+        id: RawEventId {
+            source,
+            sequence: 1,
+        },
         channel,
         timestamp: EventTimestamp::new(
             0,
@@ -198,7 +222,10 @@ fn canopen_instances_preserve_route_and_loss_independence() {
         monitor.observe(&event, now),
         Ok(Some(Message::Heartbeat(node, Heartbeat::Operational)))
     );
-    assert_eq!(monitor.node(node).unwrap().heartbeat.unwrap().event, event.id);
+    assert_eq!(
+        monitor.node(node).unwrap().heartbeat.unwrap().event,
+        event.id
+    );
     monitor.note_loss_through(1);
     assert_eq!(
         monitor.presence(node, now, Duration::from_secs(1)),
@@ -215,11 +242,21 @@ fn canopen_instances_preserve_route_and_loss_independence() {
 fn xcp_instances_run_independent_virtual_ecu_transactions() {
     let mut registry = registry();
     assert_eq!(
-        registry.open::<Xcp>(CONTRACT_VERSION, XcpConfig { max_cto: 7, ..xcp_config() }),
+        registry.open::<Xcp>(
+            CONTRACT_VERSION,
+            XcpConfig {
+                max_cto: 7,
+                ..xcp_config()
+            }
+        ),
         Err(OpenError::Factory(xcp::Error::InvalidTransportLimits))
     );
-    let first = registry.open::<Xcp>(CONTRACT_VERSION, xcp_config()).unwrap();
-    let second = registry.open::<Xcp>(CONTRACT_VERSION, xcp_config()).unwrap();
+    let first = registry
+        .open::<Xcp>(CONTRACT_VERSION, xcp_config())
+        .unwrap();
+    let second = registry
+        .open::<Xcp>(CONTRACT_VERSION, xcp_config())
+        .unwrap();
     let regions = [MemoryRegion {
         extension: 0,
         base: 0x100,
@@ -240,14 +277,28 @@ fn xcp_instances_run_independent_virtual_ecu_transactions() {
     let client = registry.get_mut::<Xcp>(first).unwrap();
     let command = client.connect().unwrap();
     let response = ecu.process(command.as_bytes()).unwrap();
-    assert!(matches!(client.receive(response.as_bytes()), Ok(Response::Connected(_))));
+    assert!(matches!(
+        client.receive(response.as_bytes()),
+        Ok(Response::Connected(_))
+    ));
     let command = client.short_upload(0x100, 0, 1).unwrap();
     let response = ecu.process(command.as_bytes()).unwrap();
-    assert_eq!(client.receive(response.as_bytes()), Ok(Response::Read(&[0x42])));
-    assert_eq!(registry.get::<Xcp>(second).unwrap().state(), State::Disconnected);
-    assert!(matches!(registry.get::<Canopen>(first), Err(Error::WrongPluginType)));
+    assert_eq!(
+        client.receive(response.as_bytes()),
+        Ok(Response::Read(&[0x42]))
+    );
+    assert_eq!(
+        registry.get::<Xcp>(second).unwrap().state(),
+        State::Disconnected
+    );
+    assert!(matches!(
+        registry.get::<Canopen>(first),
+        Err(Error::WrongPluginType)
+    ));
     registry.close(first).unwrap();
     assert!(registry.get::<Xcp>(second).is_ok());
-    let monitor = registry.open::<Canopen>(CONTRACT_VERSION, canopen_config()).unwrap();
+    let monitor = registry
+        .open::<Canopen>(CONTRACT_VERSION, canopen_config())
+        .unwrap();
     assert!(registry.get::<Canopen>(monitor).is_ok());
 }
