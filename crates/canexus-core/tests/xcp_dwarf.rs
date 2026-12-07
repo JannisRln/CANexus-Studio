@@ -1135,4 +1135,325 @@ mod calibration_tests {
         );
         assert_eq!(owner.pending_command(), None);
     }
+
+    mod can_lifecycle_tests {
+        use super::{config, definitions, ecu, firmware, mapping, symbol, Event, Observation, RawValue, TX};
+        use canexus_core::{
+            can::{CanFormat, CanFrame, CanFrameFlags, CanId},
+            event::{ChannelId, EventDirection, Observed, RawEventId},
+            time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+            transmit::{TargetKind, TxAuthorization, TxConfig, TxDenial, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler},
+            xcp::{
+                calibration::{MemoryMap, TxContext},
+                can_lifecycle::{CanCalibration, Error, Operation, Phase, Timeouts},
+                can_transport::{CanEndpoint, Config, TxPadding},
+                identity::{Compatibility, UnknownReason},
+                virtual_ecu::{MemoryRegion, ReadAccess, VirtualEcu},
+                State,
+            },
+            SourceId,
+        };
+        use std::time::Duration;
+
+        const NOW: Duration = Duration::ZERO;
+        const QUEUE: Duration = Duration::from_millis(10);
+        const RESPONSE: Duration = Duration::from_millis(20);
+
+        fn endpoint(channel: u32) -> CanEndpoint {
+            CanEndpoint::new(Config {
+                source: SourceId::new(1),
+                channel: ChannelId::new(channel),
+                request_id: CanId::standard(0x700).unwrap(),
+                response_id: CanId::standard(0x701).unwrap(),
+                format: CanFormat::Classic,
+                bit_rate_switch: false,
+                max_dlc: 8,
+                padding: TxPadding::Minimal { byte: 0 },
+            })
+            .unwrap()
+        }
+
+        fn owner<'a>(bytes: &'a [u8], maps: &'a [MemoryMap], ep: CanEndpoint, tx: TxContext) -> CanCalibration<'a> {
+            CanCalibration::new(
+                ep,
+                bytes,
+                definitions(),
+                config(maps, tx.endpoint),
+                Timeouts { queue: QUEUE, response: RESPONSE },
+            )
+            .unwrap()
+        }
+
+        fn scheduler(ep: CanEndpoint, kind: TargetKind) -> (TxScheduler, TxAuthorization) {
+            let channel = ep.config().channel;
+            let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+            scheduler.register_channel(channel, kind).unwrap();
+            (scheduler, TxAuthorization::new([channel]))
+        }
+
+        fn observed(ep: CanEndpoint, packet: &[u8]) -> Observed<CanFrame> {
+            let cfg = ep.config();
+            Observed {
+                id: RawEventId { source: cfg.source, sequence: 0 },
+                channel: cfg.channel,
+                direction: EventDirection::Rx,
+                timestamp: EventTimestamp::new(
+                    0,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1, 1).unwrap(),
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                value: CanFrame::new(cfg.response_id, CanFrameFlags::CLASSIC, packet.len() as u8, packet).unwrap(),
+            }
+        }
+
+        fn dispatch(
+            owner: &mut CanCalibration<'_>,
+            scheduler: &mut TxScheduler,
+            auth: &TxAuthorization,
+            operation: Operation<'_>,
+        ) -> TxRequest {
+            let job = owner.submit(operation, TX, scheduler, auth, NOW).unwrap();
+            assert_eq!(owner.phase(), Phase::Queued);
+            let request = scheduler.poll(NOW).unwrap().pop().unwrap();
+            assert_eq!(request.job, job);
+            assert!(owner.authorize_dispatch(&request, TX, scheduler, auth, NOW).unwrap());
+            assert_eq!(owner.phase(), Phase::AwaitingConfirmation);
+            request
+        }
+
+        fn exchange(
+            owner: &mut CanCalibration<'_>,
+            scheduler: &mut TxScheduler,
+            auth: &TxAuthorization,
+            ep: CanEndpoint,
+            ecu: &mut VirtualEcu<'_>,
+            operation: Operation<'_>,
+        ) {
+            let request = dispatch(owner, scheduler, auth, operation);
+            let reply = ecu.process(request.frame.data()).unwrap();
+            assert!(owner.confirm(request.request, scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert_eq!(owner.phase(), Phase::AwaitingResponse);
+            assert!(owner.receive(&observed(ep, reply.as_bytes()), scheduler, NOW).unwrap().is_some());
+            assert_eq!(owner.phase(), Phase::Idle);
+        }
+
+        #[test]
+        fn typed_calibration_over_scheduler_and_virtual_ecu() {
+            let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let mut owner = owner(&bytes, &maps, ep, TX);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let memory = [0; 16];
+            let regions = [MemoryRegion {
+                extension: 2,
+                base: 0x100,
+                data: &memory,
+                access: ReadAccess::Allowed,
+            }];
+            let mut ecu = ecu(&regions, b"abcdef01");
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
+            assert_eq!(owner.compatibility(), Compatibility::Unknown(UnknownReason::MissingEcuIdentity));
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Identify);
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::ContinueIdentity);
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::ContinueIdentity);
+            assert_eq!(owner.compatibility(), Compatibility::Match);
+            let alias = symbol();
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu,
+                Operation::PreparePhysicalWrite { symbol: &alias, value: 125.0 });
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::CommitWrite);
+            let request = dispatch(&mut owner, &mut scheduler, &auth, Operation::Read(&alias));
+            assert!(owner.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            let reply = ecu.process(request.frame.data()).unwrap();
+            assert_eq!(
+                owner.receive(&observed(ep, reply.as_bytes()), &mut scheduler, NOW),
+                Ok(Some(Event::Read(Observation {
+                    raw: RawValue::Unsigned(250),
+                    physical: Ok(125.0),
+                    compatibility: Compatibility::Match,
+                })))
+            );
+            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Disconnect);
+            assert_eq!(owner.state(), State::Disconnected);
+            assert_eq!(scheduler.pending_requests(), 0);
+            assert!(scheduler.poll(NOW).unwrap().is_empty());
+        }
+
+        #[test]
+        fn queue_timeout_withdraws_only_own_one_shot_even_after_poll() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let mut owner = owner(&bytes, &maps, ep, TX);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let job = owner.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
+            let other = scheduler.start(TxJobSpec::OneShot {
+                channel: ep.config().channel,
+                frame: observed(ep, &[1]).value,
+            }, &auth, NOW).unwrap();
+            let requests = scheduler.poll(NOW).unwrap();
+            let own = requests.iter().find(|r| r.job == job).unwrap();
+            let unrelated = requests.iter().find(|r| r.job == other).unwrap();
+            assert!(scheduler.has_job_work(job));
+            assert!(scheduler.has_job_work(other));
+            assert_eq!(owner.tick(&mut scheduler, QUEUE), Ok(()));
+            assert_eq!(
+                owner.tick(&mut scheduler, QUEUE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::Queued))
+            );
+            assert_eq!(owner.state(), State::RecoveryRequired);
+            assert!(!scheduler.has_job_work(job));
+            assert!(scheduler.has_job_work(other));
+            assert_eq!(scheduler.drain_cancelled(), vec![own.request]);
+            assert_eq!(scheduler.validate_dispatch(own, &auth), Err(TxError::UnknownRequest(own.request)));
+            assert_eq!(scheduler.validate_dispatch(unrelated, &auth), Ok(()));
+        }
+
+        #[test]
+        fn live_physical_permission_and_revision_are_rechecked() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, base_auth) = scheduler(ep, TargetKind::Physical);
+            let armed = base_auth.clone().with_allow_physical(true);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            first.submit(Operation::Connect, TX, &mut scheduler, &armed, NOW).unwrap();
+            let req = scheduler.poll(NOW).unwrap().pop().unwrap();
+            assert_eq!(
+                first.authorize_dispatch(&req, TX, &mut scheduler, &base_auth, NOW),
+                Err(Error::Scheduler(TxError::Denied(TxDenial::PhysicalNotConfirmed(ep.config().channel))))
+            );
+            assert_eq!(first.state(), State::RecoveryRequired);
+            assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
+            let mut second = owner(&bytes, &maps, ep, TX);
+            second.submit(Operation::Connect, TX, &mut scheduler, &armed, NOW).unwrap();
+            let req = scheduler.poll(NOW).unwrap().pop().unwrap();
+            assert_eq!(
+                second.authorize_dispatch(&req, TxContext { revision: 2, ..TX }, &mut scheduler, &armed, NOW),
+                Err(Error::ContextChanged)
+            );
+            assert_eq!(scheduler.pending_requests(), 0);
+        }
+
+        #[test]
+        fn confirmation_and_response_deadlines_are_distinct_phases() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
+            assert_eq!(first.tick(&mut scheduler, RESPONSE), Ok(()));
+            assert_eq!(first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::AwaitingConfirmation)));
+            assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
+            // Recreate both scheduler and owner after the simulated boundary.
+            let (mut scheduler, auth) = self::scheduler(ep, TargetKind::Virtual);
+            let mut second = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
+            assert!(second.confirm(req.request, &mut scheduler, RESPONSE, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert_eq!(second.deadline(), Some(RESPONSE));
+            assert_eq!(
+                second.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::AwaitingResponse))
+            );
+            assert_eq!(second.state(), State::RecoveryRequired);
+        }
+
+        #[test]
+        fn unrelated_route_and_unsolicited_data_do_not_complete_command() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut owner = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut owner, &mut scheduler, &auth, Operation::Connect);
+            let other = observed(endpoint(3), &[0xff, 1, 0, 8, 8, 0, 1, 1]);
+            assert_eq!(owner.receive(&other, &mut scheduler, NOW), Ok(None));
+            assert!(matches!(owner.receive(&observed(ep, &[0, 1]), &mut scheduler, NOW), Ok(Some(Event::Unsolicited { .. }))));
+            assert_eq!(owner.phase(), Phase::AwaitingConfirmation);
+            assert!(owner.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(matches!(owner.receive(&observed(ep, &[0xfd, 1]), &mut scheduler, NOW), Ok(Some(Event::Unsolicited { .. }))));
+            assert_eq!(owner.phase(), Phase::AwaitingResponse);
+            assert!(matches!(owner.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, RESPONSE), Ok(Some(Event::Connected(_)))));
+            assert_eq!(owner.phase(), Phase::Idle);
+        }
+
+        #[test]
+        fn early_reply_and_duplicate_dispatch_invalidate_correlation() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
+            assert_eq!(first.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW),
+                Err(Error::ResponseBeforeConfirmation));
+            assert_eq!(first.state(), State::RecoveryRequired);
+            assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
+            let mut second = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
+            assert_eq!(second.authorize_dispatch(&req, TX, &mut scheduler, &auth, NOW),
+                Err(Error::UnexpectedDispatch));
+            assert_eq!(second.state(), State::RecoveryRequired);
+            assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
+        }
+
+        #[test]
+        fn central_stop_adapter_failure_and_capture_loss_invalidate() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
+            scheduler.stop_all();
+            assert_eq!(first.tick(&mut scheduler, NOW), Err(Error::SchedulerLost));
+            let mut second = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
+            assert_eq!(second.adapter_failed(req.request, TxFailure::BusError, &mut scheduler),
+                Err(Error::Adapter(TxFailure::BusError)));
+            assert_eq!(second.state(), State::RecoveryRequired);
+            let mut third = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut third, &mut scheduler, &auth, Operation::Connect);
+            assert!(third.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            third.invalidate(&mut scheduler);
+            assert_eq!(third.phase(), Phase::Idle);
+            assert_eq!(third.state(), State::RecoveryRequired);
+            assert_eq!(third.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW), Err(Error::RecoveryRequired));
+        }
+
+        #[test]
+        fn two_owner_routes_share_scheduler_without_cross_cancellation() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let first_ep = endpoint(2);
+            let second_ep = endpoint(3);
+            let second_tx = TxContext { endpoint: 22, ..TX };
+            let mut first = owner(&bytes, &maps, first_ep, TX);
+            let mut second = owner(&bytes, &maps, second_ep, second_tx);
+            let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+            let channels = [first_ep.config().channel, second_ep.config().channel];
+            for channel in channels {
+                scheduler.register_channel(channel, TargetKind::Virtual).unwrap();
+            }
+            let auth = TxAuthorization::new(channels);
+            let a = first.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
+            let b = second.submit(Operation::Connect, second_tx, &mut scheduler, &auth, NOW).unwrap();
+            let requests = scheduler.poll(NOW).unwrap();
+            let ra = requests.iter().find(|r| r.job == a).unwrap();
+            let rb = requests.iter().find(|r| r.job == b).unwrap();
+            assert!(!first.authorize_dispatch(rb, TX, &mut scheduler, &auth, NOW).unwrap());
+            assert!(second.authorize_dispatch(rb, second_tx, &mut scheduler, &auth, NOW).unwrap());
+            first.invalidate(&mut scheduler);
+            assert_eq!(scheduler.drain_cancelled(), vec![ra.request]);
+            assert!(second.confirm(rb.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(matches!(second.receive(&observed(second_ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW), Ok(Some(Event::Connected(_)))));
+            assert!(matches!(second.state(), State::Connected(_)));
+            assert_eq!(first.state(), State::RecoveryRequired);
+        }
+    }
+
 }
