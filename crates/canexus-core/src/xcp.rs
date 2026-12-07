@@ -10,6 +10,12 @@ pub mod calibration;
 /// CAN Classic and CAN FD XCP transport framing and route selection.
 pub mod can_transport;
 
+/// Owned CAN calibration transaction lifecycle.
+pub mod can_lifecycle;
+
+/// Shared CAN host routing for independent XCP owners.
+pub mod can_host;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 
