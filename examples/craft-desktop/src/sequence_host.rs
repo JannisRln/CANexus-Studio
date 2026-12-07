@@ -289,6 +289,12 @@ impl SequenceHost {
         }
     }
 
+    /// Marks a sequence as refused before it started (for example a step on
+    /// a channel that cannot transmit).
+    pub fn refuse_start(&mut self, id: SeqId, message: &str, now: Duration) {
+        self.refuse(id, message, now);
+    }
+
     fn refuse(&mut self, id: SeqId, message: &str, now: Duration) {
         self.insert_status(
             id,
