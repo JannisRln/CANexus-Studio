@@ -1,0 +1,1115 @@
+//! egui glue of the Trace view tools: row selection, copy, search bar and the
+//! export dialog (REQ-TRACE-012, -013, -017).
+//!
+//! All state is per Trace view ([`TraceTools`] lives in the view). Nothing
+//! here allocates per stored frame: selection holds sequence keys, search
+//! caches its matches, and an export copies at most one Trace page of frames.
+//!
+//! # Keyboard order
+//!
+//! The only always-present widget is the `Export…` button, appended as the
+//! last item of the toolbar row, so every existing Tab path to the filter
+//! fields, headers and rows keeps its order and only gains one stop after
+//! the toolbar. The search bar exists only after Ctrl+F (or the context menu
+//! item) and sits between the column headers and the rows; the export dialog
+//! is a separate window that exists only while open.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use eframe::egui;
+
+use crate::{
+    capture::{Snapshot, ROW_LIMIT},
+    trace_controls::Column,
+    trace_export::{
+        ExportError, ExportFormat, ExportInput, ExportJob, ExportNotes, ExportRequest, ExportScope,
+        HistoryInput,
+    },
+    trace_format::ViewContext,
+    trace_projection::{TraceMode, TraceRow},
+    trace_search::{SearchMode, SearchState, MAX_QUERY_CHARS},
+    Panel,
+};
+
+/// Most rows one copy command puts on the clipboard.
+pub(crate) const MAX_COPY_ROWS: usize = 1_000;
+/// Most rows one view keeps selected; the selection is bounded, not the page.
+pub(crate) const MAX_SELECTED: usize = 10_000;
+/// How long a toolbar notice stays visible.
+const NOTICE_SECONDS: u64 = 8;
+
+/// How a row click changes the selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClickKind {
+    /// Select only this row.
+    Plain,
+    /// Ctrl/Cmd+click: toggle this row.
+    Toggle,
+    /// Shift+click: select the displayed range from the anchor row.
+    Range,
+}
+
+impl ClickKind {
+    pub(crate) fn from_modifiers(modifiers: &egui::Modifiers) -> Self {
+        if modifiers.shift {
+            Self::Range
+        } else if modifiers.command {
+            Self::Toggle
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+/// Multi-row selection of one view, keyed by the row's first sequence.
+#[derive(Default)]
+pub(crate) struct Selection {
+    keys: BTreeSet<u64>,
+    anchor: Option<u64>,
+    mode: Option<TraceMode>,
+    /// Set when an add was refused because of [`MAX_SELECTED`].
+    pub(crate) capped: bool,
+}
+
+impl Selection {
+    /// Clears the selection when the view switches between Trace modes: row
+    /// identities differ between Chronological and Fixed.
+    pub(crate) fn sync_mode(&mut self, mode: TraceMode) {
+        if self.mode != Some(mode) {
+            self.keys.clear();
+            self.anchor = None;
+            self.mode = Some(mode);
+        }
+    }
+
+    pub(crate) fn contains(&self, key: u64) -> bool {
+        self.keys.contains(&key)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.anchor = None;
+        self.capped = false;
+    }
+
+    fn add(&mut self, key: u64) {
+        if self.keys.len() < MAX_SELECTED || self.keys.contains(&key) {
+            self.keys.insert(key);
+        } else {
+            self.capped = true;
+        }
+    }
+
+    /// Applies a click on the row `key` of the displayed `rows`.
+    pub(crate) fn click(&mut self, key: u64, kind: ClickKind, rows: &[TraceRow<'_>]) {
+        self.capped = false;
+        match kind {
+            ClickKind::Plain => {
+                self.keys.clear();
+                self.add(key);
+                self.anchor = Some(key);
+            }
+            ClickKind::Toggle => {
+                if !self.keys.remove(&key) {
+                    self.add(key);
+                }
+                self.anchor = Some(key);
+            }
+            ClickKind::Range => {
+                let position =
+                    |wanted: u64| rows.iter().position(|row| row.first_sequence == wanted);
+                match (self.anchor.and_then(position), position(key)) {
+                    (Some(from), Some(to)) => {
+                        let (low, high) = (from.min(to), from.max(to));
+                        for row in &rows[low..=high] {
+                            self.add(row.first_sequence);
+                        }
+                    }
+                    // No usable anchor in the displayed rows: behave as Plain.
+                    _ => {
+                        self.keys.clear();
+                        self.add(key);
+                        self.anchor = Some(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Result of [`rows_tsv`].
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Copied {
+    pub(crate) text: String,
+    /// Rows on the clipboard text.
+    pub(crate) copied: usize,
+    /// Rows that qualified; above `copied` when the cap applied.
+    pub(crate) total: usize,
+}
+
+impl Copied {
+    /// Notice to show, mentioning the cap when it cut the copy.
+    pub(crate) fn notice(&self, what: &str) -> String {
+        if self.copied < self.total {
+            format!(
+                "Copied the first {} of {} {what} (copy limit {MAX_COPY_ROWS}); use Export… for all rows.",
+                self.copied, self.total
+            )
+        } else {
+            format!("Copied {} {what} as TSV.", self.copied)
+        }
+    }
+}
+
+/// Tab-separated text of the qualifying `rows` in display order, one line per
+/// row with the visible `columns` and no header, at most `cap` rows.
+pub(crate) fn rows_tsv(
+    rows: &[TraceRow<'_>],
+    mut keep: impl FnMut(&TraceRow<'_>) -> bool,
+    columns: &[(Column, &str, f32)],
+    view: &ViewContext<'_>,
+    cap: usize,
+) -> Copied {
+    let mut text = String::new();
+    let (mut copied, mut total) = (0, 0);
+    for (index, row) in rows.iter().enumerate() {
+        if !keep(row) {
+            continue;
+        }
+        total += 1;
+        if copied == cap {
+            continue;
+        }
+        let view = ViewContext {
+            previous: index
+                .checked_sub(1)
+                .map(|previous| rows[previous].event.timestamp),
+            ..*view
+        };
+        if copied > 0 {
+            text.push('\n');
+        }
+        text.push_str(&crate::trace_row_tsv(row, columns, &view));
+        copied += 1;
+    }
+    Copied {
+        text,
+        copied,
+        total,
+    }
+}
+
+/// Index of frame row `frame_index` in the merged display list (frames plus
+/// bus events), found by walking the list once.
+pub(crate) fn display_index(
+    merged: &crate::trace_bus_events::Merged<'_, '_>,
+    frame_index: usize,
+) -> usize {
+    let mut window = merged.window(0..merged.len());
+    let mut position = 0;
+    while window.next().is_some() {
+        if window.frame_position() > frame_index {
+            return position;
+        }
+        position += 1;
+    }
+    position.saturating_sub(1)
+}
+
+/// Export dialog state of one view.
+pub(crate) struct ExportUi {
+    open: bool,
+    format: ExportFormat,
+    scope: ExportScope,
+    path: String,
+    allow_project: bool,
+    overwrite: bool,
+    /// The last attempt was refused for lying inside an ECU project.
+    project_refused: bool,
+    job: Option<ExportJob>,
+    message: Option<String>,
+}
+
+impl Default for ExportUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            format: ExportFormat::Asc,
+            scope: ExportScope::Displayed,
+            path: String::new(),
+            allow_project: false,
+            overwrite: false,
+            project_refused: false,
+            job: None,
+            message: None,
+        }
+    }
+}
+
+/// Replaces a known export extension of `path` with that of `format`.
+fn retarget_extension(path: &str, format: ExportFormat) -> String {
+    let current = Path::new(path);
+    let known = current
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ExportFormat::ALL
+                .iter()
+                .any(|format| format.extension().eq_ignore_ascii_case(extension))
+        });
+    if known {
+        current
+            .with_extension(format.extension())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Per-view tools: selection, search and export.
+#[derive(Default)]
+pub(crate) struct TraceTools {
+    pub(crate) selection: Selection,
+    pub(crate) search: SearchState,
+    export: ExportUi,
+    notice: Option<(String, Instant)>,
+}
+
+/// What the view lends to the tools for one frame.
+pub(crate) struct FrameInput<'a, 'r> {
+    pub(crate) panel: Panel,
+    pub(crate) snapshot: &'a Snapshot,
+    pub(crate) page_index: usize,
+    pub(crate) rows: &'a [TraceRow<'r>],
+    pub(crate) columns: &'a [(Column, &'a str, f32)],
+    pub(crate) view: &'a ViewContext<'a>,
+}
+
+fn active_panel_id() -> egui::Id {
+    egui::Id::unique("trace-tools-active-panel")
+}
+
+impl TraceTools {
+    /// Remembers the Trace panel under the pointer as the target of Ctrl+F,
+    /// F3 and Ctrl+C. Call with the panel's full area.
+    pub(crate) fn note_hover(ui: &egui::Ui, panel: Panel) {
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(active_panel_id(), panel));
+        }
+    }
+
+    fn is_active(ctx: &egui::Context, panel: Panel) -> bool {
+        ctx.data(|data| data.get_temp::<Panel>(active_panel_id()))
+            .unwrap_or(Panel::Trace)
+            == panel
+    }
+
+    fn notify(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
+    }
+
+    /// Row background of selected and matching rows, if any.
+    pub(crate) fn row_fill(&self, key: u64, visuals: &egui::Visuals) -> Option<egui::Color32> {
+        if self.search.open && self.search.is_current(key) {
+            Some(visuals.warn_fg_color.gamma_multiply(0.55))
+        } else if self.search.open && self.search.is_match(key) {
+            Some(visuals.warn_fg_color.gamma_multiply(0.22))
+        } else if self.selection.contains(key) {
+            Some(visuals.selection.bg_fill.gamma_multiply(0.6))
+        } else {
+            None
+        }
+    }
+
+    /// Toolbar tail: the Export button, selection count and notices. Also
+    /// polls a running export so the result arrives while the dialog is shut.
+    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, comparison: bool) {
+        if let Some(job) = &self.export.job {
+            if let Some(result) = job.poll() {
+                self.export.job = None;
+                self.export.project_refused = matches!(result, Err(ExportError::ProjectRefused(_)));
+                self.export.message = Some(match result {
+                    Ok(report) => report.message(),
+                    Err(error) => error.message(),
+                });
+                self.export.open = true;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let button = ui.button("Export…").on_hover_text(
+            "Export the displayed rows, all retained history or the selection as ASC, BLF or CSV.",
+        );
+        if comparison {
+            button.clone().accessible_name("Comparison Export");
+        }
+        if button.clicked() {
+            self.export.open = true;
+        }
+        if !self.selection.is_empty() {
+            ui.label(format!("{} selected", self.selection.len()));
+        }
+        if self.selection.capped {
+            ui.label(format!("Selection limit {MAX_SELECTED} reached"));
+        }
+        if let Some((text, at)) = &self.notice {
+            if at.elapsed() < Duration::from_secs(NOTICE_SECONDS) {
+                ui.label(text);
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.notice = None;
+            }
+        }
+        if self.export.job.is_some() {
+            ui.label("Exporting…");
+        }
+    }
+
+    /// Items appended to the row context menu, after the existing ones.
+    pub(crate) fn context_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        rows: &[TraceRow<'_>],
+        columns: &[(Column, &str, f32)],
+        view: &ViewContext<'_>,
+    ) {
+        ui.separator();
+        if ui.button("Copy displayed rows (TSV)").clicked() {
+            self.copy_rows(ui.ctx(), rows, columns, view, false);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !self.selection.is_empty(),
+                egui::Button::new("Copy selected rows (TSV)"),
+            )
+            .clicked()
+        {
+            self.copy_rows(ui.ctx(), rows, columns, view, true);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !self.selection.is_empty(),
+                egui::Button::new("Clear selection"),
+            )
+            .clicked()
+        {
+            self.selection.clear();
+            ui.close();
+        }
+        if ui.button("Find in loaded rows (Ctrl+F)").clicked() {
+            self.search.open();
+            ui.close();
+        }
+        if ui.button("Export…").clicked() {
+            self.export.open = true;
+            ui.close();
+        }
+    }
+
+    fn copy_rows(
+        &mut self,
+        ctx: &egui::Context,
+        rows: &[TraceRow<'_>],
+        columns: &[(Column, &str, f32)],
+        view: &ViewContext<'_>,
+        selected_only: bool,
+    ) {
+        let selection = &self.selection;
+        let copied = rows_tsv(
+            rows,
+            |row| !selected_only || selection.contains(row.first_sequence),
+            columns,
+            view,
+            MAX_COPY_ROWS,
+        );
+        let what = if selected_only {
+            "selected rows"
+        } else {
+            "displayed rows"
+        };
+        let mut notice = copied.notice(what);
+        if selected_only && selection.len() > copied.total {
+            notice.push_str(&format!(
+                " {} selected rows are outside the loaded page.",
+                selection.len() - copied.total
+            ));
+        }
+        if copied.copied > 0 {
+            ctx.copy_text(copied.text);
+        }
+        self.notify(notice);
+    }
+
+    /// Per-frame work after the rows were computed: shortcuts, the search
+    /// bar and the export dialog. Returns the display index of a frame row
+    /// to scroll into view.
+    pub(crate) fn frame(&mut self, ui: &mut egui::Ui, input: &FrameInput<'_, '_>) -> Option<usize> {
+        let ctx = ui.ctx().clone();
+        let active = Self::is_active(&ctx, input.panel);
+        if active {
+            let open_search = ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::F,
+                ))
+            });
+            if open_search {
+                self.search.open();
+            }
+            let copy = !ctx.egui_wants_keyboard_input()
+                && !self.selection.is_empty()
+                && ctx.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(event, egui::Event::Copy)
+                            || matches!(
+                                event,
+                                egui::Event::Key {
+                                    key: egui::Key::C,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } if modifiers.command && !modifiers.shift
+                            )
+                    })
+                });
+            if copy {
+                self.copy_rows(&ctx, input.rows, input.columns, input.view, true);
+            }
+        }
+        let scroll = if self.search.open {
+            self.search_bar(ui, input, active)
+        } else {
+            None
+        };
+        self.export_dialog(&ctx, input);
+        scroll
+    }
+
+    fn search_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        input: &FrameInput<'_, '_>,
+        active: bool,
+    ) -> Option<usize> {
+        let comparison = input.panel == Panel::ComparisonTrace;
+        let (mut previous, mut next) = (false, false);
+        if active {
+            ui.ctx().input_mut(|i| {
+                previous = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3);
+                next = i.consume_key(egui::Modifiers::NONE, egui::Key::F3);
+            });
+        }
+        let mut close = false;
+        let mut first_match = false;
+        let search = &mut self.search;
+        ui.horizontal(|ui| {
+            ui.label("Find");
+            let hint = match search.mode {
+                SearchMode::Text => "Text in visible columns",
+                SearchMode::Hex => "Hex bytes, ?? wildcard",
+            };
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut search.query)
+                        .char_limit(MAX_QUERY_CHARS)
+                        .hint_text(hint)
+                        .desired_width(200.0),
+                )
+                .accessible_name(if comparison {
+                    "Comparison Find in loaded rows"
+                } else {
+                    "Find in loaded rows"
+                });
+            if search.focus_request {
+                field.request_focus();
+                search.focus_request = false;
+            }
+            if field.changed() {
+                search.reset_position();
+                first_match = true;
+            }
+            if field.lost_focus() {
+                let (enter, shift, escape) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Enter),
+                        i.modifiers.shift,
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if escape {
+                    close = true;
+                } else if enter {
+                    if shift {
+                        previous = true;
+                    } else {
+                        next = true;
+                    }
+                    field.request_focus();
+                }
+            }
+            let mut mode_changed = false;
+            mode_changed |= ui
+                .selectable_value(&mut search.mode, SearchMode::Text, "Text")
+                .changed();
+            mode_changed |= ui
+                .selectable_value(&mut search.mode, SearchMode::Hex, "Hex")
+                .changed();
+            if mode_changed {
+                search.reset_position();
+                first_match = true;
+            }
+            if ui
+                .button("Previous match")
+                .on_hover_text("Shift+F3")
+                .clicked()
+            {
+                previous = true;
+            }
+            if ui.button("Next match").on_hover_text("F3").clicked() {
+                next = true;
+            }
+            ui.label(search.count_label());
+            if ui.button("Close search").on_hover_text("Esc").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.search.close();
+            return None;
+        }
+        let format_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::mem::discriminant(&input.view.time_mode).hash(&mut hasher);
+            std::mem::discriminant(&input.view.base).hash(&mut hasher);
+            input.view.dbc.len().hash(&mut hasher);
+            hasher.finish()
+        };
+        self.search
+            .refresh(input.rows, input.columns, input.view, format_key);
+        if first_match {
+            self.search.step(true);
+        } else if previous {
+            self.search.step(false);
+        } else if next {
+            self.search.step(true);
+        }
+        self.search.take_scroll(input.rows)
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context, input: &FrameInput<'_, '_>) {
+        if !self.export.open {
+            return;
+        }
+        let comparison = input.panel == Panel::ComparisonTrace;
+        let snapshot = input.snapshot;
+        let displayed = input.rows.len();
+        let selection = &self.selection;
+        let selected = input
+            .rows
+            .iter()
+            .filter(|row| selection.contains(row.first_sequence))
+            .count();
+        let history_ready = snapshot.archive.is_some();
+        let mut open = true;
+        let mut start = false;
+        let mut cancel = false;
+        let mut close = false;
+        let title = if comparison {
+            "Export Comparison Trace"
+        } else {
+            "Export Trace"
+        };
+        let export = &mut self.export;
+        egui::Window::new(title)
+            .id(egui::Id::unique(("trace-export-window", input.panel)))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let running = export.job.is_some();
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.strong("Format");
+                    ui.horizontal(|ui| {
+                        for format in ExportFormat::ALL {
+                            if ui
+                                .selectable_value(&mut export.format, format, format.label())
+                                .changed()
+                            {
+                                export.path = retarget_extension(&export.path, export.format);
+                            }
+                        }
+                    });
+                    ui.strong("Scope");
+                    ui.radio_value(
+                        &mut export.scope,
+                        ExportScope::Displayed,
+                        format!("Displayed rows of this view ({displayed})"),
+                    )
+                    .on_hover_text(
+                        "The filtered rows of the loaded page, in capture order. Fixed mode exports the latest frame of each message.",
+                    );
+                    ui.add_enabled_ui(history_ready, |ui| {
+                        ui.radio_value(
+                            &mut export.scope,
+                            ExportScope::AllRetained,
+                            format!(
+                                "All retained history ({} in RAM{})",
+                                snapshot.retained,
+                                if snapshot.spill.is_some() { " + disk" } else { "" }
+                            ),
+                        )
+                    })
+                    .response
+                    .on_disabled_hover_text(
+                        "Available after the capture is stopped: while it runs, the capture worker owns the history.",
+                    );
+                    ui.add_enabled_ui(selected > 0, |ui| {
+                        ui.radio_value(
+                            &mut export.scope,
+                            ExportScope::Selected,
+                            format!("Selected rows ({selected})"),
+                        )
+                    })
+                    .response
+                    .on_disabled_hover_text(
+                        "Click rows; Ctrl+click toggles, Shift+click selects a range.",
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Frames are written in capture order with their original timestamps and channels. Bus error and state events are not included.",
+                        )
+                        .small(),
+                    );
+                    ui.strong("File");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut export.path)
+                            .hint_text("Absolute path of the output file")
+                            .desired_width(360.0),
+                    )
+                    .accessible_name("Export file path");
+                    ui.checkbox(&mut export.overwrite, "Replace existing file");
+                    if export.project_refused {
+                        ui.checkbox(
+                            &mut export.allow_project,
+                            "Write inside the ECU project directory anyway",
+                        );
+                    }
+                });
+                if let Some(job) = &export.job {
+                    let done = job.progress.done();
+                    let total = job.progress.total();
+                    let fraction = if total == 0 {
+                        0.0
+                    } else {
+                        (done as f32 / total as f32).min(1.0)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .text(format!("{done} / ~{total} frames")),
+                    );
+                }
+                if let Some(message) = &export.message {
+                    ui.label(message);
+                }
+                ui.horizontal(|ui| {
+                    if export.job.is_some() {
+                        if ui.button("Cancel export").clicked() {
+                            cancel = true;
+                        }
+                    } else {
+                        let ready = !export.path.trim().is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Start export"))
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if !open || close {
+            self.export.open = false;
+        }
+        if cancel {
+            if let Some(job) = &self.export.job {
+                job.cancel();
+            }
+        }
+        if start {
+            self.start_export(input);
+        }
+    }
+
+    fn start_export(&mut self, input: &FrameInput<'_, '_>) {
+        let snapshot = input.snapshot;
+        let export = &mut self.export;
+        let scope = export.scope;
+        let frames = |keep: &dyn Fn(&TraceRow<'_>) -> bool| {
+            let mut frames: Vec<_> = input
+                .rows
+                .iter()
+                .filter(|row| keep(row))
+                .map(|row| *row.event)
+                .collect();
+            frames.sort_by_key(|event| event.id.sequence);
+            frames
+        };
+        let data = match scope {
+            ExportScope::Displayed => ExportInput::Frames(frames(&|_| true)),
+            ExportScope::Selected => {
+                let selection = &self.selection;
+                ExportInput::Frames(frames(&|row| selection.contains(row.first_sequence)))
+            }
+            ExportScope::AllRetained => match &snapshot.archive {
+                Some(archive) => ExportInput::History(HistoryInput {
+                    archive: archive.clone(),
+                    spill: snapshot.spill.clone(),
+                }),
+                None => {
+                    export.message = Some("All retained history needs a stopped capture.".into());
+                    return;
+                }
+            },
+        };
+        if matches!(&data, ExportInput::Frames(frames) if frames.is_empty()) {
+            export.message = Some("Nothing to export for this scope.".into());
+            return;
+        }
+        let request = ExportRequest {
+            format: export.format,
+            scope,
+            path: PathBuf::from(export.path.trim()),
+            input: data,
+            notes: ExportNotes {
+                evicted: snapshot.evicted,
+                disk_history: snapshot.spill.is_some(),
+                page_gaps: snapshot.gaps[input.page_index.min(1)].to_vec(),
+            },
+            allow_project: export.allow_project,
+            overwrite: export.overwrite,
+        };
+        match ExportJob::start(request, ROW_LIMIT) {
+            Ok(job) => {
+                export.job = Some(job);
+                export.message = None;
+                export.project_refused = false;
+            }
+            Err(error) => export.message = Some(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        recording_fixtures::frame,
+        trace_projection::{project_rows, TraceMode},
+        visible_columns,
+        workspace_layout::TraceColumns,
+    };
+
+    fn rows_of(
+        events: &[canexus_core::event::Observed<canexus_core::can::CanFrame>],
+    ) -> Vec<TraceRow<'_>> {
+        project_rows(events.iter(), TraceMode::Chronological)
+    }
+
+    #[test]
+    fn click_selects_toggles_and_ranges_in_display_order() {
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut selection = Selection::default();
+        selection.sync_mode(TraceMode::Chronological);
+        selection.click(2, ClickKind::Plain, &rows);
+        assert_eq!(selection.len(), 1);
+        selection.click(5, ClickKind::Range, &rows);
+        assert_eq!(selection.len(), 4, "2..=5");
+        selection.click(3, ClickKind::Toggle, &rows);
+        assert!(!selection.contains(3) && selection.contains(4));
+        // A range from the new anchor (3) back to 1.
+        selection.click(1, ClickKind::Range, &rows);
+        assert!(selection.contains(1) && selection.contains(2) && selection.contains(3));
+        selection.click(8, ClickKind::Plain, &rows);
+        assert_eq!(selection.len(), 1);
+        // Switching the mode forgets row identities.
+        selection.sync_mode(TraceMode::Fixed);
+        assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn selection_is_bounded() {
+        let events: Vec<_> = (0..4).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut selection = Selection::default();
+        for key in 0..MAX_SELECTED as u64 {
+            selection.click(key, ClickKind::Toggle, &rows);
+        }
+        assert_eq!(selection.len(), MAX_SELECTED);
+        selection.click(MAX_SELECTED as u64 + 1, ClickKind::Toggle, &rows);
+        assert_eq!(selection.len(), MAX_SELECTED);
+        assert!(selection.capped);
+    }
+
+    #[test]
+    fn copy_is_tsv_of_visible_columns_and_capped_with_a_notice() {
+        let events: Vec<_> = (0..30).map(frame).collect();
+        let rows = rows_of(&events);
+        let columns = visible_columns(TraceMode::Chronological, &TraceColumns::default());
+        let view = ViewContext::default();
+        let all = rows_tsv(&rows, |_| true, &columns, &view, MAX_COPY_ROWS);
+        assert_eq!((all.copied, all.total), (30, 30));
+        let lines: Vec<_> = all.text.lines().collect();
+        assert_eq!(lines.len(), 30);
+        assert_eq!(lines[3].split('\t').count(), columns.len());
+        assert!(lines[3].contains("103"), "{}", lines[3]);
+        assert_eq!(
+            all.notice("displayed rows"),
+            "Copied 30 displayed rows as TSV."
+        );
+
+        let capped = rows_tsv(&rows, |_| true, &columns, &view, 10);
+        assert_eq!((capped.copied, capped.total), (10, 30));
+        assert_eq!(capped.text.lines().count(), 10);
+        let notice = capped.notice("displayed rows");
+        assert!(notice.contains("first 10 of 30"), "{notice}");
+        assert!(notice.contains("Export"), "{notice}");
+
+        let picked = rows_tsv(
+            &rows,
+            |row| row.first_sequence == 4 || row.first_sequence == 9,
+            &columns,
+            &view,
+            MAX_COPY_ROWS,
+        );
+        assert_eq!(picked.text.lines().count(), 2);
+        assert!(picked.text.lines().next().unwrap().contains("104"));
+    }
+
+    #[test]
+    fn export_extension_follows_the_chosen_format() {
+        assert_eq!(
+            retarget_extension("/tmp/run.asc", ExportFormat::Blf),
+            "/tmp/run.blf"
+        );
+        assert_eq!(
+            retarget_extension("/tmp/run.txt", ExportFormat::Blf),
+            "/tmp/run.txt"
+        );
+        assert_eq!(retarget_extension("", ExportFormat::Csv), "");
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        tools: &mut TraceTools,
+        snapshot: &Snapshot,
+        rows: &[TraceRow<'_>],
+        events: Vec<egui::Event>,
+    ) -> Option<usize> {
+        let columns = visible_columns(TraceMode::Chronological, &TraceColumns::default());
+        let view = ViewContext::default();
+        let raw = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut scroll = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            tools.toolbar(ui, false);
+            scroll = tools.frame(
+                ui,
+                &FrameInput {
+                    panel: Panel::Trace,
+                    snapshot,
+                    page_index: 0,
+                    rows,
+                    columns: &columns,
+                    view: &view,
+                },
+            );
+        });
+        output.textures_delta.clear();
+        scroll
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn ctrl_f_opens_the_search_and_f3_steps_with_wrap() {
+        let ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..6).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut tools = TraceTools::default();
+        run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
+        assert!(!tools.search.open, "closed until Ctrl+F");
+        run_frame(
+            &ctx,
+            &mut tools,
+            &snapshot,
+            &rows,
+            vec![key(egui::Key::F, egui::Modifiers::COMMAND)],
+        );
+        assert!(tools.search.open);
+        tools.search.mode = SearchMode::Hex;
+        tools.search.query = "02 03".into();
+        run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
+        assert_eq!(tools.search.match_count(), 6);
+        let none = egui::Modifiers::NONE;
+        let scroll = run_frame(
+            &ctx,
+            &mut tools,
+            &snapshot,
+            &rows,
+            vec![key(egui::Key::F3, none)],
+        );
+        assert_eq!(scroll, Some(0));
+        for expected in 1..6 {
+            let scroll = run_frame(
+                &ctx,
+                &mut tools,
+                &snapshot,
+                &rows,
+                vec![key(egui::Key::F3, none)],
+            );
+            assert_eq!(scroll, Some(expected));
+        }
+        let wrapped = run_frame(
+            &ctx,
+            &mut tools,
+            &snapshot,
+            &rows,
+            vec![key(egui::Key::F3, none)],
+        );
+        assert_eq!(wrapped, Some(0), "F3 wraps to the first match");
+        let back = run_frame(
+            &ctx,
+            &mut tools,
+            &snapshot,
+            &rows,
+            vec![key(egui::Key::F3, egui::Modifiers::SHIFT)],
+        );
+        assert_eq!(back, Some(5), "Shift+F3 wraps to the last match");
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_selected_rows_only() {
+        let ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..6).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut tools = TraceTools::default();
+        tools.selection.sync_mode(TraceMode::Chronological);
+        tools.selection.click(1, ClickKind::Plain, &rows);
+        tools.selection.click(3, ClickKind::Range, &rows);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ui| {
+                let columns = visible_columns(TraceMode::Chronological, &TraceColumns::default());
+                tools.frame(
+                    ui,
+                    &FrameInput {
+                        panel: Panel::Trace,
+                        snapshot: &snapshot,
+                        page_index: 0,
+                        rows: &rows,
+                        columns: &columns,
+                        view: &ViewContext::default(),
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let copied: Vec<_> = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert_eq!(copied[0].lines().count(), 3, "rows 1..=3");
+        assert!(tools
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("Copied 3 selected rows"));
+    }
+
+    #[test]
+    fn dialog_export_runs_on_a_worker_and_reports_through_the_toolbar() {
+        let ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..40).map(frame).collect();
+        let rows = rows_of(&events);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = TraceTools::default();
+        tools.export.open = true;
+        tools.export.format = ExportFormat::Csv;
+        tools.export.path = dir.path().join("view.csv").display().to_string();
+        // AllRetained is not available for a live snapshot.
+        tools.export.scope = ExportScope::AllRetained;
+        let input = FrameInput {
+            panel: Panel::Trace,
+            snapshot: &snapshot,
+            page_index: 0,
+            rows: &rows,
+            columns: &[],
+            view: &ViewContext::default(),
+        };
+        tools.start_export(&input);
+        assert!(tools.export.job.is_none());
+        assert!(tools
+            .export
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("stopped capture"));
+        tools.export.scope = ExportScope::Displayed;
+        tools.start_export(&input);
+        assert!(tools.export.job.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tools.export.job.is_some() {
+            assert!(Instant::now() < deadline, "export did not finish");
+            run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let message = tools.export.message.clone().unwrap();
+        assert!(message.contains("Exported 40 frames"), "{message}");
+        let text = std::fs::read_to_string(dir.path().join("view.csv")).unwrap();
+        assert_eq!(text.lines().count(), 41);
+    }
+}
