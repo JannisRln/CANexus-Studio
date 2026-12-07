@@ -559,10 +559,8 @@ fn concurrent_queries_race_writes_rollover_and_quota_eviction() {
         let stats = spill.stats();
         // Per-session accounting: everything handed over was queued, dropped
         // or rejected; everything queued was written (no failures injected).
-        assert_eq!(
-            stats.accepted_events + stats.dropped_events + stats.rejected_batches,
-            evicted[slot]
-        );
+        assert_eq!(stats.rejected_batches, 0);
+        assert_eq!(stats.accepted_events + stats.dropped_events, evicted[slot]);
         assert_eq!(stats.written_events, stats.accepted_events);
         assert_eq!(stats.failed_batches + stats.write_errors, 0);
         assert!(stats.bytes <= stats.quota_bytes);
@@ -585,12 +583,23 @@ fn concurrent_queries_race_writes_rollover_and_quota_eviction() {
         assert!(gaps
             .iter()
             .any(|g| matches!(g.reason, GapReason::QuotaEvicted | GapReason::Merged)));
-        // Quota respected on disk too (one segment of slack).
+        // Quota respected on disk too (one segment of slack). Files that
+        // vanish or are delete-pending (Windows) are skipped, and files whose
+        // delete failed and is being retried add their size as extra slack.
         let on_disk: u64 = pcapng_files(spill.directory())
             .iter()
-            .map(|path| fs::metadata(path).unwrap().len())
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
             .sum();
-        assert!(on_disk <= stats.quota_bytes + 4096 + 2048, "disk {on_disk}");
+        let pending_slack = if stats.delete_errors > 0 {
+            64 * 8192
+        } else {
+            0
+        };
+        assert!(
+            on_disk <= stats.quota_bytes + 4096 + 2048 + pending_slack,
+            "disk {on_disk}"
+        );
     }
 
     // The recorder, in its own directory, saw every event exactly once.

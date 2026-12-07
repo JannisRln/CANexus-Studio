@@ -692,6 +692,11 @@ impl TraceSpill {
         self.shared.changed.notify_all();
     }
 
+    /// True while the segment is still part of the index (not evicted or cleared).
+    fn is_indexed(&self, path: &Path) -> bool {
+        self.shared.lock().segments.iter().any(|s| s.path == path)
+    }
+
     /// Reads one bounded page of spilled observations.
     ///
     /// Scans only segments overlapping the requested range, each at most about
@@ -744,10 +749,12 @@ impl TraceSpill {
                 Err(_) => {
                     unavailable(&mut extra);
                     // A segment evicted or cleared after the snapshot was
-                    // taken is expected loss, not a storage error: only a
+                    // taken is expected loss (NotFound on Unix, possibly
+                    // PermissionDenied for a delete-pending file on Windows),
+                    // not a storage error: whatever the error kind, only a
                     // segment that is still indexed counts as a read-back
                     // error in the health counters.
-                    if self.shared.lock().segments.iter().any(|s| s.path == path) {
+                    if self.is_indexed(&path) {
                         stats_errors += 1;
                     }
                     continue;
@@ -785,7 +792,11 @@ impl TraceSpill {
                     }
                     Err(_) => {
                         unavailable(&mut extra);
-                        stats_errors += 1;
+                        // Same rule as for open: a read that fails because
+                        // the segment was deleted meanwhile is not an error.
+                        if self.is_indexed(&path) {
+                            stats_errors += 1;
+                        }
                         break;
                     }
                 }
