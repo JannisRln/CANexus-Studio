@@ -22,6 +22,16 @@ struct Build {
     duplicate: bool,
     include_motor: bool,
     bitfield: bool,
+    bit_offset: u8,
+    bit_width: u8,
+    legacy_bitfield: bool,
+    enum_value: u8,
+    enum_encoding: u8,
+    enum_missing_base: bool,
+    recursive: bool,
+    by_value_cycle: bool,
+    missing_pointee: bool,
+    volatile_value: bool,
     big_endian: bool,
 }
 
@@ -40,6 +50,16 @@ impl Default for Build {
             duplicate: false,
             include_motor: true,
             bitfield: false,
+            bit_offset: 64,
+            bit_width: 3,
+            legacy_bitfield: false,
+            enum_value: 2,
+            enum_encoding: 5,
+            enum_missing_base: false,
+            recursive: false,
+            by_value_cycle: false,
+            missing_pointee: false,
+            volatile_value: false,
             big_endian: false,
         }
     }
@@ -92,6 +112,12 @@ fn firmware(config: Build) -> Vec<u8> {
         9, 0x0f, 0, 0x49, 0x13, 0, 0, // pointer
         10, 0x0d, 0, 3, 8, 0x49, 0x13, 0x0d, 0x0b, 0x6b, 0x0b, 0, 0, // bitfield
         11, 0x26, 0, 0x49, 0x13, 0, 0, // const qualifier
+        12, 0x04, 1, 3, 8, 0x0b, 0x0b, 0x49, 0x13, 0, 0, // explicit enum base
+        13, 0x28, 0, 3, 8, 0x1c, 0x0d, 0, 0, // signed enumerator
+        14, 0x04, 1, 3, 8, 0x0b, 0x0b, 0, 0, // enum missing base
+        15, 0x0d, 0, 3, 8, 0x49, 0x13, 0x0d, 0x0b, 0x0c, 0x0b, 0, 0, // legacy bit offset
+        16, 0x0f, 0, 0, 0, // missing pointee
+        17, 0x35, 0, 0x49, 0x13, 0, 0, // volatile
         0,
     ];
     let mut info = vec![0; 11];
@@ -136,11 +162,21 @@ fn firmware(config: Build) -> Vec<u8> {
         info.push(offset);
     }
     if config.bitfield {
-        info.push(10);
+        info.push(if config.legacy_bitfield { 15 } else { 10 });
         string(&mut info, b"flags");
         push(&mut info, base, 4, big);
-        info.extend_from_slice(&[3, 64]);
+        info.extend_from_slice(&[config.bit_width, config.bit_offset]);
     }
+    let next_ref = if config.recursive || config.by_value_cycle {
+        info.push(4);
+        string(&mut info, b"next");
+        let at = info.len();
+        push(&mut info, structure, 4, big);
+        info.push(0);
+        Some(at)
+    } else {
+        None
+    };
     info.push(0);
     let array = info.len() as u64;
     info.push(6);
@@ -151,8 +187,41 @@ fn firmware(config: Build) -> Vec<u8> {
     }
     info.push(0);
     let pointer = info.len() as u64;
-    info.push(9);
-    push(&mut info, structure, 4, big);
+    if config.missing_pointee {
+        info.push(16);
+    } else {
+        info.push(9);
+        push(&mut info, structure, 4, big);
+    }
+    if let Some(at) = next_ref {
+        if !config.by_value_cycle {
+            put(&mut info, at, pointer, 4, big);
+        }
+    }
+    let enum_base = info.len() as u64;
+    info.push(2);
+    string(&mut info, b"enum_word");
+    info.extend_from_slice(&[4, config.enum_encoding]);
+    let enumeration = info.len() as u64;
+    info.push(if config.enum_missing_base { 14 } else { 12 });
+    string(&mut info, b"Mode");
+    info.push(4);
+    if !config.enum_missing_base {
+        push(&mut info, enum_base, 4, big);
+    }
+    let mut values = [(b"Fault".as_slice(), 0x7f), (b"Run".as_slice(), config.enum_value)];
+    if config.reverse_members {
+        values.reverse();
+    }
+    for (name, value) in values {
+        info.push(13);
+        string(&mut info, name);
+        info.push(value);
+    }
+    info.push(0);
+    let volatile = info.len() as u64;
+    info.push(17);
+    push(&mut info, alias, 4, big);
     let constant = info.len() as u64;
     info.push(11);
     push(&mut info, alias, 4, big);
@@ -163,10 +232,11 @@ fn firmware(config: Build) -> Vec<u8> {
         variable(&mut info, b"motor", structure, config.address + 64, big);
     }
     for (name, ty, offset) in [
-        (&b"value"[..], alias, 16),
+        (&b"value"[..], if config.volatile_value { volatile } else { alias }, 16),
         (&b"table"[..], array, 24),
         (&b"active"[..], pointer, 64),
         (&b"constant"[..], constant, 72),
+        (&b"mode"[..], enumeration, 80),
     ] {
         variable(&mut info, name, ty, config.address + offset, big);
     }
@@ -368,6 +438,7 @@ fn unsupported_types_and_invalid_budgets_are_never_reported_as_equal() {
     let a = Build::default();
     let bitfield = Build {
         bitfield: true,
+        legacy_bitfield: true,
         ..a
     };
     assert_eq!(
@@ -378,7 +449,12 @@ fn unsupported_types_and_invalid_budgets_are_never_reported_as_equal() {
         }
     );
     assert_eq!(
-        compare_builds(a, a, &key("active"), Limits::default()).outcome,
+        compare_builds(
+            Build { missing_pointee: true, ..a },
+            Build { missing_pointee: true, ..a },
+            &key("active"),
+            Limits::default(),
+        ).outcome,
         Outcome::Indeterminate {
             before: Some(LayoutError::Unsupported),
             after: Some(LayoutError::Unsupported),
@@ -417,5 +493,125 @@ fn unsupported_types_and_invalid_budgets_are_never_reported_as_equal() {
             before: Some(LayoutError::InvalidBudget),
             after: Some(LayoutError::InvalidBudget),
         }
+    );
+}
+
+#[test]
+fn explicit_enum_values_and_representation_are_compared_semantically() {
+    let a = Build::default();
+    let relocated = Build {
+        address: 0x4000,
+        extra_type: true,
+        reverse_members: true,
+        ..a
+    };
+    assert_eq!(
+        compare_builds(a, relocated, &key("mode"), Limits::default()).outcome,
+        Outcome::AddressOnly
+    );
+    let changed = Build { enum_value: 3, ..a };
+    assert_eq!(
+        compare_builds(a, changed, &key("mode"), Limits::default()).outcome,
+        Outcome::TypeOrLayoutChanged
+    );
+    let missing = Build { enum_missing_base: true, ..a };
+    assert_eq!(
+        compare_builds(a, missing, &key("mode"), Limits::default()).outcome,
+        Outcome::Indeterminate {
+            before: None,
+            after: Some(LayoutError::Unsupported),
+        }
+    );
+    // The fixture contains -1, invalid for this explicitly unsigned base.
+    let invalid = Build { enum_encoding: 7, ..a };
+    assert_eq!(
+        compare_builds(a, invalid, &key("mode"), Limits::default()).outcome,
+        Outcome::Indeterminate {
+            before: None,
+            after: Some(LayoutError::InvalidLayout),
+        }
+    );
+}
+
+#[test]
+fn modern_bitfields_compare_offsets_and_widths_without_granting_member_access() {
+    let a = Build { bitfield: true, ..Build::default() };
+    let relocated = Build { address: 0x4000, extra_type: true, ..a };
+    assert_eq!(
+        compare_builds(a, relocated, &key("motor"), Limits::default()).outcome,
+        Outcome::AddressOnly
+    );
+    for b in [
+        Build { bit_offset: 65, ..a },
+        Build { bit_width: 4, ..a },
+    ] {
+        assert_eq!(
+            compare_builds(a, b, &key("motor"), Limits::default()).outcome,
+            Outcome::TypeOrLayoutChanged
+        );
+    }
+    for b in [
+        Build { bit_offset: 127, ..a },
+        Build { bit_width: 0, ..a },
+        Build { bit_width: 33, ..a },
+    ] {
+        assert_eq!(
+            compare_builds(a, b, &key("motor"), Limits::default()).outcome,
+            Outcome::Indeterminate {
+                before: None,
+                after: Some(LayoutError::InvalidLayout),
+            }
+        );
+    }
+    let mut flags = key("motor");
+    flags.steps.push(Step::Member { name: "flags".into() });
+    assert_eq!(
+        compare_builds(a, a, &flags, Limits::default()).outcome,
+        Outcome::Unresolved
+    );
+}
+
+#[test]
+fn recursive_pointer_graphs_are_structurally_compared_without_dereferencing() {
+    let a = Build { recursive: true, ..Build::default() };
+    let b = Build { address: 0x4000, extra_type: true, reverse_members: true, ..a };
+    for root in ["motor", "active"] {
+        assert_eq!(
+            compare_builds(a, b, &key(root), Limits::default()).outcome,
+            Outcome::AddressOnly
+        );
+        let changed = Build { member_offset: 8, ..a };
+        assert_eq!(
+            compare_builds(a, changed, &key(root), Limits::default()).outcome,
+            Outcome::TypeOrLayoutChanged
+        );
+    }
+    let invalid = Build { by_value_cycle: true, ..a };
+    assert_eq!(
+        compare_builds(a, invalid, &key("motor"), Limits::default()).outcome,
+        Outcome::Indeterminate {
+            before: None,
+            after: Some(LayoutError::InvalidLayout),
+        }
+    );
+    let mut implicit_deref = key("active");
+    implicit_deref.steps.push(Step::Member { name: "speed".into() });
+    assert_eq!(
+        compare_builds(a, b, &implicit_deref, Limits::default()).outcome,
+        Outcome::Unresolved
+    );
+}
+
+#[test]
+fn selected_type_qualifiers_are_not_discarded_by_comparison() {
+    let a = Build::default();
+    let b = Build { volatile_value: true, ..a };
+    assert_eq!(
+        compare_builds(a, b, &key("value"), Limits::default()).outcome,
+        Outcome::TypeOrLayoutChanged
+    );
+    assert_eq!(
+        compare_builds(b, b, &key("value"), Limits::default()).outcome,
+        Outcome::Unchanged
     );
 }
