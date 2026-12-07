@@ -13,6 +13,7 @@ pub mod event;
 pub mod ingest;
 pub mod interchange;
 pub mod plugin_host;
+pub mod plugin_package;
 pub mod project_path;
 pub mod protocol_plugin;
 pub mod session;

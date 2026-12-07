@@ -1,0 +1,740 @@
+//! Experimental external package metadata and local, non-executing catalog.
+//!
+//! Only owner-selected, absolute directories are inspected. No library is
+//! loaded, no process is started and no capability or trust is granted.
+//! The caller must control directory writes; checks are not a sandbox or
+//! race-resistant authorization against a hostile concurrent filesystem writer.
+
+use crate::plugin_host::{
+    Capabilities, Kind, Requirement, Version, CONTRACT_VERSION, MAX_ACTIONS, MAX_PAYLOAD_BYTES,
+};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub const SCHEMA_VERSION: u16 = 1;
+pub const MANIFEST_FILE: &str = "plugin.json";
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ROOTS: usize = 8;
+pub const MAX_ENTRIES: usize = 256;
+const LOCK: &str = ".canexus-package-lock";
+const STAGE_PREFIX: &str = ".canexus-stage-";
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit target of a packaged native artifact, not proof of loadability.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "kebab-case")]
+pub enum Target {
+    LinuxX86_64,
+    LinuxAarch64,
+    WindowsX86_64,
+    WindowsAarch64,
+}
+
+impl Target {
+    #[must_use]
+    pub const fn current() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::LinuxX86_64)
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some(Self::LinuxAarch64)
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Some(Self::WindowsX86_64)
+        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            Some(Self::WindowsAarch64)
+        } else {
+            None
+        }
+    }
+
+    /// The only permitted artifact filename for this target.
+    #[must_use]
+    pub const fn filename(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "plugin-linux-x86_64.so",
+            Self::LinuxAarch64 => "plugin-linux-aarch64.so",
+            Self::WindowsX86_64 => "plugin-windows-x86_64.dll",
+            Self::WindowsAarch64 => "plugin-windows-aarch64.dll",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub target: Target,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub id: String,
+    pub title: String,
+    pub max_request_bytes: usize,
+    pub max_reply_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    Protocol,
+    Transport,
+    Format,
+    Panel,
+    Automation,
+}
+
+impl From<Role> for Kind {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Protocol => Self::Protocol,
+            Role::Transport => Self::Transport,
+            Role::Format => Self::Format,
+            Role::Panel => Self::Panel,
+            Role::Automation => Self::Automation,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredCapabilities {
+    discover_capture: bool,
+    read_capture_health: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    schema_version: u16,
+    id: String,
+    version: Version,
+    host_contract: u16,
+    kind: Role,
+    capabilities: DeclaredCapabilities,
+    actions: Vec<Action>,
+    artifacts: Vec<Artifact>,
+}
+
+/// Owned, validated metadata. Not a grant, executable or ABI compatibility proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Manifest {
+    id: String,
+    version: Version,
+    host_contract: u16,
+    kind: Kind,
+    capabilities: Capabilities,
+    actions: Vec<Action>,
+    artifacts: Vec<Artifact>,
+}
+
+impl Manifest {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn host_contract(&self) -> u16 {
+        self.host_contract
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    #[must_use]
+    pub fn actions(&self) -> &[Action] {
+        &self.actions
+    }
+
+    #[must_use]
+    pub fn artifacts(&self) -> &[Artifact] {
+        &self.artifacts
+    }
+}
+
+/// Structured diagnostics with bounded categories, not untrusted error strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Problem {
+    Io(io::ErrorKind),
+    NotAbsolute,
+    NotDirectory,
+    NotRegularFile,
+    Link,
+    ManifestTooLarge,
+    MalformedManifest,
+    UnsupportedSchema(u16),
+    InvalidId,
+    InvalidAction,
+    InvalidArtifact,
+    UnexpectedEntry,
+    WrongDirectoryId,
+    SizeMismatch,
+    RootLimit,
+    EntryLimit,
+    DuplicateRoot,
+    Locked,
+    AlreadyInstalled,
+    NotInstalled,
+    VersionChanged,
+    StageExhausted,
+}
+
+impl From<io::Error> for Problem {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+/// Strict portable lower-case ID: dotted, nonempty ASCII segments.
+/// Reject Windows device aliases even on Linux.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment.as_bytes()[0].is_ascii_alphanumeric()
+                && segment.as_bytes()[segment.len() - 1].is_ascii_alphanumeric()
+                && segment.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
+                && !matches!(segment, "con" | "prn" | "aux" | "nul")
+                && !segment
+                    .strip_prefix("com")
+                    .or_else(|| segment.strip_prefix("lpt"))
+                    .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        })
+}
+
+/// Parses only the experimental schema; rejects unknown and duplicate fields.
+pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(Problem::ManifestTooLarge);
+    }
+    let raw: RawManifest =
+        serde_json::from_slice(bytes).map_err(|_| Problem::MalformedManifest)?;
+    if raw.schema_version != SCHEMA_VERSION {
+        return Err(Problem::UnsupportedSchema(raw.schema_version));
+    }
+    if !valid_id(&raw.id) {
+        return Err(Problem::InvalidId);
+    }
+    if raw.actions.len() > MAX_ACTIONS {
+        return Err(Problem::InvalidAction);
+    }
+    let mut ids = BTreeSet::new();
+    for action in &raw.actions {
+        if !valid_id(&action.id)
+            || action.title.trim().is_empty()
+            || action.title.len() > 256
+            || action.title.chars().any(char::is_control)
+            || action.max_request_bytes > MAX_PAYLOAD_BYTES
+            || action.max_reply_bytes > MAX_PAYLOAD_BYTES
+            || !ids.insert(action.id.as_str())
+        {
+            return Err(Problem::InvalidAction);
+        }
+    }
+    let mut targets = BTreeSet::new();
+    if raw.artifacts.is_empty()
+        || raw.artifacts.len() > 4
+        || raw.artifacts.iter().any(|artifact| {
+            artifact.size == 0
+                || artifact.size > MAX_ARTIFACT_BYTES
+                || !targets.insert(artifact.target)
+        })
+    {
+        return Err(Problem::InvalidArtifact);
+    }
+    Ok(Manifest {
+        id: raw.id,
+        version: raw.version,
+        host_contract: raw.host_contract,
+        kind: raw.kind.into(),
+        capabilities: Capabilities {
+            discover_capture: raw.capabilities.discover_capture,
+            read_capture_health: raw.capabilities.read_capture_health,
+        },
+        actions: raw.actions,
+        artifacts: raw.artifacts,
+    })
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT, including junctions.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn checked_metadata(path: &Path) -> Result<Metadata, Problem> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) {
+        return Err(Problem::Link);
+    }
+    Ok(metadata)
+}
+
+fn directory(path: &Path) -> Result<PathBuf, Problem> {
+    if !path.is_absolute() {
+        return Err(Problem::NotAbsolute);
+    }
+    if !checked_metadata(path)?.is_dir() {
+        return Err(Problem::NotDirectory);
+    }
+    Ok(fs::canonicalize(path)?)
+}
+
+fn regular(path: &Path) -> Result<Metadata, Problem> {
+    let metadata = checked_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(Problem::NotRegularFile);
+    }
+    Ok(metadata)
+}
+
+fn read_manifest(path: &Path) -> Result<Vec<u8>, Problem> {
+    if regular(path)?.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err(Problem::ManifestTooLarge);
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Problem::NotRegularFile);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(Problem::ManifestTooLarge);
+    }
+    Ok(bytes)
+}
+
+/// One inspected package. Paths are inventory data only, never load tokens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Package {
+    directory: PathBuf,
+    manifest: Manifest,
+}
+
+impl Package {
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Returns only a metadata compatibility result. A future loader must
+    /// independently establish trust, identity and actual executable ABI.
+    pub fn check(&self, requirement: Requirement<'_>, target: Target) -> Result<(), ResolveError> {
+        if !valid_id(requirement.id)
+            || requirement.id != self.manifest.id
+            || requirement
+                .maximum_exclusive
+                .is_some_and(|maximum| maximum <= requirement.minimum)
+        {
+            return Err(ResolveError::InvalidRequirement);
+        }
+        let installed = self.manifest.version;
+        if installed < requirement.minimum
+            || requirement
+                .maximum_exclusive
+                .is_some_and(|maximum| installed >= maximum)
+        {
+            return Err(ResolveError::VersionMismatch { installed });
+        }
+        if self.manifest.host_contract != CONTRACT_VERSION {
+            return Err(ResolveError::ContractMismatch {
+                requested: self.manifest.host_contract,
+                supported: CONTRACT_VERSION,
+            });
+        }
+        if !self.manifest.artifacts.iter().any(|a| a.target == target) {
+            return Err(ResolveError::UnsupportedTarget);
+        }
+        Ok(())
+    }
+}
+
+fn inspect(directory: PathBuf, expected_id: Option<&str>) -> Result<Package, Problem> {
+    let manifest = parse_manifest(&read_manifest(&directory.join(MANIFEST_FILE))?)?;
+    if expected_id.is_some_and(|id| id != manifest.id) {
+        return Err(Problem::WrongDirectoryId);
+    }
+    // Flat packages only. Unexpected files (including dependency DLLs) are
+    // rejected rather than being copied or interpreted as additional content.
+    let mut seen = 0;
+    for item in fs::read_dir(&directory)? {
+        let item = item?;
+        seen += 1;
+        if seen > 1 + manifest.artifacts.len() {
+            return Err(Problem::UnexpectedEntry);
+        }
+        let name = item.file_name();
+        if name != MANIFEST_FILE
+            && !manifest
+                .artifacts
+                .iter()
+                .any(|artifact| name == artifact.target.filename())
+        {
+            return Err(Problem::UnexpectedEntry);
+        }
+    }
+    for artifact in &manifest.artifacts {
+        let metadata = regular(&directory.join(artifact.target.filename()))?;
+        if metadata.len() != artifact.size {
+            return Err(Problem::SizeMismatch);
+        }
+    }
+    Ok(Package {
+        directory,
+        manifest,
+    })
+}
+
+/// Inspect an explicitly selected source directory, regardless of folder name.
+pub fn inspect_package(path: &Path) -> Result<Package, Problem> {
+    inspect(directory(path)?, None)
+}
+
+/// One root entry including invalid or missing package metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub id: Option<String>,
+    pub result: Result<Package, Problem>,
+}
+
+/// Fatal scanning errors discard the whole catalog, never return a partial
+/// list that might hide a duplicate or an inaccessible root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub problem: Problem,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResolveError {
+    InvalidRequirement,
+    Missing,
+    Duplicate,
+    InvalidPackage(Problem),
+    VersionMismatch { installed: Version },
+    ContractMismatch { requested: u16, supported: u16 },
+    UnsupportedTarget,
+}
+
+/// Deterministic discovery snapshot. All entries are inactive/untrusted.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Catalog {
+    entries: Vec<Entry>,
+}
+
+impl Catalog {
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Resolve exactly one ID across all roots. Even an invalid duplicate
+    /// with the same directory ID blocks resolution; there is no fallback.
+    pub fn resolve(
+        &self,
+        requirement: Requirement<'_>,
+        target: Target,
+    ) -> Result<&Package, ResolveError> {
+        if !valid_id(requirement.id)
+            || requirement
+                .maximum_exclusive
+                .is_some_and(|maximum| maximum <= requirement.minimum)
+        {
+            return Err(ResolveError::InvalidRequirement);
+        }
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|entry| entry.id.as_deref() == Some(requirement.id));
+        let entry = matches.next().ok_or(ResolveError::Missing)?;
+        if matches.next().is_some() {
+            return Err(ResolveError::Duplicate);
+        }
+        let package = entry
+            .result
+            .as_ref()
+            .map_err(|problem| ResolveError::InvalidPackage(*problem))?;
+        package.check(requirement, target)?;
+        Ok(package)
+    }
+}
+
+/// Scans only immediate children of explicitly supplied, existing roots.
+/// No environment lookup, cwd fallback, recursive traversal or project writes.
+pub fn discover(roots: &[PathBuf]) -> Result<Catalog, ScanError> {
+    if roots.len() > MAX_ROOTS {
+        return Err(ScanError {
+            path: PathBuf::new(),
+            problem: Problem::RootLimit,
+        });
+    }
+    let mut canonical = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut count = 0;
+    for root in roots {
+        let fail = |problem| ScanError {
+            path: root.clone(),
+            problem,
+        };
+        let root = directory(root).map_err(fail)?;
+        if !canonical.insert(root.clone()) {
+            return Err(fail(Problem::DuplicateRoot));
+        }
+        for item in fs::read_dir(&root).map_err(|e| fail(e.into()))? {
+            let item = item.map_err(|e| fail(e.into()))?;
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(fail(Problem::EntryLimit));
+            }
+            let name = item.file_name();
+            // The namespace is reserved for incomplete package operations.
+            if name == LOCK
+                || name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(STAGE_PREFIX))
+            {
+                continue;
+            }
+            let path = item.path();
+            let id = name.to_str().filter(|name| valid_id(name));
+            let result = match id {
+                Some(id) => directory(&path).and_then(|path| inspect(path, Some(id))),
+                None => Err(Problem::InvalidId),
+            };
+            entries.push(Entry {
+                path,
+                id: id.map(str::to_owned),
+                result,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Catalog { entries })
+}
+
+/// Cooperative owner-side writer lock. No automatic stale-lock stealing.
+struct RootLock(PathBuf);
+
+impl RootLock {
+    fn acquire(root: &Path) -> Result<Self, Problem> {
+        let path = root.join(LOCK);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(Self(path)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Problem::Locked),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unused_stage(root: &Path) -> Result<PathBuf, Problem> {
+    for _ in 0..MAX_ENTRIES {
+        let id = NEXT_STAGE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Problem::StageExhausted)?;
+        let path = root.join(format!("{STAGE_PREFIX}{}-{id}", std::process::id()));
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Problem::StageExhausted)
+}
+
+/// Clean up only the five possible package files. Never recursively delete
+/// arbitrary contents or follow a directory link.
+fn cleanup(path: &Path) -> bool {
+    if !checked_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    for name in [
+        MANIFEST_FILE,
+        Target::LinuxX86_64.filename(),
+        Target::LinuxAarch64.filename(),
+        Target::WindowsX86_64.filename(),
+        Target::WindowsAarch64.filename(),
+    ] {
+        match fs::remove_file(path.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    fs::remove_dir(path).is_ok()
+}
+
+fn ensure_absent(path: &Path) -> Result<(), Problem> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Problem::AlreadyInstalled),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn copy_artifact(source: &Path, destination: &Path, artifact: Artifact) -> Result<(), Problem> {
+    if regular(source)?.len() != artifact.size {
+        return Err(Problem::SizeMismatch);
+    }
+    let input = File::open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.len() != artifact.size {
+        return Err(Problem::SizeMismatch);
+    }
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    // Bound a growing or malformed source even after its metadata check.
+    let copied = io::copy(&mut input.take(artifact.size + 1), &mut output)?;
+    if copied != artifact.size {
+        return Err(Problem::SizeMismatch);
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Installation failure, including a retained staging directory if cleanup
+/// was unsuccessful. Such a directory is never a discovered package.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstallError {
+    pub problem: Problem,
+    pub retained_stage: Option<PathBuf>,
+}
+
+impl From<Problem> for InstallError {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problem,
+            retained_stage: None,
+        }
+    }
+}
+
+/// Copies a local flat package into an explicitly chosen existing root.
+/// Does not overwrite, enable or load anything. Publishes by directory rename
+/// only after validation. The owner must exclude non-cooperating writers.
+pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
+    let root = directory(root)?;
+    let source = inspect_package(source)?;
+    let _lock = RootLock::acquire(&root)?;
+    let destination = root.join(source.manifest.id());
+    ensure_absent(&destination)?;
+    // Never create a package outside a discoverable bounded catalog.
+    let count = fs::read_dir(&root)
+        .map_err(Problem::from)?
+        .take(MAX_ENTRIES + 1)
+        .count();
+    if count >= MAX_ENTRIES {
+        return Err(Problem::EntryLimit.into());
+    }
+    let stage = unused_stage(&root)?;
+    fs::create_dir(&stage).map_err(Problem::from)?;
+    let result = (|| {
+        let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
+        if parse_manifest(&bytes)? != source.manifest {
+            return Err(Problem::VersionChanged);
+        }
+        write_new(&stage.join(MANIFEST_FILE), &bytes)?;
+        for artifact in source.manifest.artifacts() {
+            let name = artifact.target.filename();
+            copy_artifact(
+                &source.directory.join(name),
+                &stage.join(name),
+                *artifact,
+            )?;
+        }
+        let mut package = inspect(stage.clone(), Some(source.manifest.id()))?;
+        ensure_absent(&destination)?;
+        fs::rename(&stage, &destination)?;
+        package.directory = destination;
+        Ok(package)
+    })();
+    result.map_err(|problem| InstallError {
+        problem,
+        retained_stage: if cleanup(&stage) { None } else { Some(stage) },
+    })
+}
+
+/// Removal first retires a validated package from discovery by rename.
+/// If cleanup fails, the retired path is returned for owner inspection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Removal {
+    pub retained_stage: Option<PathBuf>,
+}
+
+/// Remove exactly the expected version, never an arbitrary path. Does not
+/// stop any live runtime: package execution is not implemented here.
+pub fn uninstall(root: &Path, id: &str, expected: Version) -> Result<Removal, Problem> {
+    if !valid_id(id) {
+        return Err(Problem::InvalidId);
+    }
+    let root = directory(root)?;
+    let _lock = RootLock::acquire(&root)?;
+    let path = root.join(id);
+    let path = match directory(&path) {
+        Err(Problem::Io(io::ErrorKind::NotFound)) => return Err(Problem::NotInstalled),
+        result => result?,
+    };
+    let package = inspect(path.clone(), Some(id))?;
+    if package.manifest.version != expected {
+        return Err(Problem::VersionChanged);
+    }
+    let stage = unused_stage(&root)?;
+    fs::rename(path, &stage)?;
+    Ok(Removal {
+        retained_stage: if cleanup(&stage) { None } else { Some(stage) },
+    })
+}
