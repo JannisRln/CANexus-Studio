@@ -49,8 +49,27 @@ window, and inventory files, captured IDs and recorded IDs.
 - Index memory: one entry per segment plus at most 256 gap records. Beyond 256 the oldest merge into a `Merged` gap that may over-report loss, never under-report.
 - Queued batches pin their backing allocation (up to `queue_batches`); reserve that headroom in the RAM profile.
 - A query scans a segment from its start (bounded by `segment_bytes`); no intra-segment index. Queries run on the caller's thread.
-- No fsync: the cache is disposable and not crash-consistent. Failure injection used a removed cache directory and a failing writer; ENOSPC, quota exhaustion on a real filesystem and Windows delete-while-open were not exercised.
+- No fsync: the cache is disposable and not crash-consistent. Windows delete-while-open and quota exhaustion on a real, nearly full filesystem were not exercised (see Failure-mode evidence).
 - Gap ranges are sequence ranges, not wall-clock times.
+
+## Failure-mode evidence (full volume, process interruption)
+
+Policy chosen for a full volume: the spill does not stop. Each batch whose write fails is lost, counted (`write_errors`, `failed_*`, and `storage_full_errors` when the OS error maps to `io::ErrorKind::StorageFull`, a subset of `write_errors`), recorded as a `WriteFailed` gap and `first_error` stays sticky. The failed segment is truncated to its committed length (committed prefix stays queryable); the next batch tries to open a new segment, so the spill recovers by itself when space returns, at the cost of one failed open attempt per batch while full (bounded by capture batch rate; submit never blocks and nothing is retried in a loop).
+
+Seam: `Worker` takes an internal `FileWrap` (`None` in production) that replaces the output of a freshly created segment file. Unit tests in `src/trace_spill/fault_tests.rs`:
+
+| Evidence | Test |
+|---|---|
+| Injected StorageFull after 3 written batches: 5 failed batches counted, `storage_full_errors == 5`, no drops, earlier rows still queryable during the outage, WriteFailed gaps cover the lost sequences, recovery after space returns serves old and new rows | `storage_full_is_counted_gapped_nonblocking_and_recovers` |
+| Real ENOSPC from `/dev/full` (Linux, no root; skips if not writable): kind is `StorageFull`, no files left behind | `real_dev_full_reports_enospc_as_storage_full` |
+| Sweep removes only exact-pattern directories that are old enough and contain only spill files; foreign files, other dirs, loose files untouched | `sweep_removes_only_exact_pattern_directories_and_respects_age` |
+| Real child process killed mid-run: leftover directory is never indexed or served by a new instance, is not deleted while younger than the threshold, and is swept once stale | `killed_process_leftovers_are_never_read_and_are_swept_when_stale` |
+
+Recorder side (`tests/storage_modes.rs`): `recording_storage_full_mid_stream_is_reported_and_spill_and_trace_continue` (PcapNG writer that reports StorageFull after 600 bytes: recording `Incomplete(Write(StorageFull))`, spill exact and error-free, RAM Trace keeps the newest event), `rolling_recording_failure_after_closed_segment_keeps_it_intact` (segment 1 sealed, creation of segment 2 fails: `inspect_run` reports Incomplete, one intact sealed segment, no marker, spill unaffected) and `real_dev_full_makes_pcapng_writer_report_storage_full`. Recorder interruption was already covered by `tests/pcapng_recovery.rs` (`every_truncated_byte_boundary_returns_only_whole_native_blocks`, `killed_writer_is_incomplete_and_its_flushed_prefix_remains_recoverable` with a real killed child; recovery reports the clean or truncated tail via `ScanEnd`).
+
+Stale directories: a killed process cannot clean up. Sweeping is age based (24 h, `STALE_AGE`) at `TraceSpill::start`; PID liveness was deliberately not used (needs platform FFI on Windows, and wrong across PID namespaces or containers sharing a cache directory, where it could delete a live instance). Until swept, leftovers occupy disk outside the new instance's quota; the desktop default cache lives in the per-user state directory.
+
+Not verified: a real, small, nearly full filesystem (root/loop mount required); ENOSPC at the rolling recorder's file creation, hard link or fsync (only a generic creation failure and a writer-level StorageFull were injected); other IO error kinds (EIO, quota/EDQUOT) are counted in `write_errors` but not distinguished; Windows `ERROR_DISK_FULL` mapping and a killed-process test on Windows CI (the child tests are portable but only ran on Linux here).
 
 ## Remaining for desktop integration
 

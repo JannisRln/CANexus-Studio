@@ -60,8 +60,11 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 pub struct SpillConfig {
     /// Cache directory owned by the spill (created if missing). Must not be a
-    /// project or recording directory. Stale `canexus-spill-*.pcapng` files
-    /// from an earlier run are removed at start; other files are untouched.
+    /// project or recording directory. At start, only per-instance
+    /// `canexus-spill-*` directories older than 24 hours that contain nothing
+    /// but regular `canexus-spill-*.pcapng` files (left behind by a killed
+    /// process) are removed; younger directories, other instances and every
+    /// other file are untouched. Leftover data is never indexed or queried.
     pub directory: PathBuf,
     /// Source whose evicted batches are accepted.
     pub source: SourceId,
@@ -159,6 +162,10 @@ pub struct SpillStats {
     pub write_errors: u64,
     /// Segment deletion errors (deletion is retried).
     pub delete_errors: u64,
+    /// Subset of `write_errors` reported by the OS as storage full (ENOSPC or
+    /// the Windows equivalent). The spill keeps trying on later batches and
+    /// recovers by itself when space returns.
+    pub storage_full_errors: u64,
     /// Bytes of inline events pinned by batches waiting in the queue.
     pub queued_event_bytes: u64,
     /// Batches released by headroom trimming without spilling.
@@ -436,6 +443,10 @@ impl TraceSpill {
     /// Validates the configuration, prepares the cache directory and starts
     /// the worker. Performs directory I/O on the caller's control thread.
     pub fn start(config: SpillConfig) -> Result<Self, SpillError> {
+        Self::start_inner(config, None)
+    }
+
+    fn start_inner(config: SpillConfig, wrap: FileWrap) -> Result<Self, SpillError> {
         if config.segment_bytes < MIN_SEGMENT_BYTES {
             return Err(SpillError::InvalidConfig("segment_bytes below 4096"));
         }
@@ -454,7 +465,7 @@ impl TraceSpill {
         // Validates the interface table without touching the disk.
         PcapNgWriter::new(io::sink(), &config.interfaces)?;
         fs::create_dir_all(&config.directory)?;
-        sweep_stale(&config.directory);
+        sweep_stale(&config.directory, STALE_AGE);
         // Each instance owns a private session subdirectory, so the cache
         // directory itself may be shared by several instances.
         let session = config.directory.join(format!(
@@ -494,6 +505,7 @@ impl TraceSpill {
                     failed_events: 0,
                     write_errors: 0,
                     delete_errors: 0,
+                    storage_full_errors: 0,
                     segments: 0,
                     bytes: 0,
                     quota_bytes: config.quota_bytes,
@@ -525,7 +537,7 @@ impl TraceSpill {
             .name("canexus-trace-spill".into())
             .spawn(move || {
                 let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                    Worker::new(&worker_shared, config).run();
+                    Worker::new(&worker_shared, config, wrap).run();
                 }));
                 let mut state = worker_shared.lock();
                 if outcome.is_err() {
@@ -820,7 +832,7 @@ fn is_spill_file(name: &str) -> bool {
 /// the spill prefix and contains nothing but regular spill files. Sessions
 /// of other live instances are recent and therefore never touched. Errors
 /// are ignored: a failed sweep must not prevent starting.
-fn sweep_stale(cache: &Path) {
+fn sweep_stale(cache: &Path, min_age: Duration) {
     let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
@@ -836,7 +848,7 @@ fn sweep_stale(cache: &Path) {
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= STALE_AGE);
+            .is_some_and(|age| age >= min_age);
         if !old {
             continue;
         }
@@ -911,9 +923,14 @@ fn take_all(state: &mut State) -> Vec<PathBuf> {
     paths
 }
 
+/// Test seam: replaces the output of a freshly created segment file, so
+/// storage-full and other write failures can be injected deterministically.
+/// Production always passes `None` (one `Option` check per segment open).
+type FileWrap = Option<Arc<dyn Fn(File) -> Box<dyn Write + Send> + Send + Sync>>;
+
 /// Counts bytes that reach the file, so committed sizes are exact.
 struct CountingFile {
-    file: File,
+    file: Box<dyn Write + Send>,
     written: Arc<AtomicU64>,
 }
 
@@ -944,10 +961,11 @@ struct Worker<'a> {
     next_index: u64,
     active: Option<Active>,
     retry: Vec<PathBuf>,
+    wrap: FileWrap,
 }
 
 impl<'a> Worker<'a> {
-    fn new(shared: &'a Shared, config: SpillConfig) -> Self {
+    fn new(shared: &'a Shared, config: SpillConfig, wrap: FileWrap) -> Self {
         Self {
             shared,
             directory: config.directory,
@@ -957,6 +975,7 @@ impl<'a> Worker<'a> {
             next_index: 0,
             active: None,
             retry: Vec::new(),
+            wrap,
         }
     }
 
@@ -1026,6 +1045,9 @@ impl<'a> Worker<'a> {
     fn fail(&mut self, kind: io::ErrorKind, first: u64, last: u64, events: u64) {
         let mut state = self.shared.lock();
         state.stats.write_errors += 1;
+        if kind == io::ErrorKind::StorageFull {
+            state.stats.storage_full_errors += 1;
+        }
         state.stats.failed_batches += 1;
         state.stats.failed_events += events;
         state.stats.first_error.get_or_insert(kind);
@@ -1110,7 +1132,10 @@ impl<'a> Worker<'a> {
         let output = BufWriter::with_capacity(
             BUFFER_BYTES,
             CountingFile {
-                file,
+                file: match &self.wrap {
+                    Some(wrap) => wrap(file),
+                    None => Box::new(file),
+                },
                 written: Arc::clone(&written),
             },
         );
@@ -1149,6 +1174,9 @@ impl<'a> Worker<'a> {
         let mut state = self.shared.lock();
         if let Err(error) = result {
             state.stats.write_errors += 1;
+            if error.kind() == io::ErrorKind::StorageFull {
+                state.stats.storage_full_errors += 1;
+            }
             state.stats.first_error.get_or_insert(error.kind());
         }
         self.finish_segment(&mut state);
@@ -1236,3 +1264,6 @@ impl<'a> Worker<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod fault_tests;
