@@ -1966,7 +1966,10 @@ fn run(
                 bus_store.current(),
             )?;
         }
-        canopen.tick(clock.elapsed(), upstream_loss(session, &receiver).saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)));
+        let canopen_now = clock.elapsed();
+        if canopen.due(canopen_now) {
+            canopen.tick(canopen_now, upstream_loss(session, &receiver).saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)));
+        }
         match command.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
@@ -2010,7 +2013,7 @@ fn run(
         // session.
         let relay_loss = hw.relay_loss();
         let drained = hw.stop(&input, config.stop_grace);
-        canopen.note_loss(relay_loss);
+        canopen.note_loss(relay_loss.max(hw.relay_loss()));
         for channel in &hw.channels {
             canopen.health(ChannelId::new(channel.request.desktop_channel), &channel.worker.health());
         }
@@ -4016,6 +4019,9 @@ mod tests {
         assert!(snapshot.error.as_deref().is_some_and(|e| e.contains("99")));
         let status = capture.hardware_status().expect("health was published");
         assert_eq!(status.health.phase, Phase::Faulted);
+        let live = capture.canopen_snapshot();
+        assert!(live.has_hardware_channel(ChannelId::new(HARDWARE_CHANNEL)));
+        assert!(live.is_final_faulted(ChannelId::new(HARDWARE_CHANNEL)));
     }
 
     #[test]

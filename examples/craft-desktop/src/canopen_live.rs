@@ -16,7 +16,7 @@ use std::{
 };
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_CHANNELS: usize = 16;
+const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
 
 #[derive(Clone, Debug)]
 struct Row {
@@ -37,6 +37,7 @@ struct ChannelSnapshot {
     malformed: u64,
     bus_state: BusState,
     faulted: bool,
+    bus_error_frames: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +46,17 @@ pub(crate) struct Snapshot {
     elapsed: Duration,
     capture_loss: u64,
     finished: bool,
+}
+
+#[cfg(test)]
+impl Snapshot {
+    pub(crate) fn has_hardware_channel(&self, channel: ChannelId) -> bool {
+        self.channels.iter().any(|entry| entry.channel == channel)
+    }
+
+    pub(crate) fn is_final_faulted(&self, channel: ChannelId) -> bool {
+        self.finished && self.channels.iter().any(|entry| entry.channel == channel && entry.faulted && entry.overflow_reports > 0)
+    }
 }
 
 struct ChannelState {
@@ -57,6 +69,7 @@ struct ChannelState {
     malformed: u64,
     bus_state: BusState,
     faulted: bool,
+    bus_error_frames: u64,
 }
 
 pub(crate) struct Collector<'a> {
@@ -73,7 +86,7 @@ impl<'a> Collector<'a> {
         let channels = channels.into_iter().take(MAX_CHANNELS).map(|(channel, label)| ChannelState {
             channel, label, monitor: NetworkMonitor::new(source, channel),
             sdo: [[0; 2]; 127], overflow_reports: 0, rejected_frames: 0,
-            malformed: 0, bus_state: BusState::Unknown, faulted: false,
+            malformed: 0, bus_state: BusState::Unknown, faulted: false, bus_error_frames: 0,
         }).collect();
         Self { source, channels, elapsed: Duration::ZERO, published: None, capture_loss: 0, output }
     }
@@ -120,7 +133,8 @@ impl<'a> Collector<'a> {
             state.overflow_reports = state.overflow_reports.max(health.driver_overflow_reports);
             state.rejected_frames = state.rejected_frames.max(health.rejected_frames);
             state.bus_state = health.bus.state;
-            state.faulted |= health.fault.is_some() || health.close_fault.is_some();
+            state.faulted |= health.fault.is_some() || health.close_fault.is_some() || health.bus.state == BusState::BusOff;
+            state.bus_error_frames = state.bus_error_frames.max(health.bus.error_frames);
         }
     }
 
@@ -130,13 +144,17 @@ impl<'a> Collector<'a> {
         self.capture_loss = self.capture_loss.max(count);
     }
 
+    pub(crate) fn due(&self, now: Duration) -> bool {
+        !self.channels.is_empty() && self.published.is_none_or(|last| now.saturating_sub(last) >= PUBLISH_INTERVAL)
+    }
+
     pub(crate) fn tick(&mut self, now: Duration, loss: u64) {
         self.elapsed = self.elapsed.max(now);
         self.note_loss(loss);
         if self.channels.is_empty() {
             return;
         }
-        if self.published.is_none_or(|last| now.saturating_sub(last) >= PUBLISH_INTERVAL) {
+        if self.due(now) {
             self.publish(false);
             self.published = Some(now);
         }
@@ -159,7 +177,7 @@ impl<'a> Collector<'a> {
                 channel: channel.channel, label: channel.label.clone(), rows,
                 overflow_reports: channel.overflow_reports,
                 rejected_frames: channel.rejected_frames, malformed: channel.malformed,
-                bus_state: channel.bus_state, faulted: channel.faulted,
+                bus_state: channel.bus_state, faulted: channel.faulted, bus_error_frames: channel.bus_error_frames,
             }
         }).collect();
         *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Snapshot {
@@ -176,7 +194,7 @@ impl Drop for Collector<'_> {
 
 fn presence(snapshot: &Snapshot, channel: &ChannelSnapshot, row: &Row, timeout: Duration) -> Presence {
     if snapshot.capture_loss > 0 || channel.overflow_reports > 0 || channel.rejected_frames > 0
-        || channel.malformed > 0 || channel.faulted || channel.bus_state == BusState::BusOff {
+        || channel.malformed > 0 || channel.faulted || channel.bus_error_frames > 0 || channel.bus_state == BusState::BusOff {
         return Presence::Uncertain;
     }
     let Some(report) = row.report.and_then(|report| report.heartbeat) else {
@@ -208,8 +226,9 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
         for channel in snapshot.channels.iter() {
             ui.push_id(channel.channel.get(), |ui| {
                 ui.heading(format!("CAN {} — {}", channel.channel.get() + 1, channel.label));
-                ui.label(format!("Controller {:?}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
-                    channel.bus_state, channel.overflow_reports, channel.rejected_frames, channel.malformed));
+                ui.label(format!("Controller {:?}; bus error frames {}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
+                    channel.bus_state, channel.bus_error_frames, channel.overflow_reports, channel.rejected_frames, channel.malformed));
+                if channel.faulted { ui.colored_label(ui.visuals().error_fg_color, "Bus-off or capture fault observed; node presence is uncertain."); }
                 if channel.rows.is_empty() {
                     ui.label("No CANopen heartbeat, EMCY or default SDO activity observed.");
                     return;
