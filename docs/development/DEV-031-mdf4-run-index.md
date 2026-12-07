@@ -22,7 +22,7 @@ No GUI, CLI, project, PCAPNG index or shared planning changes.
   scan in file order cooperatively, not a guessed chronology. Exact u64
   timestamps, imported run-local IDs, segment-local offsets; implements
   virtual replay FrameSource (no physical transmission).
-- Explicit external cache path. Versioned fixed binary prefix includes
+- Explicit external .cnxmfi cache path (other extensions are rejected). Versioned fixed binary prefix includes
   canonical UTF-8 path, config, marker and identities (length, mtime,
   head/tail 64 KiB FNV fingerprints plus native group counts). Body stores
   bounded time/offset points and checksum. Validate lengths and invariants

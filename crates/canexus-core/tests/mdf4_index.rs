@@ -163,7 +163,10 @@ fn sparse_ordinal_and_time_seek_across_mixed_records_and_segments() {
     let cancel = CancelToken::new();
     let index = std::sync::Arc::new(RunIndex::build(&directory, config(), &cancel).unwrap());
     assert_eq!(index.frames(), 10_000);
-    assert_eq!(index.point_count(), 333_usize.div_ceil(17) + 4097_usize.div_ceil(17) + 5570_usize.div_ceil(17));
+    assert_eq!(
+        index.point_count(),
+        333_usize.div_ceil(17) + 4097_usize.div_ceil(17) + 5570_usize.div_ceil(17)
+    );
     assert!(index.ordered());
     assert_eq!(index.bounds(), Some((100, 3433)));
     let mut first = index.cursor(cancel.clone());
@@ -172,13 +175,26 @@ fn sparse_ordinal_and_time_seek_across_mixed_records_and_segments() {
         first.seek_ordinal(ordinal).unwrap();
         let actual = first.read_next().unwrap().unwrap();
         verify(&actual.frame.observed, ordinal, ordinal / 3 + 100);
-        assert_eq!(actual.segment, if ordinal < 333 { 1 } else if ordinal < 4430 { 2 } else { 3 });
+        assert_eq!(
+            actual.segment,
+            if ordinal < 333 {
+                1
+            } else if ordinal < 4430 {
+                2
+            } else {
+                3
+            }
+        );
     }
     verify(&second.read_next().unwrap().unwrap().frame.observed, 0, 100);
     // Duplicate timestamps straddle segment 2/3 at ordinal 4428..4430.
     for (target, ordinal) in [(0, 0), (100, 0), (211, 333), (1576, 4428), (3433, 9999)] {
         first.seek_time(target).unwrap();
-        verify(&first.read_next().unwrap().unwrap().frame.observed, ordinal, ordinal / 3 + 100);
+        verify(
+            &first.read_next().unwrap().unwrap().frame.observed,
+            ordinal,
+            ordinal / 3 + 100,
+        );
     }
     first.seek_time(3434).unwrap();
     assert!(first.read_next().unwrap().is_none());
@@ -197,14 +213,24 @@ fn persistent_cache_reopens_then_rebuilds_for_config_corruption_and_source_chang
     let cache = temp.0.join("run.cnxmfi");
     let cancel = CancelToken::new();
     let first = load_or_build(&directory, &cache, config(), &cancel).unwrap();
-    assert_eq!(first.origin, IndexOrigin::Rebuilt(IndexError::Io(io::ErrorKind::NotFound)));
+    assert_eq!(
+        first.origin,
+        IndexOrigin::Rebuilt(IndexError::Io(io::ErrorKind::NotFound))
+    );
     assert!(first.save_error.is_none());
     let second = load_or_build(&directory, &cache, config(), &cancel).unwrap();
     assert_eq!(second.origin, IndexOrigin::Cache);
     let mut reader = second.index.cursor(cancel.clone());
     reader.seek_ordinal(199).unwrap();
-    verify(&reader.read_next().unwrap().unwrap().frame.observed, 199, 199);
-    let different = IndexConfig { stride: 5, ..config() };
+    verify(
+        &reader.read_next().unwrap().unwrap().frame.observed,
+        199,
+        199,
+    );
+    let different = IndexConfig {
+        stride: 5,
+        ..config()
+    };
     let third = load_or_build(&directory, &cache, different, &cancel).unwrap();
     assert_eq!(third.origin, IndexOrigin::Rebuilt(IndexError::Stale));
     assert_eq!(third.index.point_count(), 40);
@@ -213,7 +239,9 @@ fn persistent_cache_reopens_then_rebuilds_for_config_corruption_and_source_chang
     bytes[0] ^= 1;
     fs::write(&cache, bytes).unwrap();
     assert_eq!(
-        load_or_build(&directory, &cache, different, &cancel).unwrap().origin,
+        load_or_build(&directory, &cache, different, &cancel)
+            .unwrap()
+            .origin,
         IndexOrigin::Rebuilt(IndexError::InvalidCache)
     );
 
@@ -232,9 +260,31 @@ fn persistent_cache_reopens_then_rebuilds_for_config_corruption_and_source_chang
     assert_eq!(changed.origin, IndexOrigin::Rebuilt(IndexError::Stale));
     let mut reader = changed.index.cursor(cancel.clone());
     reader.seek_ordinal(199).unwrap();
-    assert_eq!(reader.read_next().unwrap().unwrap().frame.observed.value.data()[0], 0x5a);
+    assert_eq!(
+        reader
+            .read_next()
+            .unwrap()
+            .unwrap()
+            .frame
+            .observed
+            .value
+            .data()[0],
+        0x5a
+    );
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
-    assert_eq!(changed.index.save(&directory.join("forbidden"), &cancel), Err(IndexError::InvalidCache));
+    assert_eq!(
+        changed
+            .index
+            .save(&directory.join("forbidden.cnxmfi"), &cancel),
+        Err(IndexError::InvalidCache)
+    );
+    let unrelated = temp.0.join("other.mf4");
+    fs::write(&unrelated, b"preserve").unwrap();
+    assert_eq!(
+        changed.index.save(&unrelated, &cancel),
+        Err(IndexError::InvalidCache)
+    );
+    assert_eq!(fs::read(unrelated).unwrap(), b"preserve");
 }
 
 #[test]
@@ -244,7 +294,17 @@ fn unordered_time_seek_uses_first_matching_file_order_and_cancel_is_terminal() {
     let times = [10, 100, 20, 200, 30, 200];
     fixture(&directory, &[3, 3], |n| times[n as usize]);
     let cancel = CancelToken::new();
-    let index = std::sync::Arc::new(RunIndex::build(&directory, IndexConfig { stride: 2, ..config() }, &cancel).unwrap());
+    let index = std::sync::Arc::new(
+        RunIndex::build(
+            &directory,
+            IndexConfig {
+                stride: 2,
+                ..config()
+            },
+            &cancel,
+        )
+        .unwrap(),
+    );
     assert!(!index.ordered());
     let mut cursor = index.cursor(cancel.clone());
     cursor.seek_time(15).unwrap();
@@ -265,11 +325,27 @@ fn rejects_limits_noncanonical_data_missing_segments_and_incomplete_runs() {
     fixture(&directory, &[20, 20], |n| n);
     let cancel = CancelToken::new();
     assert_eq!(
-        RunIndex::build(&directory, IndexConfig { max_entries: 1, ..config() }, &cancel).unwrap_err(),
+        RunIndex::build(
+            &directory,
+            IndexConfig {
+                max_entries: 1,
+                ..config()
+            },
+            &cancel
+        )
+        .unwrap_err(),
         IndexError::Limit
     );
     assert_eq!(
-        RunIndex::build(&directory, IndexConfig { max_segments: 1, ..config() }, &cancel).unwrap_err(),
+        RunIndex::build(
+            &directory,
+            IndexConfig {
+                max_segments: 1,
+                ..config()
+            },
+            &cancel
+        )
+        .unwrap_err(),
         IndexError::Limit
     );
     let index = std::sync::Arc::new(RunIndex::build(&directory, config(), &cancel).unwrap());
@@ -284,13 +360,22 @@ fn rejects_limits_noncanonical_data_missing_segments_and_incomplete_runs() {
     file.write_all(&[2]).unwrap();
     file.sync_all().unwrap();
     drop(file);
-    assert_eq!(RunIndex::build(&directory, config(), &cancel).unwrap_err(), IndexError::InvalidRun);
+    assert_eq!(
+        RunIndex::build(&directory, config(), &cancel).unwrap_err(),
+        IndexError::InvalidRun
+    );
     fs::remove_file(path).unwrap();
-    assert_eq!(RunIndex::build(&directory, config(), &cancel).unwrap_err(), IndexError::InvalidRun);
+    assert_eq!(
+        RunIndex::build(&directory, config(), &cancel).unwrap_err(),
+        IndexError::InvalidRun
+    );
     fs::remove_file(directory.join("mdf4-recording.complete")).unwrap();
     assert!(RunIndex::build(&directory, config(), &cancel).is_err());
     cancel.cancel();
-    assert_eq!(RunIndex::build(&directory, config(), &cancel).unwrap_err(), IndexError::Cancelled);
+    assert_eq!(
+        RunIndex::build(&directory, config(), &cancel).unwrap_err(),
+        IndexError::Cancelled
+    );
 }
 
 #[test]
@@ -300,20 +385,33 @@ fn empty_committed_run_and_virtual_replay_source() {
     fixture(&empty, &[], |n| n);
     let cancel = CancelToken::new();
     let cache = temp.0.join("empty.cnxmfi");
-    let index = load_or_build(&empty, &cache, config(), &cancel).unwrap().index;
+    let index = load_or_build(&empty, &cache, config(), &cancel)
+        .unwrap()
+        .index;
     assert_eq!(index.frames(), 0);
     assert_eq!(index.bounds(), None);
     let mut cursor = index.cursor(cancel.clone());
     cursor.seek_ordinal(0).unwrap();
     assert!(cursor.read_next().unwrap().is_none());
-    assert_eq!(load_or_build(&empty, &cache, config(), &cancel).unwrap().origin, IndexOrigin::Cache);
+    assert_eq!(
+        load_or_build(&empty, &cache, config(), &cancel)
+            .unwrap()
+            .origin,
+        IndexOrigin::Cache
+    );
 
     let run = temp.0.join("replay");
     fixture(&run, &[2, 4], |n| n * 1000);
     let index = std::sync::Arc::new(RunIndex::build(&run, config(), &cancel).unwrap());
     let mut cursor = index.cursor(cancel.clone());
     FrameSource::seek_to_time(&mut cursor, 2000).unwrap();
-    assert_eq!(FrameSource::next_frame(&mut cursor).unwrap().unwrap().timeline_ns, 2000);
+    assert_eq!(
+        FrameSource::next_frame(&mut cursor)
+            .unwrap()
+            .unwrap()
+            .timeline_ns,
+        2000
+    );
     let mut replay = ReplayEngine::new(index.cursor(cancel), 2).unwrap();
     replay.set_speed(Duration::ZERO, Speed::Unbounded).unwrap();
     replay.play(Duration::ZERO).unwrap();
@@ -322,5 +420,11 @@ fn empty_committed_run_and_virtual_replay_source() {
         let status = replay.poll(Duration::ZERO, &mut actual).unwrap();
         assert!(status.emitted > 0 && status.emitted <= 2);
     }
-    assert_eq!(actual.iter().map(|frame| frame.timeline_ns).collect::<Vec<_>>(), [0, 1000, 2000, 3000, 4000, 5000]);
+    assert_eq!(
+        actual
+            .iter()
+            .map(|frame| frame.timeline_ns)
+            .collect::<Vec<_>>(),
+        [0, 1000, 2000, 3000, 4000, 5000]
+    );
 }
