@@ -25,13 +25,15 @@ use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
 
 use canexus_core::{
+    app_service::{PhysicalEndpoint, PhysicalSelection},
     can::CanFrame,
+    session::provider::Transport,
     transmit::{RequestId, TxFailure},
 };
 use canexus_hardware::{
     status,
     worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
-    Adapter, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
+    Adapter, BusState, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
 };
 use eframe::egui;
 
@@ -227,7 +229,24 @@ impl ChannelRequest {
     pub fn transmit(&self) -> bool {
         self.mode == OpenMode::Transmit
     }
+
+    /// Application-service identity of this channel; the authorization
+    /// target of its capture start (never an arm or transmit permission).
+    #[must_use]
+    pub fn endpoint(&self) -> PhysicalEndpoint {
+        PhysicalEndpoint {
+            backend: VECTOR_BACKEND,
+            transport: Transport::Can,
+            device: self.device.device_id,
+            channel: self.device.channel,
+            controller: self.device.controller,
+            transmit_capable: self.transmit(),
+        }
+    }
 }
+
+/// Backend name of the Vector XL adapter in the application service.
+pub const VECTOR_BACKEND: &str = "vector-xl";
 
 /// Validated request for the capture worker.
 #[derive(Clone, Debug)]
@@ -250,6 +269,29 @@ impl HardwareRequest {
     /// The first violated rule as a readable message.
     pub fn validate(&self) -> Result<(), String> {
         validate_assignment(&self.channels)
+    }
+
+    /// The distinct endpoints the application service must authorize.
+    ///
+    /// # Errors
+    ///
+    /// A readable message when the assignment is invalid or names one
+    /// device channel twice.
+    pub fn selection(&self) -> Result<PhysicalSelection, String> {
+        self.validate()?;
+        // Authorization is per endpoint: several desktop channels fed by one
+        // device channel need a single grant.
+        // Endpoints are equal only if their open mode (`transmit_capable`)
+        // also matches, so a listen-only and a transmit-capable channel of
+        // one device channel need two separate grants.
+        let mut endpoints: Vec<PhysicalEndpoint> = Vec::with_capacity(self.channels.len());
+        for endpoint in self.channels.iter().map(ChannelRequest::endpoint) {
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+        PhysicalSelection::new(&endpoints)
+            .map_err(|error| format!("Invalid hardware selection: {:?}", error.kind()))
     }
 
     /// The transmit target of this request.
@@ -421,7 +463,8 @@ impl HardwareStatus {
             h.received_frames, h.driver_overflow_reports, h.rejected_frames
         ));
         let bus_off = h.last_tx_status == Some(status::BUS_OFF)
-            || h.last_driver_status == Some(status::BUS_OFF);
+            || h.last_driver_status == Some(status::BUS_OFF)
+            || h.bus.state == BusState::BusOff;
         text.push_str(&format!(
             " | bus status events {}{}",
             h.bus_status_reports,
@@ -708,13 +751,25 @@ impl TxBridge<TxHandle> {
     }
 }
 
-/// Whether the health shows a new bus-off report since `previous_reports`
-/// (the `bus_status_reports` counter of the last check): a bus status event
-/// arrived and the latest driver status is bus-off.
+/// Whether channel health shows bus-off right now.
+///
+/// Backends with chip-state reporting (Vector) are judged by the structured
+/// controller state `Health::bus.state == BusOff`, a level that stays true
+/// while the controller is off the bus. Shim backends only report a bus
+/// status code, so for them a *new* report (`bus_status_reports` above
+/// `previous_reports`, the counter of the last check) whose status is
+/// [`status::BUS_OFF`] counts.
+///
+/// The caller disarms through [`TxBridge::bus_off`], which does nothing while
+/// transmission is already disarmed. Hence a repeated bus-off state causes no
+/// repeated notices, and arming while a channel is still bus-off is accepted
+/// but disarmed again on the next health pass (at most 20 ms) with the
+/// notice; a frame sent in between is refused by the driver as bus-off.
 #[must_use]
-pub fn new_bus_off(health: &Health, previous_reports: u64) -> bool {
-    health.bus_status_reports > previous_reports
-        && health.last_driver_status == Some(status::BUS_OFF)
+pub fn bus_off_active(health: &Health, previous_reports: u64) -> bool {
+    health.bus.state == BusState::BusOff
+        || (health.bus_status_reports > previous_reports
+            && health.last_driver_status == Some(status::BUS_OFF))
 }
 
 /// Pure check of the worker health for the capture loop: `Some(text)` when
@@ -1862,16 +1917,77 @@ mod tests {
     }
 
     #[test]
-    fn bus_off_detection_needs_a_new_report() {
+    fn shim_bus_off_detection_needs_a_new_report() {
         let mut health = Health {
             bus_status_reports: 1,
             last_driver_status: Some(status::BUS_OFF),
             ..Health::default()
         };
-        assert!(new_bus_off(&health, 0));
-        assert!(!new_bus_off(&health, 1), "same report is not new");
+        assert!(bus_off_active(&health, 0));
+        assert!(!bus_off_active(&health, 1), "same report is not new");
         health.last_driver_status = Some(8);
-        assert!(!new_bus_off(&health, 0));
+        assert!(!bus_off_active(&health, 0));
+    }
+
+    fn vector_health(state: BusState, reports: u64) -> Health {
+        Health {
+            // Vector reports raw chip-state bits, never status::BUS_OFF.
+            bus_status_reports: reports,
+            last_driver_status: Some(1),
+            bus: canexus_hardware::BusHealth {
+                state,
+                ..canexus_hardware::BusHealth::default()
+            },
+            ..Health::default()
+        }
+    }
+
+    #[test]
+    fn vector_bus_off_is_detected_from_the_structured_state() {
+        assert!(!bus_off_active(&vector_health(BusState::ErrorActive, 1), 0));
+        assert!(!bus_off_active(
+            &vector_health(BusState::ErrorPassive, 2),
+            1
+        ));
+        assert!(!bus_off_active(&vector_health(BusState::Unknown, 0), 0));
+        // Raw status 1 with an unchanged counter still counts: a level.
+        assert!(bus_off_active(&vector_health(BusState::BusOff, 3), 3));
+        assert!(bus_off_active(&vector_health(BusState::BusOff, 3), 0));
+    }
+
+    #[test]
+    fn bus_off_on_any_channel_disarms_all_and_repeats_do_not_retrigger() {
+        let bridge = multi_bridge();
+        let mut engine = TxEngine::with_target(&multi_target());
+        let now = Duration::ZERO;
+        let channel_health = [
+            vector_health(BusState::ErrorActive, 1),
+            vector_health(BusState::BusOff, 2),
+            vector_health(BusState::ErrorActive, 1),
+        ];
+        let pass = |bridge: &TxBridge<_>, engine: &mut TxEngine| {
+            if let Some(index) = channel_health.iter().position(|h| bus_off_active(h, 2)) {
+                bridge.bus_off(engine, index as u32, now);
+            }
+        };
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        assert!(engine.is_armed());
+        pass(&bridge, &mut engine);
+        assert!(!engine.is_armed());
+        for index in [0, 2] {
+            assert!(!bridge.backend_of(index).unwrap().is_armed());
+        }
+        let disarms = *bridge.backend_of(0).unwrap().disarms.borrow();
+        // The state stays BusOff: further passes while disarmed do nothing.
+        pass(&bridge, &mut engine);
+        pass(&bridge, &mut engine);
+        assert_eq!(*bridge.backend_of(0).unwrap().disarms.borrow(), disarms);
+        // Arming while still bus-off is disarmed again on the next pass.
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        assert!(engine.is_armed());
+        pass(&bridge, &mut engine);
+        assert!(!engine.is_armed());
+        assert!(!bridge.backend_of(2).unwrap().is_armed());
     }
 
     #[test]

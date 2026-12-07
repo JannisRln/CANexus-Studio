@@ -81,6 +81,7 @@ struct JobEntry {
 struct Pending {
     job: JobId,
     channel: ChannelId,
+    frame: CanFrame,
     requested_at: u64,
 }
 
@@ -98,6 +99,7 @@ pub struct TxScheduler {
     next_request: u64,
     next_seq: u64,
     now: u64,
+    stop_generation: u64,
     disposed: bool,
 }
 
@@ -119,6 +121,7 @@ impl TxScheduler {
             next_request: 1,
             next_seq: 0,
             now: 0,
+            stop_generation: 0,
             disposed: false,
         })
     }
@@ -291,6 +294,7 @@ impl TxScheduler {
                 Pending {
                     job: id,
                     channel,
+                    frame,
                     requested_at: now_ns,
                 },
             );
@@ -413,6 +417,84 @@ impl TxScheduler {
         self.stop_every(StopReason::StopAll)
     }
 
+    /// Changes on every central stop/dispose, even with no active jobs.
+    /// Protocol owners can detect cancellation after adapter confirmation.
+    #[must_use]
+    pub const fn stop_generation(&self) -> u64 {
+        self.stop_generation
+    }
+
+    /// Whether this scheduler permanently refuses new work.
+    #[must_use]
+    pub const fn is_disposed(&self) -> bool {
+        self.disposed
+    }
+
+    /// Whether a job still has scheduled or unconfirmed work. A one-shot
+    /// job can have completed scheduling while its adapter request is pending.
+    #[must_use]
+    pub fn has_job_work(&self, job: JobId) -> bool {
+        self.jobs.contains_key(&job) || self.pending.values().any(|p| p.job == job)
+    }
+
+    /// Withdraw this job's remaining work, including pending requests of an
+    /// already completed one-shot job. Does not stop any unrelated job.
+    /// The adapter must discard withdrawn requests not yet executed.
+    pub fn withdraw_job(&mut self, job: JobId) -> bool {
+        let active = self.jobs.remove(&job).is_some();
+        if active {
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::JobStopped {
+                    job,
+                    reason: StopReason::User,
+                },
+            );
+        }
+        let ids: Vec<RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.job == job)
+            .map(|(id, _)| *id)
+            .collect();
+        let withdrawn = active || !ids.is_empty();
+        self.cancel(&ids);
+        withdrawn
+    }
+
+    /// Recheck live channel authorization and pending request identity
+    /// immediately before adapter dispatch. Admission is not durable consent.
+    /// The caller must pass the original scheduler-produced request.
+    pub fn validate_dispatch(
+        &self,
+        request: &TxRequest,
+        auth: &TxAuthorization,
+    ) -> Result<(), TxError> {
+        if self.disposed {
+            return Err(TxError::Disposed);
+        }
+        if !self.pending.get(&request.request).is_some_and(|p| {
+            p.job == request.job && p.channel == request.channel && p.frame == request.frame
+        }) {
+            return Err(TxError::UnknownRequest(request.request));
+        }
+        let Some((_, kind)) = self.channels.iter().find(|(c, _)| *c == request.channel) else {
+            return Err(TxError::Denied(TxDenial::UnknownChannel(request.channel)));
+        };
+        if !auth.covers(request.channel) {
+            return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(
+                request.channel,
+            )));
+        }
+        if *kind == TargetKind::Physical && !auth.allow_physical() {
+            return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(
+                request.channel,
+            )));
+        }
+        Ok(())
+    }
+
     /// Stops all jobs for a lifecycle reason and refuses further starts
     /// (REQ-TX-009). Idempotent. Unreported requests are cancelled.
     pub fn dispose(&mut self, reason: DisposeReason) -> usize {
@@ -428,6 +510,11 @@ impl TxScheduler {
     }
 
     fn stop_every(&mut self, reason: StopReason) -> usize {
+        if let Some(next) = self.stop_generation.checked_add(1) {
+            self.stop_generation = next;
+        } else {
+            self.disposed = true;
+        }
         let ids: Vec<JobId> = self.jobs.keys().copied().collect();
         self.jobs.clear();
         for job in &ids {
