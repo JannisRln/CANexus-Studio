@@ -404,7 +404,9 @@ fn submit_rolling(
 ) {
     let input = session.input();
     input.submit(input.generation(), event).unwrap();
-    session.advance_clock(Duration::from_millis(1)).unwrap();
+    session
+        .advance_clock(Duration::from_millis(event.id.sequence + 1))
+        .unwrap();
     recorder
         .try_submit(routing.recv_timeout(WAIT).unwrap())
         .unwrap();
