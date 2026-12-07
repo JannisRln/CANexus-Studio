@@ -53,8 +53,8 @@ independently versioned; matching metadata does not verify a binary ABI.
 
 - Explicit absolute existing roots, canonicalized and deduplicated.
   Immediate entries only, maximum 8 roots / 256 entries total including
-  reserved staging entries. Root errors or overflow return no partial
-  catalog. Invalid entries are retained with structured errors. Stable
+  reserved staging entries. Root errors, a writer lock or overflow return
+  no partial catalog. Invalid entries are retained with structured errors. Stable
   ordering by path; duplicated directory IDs across roots are ambiguous
   even if one is invalid. No automatic version or root preference.
 - A project Requirement can resolve one metadata-compatible package by
@@ -73,7 +73,9 @@ independently versioned; matching metadata does not verify a binary ABI.
   unique reserved stage is populated with bounded copies and validated
   before same-root directory rename. Failures remove only known staged
   files and report a retained stage if cleanup fails. Discovery ignores
-  reserved stage/lock names but counts them toward its budget.
+  reserved stage names but counts them toward its budget. A present
+  lock blocks discovery; a scan is not an atomic snapshot across roots,
+  so the owner must serialize changes with resolution and refresh it.
 - Uninstall requires an exact ID and expected version, validates the
   package, renames it out of discovery and removes only known files.
   Invalid packages are not automatically deleted. A leftover lock or
@@ -108,6 +110,6 @@ to replace/remove a loaded module; no execution path exists here.
 
 Run locked workspace CI on Windows/Linux. Tests use non-executable
 placeholder bytes, so discovery and package operations cannot accidentally
-depend on loading code. The Unix symlink fixture is platform-gated;
-Windows reparse-point handling is implemented but native junction tests
-remain open. No task/requirement is marked Done or Verified.
+depend on loading code. Unix symlink and Linux FIFO fixtures are
+platform-gated, as is the Windows directory-junction fixture.
+No task/requirement is marked Done or Verified.

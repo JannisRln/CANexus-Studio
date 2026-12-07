@@ -188,10 +188,7 @@ fn discovery_is_deterministic_and_reports_invalid_and_duplicate_packages() {
     assert_eq!(catalog.entries().len(), 4);
     let first = &catalog.entries()[0];
     assert_eq!(first.id.as_deref(), Some("aaa.other"));
-    assert_eq!(
-        catalog.entries()[3].result,
-        Err(Problem::WrongDirectoryId)
-    );
+    assert_eq!(catalog.entries()[3].result, Err(Problem::WrongDirectoryId));
     assert_eq!(
         catalog
             .resolve(requirement(), Target::WindowsX86_64)
@@ -301,7 +298,10 @@ fn installation_and_removal_are_explicit_non_overwriting_and_version_scoped() {
         plugin_package::uninstall(&root, ID, VERSION),
         Err(Problem::NotInstalled)
     );
-    assert!(plugin_package::discover(&[root]).unwrap().entries().is_empty());
+    assert!(plugin_package::discover(&[root])
+        .unwrap()
+        .entries()
+        .is_empty());
 }
 
 #[test]
@@ -320,6 +320,12 @@ fn install_refuses_unexpected_files_and_never_steals_a_writer_lock() {
     fs::write(root.join(".canexus-package-lock"), b"owner").unwrap();
     assert_eq!(
         plugin_package::install(&root, &source).unwrap_err().problem,
+        Problem::Locked
+    );
+    assert_eq!(
+        plugin_package::discover(std::slice::from_ref(&root))
+            .unwrap_err()
+            .problem,
         Problem::Locked
     );
     assert_eq!(
@@ -386,4 +392,63 @@ fn never_follows_package_or_artifact_symlinks() {
     );
     assert!(!root.join(ID).exists());
     assert_eq!(fs::read(outside).unwrap(), b"probe");
+}
+
+#[cfg(windows)]
+#[test]
+fn rejects_windows_directory_junctions_without_touching_target() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let source = fixture.0.join("source");
+    write_package(&source, ID);
+    let link = root.join(ID);
+    let output = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "junction fixture failed: {:?}",
+        output
+    );
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    assert_eq!(
+        catalog.resolve(requirement(), Target::WindowsX86_64),
+        Err(ResolveError::InvalidPackage(Problem::Link))
+    );
+    assert_eq!(
+        plugin_package::uninstall(&root, ID, VERSION),
+        Err(Problem::Link)
+    );
+    assert_eq!(
+        plugin_package::install(&root, &source).unwrap_err().problem,
+        Problem::AlreadyInstalled
+    );
+    fs::remove_dir(&link).unwrap();
+    assert!(source.join(MANIFEST_FILE).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejects_fifo_manifests_before_reading_them() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let package = root.join(ID);
+    fs::create_dir(&package).unwrap();
+    let status = Command::new("mkfifo")
+        .arg(package.join(MANIFEST_FILE))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let catalog = plugin_package::discover(&[root]).unwrap();
+    assert_eq!(
+        catalog.resolve(requirement(), Target::LinuxX86_64),
+        Err(ResolveError::InvalidPackage(Problem::NotRegularFile))
+    );
 }

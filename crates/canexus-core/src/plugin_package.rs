@@ -230,8 +230,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(Problem::ManifestTooLarge);
     }
-    let raw: RawManifest =
-        serde_json::from_slice(bytes).map_err(|_| Problem::MalformedManifest)?;
+    let raw: RawManifest = serde_json::from_slice(bytes).map_err(|_| Problem::MalformedManifest)?;
     if raw.schema_version != SCHEMA_VERSION {
         return Err(Problem::UnsupportedSchema(raw.schema_version));
     }
@@ -499,6 +498,14 @@ impl Catalog {
     }
 }
 
+fn check_unlocked(root: &Path) -> Result<(), Problem> {
+    match fs::symlink_metadata(root.join(LOCK)) {
+        Ok(_) => Err(Problem::Locked),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Scans only immediate children of explicitly supplied, existing roots.
 /// No environment lookup, cwd fallback, recursive traversal or project writes.
 pub fn discover(roots: &[PathBuf]) -> Result<Catalog, ScanError> {
@@ -520,6 +527,7 @@ pub fn discover(roots: &[PathBuf]) -> Result<Catalog, ScanError> {
         if !canonical.insert(root.clone()) {
             return Err(fail(Problem::DuplicateRoot));
         }
+        check_unlocked(&root).map_err(fail)?;
         for item in fs::read_dir(&root).map_err(|e| fail(e.into()))? {
             let item = item.map_err(|e| fail(e.into()))?;
             count += 1;
@@ -528,10 +536,12 @@ pub fn discover(roots: &[PathBuf]) -> Result<Catalog, ScanError> {
             }
             let name = item.file_name();
             // The namespace is reserved for incomplete package operations.
-            if name == LOCK
-                || name
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(STAGE_PREFIX))
+            if name == LOCK {
+                return Err(fail(Problem::Locked));
+            }
+            if name
+                .to_str()
+                .is_some_and(|name| name.starts_with(STAGE_PREFIX))
             {
                 continue;
             }
@@ -547,6 +557,7 @@ pub fn discover(roots: &[PathBuf]) -> Result<Catalog, ScanError> {
                 result,
             });
         }
+        check_unlocked(&root).map_err(fail)?;
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Catalog { entries })
@@ -673,12 +684,11 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
     let destination = root.join(source.manifest.id());
     ensure_absent(&destination)?;
     // Never create a package outside a discoverable bounded catalog.
-    let count = fs::read_dir(&root)
-        .map_err(Problem::from)?
-        .take(MAX_ENTRIES + 1)
-        .count();
-    if count >= MAX_ENTRIES {
-        return Err(Problem::EntryLimit.into());
+    for (index, item) in fs::read_dir(&root).map_err(Problem::from)?.enumerate() {
+        item.map_err(Problem::from)?;
+        if index + 1 >= MAX_ENTRIES {
+            return Err(Problem::EntryLimit.into());
+        }
     }
     let stage = unused_stage(&root)?;
     fs::create_dir(&stage).map_err(Problem::from)?;
@@ -690,11 +700,7 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
         write_new(&stage.join(MANIFEST_FILE), &bytes)?;
         for artifact in source.manifest.artifacts() {
             let name = artifact.target.filename();
-            copy_artifact(
-                &source.directory.join(name),
-                &stage.join(name),
-                *artifact,
-            )?;
+            copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
         }
         let mut package = inspect(stage.clone(), Some(source.manifest.id()))?;
         ensure_absent(&destination)?;
