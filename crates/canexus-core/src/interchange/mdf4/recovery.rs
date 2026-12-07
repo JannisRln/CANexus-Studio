@@ -156,9 +156,7 @@ fn read_header(input: &mut impl Read) -> io::Result<(Head, Mdf4TimeEncoding)> {
         let mut normalized = actual.clone();
         let next = (head.cg_data + CG_NEXT_FIELD) as usize;
         // The only link modified at finish is the data group's next CG.
-        if le_u64(&actual, next) != Some(0)
-            && le_u64(&actual, next) != Some(head.cg_remote)
-        {
+        if le_u64(&actual, next) != Some(0) && le_u64(&actual, next) != Some(head.cg_remote) {
             continue;
         }
         for at in [
@@ -257,9 +255,7 @@ fn valid_record(record: &[u8], time: Mdf4TimeEncoding) -> bool {
         return dlc <= 8 && body[8] == dlc && body[9] <= 1;
     }
     let flags = &body[73..77];
-    if flags.iter().any(|&value| value > 1)
-        || (flags[1] == 0 && (flags[2] != 0 || flags[3] != 0))
-    {
+    if flags.iter().any(|&value| value > 1) || (flags[1] == 0 && (flags[2] != 0 || flags[3] != 0)) {
         return false;
     }
     let format = if flags[1] == 0 {
@@ -269,7 +265,9 @@ fn valid_record(record: &[u8], time: Mdf4TimeEncoding) -> bool {
     };
     let length = body[8];
     payload_len_from_dlc(format, dlc) == Some(length)
-        && body[9 + usize::from(length)..73].iter().all(|&byte| byte == 0)
+        && body[9 + usize::from(length)..73]
+            .iter()
+            .all(|&byte| byte == 0)
 }
 
 fn finalize_header(
@@ -310,7 +308,10 @@ mod tests {
     use std::{
         io::Cursor,
         path::PathBuf,
+        process::{Child, Command, Stdio},
         sync::atomic::AtomicU64,
+        thread,
+        time::{Duration, Instant},
     };
 
     use super::*;
@@ -435,12 +436,12 @@ mod tests {
         let header = head.bytes.len();
         let second = header + DATA_RECORD_BYTES + 1;
         for (offset, value) in [
-            (second, 3),                 // unknown record id
-            (second + 9, 0),             // bus channel 0 (fixture channel 1 -> use both bytes)
-            (second + 15, 2),            // invalid IDE
-            (second + 16, 16),           // invalid DLC
-            (second + 9 + 74, 2),        // invalid FD flag
-            (second + 9 + 75, 2),        // invalid BRS
+            (second, 3),          // unknown record id
+            (second + 9, 0),      // bus channel 0 (fixture channel 1 -> use both bytes)
+            (second + 15, 2),     // invalid IDE
+            (second + 16, 16),    // invalid DLC
+            (second + 9 + 74, 2), // invalid FD flag
+            (second + 9 + 75, 2), // invalid BRS
         ] {
             let mut damaged = full.clone();
             damaged[offset] = value;
@@ -454,12 +455,22 @@ mod tests {
         assert_eq!(inspect_bytes(&damaged).unwrap().frames(), 1);
         let mut foreign = full.clone();
         foreign[16] = b'X';
-        assert_eq!(inspect_bytes(&foreign).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inspect_bytes(&foreign).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut finalized = full.clone();
         finalized[60..62].copy_from_slice(&0_u16.to_le_bytes());
-        assert_eq!(inspect_bytes(&finalized).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inspect_bytes(&finalized).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut stale = full;
-        for at in [head.dt_offset + 8, head.cg_data + CG_CYCLES_FIELD, head.cg_remote + CG_CYCLES_FIELD] {
+        for at in [
+            head.dt_offset + 8,
+            head.cg_data + CG_CYCLES_FIELD,
+            head.cg_remote + CG_CYCLES_FIELD,
+        ] {
             stale[at as usize..at as usize + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         }
         assert_eq!(inspect_bytes(&stale).unwrap().frames(), 4);
@@ -478,7 +489,8 @@ mod tests {
         {
             let input = temp.0.join(format!("input-{index}.mf4"));
             let destination = temp.0.join(format!("recovered-{index}.mf4"));
-            let mut writer = Mdf4Writer::new(File::create(&input).unwrap(), &options(time)).unwrap();
+            let mut writer =
+                Mdf4Writer::new(File::create(&input).unwrap(), &options(time)).unwrap();
             for frame in &frames {
                 writer.write_frame(frame).unwrap();
             }
@@ -503,11 +515,16 @@ mod tests {
                 assert_eq!(frame.channel, expected.channel);
                 assert_eq!(frame.direction, expected.direction);
                 assert_eq!(frame.value, expected.value);
-                assert_eq!(frame.timestamp.elapsed_ns(), expected.timestamp.elapsed_ns());
+                assert_eq!(
+                    frame.timestamp.elapsed_ns(),
+                    expected.timestamp.elapsed_ns()
+                );
             }
             assert!(reader.next_frame().unwrap().is_none());
             assert_eq!(
-                recover_file(&input, &destination, &CANCEL).unwrap_err().kind(),
+                recover_file(&input, &destination, &CANCEL)
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::AlreadyExists
             );
             assert_eq!(fs::read(destination).unwrap(), recovered);
@@ -523,10 +540,16 @@ mod tests {
             .into_iter()
             .filter(|frame| !frame.value.flags().remote)
             .collect();
-        fs::write(&input, unfinished(Mdf4TimeEncoding::Float64Seconds, &frames)).unwrap();
+        fs::write(
+            &input,
+            unfinished(Mdf4TimeEncoding::Float64Seconds, &frames),
+        )
+        .unwrap();
         let cancelled = AtomicBool::new(true);
         assert_eq!(
-            recover_file(&input, &output, &cancelled).unwrap_err().kind(),
+            recover_file(&input, &output, &cancelled)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::Interrupted
         );
         assert!(!output.exists());
@@ -552,7 +575,11 @@ mod tests {
         assert!(!output.exists());
 
         let valid = temp.0.join("valid.mf4");
-        fs::write(&valid, unfinished(Mdf4TimeEncoding::Float64Seconds, &events())).unwrap();
+        fs::write(
+            &valid,
+            unfinished(Mdf4TimeEncoding::Float64Seconds, &events()),
+        )
+        .unwrap();
         let output = temp.0.join("blocked.mf4");
         let pending = temp.0.join("blocked.mf4.recovering");
         fs::write(&pending, b"preserve").unwrap();
@@ -567,4 +594,85 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
     }
+
+    const CHILD_PATH: &str = "CANEXUS_MDF4_RECOVERY_CHILD";
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "child process fixture invoked by killed_mdf4_writer"]
+    fn unfinished_mdf4_child_fixture() {
+        let Some(directory) = std::env::var_os(CHILD_PATH).map(PathBuf::from) else {
+            return;
+        };
+        let mut writer = Mdf4Writer::new(
+            File::create(directory.join("active.mf4")).unwrap(),
+            &options(Mdf4TimeEncoding::Uint64Nanoseconds),
+        )
+        .unwrap();
+        for frame in events() {
+            writer.write_frame(&frame).unwrap();
+        }
+        // The writer is deliberately not finalized. Records have reached
+        // the OS because its buffer threshold is one byte.
+        fs::write(directory.join("ready"), b"ready").unwrap();
+        loop {
+            assert_eq!(writer.frames_written(), 4);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn killed_mdf4_writer_retains_recoverable_native_records() {
+        let temp = TempDir::new();
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interchange::mdf4::recovery::tests::unfinished_mdf4_child_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD_PATH, &temp.0)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        while !temp.0.join("ready").exists() {
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        let source = temp.0.join("active.mf4");
+        let target = temp.0.join("salvaged.mf4");
+        let original = fs::read(&source).unwrap();
+        assert!(Mdf4Reader::new(Cursor::new(&original[..])).is_err());
+        let report = recover_file(&source, &target, &CANCEL).unwrap();
+        assert_eq!(report.frames(), 4);
+        assert_eq!(report.end, RecoveryEnd::EndOfFile);
+        assert_eq!(fs::read(source).unwrap(), original);
+        let mut reader = Mdf4Reader::new(File::open(target).unwrap()).unwrap();
+        for expected in events() {
+            let actual = reader.next_frame().unwrap().unwrap();
+            assert_eq!(actual.value, expected.value);
+            assert_eq!(actual.channel, expected.channel);
+            assert_eq!(actual.direction, expected.direction);
+            assert_eq!(
+                actual.timestamp.elapsed_ns(),
+                expected.timestamp.elapsed_ns()
+            );
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
 }

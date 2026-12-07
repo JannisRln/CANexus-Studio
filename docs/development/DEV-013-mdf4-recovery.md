@@ -1,9 +1,9 @@
 # DEV-013 — native MDF4 recovery candidate
 
-Base: `b256004`. This branch continues the integrated MDF4 bus-logging
+Initial base: `b256004`; refreshed on `f6e0e1a` after #237 integration. This branch continues the integrated MDF4 bus-logging
 interchange (#206), the recorder and PCAPNG recovery (#139). DEV-013 and
 DEV-030 are not Done. The 8 GiB gate, cross-process cache and real volume
-tests are being handled independently in #237; no cache, desktop, capture,
+tests were handled independently in #237; no cache, desktop, capture,
 session, workflow or shared status changes are made here.
 
 ## Scope
@@ -60,9 +60,10 @@ that the measurement completed.
 - REQ-LOG-003/006 and REQ-ARCH-031: bounded offline memory, explicit
   incomplete status, no source modification or overwrite, cancellation and
   partial metadata handling. No automatic I/O during measurement.
-- DEV-030: partial failure-recovery coverage only. Five new Core tests
+- DEV-030: partial failure-recovery coverage only. Six new Core tests
   covering all record-byte cuts, malformed records/headers, actual unfinished
-  writer output, stale counters, data-only groups and publication failures.
+  writer output, stale counters, data-only groups, publication failures and a real forcibly terminated
+  writer subprocess (with an ignored child fixture).
   The existing asammdf interoperability script additionally opens a
   salvaged prefix and compares every frame field against the fixture.
 

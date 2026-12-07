@@ -110,9 +110,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
         [command, source, destination] if command == "recording-recover" => {
             recovery_cli::recover(source, destination)
         }
-        [command, path] if command == "recording-inspect-mdf4" => {
-            recovery_cli::inspect_mdf4(path)
-        }
+        [command, path] if command == "recording-inspect-mdf4" => recovery_cli::inspect_mdf4(path),
         [command, source, destination] if command == "recording-recover-mdf4" => {
             recovery_cli::recover_mdf4(source, destination)
         }
