@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-029 integration checkpoint — 2026-12-07
+
+- [#236](https://github.com/JannisRln/CANexus-Studio/pull/236) merged as `9bca0ab`: scoped resource containment, revision monitoring and ELF artifact lifetime. [#257](https://github.com/JannisRln/CANexus-Studio/pull/257) merged as `e3eff7e`: selected-symbol semantic build comparison.
+- [#264](https://github.com/JannisRln/CANexus-Studio/pull/264) merged on explicit owner request as [`ed10cf8`](https://github.com/JannisRln/CANexus-Studio/commit/ed10cf86db7a16d991f78c7a5e9d2e377989e4d8). Exact PR head `b5480aa` passed all four [workspace/project-state CI jobs](https://github.com/JannisRln/CANexus-Studio/actions/runs/47879097069) on Windows/Linux, including eleven build-comparison tests. Merge tree is identical to tested PR tree. No independent review recorded. Exact merge-commit [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47886098117) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47886097808) started; final conclusions not yet confirmed at this checkpoint.
+- DEV-029 remains In Progress. #251 is a conflicting draft requiring reconciliation against main; #244 remains open. Full catalog comparison, remaining unsupported layouts, GUI explorer and production capture integration remain open. No requirement promoted.
+
 **Phase:** M1. The egui/Craft virtual analyzer preview is the sole active desktop host. Production cutover and analysis release acceptance remain open.
 **Active tasks:** DEV-024 platform acceptance, DEV-025 desktop cutover, DEV-008 production Trace and DEV-009 benchmark acceptance are In Progress.
 
