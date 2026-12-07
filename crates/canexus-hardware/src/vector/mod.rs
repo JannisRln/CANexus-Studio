@@ -26,9 +26,11 @@ use std::{
 
 use libloading::Library;
 
+use canexus_core::can::bus_event::{CanBusEvent, CanBusState, CanErrorKind};
+
 use crate::{
-    status, Backend, BusHealth, BusState, Device, Error, Handle, OpenMode, Record, Timing, Vendor,
-    CAP_NO_INIT, CAP_TX,
+    status, Backend, BusHealth, BusState, Device, Error, Handle, OpenMode, RawBusEvent, Record,
+    Timing, Vendor, CAP_NO_INIT, CAP_TX,
 };
 use xl::*;
 
@@ -395,6 +397,8 @@ impl Backend for VectorBackend {
             caps,
             bus_off: false,
             health: BusHealth::default(),
+            pending_event: None,
+            last_event_state: None,
             last_chip_request: Instant::now(),
             reads_since_clock_check: 0,
             overflow_pending: false,
@@ -414,6 +418,11 @@ struct VectorHandle {
     caps: u32,
     bus_off: bool,
     health: BusHealth,
+    /// Bus event produced by the latest `read` (taken by the channel).
+    pending_event: Option<RawBusEvent>,
+    /// Last state reported as an event; a state is reported only when it
+    /// changes, so the periodic chip-state replies stay silent.
+    last_event_state: Option<CanBusState>,
     last_chip_request: Instant,
     /// Reads since the clock was last consulted (see `CLOCK_CHECK_READS`).
     reads_since_clock_check: u32,
@@ -447,10 +456,39 @@ impl VectorHandle {
         self.health.rx_errors = rec;
         self.health.chip_state_reports = self.health.chip_state_reports.saturating_add(1);
         self.health.last_chip_state_ticks = Some(ticks);
+        // Events: only transitions. The first report is a baseline and is
+        // reported only when it is not the normal state; an unrecognised
+        // report (`Unknown`) never claims a state.
+        if let Some(entered) = state.to_can() {
+            let first = self.last_event_state.is_none();
+            if self.last_event_state != Some(entered) {
+                self.last_event_state = Some(entered);
+                if !(first && entered == CanBusState::ErrorActive) {
+                    self.pending_event = Some(RawBusEvent {
+                        ticks,
+                        kind: CanBusEvent::StateChange {
+                            state: entered,
+                            tec,
+                            rec,
+                        },
+                        tx: false,
+                    });
+                }
+            }
+        }
     }
 
-    fn count_error_frame(&mut self) {
+    /// Counts an error frame and keeps it as the pending bus event. `code` is
+    /// the vendor error code when the event carries one (V4 error events).
+    fn count_error_frame(&mut self, code: Option<u8>, tx: bool, ticks: u64) {
         self.health.error_frames = self.health.error_frames.saturating_add(1);
+        self.pending_event = Some(RawBusEvent {
+            ticks,
+            kind: CanBusEvent::ErrorFrame {
+                kind: code.map_or(CanErrorKind::Unspecified, CanErrorKind::from_vector_code),
+            },
+            tx,
+        });
     }
 
     /// Asks the driver for a chip-state event at most every
@@ -504,7 +542,13 @@ impl VectorHandle {
                 return (3, u32::from(chip.busStatus));
             }
             XL_CAN_EV_TAG_RX_ERROR | XL_CAN_EV_TAG_TX_ERROR => {
-                self.count_error_frame();
+                // SAFETY: tag selects the error member; all-integer union.
+                let code = unsafe { event.tagData.canError.errorCode };
+                self.count_error_frame(
+                    Some(code),
+                    event.tag == XL_CAN_EV_TAG_TX_ERROR,
+                    event.timeStampSync,
+                );
                 return (3, u32::from(event.tag));
             }
             XL_CAN_EV_TAG_RX_OK | XL_CAN_EV_TAG_TX_OK => {}
@@ -514,7 +558,7 @@ impl VectorHandle {
         // SAFETY: canRxOkMsg and canTxOkMsg share one type and offset.
         let msg = unsafe { event.tagData.canRxOkMsg };
         if msg.msgFlags & XL_CAN_RXMSG_FLAG_EF != 0 {
-            self.count_error_frame();
+            self.count_error_frame(None, tx_ok, event.timeStampSync);
             return (3, msg.msgFlags);
         }
         // A TX_OK carrying TE is a failed transmission, not a bus frame.
@@ -580,7 +624,7 @@ impl VectorHandle {
         // SAFETY: tag selects the message member; all-integer union.
         let msg = unsafe { event.tagData.msg };
         if msg.flags & XL_CAN_MSG_FLAG_ERROR_FRAME != 0 {
-            self.count_error_frame();
+            self.count_error_frame(None, false, event.timeStamp);
             return (3, u32::from(msg.flags));
         }
         if msg.flags & XL_CAN_MSG_FLAG_TX_REQUEST != 0 {
@@ -609,6 +653,7 @@ impl Handle for VectorHandle {
     }
 
     fn read(&mut self, out: &mut Record) -> (i32, u32) {
+        self.pending_event = None;
         if self.overflow_pending {
             self.overflow_pending = false;
             return (2, self.overflow_status);
@@ -624,6 +669,10 @@ impl Handle for VectorHandle {
 
     fn bus_health(&self) -> BusHealth {
         self.health
+    }
+
+    fn take_bus_event(&mut self) -> Option<RawBusEvent> {
+        self.pending_event.take()
     }
 
     /// Non-blocking: hands one frame to the driver transmit queue.

@@ -1511,7 +1511,7 @@ function Invoke-TraceClipboardOnlyAcceptance {
     [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
         -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
         -Absent -TimeoutSeconds $TimeoutSeconds)
-    $expectedRow = "0`t0`tCAN 1`t123`tClassic`t12 34"
+    $expectedRow = "0`t0.000`tCAN 1`t123`tClassic`t12 34"
     Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow -Phase 'displayed row copy' `
         -TimeoutSeconds $TimeoutSeconds
 }
