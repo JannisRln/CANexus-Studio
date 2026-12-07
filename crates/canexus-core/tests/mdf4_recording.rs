@@ -345,3 +345,26 @@ fn two_independent_clock_domains_require_explicit_common_reference_and_distinct_
     assert_eq!(frames[1].channel, ChannelId::new(6));
     session.stop();
 }
+
+#[test]
+#[ignore = "independent asammdf fixture; set CANEXUS_MDF4_LIVE_INTEROP_DIR"]
+fn third_party_live_capture() {
+    let directory = PathBuf::from(
+        std::env::var_os("CANEXUS_MDF4_LIVE_INTEROP_DIR").expect("fixture destination"),
+    );
+    let path = directory.join("direct-live.mf4");
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let mut recorder = Mdf4Recorder::start(config(path, input.generation())).unwrap();
+    for event in observations() {
+        input.submit(input.generation(), event).unwrap();
+    }
+    for _ in 0..2 {
+        recorder.try_submit(routing.recv_timeout(WAIT).unwrap()).unwrap();
+    }
+    assert!(!session.stop().incomplete_delivery);
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    assert_eq!(recorder.progress().recorded_events, 4);
+}

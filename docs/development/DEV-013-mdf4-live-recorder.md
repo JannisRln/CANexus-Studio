@@ -4,7 +4,8 @@ Base: `fe860ce`. Integrates the existing MDF4 interchange writer (#206)
 with the bounded recording worker (#106), independent filter and managed
 budget. The previous native MDF4 recovery PR #238 is independent; both
 edit mdf4.rs but in distinct locations. No CLI, GUI, session, cache,
-Cargo or shared planning changes.
+Cargo or shared planning changes. Existing format CI is extended with a
+separate direct-recording interoperability script.
 
 ## Contract
 
@@ -45,8 +46,10 @@ Five portable integration tests: actual capture/Trace shared storage,
 sparse flush and file growth, filter isolation, exact native u64 time and
 channel mapping, stale generation, invalid routes/clock and upstream loss,
 budget admission, no overwrite, independent clock-domain calibration.
-Existing asammdf interoperability remains enabled. Direct external reader
-qualification, MDF4 rollover, live session routing in production GUI,
+The opt-in direct-capture fixture is independently checked by asammdf for
+all four frames, including a remote and FD frame, timestamps, IDs, payloads,
+channels and direction/flags, without creating any intermediate file.
+MDF4 rollover, live session routing in production GUI,
 persisted full provenance, 8 GiB MDF4-specific qualification and format
 decision remain open. No requirement or DEV task marked Done.
 
