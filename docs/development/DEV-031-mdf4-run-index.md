@@ -39,3 +39,9 @@ No GUI, CLI, project, PCAPNG index or shared planning changes.
   persisted full provenance and 8 GiB acceptance remain open.
 
 REQ-TRACE-046/047/048 and REQ-LOG-001/004/005: partial evidence.
+
+Five portable integration tests exercise 10,000 mixed records, exact
+segment-crossing and duplicate-time seeks, independent cursors, stale and
+corrupt cache rebuild, in-place payload edits, unordered timestamps,
+resource limits, malformed native flags, missing files, cancellation,
+empty runs and bounded virtual replay.
