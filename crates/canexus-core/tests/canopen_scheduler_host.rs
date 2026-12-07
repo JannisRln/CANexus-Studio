@@ -21,7 +21,7 @@ const OBJECT: Object = Object { index: 0x2000, subindex: 0 };
 
 fn ms(value: u64) -> Duration { Duration::from_millis(value) }
 
-fn config(node: u8, channel: u16, generation: u64) -> Config {
+fn config(node: u8, channel: u32, generation: u64) -> Config {
     Config {
         endpoint: Endpoint {
             source: SourceId::new(1),
