@@ -78,33 +78,55 @@ fn configuration_validates_capacity_flags_and_route_conflicts() {
         Err(Error::InvalidDlc)
     );
     assert_eq!(
-        CanEndpoint::new(Config { bit_rate_switch: true, ..cfg }),
+        CanEndpoint::new(Config {
+            bit_rate_switch: true,
+            ..cfg
+        }),
         Err(Error::InvalidFlags)
     );
     assert_eq!(
-        CanEndpoint::new(Config { response_id: cfg.request_id, ..cfg }),
+        CanEndpoint::new(Config {
+            response_id: cfg.request_id,
+            ..cfg
+        }),
         Err(Error::IdenticalIds)
     );
     let swapped = CanEndpoint::new(Config {
         request_id: cfg.response_id,
         response_id: cfg.request_id,
         ..cfg
-    }).unwrap();
+    })
+    .unwrap();
     assert!(ep.conflicts(swapped));
-    assert!(!ep.conflicts(CanEndpoint::new(Config {
-        source: SourceId::new(99),
-        ..cfg
-    }).unwrap()));
-    assert!(!ep.conflicts(CanEndpoint::new(Config {
-        channel: ChannelId::new(99),
-        ..cfg
-    }).unwrap()));
-    assert!(!ep.conflicts(CanEndpoint::new(Config {
-        request_id: CanId::extended(0x700).unwrap(),
-        response_id: CanId::extended(0x701).unwrap(),
-        ..cfg
-    }).unwrap()));
-    assert_eq!(CanEndpoint::new(config(CanFormat::Fd)).unwrap().limits().max_cto, 64);
+    assert!(!ep.conflicts(
+        CanEndpoint::new(Config {
+            source: SourceId::new(99),
+            ..cfg
+        })
+        .unwrap()
+    ));
+    assert!(!ep.conflicts(
+        CanEndpoint::new(Config {
+            channel: ChannelId::new(99),
+            ..cfg
+        })
+        .unwrap()
+    ));
+    assert!(!ep.conflicts(
+        CanEndpoint::new(Config {
+            request_id: CanId::extended(0x700).unwrap(),
+            response_id: CanId::extended(0x701).unwrap(),
+            ..cfg
+        })
+        .unwrap()
+    ));
+    assert_eq!(
+        CanEndpoint::new(config(CanFormat::Fd))
+            .unwrap()
+            .limits()
+            .max_cto,
+        64
+    );
 }
 
 #[test]
@@ -121,11 +143,15 @@ fn classic_cto_framing_has_no_isotp_header_and_fixed_padding_is_explicit() {
     let fixed = CanEndpoint::new(Config {
         padding: TxPadding::Fixed { byte: 0xa5 },
         ..cfg
-    }).unwrap();
+    })
+    .unwrap();
     let frame = fixed.encode(&command, client.state()).unwrap();
     assert_eq!(frame.dlc(), 8);
     assert_eq!(frame.data(), &[0xff, 0, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
-    assert_eq!(ep.encode(&command, State::RecoveryRequired), Err(Error::RecoveryRequired));
+    assert_eq!(
+        ep.encode(&command, State::RecoveryRequired),
+        Err(Error::RecoveryRequired)
+    );
 }
 
 #[test]
@@ -140,7 +166,9 @@ fn fd_dlc_rounding_never_exceeds_negotiated_cto_limit() {
         compatibility: Compatibility::Match,
         mismatch_acknowledged: false,
     };
-    client.prepare_write(0, 0, &[1, 2, 3, 4, 5, 6, 7, 8], access).unwrap();
+    client
+        .prepare_write(0, 0, &[1, 2, 3, 4, 5, 6, 7, 8], access)
+        .unwrap();
     client.receive(&[0xff]).unwrap();
     let command = client.download_prepared(access).unwrap();
     let frame = ep.encode(&command, client.state()).unwrap();
@@ -152,15 +180,22 @@ fn fd_dlc_rounding_never_exceeds_negotiated_cto_limit() {
     narrower.receive(&[0xff, 1, 0, 10, 12, 0, 1, 1]).unwrap();
     assert_eq!(
         ep.encode(&command, narrower.state()),
-        Err(Error::UnrepresentableLength { actual: 12, maximum: 10 })
+        Err(Error::UnrepresentableLength {
+            actual: 12,
+            maximum: 10
+        })
     );
     let fixed = CanEndpoint::new(Config {
         padding: TxPadding::Fixed { byte: 0 },
         ..ep.config()
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(
         fixed.encode(&command, client.state()),
-        Err(Error::UnrepresentableLength { actual: 64, maximum: 12 })
+        Err(Error::UnrepresentableLength {
+            actual: 64,
+            maximum: 12
+        })
     );
 }
 
@@ -180,22 +215,46 @@ fn rx_route_filters_source_channel_direction_and_id_representation() {
     wrong = reply;
     wrong.value = CanFrame::new(
         CanId::extended(ep.config().response_id.raw()).unwrap(),
-        CanFrameFlags::CLASSIC, 8, reply.value.data(),
-    ).unwrap();
+        CanFrameFlags::CLASSIC,
+        8,
+        reply.value.data(),
+    )
+    .unwrap();
     assert_eq!(ep.receive(&wrong, State::Disconnected), Ok(None));
     wrong.value = CanFrame::new(
-        ep.config().response_id, CanFrameFlags::FD, 8, reply.value.data(),
-    ).unwrap();
-    assert_eq!(ep.receive(&wrong, State::Disconnected), Err(Error::FormatChanged));
+        ep.config().response_id,
+        CanFrameFlags::FD,
+        8,
+        reply.value.data(),
+    )
+    .unwrap();
+    assert_eq!(
+        ep.receive(&wrong, State::Disconnected),
+        Err(Error::FormatChanged)
+    );
     wrong.value = CanFrame::new(
         ep.config().response_id,
-        CanFrameFlags { remote: true, ..CanFrameFlags::CLASSIC },
-        8, &[],
-    ).unwrap();
-    assert_eq!(ep.receive(&wrong, State::Disconnected), Err(Error::RemoteFrame));
+        CanFrameFlags {
+            remote: true,
+            ..CanFrameFlags::CLASSIC
+        },
+        8,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        ep.receive(&wrong, State::Disconnected),
+        Err(Error::RemoteFrame)
+    );
     wrong.value = CanFrame::new(ep.config().response_id, CanFrameFlags::CLASSIC, 0, &[]).unwrap();
-    assert_eq!(ep.receive(&wrong, State::Disconnected), Err(Error::EmptyPacket));
-    assert_eq!(ep.receive(&reply, State::Disconnected), Ok(Some(reply.value.data())));
+    assert_eq!(
+        ep.receive(&wrong, State::Disconnected),
+        Err(Error::EmptyPacket)
+    );
+    assert_eq!(
+        ep.receive(&reply, State::Disconnected),
+        Ok(Some(reply.value.data()))
+    );
 }
 
 #[test]
@@ -209,12 +268,18 @@ fn response_and_dto_capacity_are_independent() {
     let res = observed(ep, &[0xff; 12], 9);
     assert_eq!(
         ep.receive(&res, client.state()),
-        Err(Error::PacketTooLarge { actual: 12, maximum: 8 })
+        Err(Error::PacketTooLarge {
+            actual: 12,
+            maximum: 8
+        })
     );
     let dto = observed(ep, &[0; 16], 10);
     assert_eq!(
         ep.receive(&dto, client.state()),
-        Err(Error::PacketTooLarge { actual: 16, maximum: 12 })
+        Err(Error::PacketTooLarge {
+            actual: 16,
+            maximum: 12
+        })
     );
 }
 
@@ -225,30 +290,70 @@ fn scheduler_admission_respects_physical_permission_and_never_repeats() {
     let mut client = session(ep);
     let command = client.connect().unwrap();
     let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-    scheduler.register_channel(channel, TargetKind::Physical).unwrap();
+    scheduler
+        .register_channel(channel, TargetKind::Physical)
+        .unwrap();
     let denied = TxAuthorization::new([channel]);
     assert_eq!(
-        ep.submit(&command, client.state(), &mut scheduler, &denied, Duration::ZERO),
-        Err(SubmitError::Scheduler(TxError::Denied(TxDenial::PhysicalNotConfirmed(channel))))
+        ep.submit(
+            &command,
+            client.state(),
+            &mut scheduler,
+            &denied,
+            Duration::ZERO
+        ),
+        Err(SubmitError::Scheduler(TxError::Denied(
+            TxDenial::PhysicalNotConfirmed(channel)
+        )))
     );
     assert!(scheduler.poll(Duration::ZERO).unwrap().is_empty());
     let auth = denied.with_allow_physical(true);
-    let job = ep.submit(&command, client.state(), &mut scheduler, &auth, Duration::ZERO).unwrap();
+    let job = ep
+        .submit(
+            &command,
+            client.state(),
+            &mut scheduler,
+            &auth,
+            Duration::ZERO,
+        )
+        .unwrap();
     let requests = scheduler.poll(Duration::ZERO).unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].job, job);
     assert_eq!(requests[0].frame.data(), &[0xff, 0]);
-    scheduler.confirm(requests[0].request, Duration::ZERO, TimestampOrigin::Synthetic).unwrap();
+    scheduler
+        .confirm(
+            requests[0].request,
+            Duration::ZERO,
+            TimestampOrigin::Synthetic,
+        )
+        .unwrap();
     assert!(scheduler.poll(Duration::from_secs(1)).unwrap().is_empty());
 }
 
 #[test]
 fn routed_classic_and_fd_read_write_against_virtual_ecu() {
     for (format, granularity, max_cto, max_dlc, data) in [
-        (CanFormat::Classic, AddressGranularity::Byte, 8, 8, &[1, 2, 3, 4][..]),
-        (CanFormat::Fd, AddressGranularity::Dword, 12, 9, &[1, 2, 3, 4, 5, 6, 7, 8][..]),
+        (
+            CanFormat::Classic,
+            AddressGranularity::Byte,
+            8,
+            8,
+            &[1, 2, 3, 4][..],
+        ),
+        (
+            CanFormat::Fd,
+            AddressGranularity::Dword,
+            12,
+            9,
+            &[1, 2, 3, 4, 5, 6, 7, 8][..],
+        ),
     ] {
-        let ep = CanEndpoint::new(Config { max_dlc, ..config(format) }).unwrap();
+        let ep = CanEndpoint::new(Config {
+            max_dlc,
+            ..config(format)
+        })
+        .unwrap();
         let mut client = session(ep);
         let memory = [0; 8];
         let regions = [MemoryRegion {
@@ -257,13 +362,19 @@ fn routed_classic_and_fd_read_write_against_virtual_ecu() {
             data: &memory,
             access: ReadAccess::Allowed,
         }];
-        let mut ecu = VirtualEcu::new(EcuConfig {
-            byte_order: ByteOrder::LittleEndian,
-            granularity,
-            max_cto,
-            max_dto: u16::from(max_cto),
-            calibration_locked: false,
-        }, &regions).unwrap().with_writable_regions(&[0], 8).unwrap();
+        let mut ecu = VirtualEcu::new(
+            EcuConfig {
+                byte_order: ByteOrder::LittleEndian,
+                granularity,
+                max_cto,
+                max_dto: u16::from(max_cto),
+                calibration_locked: false,
+            },
+            &regions,
+        )
+        .unwrap()
+        .with_writable_regions(&[0], 8)
+        .unwrap();
         let access = WriteAccess {
             transmit_armed: true,
             context_revision: 1,
@@ -271,30 +382,62 @@ fn routed_classic_and_fd_read_write_against_virtual_ecu() {
             mismatch_acknowledged: false,
         };
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-        scheduler.register_channel(ep.config().channel, TargetKind::Virtual).unwrap();
+        scheduler
+            .register_channel(ep.config().channel, TargetKind::Virtual)
+            .unwrap();
         let auth = TxAuthorization::new([ep.config().channel]);
         macro_rules! exchange {
             ($command:expr, $expected:pat) => {{
                 let command = $command.unwrap();
-                ep.submit(&command, client.state(), &mut scheduler, &auth, Duration::ZERO).unwrap();
+                ep.submit(
+                    &command,
+                    client.state(),
+                    &mut scheduler,
+                    &auth,
+                    Duration::ZERO,
+                )
+                .unwrap();
                 let req = scheduler.poll(Duration::ZERO).unwrap();
                 assert_eq!(req.len(), 1);
                 // The exact logical request fits the chosen legal DLC in this fixture.
                 assert_eq!(req[0].frame.data(), command.as_bytes());
                 let reply = ecu.process(req[0].frame.data()).unwrap();
-                scheduler.confirm(req[0].request, Duration::ZERO, TimestampOrigin::Synthetic).unwrap();
-                let reply = observed(ep, reply.as_bytes(), if reply.as_bytes().len() == 12 { 9 } else { reply.as_bytes().len() as u8 });
+                scheduler
+                    .confirm(req[0].request, Duration::ZERO, TimestampOrigin::Synthetic)
+                    .unwrap();
+                let reply = observed(
+                    ep,
+                    reply.as_bytes(),
+                    if reply.as_bytes().len() == 12 {
+                        9
+                    } else {
+                        reply.as_bytes().len() as u8
+                    },
+                );
                 let packet = ep.receive(&reply, client.state()).unwrap().unwrap();
                 assert!(matches!(client.receive(packet).unwrap(), $expected));
             }};
         }
         exchange!(client.connect(), Response::Connected(_));
-        exchange!(client.prepare_write(0x100, 1, data, access), Response::WritePrepared);
+        exchange!(
+            client.prepare_write(0x100, 1, data, access),
+            Response::WritePrepared
+        );
         exchange!(client.download_prepared(access), Response::Written);
-        let command = client.short_upload(0x100, 1, (data.len() / granularity.bytes()) as u8).unwrap();
+        let command = client
+            .short_upload(0x100, 1, (data.len() / granularity.bytes()) as u8)
+            .unwrap();
         let wire = ep.encode(&command, client.state()).unwrap();
         let reply = ecu.process(wire.data()).unwrap();
-        let reply = observed(ep, reply.as_bytes(), if reply.as_bytes().len() == 12 { 9 } else { reply.as_bytes().len() as u8 });
+        let reply = observed(
+            ep,
+            reply.as_bytes(),
+            if reply.as_bytes().len() == 12 {
+                9
+            } else {
+                reply.as_bytes().len() as u8
+            },
+        );
         let packet = ep.receive(&reply, client.state()).unwrap().unwrap();
         assert_eq!(client.receive(packet), Ok(Response::Read(data)));
         assert_eq!(memory, [0; 8]);
