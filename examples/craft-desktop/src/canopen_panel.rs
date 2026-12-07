@@ -48,7 +48,10 @@ fn presence(presence: Presence) -> String {
     }
 }
 
-fn outcome<T>(result: Result<T, OperationError>, success: impl FnOnce(T) -> String) -> (bool, String) {
+fn outcome<T>(
+    result: Result<T, OperationError>,
+    success: impl FnOnce(T) -> String,
+) -> (bool, String) {
     match result {
         Ok(value) => (true, success(value)),
         Err(error) => (false, format!("Not verified: {error:?}")),
