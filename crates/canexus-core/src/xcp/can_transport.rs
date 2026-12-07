@@ -187,11 +187,11 @@ impl CanEndpoint {
     /// bytes (including any padding and the original PID). Unrelated frames
     /// are ignored without touching session state. A malformed matching
     /// route is an error; the host must invalidate the affected session.
-    pub fn receive<'a>(
+    pub fn receive(
         self,
-        observed: &'a Observed<CanFrame>,
+        observed: &Observed<CanFrame>,
         state: State,
-    ) -> Result<Option<&'a [u8]>, Error> {
+    ) -> Result<Option<&[u8]>, Error> {
         if observed.id.source != self.config.source
             || observed.channel != self.config.channel
             || observed.direction != EventDirection::Rx
