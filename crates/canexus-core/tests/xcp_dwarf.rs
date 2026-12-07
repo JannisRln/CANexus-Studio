@@ -2294,10 +2294,9 @@ mod calibration_tests {
             let mut host = CanHost::new();
             let first = ArtifactValidity::new();
             let second = ArtifactValidity::new();
-            for (ep, endpoint, validity) in [
-                (ep1, TX.endpoint, first.clone()),
-                (ep2, 22, second.clone()),
-            ] {
+            for (ep, endpoint, validity) in
+                [(ep1, TX.endpoint, first.clone()), (ep2, 22, second.clone())]
+            {
                 host.register_guarded(
                     ep,
                     GuardedArtifact::new(&bytes, validity),

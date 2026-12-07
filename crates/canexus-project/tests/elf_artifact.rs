@@ -98,8 +98,14 @@ fn project_elf_change_revokes_real_host_job_and_requires_new_snapshot() {
         revision: 1,
         armed: true,
     };
-    host.submit(Operation::Connect, tx, &mut scheduler, &auth, Duration::ZERO)
-        .unwrap();
+    host.submit(
+        Operation::Connect,
+        tx,
+        &mut scheduler,
+        &auth,
+        Duration::ZERO,
+    )
+    .unwrap();
     let request = scheduler.poll(Duration::ZERO).unwrap().pop().unwrap();
 
     // Replace the file after the scheduler queued a request.
@@ -177,7 +183,10 @@ fn stale_missing_and_oversized_artifacts_are_refused() {
     ));
     assert!(matches!(
         ElfArtifact::load(&loaded, 0, 32),
-        Err(ElfArtifactError::TooLarge { actual: 64, limit: 32 })
+        Err(ElfArtifactError::TooLarge {
+            actual: 64,
+            limit: 32
+        })
     ));
     fs::write(dir.path().join("firmware.elf"), b"updated").unwrap();
     assert!(matches!(

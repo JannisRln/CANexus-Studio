@@ -83,7 +83,9 @@ impl<'a> GuardedArtifact<'a> {
 pub enum Error {
     Capacity,
     DuplicateEndpoint,
-    RouteConflict { endpoint: u64 },
+    RouteConflict {
+        endpoint: u64,
+    },
     UnknownEndpoint,
     ReservedRoute,
     MissingContext,
