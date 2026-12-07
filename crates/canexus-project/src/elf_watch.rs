@@ -48,12 +48,13 @@ impl Scope {
     fn close(&self) {
         // Do not wait for a worker stuck in filesystem I/O. Revoking tokens
         // does not acquire a filesystem or adapter lock.
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            for monitor in &self.monitors {
-                monitor.invalidate();
-            }
-            (self.wake)();
+        self.closed.store(true, Ordering::Release);
+        for monitor in &self.monitors {
+            monitor.invalidate();
         }
+        // Both explicit close and worker exit may race here. Every caller
+        // revokes all tokens synchronously; duplicate wakes are harmless.
+        (self.wake)();
     }
 }
 
@@ -116,8 +117,12 @@ impl ElfWatchWorker {
             .name("project-elf-watch".into())
             .spawn(move || {
                 run(&guard.0, &receiver, interval);
+                drop(guard);
             })
-            .map_err(ElfWatchError::Spawn)?;
+            .map_err(|error| {
+                scope.close();
+                ElfWatchError::Spawn(error)
+            })?;
         Ok(Self {
             scope,
             stop: Some(stop),
@@ -128,8 +133,8 @@ impl ElfWatchWorker {
     /// Synchronously revoke all tokens and signal the host. Worker shutdown
     /// is cooperative; no join or filesystem operation occurs here.
     pub fn stop(&mut self) {
-        self.scope.close();
         if let Some(stop) = self.stop.take() {
+            self.scope.close();
             let _ = stop.try_send(());
         }
     }

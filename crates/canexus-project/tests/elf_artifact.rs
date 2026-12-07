@@ -1,6 +1,12 @@
 //! DEV-029 / REQ-XCP-ELF-001: project-backed artifact lifetime and XCP host.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
     can::{CanFormat, CanId},
@@ -8,7 +14,7 @@ use canexus_core::{
     transmit::{TargetKind, TxAuthorization, TxConfig, TxScheduler},
     xcp::{
         calibration::{Config as CalibrationConfig, TxContext},
-        can_host::{CanHost, Error, Failure},
+        can_host::{CanHost, Dispatch, Error, Failure},
         can_lifecycle::{Operation, Timeouts},
         can_transport::{CanEndpoint, Config, TxPadding},
         dwarf::Limits,
@@ -17,7 +23,10 @@ use canexus_core::{
     },
     SourceId,
 };
-use canexus_project::{load, ElfArtifact, ElfArtifactError, LoadedProject, MAX_ELF_BYTES};
+use canexus_project::{
+    load, ElfArtifact, ElfArtifactError, ElfWatchError, ElfWatchWorker, LoadedProject,
+    MAX_ELF_BYTES, MAX_WATCHED_ELFS,
+};
 
 fn project(root: &Path) -> LoadedProject {
     let path = root.join("canexus.toml");
@@ -211,4 +220,202 @@ fn failed_byte_verification_permanently_revokes_snapshot() {
     assert!(artifact.verify_contents().is_err());
     assert!(!monitor.is_current());
     assert!(!monitor.check());
+}
+
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn wait_until(predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !predicate() {
+        assert!(Instant::now() < deadline, "worker did not finish in time");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn background_monitor_wakes_host_and_withdraws_only_changed_artifact() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let artifact_a = ElfArtifact::load(&project(a.path()), 0, 1024).unwrap();
+    let artifact_b = ElfArtifact::load(&project(b.path()), 0, 1024).unwrap();
+    let a_monitor = artifact_a.monitor();
+    let b_monitor = artifact_b.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    let mut watch = ElfWatchWorker::start(
+        vec![a_monitor.clone(), b_monitor.clone()],
+        WATCH_INTERVAL,
+        wake,
+        || (),
+    )
+    .unwrap();
+
+    let route_a = endpoint();
+    let route_b = CanEndpoint::new(Config {
+        source: SourceId::new(2),
+        channel: ChannelId::new(3),
+        ..route_a.config()
+    })
+    .unwrap();
+    let mut host = CanHost::new();
+    for (route, artifact, endpoint) in [
+        (route_a, &artifact_a, 5),
+        (route_b, &artifact_b, 6),
+    ] {
+        host.register_guarded(
+            route,
+            artifact.guarded(),
+            Definitions::default(),
+            CalibrationConfig {
+                endpoint,
+                ..calibration()
+            },
+            TIMEOUTS,
+        )
+        .unwrap();
+    }
+    let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+    let channels = [route_a.config().channel, route_b.config().channel];
+    for channel in channels {
+        scheduler
+            .register_channel(channel, TargetKind::Virtual)
+            .unwrap();
+    }
+    let auth = TxAuthorization::new(channels);
+    let tx_a = TxContext {
+        endpoint: 5,
+        revision: 1,
+        armed: true,
+    };
+    let tx_b = TxContext {
+        endpoint: 6,
+        ..tx_a
+    };
+    let job_a = host
+        .submit(Operation::Connect, tx_a, &mut scheduler, &auth, Duration::ZERO)
+        .unwrap();
+    let job_b = host
+        .submit(Operation::Connect, tx_b, &mut scheduler, &auth, Duration::ZERO)
+        .unwrap();
+    let requests = scheduler.poll(Duration::ZERO).unwrap();
+    let request_a = requests.iter().find(|r| r.job == job_a).unwrap();
+    let request_b = requests.iter().find(|r| r.job == job_b).unwrap();
+
+    // No manual monitor.check() or filesystem operation on the host thread.
+    fs::write(a_monitor.path(), b"rebuilt firmware").unwrap();
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert!(!a_monitor.is_current());
+    assert!(b_monitor.is_current());
+    assert_eq!(
+        host.tick(&mut scheduler, Duration::ZERO),
+        vec![Failure {
+            endpoint: Some(5),
+            error: Error::ArtifactChanged,
+        }]
+    );
+    assert_eq!(scheduler.drain_cancelled(), vec![request_a.request]);
+    assert_eq!(host.view(5).unwrap().state, State::RecoveryRequired);
+    assert_eq!(
+        host.dispatch(
+            request_b,
+            |_| Some(tx_b),
+            &mut scheduler,
+            &auth,
+            Duration::ZERO,
+        ),
+        Ok(Dispatch::Xcp { endpoint: 6 })
+    );
+    // Closing the project scope revokes immediately, before the worker exits.
+    watch.stop();
+    assert!(watch.is_stopped());
+    assert!(!b_monitor.is_current());
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert_eq!(
+        host.tick(&mut scheduler, Duration::ZERO),
+        vec![Failure {
+            endpoint: Some(6),
+            error: Error::ArtifactChanged,
+        }]
+    );
+    assert_eq!(scheduler.drain_cancelled(), vec![request_b.request]);
+    wait_until(|| watch.is_finished());
+}
+
+#[test]
+fn full_wake_queue_cannot_prevent_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = ElfArtifact::load(&project(dir.path()), 0, 1024).unwrap();
+    let monitor = artifact.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    wake.try_send(()).unwrap();
+    let watch = ElfWatchWorker::start(vec![monitor.clone()], WATCH_INTERVAL, wake, || ()).unwrap();
+    fs::remove_file(monitor.path()).unwrap();
+    wait_until(|| !monitor.is_current());
+    // The existing command is enough to wake a host that ticks every loop.
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert!(!watch.is_stopped());
+    drop(watch);
+    assert!(!monitor.is_current());
+}
+
+#[test]
+fn externally_revoked_snapshot_notifies_without_more_file_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = ElfArtifact::load(&project(dir.path()), 0, 1024).unwrap();
+    let monitor = artifact.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    let mut watch =
+        ElfWatchWorker::start(vec![monitor.clone()], WATCH_INTERVAL, wake, || ()).unwrap();
+    monitor.invalidate();
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert!(!monitor.is_current());
+    // A revoked monitor stays revoked and does not keep flooding the host.
+    assert_eq!(
+        notifications.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    watch.stop();
+    wait_until(|| watch.is_finished());
+}
+
+#[test]
+fn invalid_worker_configuration_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = project(dir.path());
+    let artifact = ElfArtifact::load(&loaded, 0, 1024).unwrap();
+    let monitor = artifact.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    assert!(matches!(
+        ElfWatchWorker::start(vec![monitor.clone()], Duration::ZERO, wake, || ()),
+        Err(ElfWatchError::InvalidInterval)
+    ));
+    assert!(!monitor.is_current());
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+
+    let artifact = ElfArtifact::load(&loaded, 0, 1024).unwrap();
+    let monitor = artifact.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    assert!(matches!(
+        ElfWatchWorker::start(
+            vec![monitor.clone(); MAX_WATCHED_ELFS + 1],
+            WATCH_INTERVAL,
+            wake,
+            || (),
+        ),
+        Err(ElfWatchError::InvalidCount)
+    ));
+    assert!(!monitor.is_current());
+    notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+}
+
+#[test]
+fn dropping_watch_scope_revokes_even_when_host_receiver_has_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = ElfArtifact::load(&project(dir.path()), 0, 1024).unwrap();
+    let monitor = artifact.monitor();
+    let (wake, notifications) = mpsc::sync_channel(1);
+    let watch = ElfWatchWorker::start(vec![monitor.clone()], WATCH_INTERVAL, wake, || ()).unwrap();
+    drop(notifications);
+    drop(watch);
+    assert!(!monitor.is_current());
 }
