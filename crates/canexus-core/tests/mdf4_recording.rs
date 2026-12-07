@@ -609,3 +609,31 @@ fn rolling_all_filtered_publishes_zero_segments() {
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
     session.stop();
 }
+
+#[test]
+#[ignore = "independent asammdf fixture; set CANEXUS_MDF4_LIVE_INTEROP_DIR"]
+fn third_party_rolling_capture() {
+    let directory = PathBuf::from(
+        std::env::var_os("CANEXUS_MDF4_LIVE_INTEROP_DIR").expect("fixture destination"),
+    );
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let header = header_bytes(&temp, input.generation());
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(directory.join("rolling"), input.generation()),
+        rollover: RolloverPolicy {
+            max_bytes: Some(header + 86),
+            max_duration: None,
+        },
+    })
+    .unwrap();
+    for event in observations() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+    }
+    assert!(!session.stop().incomplete_delivery);
+    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    recorder.publish_completion().unwrap();
+    assert_eq!(recorder.progress().sealed_segments, 4);
+}

@@ -40,6 +40,31 @@ def main() -> None:
             got = tuple(frame[key] for key in fields)
             expect(got == wanted, f"frame {index}: {got} vs {wanted}")
         print("PASS: direct asynchronous MDF4 capture, 4 frames verified by asammdf")
+        subprocess.run(
+            [
+                "cargo", "test", "--locked", "-p", "canexus-core",
+                "--test", "mdf4_recording", "third_party_rolling_capture",
+                "--", "--ignored", "--exact", "--nocapture",
+            ],
+            env=env, check=True, timeout=300,
+        )
+        rolling = Path(directory) / "rolling"
+        segments = sorted(rolling.glob("segment-*.mf4"))
+        expect(len(segments) == 4, f"rolling segment count: {len(segments)}")
+        total = 0
+        for index, (segment, wanted) in enumerate(zip(segments, expected), start=1):
+            expect(segment.name == f"segment-{index:020}.mf4", f"name: {segment}")
+            records = read_mdf(segment)
+            expect(len(records) == 1, f"records in {segment}: {len(records)}")
+            got = tuple(records[0][key] for key in fields)
+            expect(got == wanted, f"rolling record {index}: {got} vs {wanted}")
+            total += segment.stat().st_size
+        marker = rolling / "mdf4-recording.complete"
+        expect(marker.read_text() == (
+            f"canexus-mdf4-recording-v1\nsegments=4\nrecorded=4\nfiltered=0\nbytes={total}\n"
+        ), "rolling completion counters")
+        expect(len(list(rolling.iterdir())) == 5, "unexpected rolling artifacts")
+        print("PASS: 4 independently readable MDF4 rollover segments verified by asammdf")
 
 
 if __name__ == "__main__":

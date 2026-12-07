@@ -49,7 +49,7 @@ budget admission, no overwrite, independent clock-domain calibration.
 The opt-in direct-capture fixture is independently checked by asammdf for
 all four frames, including a remote and FD frame, timestamps, IDs, payloads,
 channels and direction/flags, without creating any intermediate file.
-MDF4 rollover, live session routing in production GUI,
+Live session routing in production GUI,
 persisted full provenance, 8 GiB MDF4-specific qualification and format
 decision remain open. No requirement or DEV task marked Done.
 
@@ -75,4 +75,6 @@ not an authentication mechanism or directory-entry durability guarantee.
 MDF4 run inventory/replay integration, recovery of pending segments
 and persisted original provenance remain separate acceptance work.
 Five new tests cover size/age, exact timestamps, filter, loss, collisions
-and empty output. No GUI or shared status changes.
+and empty output. A second opt-in fixture validates each of four independently
+readable segments against asammdf, including exact timestamps and the
+completion marker's totals. No GUI or shared status changes.
