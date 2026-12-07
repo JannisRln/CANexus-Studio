@@ -617,3 +617,101 @@ fn a_query_held_before_its_ram_view_does_not_pin_the_disk_scan_and_capture_is_no
     assert_eq!((refused, rejected), (0, 0), "capture was refused");
     assert!(result.total_matches > 0);
 }
+
+/// One-message DBC for the spill fixture: ID 0x100, one payload byte.
+fn spill_dbc(signal_line: &str) -> Vec<crate::dbc_library::DbcSlot> {
+    let text = format!(
+        "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\nBO_ 256 Tiny: 2 ECU\n {signal_line}\n"
+    );
+    let entry = crate::dbc_library::import_text(
+        canexus_core::dbc::DbcSourceId::new(1),
+        "tiny.dbc".into(),
+        None,
+        &text,
+        false,
+    )
+    .expect("fixture imports");
+    vec![crate::dbc_library::DbcSlot {
+        entry: Arc::new(entry),
+        scope: crate::dbc_library::ChannelScope::All,
+        enabled: true,
+    }]
+}
+
+fn signal_request(
+    text: &str,
+    dbc: Vec<crate::dbc_library::DbcSlot>,
+    source: HistorySource,
+    cap: usize,
+) -> QueryRequest {
+    let view = controls(|c| c.signal = text.into());
+    let mut spec = spec(TraceMode::Chronological, &view, cap);
+    spec.filters = view.parse_filters_with(&dbc).unwrap();
+    let mut request = request(spec, source);
+    request.dbc = dbc;
+    request
+}
+
+#[test]
+fn signal_filter_covers_the_spill_and_ram() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spill, history) = evicted_history(dir.path(), 40, 16 << 20);
+    let total = 40 * BATCH_EVENTS as u64;
+    let source = HistorySource {
+        ram: RamSource::Archive(Arc::new(StoppedHistory::for_test(history))),
+        spill: Some(spill),
+    };
+    // The fixture's payload is the low byte of the sequence; RAM holds the
+    // last 32 of 320 events (low bytes 32..63), the rest is on disk.
+    let dbc = spill_dbc("SG_ Low : 0|8@1+ (1,0) [0|255] \"\" ECU");
+    let result = run(signal_request(
+        "Low >= 40",
+        dbc.clone(),
+        source.clone(),
+        10_000,
+    ))
+    .unwrap();
+    let expected: Vec<u64> = (0..total).filter(|sequence| sequence % 256 >= 40).collect();
+    assert_eq!(result.scanned_events, total);
+    assert_eq!(result.total_matches, expected.len() as u64);
+    assert!(result.notes.is_empty(), "{:?}", result.notes);
+    let got: Vec<u64> = all_pages(&result, &source)
+        .iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(got, expected);
+    // Matches came from disk (copied rows) and from RAM (references).
+    assert!(result.entries.iter().any(|entry| entry.slot != IN_RAM));
+    assert!(result.entries.iter().any(|entry| entry.slot == IN_RAM));
+    // A range gives the same rows as the equivalent comparison pair.
+    let ranged = run(signal_request("Tiny.Low 10..12", dbc, source, 10_000)).unwrap();
+    assert_eq!(
+        ranged.total_matches,
+        (0..total)
+            .filter(|sequence| (10..=12).contains(&(sequence % 256)))
+            .count() as u64
+    );
+}
+
+#[test]
+fn signal_filter_counts_rows_it_could_not_decode() {
+    let source = archive_source(history_of(300, 50));
+    // Byte 1 is missing from payloads shorter than two bytes.
+    let dbc = spill_dbc("SG_ High : 8|8@1+ (1,0) [0|255] \"\" ECU");
+    let result = run(signal_request("High >= 0", dbc, source, 1000)).unwrap();
+    let of_message: Vec<_> = (0..300)
+        .map(traffic)
+        .filter(|e| e.value.id().raw() == 0x100)
+        .collect();
+    let short = of_message.iter().filter(|e| e.value.data_len() < 2).count();
+    assert!(short > 0 && short < of_message.len());
+    assert_eq!(result.total_matches as usize, of_message.len() - short);
+    let note = result
+        .notes
+        .iter()
+        .find(|note| note.contains("could not be decoded"));
+    assert_eq!(
+        note.map(String::as_str),
+        Some(format!("{short} rows could not be decoded for the signal filter.").as_str())
+    );
+}

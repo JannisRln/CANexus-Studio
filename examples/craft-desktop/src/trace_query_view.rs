@@ -195,7 +195,7 @@ struct SpecKey {
     need_delta: bool,
     /// The view follows the live end, so truncation keeps the newest rows.
     keep_last: bool,
-    /// DBC identity, only while a Name filter or sort depends on it.
+    /// DBC identity, only while a Name or signal filter or a Name sort depends on it.
     dbc: Vec<(usize, bool, String)>,
     max_results: usize,
 }
@@ -359,7 +359,11 @@ impl ViewQuery {
 
     fn spec_key(&self, input: &SyncInput<'_>) -> SpecKey {
         let controls = ModePreferences::from(input.controls);
-        let name_used = !controls.name.trim().is_empty() || controls.sort == Column::Name;
+        // The signal filter is bound to the DBC set too, so changing the
+        // library re-runs the query.
+        let name_used = !controls.name.trim().is_empty()
+            || controls.sort == Column::Name
+            || !controls.signal.trim().is_empty();
         SpecKey {
             mode: input.mode,
             keep_last: input.follow_tail,
@@ -406,7 +410,7 @@ impl ViewQuery {
             self.session = Some(session);
         }
         let source = HistorySource::from_snapshot(snapshot);
-        let filters = input.controls.parse_filters();
+        let filters = input.controls.parse_filters_with(input.dbc);
         let (Some(source), Ok(filters), true) =
             (source, filters, needs_query(input.controls, input.mode))
         else {
@@ -1504,5 +1508,79 @@ mod tests {
             "the table is no longer limited to one page of events"
         );
         assert_eq!(rows.iter().map(|row| row.count).sum::<u64>(), 4_000);
+    }
+
+    fn byte0_dbc(enabled: bool) -> Vec<DbcSlot> {
+        let text = "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+            BO_ 256 M0: 8 ECU\n SG_ Byte0 : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+        let entry = crate::dbc_library::import_text(
+            canexus_core::dbc::DbcSourceId::new(1),
+            "b0.dbc".into(),
+            None,
+            text,
+            false,
+        )
+        .expect("fixture imports");
+        vec![DbcSlot {
+            entry: Arc::new(entry),
+            scope: crate::dbc_library::ChannelScope::All,
+            enabled,
+        }]
+    }
+
+    #[test]
+    fn an_active_signal_filter_queries_the_whole_history_and_follows_the_dbc() {
+        let mut controls = ModeControls::default();
+        assert!(!needs_query(&controls, TraceMode::Chronological));
+        controls.signal = "Byte0 >= 128".into();
+        assert!(needs_query(&controls, TraceMode::Chronological));
+
+        let count = 5_000;
+        let base = archive_snapshot(count);
+        let dbc = byte0_dbc(true);
+        let mut with_dbc = input(&controls, TraceMode::Chronological);
+        with_dbc.dbc = &dbc;
+        let mut view = ViewQuery::default();
+        let done = settle(&mut view, &base, 0, &with_dbc);
+        let state = &done.query[0].as_ref().unwrap().state;
+        let of_message: Vec<_> = (0..count)
+            .map(traffic)
+            .filter(|e| e.value.id().raw() == 0x100)
+            .collect();
+        let expected = of_message
+            .iter()
+            .filter(|e| e.value.data().first().is_some_and(|byte| *byte >= 128))
+            .count();
+        let empty = of_message
+            .iter()
+            .filter(|e| e.value.data_len() == 0)
+            .count();
+        assert!(expected > 0 && empty > 0);
+        assert_eq!(state.total_matches as usize, expected);
+        assert!(state.notes.iter().any(
+            |note| note == &format!("{empty} rows could not be decoded for the signal filter.")
+        ));
+        assert!(done.rows.iter().all(|e| e.value.id().raw() == 0x100));
+        let generation = view.generation();
+
+        // The same input does not search again; a changed DBC does.
+        settle(&mut view, &base, 0, &with_dbc);
+        assert_eq!(view.generation(), generation);
+        let disabled = byte0_dbc(false);
+        let mut off = input(&controls, TraceMode::Chronological);
+        off.dbc = &disabled;
+        let done = settle(&mut view, &base, 0, &off);
+        assert!(
+            view.generation() > generation,
+            "DBC change re-runs the query"
+        );
+        // The signal is unknown without an enabled DBC: not filtered at all.
+        assert_eq!(
+            done.query[0].as_ref().unwrap().state.total_matches,
+            u64::from(count as u32)
+        );
+        assert!(controls
+            .signal_filter_error(&disabled)
+            .is_some_and(|error| error.contains("no enabled DBC")));
     }
 }

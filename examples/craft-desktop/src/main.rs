@@ -35,6 +35,7 @@ mod trace_projection;
 mod trace_query;
 mod trace_query_view;
 mod trace_search;
+mod trace_signal_filter;
 mod trace_signals;
 mod trace_tools;
 mod trace_unseen;
@@ -269,7 +270,7 @@ impl Trace {
         ctx: &ViewContext<'_>,
     ) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let controls = self.controls.get(self.mode);
-        let filters = controls.parse_filters()?;
+        controls.parse_filters()?;
         if let Some(query) = &snapshot.query[index] {
             return Ok(snapshot
                 .rows
@@ -293,6 +294,8 @@ impl Trace {
                 &mut self.delta_scratch.borrow_mut(),
             );
         }
+        // Page path only: the signal filter decodes at most one page here.
+        let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -396,7 +399,10 @@ fn apply_saved_trace_preferences(
 fn has_active_filters(trace: &Trace) -> bool {
     [TraceMode::Chronological, TraceMode::Fixed]
         .into_iter()
-        .any(|mode| !active_filter_columns(trace.controls.get(mode), mode).is_empty())
+        .any(|mode| {
+            !active_filter_columns(trace.controls.get(mode), mode).is_empty()
+                || trace.controls.get(mode).signal_filter_active()
+        })
 }
 
 fn delete_selected_preset(
@@ -949,6 +955,33 @@ impl Panels<'_> {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
+                // Last in the row and only with a DBC (or a saved filter), so
+                // the default cell order, Tab counts and accessible names stay
+                // as they were. The scope keeps later auto-ids stable whether
+                // or not the widgets (and the error label) exist.
+                ui.scope(|ui| {
+                    if dbc.is_empty() && !controls.signal_filter_active() {
+                        return;
+                    }
+                    let label = ui.label("Signal filter").on_hover_text(
+                        "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut controls.signal)
+                            .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
+                            .hint_text("Signal > value")
+                            .desired_width(180.0),
+                    )
+                    .labelled_by(label.id);
+                    if let Some(error) = controls.signal_filter_error(dbc) {
+                        let color = ui.visuals().error_fg_color;
+                        ui.label(
+                            egui::RichText::new(format!("{error}; the view is not filtered by it"))
+                                .small()
+                                .color(color),
+                        );
+                    }
+                });
             });
         }
         let columns_open = trace.columns_open;
