@@ -10,7 +10,6 @@ use super::{
         virtual_node::{self, Fixture, Length, Node},
         Object,
     },
-    Heartbeat,
 };
 use crate::{
     can::CanFrame,

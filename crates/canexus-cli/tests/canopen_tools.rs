@@ -225,18 +225,33 @@ const NETWORK: &str = "date x\nbase hex  timestamps absolute\n0.0 1 701 Rx d 1 7
 fn offline_monitor_separates_nodes_requests_activity_and_timeouts() {
     let dir = Dir::new();
     let file = dir.write("network.asc", NETWORK);
-    let result = run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "100"]);
+    let result = run(
+        "monitor",
+        &file,
+        &["--source", "0", "--channel", "1", "--timeout-ms", "100"],
+    );
     status(&result, 0);
     let text = stdout(&result);
     assert!(text.contains("offline-only source=0 channel=1 end_ns=120000000"));
-    let one = text.lines().find(|line| line.starts_with("node=1 ")).unwrap();
+    let one = text
+        .lines()
+        .find(|line| line.starts_with("node=1 "))
+        .unwrap();
     assert!(one.contains("heartbeat=Some(Stopped)") && one.contains("presence=fresh-at-end"));
     assert!(one.contains("nmt_request=Some(Stop)") && one.contains("sdo_frames=2"));
     assert!(one.contains("emcy=0x1234 register=0x01"));
-    let two = text.lines().find(|line| line.starts_with("node=2 ")).unwrap();
-    assert!(two.contains("heartbeat=Some(Operational)") && two.contains("presence=timed-out-at-end"));
+    let two = text
+        .lines()
+        .find(|line| line.starts_with("node=2 "))
+        .unwrap();
+    assert!(
+        two.contains("heartbeat=Some(Operational)") && two.contains("presence=timed-out-at-end")
+    );
     assert!(!text.contains("node=3 "));
-    let four = text.lines().find(|line| line.starts_with("node=4 ")).unwrap();
+    let four = text
+        .lines()
+        .find(|line| line.starts_with("node=4 "))
+        .unwrap();
     assert!(four.contains("discovered=false") && four.contains("presence=unknown"));
     assert!(text.contains("summary selected=8 discovered=2 malformed=0 skipped=0"));
     assert_eq!(fs::read_to_string(file).unwrap(), NETWORK);
@@ -247,7 +262,11 @@ fn offline_monitor_marks_incomplete_evidence_uncertain() {
     let dir = Dir::new();
     let text = format!("{NETWORK}0.13 1 701 Rx d 1 33\n0.14 1 ErrorFrame\n");
     let file = dir.write("loss.asc", &text);
-    let result = run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "100"]);
+    let result = run(
+        "monitor",
+        &file,
+        &["--source", "0", "--channel", "1", "--timeout-ms", "100"],
+    );
     status(&result, 1);
     let text = stdout(&result);
     assert!(text.contains("presence=uncertain"));
@@ -263,8 +282,19 @@ fn offline_monitor_rejects_regressing_time_and_unknown_route() {
     let result = run("monitor", &file, &args);
     status(&result, 1);
     assert!(stderr(&result).contains("regressing time"));
-    let result = run("monitor", &file, &["--source", "0", "--channel", "9", "--timeout-ms", "100"]);
+    let result = run(
+        "monitor",
+        &file,
+        &["--source", "0", "--channel", "9", "--timeout-ms", "100"],
+    );
     status(&result, 1);
     assert!(stderr(&result).contains("no frames"));
-    status(&run("monitor", &file, &["--source", "0", "--channel", "1", "--timeout-ms", "0"]), 2);
+    status(
+        &run(
+            "monitor",
+            &file,
+            &["--source", "0", "--channel", "1", "--timeout-ms", "0"],
+        ),
+        2,
+    );
 }

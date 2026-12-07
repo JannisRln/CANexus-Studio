@@ -67,19 +67,27 @@ fn parse(arguments: &[OsString]) -> Result<Options<'_>, String> {
 }
 
 fn elapsed(first: EventTimestamp, current: EventTimestamp) -> Result<Duration, String> {
-    let delta = current.delta_ticks(first).ok_or("clock domain changed or discontinuous timestamp")?;
+    let delta = current
+        .delta_ticks(first)
+        .ok_or("clock domain changed or discontinuous timestamp")?;
     let delta = u128::try_from(delta).map_err(|_| "timestamp precedes recording origin")?;
-    let nanos = delta * u128::from(first.resolution.numerator_ns()) / u128::from(first.resolution.denominator());
+    let nanos = delta * u128::from(first.resolution.numerator_ns())
+        / u128::from(first.resolution.denominator());
     let seconds = u64::try_from(nanos / 1_000_000_000).map_err(|_| "elapsed time overflow")?;
     Ok(Duration::new(seconds, (nanos % 1_000_000_000) as u32))
 }
 
 fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
     let format = match log_format(options.path) {
-        Some(format @ (LogFormat::Pcapng | LogFormat::Asc | LogFormat::Blf | LogFormat::Mdf4)) => format,
+        Some(format @ (LogFormat::Pcapng | LogFormat::Asc | LogFormat::Blf | LogFormat::Mdf4)) => {
+            format
+        }
         _ => return Err("expected .asc, .blf, .mf4 or .pcapng".into()),
     };
-    if !std::fs::metadata(options.path).map_err(|e| e.to_string())?.is_file() {
+    if !std::fs::metadata(options.path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
         return Err("recording must be a regular file".into());
     }
     let mut input = open_frame_source(options.path, format)?;
@@ -97,8 +105,13 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
         }
         let origin = *first.get_or_insert(event.timestamp);
         let at = elapsed(origin, event.timestamp)?;
-        if last_stamp.is_some_and(|stamp| event.timestamp.delta_ticks(stamp).is_none_or(|delta| delta < 0))
-            || at < last_time || last_sequence.is_some_and(|seq| event.id.sequence <= seq)
+        if last_stamp.is_some_and(|stamp| {
+            event
+                .timestamp
+                .delta_ticks(stamp)
+                .is_none_or(|delta| delta < 0)
+        }) || at < last_time
+            || last_sequence.is_some_and(|seq| event.id.sequence <= seq)
         {
             return Err("recording has regressing time or sequence on selected route".into());
         }
@@ -137,8 +150,15 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
         // returned frame. Never claim fresh presence from incomplete evidence.
         monitor.note_loss_through(last);
     }
-    writeln!(out, "offline-only source={} channel={} end_ns={} heartbeat_timeout_ms={}",
-        options.source.get(), options.channel.get(), last_time.as_nanos(), options.timeout.as_millis()).map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "offline-only source={} channel={} end_ns={} heartbeat_timeout_ms={}",
+        options.source.get(),
+        options.channel.get(),
+        last_time.as_nanos(),
+        options.timeout.as_millis()
+    )
+    .map_err(|e| e.to_string())?;
     for raw in 1..=127 {
         let node = NodeId::new(raw).ok_or("invalid node")?;
         let count = sdo[usize::from(raw - 1)];
@@ -150,7 +170,8 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
         }
         let heartbeat = snapshot.and_then(|s| s.heartbeat);
         let emergency = snapshot.and_then(|s| s.emergency);
-        let presence = monitor.presence(node, last_time, options.timeout)
+        let presence = monitor
+            .presence(node, last_time, options.timeout)
             .map_err(|e| format!("presence: {e:?}"))?;
         let presence = match presence {
             Presence::Unknown => "unknown",
