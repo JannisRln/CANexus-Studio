@@ -4,7 +4,7 @@
 use canexus_core::{
     can::{CanFormat, CanFrame},
     canopen::{NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
-    event::{ChannelId, Observed},
+    event::{ChannelId, EventDirection, Observed},
     time::TimestampQuality,
     SourceId,
 };
@@ -110,7 +110,7 @@ impl<'a> Collector<'a> {
             if event.timestamp.quality == TimestampQuality::Discontinuous {
                 channel.malformed = channel.malformed.saturating_add(1);
             }
-            if channel.monitor.observe(event, now).is_err() {
+            if (event.direction == EventDirection::Rx || frame.id().raw() == 0) && channel.monitor.observe(event, now).is_err() {
                 channel.malformed = channel.malformed.saturating_add(1);
             }
             let raw = frame.id().raw();
@@ -275,7 +275,7 @@ mod tests {
     use super::*;
     use canexus_core::{
         can::{CanFrameFlags, CanId},
-        event::{EventDirection, RawEventId},
+        event::RawEventId,
         time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampResolution},
     };
     const SOURCE: SourceId = SourceId::new(1);
@@ -335,6 +335,28 @@ mod tests {
         assert_eq!(snapshot.capture_loss, 1);
         assert_eq!(snapshot.channels[0].overflow_reports, 1);
         assert_eq!(presence(&snapshot, &snapshot.channels[0], &snapshot.channels[0].rows[0], ms(100)), Presence::Uncertain);
+    }
+
+    #[test]
+    fn transmitted_heartbeat_or_emcy_is_not_device_evidence() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        let mut heartbeat = event(0, 0, 0x703, &[5]);
+        heartbeat.direction = EventDirection::Tx;
+        let mut emergency = event(0, 1, 0x83, &[0; 8]);
+        emergency.direction = EventDirection::Tx;
+        collector.observe(&[heartbeat, emergency], ms(0));
+        collector.tick(ms(0), 0);
+        assert!(output.lock().unwrap().channels[0].rows.is_empty());
+        let mut request = event(0, 2, 0, &[1, 3]);
+        request.direction = EventDirection::Tx;
+        collector.observe(&[request, event(0, 3, 0x703, &[127])], ms(10));
+        collector.tick(ms(100), 0);
+        let snapshot = output.lock().unwrap().clone();
+        let row = &snapshot.channels[0].rows[0];
+        assert_eq!(row.command, Some(NmtCommand::Start));
+        assert_eq!(row.report.unwrap().heartbeat.unwrap().value, canexus_core::canopen::Heartbeat::PreOperational);
+        assert!(row.report.unwrap().emergency.is_none());
     }
 
     #[test]
