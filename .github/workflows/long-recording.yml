@@ -1,10 +1,11 @@
 name: Long recording qualification
 # Opt-in only (DEV-030): streams synthetic CAN/CAN FD traffic through the real
 # rolling PCAPNG recorder and verifies it with an independent streaming read.
-# Never runs on push or pull request. The recording is kept complete for the
-# independent read pass, so the runner needs about `size` of free disk space
-# (ubuntu-latest has roughly 14 GB free on /, windows-latest has more on the
-# D: drive that RUNNER_TEMP points to); the free space is printed and checked.
+# Never runs on push or pull request. The recording stays complete for the
+# independent read, so the free space under RUNNER_TEMP must be at least the
+# requested size plus 3 GiB (spill quota, marker, slack); the job checks this
+# first and fails early with a clear message. Free space differs per runner
+# image and is not assumed here.
 on:
   workflow_dispatch:
     inputs:
@@ -43,8 +44,21 @@ jobs:
         env:
           SIZE: ${{ inputs.size }}
         run: |
-          df -h "$RUNNER_TEMP"
-          echo "requested size: $SIZE"
+          df -h "$RUNNER_TEMP" || true
+          py=python3; command -v python3 >/dev/null 2>&1 || py=python
+          "$py" - <<'PY'
+          import os, re, shutil, sys
+          text = os.environ["SIZE"].strip().replace("_", "")
+          m = re.fullmatch(r"(\d+)\s*(b|kib|mib|gib|tib)?", text, re.I)
+          if not m:
+              sys.exit("unparsable size %r" % text)
+          unit = {"": 1, "b": 1, "kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40}
+          need = int(m.group(1)) * unit[(m.group(2) or "").lower()] + (3 << 30)
+          free = shutil.disk_usage(os.environ["RUNNER_TEMP"]).free
+          print("free %.1f GiB, need %.1f GiB" % (free / 2**30, need / 2**30))
+          if free < need:
+              sys.exit("not enough free disk space for size %s: use a smaller size" % text)
+          PY
       - name: Run qualification
         shell: bash
         env:

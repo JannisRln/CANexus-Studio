@@ -43,7 +43,7 @@ use std::{
 };
 
 use canexus_core::{
-    can::{CanFrame, CanFrameFlags, CanId},
+    can::{CanFormat, CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, BoundedIngest, IngestConfig, OverflowPolicy, SharedBatch},
     recording::{
@@ -176,10 +176,7 @@ fn main() -> ExitCode {
         }
         Err(message) => {
             eprintln!("FAILED: {message}");
-            println!(
-                "{{\"ok\":false,\"error\":\"{}\"}}",
-                message.replace('\\', "\\\\").replace('"', "'")
-            );
+            println!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&message));
             ExitCode::FAILURE
         }
     }
@@ -263,6 +260,12 @@ fn fixture(seed: u64, k: u64) -> Observed<CanFrame> {
 fn digest(event: &Observed<CanFrame>) -> u64 {
     let mut d = mix(event.id.sequence ^ u64::from(event.channel.get()) << 40);
     d ^= mix(u64::from(event.value.id().raw()) ^ u64::from(event.value.dlc()) << 32);
+    let flags = event.value.flags();
+    d ^= mix(u64::from(flags.format == CanFormat::Fd)
+        | u64::from(flags.bit_rate_switch) << 1
+        | u64::from(flags.error_state_indicator) << 2
+        | u64::from(flags.remote) << 3
+        | u64::from(event.direction == EventDirection::Tx) << 4);
     for (i, byte) in event.value.data().iter().enumerate() {
         d = d.rotate_left(5) ^ mix(u64::from(*byte) | (i as u64) << 8);
     }
@@ -298,17 +301,33 @@ fn peak_rss_kib() -> Option<u64> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Escapes a message for a JSON string (quotes, backslashes, control chars).
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn json_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "null".into(), |v| v.to_string())
 }
 
 /// Sum of file lengths directly inside `dir` (segments and `.partial`).
+/// Each file is stat'ed by path: on Windows the size in a directory
+/// enumeration entry is updated lazily for files held open.
 fn directory_bytes(dir: &Path) -> u64 {
     fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
-                .filter_map(|entry| entry.metadata().ok())
+                .filter_map(|entry| fs::metadata(entry.path()).ok())
                 .filter(|meta| meta.is_file())
                 .map(|meta| meta.len())
                 .sum()
@@ -535,6 +554,13 @@ fn write_recording(args: &Args, work: &Path, directory: &Path) -> Result<WriteOu
             let disk = directory_bytes(directory);
             let buffered = pushed.saturating_sub(status.written_events);
             max_buffered = max_buffered.max(buffered);
+            let held = status.accepted_events - status.written_events;
+            if held > high_water + BATCH_EVENTS as u64 {
+                return Err(format!(
+                    "recorder holds {held} unwritten events, above the bound {}",
+                    high_water + BATCH_EVENTS as u64
+                ));
+            }
             samples += 1;
             if disk > best_disk {
                 growth_samples += 1;
@@ -696,11 +722,15 @@ fn verify_spill(
             stats.written_events, stats.dropped_events
         ));
     }
-    // Disk use is bounded by the quota plus about one segment and one batch.
-    let bound = stats.quota_bytes + 2 * segment_bytes;
-    if stats.bytes > stats.quota_bytes || peak_disk > bound {
+    // Committed bytes never exceed the quota. The sampled peak of bytes on
+    // disk may exceed it by at most the in-flight batch (written before the
+    // oldest segment is deleted), so it is checked against quota plus an upper
+    // bound of one encoded batch (256 events, at most 256 B each).
+    let max_batch_bytes = (BATCH_EVENTS * 256) as u64;
+    if stats.bytes > stats.quota_bytes || peak_disk > stats.quota_bytes + max_batch_bytes {
         return Err(format!(
-            "spill exceeded quota: {} B committed, {peak_disk} B peak on disk, quota {}",
+            "spill exceeded quota: {} B committed, sampled peak {peak_disk} B on disk, \
+             quota {} (+{max_batch_bytes} in-flight batch)",
             stats.bytes, stats.quota_bytes
         ));
     }

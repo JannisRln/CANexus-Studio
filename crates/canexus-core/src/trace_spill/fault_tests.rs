@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{sweep_stale, FileWrap, GapReason, SpillConfig, SpillQuery, TraceSpill, STALE_AGE};
+use super::{
+    sweep_stale, sweep_stale_at, FileWrap, GapReason, SpillConfig, SpillQuery, TraceSpill,
+    STALE_AGE,
+};
 use crate::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -394,6 +397,29 @@ fn directory_with_recently_written_file_is_not_stale() {
     thread::sleep(Duration::from_millis(400));
     sweep_stale(&root.0, threshold);
     assert!(!live.exists());
+}
+
+#[test]
+fn open_appended_segment_keeps_directory_fresh_by_path_stat() {
+    let root = TempRoot::new();
+    let live = root.0.join("canexus-spill-1-abc-0");
+    fs::create_dir(&live).unwrap();
+    let segment = live.join("canexus-spill-000000000000.pcapng");
+    // The handle stays open across the sweeps, like a live segment writer.
+    let mut open = File::create(&segment).unwrap();
+    open.write_all(b"x").unwrap();
+    open.flush().unwrap();
+    let now = std::time::SystemTime::now();
+    sweep_stale_at(&root.0, Duration::from_secs(60), now);
+    assert!(live.is_dir(), "fresh open segment must keep the directory");
+    // Same files, clock moved past the threshold: now it is stale.
+    sweep_stale_at(
+        &root.0,
+        Duration::from_secs(60),
+        now + Duration::from_secs(120),
+    );
+    assert!(!live.exists());
+    drop(open);
 }
 
 /// Fails exactly one write once armed, then works again (transient error).

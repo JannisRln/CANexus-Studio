@@ -19,7 +19,7 @@ use std::{
 
 use super::{
     fault_tests::{clock, config, wait_until, ChildGuard, TempRoot, PER_BATCH, SOURCE, WAIT},
-    sweep_stale, SpillQuery, TraceSpill,
+    sweep_stale, sweep_stale_at, SpillQuery, TraceSpill,
 };
 use crate::{
     can::{CanFrame, CanFrameFlags, CanId},
@@ -32,9 +32,13 @@ const ENV_CACHE: &str = "CANEXUS_XPROC_CACHE";
 const ENV_MARKER: &str = "CANEXUS_XPROC_MARKER";
 const ENV_QUOTA: &str = "CANEXUS_XPROC_QUOTA";
 const PREFIX: &str = "XPROC ";
-/// Injected stale threshold: long enough that a live, just-written directory
-/// is never near it, short enough to keep the test at a few seconds.
-const MIN_AGE: Duration = Duration::from_millis(2000);
+/// Threshold for every sweep that must keep both directories: far above any
+/// plausible scheduler stall, so those assertions cannot be timing-flaky.
+const KEEP_AGE: Duration = Duration::from_secs(60);
+/// Threshold of the one sweep that must remove the dead process' leftover.
+/// It runs inside a single child immediately after a write (no IPC in the
+/// window), so only an in-process stall above this value could fail it.
+const STALE_AGE_TEST: Duration = Duration::from_millis(2000);
 
 /// Event owned by one process: the identifier and first payload byte carry the
 /// owner marker so a foreign row is detectable.
@@ -118,6 +122,20 @@ fn xproc_child() {
             }
             (Some("sweep"), Some(millis)) => {
                 sweep_stale(&cache, Duration::from_millis(millis.parse().unwrap()));
+                reply("swept");
+            }
+            (Some("touch_sweep"), Some(millis)) => {
+                // Write one batch (flushed to the segment, refreshing its
+                // mtime), then sweep in-process with nothing in between.
+                sink.submit(owned_batch(marker, next_batch)).unwrap();
+                next_batch += 1;
+                let target = next_batch;
+                wait_until(|| spill.stats().written_batches == target);
+                sweep_stale_at(
+                    &cache,
+                    Duration::from_millis(millis.parse().unwrap()),
+                    std::time::SystemTime::now(),
+                );
                 reply("swept");
             }
             (Some("verify"), _) => {
@@ -299,8 +317,8 @@ fn two_processes_share_one_cache_directory_and_only_the_stale_one_is_swept() {
 
     // Each process sweeps the shared cache while the other is alive: neither
     // live directory is removed (both were just written).
-    a.send(&format!("sweep {}", MIN_AGE.as_millis()));
-    b.send(&format!("sweep {}", MIN_AGE.as_millis()));
+    a.send(&format!("sweep {}", KEEP_AGE.as_millis()));
+    b.send(&format!("sweep {}", KEEP_AGE.as_millis()));
     a.expect("swept");
     b.expect("swept");
     assert!(dir_a.is_dir() && dir_b.is_dir());
@@ -323,23 +341,25 @@ fn two_processes_share_one_cache_directory_and_only_the_stale_one_is_swept() {
 
     // B sweeps right away: the leftover is younger than the threshold and is
     // kept; B's own directory is untouched.
-    b.ask(&format!("sweep {}", MIN_AGE.as_millis()), "swept");
+    b.ask(&format!("sweep {}", KEEP_AGE.as_millis()), "swept");
     assert!(dir_a.is_dir() && dir_b.is_dir());
 
     // Wait (bounded) until the leftover is older than the threshold, as the
     // sweep measures it.
     let started = Instant::now();
     while newest_activity(&dir_a).elapsed().unwrap_or_default()
-        < MIN_AGE + Duration::from_millis(200)
+        < STALE_AGE_TEST + Duration::from_millis(200)
     {
         assert!(started.elapsed() < WAIT, "leftover never aged");
         thread::sleep(Duration::from_millis(20));
     }
     // B was idle for the same time, so its files are as old as the leftover's.
-    // A live writer must refresh activity: B writes one more batch (which
-    // flushes and touches its segment), then sweeps with the same threshold.
-    b.ask("write 1", "wrote");
-    b.ask(&format!("sweep {}", MIN_AGE.as_millis()), "swept");
+    // A live writer must refresh activity: B writes one more batch and sweeps with the
+    // same threshold in one command (flush touches its segment).
+    b.ask(
+        &format!("touch_sweep {}", STALE_AGE_TEST.as_millis()),
+        "swept",
+    );
     assert!(!dir_a.exists(), "stale leftover was not swept");
     assert!(dir_b.is_dir(), "live writer's directory was swept");
 

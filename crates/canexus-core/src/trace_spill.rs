@@ -29,7 +29,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -878,6 +878,16 @@ fn is_spill_file(name: &str) -> bool {
 /// documented residual risk. Errors are ignored: a failed sweep must not
 /// prevent starting.
 fn sweep_stale(cache: &Path, min_age: Duration) {
+    sweep_stale_at(cache, min_age, SystemTime::now());
+}
+
+/// [`sweep_stale`] with an injectable clock (tests).
+///
+/// Modification times are read by path (`fs::metadata(path)`, which opens the
+/// file or directory), never from `DirEntry::metadata`: on Windows the latter
+/// comes from the directory enumeration, which NTFS updates lazily for files
+/// held open, so a live, appended segment could look stale.
+fn sweep_stale_at(cache: &Path, min_age: Duration, now: SystemTime) {
     let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
@@ -888,7 +898,7 @@ fn sweep_stale(cache: &Path, min_age: Duration) {
         if !kind.is_dir() || !is_session_dir(&entry.file_name().to_string_lossy()) {
             continue;
         }
-        let Ok(mut newest) = entry.metadata().and_then(|meta| meta.modified()) else {
+        let Ok(mut newest) = fs::metadata(entry.path()).and_then(|meta| meta.modified()) else {
             continue;
         };
         let Ok(children) = fs::read_dir(entry.path()) else {
@@ -899,7 +909,7 @@ fn sweep_stale(cache: &Path, min_age: Duration) {
         for child in children.flatten() {
             let regular = child.file_type().is_ok_and(|kind| kind.is_file());
             if regular && is_spill_file(&child.file_name().to_string_lossy()) {
-                match child.metadata().and_then(|meta| meta.modified()) {
+                match fs::metadata(child.path()).and_then(|meta| meta.modified()) {
                     Ok(modified) => newest = newest.max(modified),
                     Err(_) => only_spill = false,
                 }
@@ -908,7 +918,7 @@ fn sweep_stale(cache: &Path, min_age: Duration) {
                 only_spill = false;
             }
         }
-        let old = newest.elapsed().is_ok_and(|age| age >= min_age);
+        let old = now.duration_since(newest).is_ok_and(|age| age >= min_age);
         if only_spill && old {
             for file in files {
                 let _ = fs::remove_file(file);
