@@ -27,6 +27,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod trace_bus_events;
 mod trace_controls;
 mod trace_format;
 mod trace_projection;
@@ -140,6 +141,8 @@ struct Trace {
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    /// Bus-event display state of this view (REQ-TRACE-019).
+    bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
     page_anchor: SequenceAnchor,
     /// Whether this view's filter row is shown. Per view and transient; the
@@ -165,6 +168,7 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
             filters_open: true,
@@ -502,15 +506,21 @@ impl DockContent<Panel> for Panels<'_> {
                     base: trace.controls.display.base,
                     ..ViewContext::default()
                 };
-                let clear_selection = inspector(
-                    ui,
-                    name,
-                    trace.selected.is_some(),
-                    trace.inspected_frame(snapshot),
-                    &view,
-                );
-                if clear_selection {
-                    trace.selected = None;
+                if let Some(event) = trace.bus_events.selected {
+                    if trace_bus_events::inspector(ui, &event, &view) {
+                        trace.bus_events.selected = None;
+                    }
+                } else {
+                    let clear_selection = inspector(
+                        ui,
+                        name,
+                        trace.selected.is_some(),
+                        trace.inspected_frame(snapshot),
+                        &view,
+                    );
+                    if clear_selection {
+                        trace.selected = None;
+                    }
                 }
                 ui.label(format!("Following {}", name));
             }
@@ -692,6 +702,13 @@ impl Panels<'_> {
             if columns.clicked() {
                 trace.columns_open = !trace.columns_open;
             }
+            trace_bus_events::toolbar(
+                ui,
+                &mut trace.bus_events,
+                mode,
+                *panel == Panel::ComparisonTrace,
+                snapshot.bus_events.dropped,
+            );
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
@@ -1070,7 +1087,21 @@ impl Panels<'_> {
                 trace.matching_rows = rows.len();
                 ui.ctx().request_repaint();
             }
-            if rows.is_empty() {
+            // Bus events are merged into the visible slice by timestamp; an
+            // empty slice keeps the frame rows untouched.
+            let descending = trace.controls.get(mode).descending;
+            let candidate = if trace.bus_events.merges(mode, trace.controls.get(mode)) {
+                trace_bus_events::window(snapshot)
+            } else {
+                &[]
+            };
+            let usable = trace_bus_events::mergeable(&rows, candidate, descending);
+            if !usable {
+                ui.label("Bus events hidden: non-monotonic time");
+            }
+            let bus_slice = if usable { candidate } else { &[] };
+            let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
+            if merged.is_empty() {
                 ui.label("No frames match the current view.");
                 return;
             }
@@ -1088,14 +1119,42 @@ impl Panels<'_> {
                 .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
                 let height = 25.0 + ui.spacing().item_spacing.y;
-                scroll = scroll.vertical_scroll_offset(rows.len() as f32 * height);
+                scroll = scroll.vertical_scroll_offset(merged.len() as f32 * height);
             }
-            let scroll_output = scroll.show_rows(ui, 25.0, rows.len(), |ui, visible| {
-                for index in visible {
-                    let row = &rows[index];
+            let scroll_output = scroll.show_rows(ui, 25.0, merged.len(), |ui, visible| {
+                let mut window = merged.window(visible);
+                while let Some(item) = window.next() {
+                    // Index in `rows` of a frame item; its predecessor in
+                    // display order is the previous displayed frame.
+                    let frame_index = window.frame_position().wrapping_sub(1);
+                    let row = match item {
+                        trace_bus_events::Item::Frame(row) => row,
+                        trace_bus_events::Item::Bus(bus) => {
+                            let row_id = ui.make_persistent_id((
+                                "bus-event",
+                                bus.id.source,
+                                bus.channel,
+                                bus.id.sequence,
+                            ));
+                            let builder = egui::UiBuilder::new()
+                                .scope_id(row_id)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center));
+                            ui.scope_builder(builder, |ui| {
+                                let selected = trace.bus_events.selected.as_ref().is_some_and(
+                                    |row| row.id == bus.id && row.channel == bus.channel,
+                                );
+                                if trace_bus_events::draw_row(ui, bus, &row_columns, selected, &view) {
+                                    trace.selected = None;
+                                    trace.bus_events.selected = Some(*bus);
+                                    *inspector_source = *panel;
+                                }
+                            });
+                            continue;
+                        }
+                    };
                     let event = row.event;
                     let view = ViewContext {
-                        previous: index.checked_sub(1).map(|i| rows[i].event.timestamp),
+                        previous: frame_index.checked_sub(1).map(|i| rows[i].event.timestamp),
                         ..view
                     };
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
@@ -1132,6 +1191,7 @@ impl Panels<'_> {
                                 );
                                 if response.clicked() {
                                     trace.selected = Some(*event);
+                                    trace.bus_events.selected = None;
                                     *inspector_source = *panel;
                                 }
                                 response
@@ -1171,6 +1231,7 @@ impl Panels<'_> {
                                 }
                                 if ui.button("Select for Inspector").clicked() {
                                     trace.selected = Some(*event);
+                                    trace.bus_events.selected = None;
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
@@ -1273,7 +1334,7 @@ fn column_filter_menu(
 fn column_tooltip(column: Column) -> &'static str {
     match column {
         Column::Time => {
-            "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value follows display order and is negative when a later row is shown first.\n"
+            "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value is the time since the previous displayed frame row (bus event rows are skipped and show a dash); it follows display order and is negative when a later row is shown first.\n"
         }
         Column::Delta => {
             "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence in this page; the delta restarts at page boundaries.\n"
@@ -2165,6 +2226,8 @@ impl App {
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
+        self.trace.bus_events.selected = None;
+        self.comparison_trace.bus_events.selected = None;
         self.trace.jump_to_live_pending = false;
         self.comparison_trace.jump_to_live_pending = false;
         self.trace.reset_unseen();
@@ -3071,6 +3134,57 @@ mod tests {
             .unwrap()
             .contains("Synthetic clock of the adapter's transmit observation"));
         assert_eq!(tx_timestamp_note(rx), None);
+    }
+
+    #[test]
+    fn bus_event_rows_toolbar_and_inspector_render_and_fixed_mode_keeps_the_toggle_inert() {
+        use canexus_core::{
+            can::bus_event::{CanBusEvent, CanBusState},
+            event::RawEventId,
+        };
+        let frame = captured_fixture().rows[0];
+        let event = Observed {
+            id: RawEventId {
+                source: frame.id.source,
+                sequence: 3,
+            },
+            channel: frame.channel,
+            timestamp: frame.timestamp,
+            direction: EventDirection::Rx,
+            value: CanBusEvent::StateChange {
+                state: CanBusState::ErrorPassive,
+                tec: 128,
+                rec: 0,
+            },
+        };
+        let context = egui::Context::default();
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            let mut columns = workspace_layout::TraceColumns::default();
+            for hide_data in [false, true] {
+                if hide_data {
+                    if let Some(visible) = columns.visible_mut(Column::Data) {
+                        *visible = false;
+                    }
+                }
+                let shown = visible_columns(TraceMode::Chronological, &columns);
+                assert!(!trace_bus_events::draw_row(
+                    ui,
+                    &event,
+                    &shown,
+                    false,
+                    &ViewContext::default()
+                ));
+            }
+            assert!(!trace_bus_events::inspector(
+                ui,
+                &event,
+                &ViewContext::default()
+            ));
+            let mut view = trace_bus_events::BusEventView::default();
+            trace_bus_events::toolbar(ui, &mut view, TraceMode::Fixed, false, 7);
+            trace_bus_events::toolbar(ui, &mut view, TraceMode::Chronological, true, 0);
+            assert!(view.show && view.selected.is_none());
+        });
     }
 
     #[test]

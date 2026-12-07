@@ -4,7 +4,10 @@
 use std::{path::Path, ptr::NonNull, sync::Arc};
 
 use canexus_core::{
-    can::{payload_len_from_dlc, CanFormat, CanFrame, CanFrameError, CanFrameFlags, CanId},
+    can::{
+        bus_event::{CanBusEvent, CanBusState},
+        payload_len_from_dlc, CanFormat, CanFrame, CanFrameError, CanFrameFlags, CanId,
+    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     session::{CaptureInput, Generation, SessionError},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -90,6 +93,37 @@ pub struct BusHealth {
     pub chip_state_reports: u64,
     /// Hardware timestamp ticks of the latest chip-state report.
     pub last_chip_state_ticks: Option<u64>,
+}
+
+impl BusState {
+    /// The reportable state, or `None` for [`BusState::Unknown`].
+    #[must_use]
+    pub const fn to_can(self) -> Option<CanBusState> {
+        match self {
+            Self::Unknown => None,
+            Self::ErrorActive => Some(CanBusState::ErrorActive),
+            Self::ErrorWarning => Some(CanBusState::ErrorWarning),
+            Self::ErrorPassive => Some(CanBusState::ErrorPassive),
+            Self::BusOff => Some(CanBusState::BusOff),
+        }
+    }
+}
+
+/// A bus event as the backend saw it, before channel identity and clock
+/// domain are attached by [`Channel::take_bus_event`]. Kept separate from the
+/// frame [`Record`]: the `cx_read` ABI and the frame path are unchanged.
+///
+/// Only the direct Vector backend produces these. The PCAN shim and the mock
+/// shim speak ABI 2, which carries no event payload, so they report none
+/// (their bus health stays `Unknown` and no error frame is surfaced).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RawBusEvent {
+    /// Hardware timestamp ticks of the event.
+    pub(crate) ticks: u64,
+    /// The event itself.
+    pub(crate) kind: CanBusEvent,
+    /// The error occurred while this channel was transmitting.
+    pub(crate) tx: bool,
 }
 
 pub(crate) const CAP_TX: u32 = 1;
@@ -335,6 +369,12 @@ pub(crate) trait Handle {
     fn bus_health(&self) -> BusHealth {
         BusHealth::default()
     }
+    /// Takes the bus event produced by the latest `read` that returned 3
+    /// (bus health). At most one event is pending per read; adapters
+    /// without event support always return `None`.
+    fn take_bus_event(&mut self) -> Option<RawBusEvent> {
+        None
+    }
 }
 
 struct ShimApi {
@@ -578,6 +618,7 @@ impl Adapter {
             channel,
             domain,
             sequence: 0,
+            bus_sequence: 0,
             last_ticks: None,
             discontinuous: false,
             faulted: false,
@@ -608,6 +649,8 @@ pub struct Channel {
     channel: ChannelId,
     domain: ClockDomainId,
     sequence: u64,
+    /// Separate numbering of bus events (they are not frames).
+    bus_sequence: u64,
     last_ticks: Option<u64>,
     discontinuous: bool,
     faulted: bool,
@@ -628,6 +671,45 @@ impl Channel {
         self.handle
             .as_ref()
             .map_or_else(BusHealth::default, |handle| handle.bus_health())
+    }
+
+    /// Takes the typed bus event (error frame or state transition) of the
+    /// latest [`Poll::BusStatus`], with this channel's identity and the
+    /// adapter's hardware timestamp. Call it right after a `BusStatus` poll;
+    /// periodic chip-state replies that repeat the known state yield `None`.
+    /// Adapters without event support (PCAN, mock shim) never yield one.
+    pub fn take_bus_event(&mut self) -> Option<Observed<CanBusEvent>> {
+        let raw = self.handle.as_mut()?.take_bus_event()?;
+        let sequence = self.bus_sequence;
+        self.bus_sequence = sequence.saturating_add(1);
+        let resolution = match self.vendor {
+            Vendor::Vector => 1,
+            Vendor::Pcan => 1000,
+        };
+        Some(Observed {
+            id: RawEventId {
+                source: self.source,
+                sequence,
+            },
+            channel: self.channel,
+            timestamp: EventTimestamp::new(
+                raw.ticks,
+                self.domain,
+                TimestampResolution::new(resolution, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                if self.discontinuous {
+                    TimestampQuality::Discontinuous
+                } else {
+                    TimestampQuality::Uncorrelated
+                },
+            ),
+            direction: if raw.tx {
+                EventDirection::Tx
+            } else {
+                EventDirection::Rx
+            },
+            value: raw.kind,
+        })
     }
 
     /// Whether transmission is armed on this channel object.
