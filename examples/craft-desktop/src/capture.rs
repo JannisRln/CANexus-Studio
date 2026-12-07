@@ -1,6 +1,7 @@
 use crate::{
+    bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
     hardware_source::{
-        fatal_text, new_bus_off, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
+        bus_off_active, fatal_text, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
         TxBridge,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
@@ -23,6 +24,7 @@ use canexus_core::{
         provider::{CaptureProviders, ProviderId, StartedProvider},
         CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
     },
+    statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
     trace_spill::{SpillConfig, SpillGap, TraceSpill},
@@ -534,6 +536,7 @@ pub struct Capture {
     tx: TxLink,
     triggers: TriggerLink,
     hardware: Arc<Mutex<Vec<HardwareStatus>>>,
+    bus_stats: Arc<Mutex<BusStatsSnapshot>>,
 }
 
 impl Capture {
@@ -591,6 +594,8 @@ impl Capture {
         let worker_adapter = Arc::clone(&adapter_slot);
         let hardware = Arc::new(Mutex::new(Vec::new()));
         let worker_hardware = Arc::clone(&hardware);
+        let bus_stats = Arc::new(Mutex::new(BusStatsSnapshot::default()));
+        let worker_bus_stats = Arc::clone(&bus_stats);
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
@@ -624,6 +629,7 @@ impl Capture {
                     &source,
                     &worker_target,
                     &worker_hardware,
+                    &worker_bus_stats,
                     &command,
                     &output,
                     &manager,
@@ -651,6 +657,7 @@ impl Capture {
                 adapters: adapter_slot,
             },
             hardware,
+            bus_stats,
             triggers: TriggerLink {
                 commands: trigger_commands,
                 status: trigger_status,
@@ -679,6 +686,16 @@ impl Capture {
     #[must_use]
     pub fn hardware_statuses(&self) -> Vec<HardwareStatus> {
         self.hardware
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Latest per-channel bus statistics of this session (REQ-CAN-013),
+    /// published about twice a second by the capture thread.
+    #[must_use]
+    pub fn bus_statistics(&self) -> BusStatsSnapshot {
+        self.bus_stats
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -1519,6 +1536,7 @@ fn run(
     source: &CaptureSource,
     target: &TxTarget,
     hardware_status: &Mutex<Vec<HardwareStatus>>,
+    bus_stats_output: &Mutex<BusStatsSnapshot>,
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
@@ -1600,6 +1618,28 @@ fn run(
     }
     let mut hw_error: Option<String> = None;
     let mut clock_ready = hw.is_none();
+    // Fresh per session, so a new capture never inherits counts.
+    let mut bus_stats = PublishOnDrop::new(
+        BusStatsCollector::new(
+            match source {
+                CaptureSource::Virtual => Vec::new(),
+                CaptureSource::Hardware(request) => request
+                    .channels
+                    .iter()
+                    .map(|c| ChannelSetup {
+                        channel: c.desktop_channel,
+                        label: c.device_label(),
+                        rates: Some(BusBitrates {
+                            nominal: c.timing.nominal_bitrate,
+                            data: Some(c.timing.data_bitrate).filter(|rate| *rate != 0),
+                        }),
+                    })
+                    .collect(),
+            },
+            Duration::ZERO,
+        ),
+        bus_stats_output,
+    );
     let mut runtime = TxRuntime {
         engine: TxEngine::with_target(target),
         status: tx.status,
@@ -1739,12 +1779,13 @@ fn run(
                 let mut bus_off = None;
                 for channel in &mut hw.channels {
                     let health = channel.worker.health();
+                    bus_stats.set_hardware(channel.request.desktop_channel, &health);
                     received = received.saturating_add(health.received_frames);
                     if fatal.is_none() {
                         fatal = fatal_text(&health)
                             .map(|text| format!("{}: {text}", channel.request.label()));
                     }
-                    if new_bus_off(&health, channel.bus_reports) {
+                    if bus_off_active(&health, channel.bus_reports) {
                         bus_off.get_or_insert(channel.request.desktop_channel);
                     }
                     channel.bus_reports = health.bus_status_reports;
@@ -1769,6 +1810,7 @@ fn run(
             }
         }
         runtime.publish(now, false);
+        bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
@@ -1783,6 +1825,7 @@ fn run(
                 }
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
+                bus_stats.observe(delivery.batch.events());
                 trigger_runtime.feed(&delivery.batch);
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 append(&mut history, delivery.batch)?;
@@ -1870,12 +1913,15 @@ fn run(
             }
             tap.submit(&delivery.batch);
             submit_signals(signals, &delivery.batch);
+            bus_stats.observe(delivery.batch.events());
             trigger_runtime.feed(&delivery.batch);
             append(&mut history, delivery.batch)?;
         }
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
+    // Final (not live) snapshot; an early error return publishes it on drop.
+    drop(bus_stats);
     if let Some(spill) = &spill {
         // Bounded: a stuck disk must not keep the worker from finishing. The
         // timeout is reported by the health counters.
@@ -2292,6 +2338,49 @@ mod tests {
         }
         let error = snapshot.lock().unwrap().error.clone().expect("error");
         assert!(error.contains("temporary disk history"), "{error}");
+    }
+
+    #[test]
+    fn virtual_capture_publishes_rates_only_bus_statistics_and_keeps_totals_after_stop() {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let manager = ResourceManager::new(manual_profile(16).unwrap());
+        let mut capture = Capture::start(
+            snapshot,
+            manager,
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let live = loop {
+            let stats = capture.bus_statistics();
+            if stats.live && stats.channels.iter().any(|c| c.rx_fps > 0.0) {
+                break stats;
+            }
+            assert!(Instant::now() < deadline, "no statistics published");
+            thread::sleep(Duration::from_millis(20));
+        };
+        // Demo traffic has no bit rate or controller: rates only.
+        for row in &live.channels {
+            assert_eq!(row.bus_load_percent, None);
+            assert_eq!(row.controller, None);
+        }
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let last = capture.bus_statistics();
+        assert!(!last.live);
+        assert!(last.channels.iter().all(|c| c.rx_fps == 0.0));
+        assert!(
+            last.channels
+                .iter()
+                .map(|c| c.rx_total + c.tx_total)
+                .sum::<u64>()
+                > 0
+        );
     }
 
     #[test]

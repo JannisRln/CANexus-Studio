@@ -1,0 +1,82 @@
+name: Long recording qualification
+# Opt-in only (DEV-030): streams synthetic CAN/CAN FD traffic through the real
+# rolling PCAPNG recorder and verifies it with an independent streaming read.
+# Never runs on push or pull request. The recording stays complete for the
+# independent read, so the free space under RUNNER_TEMP must be at least the
+# requested size plus 3 GiB (spill quota, marker, slack); the job checks this
+# first and fails early with a clear message. Free space differs per runner
+# image and is not assumed here.
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: 'Recording size (for example 8GiB, 512MiB)'
+        required: true
+        default: '8GiB'
+      rollover:
+        description: 'Segment size (rollover)'
+        required: true
+        default: '64MiB'
+      spill_quota:
+        description: 'Optional Trace spill quota to qualify independently (empty = off)'
+        required: false
+        default: '64MiB'
+permissions:
+  contents: read
+jobs:
+  long-recording:
+    name: long recording (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Build the qualification tool
+        run: cargo build --release --locked -p canexus-core --example long_recording
+      - name: Check free disk space
+        shell: bash
+        env:
+          SIZE: ${{ inputs.size }}
+        run: |
+          df -h "$RUNNER_TEMP" || true
+          py=python3; command -v python3 >/dev/null 2>&1 || py=python
+          "$py" - <<'PY'
+          import os, re, shutil, sys
+          text = os.environ["SIZE"].strip().replace("_", "")
+          m = re.fullmatch(r"(\d+)\s*(b|kib|mib|gib|tib)?", text, re.I)
+          if not m:
+              sys.exit("unparsable size %r" % text)
+          unit = {"": 1, "b": 1, "kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40}
+          need = int(m.group(1)) * unit[(m.group(2) or "").lower()] + (3 << 30)
+          free = shutil.disk_usage(os.environ["RUNNER_TEMP"]).free
+          print("free %.1f GiB, need %.1f GiB" % (free / 2**30, need / 2**30))
+          if free < need:
+              sys.exit("not enough free disk space for size %s: use a smaller size" % text)
+          PY
+      - name: Run qualification
+        shell: bash
+        env:
+          SIZE: ${{ inputs.size }}
+          ROLLOVER: ${{ inputs.rollover }}
+          SPILL_QUOTA: ${{ inputs.spill_quota }}
+        run: |
+          extra=()
+          if [ -n "$SPILL_QUOTA" ]; then extra=(--spill-quota "$SPILL_QUOTA"); fi
+          mkdir -p "$RUNNER_TEMP/long-recording"
+          ./target/release/examples/long_recording \
+            --bytes "$SIZE" --rollover "$ROLLOVER" "${extra[@]}" \
+            --dir "$RUNNER_TEMP/long-recording" | tee summary.json
+          tail -n 1 summary.json | grep -q '"ok":true'
+      - name: Upload summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-recording-${{ matrix.os }}
+          path: summary.json
+          if-no-files-found: ignore

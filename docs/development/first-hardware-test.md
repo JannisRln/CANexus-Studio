@@ -103,9 +103,48 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
 10. Stop pressed while channels are still opening is a normal stop (no error).
 11. Mixed adapters are refused at selection ("Select channels of one adapter").
 
+## 2b. Bus Statistics panel (REQ-CAN-013)
+
+Open it from the layout buttons (**Show Bus Statistics**) or the command
+palette (Ctrl+K, "Show Bus Statistics"). It is part of the default layout
+(tab group with Inspector/Send); an older saved layout does not contain it
+until you open it. One row per desktop channel, refreshed about twice a second.
+
+1. Start a capture with 1 to N channels. Expected: a row per channel that
+   delivered a frame (hardware channels are listed from the start), `RX rate`
+   and `TX rate` in fps (TX = bus echoes), running `RX frames` / `TX frames`
+   totals. Compare the RX rate with the known cycle times of the second node
+   (e.g. 100 frames at 10 ms -> about 100 fps) and with CANoe/CANalyzer's
+   statistics window on the same bus if available.
+2. **Bus load (est.)**: with a known bit rate it shows a percentage. Check it
+   against a reference tool: expect agreement within a few percent on
+   typical traffic, not exact (bit stuffing is estimated; differences of
+   several percent of the load value are plausible; a single 0.5 s window can
+   be bursty, judge the average over several windows; see
+   `docs/development/REQ-CAN-013-bus-statistics.md`). It shows an em dash for
+   a channel opened **Listen-only in shared mode** (another application owns
+   the bit rate) and for virtual sources.
+3. **Bus state** shows `Error active (TEC 0, REC 0)` on a healthy bus. Expect
+   `not reported` only if the driver never delivered a chip-state report
+   (should not happen: the app requests it at open and every 500 ms). A
+   report without error bits (`busStatus` 0) is shown as Error active.
+4. **Error frames / bus state fault injection** (bench only): disconnect the
+   second node or the termination while transmitting (Receive + Transmit):
+   TEC should climb, state moves Error active -> Error warning -> Error
+   passive, and may reach Bus-off (the app then disarms TX with a notice).
+   Reconnect: counters decay/recover. Error frames counts increase when
+   corrupted frames are seen. Record the observed states and counters.
+5. **Driver overflows** counts driver receive-queue overflow reports; it must
+   stay 0 at normal load. The footer shows capture loss (upstream, rejected,
+   evicted from history) of the whole session.
+6. Stop: totals of the last session stay, rates read 0.0 fps. Start again: all
+   counters begin at zero.
+7. Virtual source: rates only; bus load, error frames, bus state and driver
+   overflows show an em dash.
+
 ## 3. What to record when something fails
 
-- The full health line (copy from the status bar) and any red/yellow message
+- A screenshot of the Bus Statistics panel, the full health line (copy from the status bar) and any red/yellow message
   (Send panel notice, capture error).
 - Where available (source checkout): `hardware_probe -- vector` output
   (discovery), and for RX/TX smoke:
@@ -126,4 +165,6 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
   first received frame (approximate).
 - The fake-driver and mock tests prove the host and backend logic only; the
   real driver's acceptance of the struct layouts, timestamps and bus-off
-  behaviour are unverified until this run.
+  behaviour are unverified until this run. The same holds for chip-state
+  event layout/semantics (TEC/REC, bus state) and the periodic chip-state
+  request.
