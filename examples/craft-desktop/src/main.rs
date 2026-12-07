@@ -394,7 +394,8 @@ fn delete_selected_preset(
 struct Panels<'a> {
     snapshot: &'a Snapshot,
     comparison_snapshot: &'a Snapshot,
-    frozen: bool,
+    /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
+    frozen: [bool; 2],
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
@@ -402,6 +403,8 @@ struct Panels<'a> {
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
     jump_to_live: &'a mut Option<Panel>,
+    /// Trace panel whose header freeze button was clicked this frame.
+    freeze_toggle: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
@@ -453,12 +456,12 @@ impl DockContent<Panel> for Panels<'_> {
                         |ui| {
                             Self::trace(
                                 ui,
-                                (self.comparison_snapshot, 1, frozen),
+                                (self.comparison_snapshot, 1, frozen[1]),
                                 trace,
                                 panel,
                                 inspector_source,
                                 preset_ui,
-                                self.jump_to_live,
+                                (&mut *self.jump_to_live, &mut *self.freeze_toggle),
                             )
                         },
                     );
@@ -466,12 +469,12 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.push_id(*panel, |ui| {
                         Self::trace(
                             ui,
-                            (self.snapshot, 0, frozen),
+                            (self.snapshot, 0, frozen[0]),
                             trace,
                             panel,
                             inspector_source,
                             preset_ui,
-                            self.jump_to_live,
+                            (&mut *self.jump_to_live, &mut *self.freeze_toggle),
                         )
                     });
                 }
@@ -643,7 +646,7 @@ impl Panels<'_> {
         panel: &Panel,
         inspector_source: &mut Panel,
         preset_ui: PresetUi<'_>,
-        jump_to_live: &mut Option<Panel>,
+        (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
         trace_tools::TraceTools::note_hover(ui, *panel);
         ui.horizontal_wrapped(|ui| {
@@ -667,6 +670,22 @@ impl Panels<'_> {
             }
             if clicked {
                 *jump_to_live = Some(*panel);
+            }
+            if *panel == Panel::ComparisonTrace {
+                // The primary view uses the toolbar button; this one freezes
+                // only the comparison view (REQ-TRACE-023/054).
+                let label = if frozen {
+                    "Resume comparison view"
+                } else {
+                    "Freeze comparison view"
+                };
+                if ui
+                    .button(label)
+                    .on_hover_text("Freeze or resume this view only; capture continues.")
+                    .clicked()
+                {
+                    *freeze_toggle = Some(*panel);
+                }
             }
             if trace.mode == TraceMode::Fixed {
                 ui.label("One row per message · counts within current page");
@@ -1698,7 +1717,9 @@ struct App {
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
-    frozen: Option<Snapshot>,
+    /// Independent frozen display per Trace view: `[primary, comparison]`.
+    /// Freezing never stops capture, recording or the other view.
+    frozen: [Option<Snapshot>; 2],
     capture: Option<Capture>,
     /// Source of the next capture (a running capture keeps its own).
     source_choice: SourceChoice,
@@ -1927,7 +1948,7 @@ impl App {
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
-            frozen: None,
+            frozen: [None, None],
             capture: None,
             source_choice: SourceChoice::Virtual,
             hardware: hardware_source::HardwareUi::new(),
@@ -2316,7 +2337,21 @@ impl App {
         }
     }
 
+    /// Freezes or resumes one Trace view (0 primary, 1 comparison) from the
+    /// live snapshot. The other view, capture and recording are untouched.
+    fn toggle_freeze(&mut self, view: usize, live: &Snapshot) {
+        let slot = &mut self.frozen[view];
+        *slot = if slot.is_some() {
+            None
+        } else if view == 0 {
+            Some(live.clone())
+        } else {
+            Some(live.comparison_view())
+        };
+    }
+
     fn jump_to_live(&mut self, panel: Panel) {
+        let view = usize::from(panel == Panel::ComparisonTrace);
         let trace = match panel {
             Panel::Trace => &mut self.trace,
             Panel::ComparisonTrace => &mut self.comparison_trace,
@@ -2330,14 +2365,14 @@ impl App {
         };
         trace.jump_to_live();
         trace.reset_unseen();
-        self.frozen = None;
+        self.frozen[view] = None;
     }
 
     /// Shows the primary Trace page starting at a bookmarked sequence.
     fn show_sequence(&mut self, sequence: u64) {
         self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
         self.trace.controls.get_mut(self.trace.mode).follow = false;
-        self.frozen = None;
+        self.frozen[0] = None;
     }
 
     fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
@@ -2373,7 +2408,7 @@ impl App {
         self.trace.page_anchor = SequenceAnchor::Latest;
         self.comparison_trace.page_anchor = SequenceAnchor::Latest;
         self.inspector_source = Panel::Trace;
-        self.frozen = None;
+        self.frozen = [None, None];
     }
 }
 
@@ -2492,15 +2527,18 @@ impl eframe::App for App {
                     Some(button_id),
                 );
             }
+            // The toolbar button freezes the primary Trace only; the comparison
+            // view has its own button in its header (REQ-TRACE-023/054).
             if ui
-                .button(if self.frozen.is_some() {
+                .button(if self.frozen[0].is_some() {
                     "Resume view"
                 } else {
                     "Freeze view"
                 })
+                .on_hover_text("Freezes the primary Trace; the Comparison Trace has its own button")
                 .clicked()
             {
-                self.frozen = self.frozen.is_none().then(|| snapshot.clone());
+                self.toggle_freeze(0, &snapshot);
             }
             let mut theme = ui.options(|options| options.theme_preference);
             ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
@@ -2561,6 +2599,10 @@ impl eframe::App for App {
             if snapshot.waiting_for_release {
                 ui.label("Waiting for previous capture memory release");
             }
+            if let Some(cap) = capture::retention_test_cap_label() {
+                // A stray test variable must never silently shrink retention.
+                ui.label(cap);
+            }
             ui.label(format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
@@ -2588,8 +2630,11 @@ impl eframe::App for App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            if self.frozen.is_some() {
+            if self.frozen[0].is_some() {
                 ui.label("View frozen");
+            }
+            if self.frozen[1].is_some() {
+                ui.label("Comparison view frozen");
             }
             self.recording.status(ui);
         });
@@ -2634,12 +2679,18 @@ impl eframe::App for App {
         }
         let mut trigger_jump = None;
         let mut jump_to_live = None;
-        let frozen = self.frozen.is_some();
-        for trace in [&mut self.trace, &mut self.comparison_trace] {
+        let mut freeze_toggle = None;
+        let frozen = [self.frozen[0].is_some(), self.frozen[1].is_some()];
+        for (trace, frozen) in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .zip(frozen)
+        {
             trace.refresh_unseen(frozen, &snapshot);
         }
-        let shown = self.frozen.as_ref().unwrap_or(&snapshot);
-        let comparison_snapshot = shown.comparison_view();
+        let shown = self.frozen[0].as_ref().unwrap_or(&snapshot);
+        let comparison_snapshot = self.frozen[1]
+            .clone()
+            .unwrap_or_else(|| snapshot.comparison_view());
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
             .show_content(
                 ui,
@@ -2648,7 +2699,7 @@ impl eframe::App for App {
                 &mut Panels {
                     snapshot: shown,
                     comparison_snapshot: &comparison_snapshot,
-                    frozen: self.frozen.is_some(),
+                    frozen,
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: &mut self.inspector_source,
@@ -2656,6 +2707,7 @@ impl eframe::App for App {
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
                     jump_to_live: &mut jump_to_live,
+                    freeze_toggle: &mut freeze_toggle,
                     diagnostics: &mut self.diagnostics,
                     signals: &mut self.signals,
                     send: &mut self.send,
@@ -2677,6 +2729,10 @@ impl eframe::App for App {
         }
         if let Some(sequence) = trigger_jump {
             self.show_sequence(sequence);
+            ui.ctx().request_repaint();
+        }
+        if freeze_toggle == Some(Panel::ComparisonTrace) {
+            self.toggle_freeze(1, &snapshot);
             ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
@@ -3337,11 +3393,11 @@ mod tests {
         let mut app = App::new(false, None);
         assert!(app.layout.contains(&Panel::Trigger));
         assert_eq!(app.trigger.definition_count(), 0, "no persisted triggers");
-        app.frozen = Some(Snapshot::default());
+        app.frozen[0] = Some(Snapshot::default());
         app.show_sequence(42);
         assert_eq!(app.trace.page_anchor, SequenceAnchor::AtOrAfter(42));
         assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
-        assert!(app.frozen.is_none());
+        assert!(app.frozen[0].is_none());
         assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
     }
 
@@ -3877,10 +3933,49 @@ mod tests {
     }
 
     #[test]
+    fn freeze_is_independent_per_view_and_never_touches_capture() {
+        let mut app = App::new(false, None);
+        let live = captured_fixture();
+        app.toggle_freeze(0, &live);
+        assert!(app.frozen[0].is_some() && app.frozen[1].is_none());
+        app.toggle_freeze(1, &live);
+        assert!(app.frozen[1].is_some());
+        // The comparison freeze holds the comparison rows, not the primary ones.
+        assert!(Arc::ptr_eq(
+            &app.frozen[1].as_ref().unwrap().rows,
+            &live.comparison_rows
+        ));
+        app.toggle_freeze(0, &live);
+        assert!(app.frozen[0].is_none() && app.frozen[1].is_some());
+        // Each view's unseen reference follows only its own freeze.
+        let at = |accepted: u64| Snapshot {
+            accepted,
+            newest: Some(accepted.saturating_sub(1)),
+            oldest: Some(0),
+            ..Snapshot::default()
+        };
+        for (trace, frozen) in [(&mut app.trace, false), (&mut app.comparison_trace, true)] {
+            trace.refresh_unseen(frozen, &at(10));
+            trace.refresh_unseen(frozen, &at(13));
+        }
+        assert!(app.trace.unseen_label.is_none());
+        assert_eq!(
+            app.comparison_trace.unseen_label.as_deref(),
+            Some("3 new since pause")
+        );
+        // Jump to Live on the primary leaves the comparison freeze alone.
+        app.jump_to_live(Panel::Trace);
+        assert!(app.frozen[1].is_some());
+        assert!(app.capture.is_none());
+        app.reset_session_view();
+        assert!(app.frozen.iter().all(Option::is_none));
+    }
+
+    #[test]
     fn jump_to_live_resumes_display_without_changing_other_trace_preferences() {
         let snapshot = captured_fixture();
         let mut app = App::new(false, None);
-        app.frozen = Some(snapshot.clone());
+        app.frozen[0] = Some(snapshot.clone());
         app.trace.mode = TraceMode::Fixed;
         app.trace.controls.get_mut(TraceMode::Fixed).sort = Column::Count;
         let chronological = app.trace.controls.get_mut(TraceMode::Chronological);
@@ -3893,7 +3988,7 @@ mod tests {
 
         app.jump_to_live(Panel::Trace);
 
-        assert!(app.frozen.is_none());
+        assert!(app.frozen[0].is_none());
         assert!(app.capture.is_none());
         assert_eq!(app.trace.mode, TraceMode::Chronological);
         let chronological = app.trace.controls.get(TraceMode::Chronological);
@@ -4015,12 +4110,13 @@ mod tests {
         app.start();
         assert!(app.capture.is_some());
         let output = Arc::clone(&app.output);
-        app.frozen = Some(Snapshot::default());
+        app.frozen = [Some(Snapshot::default()), Some(Snapshot::default())];
         app.trace.mode = TraceMode::Fixed;
 
         app.jump_to_live(Panel::ComparisonTrace);
 
-        assert!(app.frozen.is_none());
+        assert!(app.frozen[1].is_none());
+        assert!(app.frozen[0].is_some(), "the primary freeze is independent");
         assert!(Arc::ptr_eq(&app.output, &output));
         assert!(app
             .capture
@@ -4042,14 +4138,14 @@ mod tests {
         app.comparison_trace.selected = Some(snapshot.rows[0]);
         app.trace.selected = Some(snapshot.rows[1]);
         app.inspector_source = Panel::ComparisonTrace;
-        app.frozen = Some(snapshot);
+        app.frozen[0] = Some(snapshot);
 
         app.reset_session_view();
 
         assert_eq!(app.trace.selected, None);
         assert_eq!(app.comparison_trace.selected, None);
         assert_eq!(app.inspector_source, Panel::Trace);
-        assert!(app.frozen.is_none());
+        assert!(app.frozen[0].is_none());
         assert_eq!(app.comparison_trace.mode, TraceMode::Fixed);
         assert_eq!(
             app.comparison_trace.controls.get(TraceMode::Fixed).id,

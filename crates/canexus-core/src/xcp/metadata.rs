@@ -575,6 +575,7 @@ impl From<ResolveError> for ResolutionError {
 pub struct Resolved<'catalog, 'elf> {
     root: &'catalog Node<'elf>,
     ty: &'catalog Node<'elf>,
+    selected_type: DieId,
     address: u64,
     byte_size: u64,
     byte_order: ByteOrder,
@@ -590,6 +591,11 @@ impl<'catalog, 'elf> Resolved<'catalog, 'elf> {
     #[must_use]
     pub const fn ty(&self) -> &'catalog Node<'elf> {
         self.ty
+    }
+
+    /// Original selected type before stripping typedefs and qualifiers.
+    pub(crate) const fn selected_type(&self) -> DieId {
+        self.selected_type
     }
 
     #[must_use]
@@ -747,6 +753,7 @@ pub fn resolve<'catalog, 'elf>(
     Ok(Resolved {
         root,
         ty,
+        selected_type: id,
         address: base
             .checked_add(offset)
             .ok_or(ResolutionError::AddressOverflow)?,
