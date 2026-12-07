@@ -111,6 +111,14 @@ impl ElfArtifact {
         })
     }
 
+    /// Immutable snapshot bytes for offline indexing and inspection.
+    /// These bytes are not a live resource, ECU identity or TX permission.
+    /// Verify the snapshot before publishing results or creating a binding.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// The immutable bytes, bound to this snapshot's revocation token.
     /// Pass directly to CanHost::register_guarded.
     #[must_use]
