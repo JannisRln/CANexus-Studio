@@ -47,7 +47,10 @@ pub struct Failure {
 
 impl Failure {
     fn at(endpoint: u64, error: Error) -> Self {
-        Self { endpoint: Some(endpoint), error }
+        Self {
+            endpoint: Some(endpoint),
+            error,
+        }
     }
 
     fn lifecycle(endpoint: u64, error: can_lifecycle::Error) -> Self {
@@ -116,7 +119,10 @@ pub enum Report {
     /// Not a currently dispatched XCP request. Never treat this as an XCP
     /// success; the ordinary scheduler must still validate its request ID.
     Unrelated,
-    Confirmed { endpoint: u64, response: Option<Notice> },
+    Confirmed {
+        endpoint: u64,
+        response: Option<Notice>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,7 +150,12 @@ impl Slot<'_> {
         self.owner.invalidate(scheduler);
     }
 
-    fn rx(&mut self, frame: Observed<CanFrame>, scheduler: &mut TxScheduler, now: Duration) -> Result<Option<Notice>, Failure> {
+    fn rx(
+        &mut self,
+        frame: Observed<CanFrame>,
+        scheduler: &mut TxScheduler,
+        now: Duration,
+    ) -> Result<Option<Notice>, Failure> {
         let event = match self.owner.receive(&frame, scheduler, now) {
             Ok(event) => event,
             Err(error) => {
@@ -152,7 +163,11 @@ impl Slot<'_> {
                 return Err(Failure::lifecycle(self.id, error));
             }
         };
-        let notice = event.map(|event| Notice { endpoint: self.id, outcome: event.into(), frame });
+        let notice = event.map(|event| Notice {
+            endpoint: self.id,
+            outcome: event.into(),
+            frame,
+        });
         if self.owner.state() == State::RecoveryRequired {
             self.early = None;
         }
@@ -198,21 +213,32 @@ impl<'a> CanHost<'a> {
             let a = slot.route.config();
             let b = route.config();
             if a.channel == b.channel
-                && (a.request_id == b.request_id || a.request_id == b.response_id
-                    || a.response_id == b.request_id || a.response_id == b.response_id)
+                && (a.request_id == b.request_id
+                    || a.request_id == b.response_id
+                    || a.response_id == b.request_id
+                    || a.response_id == b.response_id)
             {
                 return Err(Failure::at(id, Error::RouteConflict { endpoint: slot.id }));
             }
         }
-        self.slots.try_reserve(1).map_err(|_| Failure::at(id, Error::Capacity))?;
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| Failure::at(id, Error::Capacity))?;
         let owner = CanCalibration::new(route, artifact, definitions, config, timeouts)
             .map_err(|error| Failure::lifecycle(id, error))?;
-        self.slots.push(Slot { id, route, owner, early: None });
+        self.slots.push(Slot {
+            id,
+            route,
+            owner,
+            early: None,
+        });
         Ok(())
     }
 
     fn slot(&mut self, endpoint: u64) -> Result<&mut Slot<'a>, Failure> {
-        self.slots.iter_mut().find(|slot| slot.id == endpoint)
+        self.slots
+            .iter_mut()
+            .find(|slot| slot.id == endpoint)
             .ok_or_else(|| Failure::at(endpoint, Error::UnknownEndpoint))
     }
 
@@ -220,15 +246,21 @@ impl<'a> CanHost<'a> {
     pub fn view(&self, endpoint: u64) -> Option<SessionView> {
         let slot = self.slots.iter().find(|slot| slot.id == endpoint)?;
         Some(SessionView {
-            endpoint, state: slot.owner.state(), phase: slot.owner.phase(),
-            pending: slot.owner.pending_command(), compatibility: slot.owner.compatibility(),
+            endpoint,
+            state: slot.owner.state(),
+            phase: slot.owner.phase(),
+            pending: slot.owner.pending_command(),
+            compatibility: slot.owner.compatibility(),
             deadline: slot.owner.deadline(),
         })
     }
 
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
-        self.slots.iter().filter_map(|slot| slot.owner.deadline()).min()
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.owner.deadline())
+            .min()
     }
 
     pub fn submit(
@@ -248,7 +280,11 @@ impl<'a> CanHost<'a> {
     }
 
     /// Apply a live context change even while no CTO is outstanding.
-    pub fn update_context(&mut self, context: TxContext, scheduler: &mut TxScheduler) -> Result<(), Failure> {
+    pub fn update_context(
+        &mut self,
+        context: TxContext,
+        scheduler: &mut TxScheduler,
+    ) -> Result<(), Failure> {
         let slot = self.slot(context.endpoint)?;
         if let Err(error) = slot.owner.update_context(context, scheduler) {
             slot.invalidate(scheduler);
@@ -258,12 +294,16 @@ impl<'a> CanHost<'a> {
     }
 
     pub fn acknowledge_mismatch(&mut self, endpoint: u64) -> Result<(), Failure> {
-        self.slot(endpoint)?.owner.acknowledge_mismatch()
+        self.slot(endpoint)?
+            .owner
+            .acknowledge_mismatch()
             .map_err(|error| Failure::lifecycle(endpoint, error))
     }
 
     pub fn discard_write(&mut self, endpoint: u64) -> Result<(), Failure> {
-        self.slot(endpoint)?.owner.discard_write()
+        self.slot(endpoint)?
+            .owner
+            .discard_write()
             .map_err(|error| Failure::lifecycle(endpoint, error))
     }
 
@@ -278,12 +318,19 @@ impl<'a> CanHost<'a> {
         auth: &TxAuthorization,
         now: Duration,
     ) -> Result<Dispatch, Failure> {
-        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.owner.job() == Some(request.job)) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.owner.job() == Some(request.job))
+        {
             let Some(context) = context_for(slot.id) else {
                 slot.invalidate(scheduler);
                 return Err(Failure::at(slot.id, Error::MissingContext));
             };
-            return match slot.owner.authorize_dispatch(request, context, scheduler, auth, now) {
+            return match slot
+                .owner
+                .authorize_dispatch(request, context, scheduler, auth, now)
+            {
                 Ok(true) => Ok(Dispatch::Xcp { endpoint: slot.id }),
                 Ok(false) => {
                     slot.invalidate(scheduler);
@@ -297,7 +344,8 @@ impl<'a> CanHost<'a> {
         }
         if let Some(slot) = self.slots.iter().find(|slot| {
             let cfg = slot.route.config();
-            cfg.channel == request.channel && (cfg.request_id == request.frame.id() || cfg.response_id == request.frame.id())
+            cfg.channel == request.channel
+                && (cfg.request_id == request.frame.id() || cfg.response_id == request.frame.id())
         }) {
             scheduler.withdraw_job(request.job);
             return Err(Failure::at(slot.id, Error::ReservedRoute));
@@ -317,8 +365,10 @@ impl<'a> CanHost<'a> {
     ) -> Result<Receive, Failure> {
         let Some(slot) = self.slots.iter_mut().find(|slot| {
             let cfg = slot.route.config();
-            frame.id.source == cfg.source && frame.channel == cfg.channel
-                && frame.direction == EventDirection::Rx && frame.value.id() == cfg.response_id
+            frame.id.source == cfg.source
+                && frame.channel == cfg.channel
+                && frame.direction == EventDirection::Rx
+                && frame.value.id() == cfg.response_id
         }) else {
             return Ok(Receive::Unrelated);
         };
@@ -331,7 +381,10 @@ impl<'a> CanHost<'a> {
             Ok(None) => return Ok(Receive::Unrelated),
             Err(error) => {
                 slot.invalidate(scheduler);
-                return Err(Failure::lifecycle(slot.id, can_lifecycle::Error::Framing(error)));
+                return Err(Failure::lifecycle(
+                    slot.id,
+                    can_lifecycle::Error::Framing(error),
+                ));
             }
         };
         if packet[0] >= 0xfe && slot.owner.phase() == Phase::AwaitingConfirmation {
@@ -342,7 +395,9 @@ impl<'a> CanHost<'a> {
             slot.early = Some(frame);
             return Ok(Receive::Buffered { endpoint: slot.id });
         }
-        Ok(slot.rx(frame, scheduler, now)?.map_or(Receive::Unrelated, Receive::Event))
+        Ok(slot
+            .rx(frame, scheduler, now)?
+            .map_or(Receive::Unrelated, Receive::Event))
     }
 
     /// A successful adapter report releases at most one buffered response.
@@ -355,7 +410,11 @@ impl<'a> CanHost<'a> {
         at: Duration,
         origin: TimestampOrigin,
     ) -> Result<Report, Failure> {
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.owner.awaiting_report() == Some(request)) else {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.owner.awaiting_report() == Some(request))
+        else {
             return Ok(Report::Unrelated);
         };
         match slot.owner.confirm(request, scheduler, now, at, origin) {
@@ -374,7 +433,10 @@ impl<'a> CanHost<'a> {
         } else {
             None
         };
-        Ok(Report::Confirmed { endpoint: slot.id, response })
+        Ok(Report::Confirmed {
+            endpoint: slot.id,
+            response,
+        })
     }
 
     /// Route a negative adapter report. Buffered RX never establishes
@@ -385,7 +447,11 @@ impl<'a> CanHost<'a> {
         failure: TxFailure,
         scheduler: &mut TxScheduler,
     ) -> Result<bool, Failure> {
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.owner.awaiting_report() == Some(request)) else {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.owner.awaiting_report() == Some(request))
+        else {
             return Ok(false);
         };
         let result = slot.owner.adapter_failed(request, failure, scheduler);

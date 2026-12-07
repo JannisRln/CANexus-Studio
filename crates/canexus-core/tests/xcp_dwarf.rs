@@ -1792,11 +1792,18 @@ mod calibration_tests {
         use canexus_core::{
             can::{CanFormat, CanFrame, CanFrameFlags, CanId},
             event::{ChannelId, EventDirection, Observed, RawEventId},
-            time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
-            transmit::{TargetKind, TxAuthorization, TxConfig, TxFailure, TxJobSpec, TxRequest, TxScheduler},
+            time::{
+                ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality,
+                TimestampResolution,
+            },
+            transmit::{
+                TargetKind, TxAuthorization, TxConfig, TxFailure, TxJobSpec, TxRequest, TxScheduler,
+            },
             xcp::{
                 calibration::TxContext,
-                can_host::{CanHost, Dispatch, Error, Failure, Outcome, Receive, Report, MAX_SESSIONS},
+                can_host::{
+                    CanHost, Dispatch, Error, Failure, Outcome, Receive, Report, MAX_SESSIONS,
+                },
                 can_lifecycle::{self, Operation, Phase, Timeouts},
                 can_transport::{CanEndpoint, Config, TxPadding},
                 identity::Compatibility,
@@ -1842,7 +1849,9 @@ mod calibration_tests {
             let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
             let channels: Vec<_> = routes.iter().map(|route| route.config().channel).collect();
             for channel in &channels {
-                scheduler.register_channel(*channel, TargetKind::Virtual).unwrap();
+                scheduler
+                    .register_channel(*channel, TargetKind::Virtual)
+                    .unwrap();
             }
             (scheduler, TxAuthorization::new(channels))
         }
@@ -1850,7 +1859,10 @@ mod calibration_tests {
         fn observed(route: CanEndpoint, data: &[u8], sequence: u64) -> Observed<CanFrame> {
             let cfg = route.config();
             Observed {
-                id: RawEventId { source: cfg.source, sequence },
+                id: RawEventId {
+                    source: cfg.source,
+                    sequence,
+                },
                 channel: cfg.channel,
                 direction: EventDirection::Rx,
                 timestamp: EventTimestamp::new(
@@ -1860,7 +1872,13 @@ mod calibration_tests {
                     TimestampOrigin::Synthetic,
                     TimestampQuality::Uncorrelated,
                 ),
-                value: CanFrame::new(cfg.response_id, CanFrameFlags::CLASSIC, data.len() as u8, data).unwrap(),
+                value: CanFrame::new(
+                    cfg.response_id,
+                    CanFrameFlags::CLASSIC,
+                    data.len() as u8,
+                    data,
+                )
+                .unwrap(),
             }
         }
 
@@ -1871,12 +1889,16 @@ mod calibration_tests {
             operation: Operation<'_>,
             context: TxContext,
         ) -> TxRequest {
-            let job = host.submit(operation, context, scheduler, auth, NOW).unwrap();
+            let job = host
+                .submit(operation, context, scheduler, auth, NOW)
+                .unwrap();
             let request = scheduler.poll(NOW).unwrap().pop().unwrap();
             assert_eq!(job, request.job);
             assert_eq!(
                 host.dispatch(&request, |_| Some(context), scheduler, auth, NOW),
-                Ok(Dispatch::Xcp { endpoint: context.endpoint })
+                Ok(Dispatch::Xcp {
+                    endpoint: context.endpoint
+                })
             );
             request
         }
@@ -1889,18 +1911,36 @@ mod calibration_tests {
             register(&mut host, &bytes, &maps, route(1, 2, 0x700), TX.endpoint).unwrap();
             assert_eq!(
                 register(&mut host, &bytes, &maps, route(1, 3, 0x700), TX.endpoint),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::DuplicateEndpoint })
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::DuplicateEndpoint
+                })
             );
             assert_eq!(
                 register(&mut host, &bytes, &maps, route(99, 2, 0x701), 22),
-                Err(Failure { endpoint: Some(22), error: Error::RouteConflict { endpoint: TX.endpoint } })
+                Err(Failure {
+                    endpoint: Some(22),
+                    error: Error::RouteConflict {
+                        endpoint: TX.endpoint
+                    }
+                })
             );
             for i in 1..MAX_SESSIONS {
-                register(&mut host, &bytes, &maps, route(1, i as u32 + 10, 0x700), 100 + i as u64).unwrap();
+                register(
+                    &mut host,
+                    &bytes,
+                    &maps,
+                    route(1, i as u32 + 10, 0x700),
+                    100 + i as u64,
+                )
+                .unwrap();
             }
             assert_eq!(
                 register(&mut host, &bytes, &maps, route(1, 200, 0x700), 200),
-                Err(Failure { endpoint: Some(200), error: Error::Capacity })
+                Err(Failure {
+                    endpoint: Some(200),
+                    error: Error::Capacity
+                })
             );
         }
 
@@ -1914,11 +1954,31 @@ mod calibration_tests {
             register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
             let request = dispatch(&mut host, &mut scheduler, &auth, Operation::Connect, TX);
             let response = observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1], 42);
-            assert_eq!(host.receive(response, &mut scheduler, NOW), Ok(Receive::Buffered { endpoint: TX.endpoint }));
+            assert_eq!(
+                host.receive(response, &mut scheduler, NOW),
+                Ok(Receive::Buffered {
+                    endpoint: TX.endpoint
+                })
+            );
             assert_eq!(host.view(TX.endpoint).unwrap().state, State::Disconnected);
-            assert_eq!(host.view(TX.endpoint).unwrap().phase, Phase::AwaitingConfirmation);
-            let event = host.confirm(request.request, &mut scheduler, LATER, NOW, TimestampOrigin::Host).unwrap();
-            let Report::Confirmed { endpoint, response: Some(notice) } = event else {
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().phase,
+                Phase::AwaitingConfirmation
+            );
+            let event = host
+                .confirm(
+                    request.request,
+                    &mut scheduler,
+                    LATER,
+                    NOW,
+                    TimestampOrigin::Host,
+                )
+                .unwrap();
+            let Report::Confirmed {
+                endpoint,
+                response: Some(notice),
+            } = event
+            else {
                 panic!("expected buffered reply");
             };
             assert_eq!(endpoint, TX.endpoint);
@@ -1942,10 +2002,25 @@ mod calibration_tests {
             host.receive(response, &mut scheduler, NOW).unwrap();
             assert_eq!(
                 host.adapter_failed(request.request, TxFailure::BusError, &mut scheduler),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::Lifecycle(can_lifecycle::Error::Adapter(TxFailure::BusError)) })
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::Lifecycle(can_lifecycle::Error::Adapter(TxFailure::BusError))
+                })
             );
-            assert_eq!(host.view(TX.endpoint).unwrap().state, State::RecoveryRequired);
-            assert_eq!(host.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host), Ok(Report::Unrelated));
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
+            assert_eq!(
+                host.confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Host
+                ),
+                Ok(Report::Unrelated)
+            );
             let (mut scheduler, auth) = setup(&[ep]);
             let mut host = CanHost::new();
             register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
@@ -1953,10 +2028,16 @@ mod calibration_tests {
             host.receive(response, &mut scheduler, NOW).unwrap();
             assert_eq!(
                 host.receive(response, &mut scheduler, NOW),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::DuplicateTerminal })
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::DuplicateTerminal
+                })
             );
             assert_eq!(scheduler.drain_cancelled(), vec![request.request]);
-            assert_eq!(host.view(TX.endpoint).unwrap().state, State::RecoveryRequired);
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
         }
 
         #[test]
@@ -1968,9 +2049,15 @@ mod calibration_tests {
             let response = observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1], 42);
             let mut host = CanHost::new();
             register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
-            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
-            assert_eq!(host.receive(response, &mut scheduler, NOW),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::Lifecycle(can_lifecycle::Error::ResponseBeforeConfirmation) }));
+            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
+            assert_eq!(
+                host.receive(response, &mut scheduler, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::Lifecycle(can_lifecycle::Error::ResponseBeforeConfirmation)
+                })
+            );
             assert!(scheduler.poll(NOW).unwrap().is_empty());
 
             let mut host = CanHost::new();
@@ -1978,10 +2065,24 @@ mod calibration_tests {
             let request = dispatch(&mut host, &mut scheduler, &auth, Operation::Connect, TX);
             host.receive(response, &mut scheduler, NOW).unwrap();
             assert_eq!(
-                host.confirm(request.request, &mut scheduler, LATER + Duration::from_nanos(1), NOW, TimestampOrigin::Host),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::Lifecycle(can_lifecycle::Error::Timeout(Phase::AwaitingConfirmation)) })
+                host.confirm(
+                    request.request,
+                    &mut scheduler,
+                    LATER + Duration::from_nanos(1),
+                    NOW,
+                    TimestampOrigin::Host
+                ),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::Lifecycle(can_lifecycle::Error::Timeout(
+                        Phase::AwaitingConfirmation
+                    ))
+                })
             );
-            assert_eq!(host.view(TX.endpoint).unwrap().state, State::RecoveryRequired);
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
         }
 
         #[test]
@@ -1992,20 +2093,40 @@ mod calibration_tests {
             let (mut scheduler, auth) = setup(&[ep]);
             let mut host = CanHost::new();
             register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
-            let blocked = scheduler.start(TxJobSpec::OneShot {
-                channel: ep.config().channel, frame: observed(ep, &[1], 0).value,
-            }, &auth, NOW).unwrap();
-            let valid = scheduler.start(TxJobSpec::OneShot {
-                channel: ep.config().channel, frame: observed(route(1, 2, 0x100), &[2], 0).value,
-            }, &auth, NOW).unwrap();
+            let blocked = scheduler
+                .start(
+                    TxJobSpec::OneShot {
+                        channel: ep.config().channel,
+                        frame: observed(ep, &[1], 0).value,
+                    },
+                    &auth,
+                    NOW,
+                )
+                .unwrap();
+            let valid = scheduler
+                .start(
+                    TxJobSpec::OneShot {
+                        channel: ep.config().channel,
+                        frame: observed(route(1, 2, 0x100), &[2], 0).value,
+                    },
+                    &auth,
+                    NOW,
+                )
+                .unwrap();
             let requests = scheduler.poll(NOW).unwrap();
             let denied = requests.iter().find(|r| r.job == blocked).unwrap();
             let allowed = requests.iter().find(|r| r.job == valid).unwrap();
             assert_eq!(
                 host.dispatch(denied, |_| None, &mut scheduler, &auth, NOW),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::ReservedRoute })
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ReservedRoute
+                })
             );
-            assert_eq!(host.dispatch(allowed, |_| None, &mut scheduler, &auth, NOW), Ok(Dispatch::Unrelated));
+            assert_eq!(
+                host.dispatch(allowed, |_| None, &mut scheduler, &auth, NOW),
+                Ok(Dispatch::Unrelated)
+            );
             assert_eq!(scheduler.drain_cancelled(), vec![denied.request]);
             assert_eq!(scheduler.validate_dispatch(allowed, &auth), Ok(()));
             assert_eq!(host.view(TX.endpoint).unwrap().state, State::Disconnected);
@@ -2027,17 +2148,40 @@ mod calibration_tests {
             let packet = &[0xff, 1, 0, 8, 8, 0, 1, 1];
             let mut wrong = observed(ep1, packet, 0);
             wrong.id.source = SourceId::new(99);
-            assert_eq!(host.receive(wrong, &mut scheduler, NOW), Ok(Receive::Unrelated));
-            host.receive(observed(ep1, packet, 1), &mut scheduler, NOW).unwrap();
-            host.receive(observed(ep2, packet, 2), &mut scheduler, NOW).unwrap();
+            assert_eq!(
+                host.receive(wrong, &mut scheduler, NOW),
+                Ok(Receive::Unrelated)
+            );
+            host.receive(observed(ep1, packet, 1), &mut scheduler, NOW)
+                .unwrap();
+            host.receive(observed(ep2, packet, 2), &mut scheduler, NOW)
+                .unwrap();
             host.invalidate_source(ep1.config().source, &mut scheduler);
             assert_eq!(scheduler.drain_cancelled(), vec![first.request]);
-            assert_eq!(host.view(TX.endpoint).unwrap().state, State::RecoveryRequired);
-            assert!(matches!(host.confirm(second.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host), Ok(Report::Confirmed { endpoint: 22, response: Some(_) })));
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
+            assert!(matches!(
+                host.confirm(
+                    second.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Host
+                ),
+                Ok(Report::Confirmed {
+                    endpoint: 22,
+                    response: Some(_)
+                })
+            ));
             assert!(matches!(host.view(22).unwrap().state, State::Connected(_)));
             assert_eq!(
                 host.update_context(TxContext { revision: 2, ..tx2 }, &mut scheduler),
-                Err(Failure { endpoint: Some(22), error: Error::Lifecycle(can_lifecycle::Error::ContextChanged) })
+                Err(Failure {
+                    endpoint: Some(22),
+                    error: Error::Lifecycle(can_lifecycle::Error::ContextChanged)
+                })
             );
             assert_eq!(host.view(22).unwrap().state, State::RecoveryRequired);
         }
@@ -2052,7 +2196,10 @@ mod calibration_tests {
             register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
             let memory = [0; 16];
             let regions = [MemoryRegion {
-                extension: 2, base: 0x100, data: &memory, access: ReadAccess::Allowed,
+                extension: 2,
+                base: 0x100,
+                data: &memory,
+                access: ReadAccess::Allowed,
             }];
             let mut ecu = ecu(&regions, b"abcdef01");
             let alias = symbol();
@@ -2061,31 +2208,77 @@ mod calibration_tests {
                 Operation::Identify,
                 Operation::ContinueIdentity,
                 Operation::ContinueIdentity,
-                Operation::PreparePhysicalWrite { symbol: &alias, value: 125.0 },
+                Operation::PreparePhysicalWrite {
+                    symbol: &alias,
+                    value: 125.0,
+                },
                 Operation::CommitWrite,
                 Operation::Read(&alias),
-            ].into_iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let request = dispatch(&mut host, &mut scheduler, &auth, operation, TX);
                 let reply = ecu.process(request.frame.data()).unwrap();
                 let response = observed(ep, reply.as_bytes(), index as u64);
                 let notice = if index % 2 == 0 {
-                    assert_eq!(host.receive(response, &mut scheduler, NOW), Ok(Receive::Buffered { endpoint: TX.endpoint }));
-                    let Report::Confirmed { response: Some(notice), .. } = host.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host).unwrap() else { panic!("missing buffered response") };
+                    assert_eq!(
+                        host.receive(response, &mut scheduler, NOW),
+                        Ok(Receive::Buffered {
+                            endpoint: TX.endpoint
+                        })
+                    );
+                    let Report::Confirmed {
+                        response: Some(notice),
+                        ..
+                    } = host
+                        .confirm(
+                            request.request,
+                            &mut scheduler,
+                            NOW,
+                            NOW,
+                            TimestampOrigin::Host,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("missing buffered response")
+                    };
                     notice
                 } else {
-                    assert_eq!(host.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host), Ok(Report::Confirmed { endpoint: TX.endpoint, response: None }));
-                    let Receive::Event(notice) = host.receive(response, &mut scheduler, NOW).unwrap() else { panic!("missing immediate response") };
+                    assert_eq!(
+                        host.confirm(
+                            request.request,
+                            &mut scheduler,
+                            NOW,
+                            NOW,
+                            TimestampOrigin::Host
+                        ),
+                        Ok(Report::Confirmed {
+                            endpoint: TX.endpoint,
+                            response: None
+                        })
+                    );
+                    let Receive::Event(notice) =
+                        host.receive(response, &mut scheduler, NOW).unwrap()
+                    else {
+                        panic!("missing immediate response")
+                    };
                     notice
                 };
                 assert_eq!(notice.frame, response);
                 if index == 6 {
-                    let Outcome::Read(value) = notice.outcome else { panic!("expected read") };
+                    let Outcome::Read(value) = notice.outcome else {
+                        panic!("expected read")
+                    };
                     assert_eq!(value.raw, RawValue::Unsigned(250));
                     assert_eq!(value.physical, Ok(125.0));
                     assert_eq!(value.compatibility, Compatibility::Match);
                 }
             }
-            assert_eq!(host.view(TX.endpoint).unwrap().compatibility, Compatibility::Match);
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().compatibility,
+                Compatibility::Match
+            );
             assert_eq!(scheduler.pending_requests(), 0);
             assert_eq!(memory, [0; 16]);
         }
@@ -2101,23 +2294,35 @@ mod calibration_tests {
             register(&mut host, &bytes, &maps, ep1, TX.endpoint).unwrap();
             register(&mut host, &bytes, &maps, ep2, 22).unwrap();
             let tx2 = TxContext { endpoint: 22, ..TX };
-            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
-            host.submit(Operation::Connect, tx2, &mut scheduler, &auth, NOW).unwrap();
+            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
+            host.submit(Operation::Connect, tx2, &mut scheduler, &auth, NOW)
+                .unwrap();
             assert_eq!(host.next_deadline(), Some(LIMITS.queue));
             let failures = host.tick(&mut scheduler, LATER);
             assert_eq!(failures.len(), 2);
-            assert!(failures.iter().all(|f| f.error == Error::Lifecycle(can_lifecycle::Error::Timeout(Phase::Queued))));
+            assert!(
+                failures
+                    .iter()
+                    .all(|f| f.error
+                        == Error::Lifecycle(can_lifecycle::Error::Timeout(Phase::Queued)))
+            );
             assert!(host.tick(&mut scheduler, LATER).is_empty());
             assert!(scheduler.poll(NOW).unwrap().is_empty());
 
             let mut host = CanHost::new();
             register(&mut host, &bytes, &maps, ep1, TX.endpoint).unwrap();
-            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
+            host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
             let request = scheduler.poll(NOW).unwrap().pop().unwrap();
-            assert_eq!(host.dispatch(&request, |_| None, &mut scheduler, &auth, NOW),
-                Err(Failure { endpoint: Some(TX.endpoint), error: Error::MissingContext }));
+            assert_eq!(
+                host.dispatch(&request, |_| None, &mut scheduler, &auth, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::MissingContext
+                })
+            );
             assert_eq!(scheduler.drain_cancelled(), vec![request.request]);
         }
     }
-
 }
