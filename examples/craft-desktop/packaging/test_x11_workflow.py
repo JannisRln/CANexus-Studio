@@ -797,6 +797,10 @@ def verify_trace_preferences(app):
     target = find("Comparison Jump to Live", "button")
     assert target.grab_focus(), "cannot focus Comparison Jump to Live"
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    # Freeze is per view: Jump to Live on the comparison view leaves the frozen
+    # primary view alone; resume it explicitly.
+    find("Resume view", "button")
+    click("Resume view")
     find("Freeze view", "button")
     find("Capturing", "label")
     wait_for_trace_preferences("456", "1ABCDE", ("Count", "↑"),
@@ -907,6 +911,185 @@ def verify_trace_preferences(app):
     click("Stop")
     find("Stopped", "label")
     print("Passed keyboard Jump to Live, scroll Follow, and capture isolation")
+
+
+UNSEEN_LABEL = re.compile(r"(Up to )?\d+ new since pause")
+
+
+def unseen_labels(nodes, panel):
+    """Return unseen-count labels drawn inside one Trace panel."""
+    found = []
+    for role, name, node in nodes:
+        if role != "label" or not UNSEEN_LABEL.match(name):
+            continue
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+        except (AttributeError, GLib.Error):
+            continue
+        if rect.width > 0 and rect.height > 0 and trace_panel_contains_y(panel, rect.y):
+            found.append(name)
+    return found
+
+
+def wait_unseen(panel, present, description, timeout=12):
+    return poll(
+        lambda nodes: (
+            labels or True
+            if bool(labels := unseen_labels(nodes, panel)) == present
+            else None
+        ),
+        description,
+        timeout=timeout,
+    )
+
+
+def verify_trace_live():
+    """Per-view freeze, scroll-away pause, unseen counts, Jump to Live and keyboard sort.
+
+    REQ-TRACE-018/023/054: every step watches the accepted count so capture
+    continuing is proven, and both Trace views are observed independently.
+    """
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 16 else None),
+         "fewer than sixteen accepted events")
+
+    # --- Independent freeze: the views freeze and resume separately. ---
+    click("Freeze view")
+    find("Resume view", "button")
+    find("Freeze comparison view", "button")
+    wait_unseen("primary", True, "frozen primary view shows no unseen count")
+    wait_unseen("comparison", False, "unfrozen comparison view must not show unseen count")
+    click("Freeze comparison view")
+    find("Resume comparison view", "button")
+    find("Comparison view frozen", "label")
+    frozen_count = poll(lambda nodes: accepted(nodes), "no accepted count while frozen")
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n > frozen_count + 4 else None),
+         "capture stopped while both views were frozen", timeout=12)
+    click("Resume view")
+    find("Freeze view", "button")
+    find("Resume comparison view", "button")
+    wait_unseen("primary", False, "resumed primary view still shows unseen count")
+    wait_unseen("comparison", True, "frozen comparison view lost its unseen count")
+    click("Resume comparison view")
+    find("Freeze comparison view", "button")
+    wait_unseen("comparison", False, "resumed comparison view still shows unseen count")
+    find("Capturing", "label")
+    print("Passed independent per-view freeze with continuing capture", flush=True)
+
+    # --- Scroll-away pause on the comparison view only. ---
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 64 else None),
+         "fewer than sixty-four accepted events", timeout=20)
+    poll(lambda nodes: True if trace_follow_checked(nodes, "comparison") is True else None,
+         "comparison Trace should initially follow live")
+    sequence_x, header_y = trace_header_position("comparison", "Sequence")
+
+    def row_position(nodes):
+        for role, name, node in nodes:
+            if role != "toggle button" or not name.isdigit():
+                continue
+            try:
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+            except (AttributeError, GLib.Error):
+                continue
+            row_y = rect.y + rect.height // 2
+            if (rect.width > 0 and rect.height > 0
+                    and trace_panel_contains_y("comparison", row_y)
+                    and row_y >= header_y + 25):
+                return sequence_x, row_y
+
+    scroll_x, scroll_y = poll(row_position, "no visible comparison row for manual scroll")
+    before_scroll = poll(lambda nodes: accepted(nodes), "no accepted count before scroll")
+    subprocess.run(
+        ["xdotool", "mousemove", str(scroll_x), str(scroll_y),
+         "click", "--repeat", "6", "--delay", "80", "4"],
+        check=True, timeout=5,
+    )
+    poll(lambda nodes: True if trace_follow_checked(nodes, "comparison") is False else None,
+         "scrolling away should pause comparison Follow")
+    # The pause is per view and capture continues: accepted grows, the
+    # comparison view shows an unseen count, the primary view keeps following.
+    poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n > before_scroll + 4 else None),
+         "capture stopped while the comparison view was scrolled away", timeout=12)
+    wait_unseen("comparison", True, "no unseen count after scrolling away")
+    wait_unseen("primary", False, "scrolling the comparison view paused the primary view")
+    poll(lambda nodes: True if trace_follow_checked(nodes, "primary") is True else None,
+         "comparison scroll cleared primary Follow")
+    scrolled = poll(
+        lambda nodes: max(trace_row_sequences(nodes, "comparison") or [0]) or None,
+        "no comparison rows after scrolling away",
+    )
+    find("Capturing", "label")
+
+    # --- Jump to Live resumes the paused view and clears its count. ---
+    click("Comparison Jump to Live")
+    poll(lambda nodes: True if trace_follow_checked(nodes, "comparison") is True else None,
+         "Jump to Live did not resume comparison Follow")
+    wait_unseen("comparison", False, "Jump to Live left the unseen count visible")
+    poll(
+        lambda nodes: (
+            True if (rows := trace_row_sequences(nodes, "comparison"))
+            and max(rows) > scrolled else None
+        ),
+        "comparison view did not return to the live rows", timeout=12,
+    )
+    find("Capturing", "label")
+    print("Passed scroll-away pause, unseen count and Jump to Live", flush=True)
+
+    # --- Keyboard sort pauses only the sorted view; Jump to Live resumes it. ---
+    tab_to_accessible("Active filters: 0", "Sequence ↑")
+    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↓") else None,
+         "Space on the focused Sequence header did not sort descending")
+    poll(lambda nodes: True if trace_follow_checked(nodes, "primary") is False else None,
+         "keyboard sort should pause primary Follow")
+    wait_unseen("primary", True, "no unseen count after keyboard sort")
+    find("Jump to Live", "button").grab_focus()
+    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↑") else None,
+         "keyboard Jump to Live did not restore chronological ascending order")
+    poll(lambda nodes: True if trace_follow_checked(nodes, "primary") is True else None,
+         "keyboard Jump to Live did not resume primary Follow")
+    wait_unseen("primary", False, "keyboard Jump to Live left the unseen count visible")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed keyboard header sort pause and Jump to Live", flush=True)
+
+
+EVICTED = re.compile(r"Trace evicted (\d+)")
+
+
+def evicted(nodes):
+    for role, name, _ in nodes:
+        if role == "label" and (match := EVICTED.search(name)):
+            return int(match.group(1))
+
+
+def verify_trace_loss():
+    """Eviction is visible: tiny retention shows counters and a distinct unseen label.
+
+    Runs with CANEXUS_TEST_RETENTION_BATCHES set (REQ-TRACE-024/050).
+    """
+    click("Start")
+    find("Capturing", "label")
+    poll(lambda nodes: (n if (n := evicted(nodes)) else None),
+         "tiny retention never reported a non-zero Trace evicted counter", timeout=20)
+    click("Freeze view")
+    find("Resume view", "button")
+    label = poll(
+        lambda nodes: next(
+            (name for name in unseen_labels(nodes, "primary") if "some evicted" in name),
+            None,
+        ),
+        "the unseen label did not distinguish evicted frames", timeout=20,
+    )
+    print(f"Unseen label with eviction: {label!r}", flush=True)
+    final = poll(lambda nodes: evicted(nodes), "eviction counter disappeared")
+    assert final > 0, final
+    click("Resume view")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed visible eviction counters and unseen loss distinction", flush=True)
 
 
 def verify_trace_preferences_restart():
@@ -1186,6 +1369,10 @@ def run_on_display(binary, phase):
                 verify_trace_preferences(app)
             elif phase == "floating-panels":
                 verify_floating_panels(app)
+            elif phase == "trace-live":
+                verify_trace_live()
+            elif phase == "trace-loss":
+                verify_trace_loss()
             else:
                 {"workflow": verify_workflow, "restart": verify_restart,
                  "trace-filters": verify_trace_filters, "corruption": verify_corruption,
@@ -1205,7 +1392,7 @@ def run_on_display(binary, phase):
                     app.wait(timeout=3)
 
 
-def run_isolated(binary, phase, state_path):
+def run_isolated(binary, phase, state_path, extra_env=None):
     environment = dict(os.environ)
     for name in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS"):
         environment.pop(name, None)
@@ -1215,6 +1402,7 @@ def run_isolated(binary, phase, state_path):
         LIBGL_ALWAYS_SOFTWARE="1",
         WINIT_X11_SCALE_FACTOR="1",
     )
+    environment.update(extra_env or {})
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
     xvfb_run = shutil.which("xvfb-run")
     if xvfb_run:
@@ -1296,7 +1484,7 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels"),
+                                             "floating-panels", "trace-live", "trace-loss"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1304,6 +1492,8 @@ def main():
                         help="run native Trace filter expressions and cell actions")
     parser.add_argument("--trace-preferences", action="store_true",
                         help="run Trace filter, sort, and mode preference save/restore UI E2E")
+    parser.add_argument("--trace-live", action="store_true",
+                        help="run per-view freeze, scroll-away pause, unseen count and eviction acceptance")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
     args = parser.parse_args()
@@ -1322,6 +1512,14 @@ def main():
             state_path = Path(directory)
             run_isolated(binary, "trace-preferences", state_path)
             run_isolated(binary, "trace-preferences-restart", state_path)
+        return
+
+    if args.trace_live:
+        with TemporaryDirectory(prefix="canexus-x11-trace-live-") as directory:
+            run_isolated(binary, "trace-live", Path(directory))
+        with TemporaryDirectory(prefix="canexus-x11-trace-loss-") as directory:
+            run_isolated(binary, "trace-loss", Path(directory),
+                         {"CANEXUS_TEST_RETENTION_BATCHES": "4"})
         return
 
     if args.floating_panels:
