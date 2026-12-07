@@ -23,13 +23,13 @@ use std::{
 };
 
 const LIFETIME: Duration = Duration::from_secs(60);
-const ACTION: Action = Action {
+const ACTION: Action<'static> = Action {
     id: "inspect",
     title: "Inspect",
     max_request_bytes: 4,
     max_reply_bytes: 4,
 };
-const MANIFEST: Manifest = Manifest {
+const MANIFEST: Manifest<'static> = Manifest {
     id: "example.inspect",
     version: [1, 2, 3],
     contract_version: CONTRACT_VERSION,

@@ -235,3 +235,85 @@ fn malformed_reply_length_poisoning_never_exposes_unbounded_reply() {
     drop(module);
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
+
+#[test]
+fn external_definition_uses_scoped_host_commands_and_live_owner_approval() {
+    use canexus_core::{
+        app_service::{AppService, ErrorKind},
+        ingest::{BatchBudget, IngestConfig},
+        plugin_host::{self, Host, Limits, ShutdownReport},
+        session::{provider::CaptureProviders, FlushClock, SessionConfig},
+        SourceId,
+    };
+    use canexus_plugin_native::runtime::{Definition, FAULT_UNAPPROVED};
+    use std::{sync::{Arc, RwLock}, time::Duration};
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("host-stage");
+    let (store, image, _) = build(&fixture, "host_fixture");
+    let image = Arc::new(image);
+    let trust = Arc::new(RwLock::new(store));
+    let definition = Definition::new(&image);
+    let mut service = AppService::new(
+        CaptureProviders::new(true),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 2).unwrap(),
+            flush_after: Duration::from_millis(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(64 * 1024),
+    );
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    // SAFETY: independently compiled trusted fixture, owner-controlled root.
+    unsafe { definition.register(&mut host, Arc::clone(&trust), root.clone()) }.unwrap();
+    assert_eq!(host.discover().collect::<Vec<_>>(), [(definition.manifest(), false)]);
+    let lifetime = Duration::from_secs(60);
+    assert_eq!(
+        host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime),
+        Err(plugin_host::Error::Disabled)
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    host.set_enabled(definition.manifest().id, true).unwrap();
+    let first = host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime).unwrap();
+    let second = host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime).unwrap();
+    let binding = |handle| {
+        host.commands(&service).into_iter().find(|binding| {
+            binding.instance == handle && binding.action.id == "count"
+        }).unwrap()
+    };
+    let a = binding(first);
+    let b = binding(second);
+    let mut reply = [0; 4];
+    assert_eq!(host.invoke_command(&mut service, a, &[], &mut reply), Ok(1));
+    assert_eq!(reply[0], 1);
+    assert_eq!(host.invoke_command(&mut service, a, &[], &mut reply), Ok(1));
+    assert_eq!(reply[0], 2);
+    assert_eq!(host.invoke_command(&mut service, b, &[], &mut reply), Ok(1));
+    assert_eq!(reply[0], 1);
+    assert!(trust.write().unwrap().revoke(image.pin()));
+    assert_eq!(
+        host.invoke_command(&mut service, a, &[], &mut reply),
+        Err(plugin_host::Error::Plugin(FAULT_UNAPPROVED))
+    );
+    assert_eq!(reply, [0; 4]);
+    assert_eq!(
+        host.open(&mut service, requirement(), CONTRACT_VERSION, lifetime),
+        Err(plugin_host::Error::Plugin(FAULT_UNAPPROVED))
+    );
+    assert_eq!(host.health(first).unwrap().failed_calls, 1);
+    trust.write().unwrap().approve(image.pin().clone()).unwrap();
+    service.close_project(project);
+    assert!(matches!(
+        host.invoke_command(&mut service, a, &[], &mut reply),
+        Err(plugin_host::Error::Service(ErrorKind::UnknownClient | ErrorKind::StaleHandle))
+    ));
+    assert!(host.commands(&service).is_empty());
+    assert_eq!(host.close_all(&mut service), ShutdownReport { closed: 2, failed: 0 });
+    assert_eq!(
+        host.invoke_command(&mut service, a, &[], &mut reply),
+        Err(plugin_host::Error::StaleHandle)
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}

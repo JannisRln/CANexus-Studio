@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 const SOURCE: SourceId = SourceId::new(1);
 const OTHER: SourceId = SourceId::new(2);
 const ID: &str = "example.counter";
-const MANIFEST: Manifest = Manifest {
+const MANIFEST: Manifest<'static> = Manifest {
     id: ID,
     version: [1, 0, 0],
     contract_version: CONTRACT_VERSION,

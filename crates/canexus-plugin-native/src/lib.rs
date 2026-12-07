@@ -4,6 +4,8 @@
 //! initializers run before symbol negotiation; no process or OS sandbox is
 //! implied. There is deliberately no production application integration.
 
+pub mod runtime;
+
 use canexus_core::{
     plugin_host::{Capabilities, Kind},
     plugin_package::{

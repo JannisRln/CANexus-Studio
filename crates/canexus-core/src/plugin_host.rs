@@ -67,30 +67,31 @@ impl Capabilities {
 /// A plugin-local action with explicitly bounded control-plane I/O.
 /// Its globally qualified identity is the pair (plugin ID, action ID).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Action {
-    pub id: &'static str,
-    pub title: &'static str,
+pub struct Action<'project> {
+    pub id: &'project str,
+    pub title: &'project str,
     pub max_request_bytes: usize,
     pub max_reply_bytes: usize,
 }
 
-/// Static metadata for an internally compiled extension.
+/// Project-borrowed metadata for compiled or externally prepared extensions.
+/// The owner retains metadata for the lifetime of the host and its bindings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Manifest {
-    pub id: &'static str,
+pub struct Manifest<'project> {
+    pub id: &'project str,
     pub version: Version,
     pub contract_version: u16,
     pub kind: Kind,
     pub capabilities: Capabilities,
-    pub actions: &'static [Action],
+    pub actions: &'project [Action<'project>],
 }
 
 /// Toolkit-neutral command contribution bound to a single live instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CommandBinding {
+pub struct CommandBinding<'project> {
     pub instance: Handle,
-    pub plugin_id: &'static str,
-    pub action: Action,
+    pub plugin_id: &'project str,
+    pub action: Action<'project>,
 }
 
 /// A project dependency, independent of an installed version.
@@ -252,7 +253,7 @@ pub struct ShutdownReport {
 type Factory<'project> = dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
 
 struct Registration<'project> {
-    manifest: Manifest,
+    manifest: Manifest<'project>,
     enabled: bool,
     factory: Box<Factory<'project>>,
     diagnostics: VecDeque<Diagnostic>,
@@ -270,7 +271,7 @@ impl Registration<'_> {
 }
 
 struct Instance<'project> {
-    plugin_id: &'static str,
+    plugin_id: &'project str,
     client: ClientHandle,
     // Drop the lease before dropping plugin state, even on implicit disposal.
     lease: Arc<()>,
@@ -290,7 +291,7 @@ struct Instance<'project> {
 pub struct Host<'project> {
     project: ProjectHandle,
     limits: Limits,
-    plugins: BTreeMap<&'static str, Registration<'project>>,
+    plugins: BTreeMap<&'project str, Registration<'project>>,
     instances: BTreeMap<Handle, Instance<'project>>,
 }
 
@@ -313,7 +314,7 @@ fn check_contract(requested: u16) -> Result<(), Error> {
     }
 }
 
-fn validate_manifest(manifest: Manifest) -> Result<(), Error> {
+fn validate_manifest(manifest: Manifest<'_>) -> Result<(), Error> {
     check_contract(manifest.contract_version)?;
     if !valid_id(manifest.id) || manifest.actions.len() > MAX_ACTIONS {
         return Err(Error::InvalidManifest);
@@ -352,9 +353,13 @@ impl<'project> Host<'project> {
         })
     }
 
-    /// Register a compiled factory, initially disabled. The closure and the
+    /// Register an initially disabled factory. Metadata, the closure and the
     /// returned runtime may borrow immutable resources for the project lifetime.
-    pub fn register<R, F>(&mut self, manifest: Manifest, factory: F) -> Result<(), Error>
+    pub fn register<R, F>(
+        &mut self,
+        manifest: Manifest<'project>,
+        factory: F,
+    ) -> Result<(), Error>
     where
         R: Runtime + 'project,
         F: Fn() -> Result<R, Fault> + Send + 'project,
@@ -382,14 +387,14 @@ impl<'project> Host<'project> {
     }
 
     /// Includes disabled plugins so a project loader can show diagnostics.
-    pub fn discover(&self) -> impl Iterator<Item = (Manifest, bool)> + '_ + use<'_, 'project> {
+    pub fn discover(&self) -> impl Iterator<Item = (Manifest<'project>, bool)> + '_ + use<'_, 'project> {
         self.plugins
             .values()
             .map(|entry| (entry.manifest, entry.enabled))
     }
 
     /// Resolves a project dependency without executing any plugin code.
-    pub fn resolve(&self, requirement: Requirement<'_>) -> Result<Manifest, Error> {
+    pub fn resolve(&self, requirement: Requirement<'_>) -> Result<Manifest<'project>, Error> {
         if !valid_id(requirement.id)
             || requirement
                 .maximum_exclusive
@@ -546,7 +551,7 @@ impl<'project> Host<'project> {
     /// Enumerate live instance actions with stable qualified command identities.
     /// GUI, CLI and automation can build their presentation from the same
     /// metadata. Disabled or expired instances do not contribute commands.
-    pub fn commands(&self, service: &AppService) -> Vec<CommandBinding> {
+    pub fn commands(&self, service: &AppService) -> Vec<CommandBinding<'project>> {
         let mut commands = Vec::new();
         for (&handle, instance) in &self.instances {
             if service
@@ -571,7 +576,7 @@ impl<'project> Host<'project> {
     pub fn invoke_command(
         &mut self,
         service: &mut AppService,
-        binding: CommandBinding,
+        binding: CommandBinding<'project>,
         request: &[u8],
         reply: &mut [u8],
     ) -> Result<usize, Error> {
@@ -689,7 +694,7 @@ fn invoke(
     project: ProjectHandle,
     service: &mut AppService,
     instance: &mut Instance<'_>,
-    manifest: Manifest,
+    manifest: Manifest<'_>,
     action: &str,
     request: &[u8],
     reply: &mut [u8],
