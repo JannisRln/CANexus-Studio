@@ -158,8 +158,11 @@ time. Vector only; PCAN and the mock shim report none.
    only init-access application. Expect `Error frame (...)` rows (typically
    Bit/Form/Stuff/CRC errors) at the time the node transmits, the Bus
    Statistics `Error frames` counter rising together, and
-   `State: Error warning`, then `Error passive`, possibly `Bus-off`
-   (with TEC/REC). Alternatively remove the termination or the second node
+   `State: Error warning` and/or `Error passive` (with TEC/REC). A listening
+   channel's receive counter rarely reaches bus-off, so **Bus-off is not a
+   pass criterion**: pass = error-frame rows appear with plausible classes
+   and at least one state transition is shown or the counters move; Bus-off
+   (which also disarms TX) only appears when the node transmits. Alternatively remove the termination or the second node
    while transmitting (Receive + Transmit): ACK errors and the same state
    progression. Restore the setup: expect `State: Error active (TEC .., REC ..)`.
 3. Click a bus row: the Inspector shows the class, TEC/REC, channel,

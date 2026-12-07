@@ -1010,16 +1010,18 @@ impl Panels<'_> {
             }
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
-            let bus_slice = if trace.bus_events.merges(mode, trace.controls.get(mode)) {
+            let descending = trace.controls.get(mode).descending;
+            let candidate = if trace.bus_events.merges(mode, trace.controls.get(mode)) {
                 trace_bus_events::window(snapshot)
             } else {
                 &[]
             };
-            let merged = trace_bus_events::Merged::new(
-                &rows,
-                bus_slice,
-                trace.controls.get(mode).descending,
-            );
+            let usable = trace_bus_events::mergeable(&rows, candidate, descending);
+            if !usable {
+                ui.label("Bus events hidden: non-monotonic time");
+            }
+            let bus_slice = if usable { candidate } else { &[] };
+            let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
                 ui.label("No frames match the current view.");
                 return;

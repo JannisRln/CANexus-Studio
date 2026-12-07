@@ -2184,6 +2184,8 @@ fn publish(
     Ok(())
 }
 
+type BusObservation = Observed<canexus_core::can::bus_event::CanBusEvent>;
+
 /// The session's bounded bus-event ring plus a cached immutable copy for the
 /// snapshot, rebuilt only when the ring changed.
 struct BusEventStore {
@@ -2207,13 +2209,30 @@ impl BusEventStore {
         let before = self.ring.version();
         let mut upstream = 0_u64;
         for channel in &hw.channels {
-            channel
-                .worker
-                .drain_bus_events(BUS_EVENT_DRAIN, |event| self.ring.push(event));
+            self.absorb(|max, sink| channel.worker.drain_bus_events(max, sink));
             upstream = upstream.saturating_add(channel.worker.bus_events_dropped());
         }
         self.ring.set_upstream_dropped(upstream);
         self.ring.version() != before
+    }
+
+    /// Pulls from one source in chunks of `BUS_EVENT_DRAIN` until it is empty,
+    /// so a full worker queue (`BUS_EVENT_CAPACITY`) is taken completely, for
+    /// example at stop. The pass count is bounded so a source that keeps
+    /// producing cannot hold the capture thread.
+    fn absorb(&mut self, mut take: impl FnMut(usize, &mut dyn FnMut(BusObservation))) {
+        const MAX_PASSES: usize =
+            canexus_hardware::worker::BUS_EVENT_CAPACITY / BUS_EVENT_DRAIN + 2;
+        for _ in 0..MAX_PASSES {
+            let mut taken = 0;
+            take(BUS_EVENT_DRAIN, &mut |event| {
+                self.ring.push(event);
+                taken += 1;
+            });
+            if taken < BUS_EVENT_DRAIN {
+                break;
+            }
+        }
     }
 
     /// Cheap clone of the current set (`Arc` bump unless the ring changed).
@@ -2566,6 +2585,24 @@ mod tests {
         assert_eq!(next.dropped, 11);
         // The earlier snapshot is immutable.
         assert_eq!(first.dropped, 10);
+    }
+
+    #[test]
+    fn stop_path_absorbs_a_full_worker_queue_not_just_one_chunk() {
+        let total = canexus_hardware::worker::BUS_EVENT_CAPACITY;
+        let mut pending: VecDeque<_> = (0..total as u64).map(|i| bus_event(i, i)).collect();
+        let mut store = BusEventStore::new();
+        store.absorb(|max, sink| {
+            for _ in 0..max {
+                match pending.pop_front() {
+                    Some(event) => sink(event),
+                    None => break,
+                }
+            }
+        });
+        assert!(pending.is_empty());
+        assert_eq!(store.ring.len(), total);
+        assert_eq!(store.ring.dropped(), 0);
     }
 
     #[test]

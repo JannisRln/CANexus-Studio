@@ -62,7 +62,10 @@ impl BusEventView {
 pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
     let events = &*snapshot.bus_events.events;
     let (Some(first), Some(last)) = (snapshot.rows.first(), snapshot.rows.last()) else {
-        return events;
+        // No frame page: either nothing was captured (every event is shown),
+        // or the page is loading or failed while frames are retained, where
+        // showing only bus rows would mislead.
+        return if snapshot.retained > 0 { &[] } else { events };
     };
     let from = if snapshot
         .oldest
@@ -81,6 +84,31 @@ pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
         events.len()
     };
     &events[from.min(to)..to]
+}
+
+/// Whether the merge is well defined for these rows: one clock domain for
+/// rows and events and ticks monotonic in display order (non-decreasing, or
+/// non-increasing when `descending`). A discontinuous clock or mixed domains
+/// would make windows disagree, so the caller then shows frames only.
+pub(crate) fn mergeable(
+    rows: &[TraceRow<'_>],
+    events: &[Observed<CanBusEvent>],
+    descending: bool,
+) -> bool {
+    let Some(first) = rows.first() else {
+        return true;
+    };
+    let domain = first.event.timestamp.domain;
+    rows.iter().all(|row| row.event.timestamp.domain == domain)
+        && events.iter().all(|event| event.timestamp.domain == domain)
+        && rows.windows(2).all(|pair| {
+            let (a, b) = (pair[0].event.timestamp.ticks, pair[1].event.timestamp.ticks);
+            if descending {
+                a >= b
+            } else {
+                a <= b
+            }
+        })
 }
 
 /// One displayed row: a (projected) frame or a bus event.
@@ -585,5 +613,33 @@ mod tests {
         // No frames at all: every event is shown.
         let none = snapshot_with(&[], &events, 0, 0);
         assert_eq!(window(&none).len(), 5);
+    }
+
+    #[test]
+    fn non_monotonic_or_mixed_domain_pages_are_not_merged() {
+        let (frames, events) = fixture(&[10, 20, 30], &[15]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        assert!(mergeable(&rows, &events, false));
+        assert!(!mergeable(&rows, &events, true));
+        // A discontinuous tick step.
+        let (jumpy, _) = fixture(&[10, 500, 20], &[]);
+        let rows = project_rows(jumpy.iter(), TraceMode::Chronological);
+        assert!(!mergeable(&rows, &events, false));
+        // An event from another clock domain.
+        let (frames, mut other) = fixture(&[10, 20], &[15]);
+        other[0].timestamp.domain = ClockDomainId::new(2);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        assert!(!mergeable(&rows, &other, false));
+        // No rows: nothing to disagree about.
+        assert!(mergeable(&[], &events, false));
+    }
+
+    #[test]
+    fn a_loading_or_failed_page_with_retained_frames_shows_no_bus_rows() {
+        let (_, events) = fixture(&[], &[5, 6]);
+        let mut snapshot = snapshot_with(&[], &events, 0, 0);
+        assert_eq!(window(&snapshot).len(), 2);
+        snapshot.retained = 100;
+        assert!(window(&snapshot).is_empty());
     }
 }
