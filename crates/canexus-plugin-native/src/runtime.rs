@@ -124,7 +124,7 @@ struct WorkerSlot;
 impl WorkerSlot {
     fn acquire() -> Result<Self, Fault> {
         ACTIVE_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_NATIVE_WORKERS).then_some(count + 1)
             })
             .map_err(|_| FAULT_WORKER_LIMIT)?;
@@ -327,5 +327,23 @@ unsafe fn run_worker(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_slots_are_bounded_and_reusable() {
+        let mut slots: Vec<_> = (0..MAX_NATIVE_WORKERS)
+            .map(|_| WorkerSlot::acquire().unwrap())
+            .collect();
+        assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+        slots.pop();
+        slots.push(WorkerSlot::acquire().unwrap());
+        assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+        drop(slots);
+        assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
     }
 }
