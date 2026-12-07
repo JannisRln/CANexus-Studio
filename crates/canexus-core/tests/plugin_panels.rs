@@ -1,7 +1,9 @@
 //! Toolkit-neutral external panel contract acceptance fixtures.
 
 use canexus_core::{
-    app_service::{AppService, Command, Origin, Permission, Reply as ServiceReply, Scope, SERVICE_VERSION},
+    app_service::{
+        AppService, Command, Origin, Permission, Reply as ServiceReply, Scope, SERVICE_VERSION,
+    },
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
         capture::{Delivery, Poll},
@@ -493,11 +495,15 @@ fn closing_and_recreating_views_does_not_detach_live_capture() {
         Permission::ReceiveCapture(source),
     )
     .unwrap();
-    let feed = host.subscribe_capture(&service, instance, session, source, 4).unwrap();
+    let feed = host
+        .subscribe_capture(&service, instance, session, source, 4)
+        .unwrap();
     let catalog = Catalog::query(&mut host, &mut service, instance).unwrap();
     let mut workspace = Workspace::new(project);
     workspace.insert(saved("counter-1", 1)).unwrap();
-    let mut view = workspace.bind(&host, &service, "counter-1", &catalog).unwrap();
+    let mut view = workspace
+        .bind(&host, &service, "counter-1", &catalog)
+        .unwrap();
 
     let script = fixtures::mixed_classic_fd();
     let mut adapter = VirtualCanAdapter::new(
@@ -527,7 +533,9 @@ fn closing_and_recreating_views_does_not_detach_live_capture() {
             1 => workspace.hide(view).unwrap(),
             2 => {
                 workspace.show("counter-1").unwrap();
-                view = workspace.bind(&host, &service, "counter-1", &catalog).unwrap();
+                view = workspace
+                    .bind(&host, &service, "counter-1", &catalog)
+                    .unwrap();
                 view = workspace.recreate(view, Placement::Docked).unwrap();
             }
             _ => {}
@@ -537,12 +545,12 @@ fn closing_and_recreating_views_does_not_detach_live_capture() {
         workspace.invoke(&mut host, &mut service, view, "received"),
         Ok(Reply::Readout("4".into()))
     );
-    assert_eq!(host.capture_status(instance, feed).unwrap().received_events, 4);
-    drop(workspace);
     assert_eq!(
-        host.poll_capture(&service, instance, feed),
-        Ok(Poll::Empty)
+        host.capture_status(instance, feed).unwrap().received_events,
+        4
     );
+    drop(workspace);
+    assert_eq!(host.poll_capture(&service, instance, feed), Ok(Poll::Empty));
     host.close_all(&mut service);
     service.stop_capture(session).unwrap();
 }
