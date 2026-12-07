@@ -26,7 +26,7 @@ The ELF index is zero-based in the configured `[resources].elf` array. The same 
 | REQ-ELF-001 | Explicit DWARF and ELF table inspection; missing DWARF reported | Stripped ELF fixture and malformed artifact rejection |
 | REQ-ELF-002 | Bounded filtered listing with scope/type/location facts | Paging, duplicate and dynamic variable fixture |
 | REQ-ELF-003/005 | Direct logical selector, no persisted build addresses | Two independent project copies, missing/ambiguous failure |
-| REQ-XCP-ELF-004/007/009 | Offline exact member/array resolution through checked layout code; no pointer traversal | Member resolution and unavailable location regression; existing Core array/pointer tests |
+| REQ-XCP-ELF-004/007/009 | Offline exact member/array resolution through checked layout code; no pointer traversal | Member and packed-array resolution, bounds, CU/scope disambiguation and unavailable location regressions; existing Core pointer tests |
 | REQ-PATH-003/007/012 | Scoped ELF snapshot, no external fallback | Independent worktree and Unix link rejection |
 | REQ-UX-011 | CLI only, no GUI or capture thread I/O | No native GUI claim |
 

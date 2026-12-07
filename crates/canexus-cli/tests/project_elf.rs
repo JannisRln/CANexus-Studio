@@ -81,20 +81,24 @@ fn string(out: &mut Vec<u8>, value: &[u8]) {
 // A small independent DWARF4 wire fixture: one CU, unsigned base type,
 // a structure with a member at offset 4, two duplicate variables and a
 // register-only variable. No compiler or platform tool is required.
-fn dwarf_fixture(address: u32) -> Vec<u8> {
-    let abbreviations = [
-        1, 0x11, 1, 3, 8, 0, 0, // compilation unit with name
+fn dwarf_unit(address: u32, unit: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let abbreviations = vec![
+        1, 0x11, 1, 3, 8, 0x13, 5, 0, 0, // compilation unit with name and C language
         2, 0x24, 0, 3, 8, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // base type
         3, 0x13, 1, 3, 8, 0x0b, 0x0b, 0, 0, // structure
         4, 0x0d, 0, 3, 8, 0x49, 0x13, 0x38, 0x0f, 0, 0, // member
         5, 0x34, 0, 3, 8, 0x49, 0x13, 2, 0x18, 0, 0, // variable
+        6, 0x01, 1, 0x49, 0x13, 0x0b, 0x0b, 0, 0, // array type
+        7, 0x21, 0, 0x37, 0x0f, 0, 0, // subrange count
+        8, 0x39, 1, 3, 8, 0, 0, // namespace
         0,
     ];
     let mut info = vec![0; 11];
     put(&mut info, 4, 4, 2);
     info[10] = 4;
     info.push(1);
-    string(&mut info, b"motor.c");
+    string(&mut info, unit);
+    info.extend_from_slice(&[2, 0]); // DW_LANG_C
     let base = info.len() as u32;
     info.push(2);
     string(&mut info, b"uint32_t");
@@ -108,10 +112,15 @@ fn dwarf_fixture(address: u32) -> Vec<u8> {
     info.extend_from_slice(&base.to_le_bytes());
     info.push(4);
     info.push(0);
+    let array = info.len() as u32;
+    info.push(6);
+    info.extend_from_slice(&base.to_le_bytes());
+    info.extend_from_slice(&[24, 7, 2, 7, 3, 0]); // packed [2][3]
     for (name, ty, location) in [
         (&b"motor"[..], structure, address),
         (&b"duplicate"[..], base, address + 8),
         (&b"duplicate"[..], base, address + 12),
+        (&b"table"[..], array, address + 16),
     ] {
         info.push(5);
         string(&mut info, name);
@@ -122,16 +131,32 @@ fn dwarf_fixture(address: u32) -> Vec<u8> {
     info.push(5);
     string(&mut info, b"register_only");
     info.extend_from_slice(&base.to_le_bytes());
-    info.extend_from_slice(&[1, 0x50, 0]);
+    info.extend_from_slice(&[1, 0x50]);
+    info.push(8);
+    string(&mut info, b"control");
+    info.push(5);
+    string(&mut info, b"motor");
+    info.extend_from_slice(&structure.to_le_bytes());
+    info.extend_from_slice(&[5, 3]);
+    info.extend_from_slice(&(address + 48).to_le_bytes());
+    info.extend_from_slice(&[0, 0]); // namespace and CU terminators
     let length = info.len() as u64 - 4;
     put(&mut info, 0, length, 4);
+    (info, abbreviations)
+}
 
+fn dwarf_fixture(address: u32) -> Vec<u8> {
+    let (info, abbreviations) = dwarf_unit(address, b"motor.c");
+    dwarf_elf(&info, &abbreviations)
+}
+
+fn dwarf_elf(info: &[u8], abbreviations: &[u8]) -> Vec<u8> {
     let names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0";
     let mut bytes = elf_header(4, 1);
     for (index, name, kind, section) in [
         (1, 1, 3, &names[..]),
-        (2, 11, 1, &info[..]),
-        (3, 23, 1, &abbreviations[..]),
+        (2, 11, 1, info),
+        (3, 23, 1, abbreviations),
     ] {
         append_section(&mut bytes, index, name, kind, section);
     }
@@ -199,7 +224,7 @@ fn dwarf_listing_filters_pages_and_keeps_unavailable_and_duplicate_entries() {
     assert!(full.contains("name=\"motor\" unit=\"motor.c\" scope=[]"));
     assert!(full.contains("name=\"register_only\""));
     assert!(full.contains("DynamicOrUnsupported"));
-    assert!(full.contains("summary: matched=4 shown=4 offset=0"));
+    assert!(full.contains("summary: matched=6 shown=6 offset=0"));
     let first = success(&run(
         &dir.0,
         &path,
@@ -225,7 +250,7 @@ fn dwarf_listing_filters_pages_and_keeps_unavailable_and_duplicate_entries() {
     assert!(first.contains("StaticCandidate(8200)"));
     assert!(second.contains("StaticCandidate(8204)"));
     let empty = success(&run(&dir.0, &path, "elf-list", &["0", "--offset", "99"]));
-    assert!(empty.contains("summary: matched=4 shown=0 offset=99"));
+    assert!(empty.contains("summary: matched=6 shown=0 offset=99"));
 }
 
 #[test]
@@ -252,6 +277,66 @@ fn exact_member_resolution_and_independent_worktrees() {
     assert!(left.contains("not XCP bindings"));
     assert_eq!(fs::read_dir(&a.0).unwrap().count(), 2);
     assert_eq!(fs::read_dir(&b.0).unwrap().count(), 2);
+}
+
+#[test]
+fn compilation_unit_scope_and_packed_array_selectors_are_exact() {
+    let dir = Dir::new();
+    let (mut info, abbreviations) = dwarf_unit(0x2000, b"motor.c");
+    let (other, _) = dwarf_unit(0x4000, b"other.c");
+    info.extend_from_slice(&other);
+    let path = dir.project(&dwarf_elf(&info, &abbreviations));
+    let ambiguous = run(&dir.0, &path, "elf-resolve", &["0", "motor"]);
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(stderr(&ambiguous).contains("AmbiguousVariable"));
+    let root = success(&run(
+        &dir.0,
+        &path,
+        "elf-resolve",
+        &[
+            "0",
+            "motor",
+            "--unit",
+            "other.c",
+            "--root-scope",
+            "--member",
+            "speed",
+        ],
+    ));
+    assert!(root.contains("address-candidate=0x4004 size=4"));
+    let scoped = success(&run(
+        &dir.0,
+        &path,
+        "elf-resolve",
+        &[
+            "0",
+            "motor",
+            "--unit",
+            "motor.c",
+            "--scope",
+            "control",
+            "--member",
+            "speed",
+        ],
+    ));
+    assert!(scoped.contains("scope=[\"control\"]"));
+    assert!(scoped.contains("address-candidate=0x2034 size=4"));
+    let array = success(&run(
+        &dir.0,
+        &path,
+        "elf-resolve",
+        &["0", "table", "--unit", "motor.c", "--element", "1,2"],
+    ));
+    assert!(array.contains("address-candidate=0x2024 size=4"));
+    let outside = run(
+        &dir.0,
+        &path,
+        "elf-resolve",
+        &["0", "table", "--unit", "motor.c", "--element", "2,0"],
+    );
+    assert_eq!(outside.status.code(), Some(1));
+    assert!(stderr(&outside).contains("InvalidBounds"));
+    assert!(outside.stdout.is_empty());
 }
 
 #[test]
