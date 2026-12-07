@@ -2122,7 +2122,14 @@ impl eframe::App for App {
         if self.source_choice == SourceChoice::Vector {
             self.hardware.ui(ui, self.capture.is_some());
         }
-        if let Some(status) = self.capture.as_ref().and_then(Capture::hardware_status) {
+        // One health line per hardware channel: phase, bus state, overflow
+        // and transmit counters.
+        for status in self
+            .capture
+            .as_ref()
+            .map(Capture::hardware_statuses)
+            .unwrap_or_default()
+        {
             let line = status.line();
             if status.health.tx_armed {
                 ui.colored_label(ui.visuals().warn_fg_color, line);

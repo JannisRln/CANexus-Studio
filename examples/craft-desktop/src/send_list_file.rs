@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::{
     diagnostics::hex,
-    send_engine::{RowId, VIRTUAL_CHANNELS},
+    send_engine::{RowId, MAX_DESKTOP_CHANNELS},
     send_model::{FrameFormat, SendMode, SendRow, MAX_ROWS},
     sequence_host::SeqId,
     sequence_model::{
@@ -363,8 +363,8 @@ fn check_text(text: &str, what: &str) -> Result<(), String> {
 }
 
 fn validate_frame(row: &SendRow) -> Result<(), String> {
-    if !VIRTUAL_CHANNELS.contains(&row.channel) {
-        return Err("only virtual channels can transmit".to_owned());
+    if row.channel >= MAX_DESKTOP_CHANNELS {
+        return Err(format!("CAN {} is not a desktop channel", row.channel + 1));
     }
     check_text(&row.id_text, "ID")?;
     check_text(&row.data_text, "data")?;

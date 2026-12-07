@@ -3,23 +3,31 @@
 //! Everything here is toolkit-light and bounded:
 //!
 //! - [`HardwareUi`] owns the capture-setup state (discovery result, selected
-//!   channel, bitrate/mode settings). Driver loading and discovery run on a
-//!   short-lived worker thread; the UI thread only polls a channel.
-//! - [`HardwareRequest`] is the validated, copyable description handed to the
-//!   capture worker, which loads the driver, rediscovers, and starts the
-//!   [`canexus_hardware::worker::CaptureWorker`] on its own thread.
+//!   channels, per-channel desktop assignment, bitrate/mode settings). Driver
+//!   loading and discovery run on a short-lived worker thread; the UI thread
+//!   only polls a channel.
+//! - [`HardwareRequest`] is the validated description of one or more channels
+//!   handed to the capture worker, which loads the driver, rediscovers, and
+//!   starts one [`canexus_hardware::worker::CaptureWorker`] per channel on its
+//!   own thread (all-or-nothing).
 //! - [`TxBridge`] is the pure state machine between the transmit engine and
-//!   the adapter's per-session armed transmit queue (DEV-DEC-016). Tests drive
-//!   it through the [`TxBackend`] trait with a mock backend.
+//!   the adapters' per-session armed transmit queues (DEV-DEC-016). It routes
+//!   every emission by its desktop channel; one arm covers every
+//!   transmit-capable channel and any disarm, fault or bus-off on one channel
+//!   disarms all. Tests drive it through the [`TxBackend`] trait.
 //!
 //! Safety: opening never arms. Arming is an explicit per-session act that is
 //! never persisted; it is dropped on stop, disconnect, fault and new session.
+//! No part of the setup (channels, bitrates, modes) is persisted either.
 
 #[cfg(test)]
 use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
 
-use canexus_core::{can::CanFrame, transmit::RequestId};
+use canexus_core::{
+    can::CanFrame,
+    transmit::{RequestId, TxFailure},
+};
 use canexus_hardware::{
     status,
     worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
@@ -27,11 +35,17 @@ use canexus_hardware::{
 };
 use eframe::egui;
 
-use crate::send_engine::{TxCommand, TxEmission, TxEngine, TxTarget};
+use crate::send_engine::{
+    PhysicalChannel, TxCommand, TxEmission, TxEngine, TxTarget, MAX_DESKTOP_CHANNELS,
+};
 
-/// Desktop channel id the hardware channel is mapped to. The single physical
-/// channel replaces the two virtual demo channels for the session.
+/// Default desktop channel id of the first hardware channel. The physical
+/// channels replace the two virtual demo channels for the session.
+#[cfg(test)]
 pub const HARDWARE_CHANNEL: u32 = 0;
+
+/// Most hardware channels one capture can open (CAN 1..CAN 8).
+pub const MAX_HARDWARE_CHANNELS: usize = MAX_DESKTOP_CHANNELS as usize;
 
 /// Classic nominal bitrate presets.
 pub const CLASSIC_BITRATES: [u32; 4] = [125_000, 250_000, 500_000, 1_000_000];
@@ -177,38 +191,124 @@ impl ChannelRow {
     }
 }
 
-/// Validated request for the capture worker.
-#[derive(Clone, Debug)]
-pub struct HardwareRequest {
-    /// Where the driver library comes from (found during discovery).
-    pub driver: DriverSource,
+/// One hardware channel of a request: identity, timing, mode and the desktop
+/// channel it feeds.
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelRequest {
     /// Selected channel; rediscovered by identity before opening.
     pub device: Device,
     /// Bit timing.
     pub timing: Timing,
     /// Listen-only or receive+transmit.
     pub mode: OpenMode,
+    /// Desktop channel id (0 is "CAN 1") the channel's frames carry.
+    pub desktop_channel: u32,
 }
 
-impl HardwareRequest {
-    /// Short label for status lines and the arm indicator.
+impl ChannelRequest {
+    /// Device label without the desktop channel.
     #[must_use]
-    pub fn label(&self) -> String {
+    pub fn device_label(&self) -> String {
         format!(
             "Vector SN {} ch {}",
             self.device.device_id, self.device.channel
         )
     }
 
+    /// Label that names the desktop channel and the device, for failures
+    /// and health lines.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("CAN {} ({})", self.desktop_channel + 1, self.device_label())
+    }
+
+    /// Whether the channel is opened receive+transmit capable.
+    #[must_use]
+    pub fn transmit(&self) -> bool {
+        self.mode == OpenMode::Transmit
+    }
+}
+
+/// Validated request for the capture worker.
+#[derive(Clone, Debug)]
+pub struct HardwareRequest {
+    /// Where the driver library comes from (found during discovery).
+    pub driver: DriverSource,
+    /// The channels to open, in assignment order.
+    pub channels: Vec<ChannelRequest>,
+}
+
+impl HardwareRequest {
+    /// Checks the channel assignment: at least one and at most
+    /// [`MAX_HARDWARE_CHANNELS`] channels, desktop channel ids in range and
+    /// unique, and all channels on one adapter (their timestamps then come
+    /// from one hardware clock; clocks of different adapters are not
+    /// synchronized, so mixing them is refused).
+    ///
+    /// # Errors
+    ///
+    /// The first violated rule as a readable message.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_assignment(&self.channels)
+    }
+
     /// The transmit target of this request.
     #[must_use]
     pub fn target(&self) -> TxTarget {
         TxTarget::Physical {
-            channel: HARDWARE_CHANNEL,
-            label: self.label(),
-            transmit: self.mode == OpenMode::Transmit,
+            channels: self
+                .channels
+                .iter()
+                .map(|c| PhysicalChannel {
+                    channel: c.desktop_channel,
+                    label: c.device_label(),
+                    transmit: c.transmit(),
+                })
+                .collect(),
         }
     }
+}
+
+/// Pure check of a channel assignment, see [`HardwareRequest::validate`].
+///
+/// # Errors
+///
+/// The first violated rule as a readable message.
+pub fn validate_assignment(channels: &[ChannelRequest]) -> Result<(), String> {
+    if channels.is_empty() {
+        return Err("Select at least one Vector channel".into());
+    }
+    if channels.len() > MAX_HARDWARE_CHANNELS {
+        return Err(format!(
+            "At most {MAX_HARDWARE_CHANNELS} channels can be captured at once"
+        ));
+    }
+    for (index, channel) in channels.iter().enumerate() {
+        if channel.desktop_channel >= MAX_DESKTOP_CHANNELS {
+            return Err(format!(
+                "CAN {} is not a desktop channel (CAN 1 to CAN {MAX_DESKTOP_CHANNELS})",
+                channel.desktop_channel + 1
+            ));
+        }
+        if channels[..index]
+            .iter()
+            .any(|other| other.desktop_channel == channel.desktop_channel)
+        {
+            return Err(format!(
+                "CAN {} is assigned to more than one hardware channel",
+                channel.desktop_channel + 1
+            ));
+        }
+    }
+    let first = channels[0].device.device_id;
+    if channels.iter().any(|c| c.device.device_id != first) {
+        return Err(
+            "Select channels of one adapter: the hardware clocks of different adapters are \
+             not synchronized"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Renders an adapter error with the vendor status where known.
@@ -291,6 +391,8 @@ pub struct HardwareStatus {
     pub mode: OpenMode,
     /// Device label.
     pub label: String,
+    /// Desktop channel id (0 is "CAN 1") this hardware channel feeds.
+    pub desktop_channel: u32,
 }
 
 impl HardwareStatus {
@@ -305,7 +407,8 @@ impl HardwareStatus {
             Phase::Faulted => "FAULT",
         };
         let mut text = format!(
-            "{}: {phase} ({})",
+            "CAN {} {}: {phase} ({})",
+            self.desktop_channel + 1,
             self.label,
             if self.mode == OpenMode::Transmit {
                 "Receive+Transmit"
@@ -378,66 +481,162 @@ impl TxBackend for TxHandle {
     }
 }
 
-/// Connects the transmit engine to the adapter queue.
+/// One hardware channel of the bridge: its desktop channel and queue.
+pub struct BridgeChannel<B> {
+    /// Desktop channel id (0 is "CAN 1") that rows and steps address.
+    pub channel: u32,
+    /// Device label for refusals.
+    pub label: String,
+    /// Whether the channel was opened receive+transmit capable.
+    pub transmit: bool,
+    /// The channel's transmit queue.
+    pub backend: B,
+}
+
+/// Connects the transmit engine to the adapters' queues, one per hardware
+/// channel, routing every emission by its desktop channel.
 ///
-/// Invariants (tested): the adapter is armed only through an engine arm
-/// command that the adapter accepted; every disarm path (command, safety
-/// flag, stop, fault) disarms the adapter first; the engine never stays armed
-/// when the adapter is not.
+/// Invariants (tested): a channel is armed only through an engine arm command
+/// that every transmit-capable channel accepted (all-or-nothing); every
+/// disarm path (command, safety flag, stop, fault, bus-off on any channel)
+/// disarms all channels first; the engine never stays armed when any
+/// transmit-capable channel is not; a frame addressed to a listen-only or
+/// unassigned channel is refused per row and never reaches an adapter.
 pub struct TxBridge<B: TxBackend> {
-    backend: B,
+    channels: Vec<BridgeChannel<B>>,
 }
 
 impl<B: TxBackend> TxBridge<B> {
-    /// Wraps the backend (always starts disarmed on the adapter side).
-    pub const fn new(backend: B) -> Self {
-        Self { backend }
-    }
-
-    /// The wrapped backend.
+    /// A bridge over one transmit-capable channel mapped to desktop channel
+    /// [`HARDWARE_CHANNEL`] (always starts disarmed on the adapter side).
     #[cfg(test)]
-    pub const fn backend(&self) -> &B {
-        &self.backend
+    pub fn new(backend: B) -> Self {
+        Self::with_channels(vec![BridgeChannel {
+            channel: HARDWARE_CHANNEL,
+            label: "hardware".to_owned(),
+            transmit: true,
+            backend,
+        }])
     }
 
-    /// Applies a UI command, mapping arm/disarm to the adapter.
+    /// A bridge over `channels`.
+    pub const fn with_channels(channels: Vec<BridgeChannel<B>>) -> Self {
+        Self { channels }
+    }
+
+    /// The first wrapped backend.
+    #[cfg(test)]
+    pub fn backend(&self) -> &B {
+        &self.channels[0].backend
+    }
+
+    /// The backend of desktop channel `channel`, for tests.
+    #[cfg(test)]
+    pub fn backend_of(&self, channel: u32) -> Option<&B> {
+        self.channel(channel).map(|c| &c.backend)
+    }
+
+    fn channel(&self, channel: u32) -> Option<&BridgeChannel<B>> {
+        self.channels.iter().find(|c| c.channel == channel)
+    }
+
+    /// Arms every transmit-capable channel, or none: when one refuses, the
+    /// ones already armed are disarmed again and the refusal names the
+    /// channel.
+    fn arm_all(&self) -> Result<(), String> {
+        let capable: Vec<&BridgeChannel<B>> = self.channels.iter().filter(|c| c.transmit).collect();
+        if capable.is_empty() {
+            return Err(
+                "Every hardware channel is listen-only; restart the capture as Receive + Transmit"
+                    .into(),
+            );
+        }
+        for channel in capable {
+            if let Err(fault) = channel.backend.arm() {
+                self.disarm();
+                return Err(format!(
+                    "CAN {} ({}): {}",
+                    channel.channel + 1,
+                    channel.label,
+                    describe_tx_fault(fault)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a UI command, mapping arm/disarm to the adapters.
     pub fn apply(&self, engine: &mut TxEngine, command: TxCommand, now: Duration) {
         match command {
-            TxCommand::Arm(true) => match self.backend.arm() {
+            TxCommand::Arm(true) => match self.arm_all() {
                 Ok(()) => engine.apply(TxCommand::Arm(true), now),
-                Err(fault) => engine.refuse_arm(&describe_tx_fault(fault)),
+                Err(reason) => engine.refuse_arm(&reason),
             },
             TxCommand::Arm(false) => {
-                self.backend.disarm();
+                self.disarm();
                 engine.apply(TxCommand::Arm(false), now);
             }
             other => engine.apply(other, now),
         }
     }
 
-    /// Disarms the adapter (safety flag, stop, session end).
+    /// Disarms every adapter (safety flag, stop, session end).
     pub fn disarm(&self) {
-        self.backend.disarm();
+        for channel in &self.channels {
+            channel.backend.disarm();
+        }
     }
 
-    /// Hands due emissions to the adapter. A refused frame fails its request
-    /// at once so the row shows the reason.
+    /// Hands due emissions to their channel's adapter. A refused frame fails
+    /// its request at once so the row shows the reason.
     pub fn execute(&self, engine: &mut TxEngine, emissions: Vec<TxEmission>, now: Duration) {
         for emission in emissions {
-            if let Err(fault) = self.backend.submit(emission.request, emission.frame) {
+            let number = emission.channel.get();
+            let Some(channel) = self.channel(number) else {
+                engine.fail(emission.request, TxFailure::Rejected);
+                engine.note(&format!(
+                    "Hardware TX: CAN {} is not assigned to a hardware channel",
+                    number + 1
+                ));
+                continue;
+            };
+            if !channel.transmit {
+                engine.fail(emission.request, TxFailure::Rejected);
+                engine.note(&format!(
+                    "Hardware TX: CAN {} ({}) is listen-only",
+                    number + 1,
+                    channel.label
+                ));
+                continue;
+            }
+            if let Err(fault) = channel.backend.submit(emission.request, emission.frame) {
                 engine.fail(emission.request, fault.failure());
-                self.fail_note(engine, fault, now);
+                self.fail_note(engine, channel, fault, now);
             }
         }
     }
 
-    /// Shows a refusal; bus-off and disconnect also disarm the adapter and
+    /// Shows a refusal; bus-off and disconnect also disarm every adapter and
     /// the engine, so nothing keeps transmitting into a dead bus.
-    fn fail_note(&self, engine: &mut TxEngine, fault: TxFault, now: Duration) {
-        let text = format!("Hardware TX: {}", describe_tx_fault(fault));
+    fn fail_note(
+        &self,
+        engine: &mut TxEngine,
+        channel: &BridgeChannel<B>,
+        fault: TxFault,
+        now: Duration,
+    ) {
+        let text = format!(
+            "Hardware TX on CAN {} ({}): {}",
+            channel.channel + 1,
+            channel.label,
+            describe_tx_fault(fault)
+        );
         if matches!(fault, TxFault::Disconnected | TxFault::BusOff) {
-            self.backend.disarm();
-            engine.force_disarm(&format!("{text}. Transmission was disarmed."), now);
+            self.disarm();
+            engine.force_disarm(
+                &format!("{text}. Transmission was disarmed on all channels."),
+                now,
+            );
         } else {
             engine.note(&text);
         }
@@ -447,35 +646,75 @@ impl<B: TxBackend> TxBridge<B> {
     /// queue accepted the frame (Host origin); the bus echo arrives through
     /// capture and is not synthesized here.
     pub fn pump_reports(&self, engine: &mut TxEngine, now: Duration) {
-        for report in self.backend.take_reports(REPORT_BATCH) {
-            match report.result {
-                Ok(()) => engine.confirm_host(report.request, now),
-                Err(fault) => {
-                    engine.fail(report.request, fault.failure());
-                    self.fail_note(engine, fault, now);
+        for channel in &self.channels {
+            for report in channel.backend.take_reports(REPORT_BATCH) {
+                match report.result {
+                    Ok(()) => engine.confirm_host(report.request, now),
+                    Err(fault) => {
+                        engine.fail(report.request, fault.failure());
+                        self.fail_note(engine, channel, fault, now);
+                    }
                 }
             }
         }
     }
 
-    /// Keeps engine and adapter consistent: if the adapter lost its armed
-    /// state (worker ended, fault) the engine is force-disarmed too.
+    /// Keeps engine and adapters consistent: if any transmit-capable adapter
+    /// lost its armed state (worker ended, fault) every adapter and the
+    /// engine are disarmed too.
     pub fn reconcile(&self, engine: &mut TxEngine, now: Duration) {
-        if engine.is_armed() && !self.backend.is_armed() {
+        if !engine.is_armed() {
+            return;
+        }
+        if let Some(lost) = self
+            .channels
+            .iter()
+            .find(|c| c.transmit && !c.backend.is_armed())
+        {
+            self.disarm();
             engine.force_disarm(
-                "Transmission disarmed: the hardware channel is no longer armed",
+                &format!(
+                    "Transmission disarmed on all channels: CAN {} ({}) is no longer armed",
+                    lost.channel + 1,
+                    lost.label
+                ),
                 now,
             );
         }
     }
+
+    /// Disarms everything because channel `channel` reported bus-off on the
+    /// receive side.
+    pub fn bus_off(&self, engine: &mut TxEngine, channel: u32, now: Duration) {
+        if !engine.is_armed() {
+            return;
+        }
+        self.disarm();
+        engine.force_disarm(
+            &format!(
+                "Bus-off on CAN {}: transmission was disarmed on all channels",
+                channel + 1
+            ),
+            now,
+        );
+    }
 }
 
 impl TxBridge<TxHandle> {
-    /// A clone of the adapter handle, for the UI-side immediate disarm.
+    /// Clones of every adapter handle, for the UI-side immediate disarm.
     #[must_use]
-    pub fn backend_handle(&self) -> TxHandle {
-        self.backend.clone()
+    pub fn backend_handles(&self) -> Vec<TxHandle> {
+        self.channels.iter().map(|c| c.backend.clone()).collect()
     }
+}
+
+/// Whether the health shows a new bus-off report since `previous_reports`
+/// (the `bus_status_reports` counter of the last check): a bus status event
+/// arrived and the latest driver status is bus-off.
+#[must_use]
+pub fn new_bus_off(health: &Health, previous_reports: u64) -> bool {
+    health.bus_status_reports > previous_reports
+        && health.last_driver_status == Some(status::BUS_OFF)
 }
 
 /// Pure check of the worker health for the capture loop: `Some(text)` when
@@ -583,15 +822,77 @@ enum Discovery {
     Failed(String),
 }
 
-/// Capture-setup state of the hardware source.
-pub struct HardwareUi {
-    discovery: Discovery,
-    /// Index into the discovered channels.
-    selected: Option<usize>,
+/// Setup of one discovered channel in the capture-setup panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChannelSetup {
+    /// Whether the channel is part of the next capture.
+    pub enabled: bool,
+    /// Desktop channel id (0 is "CAN 1") its frames carry.
+    pub desktop_channel: u32,
     /// Bitrate selection.
     pub bitrate: BitrateSettings,
     /// Open for receive and transmit (otherwise listen-only).
     pub transmit: bool,
+}
+
+impl ChannelSetup {
+    /// Default setup of the `index`-th discovered channel: only the first one
+    /// is selected; every channel proposes its own desktop channel.
+    #[must_use]
+    pub fn initial(index: usize) -> Self {
+        Self {
+            enabled: index == 0,
+            desktop_channel: u32::try_from(index)
+                .unwrap_or(u32::MAX)
+                .min(MAX_DESKTOP_CHANNELS - 1),
+            bitrate: BitrateSettings::default(),
+            transmit: false,
+        }
+    }
+}
+
+/// Builds the validated channel requests of the enabled setups, or the first
+/// reason the setup cannot start. Pure; the UI and the tests share it.
+///
+/// # Errors
+///
+/// The blocker text naming the offending channel.
+pub fn build_channels(
+    rows: &[ChannelRow],
+    setups: &[ChannelSetup],
+) -> Result<Vec<ChannelRequest>, String> {
+    let mut channels = Vec::new();
+    for (row, setup) in rows.iter().zip(setups).filter(|(_, s)| s.enabled) {
+        if setup.bitrate.fd && !row.device.supports_fd() {
+            return Err(format!(
+                "Vector SN {} ch {} is not CAN FD capable",
+                row.device.device_id, row.device.channel
+            ));
+        }
+        let timing = setup
+            .bitrate
+            .timing()
+            .map_err(|error| format!("CAN {}: {error}", setup.desktop_channel.saturating_add(1)))?;
+        channels.push(ChannelRequest {
+            device: row.device,
+            timing,
+            mode: if setup.transmit {
+                OpenMode::Transmit
+            } else {
+                OpenMode::ListenOnly
+            },
+            desktop_channel: setup.desktop_channel,
+        });
+    }
+    validate_assignment(&channels)?;
+    Ok(channels)
+}
+
+/// Capture-setup state of the hardware source.
+pub struct HardwareUi {
+    discovery: Discovery,
+    /// One setup per discovered channel (same order).
+    setups: Vec<ChannelSetup>,
 }
 
 impl Default for HardwareUi {
@@ -607,15 +908,7 @@ impl HardwareUi {
     pub const fn new() -> Self {
         Self {
             discovery: Discovery::Idle,
-            selected: None,
-            bitrate: BitrateSettings {
-                nominal: 500_000,
-                data: 2_000_000,
-                fd: false,
-                nominal_sample: 80.0,
-                data_sample: 75.0,
-            },
-            transmit: false,
+            setups: Vec::new(),
         }
     }
 
@@ -629,6 +922,12 @@ impl HardwareUi {
     #[must_use]
     pub const fn is_discovering(&self) -> bool {
         matches!(self.discovery, Discovery::Running(..))
+    }
+
+    /// Mutable per-channel setups (tests).
+    #[cfg(test)]
+    pub fn setups_mut(&mut self) -> &mut [ChannelSetup] {
+        &mut self.setups
     }
 
     /// Starts discovery on a worker thread. The UI never waits for it.
@@ -662,19 +961,24 @@ impl HardwareUi {
             return;
         };
         match receiver.try_recv() {
-            Ok(Ok(found)) => {
-                self.selected = (!found.channels.is_empty()).then_some(0);
-                self.discovery = Discovery::Done(found);
-            }
+            Ok(Ok(found)) => self.adopt(found),
             Ok(Err(message)) => {
-                self.selected = None;
+                self.setups.clear();
                 self.discovery = Discovery::Failed(message);
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
+                self.setups.clear();
                 self.discovery = Discovery::Failed("Discovery thread ended unexpectedly".into());
             }
         }
+    }
+
+    fn adopt(&mut self, found: Discovered) {
+        self.setups = (0..found.channels.len().min(MAX_DISCOVERED))
+            .map(ChannelSetup::initial)
+            .collect();
+        self.discovery = Discovery::Done(found);
     }
 
     /// Why a capture cannot start from this setup, if it cannot.
@@ -688,13 +992,7 @@ impl HardwareUi {
                 if found.channels.is_empty() {
                     return Some("No Vector channel found; connect the device and Discover".into());
                 }
-                let Some(row) = self.selected.and_then(|i| found.channels.get(i)) else {
-                    return Some("Select a Vector channel".into());
-                };
-                if self.bitrate.fd && !row.device.supports_fd() {
-                    return Some("The selected channel is not CAN FD capable".into());
-                }
-                self.bitrate.timing().err()
+                build_channels(&found.channels, &self.setups).err()
             }
         }
     }
@@ -711,19 +1009,9 @@ impl HardwareUi {
         let Discovery::Done(found) = &self.discovery else {
             return Err("Press Discover first".into());
         };
-        let row = self
-            .selected
-            .and_then(|index| found.channels.get(index))
-            .ok_or("Select a Vector channel")?;
         Ok(HardwareRequest {
             driver: found.driver.clone(),
-            device: row.device,
-            timing: self.bitrate.timing()?,
-            mode: if self.transmit {
-                OpenMode::Transmit
-            } else {
-                OpenMode::ListenOnly
-            },
+            channels: build_channels(&found.channels, &self.setups)?,
         })
     }
 
@@ -767,79 +1055,44 @@ impl HardwareUi {
             return;
         }
         ui.add_enabled_ui(!locked, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Channel");
-                let text = self
-                    .selected
-                    .and_then(|i| channels.get(i))
-                    .map_or_else(|| "Select...".to_owned(), ChannelRow::label);
-                egui::ComboBox::from_id_salt("vector-channel")
-                    .selected_text(text)
-                    .width(380.0)
-                    .show_ui(ui, |ui| {
-                        for (index, row) in channels.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected, Some(index), row.label());
-                        }
-                    });
-            });
-            let fd_capable = self
-                .selected
-                .and_then(|i| channels.get(i))
-                .is_some_and(|row| row.device.supports_fd());
-            if !fd_capable {
-                self.bitrate.fd = false;
+            ui.label(
+                "Select one or more channels of one adapter and give each its own desktop \
+                 channel (CAN 1, CAN 2, ...).",
+            );
+            for (index, row) in channels.iter().enumerate() {
+                let Some(setup) = self.setups.get(index).copied() else {
+                    break;
+                };
+                let taken: Vec<u32> = self
+                    .setups
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, s)| *other != index && s.enabled)
+                    .map(|(_, s)| s.desktop_channel)
+                    .collect();
+                let mut edited = setup;
+                ui.push_id(("vector-channel", index), |ui| {
+                    channel_setup_ui(ui, row, &mut edited, &taken);
+                });
+                self.setups[index] = edited;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(
-                    fd_capable,
-                    egui::Checkbox::new(&mut self.bitrate.fd, "CAN FD (ISO)"),
-                );
-                ui.label("Nominal");
-                bitrate_combo(
-                    ui,
-                    "vector-nominal",
-                    &mut self.bitrate.nominal,
-                    if self.bitrate.fd {
-                        &FD_NOMINAL_BITRATES[..]
-                    } else {
-                        &CLASSIC_BITRATES[..]
-                    },
-                );
-                if self.bitrate.fd {
-                    ui.add(
-                        egui::Slider::new(&mut self.bitrate.nominal_sample, 60.0..=90.0)
-                            .suffix(" %")
-                            .text("sample"),
-                    );
-                    ui.label("Data");
-                    bitrate_combo(ui, "vector-data", &mut self.bitrate.data, &FD_DATA_BITRATES);
-                    ui.add(
-                        egui::Slider::new(&mut self.bitrate.data_sample, 60.0..=90.0)
-                            .suffix(" %")
-                            .text("sample"),
-                    );
-                } else {
-                    ui.label("sample point: driver default (set explicitly with CAN FD)")
-                        .on_hover_text(
-                            "The Classic path passes only the bitrate to the driver; \
-                             the driver chooses the sample point.",
-                        );
+            if ui
+                .button("Apply the first selected channel's bitrate and mode to all selected")
+                .clicked()
+            {
+                if let Some(first) = self.setups.iter().find(|s| s.enabled).copied() {
+                    for setup in self.setups.iter_mut().filter(|s| s.enabled) {
+                        setup.bitrate = first.bitrate;
+                        setup.transmit = first.transmit;
+                    }
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.transmit, false, "Listen-only (silent, no ACK)");
-                ui.radio_value(&mut self.transmit, true, "Receive + Transmit")
-                    .on_hover_text(
-                        "Needs init access (no other application on the channel). \
-                         Transmission still starts disarmed; arm it in the Send panel.",
-                    );
-                if self.transmit {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "The controller acknowledges frames on the bus (normal mode).",
-                    );
+            }
+            // A channel that cannot do FD never keeps the FD flag.
+            for (row, setup) in channels.iter().zip(self.setups.iter_mut()) {
+                if !row.device.supports_fd() {
+                    setup.bitrate.fd = false;
                 }
-            });
+            }
         });
         if let Some(blocker) = self.start_blocker() {
             ui.label(blocker);
@@ -849,9 +1102,104 @@ impl HardwareUi {
     /// Injects a discovery result (tests).
     #[cfg(test)]
     pub(crate) fn set_done(&mut self, found: Discovered) {
-        self.selected = (!found.channels.is_empty()).then_some(0);
-        self.discovery = Discovery::Done(found);
+        self.adopt(found);
     }
+}
+
+/// Most discovered channels that get a setup row (the driver reports far
+/// fewer on any real adapter; this only bounds the UI state).
+const MAX_DISCOVERED: usize = 64;
+
+/// Draws the setup of one discovered channel.
+fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetup, taken: &[u32]) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut setup.enabled, row.label());
+        });
+        if !setup.enabled {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Desktop channel");
+            egui::ComboBox::from_id_salt("desktop-channel")
+                .selected_text(format!("CAN {}", setup.desktop_channel + 1))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for channel in 0..MAX_DESKTOP_CHANNELS {
+                        let label = if taken.contains(&channel) {
+                            format!("CAN {} (in use)", channel + 1)
+                        } else {
+                            format!("CAN {}", channel + 1)
+                        };
+                        ui.selectable_value(&mut setup.desktop_channel, channel, label);
+                    }
+                });
+            if taken.contains(&setup.desktop_channel) {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Another selected channel already uses this desktop channel",
+                );
+            }
+        });
+        let fd_capable = row.device.supports_fd();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                fd_capable,
+                egui::Checkbox::new(&mut setup.bitrate.fd, "CAN FD (ISO)"),
+            );
+            ui.label("Nominal");
+            bitrate_combo(
+                ui,
+                "vector-nominal",
+                &mut setup.bitrate.nominal,
+                if setup.bitrate.fd {
+                    &FD_NOMINAL_BITRATES[..]
+                } else {
+                    &CLASSIC_BITRATES[..]
+                },
+            );
+            if setup.bitrate.fd {
+                ui.add(
+                    egui::Slider::new(&mut setup.bitrate.nominal_sample, 60.0..=90.0)
+                        .suffix(" %")
+                        .text("sample"),
+                );
+                ui.label("Data");
+                bitrate_combo(
+                    ui,
+                    "vector-data",
+                    &mut setup.bitrate.data,
+                    &FD_DATA_BITRATES,
+                );
+                ui.add(
+                    egui::Slider::new(&mut setup.bitrate.data_sample, 60.0..=90.0)
+                        .suffix(" %")
+                        .text("sample"),
+                );
+            } else {
+                ui.label("sample point: driver default (set explicitly with CAN FD)")
+                    .on_hover_text(
+                        "The Classic path passes only the bitrate to the driver; \
+                         the driver chooses the sample point.",
+                    );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut setup.transmit, false, "Listen-only (silent, no ACK)");
+            ui.radio_value(&mut setup.transmit, true, "Receive + Transmit")
+                .on_hover_text(
+                    "Needs init access (no other application on the channel). \
+                     Transmission still starts disarmed; one arm in the Send panel \
+                     covers every Receive + Transmit channel.",
+                );
+            if setup.transmit {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "The controller acknowledges frames on the bus (normal mode).",
+                );
+            }
+        });
+    });
 }
 
 fn bitrate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32, presets: &[u32]) {
@@ -895,6 +1243,12 @@ mod tests {
         disarms: RefCell<u32>,
     }
 
+    impl Mock {
+        fn rx_only_flag(&mut self, rx_only: bool) {
+            self.rx_only = rx_only;
+        }
+    }
+
     impl TxBackend for Mock {
         fn arm(&self) -> Result<(), TxFault> {
             if self.rx_only {
@@ -934,15 +1288,21 @@ mod tests {
 
     fn target() -> TxTarget {
         TxTarget::Physical {
-            channel: HARDWARE_CHANNEL,
-            label: "test".into(),
-            transmit: true,
+            channels: vec![PhysicalChannel {
+                channel: HARDWARE_CHANNEL,
+                label: "test".into(),
+                transmit: true,
+            }],
         }
     }
 
     fn job() -> crate::send_engine::RowJob {
+        job_on(HARDWARE_CHANNEL)
+    }
+
+    fn job_on(channel: u32) -> crate::send_engine::RowJob {
         crate::send_engine::RowJob::Frame {
-            channel: canexus_core::event::ChannelId::new(HARDWARE_CHANNEL),
+            channel: canexus_core::event::ChannelId::new(channel),
             frame: CanFrame::new(
                 CanId::standard(0x123).unwrap(),
                 CanFrameFlags::CLASSIC,
@@ -1076,7 +1436,7 @@ mod tests {
             *channel = canexus_core::event::ChannelId::new(1);
         }
         engine.apply(TxCommand::Start { row: 1, job: other }, Duration::ZERO);
-        assert!(engine.row_error(1).unwrap().contains("Start refused"));
+        assert!(engine.row_error(1).unwrap().contains("not assigned"));
     }
 
     #[test]
@@ -1166,11 +1526,11 @@ mod tests {
             channels: vec![ChannelRow { device }],
         });
         let request = ui.request().unwrap();
-        assert_eq!(request.mode, OpenMode::ListenOnly);
+        assert_eq!(request.channels[0].mode, OpenMode::ListenOnly);
         assert!(!request.target().can_arm());
-        ui.transmit = true;
+        ui.setups_mut()[0].transmit = true;
         assert!(ui.request().unwrap().target().can_arm());
-        ui.bitrate.fd = true;
+        ui.setups_mut()[0].bitrate.fd = true;
         assert!(ui.start_blocker().unwrap().contains("not CAN FD capable"));
     }
 
@@ -1191,9 +1551,11 @@ mod tests {
             health,
             mode: OpenMode::Transmit,
             label: "Vector SN 1 ch 0".into(),
+            desktop_channel: 1,
         }
         .line();
         for part in [
+            "CAN 2",
             "running",
             "RX 42",
             "overflow reports 3",
@@ -1216,6 +1578,331 @@ mod tests {
         };
         assert!(fatal_text(&health).unwrap().contains("init access"));
         assert!(fatal_text(&Health::default()).is_none());
+    }
+
+    fn row(channel: u32, controller: u32) -> ChannelRow {
+        ChannelRow {
+            device: Device {
+                channel,
+                device_id: 4711,
+                controller,
+                capabilities: 1,
+            },
+        }
+    }
+
+    fn discovered(count: u32) -> Discovered {
+        Discovered {
+            driver: DriverSource::Shim(PathBuf::from("/x/shim")),
+            channels: (0..count).map(|i| row(i, i)).collect(),
+        }
+    }
+
+    #[test]
+    fn channel_assignment_must_be_unique_in_range_and_on_one_adapter() {
+        let mut ui = HardwareUi::new();
+        ui.set_done(discovered(4));
+        for setup in ui.setups_mut().iter_mut().take(3) {
+            setup.enabled = true;
+        }
+        // Defaults propose CAN 1, 2, 3 for the first three channels.
+        let request = ui.request().unwrap();
+        let ids: Vec<u32> = request.channels.iter().map(|c| c.desktop_channel).collect();
+        assert_eq!(ids, vec![0, 1, 2]);
+        // A duplicate is refused naming the desktop channel.
+        ui.setups_mut()[1].desktop_channel = 0;
+        let blocker = ui.start_blocker().unwrap();
+        assert!(
+            blocker.contains("CAN 1") && blocker.contains("more than one"),
+            "{blocker}"
+        );
+        ui.setups_mut()[1].desktop_channel = MAX_DESKTOP_CHANNELS;
+        assert!(ui
+            .start_blocker()
+            .unwrap()
+            .contains("not a desktop channel"));
+        ui.setups_mut()[1].desktop_channel = 1;
+        assert!(ui.start_blocker().is_none());
+        // Nothing selected.
+        for setup in ui.setups_mut() {
+            setup.enabled = false;
+        }
+        assert!(ui.start_blocker().unwrap().contains("at least one"));
+        // Two adapters mixed.
+        let mut found = discovered(2);
+        found.channels[1].device.device_id = 99;
+        let mut ui = HardwareUi::new();
+        ui.set_done(found);
+        ui.setups_mut()[1].enabled = true;
+        assert!(ui.start_blocker().unwrap().contains("one adapter"));
+    }
+
+    #[test]
+    fn per_channel_settings_reach_the_request() {
+        let mut ui = HardwareUi::new();
+        ui.set_done(discovered(2));
+        ui.setups_mut()[1].enabled = true;
+        ui.setups_mut()[1].transmit = true;
+        ui.setups_mut()[1].desktop_channel = 3;
+        ui.setups_mut()[1].bitrate.fd = true;
+        ui.setups_mut()[1].bitrate.nominal = 500_000;
+        let request = ui.request().unwrap();
+        assert_eq!(request.channels[0].mode, OpenMode::ListenOnly);
+        assert_eq!(request.channels[0].timing.data_bitrate, 0);
+        assert_eq!(request.channels[1].mode, OpenMode::Transmit);
+        assert_ne!(request.channels[1].timing.data_bitrate, 0);
+        let target = request.target();
+        assert_eq!(target.channels(), vec![0, 3]);
+        assert_eq!(target.transmit_channels(), vec![3]);
+        assert!(target.can_arm());
+    }
+
+    fn multi_target() -> TxTarget {
+        TxTarget::Physical {
+            channels: vec![
+                PhysicalChannel {
+                    channel: 0,
+                    label: "a".into(),
+                    transmit: true,
+                },
+                PhysicalChannel {
+                    channel: 1,
+                    label: "b".into(),
+                    transmit: false,
+                },
+                PhysicalChannel {
+                    channel: 2,
+                    label: "c".into(),
+                    transmit: true,
+                },
+            ],
+        }
+    }
+
+    fn multi_bridge() -> TxBridge<Mock> {
+        TxBridge::with_channels(
+            [(0, true), (1, false), (2, true)]
+                .into_iter()
+                .map(|(channel, transmit)| BridgeChannel {
+                    channel,
+                    label: format!("dev{channel}"),
+                    transmit,
+                    backend: Mock {
+                        rx_only: !transmit,
+                        ..Mock::default()
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn rows_are_routed_to_the_backend_of_their_channel() {
+        let bridge = multi_bridge();
+        let mut engine = TxEngine::with_target(&multi_target());
+        let now = Duration::ZERO;
+        // One arm covers both transmit-capable channels, never the listen-only one.
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        assert!(engine.is_armed());
+        assert!(bridge.backend_of(0).unwrap().is_armed());
+        assert!(bridge.backend_of(2).unwrap().is_armed());
+        assert!(!bridge.backend_of(1).unwrap().is_armed());
+        bridge.apply(
+            &mut engine,
+            TxCommand::Start {
+                row: 1,
+                job: job_on(2),
+            },
+            now,
+        );
+        bridge.apply(
+            &mut engine,
+            TxCommand::Start {
+                row: 2,
+                job: job_on(0),
+            },
+            now,
+        );
+        let emissions = engine.step(now, 8);
+        assert_eq!(emissions.len(), 2);
+        bridge.execute(&mut engine, emissions, now);
+        assert_eq!(bridge.backend_of(0).unwrap().submitted.borrow().len(), 1);
+        assert_eq!(bridge.backend_of(2).unwrap().submitted.borrow().len(), 1);
+        assert!(bridge.backend_of(1).unwrap().submitted.borrow().is_empty());
+    }
+
+    #[test]
+    fn rows_on_listen_only_or_unassigned_channels_fail_with_a_reason() {
+        let bridge = multi_bridge();
+        let mut engine = TxEngine::with_target(&multi_target());
+        let now = Duration::ZERO;
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        bridge.apply(
+            &mut engine,
+            TxCommand::Start {
+                row: 1,
+                job: job_on(1),
+            },
+            now,
+        );
+        assert!(engine.row_error(1).unwrap().contains("listen-only"));
+        bridge.apply(
+            &mut engine,
+            TxCommand::Start {
+                row: 2,
+                job: job_on(5),
+            },
+            now,
+        );
+        assert!(engine.row_error(2).unwrap().contains("not assigned"));
+        assert!(engine.is_armed(), "a refused row never disarms");
+        // A bridge that lacks the channel its engine knows refuses the frame.
+        let wide = TxTarget::Physical {
+            channels: vec![PhysicalChannel {
+                channel: 5,
+                label: "e".into(),
+                transmit: true,
+            }],
+        };
+        let mut engine = TxEngine::with_target(&wide);
+        engine.apply(TxCommand::Arm(true), now);
+        engine.apply(
+            TxCommand::Start {
+                row: 3,
+                job: job_on(5),
+            },
+            now,
+        );
+        let emissions = engine.step(now, 8);
+        assert_eq!(emissions.len(), 1);
+        bridge.execute(&mut engine, emissions, now);
+        assert_eq!(engine.snapshot().totals.failed, 1);
+        assert!(engine.snapshot().notice.unwrap().contains("not assigned"));
+        for channel in &bridge.channels {
+            assert!(channel.backend.submitted.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn arm_is_all_or_nothing() {
+        let bridge = multi_bridge();
+        // The second transmit-capable channel refuses.
+        let mut bridge = bridge;
+        bridge.channels[2].backend.rx_only_flag(true);
+        let mut engine = TxEngine::with_target(&multi_target());
+        bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
+        assert!(!engine.is_armed());
+        assert!(!bridge.backend_of(0).unwrap().is_armed(), "rolled back");
+        let notice = engine.snapshot().notice.unwrap();
+        assert!(notice.contains("CAN 3"), "{notice}");
+    }
+
+    #[test]
+    fn all_listen_only_cannot_arm() {
+        let bridge = TxBridge::with_channels(vec![BridgeChannel {
+            channel: 0,
+            label: "x".into(),
+            transmit: false,
+            backend: Mock::default(),
+        }]);
+        let mut engine = TxEngine::with_target(&TxTarget::Physical {
+            channels: vec![PhysicalChannel {
+                channel: 0,
+                label: "x".into(),
+                transmit: false,
+            }],
+        });
+        bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
+        assert!(!engine.is_armed());
+        assert!(engine.snapshot().notice.unwrap().contains("listen-only"));
+    }
+
+    #[test]
+    fn a_fault_on_any_channel_disarms_all() {
+        let bridge = multi_bridge();
+        let mut engine = TxEngine::with_target(&multi_target());
+        let now = Duration::ZERO;
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        // Channel 2 loses its arm (worker fault): everything is disarmed.
+        bridge.backend_of(2).unwrap().disarm();
+        bridge.reconcile(&mut engine, now);
+        assert!(!engine.is_armed());
+        assert!(!bridge.backend_of(0).unwrap().is_armed());
+        assert_eq!(engine.snapshot().forced_disarms, 1);
+    }
+
+    #[test]
+    fn disconnect_or_bus_off_on_one_channel_disarms_all() {
+        for fault in [TxFault::Disconnected, TxFault::BusOff] {
+            let bridge = multi_bridge();
+            let mut engine = TxEngine::with_target(&multi_target());
+            let now = Duration::ZERO;
+            bridge.apply(&mut engine, TxCommand::Arm(true), now);
+            *bridge.backend_of(2).unwrap().refuse.borrow_mut() = Some(fault);
+            bridge.apply(
+                &mut engine,
+                TxCommand::Start {
+                    row: 1,
+                    job: job_on(2),
+                },
+                now,
+            );
+            let emissions = engine.step(now, 8);
+            bridge.execute(&mut engine, emissions, now);
+            assert!(!engine.is_armed());
+            assert!(!bridge.backend_of(0).unwrap().is_armed());
+            assert!(!bridge.backend_of(2).unwrap().is_armed());
+        }
+        // Receive-side bus-off report.
+        let bridge = multi_bridge();
+        let mut engine = TxEngine::with_target(&multi_target());
+        bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
+        bridge.bus_off(&mut engine, 0, Duration::ZERO);
+        assert!(!engine.is_armed() && !bridge.backend_of(2).unwrap().is_armed());
+    }
+
+    #[test]
+    fn bus_off_detection_needs_a_new_report() {
+        let mut health = Health {
+            bus_status_reports: 1,
+            last_driver_status: Some(status::BUS_OFF),
+            ..Health::default()
+        };
+        assert!(new_bus_off(&health, 0));
+        assert!(!new_bus_off(&health, 1), "same report is not new");
+        health.last_driver_status = Some(8);
+        assert!(!new_bus_off(&health, 0));
+    }
+
+    #[test]
+    fn sequences_refuse_steps_on_unavailable_channels() {
+        use canexus_core::transmit::sequence::{SequenceDefinition, SequenceLimits, SequenceStep};
+        let frame = CanFrame::new(
+            canexus_core::can::CanId::standard(1).unwrap(),
+            canexus_core::can::CanFrameFlags::CLASSIC,
+            0,
+            &[],
+        )
+        .unwrap();
+        let step = |channel: u32| SequenceStep::Send {
+            channel: canexus_core::event::ChannelId::new(channel),
+            frame,
+        };
+        let limits = SequenceLimits::default();
+        let mut engine = TxEngine::with_target(&multi_target());
+        engine.apply(TxCommand::Arm(true), Duration::ZERO);
+        let def = SequenceDefinition::new(vec![step(0), step(1)], &limits).unwrap();
+        engine.apply(
+            TxCommand::SeqStart {
+                id: 1,
+                def: Box::new(def),
+            },
+            Duration::ZERO,
+        );
+        let status = engine.snapshot();
+        let seq = status.sequences.get(&1).unwrap();
+        assert!(seq.message.as_deref().unwrap().contains("listen-only"));
+        assert!(!engine.is_sequence_running(1));
     }
 
     /// Needs the mock shim: `CANEXUS_TEST_SHIM=.../libcanexus_mock.so`.

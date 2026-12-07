@@ -71,6 +71,9 @@ pub struct RecordingTap {
     awaiting_first_frame: std::sync::atomic::AtomicBool,
     /// Tick anchor and resolution of the capture clock.
     clock: Mutex<CaptureClock>,
+    /// Desktop channels of the running capture (the interface table of
+    /// recordings and the disk history); empty means the virtual defaults.
+    channels: Mutex<Vec<u32>>,
 }
 
 /// Clock of the running capture: which tick of which resolution sits at the
@@ -106,7 +109,25 @@ impl RecordingTap {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
         self.observed_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
+        lock(&self.channels).clear();
         self.awaiting_first_frame.store(false, Ordering::SeqCst);
+    }
+
+    /// Declares the desktop channels of the running capture; recordings and
+    /// the disk history get one interface per channel.
+    pub fn set_channels(&self, channels: Vec<u32>) {
+        *lock(&self.channels) = channels;
+    }
+
+    /// Desktop channels of the running capture (the virtual pair by default).
+    #[must_use]
+    pub fn channels(&self) -> Vec<u32> {
+        let channels = lock(&self.channels);
+        if channels.is_empty() {
+            CHANNELS.to_vec()
+        } else {
+            channels.clone()
+        }
     }
 
     /// Marks a hardware capture that still waits for its first frame.
@@ -425,9 +446,11 @@ impl RecordingController {
         };
         let config = RollingConfig {
             directory: directory.clone(),
-            interfaces: CHANNELS
-                .iter()
-                .map(|&channel| PcapNgInterface {
+            interfaces: self
+                .tap
+                .channels()
+                .into_iter()
+                .map(|channel| PcapNgInterface {
                     source: SOURCE,
                     channel: ChannelId::new(channel),
                     clock,

@@ -18,7 +18,7 @@ use canexus_core::{
 };
 
 use crate::{
-    send_engine::{RowId, VIRTUAL_CHANNELS},
+    send_engine::{RowId, MAX_DESKTOP_CHANNELS},
     send_model::SendRow,
     sequence_host::SeqId,
     trigger_model::{DirectionFilter, LeafDraft, LeafKind},
@@ -374,8 +374,8 @@ fn step_of(
                     .ok_or("The chosen Send row no longer exists")?,
                 FrameSource::Inline(row) => row,
             };
-            if !VIRTUAL_CHANNELS.contains(&row.channel) {
-                return Err("Only virtual channels can transmit".to_owned());
+            if row.channel >= MAX_DESKTOP_CHANNELS {
+                return Err(format!("CAN {} is not a desktop channel", row.channel + 1));
             }
             Ok(SequenceStep::Send {
                 channel: ChannelId::new(row.channel),
@@ -546,12 +546,12 @@ mod tests {
         assert!(sequence.build(&rows()).is_err());
         // A disabled-channel inline frame is refused too.
         let mut inline = SendRow::new_frame(0);
-        inline.channel = 7;
+        inline.channel = MAX_DESKTOP_CHANNELS;
         let bad = draft(vec![StepDraft::Send(FrameSource::Inline(Box::new(inline)))]);
         assert!(bad.validate(&rows()).step_errors[0]
             .as_ref()
             .unwrap()
-            .contains("virtual"));
+            .contains("not a desktop channel"));
         // Invalid frame text reports the row error without panicking.
         let mut text = SendRow::new_frame(0);
         text.data_text = "zz".into();
