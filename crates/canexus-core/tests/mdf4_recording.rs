@@ -69,7 +69,7 @@ fn resolution() -> TimestampResolution {
 
 fn session() -> CaptureSession {
     let config = SessionConfig {
-        ingest: IngestConfig::new(2, 2, 4).unwrap(),
+        ingest: IngestConfig::new(2, 4, 2).unwrap(),
         flush_after: Duration::from_millis(1),
         stop_grace: WAIT,
         clock: FlushClock::Manual,
