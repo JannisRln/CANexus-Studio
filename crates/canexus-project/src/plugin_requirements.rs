@@ -207,7 +207,8 @@ fn version(value: Option<&Value>) -> Option<Version> {
     let Value::Array(values) = value? else {
         return None;
     };
-    let [Value::Integer(major), Value::Integer(minor), Value::Integer(patch)] = values.as_slice() else {
+    let [Value::Integer(major), Value::Integer(minor), Value::Integer(patch)] = values.as_slice()
+    else {
         return None;
     };
     Some([

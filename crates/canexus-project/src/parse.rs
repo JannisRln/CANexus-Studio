@@ -87,7 +87,13 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     let mut diagnostics = Vec::new();
     warn_unknown(
         &root,
-        &["schema_version", "project", "resources", "channels", "plugins"],
+        &[
+            "schema_version",
+            "project",
+            "resources",
+            "channels",
+            "plugins",
+        ],
         "",
         &mut diagnostics,
     );

@@ -40,8 +40,8 @@ pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
 pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
 pub use plugin_requirements::{
-    PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution,
-    PluginState, PreparePluginError, MAX_PROJECT_PLUGINS,
+    PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
+    PreparePluginError, MAX_PROJECT_PLUGINS,
 };
 pub use revision::{
     FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput,
