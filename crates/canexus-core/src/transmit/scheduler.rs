@@ -468,10 +468,14 @@ impl TxScheduler {
             return Err(TxError::Denied(TxDenial::UnknownChannel(request.channel)));
         };
         if !auth.covers(request.channel) {
-            return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(request.channel)));
+            return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(
+                request.channel,
+            )));
         }
         if *kind == TargetKind::Physical && !auth.allow_physical() {
-            return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(request.channel)));
+            return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(
+                request.channel,
+            )));
         }
         Ok(())
     }

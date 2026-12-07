@@ -711,14 +711,40 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
             }];
             let mut ecu = ecu(&regions, b"01020304");
             let alias = symbol();
-            exchange(&mut first, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
-            exchange(&mut first, &mut scheduler, &auth, ep, &mut ecu,
-                Operation::PreparePhysicalWrite { symbol: &alias, value: 125.0 });
+            exchange(
+                &mut first,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::Connect,
+            );
+            exchange(
+                &mut first,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::PreparePhysicalWrite {
+                    symbol: &alias,
+                    value: 125.0,
+                },
+            );
             let request = dispatch(&mut first, &mut scheduler, &auth, Operation::CommitWrite);
             let _lost_reply = ecu.process(request.frame.data()).unwrap();
-            assert!(first.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
-            assert_eq!(first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
-                Err(Error::Timeout(Phase::AwaitingResponse)));
+            assert!(first
+                .confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
+            assert_eq!(
+                first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::AwaitingResponse))
+            );
             assert_eq!(first.state(), State::RecoveryRequired);
             assert!(scheduler.poll(NOW).unwrap().is_empty());
             // The old request did reach the ECU, despite losing its ACK.
@@ -726,12 +752,32 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
             ecu.reset();
             let (mut scheduler, auth) = self::scheduler(ep, TargetKind::Virtual);
             let mut second = owner(&bytes, &maps, ep, TX);
-            exchange(&mut second, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
+            exchange(
+                &mut second,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::Connect,
+            );
             let request = dispatch(&mut second, &mut scheduler, &auth, Operation::Read(&alias));
             let reply = ecu.process(request.frame.data()).unwrap();
-            assert!(second.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
-            assert!(matches!(second.receive(&observed(ep, reply.as_bytes()), &mut scheduler, NOW),
-                Ok(Some(Event::Read(Observation { raw: RawValue::Unsigned(250), .. })))));
+            assert!(second
+                .confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
+            assert!(matches!(
+                second.receive(&observed(ep, reply.as_bytes()), &mut scheduler, NOW),
+                Ok(Some(Event::Read(Observation {
+                    raw: RawValue::Unsigned(250),
+                    ..
+                })))
+            ));
         }
 
         #[test]
@@ -742,16 +788,38 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
             let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
             let mut first = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
-            let forged = TxRequest { frame: observed(ep, &[1]).value, ..req };
-            assert_eq!(scheduler.validate_dispatch(&forged, &auth), Err(TxError::UnknownRequest(req.request)));
-            assert!(first.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
-            assert!(matches!(first.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW), Ok(Some(Event::Connected(_)))));
+            let forged = TxRequest {
+                frame: observed(ep, &[1]).value,
+                ..req
+            };
+            assert_eq!(
+                scheduler.validate_dispatch(&forged, &auth),
+                Err(TxError::UnknownRequest(req.request))
+            );
+            assert!(first
+                .confirm(
+                    req.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
+            assert!(matches!(
+                first.receive(
+                    &observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                    &mut scheduler,
+                    NOW
+                ),
+                Ok(Some(Event::Connected(_)))
+            ));
             assert_eq!(first.phase(), Phase::Idle);
-            assert_eq!(first.update_context(TxContext { revision: 2, ..TX }, &mut scheduler),
-                Err(Error::ContextChanged));
+            assert_eq!(
+                first.update_context(TxContext { revision: 2, ..TX }, &mut scheduler),
+                Err(Error::ContextChanged)
+            );
             assert_eq!(first.state(), State::RecoveryRequired);
         }
-
     }
 }
 
@@ -1194,12 +1262,20 @@ mod calibration_tests {
     }
 
     mod can_lifecycle_tests {
-        use super::{config, definitions, ecu, firmware, mapping, symbol, Event, Observation, RawValue, TX};
+        use super::{
+            config, definitions, ecu, firmware, mapping, symbol, Event, Observation, RawValue, TX,
+        };
         use canexus_core::{
             can::{CanFormat, CanFrame, CanFrameFlags, CanId},
             event::{ChannelId, EventDirection, Observed, RawEventId},
-            time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
-            transmit::{TargetKind, TxAuthorization, TxConfig, TxDenial, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler},
+            time::{
+                ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality,
+                TimestampResolution,
+            },
+            transmit::{
+                TargetKind, TxAuthorization, TxConfig, TxDenial, TxError, TxFailure, TxJobSpec,
+                TxRequest, TxScheduler,
+            },
             xcp::{
                 calibration::{MemoryMap, TxContext},
                 can_lifecycle::{CanCalibration, Error, Operation, Phase, Timeouts},
@@ -1230,13 +1306,21 @@ mod calibration_tests {
             .unwrap()
         }
 
-        fn owner<'a>(bytes: &'a [u8], maps: &'a [MemoryMap], ep: CanEndpoint, tx: TxContext) -> CanCalibration<'a> {
+        fn owner<'a>(
+            bytes: &'a [u8],
+            maps: &'a [MemoryMap],
+            ep: CanEndpoint,
+            tx: TxContext,
+        ) -> CanCalibration<'a> {
             CanCalibration::new(
                 ep,
                 bytes,
                 definitions(),
                 config(maps, tx.endpoint),
-                Timeouts { queue: QUEUE, response: RESPONSE },
+                Timeouts {
+                    queue: QUEUE,
+                    response: RESPONSE,
+                },
             )
             .unwrap()
         }
@@ -1251,7 +1335,10 @@ mod calibration_tests {
         fn observed(ep: CanEndpoint, packet: &[u8]) -> Observed<CanFrame> {
             let cfg = ep.config();
             Observed {
-                id: RawEventId { source: cfg.source, sequence: 0 },
+                id: RawEventId {
+                    source: cfg.source,
+                    sequence: 0,
+                },
                 channel: cfg.channel,
                 direction: EventDirection::Rx,
                 timestamp: EventTimestamp::new(
@@ -1261,7 +1348,13 @@ mod calibration_tests {
                     TimestampOrigin::Synthetic,
                     TimestampQuality::Uncorrelated,
                 ),
-                value: CanFrame::new(cfg.response_id, CanFrameFlags::CLASSIC, packet.len() as u8, packet).unwrap(),
+                value: CanFrame::new(
+                    cfg.response_id,
+                    CanFrameFlags::CLASSIC,
+                    packet.len() as u8,
+                    packet,
+                )
+                .unwrap(),
             }
         }
 
@@ -1275,7 +1368,9 @@ mod calibration_tests {
             assert_eq!(owner.phase(), Phase::Queued);
             let request = scheduler.poll(NOW).unwrap().pop().unwrap();
             assert_eq!(request.job, job);
-            assert!(owner.authorize_dispatch(&request, TX, scheduler, auth, NOW).unwrap());
+            assert!(owner
+                .authorize_dispatch(&request, TX, scheduler, auth, NOW)
+                .unwrap());
             assert_eq!(owner.phase(), Phase::AwaitingConfirmation);
             request
         }
@@ -1290,9 +1385,20 @@ mod calibration_tests {
         ) {
             let request = dispatch(owner, scheduler, auth, operation);
             let reply = ecu.process(request.frame.data()).unwrap();
-            assert!(owner.confirm(request.request, scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(owner
+                .confirm(
+                    request.request,
+                    scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
             assert_eq!(owner.phase(), Phase::AwaitingResponse);
-            assert!(owner.receive(&observed(ep, reply.as_bytes()), scheduler, NOW).unwrap().is_some());
+            assert!(owner
+                .receive(&observed(ep, reply.as_bytes()), scheduler, NOW)
+                .unwrap()
+                .is_some());
             assert_eq!(owner.phase(), Phase::Idle);
         }
 
@@ -1311,18 +1417,73 @@ mod calibration_tests {
                 access: ReadAccess::Allowed,
             }];
             let mut ecu = ecu(&regions, b"abcdef01");
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
-            assert_eq!(owner.compatibility(), Compatibility::Unknown(UnknownReason::MissingEcuIdentity));
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Identify);
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::ContinueIdentity);
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::ContinueIdentity);
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::Connect,
+            );
+            assert_eq!(
+                owner.compatibility(),
+                Compatibility::Unknown(UnknownReason::MissingEcuIdentity)
+            );
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::Identify,
+            );
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::ContinueIdentity,
+            );
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::ContinueIdentity,
+            );
             assert_eq!(owner.compatibility(), Compatibility::Match);
             let alias = symbol();
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu,
-                Operation::PreparePhysicalWrite { symbol: &alias, value: 125.0 });
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::CommitWrite);
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::PreparePhysicalWrite {
+                    symbol: &alias,
+                    value: 125.0,
+                },
+            );
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::CommitWrite,
+            );
             let request = dispatch(&mut owner, &mut scheduler, &auth, Operation::Read(&alias));
-            assert!(owner.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(owner
+                .confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
             let reply = ecu.process(request.frame.data()).unwrap();
             assert_eq!(
                 owner.receive(&observed(ep, reply.as_bytes()), &mut scheduler, NOW),
@@ -1332,7 +1493,14 @@ mod calibration_tests {
                     compatibility: Compatibility::Match,
                 })))
             );
-            exchange(&mut owner, &mut scheduler, &auth, ep, &mut ecu, Operation::Disconnect);
+            exchange(
+                &mut owner,
+                &mut scheduler,
+                &auth,
+                ep,
+                &mut ecu,
+                Operation::Disconnect,
+            );
             assert_eq!(owner.state(), State::Disconnected);
             assert_eq!(scheduler.pending_requests(), 0);
             assert!(scheduler.poll(NOW).unwrap().is_empty());
@@ -1345,11 +1513,19 @@ mod calibration_tests {
             let ep = endpoint(2);
             let mut owner = owner(&bytes, &maps, ep, TX);
             let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
-            let job = owner.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
-            let other = scheduler.start(TxJobSpec::OneShot {
-                channel: ep.config().channel,
-                frame: observed(ep, &[1]).value,
-            }, &auth, NOW).unwrap();
+            let job = owner
+                .submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
+            let other = scheduler
+                .start(
+                    TxJobSpec::OneShot {
+                        channel: ep.config().channel,
+                        frame: observed(ep, &[1]).value,
+                    },
+                    &auth,
+                    NOW,
+                )
+                .unwrap();
             let requests = scheduler.poll(NOW).unwrap();
             let own = requests.iter().find(|r| r.job == job).unwrap();
             let unrelated = requests.iter().find(|r| r.job == other).unwrap();
@@ -1364,7 +1540,10 @@ mod calibration_tests {
             assert!(!scheduler.has_job_work(job));
             assert!(scheduler.has_job_work(other));
             assert_eq!(scheduler.drain_cancelled(), vec![own.request]);
-            assert_eq!(scheduler.validate_dispatch(own, &auth), Err(TxError::UnknownRequest(own.request)));
+            assert_eq!(
+                scheduler.validate_dispatch(own, &auth),
+                Err(TxError::UnknownRequest(own.request))
+            );
             assert_eq!(scheduler.validate_dispatch(unrelated, &auth), Ok(()));
         }
 
@@ -1376,19 +1555,31 @@ mod calibration_tests {
             let (mut scheduler, base_auth) = scheduler(ep, TargetKind::Physical);
             let armed = base_auth.clone().with_allow_physical(true);
             let mut first = owner(&bytes, &maps, ep, TX);
-            first.submit(Operation::Connect, TX, &mut scheduler, &armed, NOW).unwrap();
+            first
+                .submit(Operation::Connect, TX, &mut scheduler, &armed, NOW)
+                .unwrap();
             let req = scheduler.poll(NOW).unwrap().pop().unwrap();
             assert_eq!(
                 first.authorize_dispatch(&req, TX, &mut scheduler, &base_auth, NOW),
-                Err(Error::Scheduler(TxError::Denied(TxDenial::PhysicalNotConfirmed(ep.config().channel))))
+                Err(Error::Scheduler(TxError::Denied(
+                    TxDenial::PhysicalNotConfirmed(ep.config().channel)
+                )))
             );
             assert_eq!(first.state(), State::RecoveryRequired);
             assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
             let mut second = owner(&bytes, &maps, ep, TX);
-            second.submit(Operation::Connect, TX, &mut scheduler, &armed, NOW).unwrap();
+            second
+                .submit(Operation::Connect, TX, &mut scheduler, &armed, NOW)
+                .unwrap();
             let req = scheduler.poll(NOW).unwrap().pop().unwrap();
             assert_eq!(
-                second.authorize_dispatch(&req, TxContext { revision: 2, ..TX }, &mut scheduler, &armed, NOW),
+                second.authorize_dispatch(
+                    &req,
+                    TxContext { revision: 2, ..TX },
+                    &mut scheduler,
+                    &armed,
+                    NOW
+                ),
                 Err(Error::ContextChanged)
             );
             assert_eq!(scheduler.pending_requests(), 0);
@@ -1403,17 +1594,31 @@ mod calibration_tests {
             let mut first = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
             assert_eq!(first.tick(&mut scheduler, RESPONSE), Ok(()));
-            assert_eq!(first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
-                Err(Error::Timeout(Phase::AwaitingConfirmation)));
+            assert_eq!(
+                first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::AwaitingConfirmation))
+            );
             assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
             // Recreate both scheduler and owner after the simulated boundary.
             let (mut scheduler, auth) = self::scheduler(ep, TargetKind::Virtual);
             let mut second = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
-            assert!(second.confirm(req.request, &mut scheduler, RESPONSE, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(second
+                .confirm(
+                    req.request,
+                    &mut scheduler,
+                    RESPONSE,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
             assert_eq!(second.deadline(), Some(RESPONSE));
             assert_eq!(
-                second.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                second.receive(
+                    &observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                    &mut scheduler,
+                    RESPONSE + Duration::from_nanos(1)
+                ),
                 Err(Error::Timeout(Phase::AwaitingResponse))
             );
             assert_eq!(second.state(), State::RecoveryRequired);
@@ -1429,12 +1634,33 @@ mod calibration_tests {
             let req = dispatch(&mut owner, &mut scheduler, &auth, Operation::Connect);
             let other = observed(endpoint(3), &[0xff, 1, 0, 8, 8, 0, 1, 1]);
             assert_eq!(owner.receive(&other, &mut scheduler, NOW), Ok(None));
-            assert!(matches!(owner.receive(&observed(ep, &[0, 1]), &mut scheduler, NOW), Ok(Some(Event::Unsolicited { .. }))));
+            assert!(matches!(
+                owner.receive(&observed(ep, &[0, 1]), &mut scheduler, NOW),
+                Ok(Some(Event::Unsolicited { .. }))
+            ));
             assert_eq!(owner.phase(), Phase::AwaitingConfirmation);
-            assert!(owner.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
-            assert!(matches!(owner.receive(&observed(ep, &[0xfd, 1]), &mut scheduler, NOW), Ok(Some(Event::Unsolicited { .. }))));
+            assert!(owner
+                .confirm(
+                    req.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
+            assert!(matches!(
+                owner.receive(&observed(ep, &[0xfd, 1]), &mut scheduler, NOW),
+                Ok(Some(Event::Unsolicited { .. }))
+            ));
             assert_eq!(owner.phase(), Phase::AwaitingResponse);
-            assert!(matches!(owner.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, RESPONSE), Ok(Some(Event::Connected(_)))));
+            assert!(matches!(
+                owner.receive(
+                    &observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                    &mut scheduler,
+                    RESPONSE
+                ),
+                Ok(Some(Event::Connected(_)))
+            ));
             assert_eq!(owner.phase(), Phase::Idle);
         }
 
@@ -1446,14 +1672,22 @@ mod calibration_tests {
             let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
             let mut first = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
-            assert_eq!(first.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW),
-                Err(Error::ResponseBeforeConfirmation));
+            assert_eq!(
+                first.receive(
+                    &observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                    &mut scheduler,
+                    NOW
+                ),
+                Err(Error::ResponseBeforeConfirmation)
+            );
             assert_eq!(first.state(), State::RecoveryRequired);
             assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
             let mut second = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
-            assert_eq!(second.authorize_dispatch(&req, TX, &mut scheduler, &auth, NOW),
-                Err(Error::UnexpectedDispatch));
+            assert_eq!(
+                second.authorize_dispatch(&req, TX, &mut scheduler, &auth, NOW),
+                Err(Error::UnexpectedDispatch)
+            );
             assert_eq!(second.state(), State::RecoveryRequired);
             assert_eq!(scheduler.drain_cancelled(), vec![req.request]);
         }
@@ -1470,16 +1704,29 @@ mod calibration_tests {
             assert_eq!(first.tick(&mut scheduler, NOW), Err(Error::SchedulerLost));
             let mut second = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut second, &mut scheduler, &auth, Operation::Connect);
-            assert_eq!(second.adapter_failed(req.request, TxFailure::BusError, &mut scheduler),
-                Err(Error::Adapter(TxFailure::BusError)));
+            assert_eq!(
+                second.adapter_failed(req.request, TxFailure::BusError, &mut scheduler),
+                Err(Error::Adapter(TxFailure::BusError))
+            );
             assert_eq!(second.state(), State::RecoveryRequired);
             let mut third = owner(&bytes, &maps, ep, TX);
             let req = dispatch(&mut third, &mut scheduler, &auth, Operation::Connect);
-            assert!(third.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(third
+                .confirm(
+                    req.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
             third.invalidate(&mut scheduler);
             assert_eq!(third.phase(), Phase::Idle);
             assert_eq!(third.state(), State::RecoveryRequired);
-            assert_eq!(third.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW), Err(Error::RecoveryRequired));
+            assert_eq!(
+                third.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW),
+                Err(Error::RecoveryRequired)
+            );
         }
 
         #[test]
@@ -1494,23 +1741,47 @@ mod calibration_tests {
             let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
             let channels = [first_ep.config().channel, second_ep.config().channel];
             for channel in channels {
-                scheduler.register_channel(channel, TargetKind::Virtual).unwrap();
+                scheduler
+                    .register_channel(channel, TargetKind::Virtual)
+                    .unwrap();
             }
             let auth = TxAuthorization::new(channels);
-            let a = first.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW).unwrap();
-            let b = second.submit(Operation::Connect, second_tx, &mut scheduler, &auth, NOW).unwrap();
+            let a = first
+                .submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
+            let b = second
+                .submit(Operation::Connect, second_tx, &mut scheduler, &auth, NOW)
+                .unwrap();
             let requests = scheduler.poll(NOW).unwrap();
             let ra = requests.iter().find(|r| r.job == a).unwrap();
             let rb = requests.iter().find(|r| r.job == b).unwrap();
-            assert!(!first.authorize_dispatch(rb, TX, &mut scheduler, &auth, NOW).unwrap());
-            assert!(second.authorize_dispatch(rb, second_tx, &mut scheduler, &auth, NOW).unwrap());
+            assert!(!first
+                .authorize_dispatch(rb, TX, &mut scheduler, &auth, NOW)
+                .unwrap());
+            assert!(second
+                .authorize_dispatch(rb, second_tx, &mut scheduler, &auth, NOW)
+                .unwrap());
             first.invalidate(&mut scheduler);
             assert_eq!(scheduler.drain_cancelled(), vec![ra.request]);
-            assert!(second.confirm(rb.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
-            assert!(matches!(second.receive(&observed(second_ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW), Ok(Some(Event::Connected(_)))));
+            assert!(second
+                .confirm(
+                    rb.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic
+                )
+                .unwrap());
+            assert!(matches!(
+                second.receive(
+                    &observed(second_ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                    &mut scheduler,
+                    NOW
+                ),
+                Ok(Some(Event::Connected(_)))
+            ));
             assert!(matches!(second.state(), State::Connected(_)));
             assert_eq!(first.state(), State::RecoveryRequired);
         }
     }
-
 }

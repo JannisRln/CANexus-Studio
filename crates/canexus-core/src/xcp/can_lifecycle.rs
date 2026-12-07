@@ -10,7 +10,9 @@ use crate::{
     can::CanFrame,
     event::Observed,
     time::TimestampOrigin,
-    transmit::{JobId, RequestId, TxAuthorization, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler},
+    transmit::{
+        JobId, RequestId, TxAuthorization, TxError, TxFailure, TxJobSpec, TxRequest, TxScheduler,
+    },
 };
 
 use super::{
@@ -38,8 +40,14 @@ pub enum Operation<'a> {
     ContinueIdentity,
     Status,
     Read(&'a SymbolRef),
-    PrepareRawWrite { symbol: &'a SymbolRef, value: RawValue },
-    PreparePhysicalWrite { symbol: &'a SymbolRef, value: f64 },
+    PrepareRawWrite {
+        symbol: &'a SymbolRef,
+        value: RawValue,
+    },
+    PreparePhysicalWrite {
+        symbol: &'a SymbolRef,
+        value: f64,
+    },
     CommitWrite,
     Disconnect,
 }
@@ -245,7 +253,9 @@ impl<'a> CanCalibration<'a> {
         if self.flight.is_some() {
             return Err(Error::Busy);
         }
-        let deadline = now.checked_add(self.timeouts.queue).ok_or(Error::DeadlineOverflow)?;
+        let deadline = now
+            .checked_add(self.timeouts.queue)
+            .ok_or(Error::DeadlineOverflow)?;
         let command = match operation {
             Operation::Connect => self.calibration.connect(context),
             Operation::Identify => self.calibration.identify(context),
@@ -255,9 +265,9 @@ impl<'a> CanCalibration<'a> {
             Operation::PrepareRawWrite { symbol, value } => {
                 self.calibration.prepare_raw_write(symbol, value, context)
             }
-            Operation::PreparePhysicalWrite { symbol, value } => {
-                self.calibration.prepare_physical_write(symbol, value, context)
-            }
+            Operation::PreparePhysicalWrite { symbol, value } => self
+                .calibration
+                .prepare_physical_write(symbol, value, context),
             Operation::CommitWrite => self.calibration.commit_write(context),
             Operation::Disconnect => self.calibration.disconnect(context),
         }?;
@@ -266,7 +276,10 @@ impl<'a> CanCalibration<'a> {
             Err(error) => return self.fail(scheduler, Error::Framing(error)),
         };
         let job = match scheduler.start(
-            TxJobSpec::OneShot { channel: self.endpoint.config().channel, frame },
+            TxJobSpec::OneShot {
+                channel: self.endpoint.config().channel,
+                frame,
+            },
             auth,
             now,
         ) {
@@ -274,7 +287,13 @@ impl<'a> CanCalibration<'a> {
             Err(error) => return self.fail(scheduler, Error::Scheduler(error)),
         };
         self.bound_context = Some(context);
-        self.flight = Some(Flight { job, frame, context, deadline, stage: Stage::Queued });
+        self.flight = Some(Flight {
+            job,
+            frame,
+            context,
+            deadline,
+            stage: Stage::Queued,
+        });
         Ok(job)
     }
 
@@ -289,7 +308,9 @@ impl<'a> CanCalibration<'a> {
         auth: &TxAuthorization,
         now: Duration,
     ) -> Result<bool, Error> {
-        let Some(flight) = self.flight else { return Ok(false) };
+        let Some(flight) = self.flight else {
+            return Ok(false);
+        };
         if flight.job != request.job {
             return Ok(false);
         }
@@ -327,7 +348,9 @@ impl<'a> CanCalibration<'a> {
         at: Duration,
         origin: TimestampOrigin,
     ) -> Result<bool, Error> {
-        let Some(flight) = self.flight else { return Ok(false) };
+        let Some(flight) = self.flight else {
+            return Ok(false);
+        };
         if !matches!(flight.stage, Stage::Dispatched(id) if id == request) {
             return Ok(false);
         }
@@ -335,7 +358,10 @@ impl<'a> CanCalibration<'a> {
         if let Err(error) = scheduler.confirm(request, at, origin) {
             return self.fail(scheduler, Error::Scheduler(error));
         }
-        self.flight = Some(Flight { stage: Stage::Confirmed, ..flight });
+        self.flight = Some(Flight {
+            stage: Stage::Confirmed,
+            ..flight
+        });
         Ok(true)
     }
 
@@ -347,9 +373,10 @@ impl<'a> CanCalibration<'a> {
         failure: TxFailure,
         scheduler: &mut TxScheduler,
     ) -> Result<bool, Error> {
-        if !self.flight.is_some_and(|flight| {
-            matches!(flight.stage, Stage::Dispatched(id) if id == request)
-        }) {
+        if !self
+            .flight
+            .is_some_and(|flight| matches!(flight.stage, Stage::Dispatched(id) if id == request))
+        {
             return Ok(false);
         }
         if let Err(error) = scheduler.fail(request, failure) {
@@ -373,7 +400,11 @@ impl<'a> CanCalibration<'a> {
             Err(error) => return self.fail(scheduler, Error::Framing(error)),
         };
         let terminal = packet[0] >= 0xfe;
-        if terminal && !self.flight.is_some_and(|flight| matches!(flight.stage, Stage::Confirmed)) {
+        if terminal
+            && !self
+                .flight
+                .is_some_and(|flight| matches!(flight.stage, Stage::Confirmed))
+        {
             return self.fail(scheduler, Error::ResponseBeforeConfirmation);
         }
         let event = match self.calibration.receive(self.logical_endpoint, packet) {
