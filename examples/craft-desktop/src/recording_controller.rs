@@ -66,6 +66,9 @@ pub struct RecordingTap {
     epoch_unix_ns: AtomicU64,
     /// Last observed monotonic upstream loss total.
     observed_loss: AtomicU64,
+    /// A hardware capture runs but has not delivered its first frame, so the
+    /// clock is not anchored yet.
+    awaiting_first_frame: std::sync::atomic::AtomicBool,
     /// Tick anchor and resolution of the capture clock.
     clock: Mutex<CaptureClock>,
 }
@@ -103,6 +106,18 @@ impl RecordingTap {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
         self.observed_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
+        self.awaiting_first_frame.store(false, Ordering::SeqCst);
+    }
+
+    /// Marks a hardware capture that still waits for its first frame.
+    pub fn set_awaiting_first_frame(&self, waiting: bool) {
+        self.awaiting_first_frame.store(waiting, Ordering::SeqCst);
+    }
+
+    /// Whether the clock anchor waits for the first hardware frame.
+    #[must_use]
+    pub fn is_awaiting_first_frame(&self) -> bool {
+        self.awaiting_first_frame.load(Ordering::SeqCst)
     }
 
     /// Sets the tick anchor and resolution; call before [`Self::set_epoch`].
@@ -388,7 +403,14 @@ impl RecordingController {
             return;
         }
         let Some(anchor_unix_ns) = self.tap.epoch() else {
-            self.state = failed("Start a capture before recording".into());
+            self.state = failed(
+                if self.tap.is_awaiting_first_frame() {
+                    "Waiting for the first hardware frame; start recording once traffic arrives"
+                } else {
+                    "Start a capture before recording"
+                }
+                .into(),
+            );
             return;
         };
         let capture_clock = self.tap.clock();

@@ -395,6 +395,8 @@ pub struct TxStatus {
     /// Number of times the worker forced a disarm (hardware fault, bus-off,
     /// disconnect). The panel compares it to drop its own armed flag.
     pub forced_disarms: u32,
+    /// Number of arm requests the adapter refused (for example listen-only).
+    pub refused_arms: u32,
     /// Per-sequence state (bounded).
     pub sequences: SeqStatusMap,
     /// Most recent sequence events, oldest first.
@@ -433,6 +435,7 @@ pub struct TxEngine {
     /// Whether the registered channels are physical.
     physical: bool,
     forced_disarms: u32,
+    refused_arms: u32,
 }
 
 impl Default for TxEngine {
@@ -497,6 +500,7 @@ impl TxEngine {
             sequences,
             physical,
             forced_disarms: 0,
+            refused_arms: 0,
         }
     }
 
@@ -504,6 +508,7 @@ impl TxEngine {
     /// listen-only channel); the engine stays disarmed and shows `reason`.
     pub fn refuse_arm(&mut self, reason: &str) {
         self.armed = false;
+        self.refused_arms = self.refused_arms.wrapping_add(1);
         self.notice = Some(reason.to_owned());
         self.dirty = true;
     }
@@ -732,6 +737,7 @@ impl TxEngine {
                 pending: self.scheduler.pending_requests(),
             },
             forced_disarms: self.forced_disarms,
+            refused_arms: self.refused_arms,
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
         }

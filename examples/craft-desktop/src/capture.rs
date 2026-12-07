@@ -308,6 +308,10 @@ pub struct TxLink {
     safety: Arc<AtomicU8>,
     /// Where this session transmits.
     target: TxTarget,
+    /// The adapter's transmit handle once a hardware worker runs. Disarming
+    /// through it is an atomic store plus a thread wake (never a driver
+    /// call), so the UI thread may do it directly.
+    adapter: Arc<Mutex<Option<canexus_hardware::worker::TxHandle>>>,
 }
 
 /// Safety flag: stop every job.
@@ -361,6 +365,16 @@ impl TxLink {
     /// Requests disarming (and stopping every job). Never lost, see
     /// [`Self::request_stop_all`].
     pub fn request_disarm(&self) {
+        // Stop the adapter first: frames already queued are reported
+        // `Disarmed` without being sent, before the capture thread reacts.
+        if let Some(handle) = self
+            .adapter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            handle.disarm();
+        }
         self.safety.fetch_or(SAFETY_DISARM, Ordering::SeqCst);
     }
 
@@ -392,6 +406,7 @@ impl TxLink {
             jobs: JobRegistry::default(),
             safety: Arc::new(AtomicU8::new(0)),
             target: TxTarget::Virtual,
+            adapter: Arc::default(),
         };
         (link, receiver)
     }
@@ -566,6 +581,8 @@ impl Capture {
             CaptureSource::Hardware(request) => request.target(),
         };
         let worker_target = target.clone();
+        let adapter_slot: Arc<Mutex<Option<canexus_hardware::worker::TxHandle>>> = Arc::default();
+        let worker_adapter = Arc::clone(&adapter_slot);
         let hardware = Arc::new(Mutex::new(None));
         let worker_hardware = Arc::clone(&hardware);
         let (stop, command) = mpsc::sync_channel(1);
@@ -590,6 +607,7 @@ impl Capture {
                     status: &worker_status,
                     safety: &worker_safety,
                     jobs: &worker_jobs,
+                    adapter: &worker_adapter,
                 };
                 let triggers = TriggerPort {
                     commands: &trigger_receiver,
@@ -624,6 +642,7 @@ impl Capture {
                 jobs,
                 safety,
                 target,
+                adapter: adapter_slot,
             },
             hardware,
             triggers: TriggerLink {
@@ -683,6 +702,7 @@ struct TxPort<'a> {
     status: &'a Mutex<TxStatus>,
     safety: &'a AtomicU8,
     jobs: &'a JobRegistry,
+    adapter: &'a Mutex<Option<canexus_hardware::worker::TxHandle>>,
 }
 
 /// Worker-side ends of the trigger channel and status slot.
@@ -960,6 +980,7 @@ fn adopt_hardware_clock(
         resolution: first.timestamp.resolution,
     });
     tap.mark_epoch_now();
+    tap.set_awaiting_first_frame(false);
     if let Some(request) = spill_request {
         let started = Arc::new(start_spill(request, tap.epoch().unwrap_or(0), tap.clock())?);
         history.set_eviction_sink(Some(started.sink().into_eviction_sink()));
@@ -1047,6 +1068,11 @@ fn run(
         CaptureSource::Virtual => None,
         CaptureSource::Hardware(request) => Some(start_hardware(request, session.input())?),
     };
+    if let Some(hw) = &hw {
+        *tx.adapter.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(hw.bridge.backend_handle());
+        tap.set_awaiting_first_frame(true);
+    }
     let mut hw_error: Option<String> = None;
     let mut clock_ready = hw.is_none();
     let mut runtime = TxRuntime {
@@ -2734,6 +2760,7 @@ mod tests {
                 status: &status,
                 safety: &link.safety,
                 jobs: &link.jobs,
+                adapter: &link.adapter,
             };
             publish_test_row(&link, Schedule::OneShot);
             let mut engine = TxEngine::new();
@@ -2911,8 +2938,13 @@ mod tests {
                 .get(&3)
                 .is_some_and(|row| row.error.is_some())
         });
-        // Disarm flag: engine and adapter disarm.
+        // The UI-side disarm reaches the adapter at once (no capture-thread
+        // round trip): the handle is disarmed before the call returns.
+        let handle = tx.adapter.lock().unwrap().clone().expect("adapter handle");
+        assert!(handle.is_armed());
         tx.request_disarm();
+        assert!(!handle.is_armed(), "adapter disarmed synchronously");
+        // Disarm flag: engine follows on the capture thread.
         wait_until("disarm", || !tx.status().armed);
         wait_until("adapter disarmed", || {
             capture

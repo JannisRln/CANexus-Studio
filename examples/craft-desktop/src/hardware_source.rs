@@ -421,12 +421,20 @@ impl<B: TxBackend> TxBridge<B> {
         for emission in emissions {
             if let Err(fault) = self.backend.submit(emission.request, emission.frame) {
                 engine.fail(emission.request, fault.failure());
-                engine.note(&format!("Hardware TX: {}", describe_tx_fault(fault)));
-                if fault == TxFault::Disconnected {
-                    self.backend.disarm();
-                    engine.force_disarm(&describe_tx_fault(fault), now);
-                }
+                self.fail_note(engine, fault, now);
             }
+        }
+    }
+
+    /// Shows a refusal; bus-off and disconnect also disarm the adapter and
+    /// the engine, so nothing keeps transmitting into a dead bus.
+    fn fail_note(&self, engine: &mut TxEngine, fault: TxFault, now: Duration) {
+        let text = format!("Hardware TX: {}", describe_tx_fault(fault));
+        if matches!(fault, TxFault::Disconnected | TxFault::BusOff) {
+            self.backend.disarm();
+            engine.force_disarm(&format!("{text}. Transmission was disarmed."), now);
+        } else {
+            engine.note(&text);
         }
     }
 
@@ -439,7 +447,7 @@ impl<B: TxBackend> TxBridge<B> {
                 Ok(()) => engine.confirm_host(report.request, now),
                 Err(fault) => {
                     engine.fail(report.request, fault.failure());
-                    engine.note(&format!("Hardware TX: {}", describe_tx_fault(fault)));
+                    self.fail_note(engine, fault, now);
                 }
             }
         }
@@ -454,6 +462,14 @@ impl<B: TxBackend> TxBridge<B> {
                 now,
             );
         }
+    }
+}
+
+impl TxBridge<TxHandle> {
+    /// A clone of the adapter handle, for the UI-side immediate disarm.
+    #[must_use]
+    pub fn backend_handle(&self) -> TxHandle {
+        self.backend.clone()
     }
 }
 
@@ -1001,6 +1017,33 @@ mod tests {
         bridge.execute(&mut engine, emissions, now);
         assert!(!engine.is_armed());
         assert!(!bridge.backend().is_armed());
+    }
+
+    #[test]
+    fn bus_off_forces_disarm_of_adapter_and_engine_with_a_notice() {
+        let bridge = TxBridge::new(Mock::default());
+        let mut engine = TxEngine::with_target(&target());
+        let now = Duration::ZERO;
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        *bridge.backend().refuse.borrow_mut() = Some(TxFault::BusOff);
+        bridge.apply(&mut engine, TxCommand::Start { row: 1, job: job() }, now);
+        let emissions = engine.step(now, 8);
+        bridge.execute(&mut engine, emissions, now);
+        assert!(!engine.is_armed() && !bridge.backend().is_armed());
+        let status = engine.snapshot();
+        assert_eq!(status.forced_disarms, 1);
+        assert!(status.notice.unwrap().contains("bus-off"));
+        // The same through an asynchronous report.
+        bridge.apply(&mut engine, TxCommand::Arm(true), now);
+        bridge.apply(&mut engine, TxCommand::Start { row: 2, job: job() }, now);
+        let emissions = engine.step(now, 8);
+        bridge.backend().reports.borrow_mut().push_back(TxReport {
+            request: emissions[0].request,
+            at: Instant::now(),
+            result: Err(TxFault::BusOff),
+        });
+        bridge.pump_reports(&mut engine, now);
+        assert!(!engine.is_armed() && !bridge.backend().is_armed());
     }
 
     #[test]

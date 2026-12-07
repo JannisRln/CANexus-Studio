@@ -6,7 +6,8 @@ disarmed at every session start and never persisted (DEV-DEC-016).
 
 ## 1. Build (Windows x64)
 
-Prerequisites: Vector driver + XL Driver Library runtime (`vxlapi64.dll`),
+Prerequisites (`vxlapi64.dll` must be resolvable by the Windows loader, see
+the Windows developer guide in DEV-010-vector-pcan.md): Vector driver + XL Driver Library runtime (`vxlapi64.dll`),
 Vector XL Driver Library SDK (headers, `vxlapi64.lib`), Visual Studio 2022
 Build Tools, CMake >= 3.18, Rust 1.100.
 
@@ -34,8 +35,9 @@ hardware_probe -- vector`.
    Check the health line: `running (Listen-only) | RX n | driver overflow
    reports 0 | bus status events ...`. Rows must appear in Trace.
 3. Trace: switch chronological and fixed mode; column filters (ID, channel,
-   time); sorting; **Freeze view** / Resume; **Follow**. Time column is whole
-   ms of the driver clock (arbitrary epoch), not wall clock.
+   time); sorting; **Freeze view** / Resume; **Follow**. Time and Cycle columns are
+   whole ms (converted from the clock resolution, also for imported files);
+   hardware time is the driver clock (arbitrary epoch), not wall clock.
 4. Project DBC: open the project (`canexus.toml`) with its DBC; confirm
    decoded signals (Signals panel, Plot) match a reference tool (CANoe/CANalyzer
    on the same bus, or a known generator).
@@ -53,9 +55,11 @@ hardware_probe -- vector`.
 10. Echo check: each sent frame appears as a **Tx** row in Trace with a
     hardware timestamp (the bus echo; the app does not synthesize a second
     one). Confirm the second node saw the frames.
-11. **Disarm**: jobs stop, health `TX disarmed`. Re-arm, then Stop capture:
+11. **Disarm**: untick **Arm TX (real bus)** (the adapter is disarmed
+    immediately; queued frames are not sent) or use **Stop all** to stop jobs
+    while staying armed. Health shows `TX disarmed`. Re-arm, then Stop capture:
     the adapter must be disarmed (health after stop) and the next session
-    starts disarmed.
+    starts disarmed. A bus-off report also disarms with a notice.
 12. Optional: unplug the cable (bus status events grow), unplug the device
     (capture stops with a fault message; TX is disarmed).
 

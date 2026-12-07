@@ -80,6 +80,8 @@ pub struct SendPanel {
     armed: bool,
     /// Forced disarms already applied (see `TxStatus::forced_disarms`).
     seen_forced: u32,
+    /// Refused arms already applied (see `TxStatus::refused_arms`).
+    seen_refused: u32,
     message: Option<String>,
     picker_filter: String,
     /// Path typed for the send list file buttons.
@@ -120,6 +122,7 @@ impl SendPanel {
             next_id: 1,
             armed: false,
             seen_forced: 0,
+            seen_refused: 0,
             message: None,
             picker_filter: String::new(),
             list_path: String::new(),
@@ -143,6 +146,7 @@ impl SendPanel {
     pub fn reset_session(&mut self) {
         self.armed = false;
         self.seen_forced = 0;
+        self.seen_refused = 0;
         self.status = TxStatus::default();
         self.sequences.reset_session();
         self.published_rows.clear();
@@ -471,6 +475,12 @@ impl SendPanel {
             self.armed = false;
         }
         self.seen_forced = status.forced_disarms;
+        if status.refused_arms != self.seen_refused {
+            // The adapter refused the optimistic arm: reset the checkbox.
+            self.armed = false;
+            self.message = status.notice.clone();
+        }
+        self.seen_refused = status.refused_arms;
         self.sequences.set_status(&status);
         self.status = status;
     }
@@ -1103,6 +1113,21 @@ mod tests {
             message.can_id,
             std::sync::Arc::clone(&message.message),
         )
+    }
+
+    #[test]
+    fn a_refused_arm_resets_the_checkbox_and_shows_the_reason() {
+        let (link, _receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.set_armed(Some(&link), true);
+        assert!(panel.armed, "optimistic until the worker answers");
+        panel.set_status(TxStatus {
+            refused_arms: 1,
+            notice: Some("listen-only".into()),
+            ..TxStatus::default()
+        });
+        assert!(!panel.armed);
+        assert_eq!(panel.message.as_deref(), Some("listen-only"));
     }
 
     #[test]

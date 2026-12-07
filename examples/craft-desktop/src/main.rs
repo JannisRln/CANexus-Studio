@@ -1294,7 +1294,8 @@ fn inspector(
     ui.heading(format!("0x{:X}", event.value.id().raw()));
     ui.label(format!(
         "Sequence {} · {} ms",
-        event.id.sequence, event.timestamp.ticks
+        event.id.sequence,
+        trace_controls::timestamp_ms(&event.timestamp)
     ));
     ui.label(format!(
         "CAN {} · {:?} · {}",
