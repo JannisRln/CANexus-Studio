@@ -2061,7 +2061,16 @@ fn run(
     })?;
     // Final (not live) snapshot; an early error return publishes it on drop.
     drop(bus_stats);
-    canopen.tick(clock.elapsed(), upstream_loss(session, &receiver));
+    let final_loss = final_status
+        .sources
+        .first()
+        .map_or(0, |source| source.ingest.rejected_events)
+        .saturating_add(
+            receiver
+                .status()
+                .map_or(0, |status| status.delivery.dropped_events),
+        );
+    canopen.tick(clock.elapsed(), final_loss);
     drop(canopen);
     if let Some(spill) = &spill {
         // Bounded: a stuck disk must not keep the worker from finishing. The
