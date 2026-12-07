@@ -41,6 +41,7 @@ use crate::send_engine::{
 
 /// Default desktop channel id of the first hardware channel. The physical
 /// channels replace the two virtual demo channels for the session.
+#[cfg(test)]
 pub const HARDWARE_CHANNEL: u32 = 0;
 
 /// Most hardware channels one capture can open (CAN 1..CAN 8).
@@ -249,16 +250,6 @@ impl HardwareRequest {
     /// The first violated rule as a readable message.
     pub fn validate(&self) -> Result<(), String> {
         validate_assignment(&self.channels)
-    }
-
-    /// Short label for status lines and the arm indicator.
-    #[must_use]
-    pub fn label(&self) -> String {
-        self.channels
-            .iter()
-            .map(ChannelRequest::label)
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     /// The transmit target of this request.
@@ -518,6 +509,7 @@ pub struct TxBridge<B: TxBackend> {
 impl<B: TxBackend> TxBridge<B> {
     /// A bridge over one transmit-capable channel mapped to desktop channel
     /// [`HARDWARE_CHANNEL`] (always starts disarmed on the adapter side).
+    #[cfg(test)]
     pub fn new(backend: B) -> Self {
         Self::with_channels(vec![BridgeChannel {
             channel: HARDWARE_CHANNEL,
@@ -932,13 +924,8 @@ impl HardwareUi {
         matches!(self.discovery, Discovery::Running(..))
     }
 
-    /// The per-channel setups (aligned with the discovered channels).
-    #[must_use]
-    pub fn setups(&self) -> &[ChannelSetup] {
-        &self.setups
-    }
-
-    /// Mutable per-channel setups (tests and the setup panel).
+    /// Mutable per-channel setups (tests).
+    #[cfg(test)]
     pub fn setups_mut(&mut self) -> &mut [ChannelSetup] {
         &mut self.setups
     }

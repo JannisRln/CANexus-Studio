@@ -546,12 +546,12 @@ mod tests {
         assert!(sequence.build(&rows()).is_err());
         // A disabled-channel inline frame is refused too.
         let mut inline = SendRow::new_frame(0);
-        inline.channel = 7;
+        inline.channel = MAX_DESKTOP_CHANNELS;
         let bad = draft(vec![StepDraft::Send(FrameSource::Inline(Box::new(inline)))]);
         assert!(bad.validate(&rows()).step_errors[0]
             .as_ref()
             .unwrap()
-            .contains("virtual"));
+            .contains("not a desktop channel"));
         // Invalid frame text reports the row error without panicking.
         let mut text = SendRow::new_frame(0);
         text.data_text = "zz".into();

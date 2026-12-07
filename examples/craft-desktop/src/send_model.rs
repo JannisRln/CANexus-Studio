@@ -624,8 +624,11 @@ mod tests {
         row.enabled = false;
         assert!(row.build_job().is_err());
         row.enabled = true;
-        row.channel = 7;
-        assert!(row.build_job().unwrap_err().contains("virtual"));
+        row.channel = MAX_DESKTOP_CHANNELS;
+        assert!(row
+            .build_job()
+            .unwrap_err()
+            .contains("not a desktop channel"));
     }
 
     #[test]
