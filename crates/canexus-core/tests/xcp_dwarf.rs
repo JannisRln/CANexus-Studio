@@ -1595,12 +1595,13 @@ mod calibration_tests {
                     TimestampOrigin::Synthetic
                 )
                 .unwrap());
-            third.invalidate(&mut scheduler);
+            scheduler.stop_all();
+            assert_eq!(third.tick(&mut scheduler, NOW), Err(Error::SchedulerLost));
             assert_eq!(third.phase(), Phase::Idle);
             assert_eq!(third.state(), State::RecoveryRequired);
             assert_eq!(
                 third.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW),
-                Err(Error::RecoveryRequired)
+                Err(Error::SchedulerLost)
             );
         }
 
