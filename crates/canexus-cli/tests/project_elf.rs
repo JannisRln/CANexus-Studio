@@ -443,7 +443,12 @@ fn compare_two_worktrees_reports_relocation_and_changed_representation() {
     let pa = a.project(&dwarf_fixture(0x2000));
     let pb = b.project(&dwarf_fixture(0x4000));
     let selector = [
-        "motor", "--unit", "motor.c", "--root-scope", "--member", "speed",
+        "motor",
+        "--unit",
+        "motor.c",
+        "--root-scope",
+        "--member",
+        "speed",
     ];
     let report = success(&compare_run(&cwd.0, &pa, "0", &pb, "0", &selector));
     assert!(report.contains("before address-candidate=0x2004"));
@@ -471,7 +476,12 @@ fn compare_explicit_indices_and_independent_resolution_failures() {
     .unwrap();
     fs::write(dir.0.join("second.elf"), dwarf_fixture(0x3000)).unwrap();
     let report = success(&compare_run(
-        &dir.0, &path, "0", &path, "1", &["table", "--element", "1,2"],
+        &dir.0,
+        &path,
+        "0",
+        &path,
+        "1",
+        &["table", "--element", "1,2"],
     ));
     assert!(report.contains("after elf-index=1"));
     assert!(report.contains("outcome=AddressOnly"));
