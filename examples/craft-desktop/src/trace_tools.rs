@@ -295,7 +295,7 @@ impl TraceTools {
         }
     }
 
-    fn is_active(ctx: &egui::Context, panel: Panel) -> bool {
+    pub(crate) fn is_active(ctx: &egui::Context, panel: Panel) -> bool {
         ctx.data(|data| data.get_temp::<Panel>(active_panel_id()))
             .unwrap_or(Panel::Trace)
             == panel

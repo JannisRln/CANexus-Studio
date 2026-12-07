@@ -53,6 +53,9 @@ pub struct RecordingUi {
     open_job: Option<OpenJob>,
     open_message: Option<String>,
     offline: Option<OfflineSession>,
+    /// File identity of the recording being opened / open (bookmark key).
+    pending_identity: Option<crate::trace_bookmarks::RecordingKey>,
+    identity: Option<crate::trace_bookmarks::RecordingKey>,
     seek_drag: Option<f32>,
     range_start_text: String,
     range_end_text: String,
@@ -73,6 +76,8 @@ impl RecordingUi {
             open_job: None,
             open_message: None,
             offline: None,
+            pending_identity: None,
+            identity: None,
             seek_drag: None,
             range_start_text: String::new(),
             range_end_text: String::new(),
@@ -97,6 +102,13 @@ impl RecordingUi {
     #[must_use]
     pub fn is_offline_open(&self) -> bool {
         self.offline.is_some()
+    }
+
+    /// File identity of the open recording; `None` if it cannot be determined
+    /// (for example a directory set), in which case bookmarks stay session-only.
+    #[must_use]
+    pub(crate) fn offline_identity(&self) -> Option<&crate::trace_bookmarks::RecordingKey> {
+        self.identity.as_ref().filter(|_| self.offline.is_some())
     }
 
     /// Snapshot of the open offline recording; `None` selects the live Trace.
@@ -135,6 +147,7 @@ impl RecordingUi {
                 match OfflineSession::start_with_signals(opened, self.signals.clone()) {
                     Ok(session) => {
                         self.offline = Some(session);
+                        self.identity = self.pending_identity.take();
                         self.open_message = None;
                         self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
@@ -308,7 +321,11 @@ impl RecordingUi {
     fn begin_open(&mut self) {
         self.open_message = None;
         self.open_job = None;
-        match OpenJob::start(PathBuf::from(self.open_path.trim())) {
+        let path = PathBuf::from(self.open_path.trim());
+        self.pending_identity = crate::trace_bookmarks::RecordingKey::of(&path)
+            .ok()
+            .filter(|_| path.is_file());
+        match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
         }
@@ -495,6 +512,7 @@ impl RecordingUi {
         }
         if close {
             self.offline = None;
+            self.identity = None;
             self.reset_replay_inputs();
             return Some(ViewChange::SourceSwitched);
         }

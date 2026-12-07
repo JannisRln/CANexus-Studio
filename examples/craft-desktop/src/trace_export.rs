@@ -623,7 +623,7 @@ pub(crate) fn run_export(
 /// Moves the finished temporary file to its final name. Without `overwrite`
 /// the target is claimed atomically (a hard link fails if it exists), so a
 /// file created meanwhile is never replaced.
-fn publish(part: &Path, target: &Path, overwrite: bool) -> Result<(), ExportError> {
+pub(crate) fn publish(part: &Path, target: &Path, overwrite: bool) -> Result<(), ExportError> {
     const APPEARED: &str =
         "The file appeared while exporting; enable \"Replace existing file\" to overwrite it";
     if overwrite {
