@@ -125,6 +125,7 @@ pub struct CanCalibration<'a> {
     now: Duration,
     flight: Option<Flight>,
     bound_context: Option<TxContext>,
+    stop_generation: Option<u64>,
     logical_endpoint: u64,
 }
 
@@ -153,6 +154,7 @@ impl<'a> CanCalibration<'a> {
             now: Duration::ZERO,
             flight: None,
             bound_context: None,
+            stop_generation: None,
             logical_endpoint,
         })
     }
@@ -205,6 +207,13 @@ impl<'a> CanCalibration<'a> {
             return self.fail(scheduler, Error::ClockMovedBackwards);
         }
         self.now = now;
+        if scheduler.is_disposed()
+            || self
+                .stop_generation
+                .is_some_and(|generation| generation != scheduler.stop_generation())
+        {
+            return self.fail(scheduler, Error::SchedulerLost);
+        }
         if let Some(flight) = self.flight {
             if now > flight.deadline {
                 return self.fail(scheduler, Error::Timeout(flight.phase()));
@@ -218,7 +227,8 @@ impl<'a> CanCalibration<'a> {
 
     /// Revoke stale live authorization between host callbacks. The host must
     /// increment its revision on any arm/binding/ownership replacement and
-    /// notify all owners on central stop even after an adapter confirmation.
+    /// notify owners on adapter or route changes. Central scheduler stop
+    /// and disposal are also checked by tick, including after confirmation.
     pub fn update_context(
         &mut self,
         context: TxContext,
@@ -287,6 +297,7 @@ impl<'a> CanCalibration<'a> {
             Err(error) => return self.fail(scheduler, Error::Scheduler(error)),
         };
         self.bound_context = Some(context);
+        self.stop_generation = Some(scheduler.stop_generation());
         self.flight = Some(Flight {
             job,
             frame,
