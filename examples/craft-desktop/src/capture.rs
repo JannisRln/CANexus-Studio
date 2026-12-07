@@ -2,7 +2,7 @@ use crate::{
     bus_stats::{BusStatsCollector, BusStatsSnapshot, ChannelSetup, PublishOnDrop},
     hardware_source::{
         bus_off_active, fatal_text, BridgeChannel, ChannelRequest, HardwareRequest, HardwareStatus,
-        TxBridge,
+        TxBridge, VECTOR_BACKEND,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
@@ -12,7 +12,8 @@ use crate::{
 };
 use canexus_core::{
     app_service::{
-        AppService, Command, Origin, Permission, Reply, Scope, SessionHandle, SERVICE_VERSION,
+        AppService, Command, Origin, Permission, PhysicalStartError, PhysicalStartRequest,
+        PhysicalStarter, Reply, Scope, ServiceError, SessionHandle, SERVICE_VERSION,
     },
     can::CanFrame,
     event::{ChannelId, EventDirection, Observed},
@@ -21,7 +22,7 @@ use canexus_core::{
     },
     recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{
-        provider::{CaptureProviders, ProviderId, StartedProvider},
+        provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
         CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
     },
     statistics::bus_load::BusBitrates,
@@ -1443,15 +1444,40 @@ fn apply_command(
 /// Wait granularity of a hardware session (reports and health).
 const HARDWARE_WAIT: Duration = Duration::from_millis(2);
 
-/// Owns either an authorized virtual provider or the existing physical capture
-/// runtime. Physical device selection/arming is not part of the virtual app
-/// service contract and continues through the hardware bridge.
-enum CaptureRuntime {
-    Virtual {
-        service: Box<AppService>,
-        handle: SessionHandle,
-    },
-    Physical(CaptureSession),
+/// Start hook of the Vector XL backend for the application service.
+///
+/// It only creates the typed capture session that will receive frames. The
+/// service has authorized the exact endpoints first; the driver is loaded and
+/// the channels are opened afterwards by [`start_hardware`], never here, and
+/// no device is probed. The service owns no driver handle.
+struct VectorStarter;
+
+impl PhysicalStarter for VectorStarter {
+    fn backend(&self) -> &'static str {
+        VECTOR_BACKEND
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Can
+    }
+
+    fn start(
+        &self,
+        request: PhysicalStartRequest<'_>,
+    ) -> Result<StartedProvider, PhysicalStartError> {
+        CaptureSession::start(request.config, request.budget, request.sources)
+            .map(StartedProvider::Can)
+            .map_err(|error| PhysicalStartError(format!("Cannot start capture: {error:?}")))
+    }
+}
+
+/// Owns the capture session behind the application service. Both the virtual
+/// fixture and physical Vector capture start through an exact, audited GUI
+/// grant. The service has no arm or transmit command: transmission stays
+/// governed by DEV-DEC-016 in the scheduler and the hardware bridge.
+struct CaptureRuntime {
+    service: Box<AppService>,
+    handle: SessionHandle,
 }
 
 impl CaptureRuntime {
@@ -1460,16 +1486,16 @@ impl CaptureRuntime {
         config: SessionConfig,
         budget: BatchBudget,
     ) -> Result<Self, String> {
-        if matches!(source, CaptureSource::Hardware(_)) {
-            return CaptureSession::start(config, budget, &[SOURCE])
-                .map(Self::Physical)
-                .map_err(|error| format!("Cannot start capture: {error:?}"));
-        }
         let mut service = Box::new(AppService::new(
             CaptureProviders::new(false),
             config,
             budget,
         ));
+        if matches!(source, CaptureSource::Hardware(_)) {
+            service
+                .register_physical(Box::new(VectorStarter))
+                .map_err(|error| format!("Cannot register hardware backend: {error:?}"))?;
+        }
         let project = service
             .open_project(&[SOURCE])
             .map_err(|error| format!("Cannot bind capture project: {error:?}"))?;
@@ -1480,53 +1506,64 @@ impl CaptureRuntime {
                 Instant::now() + Duration::from_secs(60),
             )
             .map_err(|error| format!("Cannot bind capture client: {error:?}"))?;
-        // The local GUI requested the virtual capture. No physical or TX
-        // permission follows from this explicit fixture start.
-        service
-            .grant(
-                client,
-                Scope::Project(project),
-                Permission::StartCapture(ProviderId::VirtualCan),
-            )
-            .map_err(|error| format!("Cannot authorize virtual capture: {error:?}"))?;
-        let Reply::Started(handle) = service
-            .dispatch(
-                client,
-                SERVICE_VERSION,
+        // The local GUI explicitly requested this capture. A grant covers the
+        // exact provider or each selected device channel and its open mode;
+        // no TX arming or other permission follows from it.
+        let command = match source {
+            CaptureSource::Virtual => {
+                service
+                    .grant(
+                        client,
+                        Scope::Project(project),
+                        Permission::StartCapture(ProviderId::VirtualCan),
+                    )
+                    .map_err(|error| format!("Cannot authorize virtual capture: {error:?}"))?;
                 Command::StartCapture {
                     project,
                     provider: ProviderId::VirtualCan,
-                },
-            )
-            .map_err(|error| format!("Cannot start virtual capture: {error:?}"))?
+                }
+            }
+            CaptureSource::Hardware(request) => {
+                let selection = request.selection()?;
+                for endpoint in selection.endpoints() {
+                    service
+                        .grant(
+                            client,
+                            Scope::Project(project),
+                            Permission::StartPhysical(*endpoint),
+                        )
+                        .map_err(|error| format!("Cannot authorize capture: {error:?}"))?;
+                }
+                Command::StartPhysical { project, selection }
+            }
+        };
+        let Reply::Started(handle) =
+            service
+                .dispatch(client, SERVICE_VERSION, command)
+                .map_err(|error| match error {
+                    ServiceError::Physical(PhysicalStartError(message)) => message,
+                    error => format!("Cannot start capture: {error:?}"),
+                })?
         else {
-            return Err("Virtual capture returned unexpected service reply".into());
+            return Err("Capture start returned unexpected service reply".into());
         };
         // The worker is the owner, not a long-lived remote client. Its safety
         // stop must remain available independently of client lifetime.
         service.disconnect(client);
-        Ok(Self::Virtual { service, handle })
+        Ok(Self { service, handle })
     }
 
     fn session(&self) -> &CaptureSession {
-        match self {
-            Self::Virtual { service, handle } => {
-                let Some(StartedProvider::Can(session)) = service.capture(*handle) else {
-                    unreachable!("running virtual CAN session")
-                };
-                session
-            }
-            Self::Physical(session) => session,
-        }
+        let Some(StartedProvider::Can(session)) = self.service.capture(self.handle) else {
+            unreachable!("running CAN capture session")
+        };
+        session
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
-        match self {
-            Self::Virtual { service, handle } => service
-                .stop_capture(*handle)
-                .map_err(|error| format!("Cannot stop virtual capture: {error:?}")),
-            Self::Physical(session) => Ok(session.stop()),
-        }
+        self.service
+            .stop_capture(self.handle)
+            .map_err(|error| format!("Cannot stop capture: {error:?}"))
     }
 }
 
@@ -3476,6 +3513,10 @@ mod tests {
         let shim = std::env::var_os("CANEXUS_TEST_SHIM")
             .map(PathBuf::from)
             .expect("CANEXUS_TEST_SHIM names the mock shim");
+        mock_request_with(shim, modes)
+    }
+
+    fn mock_request_with(shim: PathBuf, modes: &[OpenMode]) -> HardwareRequest {
         HardwareRequest {
             driver: crate::hardware_source::DriverSource::Shim(shim),
             channels: modes
@@ -3497,6 +3538,88 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn pure_hardware_request(modes: &[OpenMode]) -> HardwareRequest {
+        // The service start hook never loads the driver, so no shim is needed.
+        let mut request = mock_request_with(PathBuf::from("unused-shim"), modes);
+        for (index, channel) in request.channels.iter_mut().enumerate() {
+            channel.device.channel = 42 + u32::try_from(index).unwrap();
+        }
+        request
+    }
+
+    fn runtime_config() -> SessionConfig {
+        SessionConfig {
+            ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).unwrap(),
+            flush_after: Duration::from_millis(15),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::RealTime,
+        }
+    }
+
+    #[test]
+    fn hardware_start_goes_through_the_service_hook_and_is_audited() {
+        use canexus_core::app_service::AuditAction;
+        let request = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::Transmit]);
+        let selection = request.selection().unwrap();
+        assert_eq!(selection.endpoints().len(), 2);
+        assert!(!selection.endpoints()[0].transmit_capable);
+        assert!(selection.endpoints()[1].transmit_capable);
+        let mut runtime = CaptureRuntime::start(
+            &CaptureSource::Hardware(request),
+            runtime_config(),
+            BatchBudget::new(1 << 20),
+        )
+        .unwrap();
+        let handle = runtime.handle;
+        let mut grants = 0;
+        let mut started = false;
+        for entry in runtime.service.audit() {
+            assert_eq!(entry.outcome, Ok(()));
+            match entry.action {
+                AuditAction::Grant(_, Permission::StartPhysical(e)) => {
+                    assert_eq!(e.backend, VECTOR_BACKEND);
+                    grants += 1;
+                }
+                AuditAction::Command(Command::StartPhysical { .. }) => {
+                    assert_eq!(entry.origin, Some(Origin::Gui));
+                    assert_eq!(entry.session, Some(handle));
+                    started = true;
+                }
+                AuditAction::Disconnect => {}
+                other => panic!("unexpected audit action {other:?}"),
+            }
+        }
+        assert_eq!(grants, 2, "one grant per endpoint");
+        assert!(started);
+        // The typed session is live and stops through the audited owner path.
+        let _ = runtime.session().input();
+        runtime.stop().unwrap();
+        assert!(runtime
+            .service
+            .audit()
+            .any(|e| e.action == AuditAction::OwnerStop(handle) && e.outcome == Ok(())));
+        assert_eq!(
+            runtime.stop().unwrap_err(),
+            "Cannot stop capture: Rejected(StaleHandle)"
+        );
+    }
+
+    #[test]
+    fn invalid_hardware_selection_is_refused_before_any_session_exists() {
+        let mut request = pure_hardware_request(&[OpenMode::ListenOnly]);
+        request.channels.clear();
+        assert!(CaptureRuntime::start(
+            &CaptureSource::Hardware(request),
+            runtime_config(),
+            BatchBudget::new(1 << 20),
+        )
+        .is_err());
+        // Two desktop channels on one device channel need one grant.
+        let mut shared = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
+        shared.channels[1].device = shared.channels[0].device;
+        assert_eq!(shared.selection().unwrap().endpoints().len(), 1);
     }
 
     fn start_hardware_capture(mode: OpenMode) -> (Capture, Arc<Mutex<Snapshot>>) {
