@@ -4,7 +4,13 @@
 //! host supplies one shared scheduler, live authorization and a synchronized
 //! receive boundary. This module owns no thread, socket or hardware handle.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use crate::{
     can::CanFrame,
@@ -26,6 +32,53 @@ use super::{
 /// Absolute bound on the number of registered routes and early RX buffers.
 pub const MAX_SESSIONS: usize = 64;
 
+/// Shared, irreversible validity of one immutable artifact snapshot.
+/// Only the trusted host/resource owner creates or revokes this token.
+/// Revocation does not itself execute scheduler or adapter operations.
+#[derive(Clone, Debug)]
+pub struct ArtifactValidity(Arc<AtomicBool>);
+
+impl Default for ArtifactValidity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArtifactValidity {
+    /// Creates a fresh, independent validity token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// True until the resource owner observes a change or closes its scope.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Permanently revokes the snapshot, including every cloned token.
+    /// The caller must wake the host to withdraw outstanding work promptly.
+    pub fn invalidate(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Immutable artifact bytes and their owner-managed validity token.
+/// Construct only from the same trusted snapshot; this is not TX permission.
+pub struct GuardedArtifact<'a> {
+    bytes: &'a [u8],
+    validity: ArtifactValidity,
+}
+
+impl<'a> GuardedArtifact<'a> {
+    /// Associates immutable bytes with their resource owner's token.
+    #[must_use]
+    pub fn new(bytes: &'a [u8], validity: ArtifactValidity) -> Self {
+        Self { bytes, validity }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Capacity,
@@ -34,6 +87,8 @@ pub enum Error {
     UnknownEndpoint,
     ReservedRoute,
     MissingContext,
+    /// A project resource owner revoked the immutable artifact snapshot.
+    ArtifactChanged,
     DuplicateTerminal,
     Lifecycle(can_lifecycle::Error),
 }
@@ -144,6 +199,8 @@ pub struct SessionView {
     pub phase: Phase,
     pub pending: Option<CommandKind>,
     pub compatibility: Compatibility,
+    /// False after a guarded artifact has been revoked, even before tick.
+    pub artifact_current: bool,
     pub deadline: Option<Duration>,
 }
 
@@ -151,12 +208,35 @@ struct Slot<'a> {
     id: u64,
     route: CanEndpoint,
     owner: CanCalibration<'a>,
+    validity: Option<ArtifactValidity>,
     // At most one terminal packet can precede its adapter report. A second
     // is a correlation failure, not another queue entry.
     early: Option<Observed<CanFrame>>,
 }
 
 impl Slot<'_> {
+    fn artifact_current(&self) -> bool {
+        self.validity
+            .as_ref()
+            .is_none_or(ArtifactValidity::is_current)
+    }
+
+    fn require_artifact(&self) -> Result<(), Failure> {
+        if self.artifact_current() {
+            Ok(())
+        } else {
+            Err(Failure::at(self.id, Error::ArtifactChanged))
+        }
+    }
+
+    fn check_artifact(&mut self, scheduler: &mut TxScheduler) -> Result<(), Failure> {
+        if let Err(error) = self.require_artifact() {
+            self.invalidate(scheduler);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn invalidate(&mut self, scheduler: &mut TxScheduler) {
         self.early = None;
         self.owner.invalidate(scheduler);
@@ -168,6 +248,7 @@ impl Slot<'_> {
         scheduler: &mut TxScheduler,
         now: Duration,
     ) -> Result<Option<Notice>, Failure> {
+        self.check_artifact(scheduler)?;
         let event = match self.owner.receive(&frame, scheduler, now) {
             Ok(event) => event,
             Err(error) => {
@@ -175,6 +256,7 @@ impl Slot<'_> {
                 return Err(Failure::lifecycle(self.id, error));
             }
         };
+        self.check_artifact(scheduler)?;
         let notice = event.map(|event| Notice {
             endpoint: self.id,
             outcome: event.into(),
@@ -214,7 +296,42 @@ impl<'a> CanHost<'a> {
         config: calibration::Config<'a>,
         timeouts: Timeouts,
     ) -> Result<(), Failure> {
+        self.register_inner(route, artifact, None, definitions, config, timeouts)
+    }
+
+    /// Registers project-backed bytes whose validity is checked at each
+    /// host boundary. The owner must wake/tick the host after revocation.
+    pub fn register_guarded(
+        &mut self,
+        route: CanEndpoint,
+        artifact: GuardedArtifact<'a>,
+        definitions: Definitions,
+        config: calibration::Config<'a>,
+        timeouts: Timeouts,
+    ) -> Result<(), Failure> {
+        self.register_inner(
+            route,
+            artifact.bytes,
+            Some(artifact.validity),
+            definitions,
+            config,
+            timeouts,
+        )
+    }
+
+    fn register_inner(
+        &mut self,
+        route: CanEndpoint,
+        artifact: &'a [u8],
+        validity: Option<ArtifactValidity>,
+        definitions: Definitions,
+        config: calibration::Config<'a>,
+        timeouts: Timeouts,
+    ) -> Result<(), Failure> {
         let id = config.endpoint;
+        if validity.as_ref().is_some_and(|token| !token.is_current()) {
+            return Err(Failure::at(id, Error::ArtifactChanged));
+        }
         if self.slots.len() == MAX_SESSIONS {
             return Err(Failure::at(id, Error::Capacity));
         }
@@ -238,10 +355,14 @@ impl<'a> CanHost<'a> {
             .map_err(|_| Failure::at(id, Error::Capacity))?;
         let owner = CanCalibration::new(route, artifact, definitions, config, timeouts)
             .map_err(|error| Failure::lifecycle(id, error))?;
+        if validity.as_ref().is_some_and(|token| !token.is_current()) {
+            return Err(Failure::at(id, Error::ArtifactChanged));
+        }
         self.slots.push(Slot {
             id,
             route,
             owner,
+            validity,
             early: None,
         });
         Ok(())
@@ -263,6 +384,7 @@ impl<'a> CanHost<'a> {
             phase: slot.owner.phase(),
             pending: slot.owner.pending_command(),
             compatibility: slot.owner.compatibility(),
+            artifact_current: slot.artifact_current(),
             deadline: slot.owner.deadline(),
         })
     }
@@ -284,7 +406,9 @@ impl<'a> CanHost<'a> {
         now: Duration,
     ) -> Result<JobId, Failure> {
         let slot = self.slot(context.endpoint)?;
+        slot.check_artifact(scheduler)?;
         let result = slot.owner.submit(operation, context, scheduler, auth, now);
+        slot.check_artifact(scheduler)?;
         if slot.owner.state() == State::RecoveryRequired {
             slot.early = None;
         }
@@ -298,6 +422,7 @@ impl<'a> CanHost<'a> {
         scheduler: &mut TxScheduler,
     ) -> Result<(), Failure> {
         let slot = self.slot(context.endpoint)?;
+        slot.check_artifact(scheduler)?;
         if let Err(error) = slot.owner.update_context(context, scheduler) {
             slot.invalidate(scheduler);
             return Err(Failure::lifecycle(slot.id, error));
@@ -306,8 +431,9 @@ impl<'a> CanHost<'a> {
     }
 
     pub fn acknowledge_mismatch(&mut self, endpoint: u64) -> Result<(), Failure> {
-        self.slot(endpoint)?
-            .owner
+        let slot = self.slot(endpoint)?;
+        slot.require_artifact()?;
+        slot.owner
             .acknowledge_mismatch()
             .map_err(|error| Failure::lifecycle(endpoint, error))
     }
@@ -335,6 +461,7 @@ impl<'a> CanHost<'a> {
             .iter_mut()
             .find(|slot| slot.owner.job() == Some(request.job))
         {
+            slot.check_artifact(scheduler)?;
             let Some(context) = context_for(slot.id) else {
                 slot.invalidate(scheduler);
                 return Err(Failure::at(slot.id, Error::MissingContext));
@@ -343,7 +470,10 @@ impl<'a> CanHost<'a> {
                 .owner
                 .authorize_dispatch(request, context, scheduler, auth, now)
             {
-                Ok(true) => Ok(Dispatch::Xcp { endpoint: slot.id }),
+                Ok(true) => {
+                    slot.check_artifact(scheduler)?;
+                    Ok(Dispatch::Xcp { endpoint: slot.id })
+                }
                 Ok(false) => {
                     slot.invalidate(scheduler);
                     Err(Failure::at(slot.id, Error::ReservedRoute))
@@ -384,6 +514,7 @@ impl<'a> CanHost<'a> {
         }) else {
             return Ok(Receive::Unrelated);
         };
+        slot.check_artifact(scheduler)?;
         if let Err(error) = slot.owner.tick(scheduler, now) {
             slot.invalidate(scheduler);
             return Err(Failure::lifecycle(slot.id, error));
@@ -429,6 +560,7 @@ impl<'a> CanHost<'a> {
         else {
             return Ok(Report::Unrelated);
         };
+        slot.check_artifact(scheduler)?;
         match slot.owner.confirm(request, scheduler, now, at, origin) {
             Ok(true) => {}
             Ok(false) => {
@@ -445,6 +577,7 @@ impl<'a> CanHost<'a> {
         } else {
             None
         };
+        slot.check_artifact(scheduler)?;
         Ok(Report::Confirmed {
             endpoint: slot.id,
             response,
@@ -466,6 +599,7 @@ impl<'a> CanHost<'a> {
         else {
             return Ok(false);
         };
+        slot.check_artifact(scheduler)?;
         let result = slot.owner.adapter_failed(request, failure, scheduler);
         slot.invalidate(scheduler);
         result.map_err(|error| Failure::lifecycle(slot.id, error))
@@ -478,6 +612,10 @@ impl<'a> CanHost<'a> {
         let mut failures = Vec::new();
         for slot in &mut self.slots {
             if slot.owner.state() == State::RecoveryRequired {
+                continue;
+            }
+            if let Err(error) = slot.check_artifact(scheduler) {
+                failures.push(error);
                 continue;
             }
             if let Err(error) = slot.owner.tick(scheduler, now) {
