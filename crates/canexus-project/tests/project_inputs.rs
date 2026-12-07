@@ -6,7 +6,9 @@ use std::{
     path::Path,
 };
 
-use canexus_project::{load, DiagnosticCode, LoadError, ProjectInstance, ResourceStatus};
+#[cfg(unix)]
+use canexus_project::LoadError;
+use canexus_project::{load, DiagnosticCode, ProjectInstance, ResourceStatus};
 
 fn manifest(root: &Path, entries: &str) -> std::path::PathBuf {
     let path = root.join("canexus.toml");
