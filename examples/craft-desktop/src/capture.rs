@@ -23,7 +23,7 @@ use canexus_core::{
 };
 use canexus_hardware::{
     worker::{CaptureWorker, WorkerConfig},
-    Adapter, OpenMode,
+    OpenMode,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -919,17 +919,13 @@ struct HardwareRuntime {
     last_publish: Duration,
 }
 
-/// Loads the shim, rediscovers the channel by identity and starts the
+/// Loads the driver, rediscovers the channel by identity and starts the
 /// hardware worker. Runs on the capture thread; the UI never waits for it.
 fn start_hardware(
     request: &HardwareRequest,
     input: canexus_core::session::TypedCaptureInput<CanFrame>,
 ) -> Result<HardwareRuntime, String> {
-    // SAFETY: the shim path came from `locate_shim` (operator-chosen
-    // environment variable or the executable's folder); the hardware crate's
-    // contract is a trusted CANexus ABI library.
-    let adapter = unsafe { Adapter::load(&request.shim) }
-        .map_err(|error| crate::hardware_source::describe_error(&error))?;
+    let adapter = request.driver.load()?;
     let devices = adapter
         .discover()
         .map_err(|error| crate::hardware_source::describe_error(&error))?;
@@ -2839,7 +2835,7 @@ mod tests {
             .map(PathBuf::from)
             .expect("CANEXUS_TEST_SHIM names the mock shim");
         HardwareRequest {
-            shim,
+            driver: crate::hardware_source::DriverSource::Shim(shim),
             device: Device {
                 channel: 42,
                 device_id: 123,

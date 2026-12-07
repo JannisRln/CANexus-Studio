@@ -6,15 +6,29 @@ this does not bypass their integration gates. No public SDK stabilization.
 
 ## Design
 
-Optional native SDK shims built separately with the manufacturer's installed
-headers and libraries; the Rust host dynamically loads an explicitly selected,
-trusted CANexus shim by absolute path. No vendor headers, DLLs or binaries
-are redistributed. The shim uses a fixed C ABI (revision 1), with SDK-specific
-types confined to C++. Only the hardware crate contains Rust unsafe code;
-the Core's existing forbid-unsafe policy remains unchanged. This is in-process,
-not an isolation/security boundary. No Python or IPC in the receive path.
+Two backends behind one internal abstraction (`Backend` / `Handle` in
+`canexus-hardware`); the public API (`Adapter`, `Channel`, `CaptureWorker`,
+`TxHandle`) is the same for both:
 
-- Vector XL: Windows; XL driver enumeration, init-access permission, Classic
+- **Vector: direct backend, no SDK, no shim.** The Rust crate loads the
+  installed driver library `vxlapi64.dll` (64-bit; 32-bit `vxlapi.dll` is out
+  of scope) at runtime with `libloading` and calls the XL API directly
+  (`Adapter::load_vector_driver`). All struct layouts and constants are
+  written in Rust (`src/vector/xl.rs`, mirrored from python-can's bindings,
+  see "Vector direct backend" below). No Vector header, `.lib`, MSVC or CMake is
+  needed to build or run; a CI-built `canexus-studio.exe` only needs the
+  Vector driver installed on the machine.
+- **PCAN (and the hardware-free mock): optional native shim** built separately
+  with the manufacturer's installed headers and libraries; the Rust host
+  dynamically loads an explicitly selected, trusted CANexus shim by absolute
+  path, through a fixed C ABI (revision 2) with SDK types confined to C++.
+
+No vendor headers, DLLs or binaries are redistributed. Only the hardware crate
+contains Rust unsafe code; the Core's forbid-unsafe policy is unchanged. This
+is in-process, not an isolation/security boundary. No Python or IPC in the
+receive path.
+
+- Vector XL (direct backend): Windows; XL driver enumeration, init-access permission, Classic
   and ISO FD timing, silent mode (listen) or normal mode (transmit), raw
   driver nanoseconds. If another application (for example CANoe) owns the
   channel, a listen-only open joins it in shared mode without applying the
@@ -32,8 +46,9 @@ not an isolation/security boundary. No Python or IPC in the receive path.
   The included capture worker retains independent fixed-size driver health,
   drains bounded work per iteration, reports failed session admission and stops
   on fatal status.
-  Driver-reported overflow has unknown count; if a frame arrives with a Vector
-  overflow flag it is discarded conservatively and not reported as a frame.
+  Driver-reported overflow has unknown count; a Vector frame carrying an
+  overflow flag is still delivered and the overflow is reported by the next
+  poll.
 - Vector transmission (ABI revision 2): see "Transmission" below. PCAN
   transmission is deliberately not implemented and refused with
   `status::UNSUPPORTED`. No automatic reconnect.
@@ -84,18 +99,20 @@ reported `Disarmed` without being sent. A worker opened with
   end guard flushes the queue and marks the worker faulted).
   `CaptureWorker::drop` only requests stop (no join, a hung driver must not
   block the caller); use `stop()` for a joined shutdown.
-- Overflow: an overflow indication arrives on a valid event; the shim returns
-  that event and reports the overflow on the next read. `XL_CAN_QUEUE_OVERFLOW`
-  is UNVERIFIED (python-can does not use it); check against the real header.
+- Overflow: an overflow indication arrives on a valid event; the backend
+  returns that event and reports the overflow on the next read.
+  `XL_CAN_QUEUE_OVERFLOW` (0x100 in `flagsChip`) is UNVERIFIED (python-can does
+  not use it): a wrong value would only affect overflow reporting.
   A V4 `TX_OK` with the TE flag is reported as bus health, not as a Tx echo.
   Transmit mode also calls `xlCanSetChannelMode(tx=1)` (TX receipts, V3 and
   V4) and fails the open if it is refused; `xlCanRequestChipState` is sent
   after activation so an already bus-off channel is noticed.
 - Timestamps: one clock domain per capture: Classic ports deliver the raw
-  event `timeStamp`, FD ports `timeStampSync`; do not compare them across
+  event `timeStamp`, FD ports the event timestamp at offset 24 (python-can's
+  `timeStamp`, the vendor header's `timeStampSync`); do not compare them across
   Classic and FD captures.
 - Listen-only is silent only when init access is granted; in shared mode the
-  owner's output mode applies and the shim changes nothing.
+  owner's output mode applies and the backend changes nothing.
 - Transmit mode sets normal output mode explicitly (the driver may keep a
   previous silent mode); listen mode sets silent mode explicitly when init
   access is granted.
@@ -106,7 +123,7 @@ reported `Disarmed` without being sent. A worker opened with
 ### API for the GUI/session layer
 
 ```rust
-let adapter = unsafe { Adapter::load(&locate_shim(Vendor::Vector).ok_or(..)?) }?;
+let adapter = unsafe { Adapter::load_vector_driver() }?;   // vxlapi64.dll, Error::DriverNotFound if absent
 let devices = adapter.discover()?;                 // Vec<Device>, rediscover before open
 let mut worker = CaptureWorker::start(adapter, WorkerConfig {
     device, timing, mode: OpenMode::Transmit /* or ListenOnly */,
@@ -125,40 +142,63 @@ worker.stop()?;                // closes the channel; joins the thread
 Open failures arrive asynchronously in `health().fault` (with
 `last_driver_status`; `status::describe` renders adapter statuses).
 
-## Windows developer guide (Vector VN16xx)
+## Vector direct backend (Windows, Vector VN16xx)
 
-Prerequisites: Windows 10/11 x64; Vector driver and XL Driver Library runtime
-(`vxlapi64.dll`, installed with the Vector Driver Setup) and a VN16xx
-connected; Vector XL Driver Library SDK (headers and `vxlapi64.lib`, from
-Vector's download area; not redistributed here); Visual Studio 2022 Build
-Tools (MSVC x64), CMake >= 3.18, Rust 1.100 (the CI toolchain).
+Prerequisites on the PC: Windows 10/11 x64 and the Vector driver setup (it
+installs `vxlapi64.dll`; if the DLL is missing install the free "XL Driver
+Library" from Vector). Nothing else: no SDK, headers, `.lib`, MSVC or CMake.
+Building from source needs only Rust 1.100.
+
+How the DLL is found (`Adapter::load_vector_driver`, `locate_vector_dll`):
+1. `CANEXUS_VECTOR_DLL`, an absolute path to an existing file (if set it is the
+   only candidate; an invalid value is an error, not a fallback);
+2. `%SystemRoot%\System32\vxlapi64.dll` (where the driver setup puts it);
+3. last resort on Windows: the plain name `vxlapi64.dll` through the standard
+   Windows DLL search.
+
+DLL planting consideration: step 3 uses the standard loader order, so a
+malicious `vxlapi64.dll` in the application directory or on `PATH` could be
+loaded when no trusted copy exists. Steps 1-2 avoid that; pin the file with
+`CANEXUS_VECTOR_DLL` where it matters. The working directory is never searched
+explicitly. `load_vector_driver` is `unsafe` (the vendor library is trusted).
+A missing DLL yields `Error::DriverNotFound`, shown in the desktop as "Vector
+driver library vxlapi64.dll not found - install the Vector driver / XL Driver
+Library".
+
+ABI source and conventions: struct layouts and constants mirror python-can
+4.6.1 (`can/interfaces/vector/xlclass.py`, `xldefine.py`, `xldriver.py`,
+`canlib.py`), written as `#[repr(C)]` / `#[repr(C, packed)]` Rust types.
+Functions use `extern "system"` (stdcall on 32-bit, the single x64
+convention); `XLstatus` is `i16`, `XLaccess` `u64`, `XLportHandle` `i32`,
+`c_ulong` is 32 bit (LLP64). `XLchannelConfig` is packed(1) (227 bytes);
+`XLdriverConfig` is 14576 bytes (python-can does not pack it; the offsets are
+identical because every member is `u32` or the byte-aligned packed array).
+Derivations of every size and offset are documented in the `layout` tests of
+`src/vector/xl.rs`, which run on Linux and Windows CI (key values: `XLevent`
+48, `XLcanRxEvent` 128 with the timestamp at offset 24 and tag data at 32,
+`XLcanTxEvent` 88, `XLcanFdConf` 40).
+
+Behaviour (ported from the former shim, independently reviewed): process-wide
+driver lease (`xlOpenDriver`/`xlCloseDriver` reference count, held across an
+open), discovery filter (CAN-capable via `XL_BUS_ACTIVE_CAP_CAN`,
+non-virtual, FD flag from `XL_CHANNEL_FLAG_CANFD_ISO_SUPPORT`), identity
+recheck on open, init-access handling, V3 port (16 KiB queue) for Classic and
+V4 port (256 KiB) for FD, `xlCanSetChannelBitrate` / `xlCanFdSetConfiguration`
+(80 MHz clock required), explicit output mode, `xlCanSetChannelMode(1, 0)` for
+TX receipts, `xlCanRequestChipState` after activation, polled receive with
+`XL_ERR_QUEUE_IS_EMPTY`, DLC clamping, extended-ID bit 31, EDL/BRS/ESI/RTR/EF/TE
+flags, TX echo as Tx direction, bus-off as health and non-blocking transmit
+with queue-full outcome.
+
+Testing without hardware: a fake XL function table (plain Rust `extern
+"system"` functions over scripted state, injected instead of a loaded
+library) drives the whole backend in `src/vector/tests.rs` on every platform:
+discovery filtering, open sequences, init-access refusal, stale identity,
+Classic/FD/echo/overflow/bus-off receive, transmit events, queue full,
+disconnect, lease and close handling.
 
 ```powershell
-# 1. Build the shim (x64 Developer PowerShell). Adjust the SDK path.
-$sdk = "C:\Users\Public\Documents\Vector\XL Driver Library 20.30.14\bin"
-cmake -S crates/canexus-hardware/native -B build/native -A x64 `
-  -DCX_VECTOR=ON -DVECTOR_INCLUDE_DIR="$sdk" -DVECTOR_LIBRARY="$sdk\vxlapi64.lib"
-cmake --build build/native --config Release
-# -> build\native\Release\canexus_vector.dll
-```
-
-The shim imports `vxlapi64.dll` at load time. Because the shim is loaded by
-absolute path, `vxlapi64.dll` must be resolvable by the Windows loader: it is
-installed by the Vector driver setup (System32), or copy it next to the shim.
-If it is missing, `Adapter::load` fails with a load error instead of crashing.
-CI only compiles `vector.cpp` against a clearly marked test stub
-(`native/test-stub/`, not vendor content); the build against the real header
-is the owner's first check.
-
-How Rust finds the shim: `locate_shim(Vendor::Vector)` uses, in order, the
-absolute path in `CANEXUS_VECTOR_SHIM`, otherwise `canexus_vector.dll` next to
-the running executable. PATH and the working directory are never searched.
-`Adapter::load` itself requires an absolute path and is `unsafe` (trusted
-library).
-
-```powershell
-$env:CANEXUS_VECTOR_SHIM = "$PWD\build\native\Release\canexus_vector.dll"
-# Discover (prints channel index, serial number as device-id, controller):
+# On Windows with a VN16xx and the Vector driver installed (no SDK):
 cargo run --locked -p canexus-hardware --example hardware_probe -- vector
 # RX smoke (listen-only, silent): channel device-id controller bitrate seconds
 cargo run --locked -p canexus-hardware --example hardware_probe -- vector 0 12345 0 500000 10
@@ -173,7 +213,7 @@ mode (the probe prints a note and the bitrate is the other tool's); `--tx`
 fails with "no init access": close the other application or use another
 channel.
 
-Native contract (no SDK, any OS), as run by the CI workflow:
+Native shim contract (PCAN/mock path, no SDK, any OS), as run by the CI workflow:
 
 ```sh
 cmake -S crates/canexus-hardware/native -B build/native-contract -DCX_MOCK=ON
@@ -182,15 +222,17 @@ CANEXUS_TEST_SHIM=$PWD/build/native-contract/libcanexus_mock.so \
   cargo test --locked -p canexus-hardware -- --include-ignored
 ```
 
-Verified without hardware: the Rust ABI, arming rules, worker/scheduler
-round trip, shared-mode and error mapping against the mock;
-`vector.cpp` was only syntax-checked against a hand-written stub, never
-compiled against the real `vxlapi.h`. Unverified until a VN16xx run:
-real struct/constant names, V4 receive-queue size (256 KiB requested for FD;
-may need tuning), whether `xlCanSetChannelMode` TX acknowledges apply on the
-used firmware, timestamp domain (`timeStampSync` for FD vs raw `timeStamp`
-for Classic), echo events, bus-off recovery, behaviour at high load and
-shared-channel semantics with CANoe.
+Verified without hardware: struct sizes and offsets (against values derived
+from python-can's definitions), the whole Vector backend logic against the fake
+driver, the Rust ABI, arming rules, worker/scheduler round trip, shared-mode
+and error mapping against the mock shim. Unverified until a VN16xx run: that
+the real `vxlapi64.dll` accepts these layouts exactly as python-can's do
+(strong prior, not evidence), `XL_CAN_QUEUE_OVERFLOW`, the V4 receive-queue
+size (256 KiB requested for FD; may need tuning), whether
+`xlCanSetChannelMode` TX acknowledges apply on the used firmware, timestamp
+domain (offset-24 timestamp for FD vs raw `timeStamp` for Classic), echo
+events, bus-off recovery, behaviour at high load and shared-channel semantics
+with CANoe.
 
 ## Build and verification
 
@@ -201,8 +243,7 @@ cmake -S crates/canexus-hardware/native -B build/native -DCX_PCAN=ON
 cmake --build build/native --config Release
 ```
 
-For Vector on Windows use `-DCX_VECTOR=ON`; set
-`VECTOR_INCLUDE_DIR`/`VECTOR_LIBRARY` or
+Vector needs no native build (see above). For the PCAN shim set
 `PCAN_INCLUDE_DIR`/`PCAN_LIBRARY` to installed SDK paths when necessary.
 Install the matching vendor runtime and driver through the vendor installer.
 The default Rust workspace does not require either SDK.
@@ -214,8 +255,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 No vendor SDK or physical hardware was available while authoring. Do not
-mark DEV-010 Done. Before physical acceptance, build both shims with
-the actual SDKs, exercise discovery and removal on named VN and PCAN models,
+mark DEV-010 Done. Before physical acceptance, run the Vector backend
+against the installed driver and build the PCAN shim with the actual SDK, exercise discovery and removal on named VN and PCAN models,
 connect a controlled test bus with another node generating Classic and FD
 traffic (including BRS, RTR and 64 bytes), compare with reference capture,
 verify no ACK/TX from the silent (listen-only) adapter, then TX single/cyclic/FD with a second node, queue-full and bus-off behaviour, force overflow, bus-off/disconnect,
@@ -224,7 +265,7 @@ No blanket Vector Linux claim.
 
 | Requirement | Implementation | Evidence / remaining |
 |---|---|---|
-| REQ-HAL-001/003/007 | Native discovery, RX, lifecycle, two vendors | Partial; SDK compilation, physical validation, TX and SocketCAN pending |
+| REQ-HAL-001/003/007 | Native discovery, RX, lifecycle, two vendors | Partial; physical validation, PCAN SDK compilation, PCAN TX and SocketCAN pending |
 | REQ-HAL-004/005 | Native status, timing, timestamps, silent mode | Partial; dedicated hardware health snapshot, vendor fault testing pending |
 | REQ-HAL-006 / REQ-TX | Listen-only, init permission, explicit close; Vector TX behind per-session arm (DEV-DEC-016) | Partial; hardware acceptance pending; GUI integration pending |
 | REQ-HAL-008 | Device identity rechecked, logical channel supplied by caller | Partial; local mapping persistence DEV-029 |
@@ -240,7 +281,7 @@ loads it through the real Rust ABI, and checks discovery, stale selection,
 Classic/FD frames, driver overflow, clock reset, fault latch, and close.
 This is ABI evidence, not vendor-driver evidence.
 
-Discover hardware (replace the library path with the installed trusted shim):
+Discover hardware through a PCAN/mock shim (replace the library path with the installed trusted shim; use `vector` instead of a path for the Vector driver):
 
 ```sh
 cargo run --locked -p canexus-hardware --example hardware_probe -- /absolute/path/to/shim
