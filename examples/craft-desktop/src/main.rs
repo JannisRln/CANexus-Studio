@@ -22,6 +22,8 @@ mod sequence_model;
 mod sequence_panel;
 mod signal_store;
 mod signals;
+mod spill_pages;
+mod spill_ui;
 mod trace_controls;
 mod trace_projection;
 mod trace_unseen;
@@ -549,6 +551,16 @@ impl Panels<'_> {
             ));
         } else if snapshot.retained != 0 {
             ui.label("Requested range unavailable; Jump to Live");
+        }
+        let gaps = &snapshot.gaps[index];
+        for gap in gaps.iter().take(spill_pages::MAX_GAP_LABELS) {
+            ui.label(spill_pages::gap_label(gap));
+        }
+        if gaps.len() > spill_pages::MAX_GAP_LABELS {
+            ui.label(format!(
+                "+{} more gaps",
+                gaps.len() - spill_pages::MAX_GAP_LABELS
+            ));
         }
     }
 
@@ -1330,6 +1342,8 @@ struct App {
     /// trigger status still reaches the panel.
     trigger_last: Option<TriggerLink>,
     recording: recording_ui::RecordingUi,
+    spill: spill_ui::SpillUi,
+    spill_pager: spill_pages::SpillPager,
     project: project_ui::ProjectUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -1530,6 +1544,8 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             recording: recording_ui::RecordingUi::new(),
+            spill: spill_ui::SpillUi::new(),
+            spill_pager: spill_pages::SpillPager::default(),
             project: project_ui::ProjectUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -1622,19 +1638,28 @@ impl App {
                 return;
             }
         };
+        let spill = match self.spill.capture_request(self.recording.directory()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
+        self.spill_pager.invalidate();
         self.reset_session_view();
         self.signals.reset_session();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
-        match Capture::start(
+        match Capture::start_with_spill(
             Arc::clone(&self.output),
             manager,
             Arc::clone(&self.page_requests),
             self.recording.tap(),
             self.signals.feed(signal_store::FeedOrigin::Live),
+            spill,
         ) {
             Ok(capture) => self.capture = Some(capture),
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
@@ -1642,6 +1667,11 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if id == CommandId::StartCapture && self.capture.is_none() {
+            if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
+                return Some(reason);
+            }
+        }
         command_unavailable_reason(
             id,
             self.capture.is_some(),
@@ -1934,6 +1964,11 @@ impl eframe::App for App {
                 Err(error) => self.error = Some(error),
             }
         }
+        self.spill_pager.sync(
+            &mut snapshot,
+            [self.trace.page_anchor, self.comparison_trace.page_anchor],
+            Some(ui.ctx()),
+        );
         let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
         if preview_frame {
             if let Some(capture) = &mut self.capture {
@@ -1998,6 +2033,15 @@ impl eframe::App for App {
             .map(ResourceManager::recorder_budget);
         self.recording
             .toolbar(ui, capture_running, recorder_budget.clone());
+        let recording_base = self.recording.directory().to_owned();
+        if self.spill.toolbar(
+            ui,
+            self.capture.is_some(),
+            snapshot.spill.as_ref(),
+            &recording_base,
+        ) {
+            self.spill_pager.invalidate();
+        }
         self.project.toolbar(
             ui,
             self.signals.project_notes(),
@@ -2036,6 +2080,12 @@ impl eframe::App for App {
             }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
+            }
+            if let Some(spill) = &snapshot.spill {
+                ui.label(spill_ui::health_text(&spill.stats()));
+            }
+            if let Some(error) = self.spill_pager.error() {
+                ui.label(error);
             }
             if self.frozen.is_some() {
                 ui.label("View frozen");

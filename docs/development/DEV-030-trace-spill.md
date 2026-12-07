@@ -55,3 +55,14 @@ window, and inventory files, captured IDs and recorded IDs.
 ## Remaining for desktop integration
 
 Cache and quota settings in the machine-local resource profile, "where data is written and why a range is unavailable" display, Trace pagination that continues from RAM into spill and renders gaps, status surface for spill/recorder health, cache cleanup on app exit, trigger-armed pre-trigger behavior, and the explicit Trace export path.
+
+## Desktop integration (examples/craft-desktop)
+
+- **Settings** (`spill_ui.rs`): "Temporary disk history" toggle (default Off), cache directory and quota in MiB (16-1,048,576), shown in a row after the Record controls. Stored machine-local as `trace-spill.json` in the per-user state directory, never in `canexus.toml`. The default cache directory is `<state dir>/trace-cache`. The directory must be absolute, not a file and not contain `canexus.toml`. All three controls are disabled while capturing; an invalid value blocks Start with a message.
+- **Lifecycle** (`capture.rs`): with the toggle On the capture worker starts `TraceSpill` after the capture clock is anchored, installs the eviction and pressure sinks on the `TraceHistory`, reserves the spill queue in the RAM headroom, and calls `stop` with a 5 s bound at capture stop. A start failure ends the capture with an explicit error. With Off no directory is created. The `TraceSpill` handle travels in the `Snapshot`, so segments stay queryable after Stop until the next capture or exit, when the core removes them.
+- **Paging** (`spill_pages.rs`): `Older page`/`Newer page` below the oldest RAM sequence run a bounded `TraceSpill::query` on a worker thread (at most 2048 rows, 16 empty windows); a newer request cancels the previous query. Spilled rows replace the RAM page in the derived per-frame snapshot; "Loading Trace page" shows meanwhile. Follow and Jump to Live use `Latest` and never query the spill.
+- **Gaps**: each reported `SpillGap` is shown as `Gap: N events (sequence a-b), reason` next to the paging controls (first four, then a count).
+- **Health**: the capture status row shows spill bytes/quota, segments, dropped, pressure-released and quota-evicted events, write/delete errors and a stop timeout.
+- **Clear cache**: enabled only when not capturing and a spill exists; asks for confirmation and clears on a worker thread.
+
+Not covered: Trace export, trigger-armed pre-trigger spill, filter-aware spilled paging (spilled pages are unfiltered and filtered client-side like RAM pages), Windows delete-while-open.

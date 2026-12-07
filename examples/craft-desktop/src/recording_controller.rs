@@ -35,9 +35,9 @@ use canexus_core::{
 
 /// Virtual capture source and clock; they define the PCAPNG interface table.
 const SOURCE: SourceId = SourceId::new(1);
-const CLOCK_DOMAIN: ClockDomainId = ClockDomainId::new(1);
+pub(crate) const CLOCK_DOMAIN: ClockDomainId = ClockDomainId::new(1);
 /// The virtual fixtures use channels 0 and 1.
-const CHANNELS: [u32; 2] = [0, 1];
+pub(crate) const CHANNELS: [u32; 2] = [0, 1];
 /// Upper bound for the recorder drain wait on the finalizer thread.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
