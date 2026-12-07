@@ -695,6 +695,63 @@ fn string_pool_preflight_rejects_long_or_unterminated_suffixes() {
                 None => assert!(Catalog::parse(&bytes, limits).unwrap().nodes().is_empty()),
             }
         }
+        #[test]
+        fn uncertain_download_requires_readback_and_cannot_replay_staged_data() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            let memory = [0; 16];
+            let regions = [MemoryRegion {
+                extension: 2,
+                base: 0x100,
+                data: &memory,
+                access: ReadAccess::Allowed,
+            }];
+            let mut ecu = ecu(&regions, b"01020304");
+            let alias = symbol();
+            exchange(&mut first, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
+            exchange(&mut first, &mut scheduler, &auth, ep, &mut ecu,
+                Operation::PreparePhysicalWrite { symbol: &alias, value: 125.0 });
+            let request = dispatch(&mut first, &mut scheduler, &auth, Operation::CommitWrite);
+            let _lost_reply = ecu.process(request.frame.data()).unwrap();
+            assert!(first.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert_eq!(first.tick(&mut scheduler, RESPONSE + Duration::from_nanos(1)),
+                Err(Error::Timeout(Phase::AwaitingResponse)));
+            assert_eq!(first.state(), State::RecoveryRequired);
+            assert!(scheduler.poll(NOW).unwrap().is_empty());
+            // The old request did reach the ECU, despite losing its ACK.
+            // Simulate an explicit fresh transport boundary, not a rollback.
+            ecu.reset();
+            let (mut scheduler, auth) = self::scheduler(ep, TargetKind::Virtual);
+            let mut second = owner(&bytes, &maps, ep, TX);
+            exchange(&mut second, &mut scheduler, &auth, ep, &mut ecu, Operation::Connect);
+            let request = dispatch(&mut second, &mut scheduler, &auth, Operation::Read(&alias));
+            let reply = ecu.process(request.frame.data()).unwrap();
+            assert!(second.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(matches!(second.receive(&observed(ep, reply.as_bytes()), &mut scheduler, NOW),
+                Ok(Some(Event::Read(Observation { raw: RawValue::Unsigned(250), .. })))));
+        }
+
+        #[test]
+        fn idle_binding_revision_and_mutated_scheduler_request_are_not_reusable() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = endpoint(2);
+            let (mut scheduler, auth) = scheduler(ep, TargetKind::Virtual);
+            let mut first = owner(&bytes, &maps, ep, TX);
+            let req = dispatch(&mut first, &mut scheduler, &auth, Operation::Connect);
+            let forged = TxRequest { frame: observed(ep, &[1]).value, ..req };
+            assert_eq!(scheduler.validate_dispatch(&forged, &auth), Err(TxError::UnknownRequest(req.request)));
+            assert!(first.confirm(req.request, &mut scheduler, NOW, NOW, TimestampOrigin::Synthetic).unwrap());
+            assert!(matches!(first.receive(&observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1]), &mut scheduler, NOW), Ok(Some(Event::Connected(_)))));
+            assert_eq!(first.phase(), Phase::Idle);
+            assert_eq!(first.update_context(TxContext { revision: 2, ..TX }, &mut scheduler),
+                Err(Error::ContextChanged));
+            assert_eq!(first.state(), State::RecoveryRequired);
+        }
+
     }
 }
 
