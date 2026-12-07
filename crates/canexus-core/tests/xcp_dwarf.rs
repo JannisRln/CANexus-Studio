@@ -1814,7 +1814,7 @@ mod calibration_tests {
             response: LATER,
         };
 
-        fn route(source: u32, channel: u32, request: u16) -> CanEndpoint {
+        fn route(source: u64, channel: u32, request: u16) -> CanEndpoint {
             CanEndpoint::new(Config {
                 source: SourceId::new(source),
                 channel: ChannelId::new(channel),
