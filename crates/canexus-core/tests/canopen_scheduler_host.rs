@@ -348,34 +348,159 @@ fn owned_download_survives_command_buffer_release_and_fenced_route_replacement()
     let mut host: Host<'static> = Host::new(1, 64).unwrap();
     let first = config(3, 0, 7);
     let mut input = vec![42, 43, 44];
-    host.register_owned(first, OBJECT, Request::Download(&input), live(first.endpoint, &tx), &scheduler, ms(0)).unwrap();
+    host.register_owned(
+        first,
+        OBJECT,
+        Request::Download(&input),
+        live(first.endpoint, &tx),
+        &scheduler,
+        ms(0),
+    )
+    .unwrap();
     input.fill(0);
     drop(input);
     let next = config(3, 0, 8);
-    assert_eq!(host.replace_drained_owned(first.endpoint, next, OBJECT, Request::Upload, live(next.endpoint, &tx), &scheduler, ms(0)).unwrap_err().error, Error::RouteStillActive);
-    host.drive(|ep| Some(live(ep, &tx)), |_, result| { result.unwrap(); }, &mut scheduler, ms(0));
+    assert_eq!(
+        host.replace_drained_owned(
+            first.endpoint,
+            next,
+            OBJECT,
+            Request::Upload,
+            live(next.endpoint, &tx),
+            &scheduler,
+            ms(0)
+        )
+        .unwrap_err()
+        .error,
+        Error::RouteStillActive
+    );
+    host.drive(
+        |ep| Some(live(ep, &tx)),
+        |_, result| {
+            result.unwrap();
+        },
+        &mut scheduler,
+        ms(0),
+    );
     let request = scheduler.poll(ms(0)).unwrap().pop().unwrap();
     assert_eq!(&request.frame.data()[4..7], &[42, 43, 44]);
-    host.dispatch(&request, |ep| Some(live(ep, &tx)), &mut scheduler, ms(0)).unwrap();
-    host.report(request.request, Ok(TimestampOrigin::Synthetic), |ep| Some(live(ep, &tx)), &mut scheduler, ms(1)).unwrap();
+    host.dispatch(&request, |ep| Some(live(ep, &tx)), &mut scheduler, ms(0))
+        .unwrap();
+    host.report(
+        request.request,
+        Ok(TimestampOrigin::Synthetic),
+        |ep| Some(live(ep, &tx)),
+        &mut scheduler,
+        ms(1),
+    )
+    .unwrap();
     let mut response = reply(first.endpoint, 1, 0);
     response.value = frame(0x583, &[0x60, 0, 0x20, 0, 0, 0, 0, 0]);
-    assert!(matches!(host.receive(7, &response, |ep| Some(live(ep, &tx)), &mut scheduler, ms(2)).unwrap(), Routed::Endpoint { result: Receive::Complete(_), .. }));
+    assert!(matches!(
+        host.receive(
+            7,
+            &response,
+            |ep| Some(live(ep, &tx)),
+            &mut scheduler,
+            ms(2)
+        )
+        .unwrap(),
+        Routed::Endpoint {
+            result: Receive::Complete(_),
+            ..
+        }
+    ));
 
-    assert_eq!(host.replace_drained_owned(first.endpoint, first, OBJECT, Request::Upload, live(first.endpoint, &tx), &scheduler, ms(2)).unwrap_err().error, Error::InvalidReplacement);
+    assert_eq!(
+        host.replace_drained_owned(
+            first.endpoint,
+            first,
+            OBJECT,
+            Request::Upload,
+            live(first.endpoint, &tx),
+            &scheduler,
+            ms(2)
+        )
+        .unwrap_err()
+        .error,
+        Error::InvalidReplacement
+    );
     let mut oversized = next;
     oversized.max_payload = 65;
-    assert_eq!(host.replace_drained_owned(first.endpoint, oversized, OBJECT, Request::Upload, live(next.endpoint, &tx), &scheduler, ms(2)).unwrap_err().error, Error::Capacity);
-    assert!(matches!(host.status(first.endpoint), Some(Status::Complete(_))));
-    host.replace_drained_owned(first.endpoint, next, OBJECT, Request::Upload, live(next.endpoint, &tx), &scheduler, ms(2)).unwrap();
+    assert_eq!(
+        host.replace_drained_owned(
+            first.endpoint,
+            oversized,
+            OBJECT,
+            Request::Upload,
+            live(next.endpoint, &tx),
+            &scheduler,
+            ms(2)
+        )
+        .unwrap_err()
+        .error,
+        Error::Capacity
+    );
+    assert!(matches!(
+        host.status(first.endpoint),
+        Some(Status::Complete(_))
+    ));
+    host.replace_drained_owned(
+        first.endpoint,
+        next,
+        OBJECT,
+        Request::Upload,
+        live(next.endpoint, &tx),
+        &scheduler,
+        ms(2),
+    )
+    .unwrap();
     assert_eq!(host.len(), 1);
     assert_eq!(host.reserved_bytes(), 64);
     assert_eq!(host.status(first.endpoint), None);
-    assert_eq!(host.receive(7, &reply(first.endpoint, 2, 99), |_| panic!("old epoch must not obtain authorization"), &mut scheduler, ms(2)).unwrap(), Routed::Unrelated);
-    host.drive(|ep| Some(live(ep, &tx)), |_, result| { result.unwrap(); }, &mut scheduler, ms(3));
+    assert_eq!(
+        host.receive(
+            7,
+            &reply(first.endpoint, 2, 99),
+            |_| panic!("old epoch must not obtain authorization"),
+            &mut scheduler,
+            ms(2)
+        )
+        .unwrap(),
+        Routed::Unrelated
+    );
+    host.drive(
+        |ep| Some(live(ep, &tx)),
+        |_, result| {
+            result.unwrap();
+        },
+        &mut scheduler,
+        ms(3),
+    );
     let request = scheduler.poll(ms(3)).unwrap().pop().unwrap();
-    host.dispatch(&request, |ep| Some(live(ep, &tx)), &mut scheduler, ms(3)).unwrap();
-    host.report(request.request, Ok(TimestampOrigin::Synthetic), |ep| Some(live(ep, &tx)), &mut scheduler, ms(4)).unwrap();
-    assert!(matches!(host.receive(8, &reply(next.endpoint, 3, 42), |ep| Some(live(ep, &tx)), &mut scheduler, ms(5)).unwrap(), Routed::Endpoint { result: Receive::Complete(_), .. }));
+    host.dispatch(&request, |ep| Some(live(ep, &tx)), &mut scheduler, ms(3))
+        .unwrap();
+    host.report(
+        request.request,
+        Ok(TimestampOrigin::Synthetic),
+        |ep| Some(live(ep, &tx)),
+        &mut scheduler,
+        ms(4),
+    )
+    .unwrap();
+    assert!(matches!(
+        host.receive(
+            8,
+            &reply(next.endpoint, 3, 42),
+            |ep| Some(live(ep, &tx)),
+            &mut scheduler,
+            ms(5)
+        )
+        .unwrap(),
+        Routed::Endpoint {
+            result: Receive::Complete(_),
+            ..
+        }
+    ));
     assert_eq!(host.uploaded(next.endpoint).unwrap().1, [42]);
 }

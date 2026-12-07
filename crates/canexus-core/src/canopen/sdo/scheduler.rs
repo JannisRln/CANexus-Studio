@@ -135,7 +135,8 @@ impl<'a> Owner<'a> {
         now: Duration,
     ) -> Result<Self, Error> {
         let direction = request.direction();
-        let transfer = Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
+        let transfer =
+            Transfer::new(config, object, request, live.device, now).map_err(Error::Client)?;
         Self::from_transfer(config, direction, transfer, live, scheduler, now)
     }
 

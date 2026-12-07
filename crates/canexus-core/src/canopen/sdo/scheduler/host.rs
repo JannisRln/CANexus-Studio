@@ -115,28 +115,37 @@ impl<'a> Host<'a> {
                 Error::RouteConflict(owner.endpoint()),
             ));
         }
-        self
-            .reserved_bytes
+        self.reserved_bytes
             .checked_add(config.max_payload)
             .filter(|&bytes| bytes <= self.payload_budget && self.owners.len() < self.capacity)
             .ok_or_else(|| Failure::new(endpoint, Error::Capacity))
     }
 
-    fn replacement_budget(&self, previous: Endpoint, config: Config) -> Result<(usize, usize), Failure> {
-        let index = self.owners.iter().position(|owner| owner.endpoint() == previous)
+    fn replacement_budget(
+        &self,
+        previous: Endpoint,
+        config: Config,
+    ) -> Result<(usize, usize), Failure> {
+        let index = self
+            .owners
+            .iter()
+            .position(|owner| owner.endpoint() == previous)
             .ok_or_else(|| Failure::new(previous, Error::UnknownEndpoint))?;
         let owner = &self.owners[index];
         if owner.active() {
             return Err(Failure::new(previous, Error::RouteStillActive));
         }
         let next = config.endpoint;
-        if next.source != previous.source || next.channel != previous.channel
-            || next.node != previous.node || next.generation <= previous.generation
+        if next.source != previous.source
+            || next.channel != previous.channel
+            || next.node != previous.node
+            || next.generation <= previous.generation
         {
             return Err(Failure::new(previous, Error::InvalidReplacement));
         }
         let bytes = (self.reserved_bytes - owner.config.max_payload)
-            .checked_add(config.max_payload).filter(|bytes| *bytes <= self.payload_budget)
+            .checked_add(config.max_payload)
+            .filter(|bytes| *bytes <= self.payload_budget)
             .ok_or_else(|| Failure::new(previous, Error::Capacity))?;
         Ok((index, bytes))
     }
@@ -146,6 +155,7 @@ impl<'a> Host<'a> {
     /// This method cannot establish that physical/adapter fence itself.
     /// The previous result remains intact if registration fails. Generation
     /// must strictly increase; old observations remain unrelated.
+    #[allow(clippy::too_many_arguments, reason = "Explicit old/new route and current transport context")]
     pub fn replace_drained(
         &mut self,
         previous: Endpoint,
@@ -389,6 +399,7 @@ impl Host<'static> {
 
     /// Owned counterpart of replace_drained. The external transport fence
     /// is a precondition, not an outcome of this method.
+    #[allow(clippy::too_many_arguments, reason = "Explicit old/new route and current transport context")]
     pub fn replace_drained_owned(
         &mut self,
         previous: Endpoint,

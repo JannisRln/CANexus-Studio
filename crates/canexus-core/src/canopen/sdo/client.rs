@@ -329,10 +329,9 @@ impl<'a> Transfer<'a> {
         if !authorization.allows(config.endpoint, request.direction()) {
             return Err(Error::Unauthorized);
         }
-        if let Request::Download(bytes) = request {
-            if bytes.len() > config.max_payload || u32::try_from(bytes.len()).is_err() {
-                return Err(Error::CapacityExceeded);
-            }
+        if matches!(request, Request::Download(bytes) if bytes.len() > config.max_payload || u32::try_from(bytes.len()).is_err())
+        {
+            return Err(Error::CapacityExceeded);
         }
         Ok(())
     }
@@ -347,7 +346,9 @@ impl<'a> Transfer<'a> {
         Self::validate(config, object, request.view(), authorization)?;
         let mut upload = Vec::new();
         if matches!(request, StoredRequest::Upload) {
-            upload.try_reserve_exact(config.max_payload).map_err(|_| Error::AllocationFailed)?;
+            upload
+                .try_reserve_exact(config.max_payload)
+                .map_err(|_| Error::AllocationFailed)?;
         }
         Ok(Self {
             config,
@@ -769,7 +770,9 @@ impl Transfer<'static> {
             Request::Upload => StoredRequest::Upload,
             Request::Download(bytes) => {
                 let mut owned = Vec::new();
-                owned.try_reserve_exact(bytes.len()).map_err(|_| Error::AllocationFailed)?;
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| Error::AllocationFailed)?;
                 owned.extend_from_slice(bytes);
                 StoredRequest::Download(Cow::Owned(owned))
             }
