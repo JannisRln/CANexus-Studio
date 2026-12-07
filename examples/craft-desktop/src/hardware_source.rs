@@ -460,6 +460,8 @@ pub trait TxBackend {
     fn is_armed(&self) -> bool;
     /// Queues one frame without blocking.
     fn submit(&self, request: RequestId, frame: CanFrame) -> Result<(), TxFault>;
+    /// Remove unclaimed frames whose scheduler request is no longer valid.
+    fn withdraw_stale(&self, pending: &mut dyn FnMut(RequestId) -> bool) -> usize;
     /// Takes up to `max` completion reports.
     fn take_reports(&self, max: usize) -> Vec<TxReport>;
 }
@@ -476,6 +478,9 @@ impl TxBackend for TxHandle {
     }
     fn submit(&self, request: RequestId, frame: CanFrame) -> Result<(), TxFault> {
         TxHandle::submit(self, request, frame)
+    }
+    fn withdraw_stale(&self, pending: &mut dyn FnMut(RequestId) -> bool) -> usize {
+        TxHandle::withdraw_stale(self, pending)
     }
     fn take_reports(&self, max: usize) -> Vec<TxReport> {
         TxHandle::take_reports(self, max)
@@ -579,6 +584,7 @@ impl<B: TxBackend> TxBridge<B> {
             }
             other => engine.apply(other, now),
         }
+        self.withdraw_stale(engine);
     }
 
     /// Disarms every adapter (safety flag, stop, session end).
@@ -588,10 +594,25 @@ impl<B: TxBackend> TxBridge<B> {
         }
     }
 
+    /// Reconcile queued requests against the shared scheduler, not its
+    /// lossy event log. Never claim that already dequeued frames are recalled.
+    pub fn withdraw_stale(&self, engine: &TxEngine) {
+        for channel in &self.channels {
+            channel
+                .backend
+                .withdraw_stale(&mut |request| engine.may_dispatch(request));
+        }
+    }
+
     /// Hands due emissions to their channel's adapter. A refused frame fails
     /// its request at once so the row shows the reason.
     pub fn execute(&self, engine: &mut TxEngine, emissions: Vec<TxEmission>, now: Duration) {
+        self.withdraw_stale(engine);
         for emission in emissions {
+            // Earlier dispatch in this same batch may have forced disarm.
+            if !engine.may_dispatch(emission.request) {
+                continue;
+            }
             let number = emission.channel.get();
             let Some(channel) = self.channel(number) else {
                 engine.fail(emission.request, TxFailure::Rejected);
@@ -658,12 +679,14 @@ impl<B: TxBackend> TxBridge<B> {
                 }
             }
         }
+        self.withdraw_stale(engine);
     }
 
     /// Keeps engine and adapters consistent: if any transmit-capable adapter
     /// lost its armed state (worker ended, fault) every adapter and the
     /// engine are disarmed too.
     pub fn reconcile(&self, engine: &mut TxEngine, now: Duration) {
+        self.withdraw_stale(engine);
         if !engine.is_armed() {
             return;
         }
@@ -1251,6 +1274,8 @@ mod tests {
         armed: RefCell<bool>,
         rx_only: bool,
         submitted: RefCell<Vec<RequestId>>,
+        queued: RefCell<Vec<RequestId>>,
+        defer_reports: bool,
         reports: RefCell<VecDeque<TxReport>>,
         refuse: RefCell<Option<TxFault>>,
         disarms: RefCell<u32>,
@@ -1285,12 +1310,22 @@ mod tests {
                 return Err(TxFault::Disarmed);
             }
             self.submitted.borrow_mut().push(request);
+            if self.defer_reports {
+                self.queued.borrow_mut().push(request);
+                return Ok(());
+            }
             self.reports.borrow_mut().push_back(TxReport {
                 request,
                 at: Instant::now(),
                 result: Ok(()),
             });
             Ok(())
+        }
+        fn withdraw_stale(&self, pending: &mut dyn FnMut(RequestId) -> bool) -> usize {
+            let mut queued = self.queued.borrow_mut();
+            let before = queued.len();
+            queued.retain(|request| pending(*request));
+            before - queued.len()
         }
         fn take_reports(&self, max: usize) -> Vec<TxReport> {
             let mut reports = self.reports.borrow_mut();
