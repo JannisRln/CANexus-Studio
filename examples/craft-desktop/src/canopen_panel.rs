@@ -3,6 +3,7 @@
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 
+use crate::canopen_description::DescriptionWorkbench;
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
@@ -15,6 +16,8 @@ pub(crate) struct CanopenPanel {
     fault: Fault,
     message: Option<(bool, String)>,
     filter: String,
+    descriptions: DescriptionWorkbench,
+    show_descriptions: bool,
 }
 
 impl Default for CanopenPanel {
@@ -27,6 +30,8 @@ impl Default for CanopenPanel {
             fault: Fault::None,
             message: None,
             filter: String::new(),
+            descriptions: DescriptionWorkbench::default(),
+            show_descriptions: false,
         }
     }
 }
@@ -62,6 +67,14 @@ fn outcome<T>(
 
 impl CanopenPanel {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.show_descriptions, false, "Virtual network");
+            ui.selectable_value(&mut self.show_descriptions, true, "Device descriptions");
+        });
+        if self.show_descriptions {
+            self.descriptions.show(ui);
+            return;
+        }
         egui::ScrollArea::both()
             .id_salt("canopen-network-explorer")
             .auto_shrink([false, false])
@@ -69,7 +82,9 @@ impl CanopenPanel {
                 ui.heading("CANopen Network Explorer");
                 ui.label("Virtual network only — no hardware transmission or project file changes.");
                 if ui.button("Reset virtual network").clicked() {
+                    let descriptions = std::mem::take(&mut self.descriptions);
                     *self = Self::default();
+                    self.descriptions = descriptions;
                 }
                 let Ok(network) = &mut self.network else {
                     ui.colored_label(ui.visuals().error_fg_color, "Unable to initialize the virtual CANopen fixture.");

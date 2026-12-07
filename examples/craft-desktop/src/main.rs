@@ -1,5 +1,6 @@
 mod bus_stats;
 mod bus_stats_panel;
+mod canopen_description;
 mod canopen_network;
 mod canopen_panel;
 mod capture;
