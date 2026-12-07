@@ -17,7 +17,7 @@ use std::{
 
 const HELP: &str = "canexus-cli canopen monitor LOG --source N --channel N --timeout-ms N\n\
 Reads .asc, .blf, .mf4 or .pcapng. Imported ASC/BLF/MDF4 source is 0.\n\
-Select the file's source and channel explicitly; use a heartbeat-based CANopen network.\n\
+Select the imported source and zero-based logical channel explicitly. ASC channel 1 is logical channel 0.\n\
 Reports only end-of-recording observations, never a current device state.\n";
 
 struct Options<'a> {

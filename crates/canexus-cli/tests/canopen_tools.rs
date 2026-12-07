@@ -228,11 +228,11 @@ fn offline_monitor_separates_nodes_requests_activity_and_timeouts() {
     let result = run(
         "monitor",
         &file,
-        &["--source", "0", "--channel", "1", "--timeout-ms", "100"],
+        &["--source", "0", "--channel", "0", "--timeout-ms", "100"],
     );
     status(&result, 0);
     let text = stdout(&result);
-    assert!(text.contains("offline-only source=0 channel=1 end_ns=120000000"));
+    assert!(text.contains("offline-only source=0 channel=0 end_ns=120000000"));
     let one = text
         .lines()
         .find(|line| line.starts_with("node=1 "))
@@ -265,7 +265,7 @@ fn offline_monitor_marks_incomplete_evidence_uncertain() {
     let result = run(
         "monitor",
         &file,
-        &["--source", "0", "--channel", "1", "--timeout-ms", "100"],
+        &["--source", "0", "--channel", "0", "--timeout-ms", "100"],
     );
     status(&result, 1);
     let text = stdout(&result);
@@ -278,7 +278,7 @@ fn offline_monitor_marks_incomplete_evidence_uncertain() {
 fn offline_monitor_rejects_regressing_time_and_unknown_route() {
     let dir = Dir::new();
     let file = dir.write("clock.asc", &format!("{NETWORK}0.11 1 123 Rx d 0\n"));
-    let args = ["--source", "0", "--channel", "1", "--timeout-ms", "100"];
+    let args = ["--source", "0", "--channel", "0", "--timeout-ms", "100"];
     let result = run("monitor", &file, &args);
     status(&result, 1);
     assert!(stderr(&result).contains("regressing time"));
@@ -293,7 +293,7 @@ fn offline_monitor_rejects_regressing_time_and_unknown_route() {
         &run(
             "monitor",
             &file,
-            &["--source", "0", "--channel", "1", "--timeout-ms", "0"],
+            &["--source", "0", "--channel", "0", "--timeout-ms", "0"],
         ),
         2,
     );
