@@ -262,6 +262,9 @@ fn real_dev_full_reports_enospc_as_storage_full() {
 #[test]
 fn sweep_removes_only_exact_pattern_directories_and_respects_age() {
     let root = TempRoot::new();
+    let backup = root.0.join("canexus-spill-backup");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("canexus-spill-000000000000.pcapng"), b"x").unwrap();
     let stale = root.0.join("canexus-spill-1-abc-0");
     fs::create_dir(&stale).unwrap();
     fs::write(stale.join("canexus-spill-000000000000.pcapng"), b"x").unwrap();
@@ -281,6 +284,7 @@ fn sweep_removes_only_exact_pattern_directories_and_respects_age() {
 
     sweep_stale(&root.0, Duration::ZERO);
     assert!(!stale.exists());
+    assert!(backup.exists());
     assert!(foreign.join("notes.txt").exists());
     assert!(unrelated.exists());
     assert!(loose.exists());
@@ -346,6 +350,7 @@ fn killed_process_leftovers_are_never_read_and_are_swept_when_stale() {
         thread::sleep(Duration::from_millis(10));
     }
     let leftover = PathBuf::from(fs::read_to_string(cache.join("ready")).unwrap());
+    assert!(!leftover.as_os_str().is_empty());
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     assert!(leftover.is_dir());
@@ -366,4 +371,78 @@ fn killed_process_leftovers_are_never_read_and_are_swept_when_stale() {
     sweep_stale(&cache, Duration::ZERO);
     assert!(!leftover.exists());
     assert!(cache.join("ready").exists());
+}
+
+#[test]
+fn directory_with_recently_written_file_is_not_stale() {
+    let root = TempRoot::new();
+    let live = root.0.join("canexus-spill-1-abc-0");
+    fs::create_dir(&live).unwrap();
+    let segment = live.join("canexus-spill-000000000000.pcapng");
+    fs::write(&segment, b"x").unwrap();
+    thread::sleep(Duration::from_millis(400));
+    // Appending to an open segment does not touch the directory mtime.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(b"y")
+        .unwrap();
+    let threshold = Duration::from_millis(200);
+    sweep_stale(&root.0, threshold);
+    assert!(live.exists(), "recent file activity must keep the dir");
+    thread::sleep(Duration::from_millis(400));
+    sweep_stale(&root.0, threshold);
+    assert!(!live.exists());
+}
+
+/// Fails exactly one write once armed, then works again (transient error).
+struct FailOnce {
+    inner: File,
+    armed: Arc<AtomicBool>,
+}
+
+impl Write for FailOnce {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn failed_segment_is_cut_back_to_committed_length_despite_transient_failure() {
+    let root = TempRoot::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&armed);
+    let wrap: FileWrap = Some(Arc::new(move |file| {
+        Box::new(FailOnce {
+            inner: file,
+            armed: Arc::clone(&switch),
+        })
+    }));
+    let spill = TraceSpill::start_inner(config(&root.0), wrap).unwrap();
+    let sink = spill.sink();
+    for index in 0..3 {
+        sink.submit(batch(index)).unwrap();
+    }
+    wait_until(|| spill.stats().written_batches == 3);
+    armed.store(true, Ordering::SeqCst);
+    sink.submit(batch(3)).unwrap();
+    wait_until(|| spill.stats().failed_batches == 1);
+    // The buffered bytes of the failed batch must not reach the file when the
+    // writer is dropped, even though the device works again.
+    wait_until(|| spill.stats().segments == 1);
+    let committed = spill.stats().bytes;
+    let files: Vec<_> = fs::read_dir(spill.directory()).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].metadata().unwrap().len(), committed);
+    let (rows, _) = query_all(&spill);
+    assert_eq!(rows, (0..3 * PER_BATCH).collect::<Vec<_>>());
+    spill.stop(WAIT);
 }
