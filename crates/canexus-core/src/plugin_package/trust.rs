@@ -5,7 +5,8 @@
 //! creates a service client, or grants runtime capabilities.
 
 use super::{
-    open_artifact, refresh, valid_id, Package, Problem, ResolveError, Sha256Digest, Target,
+    open_artifact, refresh, valid_id, Manifest, Package, Problem, ResolveError, Sha256Digest,
+    Target,
 };
 use crate::plugin_host::{Requirement, Version};
 use serde::{Deserialize, Serialize};
@@ -232,6 +233,7 @@ impl Store {
         refresh(package)?;
         Ok(ArtifactImage {
             pin,
+            manifest: current.manifest().clone(),
             bytes: bytes.into_boxed_slice(),
         })
     }
@@ -243,6 +245,7 @@ impl Store {
 /// pathname. Revocation does not retroactively erase an existing image.
 pub struct ArtifactImage {
     pin: Pin,
+    manifest: Manifest,
     bytes: Box<[u8]>,
 }
 
@@ -250,6 +253,12 @@ impl ArtifactImage {
     #[must_use]
     pub const fn pin(&self) -> &Pin {
         &self.pin
+    }
+
+    /// Exact validated manifest that binds the selected bytes.
+    #[must_use]
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
     }
 
     #[must_use]

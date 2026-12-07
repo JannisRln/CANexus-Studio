@@ -557,6 +557,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-plugin-native"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
+ "libloading",
+ "serde_json",
+]
+
+[[package]]
 name = "canexus-project"
 version = "0.1.0"
 dependencies = [
