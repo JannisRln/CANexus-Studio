@@ -270,7 +270,7 @@ impl From<io::Error> for Problem {
 
 /// Strict portable lower-case ID: dotted, nonempty ASCII segments.
 /// Reject Windows device aliases even on Linux.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id.split('.').all(|segment| {
