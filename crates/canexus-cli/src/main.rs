@@ -31,9 +31,7 @@ use canexus_core::{
         Recorder, RecordingPhase,
     },
     session::{
-        provider::{
-            CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport,
-        },
+        provider::{CaptureProviders, ProviderDescriptor, ProviderId, StartedProvider, Transport},
         FlushClock, SessionConfig,
     },
     time::{ClockDomainId, TimestampResolution},
@@ -281,10 +279,18 @@ fn capture_virtual_batch() -> Result<(SharedBatch<CanFrame>, CaptureStatus), Str
         .open_project(&[SOURCE])
         .map_err(|error| format!("Cannot open fixture project: {error:?}"))?;
     let client = service
-        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
+        )
         .map_err(|error| format!("Cannot bind CLI client: {error:?}"))?;
     service
-        .grant(client, Scope::Project(project), Permission::StartCapture)
+        .grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
         .map_err(|error| format!("Cannot authorize fixture capture: {error:?}"))?;
     let Reply::Started(handle) = service
         .dispatch(

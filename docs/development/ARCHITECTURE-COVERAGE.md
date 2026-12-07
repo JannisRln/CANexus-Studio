@@ -105,3 +105,7 @@ Exact integration candidate passed all six pre-merge jobs; see [STATUS](STATUS.m
 ## XCP CAN framing integration
 
 Partial REQ-XCP-001/004/008 and REQ-TX-007/008/017: [#223](https://github.com/JannisRln/CANexus-Studio/pull/223), `383261e`, exact CAN/FD routes, checked DLC and padding, typed CTO/DTO bounds and authorized central scheduler admission. Seven portable framing, routing, authorization and virtual ECU read/write tests. Exact-head and exact-main evidence in [STATUS](STATUS.md#xcp-can-framing-integration--2026-12-07). #225 remains in progress for owned lifecycle. Actual host/physical TX, Ethernet, DAQ, optional A2L and desktop acceptance remain open. No requirement status promotion.
+
+### DEV-017 branch evidence (not yet integrated)
+
+[Application service contract](DEV-017-app-service-contract.md) ([#227](https://github.com/JannisRln/CANexus-Studio/pull/227)): partial REQ-CMD-001 and proposed REQ-CMD-002/006, REQ-AI-002/005/006/027/029/030/031/032, REQ-ARCH-019/030 and REQ-NET-014. Typed capture dispatch, explicit provider/project/generation permissions, owner stop, bounded audit and CLI fixture integration. No physical or external transport action enabled; actual other entry points, async operations, broader permission decision and verified exact-head CI remain open. No requirement promotion.

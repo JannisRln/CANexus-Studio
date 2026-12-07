@@ -13,7 +13,7 @@ contract without promoting Proposed product requirements.
   IDs are process-local, monotonically allocated and never reused. The owner
   must bind each opened worktree to a separate project instance.
 - Deny by default, explicit ephemeral grants, no permission inheritance.
-  Discovery and start are project-scoped; health and stop are exact capture
+  Discovery is project-scoped; start is additionally provider-specific; health and stop are exact capture
   generation-scoped. Client bindings expire according to trusted monotonic
   host time; disconnect and project close invalidate them. Stop invalidates
   session handles and removes grants; reopening never reuses IDs.
@@ -26,7 +26,7 @@ contract without promoting Proposed product requirements.
   calibration, flash, script execution or approval endpoint is exposed.
   Future commands need distinct action-specific permissions and owner-approved
   target/payload semantics; no blanket active-operation permission.
-- The owner retains unconditional project cleanup; client expiry and
+- The owner retains unconditional individual session stop and project cleanup; client expiry and
   disconnection revoke access without disrupting another consumer's capture.
   Trusted producers/subscribers use the existing typed session APIs.
   Native in-process code is trusted, not sandboxed. External adapters must not
@@ -54,7 +54,8 @@ contract without promoting Proposed product requirements.
 ## Verification
 
 `cargo test --locked -p canexus-core --test app_service` covers the new
-fixtures; existing CLI and network tests are regression coverage. Local Git
+fixtures; existing CLI and network tests are regression coverage. Initial Linux CI identified formatting differences; the follow-up applies
+those exact corrections. Local Git
 checkout and Rust toolchain are unavailable in this chat; no local fmt,
 Clippy, build or test run is claimed. Exact-head workspace CI on Windows/Linux
 is required before integration; main must be verified separately.

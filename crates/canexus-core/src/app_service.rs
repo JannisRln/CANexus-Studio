@@ -86,7 +86,7 @@ pub enum Origin {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Permission {
     Discover,
-    StartCapture,
+    StartCapture(ProviderId),
     ReadHealth,
     StopCapture,
 }
@@ -111,8 +111,11 @@ impl Scope {
             (self, permission),
             (
                 Self::Project(_),
-                Permission::Discover | Permission::StartCapture
-            ) | (Self::Session(_), Permission::ReadHealth | Permission::StopCapture)
+                Permission::Discover | Permission::StartCapture(_)
+            ) | (
+                Self::Session(_),
+                Permission::ReadHealth | Permission::StopCapture
+            )
         )
     }
 }
@@ -147,9 +150,9 @@ impl Command {
                 permission: Permission::Discover,
                 mutates: false,
             },
-            Self::StartCapture { .. } => CommandDescriptor {
+            Self::StartCapture { provider, .. } => CommandDescriptor {
                 id: "capture.start",
-                permission: Permission::StartCapture,
+                permission: Permission::StartCapture(provider),
                 mutates: true,
             },
             Self::ReadHealth(_) => CommandDescriptor {
@@ -167,9 +170,7 @@ impl Command {
 
     const fn scope(self) -> Scope {
         match self {
-            Self::Discover(project) | Self::StartCapture { project, .. } => {
-                Scope::Project(project)
-            }
+            Self::Discover(project) | Self::StartCapture { project, .. } => Scope::Project(project),
             Self::ReadHealth(session) | Self::StopCapture(session) => Scope::Session(session),
         }
     }
@@ -229,7 +230,9 @@ impl From<ErrorKind> for ServiceError {
 pub struct AuditEntry {
     pub client: ClientHandle,
     pub origin: Option<Origin>,
+    pub version: u16,
     pub command: Command,
+    pub session: Option<SessionHandle>,
     pub outcome: Result<(), ErrorKind>,
 }
 
@@ -320,6 +323,7 @@ impl AppService {
     }
 
     /// Owner-only: explicitly grants one permission to an exact live scope.
+    /// Capture start grants additionally name a single provider.
     pub fn grant(
         &mut self,
         client: ClientHandle,
@@ -370,6 +374,27 @@ impl AppService {
         self.projects.remove(&project);
     }
 
+    /// Owner-only: stops an exact session even if every client grant expired.
+    ///
+    /// The same invalidation is used by authorized stop commands. A safety
+    /// stop does not require the presence of a connected client.
+    pub fn stop_capture(
+        &mut self,
+        handle: SessionHandle,
+    ) -> Result<Arc<SessionStatus>, ServiceError> {
+        let session = self
+            .sessions
+            .remove(&handle)
+            .ok_or(ErrorKind::StaleHandle)?;
+        let status = stop_provider(&session);
+        for client in self.clients.values_mut() {
+            client
+                .grants
+                .retain(|(scope, _)| *scope != Scope::Session(handle));
+        }
+        Ok(status)
+    }
+
     /// Owner-only: wires trusted capture producers/subscribers to a live session.
     ///
     /// Never expose this reference to external clients or untrusted scripts.
@@ -392,6 +417,11 @@ impl AppService {
     ) -> Result<Reply, ServiceError> {
         let origin = self.clients.get(&client).map(|client| client.origin);
         let result = self.dispatch_inner(client, version, command);
+        let session = match (&result, command.scope()) {
+            (Ok(Reply::Started(handle)), _) => Some(*handle),
+            (_, Scope::Session(handle)) => Some(handle),
+            _ => None,
+        };
         if self.audit.len() == AUDIT_LIMIT {
             self.audit.pop_front();
             self.audit_dropped = self.audit_dropped.saturating_add(1);
@@ -399,7 +429,9 @@ impl AppService {
         self.audit.push_back(AuditEntry {
             client,
             origin,
+            version,
             command,
+            session,
             outcome: result.as_ref().map(|_| ()).map_err(ServiceError::kind),
         });
         result
@@ -490,16 +522,7 @@ impl AppService {
                 };
                 Ok(Reply::Health(status))
             }
-            Command::StopCapture(handle) => {
-                let session = self.sessions.remove(&handle).ok_or(ErrorKind::StaleHandle)?;
-                let status = stop_provider(&session);
-                for client in self.clients.values_mut() {
-                    client
-                        .grants
-                        .retain(|(scope, _)| *scope != Scope::Session(handle));
-                }
-                Ok(Reply::Stopped(status))
-            }
+            Command::StopCapture(handle) => self.stop_capture(handle).map(Reply::Stopped),
         }
     }
 }
@@ -508,5 +531,67 @@ fn stop_provider(session: &StartedProvider) -> Arc<SessionStatus> {
     match session {
         StartedProvider::Can(session) => session.stop(),
         StartedProvider::Ethernet(session) => session.stop(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ingest::IngestConfig, session::FlushClock};
+    use std::time::Duration;
+
+    #[test]
+    fn expired_client_cannot_reuse_grants_but_owner_can_stop() {
+        let mut host = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 2, 1).unwrap(),
+                flush_after: Duration::from_millis(1),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(4096),
+        );
+        let project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let client = host
+            .connect(
+                project,
+                Origin::Mcp,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+        let Reply::Started(handle) = host
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected session");
+        };
+        assert_eq!(host.audit().last().unwrap().session, Some(handle));
+        host.grant(client, Scope::Session(handle), Permission::StopCapture)
+            .unwrap();
+        // Advance the trusted expiry boundary without timing-dependent sleeps.
+        host.clients.get_mut(&client).unwrap().expires_at = Instant::now();
+        assert_eq!(
+            host.dispatch(client, SERVICE_VERSION, Command::StopCapture(handle))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ExpiredClient
+        );
+        assert!(host.capture(handle).is_some());
+        host.stop_capture(handle).unwrap();
+        assert!(host.capture(handle).is_none());
     }
 }

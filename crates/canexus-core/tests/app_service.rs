@@ -55,8 +55,8 @@ fn start(
     project: ProjectHandle,
     provider: ProviderId,
 ) -> SessionHandle {
-    let Reply::Started(handle) = run(host, client, Command::StartCapture { project, provider })
-        .unwrap()
+    let Reply::Started(handle) =
+        run(host, client, Command::StartCapture { project, provider }).unwrap()
     else {
         panic!("expected session");
     };
@@ -85,15 +85,20 @@ fn same_dispatcher_denies_every_origin_until_explicitly_granted() {
         host.grant(client, Scope::Project(project), Permission::Discover)
             .unwrap();
         error(run(&mut host, client, command), ErrorKind::PermissionDenied);
-        let Reply::Providers(providers) = run(&mut host, client, Command::Discover(project)).unwrap()
+        let Reply::Providers(providers) =
+            run(&mut host, client, Command::Discover(project)).unwrap()
         else {
             panic!("expected discovery");
         };
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, ProviderId::VirtualCan);
         assert!(!providers[0].transmit);
-        host.grant(client, Scope::Project(project), Permission::StartCapture)
-            .unwrap();
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
         let handle = start(&mut host, client, project, ProviderId::VirtualCan);
         error(
             run(&mut host, client, Command::StopCapture(handle)),
@@ -115,8 +120,12 @@ fn virtual_fixture_preserves_generation_and_health_through_dispatch() {
     let mut host = service(false);
     let project = host.open_project(&[SOURCE]).unwrap();
     let client = connect(&mut host, project, Origin::Cli);
-    host.grant(client, Scope::Project(project), Permission::StartCapture)
-        .unwrap();
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
     let handle = start(&mut host, client, project, ProviderId::VirtualCan);
     let Some(StartedProvider::Can(capture)) = host.capture(handle) else {
         panic!("expected typed CAN session");
@@ -177,10 +186,29 @@ fn independent_clients_and_worktrees_cannot_use_each_others_grants() {
     let owner = connect(&mut host, project, Origin::Gui);
     let reader = connect(&mut host, project, Origin::Mcp);
     let other = connect(&mut host, sibling, Origin::Gui);
-    host.grant(owner, Scope::Project(project), Permission::StartCapture)
-        .unwrap();
-    host.grant(other, Scope::Project(sibling), Permission::StartCapture)
-        .unwrap();
+    host.grant(
+        owner,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    host.grant(
+        other,
+        Scope::Project(sibling),
+        Permission::StartCapture(ProviderId::SyntheticEthernet),
+    )
+    .unwrap();
+    error(
+        run(
+            &mut host,
+            owner,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::SyntheticEthernet,
+            },
+        ),
+        ErrorKind::PermissionDenied,
+    );
     let can = start(&mut host, owner, project, ProviderId::VirtualCan);
     let ethernet = start(&mut host, other, sibling, ProviderId::SyntheticEthernet);
     assert_ne!(can.generation(), ethernet.generation());
@@ -237,8 +265,12 @@ fn stopped_handle_cannot_access_replacement_generation() {
     let mut host = service(false);
     let project = host.open_project(&[SOURCE]).unwrap();
     let client = connect(&mut host, project, Origin::Script);
-    host.grant(client, Scope::Project(project), Permission::StartCapture)
-        .unwrap();
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
     let old = start(&mut host, client, project, ProviderId::VirtualCan);
     host.grant(client, Scope::Session(old), Permission::StopCapture)
         .unwrap();
@@ -279,8 +311,12 @@ fn version_disabled_provider_and_invalid_scope_fail_closed() {
             .kind(),
         ErrorKind::InvalidScope
     );
-    host.grant(client, Scope::Project(project), Permission::StartCapture)
-        .unwrap();
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::SyntheticEthernet),
+    )
+    .unwrap();
     let command = Command::StartCapture {
         project,
         provider: ProviderId::SyntheticEthernet,
