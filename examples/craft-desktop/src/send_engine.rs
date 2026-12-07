@@ -890,7 +890,7 @@ impl TxEngine {
             let stale = self.job_rows.iter().find_map(|(job, row)| {
                 (self.running.get(row).map(|r| r.job) != Some(*job)
                     && !self.scheduler.has_job_work(*job))
-                    .then_some(*job)
+                .then_some(*job)
             });
             match stale {
                 Some(job) => {
