@@ -5,7 +5,10 @@
 //! grant or toolkit object. The owner persists only local layout/view state.
 
 use super::{CommandBinding, Error as HostError, Handle, Host, Kind, Manifest};
-use crate::{app_service::{AppService, ProjectHandle}, plugin_package::valid_id};
+use crate::{
+    app_service::{AppService, ProjectHandle},
+    plugin_package::valid_id,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,9 +63,22 @@ impl From<HostError> for Error {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
-    Text { id: String, text: String },
-    Button { id: String, label: String, action: String, request: Vec<u8> },
-    Readout { id: String, label: String, action: String, request: Vec<u8> },
+    Text {
+        id: String,
+        text: String,
+    },
+    Button {
+        id: String,
+        label: String,
+        action: String,
+        request: Vec<u8>,
+    },
+    Readout {
+        id: String,
+        label: String,
+        action: String,
+        request: Vec<u8>,
+    },
 }
 
 impl Control {
@@ -76,9 +92,12 @@ impl Control {
     fn command(&self) -> Option<(&str, &[u8])> {
         match self {
             Self::Text { .. } => None,
-            Self::Button { action, request, .. } | Self::Readout { action, request, .. } => {
-                Some((action, request))
+            Self::Button {
+                action, request, ..
             }
+            | Self::Readout {
+                action, request, ..
+            } => Some((action, request)),
         }
     }
 }
@@ -118,8 +137,13 @@ fn live_manifest<'project>(
         return Err(Error::WrongProject);
     }
     let instance = host.instances.get(&handle).ok_or(HostError::StaleHandle)?;
-    service.validate_plugin_client(project, instance.client).map_err(HostError::Service)?;
-    let entry = host.plugins.get(instance.plugin_id).ok_or(HostError::MissingPlugin)?;
+    service
+        .validate_plugin_client(project, instance.client)
+        .map_err(HostError::Service)?;
+    let entry = host
+        .plugins
+        .get(instance.plugin_id)
+        .ok_or(HostError::MissingPlugin)?;
     if !entry.enabled {
         return Err(HostError::Disabled.into());
     }
@@ -158,9 +182,22 @@ fn validate(schema: Schema, manifest: Manifest<'_>) -> Result<Vec<Panel>, Error>
                         return Err(Error::InvalidControl);
                     }
                 }
-                Control::Button { label, action, request, .. }
-                | Control::Readout { label, action, request, .. } => {
-                    let descriptor = manifest.actions.iter().find(|item| item.id == action)
+                Control::Button {
+                    label,
+                    action,
+                    request,
+                    ..
+                }
+                | Control::Readout {
+                    label,
+                    action,
+                    request,
+                    ..
+                } => {
+                    let descriptor = manifest
+                        .actions
+                        .iter()
+                        .find(|item| item.id == action)
                         .ok_or(Error::InvalidControl)?;
                     if action == DESCRIBE_ACTION
                         || !valid_text(label, 256)
@@ -190,13 +227,23 @@ impl Catalog {
         if manifest.kind != Kind::Panel {
             return Err(Error::NotPanelPlugin);
         }
-        let action = *manifest.actions.iter().find(|a| a.id == DESCRIBE_ACTION)
+        let action = *manifest
+            .actions
+            .iter()
+            .find(|a| a.id == DESCRIBE_ACTION)
             .filter(|a| a.max_request_bytes == 0 && a.max_reply_bytes > 0)
             .ok_or(Error::MissingDescribeAction)?;
         let mut bytes = vec![0; action.max_reply_bytes];
-        let size = host.invoke_command(service, CommandBinding {
-            instance, plugin_id: manifest.id, action,
-        }, &[], &mut bytes)?;
+        let size = host.invoke_command(
+            service,
+            CommandBinding {
+                instance,
+                plugin_id: manifest.id,
+                action,
+            },
+            &[],
+            &mut bytes,
+        )?;
         let schema = serde_json::from_slice(&bytes[..size]).map_err(|_| Error::InvalidSchema)?;
         Ok(Self {
             project,
@@ -262,8 +309,10 @@ impl SavedPanel {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        if !valid_id(&self.id) || !valid_id(&self.plugin_id)
-            || !valid_id(&self.panel_id) || self.state_version == 0
+        if !valid_id(&self.id)
+            || !valid_id(&self.plugin_id)
+            || !valid_id(&self.panel_id)
+            || self.state_version == 0
         {
             return Err(Error::InvalidIdentity);
         }
@@ -274,19 +323,33 @@ impl SavedPanel {
     }
 
     #[must_use]
-    pub fn id(&self) -> &str { &self.id }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     #[must_use]
-    pub fn plugin_id(&self) -> &str { &self.plugin_id }
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
     #[must_use]
-    pub fn panel_id(&self) -> &str { &self.panel_id }
+    pub fn panel_id(&self) -> &str {
+        &self.panel_id
+    }
     #[must_use]
-    pub const fn state_version(&self) -> u16 { self.state_version }
+    pub const fn state_version(&self) -> u16 {
+        self.state_version
+    }
     #[must_use]
-    pub fn state(&self) -> &[u8] { &self.state }
+    pub fn state(&self) -> &[u8] {
+        &self.state
+    }
     #[must_use]
-    pub const fn placement(&self) -> Placement { self.placement }
+    pub const fn placement(&self) -> Placement {
+        self.placement
+    }
     #[must_use]
-    pub const fn visible(&self) -> bool { self.visible }
+    pub const fn visible(&self) -> bool {
+        self.visible
+    }
 }
 
 /// Ephemeral rendering identity. A native viewport recreation, close or
@@ -295,8 +358,10 @@ impl SavedPanel {
 pub struct ViewToken(u64);
 
 fn next_view() -> Result<ViewToken, Error> {
-    NEXT_VIEW.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map(ViewToken).map_err(|_| Error::ViewExhausted)
+    NEXT_VIEW
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map(ViewToken)
+        .map_err(|_| Error::ViewExhausted)
 }
 
 struct Bound {
@@ -347,7 +412,10 @@ pub struct Workspace {
 impl Workspace {
     #[must_use]
     pub fn new(project: ProjectHandle) -> Self {
-        Self { project, entries: BTreeMap::new() }
+        Self {
+            project,
+            entries: BTreeMap::new(),
+        }
     }
 
     pub fn insert(&mut self, saved: SavedPanel) -> Result<(), Error> {
@@ -358,13 +426,23 @@ impl Workspace {
         if self.entries.len() >= MAX_VIEWS {
             return Err(Error::ViewLimit);
         }
-        self.entries.insert(saved.id.clone(), Entry { saved, bound: None, problem: None });
+        self.entries.insert(
+            saved.id.clone(),
+            Entry {
+                saved,
+                bound: None,
+                problem: None,
+            },
+        );
         Ok(())
     }
 
     /// Explicit destructive layout edit. Close/hide is non-destructive.
     pub fn remove(&mut self, id: &str) -> Result<SavedPanel, Error> {
-        self.entries.remove(id).map(|entry| entry.saved).ok_or(Error::UnknownView)
+        self.entries
+            .remove(id)
+            .map(|entry| entry.saved)
+            .ok_or(Error::UnknownView)
     }
 
     /// Presentation metadata only. Call prune before producing a fresh
@@ -379,7 +457,8 @@ impl Workspace {
             Status::Placeholder(entry.problem)
         };
         Ok(Presentation {
-            saved: &entry.saved, status,
+            saved: &entry.saved,
+            status,
             panel: entry.bound.as_ref().map(|bound| &bound.panel),
         })
     }
@@ -400,22 +479,35 @@ impl Workspace {
     ) -> Result<ViewToken, Error> {
         let entry = self.entries.get_mut(id).ok_or(Error::UnknownView)?;
         let result = (|| {
-            if !entry.saved.visible { return Err(Error::Hidden); }
-            if self.project != catalog.project { return Err(Error::WrongProject); }
+            if !entry.saved.visible {
+                return Err(Error::Hidden);
+            }
+            if self.project != catalog.project {
+                return Err(Error::WrongProject);
+            }
             let manifest = live_manifest(host, service, self.project, catalog.instance)?;
-            if manifest.kind != Kind::Panel || manifest.id != catalog.plugin_id
+            if manifest.kind != Kind::Panel
+                || manifest.id != catalog.plugin_id
                 || entry.saved.plugin_id != catalog.plugin_id
             {
                 return Err(Error::UnknownPanel);
             }
-            let panel = catalog.panels.iter().find(|panel| panel.id == entry.saved.panel_id)
+            let panel = catalog
+                .panels
+                .iter()
+                .find(|panel| panel.id == entry.saved.panel_id)
                 .ok_or(Error::UnknownPanel)?;
             if panel.state_version != entry.saved.state_version {
                 return Err(Error::IncompatibleState {
-                    saved: entry.saved.state_version, current: panel.state_version,
+                    saved: entry.saved.state_version,
+                    current: panel.state_version,
                 });
             }
-            Ok(Bound { instance: catalog.instance, token: next_view()?, panel: panel.clone() })
+            Ok(Bound {
+                instance: catalog.instance,
+                token: next_view()?,
+                panel: panel.clone(),
+            })
         })();
         match result {
             Ok(bound) => {
@@ -425,7 +517,9 @@ impl Workspace {
                 Ok(token)
             }
             Err(error) => {
-                if entry.bound.is_none() { entry.problem = Some(error); }
+                if entry.bound.is_none() {
+                    entry.problem = Some(error);
+                }
                 Err(error)
             }
         }
@@ -434,7 +528,9 @@ impl Workspace {
     /// Update view state only for the current rendering token. Opaque bytes
     /// are never interpreted as an action, grant, path or plugin state.
     pub fn set_state(&mut self, token: ViewToken, state: &[u8]) -> Result<(), Error> {
-        if state.len() > MAX_STATE_BYTES { return Err(Error::StateLimit); }
+        if state.len() > MAX_STATE_BYTES {
+            return Err(Error::StateLimit);
+        }
         let entry = self.by_token_mut(token)?;
         entry.saved.state = state.to_vec();
         Ok(())
@@ -462,7 +558,9 @@ impl Workspace {
     /// Also close a missing-panel placeholder by its stable identity.
     pub fn hide_placeholder(&mut self, id: &str) -> Result<(), Error> {
         let entry = self.entries.get_mut(id).ok_or(Error::UnknownView)?;
-        if entry.bound.is_some() { return Err(Error::InvalidWorkspace); }
+        if entry.bound.is_some() {
+            return Err(Error::InvalidWorkspace);
+        }
         entry.saved.visible = false;
         entry.problem = None;
         Ok(())
@@ -478,7 +576,9 @@ impl Workspace {
     /// implicitly reset on missing plugin, schema mismatch or redocking.
     pub fn reset_unbound_state(&mut self, id: &str, version: u16) -> Result<(), Error> {
         let entry = self.entries.get_mut(id).ok_or(Error::UnknownView)?;
-        if entry.bound.is_some() || version == 0 { return Err(Error::InvalidWorkspace); }
+        if entry.bound.is_some() || version == 0 {
+            return Err(Error::InvalidWorkspace);
+        }
         entry.saved.state_version = version;
         entry.saved.state.clear();
         entry.problem = None;
@@ -486,7 +586,9 @@ impl Workspace {
     }
 
     fn by_token_mut(&mut self, token: ViewToken) -> Result<&mut Entry, Error> {
-        self.entries.values_mut().find(|entry| entry.bound.as_ref().is_some_and(|b| b.token == token))
+        self.entries
+            .values_mut()
+            .find(|entry| entry.bound.as_ref().is_some_and(|b| b.token == token))
             .ok_or(Error::StaleView)
     }
 
@@ -525,19 +627,35 @@ impl Workspace {
                 return Err(error);
             }
         };
-        let control = bound.panel.controls.iter().find(|control| control.id() == control_id)
+        let control = bound
+            .panel
+            .controls
+            .iter()
+            .find(|control| control.id() == control_id)
             .ok_or(Error::UnknownControl)?;
         let (action, request) = control.command().ok_or(Error::UnknownControl)?;
-        let action = *manifest.actions.iter().find(|candidate| candidate.id == action)
+        let action = *manifest
+            .actions
+            .iter()
+            .find(|candidate| candidate.id == action)
             .ok_or(Error::InvalidControl)?;
         let mut bytes = vec![0; action.max_reply_bytes];
-        let size = host.invoke_command(service, CommandBinding {
-            instance: bound.instance, plugin_id: manifest.id, action,
-        }, request, &mut bytes)?;
+        let size = host.invoke_command(
+            service,
+            CommandBinding {
+                instance: bound.instance,
+                plugin_id: manifest.id,
+                action,
+            },
+            request,
+            &mut bytes,
+        )?;
         bytes.truncate(size);
         if matches!(control, Control::Readout { .. }) {
             let text = String::from_utf8(bytes).map_err(|_| Error::InvalidReply)?;
-            if text.chars().any(char::is_control) { return Err(Error::InvalidReply); }
+            if text.chars().any(char::is_control) {
+                return Err(Error::InvalidReply);
+            }
             Ok(Reply::Readout(text))
         } else {
             Ok(Reply::Command(bytes))
@@ -550,22 +668,32 @@ impl Workspace {
         let bytes = serde_json::to_vec(&Snapshot {
             schema_version: WORKSPACE_SCHEMA_VERSION,
             panels: self.saved().cloned().collect(),
-        }).map_err(|_| Error::InvalidWorkspace)?;
-        if bytes.len() > MAX_WORKSPACE_BYTES { return Err(Error::StateLimit); }
+        })
+        .map_err(|_| Error::InvalidWorkspace)?;
+        if bytes.len() > MAX_WORKSPACE_BYTES {
+            return Err(Error::StateLimit);
+        }
         Ok(bytes)
     }
 
     /// Restore only saved view records. Every visible view initially shows
     /// a placeholder until the owner explicitly attaches a compatible catalog.
     pub fn decode(project: ProjectHandle, bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > MAX_WORKSPACE_BYTES { return Err(Error::StateLimit); }
-        let snapshot: Snapshot = serde_json::from_slice(bytes).map_err(|_| Error::InvalidWorkspace)?;
+        if bytes.len() > MAX_WORKSPACE_BYTES {
+            return Err(Error::StateLimit);
+        }
+        let snapshot: Snapshot =
+            serde_json::from_slice(bytes).map_err(|_| Error::InvalidWorkspace)?;
         if snapshot.schema_version != WORKSPACE_SCHEMA_VERSION {
             return Err(Error::IncompatibleWorkspace(snapshot.schema_version));
         }
-        if snapshot.panels.len() > MAX_VIEWS { return Err(Error::ViewLimit); }
+        if snapshot.panels.len() > MAX_VIEWS {
+            return Err(Error::ViewLimit);
+        }
         let mut workspace = Self::new(project);
-        for saved in snapshot.panels { workspace.insert(saved)?; }
+        for saved in snapshot.panels {
+            workspace.insert(saved)?;
+        }
         Ok(workspace)
     }
 }

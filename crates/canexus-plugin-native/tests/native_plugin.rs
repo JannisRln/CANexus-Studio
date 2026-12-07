@@ -688,12 +688,20 @@ fn independent_native_panel_schema_and_commands_survive_view_recreation() {
     use canexus_core::{
         app_service::AppService,
         ingest::{BatchBudget, IngestConfig},
-        plugin_host::{panel::{Catalog, Error as PanelError, Placement, Reply, SavedPanel, Status, Workspace}, Host, Limits},
+        plugin_host::{
+            panel::{
+                Catalog, Error as PanelError, Placement, Reply, SavedPanel, Status, Workspace,
+            },
+            Host, Limits,
+        },
         session::{provider::CaptureProviders, FlushClock, SessionConfig},
         SourceId,
     };
     use canexus_plugin_native::runtime::Definition;
-    use std::{sync::{Arc, RwLock}, time::Duration};
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
     let fixture = Fixture::new();
     let root = fixture.dir("stage");
@@ -701,46 +709,91 @@ fn independent_native_panel_schema_and_commands_survive_view_recreation() {
     let image = Arc::new(image);
     let trust = Arc::new(RwLock::new(store));
     let definition = Definition::new(&image);
-    let mut service = AppService::new(CaptureProviders::new(true), SessionConfig {
-        ingest: IngestConfig::new(1, 4, 4).unwrap(),
-        flush_after: Duration::from_millis(10),
-        stop_grace: Duration::ZERO,
-        clock: FlushClock::Manual,
-    }, BatchBudget::new(128 * 1024));
+    let mut service = AppService::new(
+        CaptureProviders::new(true),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 4).unwrap(),
+            flush_after: Duration::from_millis(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(128 * 1024),
+    );
     let project = service.open_project(&[SourceId::new(1)]).unwrap();
     let mut host = Host::new(project, Limits::default()).unwrap();
     // SAFETY: independently compiled fixture and private stage.
     unsafe { definition.register(&mut host, Arc::clone(&trust), root.clone()) }.unwrap();
     host.set_enabled(requirement().id, true).unwrap();
-    let handle = host.open(&mut service, requirement(), CONTRACT_VERSION, Duration::from_secs(60)).unwrap();
+    let handle = host
+        .open(
+            &mut service,
+            requirement(),
+            CONTRACT_VERSION,
+            Duration::from_secs(60),
+        )
+        .unwrap();
     let catalog = Catalog::query(&mut host, &mut service, handle).unwrap();
     assert_eq!(catalog.panels()[0].id, "counter");
     let mut workspace = Workspace::new(project);
-    workspace.insert(SavedPanel::new("one", requirement().id, "counter", 1, Placement::Docked).unwrap()).unwrap();
-    workspace.insert(SavedPanel::new("two", requirement().id, "counter", 1, Placement::Docked).unwrap()).unwrap();
+    workspace
+        .insert(SavedPanel::new("one", requirement().id, "counter", 1, Placement::Docked).unwrap())
+        .unwrap();
+    workspace
+        .insert(SavedPanel::new("two", requirement().id, "counter", 1, Placement::Docked).unwrap())
+        .unwrap();
     let first = workspace.bind(&host, &service, "one", &catalog).unwrap();
     let second = workspace.bind(&host, &service, "two", &catalog).unwrap();
     workspace.set_state(first, b"local-state").unwrap();
-    assert_eq!(workspace.invoke(&mut host, &mut service, first, "increment"), Ok(Reply::Command(vec![3])));
+    assert_eq!(
+        workspace.invoke(&mut host, &mut service, first, "increment"),
+        Ok(Reply::Command(vec![3]))
+    );
     let floated = workspace.recreate(first, Placement::Floating).unwrap();
-    assert_eq!(workspace.invoke(&mut host, &mut service, first, "increment"), Err(PanelError::StaleView));
-    assert_eq!(workspace.invoke(&mut host, &mut service, second, "value"), Ok(Reply::Readout("3".into())));
+    assert_eq!(
+        workspace.invoke(&mut host, &mut service, first, "increment"),
+        Err(PanelError::StaleView)
+    );
+    assert_eq!(
+        workspace.invoke(&mut host, &mut service, second, "value"),
+        Ok(Reply::Readout("3".into()))
+    );
     let docked = workspace.recreate(floated, Placement::Docked).unwrap();
     workspace.hide(docked).unwrap();
     workspace.show("one").unwrap();
     let reopened = workspace.bind(&host, &service, "one", &catalog).unwrap();
-    assert_eq!(workspace.invoke(&mut host, &mut service, reopened, "value"), Ok(Reply::Readout("3".into())));
+    assert_eq!(
+        workspace.invoke(&mut host, &mut service, reopened, "value"),
+        Ok(Reply::Readout("3".into()))
+    );
     let bytes = workspace.encode().unwrap();
     let mut restored = Workspace::decode(project, &bytes).unwrap();
-    assert_eq!(restored.presentation("one").unwrap().status, Status::Placeholder(None));
+    assert_eq!(
+        restored.presentation("one").unwrap().status,
+        Status::Placeholder(None)
+    );
     let restored_token = restored.bind(&host, &service, "one", &catalog).unwrap();
-    assert_eq!(restored.presentation("one").unwrap().saved.state(), b"local-state");
-    assert_eq!(restored.invoke(&mut host, &mut service, restored_token, "value"), Ok(Reply::Readout("3".into())));
+    assert_eq!(
+        restored.presentation("one").unwrap().saved.state(),
+        b"local-state"
+    );
+    assert_eq!(
+        restored.invoke(&mut host, &mut service, restored_token, "value"),
+        Ok(Reply::Readout("3".into()))
+    );
     assert!(trust.write().unwrap().revoke(image.pin()));
-    assert!(matches!(restored.invoke(&mut host, &mut service, restored_token, "increment"), Err(PanelError::Host(_))));
+    assert!(matches!(
+        restored.invoke(&mut host, &mut service, restored_token, "increment"),
+        Err(PanelError::Host(_))
+    ));
     host.close(&mut service, handle).unwrap();
     assert_eq!(restored.prune(&host, &service), 1);
-    assert!(matches!(restored.presentation("one").unwrap().status, Status::Placeholder(Some(_))));
-    assert_eq!(restored.presentation("one").unwrap().saved.state(), b"local-state");
+    assert!(matches!(
+        restored.presentation("one").unwrap().status,
+        Status::Placeholder(Some(_))
+    ));
+    assert_eq!(
+        restored.presentation("one").unwrap().saved.state(),
+        b"local-state"
+    );
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
