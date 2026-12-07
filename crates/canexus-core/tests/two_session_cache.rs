@@ -662,6 +662,8 @@ fn eviction_of_a_segment_held_open_by_a_reader_does_not_stall_or_corrupt() {
         held.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes.len() as u64, held_len);
     }
+    #[cfg(not(unix))]
+    let _ = (&mut held, held_len);
     // Queries for the evicted range report an explicit gap, never an error.
     let page = spill
         .query(&SpillQuery {
