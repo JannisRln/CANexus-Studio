@@ -4,13 +4,14 @@
 //! (one opened file location, per ADR-006). Loading is read-only: it never
 //! writes into the project directory, never consults the process working
 //! directory and needs no Git metadata. Resource paths are resolved lexically
-//! against the project file's directory; symlink and permission checks remain
-//! the job of whoever eventually opens a resource.
+//! against the project file's directory. Project inputs reject linked path
+//! components at discovery and again immediately before opening.
 
 mod channel_map;
 mod definition;
 mod diagnostic;
 mod expression;
+mod input;
 mod parse;
 
 use std::fmt;
@@ -30,6 +31,7 @@ pub use definition::{
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
+pub use input::ProjectInput;
 pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
 
 /// Largest accepted project file in bytes (1 MiB).
@@ -131,6 +133,13 @@ impl ProjectInstance {
     pub fn context(&self) -> &ProjectPathContext {
         &self.context
     }
+
+    /// Creates a project-scoped input from a portable resource expression.
+    /// No filesystem access occurs until inspection or opening.
+    pub fn input(&self, expression: &str) -> Result<ProjectInput, DiagnosticCode> {
+        let path = expression::resolve(self.context(), expression).map_err(|error| error.code)?;
+        Ok(ProjectInput::new(self.context().project_dir(), path))
+    }
 }
 
 /// Result of inspecting a resolved path on disk.
@@ -144,6 +153,8 @@ pub enum ResourceStatus {
     NotAFile,
     /// The path could not be inspected.
     Unreadable,
+    /// A symbolic link or Windows reparse point was found in the input path.
+    LinkedPath,
 }
 
 /// A resource whose expression resolved inside the project directory.
@@ -215,15 +226,6 @@ impl LoadedProject {
     }
 }
 
-fn check_status(path: &Path) -> ResourceStatus {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => ResourceStatus::Present,
-        Ok(_) => ResourceStatus::NotAFile,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => ResourceStatus::Missing,
-        Err(_) => ResourceStatus::Unreadable,
-    }
-}
-
 /// Resolves every resource independently; one failure never blocks the rest
 /// (REQ-PATH-012). Read-only.
 #[must_use]
@@ -251,7 +253,7 @@ pub fn resolve_resources(
                     continue;
                 }
             };
-            let status = check_status(&path);
+            let status = ProjectInput::new(instance.context().project_dir(), path.clone()).status();
             let (code, text) = match status {
                 ResourceStatus::Present => (None, ""),
                 ResourceStatus::Missing => {
@@ -261,6 +263,10 @@ pub fn resolve_resources(
                 ResourceStatus::Unreadable => {
                     (Some(DiagnosticCode::Unreadable), "cannot inspect file")
                 }
+                ResourceStatus::LinkedPath => (
+                    Some(DiagnosticCode::LinkedResource),
+                    "symbolic links and reparse points are not allowed in project inputs",
+                ),
             };
             if let Some(code) = code {
                 diagnostics.push(Diagnostic::new(
@@ -293,7 +299,13 @@ pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
         kind: error.kind(),
         message: error.to_string(),
     };
-    let metadata = fs::metadata(path).map_err(io_error)?;
+    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
+    if input::is_link(&metadata) {
+        return Err(LoadError::Io {
+            kind: io::ErrorKind::PermissionDenied,
+            message: "linked project files are not allowed".to_owned(),
+        });
+    }
     if !metadata.is_file() {
         return Err(LoadError::Io {
             kind: io::ErrorKind::InvalidInput,

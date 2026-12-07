@@ -15,7 +15,8 @@ use std::{
 };
 
 use canexus_project::{
-    load, Diagnostic, LoadedProject, ResolvedResource, ResourceKind, ResourceStatus, Severity,
+    load, Diagnostic, LoadedProject, ProjectInput, ResolvedResource, ResourceKind, ResourceStatus,
+    Severity,
 };
 use eframe::egui;
 
@@ -130,13 +131,13 @@ impl ProjectUi {
 
     /// Polls the background load. Returns the present DBC files of a newly
     /// opened project; a failed load changes no state except the error text.
-    pub fn poll(&mut self) -> Option<Vec<PathBuf>> {
+    pub fn poll(&mut self) -> Option<Vec<ProjectInput>> {
         self.channels.poll(self.open.as_ref());
         let result = self.job.as_ref()?.poll()?;
         self.job = None;
         match result {
             Ok(project) => {
-                let dbcs = present_dbcs(&project.resources);
+                let dbcs = present_dbcs(&project);
                 self.channels.start_load(&project);
                 self.open = Some(project);
                 Some(dbcs)
@@ -246,12 +247,13 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Paths of `dbc` resources that exist, in project order.
-fn present_dbcs(resources: &[ResolvedResource]) -> Vec<PathBuf> {
-    resources
+/// Scoped inputs of present `dbc` resources, in project order.
+fn present_dbcs(project: &LoadedProject) -> Vec<ProjectInput> {
+    project
+        .resources
         .iter()
         .filter(|r| r.kind == ResourceKind::Dbc && r.status == ResourceStatus::Present)
-        .map(|r| r.path.clone())
+        .filter_map(|r| project.instance.input(&r.expression).ok())
         .collect()
 }
 
@@ -268,6 +270,7 @@ fn status_label(status: ResourceStatus) -> &'static str {
         ResourceStatus::Missing => "missing",
         ResourceStatus::NotAFile => "not a file",
         ResourceStatus::Unreadable => "unreadable",
+        ResourceStatus::LinkedPath => "linked path (rejected)",
     }
 }
 
@@ -495,9 +498,10 @@ mod tests {
     #[test]
     fn stale_in_flight_project_job_is_discarded_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        write_project(dir.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
+        let file = write_project(dir.path(), &toml("a", &["x.dbc"]), &["x.dbc"]);
+        let project = load(&file).unwrap();
         let mut signals = SignalWorkspace::new();
-        signals.apply_project_dbcs(vec![dir.path().join("x.dbc")]);
+        signals.apply_project_dbcs(present_dbcs(&project));
         signals.poll(); // starts the import of the old project
         assert!(signals.is_loading());
         signals.apply_project_dbcs(Vec::new()); // reopen with no DBCs

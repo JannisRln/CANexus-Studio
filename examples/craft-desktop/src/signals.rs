@@ -21,6 +21,7 @@ use canexus_core::{
         DbcSourceId,
     },
 };
+use canexus_project::ProjectInput;
 use eframe::egui;
 
 use crate::{
@@ -244,7 +245,7 @@ pub struct SignalWorkspace {
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
     /// Project DBC files still to be imported, in project order.
-    project_queue: VecDeque<PathBuf>,
+    project_queue: VecDeque<ProjectInput>,
     /// Incremented per project application; stale project jobs are dropped.
     project_generation: u64,
     /// Project generation of the running job, `None` for a manual load.
@@ -341,12 +342,12 @@ impl SignalWorkspace {
         self.load_job.is_some() || !self.project_queue.is_empty()
     }
 
-    /// Replaces the DBCs of a previously opened project with `paths`
+    /// Replaces the DBCs of a previously opened project with scoped inputs
     /// (DEV-029). DBCs loaded manually are kept. Files are imported one at a
     /// time through the normal [`DbcLoadJob`] path from [`Self::poll`]; a
     /// failing file is reported in [`Self::project_notes`] and does not stop
     /// the others (REQ-PATH-012).
-    pub fn apply_project_dbcs(&mut self, paths: Vec<PathBuf>) {
+    pub fn apply_project_dbcs(&mut self, inputs: Vec<ProjectInput>) {
         let old = std::mem::take(&mut self.project_ids);
         for id in &old {
             self.library.remove(DbcSourceId::new(*id));
@@ -356,7 +357,7 @@ impl SignalWorkspace {
         }
         self.project_generation += 1;
         self.project_notes.clear();
-        self.project_queue = paths.into();
+        self.project_queue = inputs.into();
     }
 
     /// Failures of the current project's DBC imports.
@@ -438,19 +439,19 @@ impl SignalWorkspace {
         if self.load_job.is_some() {
             return;
         }
-        let Some(path) = self.project_queue.pop_front() else {
+        let Some(input) = self.project_queue.pop_front() else {
             return;
         };
         if self.library.slots().len() >= MAX_DBC_FILES {
             self.project_notes.push(format!(
                 "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
-                path.display()
+                input.path().display()
             ));
             return;
         }
         let id = self.library.allocate_id();
         self.job_generation = Some(self.project_generation);
-        self.load_job = Some(DbcLoadJob::start_file(id, path, self.load_scope));
+        self.load_job = Some(DbcLoadJob::start_project_file(id, input, self.load_scope));
     }
 
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
