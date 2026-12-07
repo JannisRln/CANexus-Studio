@@ -4,6 +4,7 @@
 //! handling and time provenance. This module does not interpret timestamps or
 //! decimated data.
 
+pub mod bus_load;
 pub mod traffic;
 
 /// Invalid input to finite-sample statistics.

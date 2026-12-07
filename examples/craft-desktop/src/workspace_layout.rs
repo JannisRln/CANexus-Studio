@@ -355,6 +355,7 @@ enum PanelId {
     Plot,
     Send,
     Trigger,
+    BusStatistics,
 }
 
 impl From<Panel> for PanelId {
@@ -368,6 +369,7 @@ impl From<Panel> for PanelId {
             Panel::Plot => Self::Plot,
             Panel::Send => Self::Send,
             Panel::Trigger => Self::Trigger,
+            Panel::BusStatistics => Self::BusStatistics,
         }
     }
 }
@@ -383,6 +385,7 @@ impl From<PanelId> for Panel {
             PanelId::Plot => Self::Plot,
             PanelId::Send => Self::Send,
             PanelId::Trigger => Self::Trigger,
+            PanelId::BusStatistics => Self::BusStatistics,
         }
     }
 }
@@ -1012,7 +1015,8 @@ mod tests {
                     Panel::Inspector,
                     Panel::Diagnostics,
                     Panel::Send,
-                    Panel::Trigger
+                    Panel::Trigger,
+                    Panel::BusStatistics
                 ],
                 active: 0,
             }

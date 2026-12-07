@@ -56,6 +56,42 @@ pub mod status {
     }
 }
 
+/// CAN controller error state as reported by the chip.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BusState {
+    /// No chip-state report received yet, or the adapter does not report one.
+    #[default]
+    Unknown,
+    /// Normal operation (error counters below the warning level).
+    ErrorActive,
+    /// At least one error counter reached the warning level (96).
+    ErrorWarning,
+    /// At least one error counter exceeded 127.
+    ErrorPassive,
+    /// The controller left the bus (transmit error counter above 255).
+    BusOff,
+}
+
+/// Per-channel controller health, fed by chip-state events and error frames.
+///
+/// `Unknown` with zero counters means "not reported" (for example the mock
+/// and PCAN shim paths); it must not be shown as a healthy bus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BusHealth {
+    /// Latest controller state.
+    pub state: BusState,
+    /// Transmit error counter (TEC) of the latest chip-state report.
+    pub tx_errors: u8,
+    /// Receive error counter (REC) of the latest chip-state report.
+    pub rx_errors: u8,
+    /// Error frames observed on the bus since the channel was opened.
+    pub error_frames: u64,
+    /// Number of chip-state reports received (event or requested).
+    pub chip_state_reports: u64,
+    /// Hardware timestamp ticks of the latest chip-state report.
+    pub last_chip_state_ticks: Option<u64>,
+}
+
 pub(crate) const CAP_TX: u32 = 1;
 pub(crate) const CAP_NO_INIT: u32 = 2;
 
@@ -294,6 +330,11 @@ pub(crate) trait Handle {
     /// Same values as `cx_transmit` (0 accepted, 1 queue full, -1 error).
     fn transmit(&mut self, frame: &Record) -> (i32, u32);
     fn close(&mut self) -> Result<(), u32>;
+    /// Latest controller health; adapters without chip-state support keep
+    /// the default (`Unknown`).
+    fn bus_health(&self) -> BusHealth {
+        BusHealth::default()
+    }
 }
 
 struct ShimApi {
@@ -579,6 +620,14 @@ impl Channel {
     /// Capabilities negotiated at open.
     pub fn caps(&self) -> ChannelCaps {
         self.caps
+    }
+
+    /// Latest controller health reported by the driver (cheap copy; the
+    /// worker publishes it with its health snapshot).
+    pub fn bus_health(&self) -> BusHealth {
+        self.handle
+            .as_ref()
+            .map_or_else(BusHealth::default, |handle| handle.bus_health())
     }
 
     /// Whether transmission is armed on this channel object.
