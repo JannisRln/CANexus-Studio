@@ -2570,6 +2570,9 @@ impl eframe::App for App {
             [self.trace.page_anchor, self.comparison_trace.page_anchor],
             Some(ui.ctx()),
         );
+        // Raw retained rows before a query replaces the page (Fixed shows one
+        // row per identity, which can be fewer than the preview threshold).
+        let raw_rows = snapshot.rows.len();
         let dbc_slots = self.signals.dbc_library().slots();
         for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -2600,7 +2603,17 @@ impl eframe::App for App {
             }
             trace.query_active = active;
         }
-        let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
+        // The preview is ready once enough frames were captured and, after the
+        // capture stopped, the primary view's query (if any) has settled.
+        let query_settled = snapshot.query[0].as_ref().is_none_or(|query| {
+            query.state.searching.is_none()
+                && !query.state.loading_page
+                && !snapshot.rows.is_empty()
+        });
+        let preview_frame = self.preview
+            && !self.preview_ready
+            && raw_rows >= 16
+            && (self.capture.is_some() || query_settled);
         if preview_frame {
             if let Some(capture) = &mut self.capture {
                 capture.stop();
