@@ -1150,6 +1150,76 @@ def verify_trace_columns_restart():
     print("Passed Trace column widths and order across process restart")
 
 
+def verify_canopen_virtual_network():
+    """Exercise authorization, independent nodes, real virtual SDO, and fault UI."""
+    find("CANopen", "page tab")
+    click("Virtual network", "toggle button")
+    find("Node 1", "toggle button")
+    find("Node 2", "toggle button")
+    enter("Virtual object filter", "2000:00")
+
+    def enabled(name):
+        return find(name, "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
+
+    assert not enabled("Read SDO"), "disarmed SDO read was enabled"
+    click("Authorize virtual NMT and SDO", "check box")
+    poll(lambda nodes: True if any(
+        name == "Read SDO" and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "button"
+    ) else None, "SDO did not become enabled")
+    click("NMT Start")
+    find("Operational", "label")
+    click("Inject virtual EMCY")
+    poll(lambda nodes: True if any(
+        name.startswith("Last EMCY: 0x2310") for role, name, _ in nodes if role == "label"
+    ) else None, "virtual EMCY was not reported")
+    enter("Virtual SDO value", "42")
+    click("Write SDO and verify readback")
+    find("Node 1 2000:00: before 1, requested 42, verified 42", "label")
+    click("Read SDO")
+    find("SDO upload verified: 42", "label")
+    click("Node 2", "toggle button")
+    click("Read SDO")
+    find("SDO upload verified: 2", "label")
+
+    click("Test unknown-object abort")
+    poll(lambda nodes: True if any(
+        name.startswith("Not verified: Protocol(Abort(")
+        for role, name, _ in nodes if role == "label"
+    ) else None, "server abort not shown")
+    click("Lost ACK", "toggle button")
+    enter("Virtual SDO value", "55")
+    click("Write SDO and verify readback")
+    find("Not verified: Protocol(ResponseTimeout)", "label")
+    click("Read SDO")
+    find("SDO upload verified: 55", "label")
+
+    click("Disconnect", "toggle button")
+    enter("Virtual SDO value", "56")
+    click("Write SDO and verify readback")
+    find("Not verified: Protocol(Cancelled)", "label")
+    find("Virtual device disconnected", "label")
+    poll(lambda nodes: True if any(
+        name == "Read SDO" and not node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "button"
+    ) else None, "disconnect did not revoke SDO authorization")
+    for _ in range(3):
+        click("Advance 100 ms")
+        time.sleep(0.1)
+    poll(lambda nodes: True if any(
+        name.startswith("Timeout (") for role, name, _ in nodes if role == "label"
+    ) else None, "disconnected node heartbeat did not time out")
+    poll(lambda nodes: True if any(
+        "Write 56, Disconnect: not verified" in name
+        for role, name, _ in nodes if role == "label"
+    ) else None, "failed disconnect write missing from audit")
+    click("Node 1", "toggle button")
+    click("Authorize virtual NMT and SDO", "check box")
+    click("Read SDO")
+    find("SDO upload verified: 42", "label")
+    print("Passed CANopen native virtual authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect and independent node values", flush=True)
+
+
 def verify_canopen_descriptions():
     """Drive the installed CANopen workbench and inspect the real UI output."""
     find("CANopen", "page tab")
@@ -1182,6 +1252,7 @@ def verify_canopen_descriptions():
     ) else None, "previous decoded sample survived failed decode")
     assert path.read_bytes() == original, "read-only workbench changed the EDS"
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
+    verify_canopen_virtual_network()
 
 
 def run_on_display(binary, phase):

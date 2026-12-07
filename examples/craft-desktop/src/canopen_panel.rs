@@ -154,11 +154,11 @@ impl CanopenPanel {
                 });
                 ui.horizontal_wrapped(|ui| {
                     for (command, label) in [
-                        (NmtCommand::Start, "Start"),
-                        (NmtCommand::Stop, "Stop"),
-                        (NmtCommand::EnterPreOperational, "Pre-operational"),
-                        (NmtCommand::ResetNode, "Reset node"),
-                        (NmtCommand::ResetCommunication, "Reset communication"),
+                        (NmtCommand::Start, "NMT Start"),
+                        (NmtCommand::Stop, "NMT Stop"),
+                        (NmtCommand::EnterPreOperational, "NMT Pre-operational"),
+                        (NmtCommand::ResetNode, "NMT Reset node"),
+                        (NmtCommand::ResetCommunication, "NMT Reset communication"),
                     ] {
                         if ui.add_enabled(network.authorized() && row.connected, egui::Button::new(label)).clicked() {
                             self.message = Some(outcome(network.nmt(node, command), |()| "NMT request delivered to virtual node; see reported heartbeat.".into()));
@@ -167,7 +167,8 @@ impl CanopenPanel {
                 });
                 ui.separator();
                 ui.strong("Object Dictionary — bundled EDS");
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128));
+                let label = ui.label("Virtual object filter");
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128)).labelled_by(label.id);
                 if let Some(description) = network.description(node) {
                     egui::Grid::new("canopen-dictionary")
                         .striped(true)
@@ -210,7 +211,8 @@ impl CanopenPanel {
                     }
                 });
                 ui.label("Position range: 0–1000; identity is read-only.");
-                ui.add(egui::TextEdit::singleline(&mut self.write).hint_text("Unsigned decimal value").char_limit(10));
+                let label = ui.label("Virtual SDO value");
+                ui.add(egui::TextEdit::singleline(&mut self.write).hint_text("Unsigned decimal value").char_limit(10)).labelled_by(label.id);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Simulated fault:");
                     ui.selectable_value(&mut self.fault, Fault::None, "None");
