@@ -929,9 +929,6 @@ impl Panels<'_> {
                         "Show wall-clock time in UTC instead of the host's local zone. \
                          ASC dates carry no zone and are shown as written.",
                     );
-                    if !display.utc && !trace_format::Zone::local_known() {
-                        ui.label("Local zone unknown, showing UTC");
-                    }
                 }
                 ui.label("ID and data");
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
@@ -2866,7 +2863,6 @@ fn configure_theme(ctx: &egui::Context) {
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    trace_format::start_local_offset_probe();
     let smoke = args.iter().any(|arg| arg == "--smoke");
     let preview_mode = if smoke {
         None

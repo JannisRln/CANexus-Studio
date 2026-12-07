@@ -11,10 +11,7 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed},
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
 };
-use std::{
-    sync::atomic::{AtomicI64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -284,118 +281,53 @@ pub(crate) enum Zone {
     /// Coordinated Universal Time (also the deterministic default in tests).
     #[default]
     Utc,
-    /// Fixed offset east of UTC in seconds, probed once from the host.
-    Local(i32),
+    /// The host's local zone, resolved per timestamp from the OS time-zone
+    /// database through `chrono`, so DST transitions are followed.
+    Local,
+    /// Fixed offset east of UTC in seconds (deterministic tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fixed(i32),
 }
-
-/// Sentinel: the host offset has not been probed yet or could not be read.
-const OFFSET_UNKNOWN: i64 = i64::MIN;
-static LOCAL_OFFSET_S: AtomicI64 = AtomicI64::new(OFFSET_UNKNOWN);
 
 impl Zone {
-    /// Zone of a view: UTC when asked for or when the host offset is unknown.
-    pub(crate) fn for_view(utc: bool) -> Self {
-        let offset = LOCAL_OFFSET_S.load(Ordering::Relaxed);
-        match i32::try_from(offset) {
-            Ok(seconds) if !utc && offset != OFFSET_UNKNOWN => Self::Local(seconds),
-            _ => Self::Utc,
+    /// Zone of a view.
+    pub(crate) const fn for_view(utc: bool) -> Self {
+        if utc {
+            Self::Utc
+        } else {
+            Self::Local
         }
     }
 
-    /// Whether the host offset is known (the Local option is honoured).
-    pub(crate) fn local_known() -> bool {
-        LOCAL_OFFSET_S.load(Ordering::Relaxed) != OFFSET_UNKNOWN
-    }
-
-    const fn offset_s(self) -> i32 {
+    /// Seconds east of UTC in effect at `unix_ns`. A host that cannot resolve
+    /// its zone yields UTC (offset 0).
+    fn offset_at(self, unix_ns: i128) -> i32 {
+        use chrono::{Local, Offset, TimeZone};
         match self {
             Self::Utc => 0,
-            Self::Local(seconds) => seconds,
+            Self::Fixed(seconds) => seconds,
+            Self::Local => i64::try_from(unix_ns.div_euclid(NS_PER_S))
+                .ok()
+                .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+                .map_or(0, |time| time.offset().fix().local_minus_utc()),
         }
     }
 
-    /// `UTC` or `UTC+02:00`.
-    pub(crate) fn label(self) -> String {
-        match self {
-            Self::Utc => "UTC".to_owned(),
-            Self::Local(seconds) => {
-                let sign = if seconds < 0 { '-' } else { '+' };
-                let minutes = seconds.unsigned_abs() / 60;
-                format!("local, UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
-            }
+    /// `UTC` or `local, UTC+02:00` for the offset in effect at `unix_ns`.
+    fn label_at(self, unix_ns: i128) -> String {
+        if self == Self::Utc {
+            return "UTC".to_owned();
         }
+        let seconds = self.offset_at(unix_ns);
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let minutes = seconds.unsigned_abs() / 60;
+        format!(
+            "{}UTC{sign}{:02}:{:02}",
+            if self == Self::Local { "local, " } else { "" },
+            minutes / 60,
+            minutes % 60
+        )
     }
-}
-
-/// Parses `+0200`, `-0530` or `+02:00` (what `date +%z` prints) or `s7200` /
-/// `s-18000` (whole seconds east of UTC, printed by the Windows probe) into
-/// seconds east of UTC. Offsets beyond one day are rejected.
-pub(crate) fn parse_utc_offset(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if let Some(seconds) = text.strip_prefix('s') {
-        return seconds
-            .parse::<i32>()
-            .ok()
-            .filter(|seconds| seconds.abs() <= 86_400);
-    }
-    let (sign, digits) = match text.as_bytes().first()? {
-        b'+' => (1, &text[1..]),
-        b'-' => (-1, &text[1..]),
-        _ => return None,
-    };
-    let (hours, minutes) = match digits.split_once(':') {
-        Some((h, m)) => (h, m),
-        None if digits.len() == 4 => digits.split_at(2),
-        None => return None,
-    };
-    let (hours, minutes) = (hours.parse::<i32>().ok()?, minutes.parse::<i32>().ok()?);
-    (hours <= 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
-}
-
-/// Reads the host's current UTC offset on a background thread, once, so the
-/// UI thread never waits on it. Until it finishes, or if it fails, views show
-/// UTC and say so. The offset is fixed for the session: a DST change while the
-/// application runs is not followed (documented limit).
-pub(crate) fn start_local_offset_probe() {
-    let _ = std::thread::Builder::new()
-        .name("canexus-tz-probe".into())
-        .spawn(|| {
-            if let Some(seconds) = probe_local_offset() {
-                LOCAL_OFFSET_S.store(i64::from(seconds), Ordering::Relaxed);
-            }
-        });
-}
-
-fn probe_local_offset() -> Option<i32> {
-    use std::process::{Command, Stdio};
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new("powershell");
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "'s' + [int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::UtcNow).TotalSeconds",
-        ]);
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("date");
-        command.arg("+%z");
-        command
-    };
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_utc_offset(std::str::from_utf8(&output.stdout).ok()?)
 }
 
 /// Everything a cell or filter needs besides the row itself.
@@ -494,7 +426,7 @@ impl ViewContext<'_> {
         if source == WallSource::FileLocalUnzoned {
             unix_ns
         } else {
-            unix_ns + i128::from(self.zone.offset_s()) * NS_PER_S
+            unix_ns + i128::from(self.zone.offset_at(unix_ns)) * NS_PER_S
         }
     }
 
@@ -520,9 +452,9 @@ impl ViewContext<'_> {
         }
         let origins = self.origins;
         Some(match origins.and_then(|o| o.wall_unix_ns(timestamp)) {
-            Some((_, source)) => format!(
+            Some((ns, source)) => format!(
                 "Wall clock in {}. Mapping: {}.",
-                self.zone_text(source),
+                self.zone_text(source, ns),
                 source.description()
             ),
             None => format!(
@@ -532,11 +464,11 @@ impl ViewContext<'_> {
         })
     }
 
-    fn zone_text(&self, source: WallSource) -> String {
+    fn zone_text(&self, source: WallSource, unix_ns: i128) -> String {
         if source == WallSource::FileLocalUnzoned {
             "the logger's local time".to_owned()
         } else {
-            self.zone.label()
+            self.zone.label_at(unix_ns)
         }
     }
 
@@ -691,7 +623,7 @@ pub(crate) fn time_provenance_lines(
     lines.push(match ctx.origins.and_then(|o| o.wall_unix_ns(timestamp)) {
         Some((ns, source)) => format!(
             "Wall clock ({}): {}\nMapping: {}",
-            ctx.zone_text(source),
+            ctx.zone_text(source, ns),
             format_wall(ctx.shifted(ns, source), decimals),
             source.description()
         ),
@@ -954,15 +886,20 @@ mod tests {
         let ts = stamp(0, res(1_000_000));
         let utc = absolute_ctx(&origins, Zone::Utc);
         assert_eq!(utc.time_cell(&ts), "2026-12-07 14:03:21.123");
-        let east = absolute_ctx(&origins, Zone::Local(2 * 3600));
+        let east = absolute_ctx(&origins, Zone::Fixed(2 * 3600));
         assert_eq!(east.time_cell(&ts), "2026-12-07 16:03:21.123");
-        let west = absolute_ctx(&origins, Zone::Local(-(5 * 3600 + 30 * 60)));
+        let west = absolute_ctx(&origins, Zone::Fixed(-(5 * 3600 + 30 * 60)));
         assert_eq!(west.time_cell(&ts), "2026-12-07 08:33:21.123");
-        let date_line = absolute_ctx(&origins, Zone::Local(-14 * 3600));
+        let date_line = absolute_ctx(&origins, Zone::Fixed(-14 * 3600));
         assert_eq!(date_line.time_cell(&ts), "2026-12-07 00:03:21.123");
-        assert_eq!(Zone::Utc.label(), "UTC");
-        assert_eq!(Zone::Local(5400).label(), "local, UTC+01:30");
-        assert_eq!(Zone::Local(-3600).label(), "local, UTC-01:00");
+        assert_eq!(Zone::Utc.label_at(0), "UTC");
+        assert_eq!(Zone::Fixed(5400).label_at(0), "UTC+01:30");
+        assert_eq!(Zone::Fixed(-3600).label_at(0), "UTC-01:00");
+        // Host zone: only the invariant that Local is a whole-minute offset
+        // consistent with its label (no host-specific value is asserted).
+        let local = Zone::Local.offset_at(T0_UNIX_NS);
+        assert_eq!(local % 60, 0);
+        assert!(Zone::Local.label_at(T0_UNIX_NS).starts_with("local, UTC"));
         assert!(utc.time_hover(&ts).unwrap().contains("UTC"));
         assert!(east.time_hover(&ts).unwrap().contains("UTC+02:00"));
         // Relative mode has no wall tooltip.
@@ -979,7 +916,7 @@ mod tests {
             })
         });
         let ts = stamp(0, res(1));
-        let ctx = absolute_ctx(&origins, Zone::Local(7200));
+        let ctx = absolute_ctx(&origins, Zone::Fixed(7200));
         assert_eq!(ctx.time_cell(&ts), "2026-12-07 14:03:21.123456");
         assert!(ctx
             .time_hover(&ts)
@@ -1026,24 +963,6 @@ mod tests {
     }
 
     #[test]
-    fn utc_offsets_parse_from_host_output() {
-        assert_eq!(parse_utc_offset("+0200\n"), Some(7200));
-        assert_eq!(parse_utc_offset("-0530"), Some(-19_800));
-        assert_eq!(parse_utc_offset("+05:45"), Some(20_700));
-        assert_eq!(parse_utc_offset("s3600\r\n"), Some(3600));
-        assert_eq!(parse_utc_offset("s-7200"), Some(-7200));
-        assert_eq!(
-            parse_utc_offset("7200"),
-            None,
-            "unsigned digits are ambiguous"
-        );
-        assert_eq!(parse_utc_offset(""), None);
-        assert_eq!(parse_utc_offset("CEST"), None);
-        assert_eq!(parse_utc_offset("s99999999"), None);
-        assert_eq!(parse_utc_offset("+9900"), None);
-    }
-
-    #[test]
     fn radix_applies_to_id_and_payload() {
         let hex = ViewContext::default();
         let dec = ViewContext {
@@ -1084,11 +1003,11 @@ mod tests {
     #[test]
     fn provenance_states_mapping_source_and_uncertainty() {
         let origins = origins_with(0, res(1_000_000), T0_UNIX_NS);
-        let ctx = absolute_ctx(&origins, Zone::Local(3600));
+        let ctx = absolute_ctx(&origins, Zone::Fixed(3600));
         let lines = time_provenance_lines(&stamp(0, res(1_000_000)), &ctx);
         let wall = &lines[3];
         assert!(wall.contains("2026-12-07 15:03:21.123"), "{wall}");
-        assert!(wall.contains("local, UTC+01:00"), "{wall}");
+        assert!(wall.contains("UTC+01:00"), "{wall}");
         assert!(wall.contains("receive latency"), "{wall}");
     }
 }
