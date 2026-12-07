@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{sweep_stale, FileWrap, GapReason, SpillConfig, SpillQuery, TraceSpill, STALE_AGE};
+use super::{
+    sweep_stale, sweep_stale_at, FileWrap, GapReason, SpillConfig, SpillQuery, TraceSpill,
+    STALE_AGE,
+};
 use crate::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -25,13 +28,13 @@ use crate::{
     SourceId,
 };
 
-const SOURCE: SourceId = SourceId::new(7);
-const DOMAIN: ClockDomainId = ClockDomainId::new(9);
-const WAIT: Duration = Duration::from_secs(10);
-const PER_BATCH: u64 = 8;
+pub(super) const SOURCE: SourceId = SourceId::new(7);
+pub(super) const DOMAIN: ClockDomainId = ClockDomainId::new(9);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(super) const PER_BATCH: u64 = 8;
 const CHILD_DIR: &str = "CANEXUS_SPILL_FAULT_CHILD_DIR";
 
-fn clock() -> PcapNgClock {
+pub(super) fn clock() -> PcapNgClock {
     PcapNgClock {
         domain: DOMAIN,
         resolution: TimestampResolution::new(125, 2).unwrap(),
@@ -40,7 +43,7 @@ fn clock() -> PcapNgClock {
     }
 }
 
-fn config(directory: &Path) -> SpillConfig {
+pub(super) fn config(directory: &Path) -> SpillConfig {
     SpillConfig {
         directory: directory.to_path_buf(),
         source: SOURCE,
@@ -56,7 +59,7 @@ fn config(directory: &Path) -> SpillConfig {
     }
 }
 
-fn event(sequence: u64) -> Observed<CanFrame> {
+pub(super) fn event(sequence: u64) -> Observed<CanFrame> {
     Observed {
         id: RawEventId {
             source: SOURCE,
@@ -92,7 +95,7 @@ fn batch(index: u64) -> SharedBatch<CanFrame> {
     receiver.recv_timeout(WAIT).unwrap()
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool) {
     let started = Instant::now();
     while !condition() {
         assert!(started.elapsed() < WAIT, "condition not reached in time");
@@ -100,10 +103,10 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
-struct TempRoot(PathBuf);
+pub(super) struct TempRoot(pub(super) PathBuf);
 
 impl TempRoot {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "canexus-spill-fault-{}-{}",
@@ -290,7 +293,7 @@ fn sweep_removes_only_exact_pattern_directories_and_respects_age() {
     assert!(loose.exists());
 }
 
-struct ChildGuard(Child);
+pub(super) struct ChildGuard(pub(super) Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -394,6 +397,29 @@ fn directory_with_recently_written_file_is_not_stale() {
     thread::sleep(Duration::from_millis(400));
     sweep_stale(&root.0, threshold);
     assert!(!live.exists());
+}
+
+#[test]
+fn open_appended_segment_keeps_directory_fresh_by_path_stat() {
+    let root = TempRoot::new();
+    let live = root.0.join("canexus-spill-1-abc-0");
+    fs::create_dir(&live).unwrap();
+    let segment = live.join("canexus-spill-000000000000.pcapng");
+    // The handle stays open across the sweeps, like a live segment writer.
+    let mut open = File::create(&segment).unwrap();
+    open.write_all(b"x").unwrap();
+    open.flush().unwrap();
+    let now = std::time::SystemTime::now();
+    sweep_stale_at(&root.0, Duration::from_secs(60), now);
+    assert!(live.is_dir(), "fresh open segment must keep the directory");
+    // Same files, clock moved past the threshold: now it is stale.
+    sweep_stale_at(
+        &root.0,
+        Duration::from_secs(60),
+        now + Duration::from_secs(120),
+    );
+    assert!(!live.exists());
+    drop(open);
 }
 
 /// Fails exactly one write once armed, then works again (transient error).

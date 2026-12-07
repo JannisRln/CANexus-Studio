@@ -1,16 +1,23 @@
 //! Portable application-service acceptance fixtures.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
     app_service::{
-        AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply,
-        Scope, ServiceError, SessionHandle, SERVICE_VERSION,
+        AppService, AuditAction, ClientHandle, Command, ErrorKind, Origin, Permission,
+        PhysicalEndpoint, PhysicalSelection, PhysicalStartError, PhysicalStartRequest,
+        PhysicalStarter, ProjectHandle, Reply, Scope, ServiceError, SessionHandle, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     session::{
-        provider::{CaptureProviders, ProviderId, StartedProvider},
-        FlushClock, SessionConfig, SessionError, SessionPhase,
+        provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
+        CaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase,
     },
     time::{ClockDomainId, TimestampResolution},
     virtual_can::{fixtures, VirtualCanAdapter},
@@ -311,12 +318,17 @@ fn version_disabled_provider_and_invalid_scope_fail_closed() {
             .kind(),
         ErrorKind::InvalidScope
     );
-    host.grant(
-        client,
-        Scope::Project(project),
-        Permission::StartCapture(ProviderId::SyntheticEthernet),
-    )
-    .unwrap();
+    // A disabled provider is rejected at grant time, not at start.
+    assert_eq!(
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::SyntheticEthernet),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Unavailable
+    );
     let command = Command::StartCapture {
         project,
         provider: ProviderId::SyntheticEthernet,
@@ -325,11 +337,7 @@ fn version_disabled_provider_and_invalid_scope_fail_closed() {
         host.dispatch(client, SERVICE_VERSION + 1, command),
         ErrorKind::IncompatibleVersion,
     );
-    error(run(&mut host, client, command), ErrorKind::Unavailable);
-    assert_eq!(
-        host.audit().last().unwrap().outcome,
-        Err(ErrorKind::Unavailable)
-    );
+    error(run(&mut host, client, command), ErrorKind::PermissionDenied);
     host.disconnect(client);
     error(run(&mut host, client, command), ErrorKind::UnknownClient);
 }
@@ -358,4 +366,323 @@ fn registry_and_audit_are_bounded_and_report_overwrite() {
         host.open_project(&[SOURCE]).unwrap_err().kind(),
         ErrorKind::LimitReached
     );
+}
+
+/// Starts a real virtual-CAN typed session as a stand-in for a driver backend.
+struct MockStarter {
+    starts: Arc<AtomicUsize>,
+    fail: bool,
+}
+
+impl PhysicalStarter for MockStarter {
+    fn backend(&self) -> &'static str {
+        "mock-vendor"
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Can
+    }
+
+    fn start(
+        &self,
+        request: PhysicalStartRequest<'_>,
+    ) -> Result<StartedProvider, PhysicalStartError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(PhysicalStartError("no adapter".into()));
+        }
+        CaptureSession::start(request.config, request.budget, request.sources)
+            .map(StartedProvider::Can)
+            .map_err(|error| PhysicalStartError(format!("{error:?}")))
+    }
+}
+
+fn endpoint(device: u32, channel: u32, transmit_capable: bool) -> PhysicalEndpoint {
+    PhysicalEndpoint {
+        backend: "mock-vendor",
+        transport: Transport::Can,
+        device,
+        channel,
+        controller: 0,
+        transmit_capable,
+    }
+}
+
+fn physical_host(fail: bool) -> (AppService, Arc<AtomicUsize>) {
+    let mut host = service(false);
+    let starts = Arc::new(AtomicUsize::new(0));
+    host.register_physical(Box::new(MockStarter {
+        starts: Arc::clone(&starts),
+        fail,
+    }))
+    .unwrap();
+    (host, starts)
+}
+
+fn start_physical(project: ProjectHandle, endpoints: &[PhysicalEndpoint]) -> Command {
+    Command::StartPhysical {
+        project,
+        selection: PhysicalSelection::new(endpoints).unwrap(),
+    }
+}
+
+#[test]
+fn physical_start_needs_an_exact_grant_per_endpoint() {
+    let (mut host, starts) = physical_host(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let a = endpoint(7, 0, false);
+    let b = endpoint(7, 1, false);
+    let command = start_physical(project, &[a, b]);
+    // No grant at all.
+    error(run(&mut host, client, command), ErrorKind::PermissionDenied);
+    // Only one of the two endpoints, wrong device and transmit-capable
+    // variants do not authorize the selection.
+    for granted in [a, endpoint(8, 1, false), endpoint(7, 1, true)] {
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartPhysical(granted),
+        )
+        .unwrap();
+    }
+    error(run(&mut host, client, command), ErrorKind::PermissionDenied);
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "hook not called when denied"
+    );
+    // A physical grant never implies virtual capture or discovery.
+    error(
+        run(
+            &mut host,
+            client,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        ),
+        ErrorKind::PermissionDenied,
+    );
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(b),
+    )
+    .unwrap();
+    let Reply::Started(handle) = run(&mut host, client, command).unwrap() else {
+        panic!("expected session");
+    };
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        host.capture(handle),
+        Some(StartedProvider::Can(_))
+    ));
+    // Owner stop (safety path) and stale handle afterwards.
+    let status = host.stop_capture(handle).unwrap();
+    assert!(matches!(status.phase, SessionPhase::Stopped));
+    assert_eq!(
+        host.stop_capture(handle).unwrap_err().kind(),
+        ErrorKind::StaleHandle
+    );
+    assert!(host.capture(handle).is_none());
+    let actions: Vec<_> = host.audit().map(|e| (e.action, e.outcome)).collect();
+    assert!(actions.contains(&(AuditAction::Command(command), Ok(()))));
+    assert!(actions.contains(&(AuditAction::OwnerStop(handle), Ok(()))));
+    assert!(actions.contains(&(
+        AuditAction::Command(command),
+        Err(ErrorKind::PermissionDenied)
+    )));
+}
+
+#[test]
+fn physical_grants_for_unknown_or_mismatched_backends_are_rejected() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let grant = |host: &mut AppService, e| {
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartPhysical(e),
+        )
+        .unwrap_err()
+        .kind()
+    };
+    // No backend registered.
+    assert_eq!(
+        grant(&mut host, endpoint(1, 0, false)),
+        ErrorKind::Unavailable
+    );
+    let starts = Arc::new(AtomicUsize::new(0));
+    host.register_physical(Box::new(MockStarter {
+        starts,
+        fail: false,
+    }))
+    .unwrap();
+    assert_eq!(
+        host.register_physical(Box::new(MockStarter {
+            starts: Arc::default(),
+            fail: false
+        }))
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidScope
+    );
+    let mut other = endpoint(1, 0, false);
+    other.backend = "other";
+    assert_eq!(grant(&mut host, other), ErrorKind::Unavailable);
+    let mut wrong_transport = endpoint(1, 0, false);
+    wrong_transport.transport = Transport::Ethernet;
+    assert_eq!(grant(&mut host, wrong_transport), ErrorKind::Unavailable);
+    // Selections are validated: empty, duplicate and mixed backends.
+    assert!(PhysicalSelection::new(&[]).is_err());
+    assert!(PhysicalSelection::new(&[endpoint(1, 0, false), endpoint(1, 0, false)]).is_err());
+    assert!(PhysicalSelection::new(&[endpoint(1, 0, false), other]).is_err());
+    let many: Vec<_> = (0..9).map(|c| endpoint(1, c, false)).collect();
+    assert!(PhysicalSelection::new(&many).is_err());
+    // Rejected grants are audited as owner events.
+    assert!(host
+        .audit()
+        .any(|e| matches!(e.action, AuditAction::Grant(..))
+            && e.outcome == Err(ErrorKind::Unavailable)));
+}
+
+#[test]
+fn physical_start_failure_is_a_provider_failure_and_leaves_no_session() {
+    let (mut host, starts) = physical_host(true);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let e = endpoint(3, 0, false);
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(e),
+    )
+    .unwrap();
+    let command = start_physical(project, &[e]);
+    let err = run(&mut host, client, command).unwrap_err();
+    assert!(matches!(err, ServiceError::Physical(_)));
+    assert_eq!(err.kind(), ErrorKind::ProviderFailure);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.audit().last().unwrap().outcome,
+        Err(ErrorKind::ProviderFailure)
+    );
+}
+
+#[test]
+fn physical_grant_is_project_scoped_and_expires_with_close() {
+    let (mut host, _) = physical_host(false);
+    let p1 = host.open_project(&[SOURCE]).unwrap();
+    let p2 = host.open_project(&[SOURCE]).unwrap();
+    let c1 = connect(&mut host, p1, Origin::Gui);
+    let e = endpoint(5, 0, false);
+    host.grant(c1, Scope::Project(p1), Permission::StartPhysical(e))
+        .unwrap();
+    // Another project's scope is denied for this client.
+    assert_eq!(
+        host.grant(c1, Scope::Project(p2), Permission::StartPhysical(e))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    error(
+        run(&mut host, c1, start_physical(p2, &[e])),
+        ErrorKind::PermissionDenied,
+    );
+    let Reply::Started(handle) = run(&mut host, c1, start_physical(p1, &[e])).unwrap() else {
+        panic!("expected session");
+    };
+    host.close_project(p1);
+    assert!(host.capture(handle).is_none());
+    error(
+        run(&mut host, c1, start_physical(p1, &[e])),
+        ErrorKind::UnknownClient,
+    );
+    assert!(host
+        .audit()
+        .any(|entry| entry.action == AuditAction::CloseProject(p1)));
+}
+
+#[test]
+fn owner_mutations_are_audited_and_floods_cannot_evict_them() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Cli);
+    let scope = Scope::Project(project);
+    host.grant(client, scope, Permission::Discover).unwrap();
+    host.revoke(client, scope, Permission::Discover);
+    host.grant(
+        client,
+        scope,
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let handle = start(&mut host, client, project, ProviderId::VirtualCan);
+    host.stop_capture(handle).unwrap();
+    // Denied/unknown clients flood the rejected ring.
+    let intruder = connect(&mut host, project, Origin::Mcp);
+    host.disconnect(intruder);
+    for _ in 0..3000 {
+        error(
+            run(&mut host, intruder, Command::Discover(project)),
+            ErrorKind::UnknownClient,
+        );
+    }
+    assert_eq!(host.audit_dropped_accepted(), 0);
+    assert_eq!(host.audit_dropped_rejected(), 3000 - 1024);
+    assert_eq!(host.audit_dropped(), 3000 - 1024);
+    let kinds: Vec<_> = host.audit().map(|e| e.action).collect();
+    assert!(kinds.contains(&AuditAction::Grant(scope, Permission::Discover)));
+    assert!(kinds.contains(&AuditAction::Revoke(scope, Permission::Discover)));
+    assert!(kinds.contains(&AuditAction::OwnerStop(handle)));
+    assert!(kinds.contains(&AuditAction::Disconnect));
+    // Chronological across both rings.
+    let seqs: Vec<_> = host.audit().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    // The owner ring is bounded too and reports overwrite.
+    for _ in 0..1100 {
+        host.revoke(client, scope, Permission::Discover);
+    }
+    assert!(host.audit_dropped_accepted() > 0);
+    host.close_project(project);
+    assert_eq!(
+        host.audit().last().unwrap().action,
+        AuditAction::CloseProject(project)
+    );
+}
+
+#[test]
+fn routine_health_polling_cannot_evict_owner_and_start_records() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let scope = Scope::Project(project);
+    host.grant(
+        client,
+        scope,
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let handle = start(&mut host, client, project, ProviderId::VirtualCan);
+    host.grant(client, Scope::Session(handle), Permission::ReadHealth)
+        .unwrap();
+    for _ in 0..3000 {
+        run(&mut host, client, Command::ReadHealth(handle)).unwrap();
+    }
+    assert_eq!(host.audit_dropped_routine(), 3000 - 1024);
+    assert_eq!(host.audit_dropped_accepted(), 0);
+    host.stop_capture(handle).unwrap();
+    let actions: Vec<_> = host.audit().map(|e| e.action).collect();
+    assert!(actions.contains(&AuditAction::Grant(
+        scope,
+        Permission::StartCapture(ProviderId::VirtualCan)
+    )));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, AuditAction::Command(Command::StartCapture { .. }))));
+    assert!(actions.contains(&AuditAction::OwnerStop(handle)));
+    let seqs: Vec<_> = host.audit().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
 }

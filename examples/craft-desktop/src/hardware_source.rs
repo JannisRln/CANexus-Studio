@@ -25,7 +25,9 @@ use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
 
 use canexus_core::{
+    app_service::{PhysicalEndpoint, PhysicalSelection},
     can::CanFrame,
+    session::provider::Transport,
     transmit::{RequestId, TxFailure},
 };
 use canexus_hardware::{
@@ -227,7 +229,24 @@ impl ChannelRequest {
     pub fn transmit(&self) -> bool {
         self.mode == OpenMode::Transmit
     }
+
+    /// Application-service identity of this channel; the authorization
+    /// target of its capture start (never an arm or transmit permission).
+    #[must_use]
+    pub fn endpoint(&self) -> PhysicalEndpoint {
+        PhysicalEndpoint {
+            backend: VECTOR_BACKEND,
+            transport: Transport::Can,
+            device: self.device.device_id,
+            channel: self.device.channel,
+            controller: self.device.controller,
+            transmit_capable: self.transmit(),
+        }
+    }
 }
+
+/// Backend name of the Vector XL adapter in the application service.
+pub const VECTOR_BACKEND: &str = "vector-xl";
 
 /// Validated request for the capture worker.
 #[derive(Clone, Debug)]
@@ -250,6 +269,29 @@ impl HardwareRequest {
     /// The first violated rule as a readable message.
     pub fn validate(&self) -> Result<(), String> {
         validate_assignment(&self.channels)
+    }
+
+    /// The distinct endpoints the application service must authorize.
+    ///
+    /// # Errors
+    ///
+    /// A readable message when the assignment is invalid or names one
+    /// device channel twice.
+    pub fn selection(&self) -> Result<PhysicalSelection, String> {
+        self.validate()?;
+        // Authorization is per endpoint: several desktop channels fed by one
+        // device channel need a single grant.
+        // Endpoints are equal only if their open mode (`transmit_capable`)
+        // also matches, so a listen-only and a transmit-capable channel of
+        // one device channel need two separate grants.
+        let mut endpoints: Vec<PhysicalEndpoint> = Vec::with_capacity(self.channels.len());
+        for endpoint in self.channels.iter().map(ChannelRequest::endpoint) {
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+        PhysicalSelection::new(&endpoints)
+            .map_err(|error| format!("Invalid hardware selection: {:?}", error.kind()))
     }
 
     /// The transmit target of this request.

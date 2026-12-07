@@ -89,7 +89,40 @@ Windows delete-while-open: not run on Windows here. Design reasoning (unverified
 
 Coverage caveats: the eviction/query race (segment snapshotted, then deleted before or during the read) has no deterministic hook; the stress test hits it only probabilistically (it reproduced reliably before the fix, but a run without the race passes). The held-open test proves different things per platform: on Unix it proves unlink-while-open semantics and an intact open handle; on Windows it proves only no stall and eventual cleanup after the handle closes, not that the name disappears at once. A read or open failure on a segment that is no longer indexed is never counted as an error; on a still-indexed segment any error kind counts.
 
-Unverified: Windows runs of these tests; sharing one cache directory across processes (only threads in one process); a shared/global budget domain (not defined as Accepted); query latency under contention (no timing claims); recorder fan-in from several sessions into one directory (not a supported configuration).
+Unverified: Windows runs of these tests; a shared/global budget domain (not defined as Accepted); query latency under contention (no timing claims); recorder fan-in from several sessions into one directory (not a supported configuration).
+
+## Cross-process cache sharing (evidence)
+
+Test: `trace_spill::cross_process_tests::two_processes_share_one_cache_directory_and_only_the_stale_one_is_swept`
+(`src/trace_spill/cross_process_tests.rs`, runs in about 2.3 s). The test binary re-executes itself (ignored fixture `xproc_child`, selected by environment variables) twice and is driven over stdin/stdout, one command per line, so all steps are handshakes. Process A has a 12 KiB quota, process B 1 MiB; both use the same cache directory.
+
+| Evidence | Where |
+|---|---|
+| Each process owns a distinct `canexus-spill-<pid>-...` directory directly inside the shared cache | start handshake asserts |
+| Both write 60 batches concurrently (commands sent before either reply is read); each then runs the sweep with a 2 s injected threshold while the other is alive: neither live directory is removed | `write`, `sweep` |
+| Quotas are independent: A evicts (`quota_evicted_events > 0`, `bytes <= quota`), B has zero evictions and serves all 480 rows; every row of a process equals its own bit-exact marker event (never the other process' data) and every sequence is a row or inside a reported gap | `verify` in the child |
+| A is killed mid-run: its directory stays; B's sweep right after the kill keeps it (younger than the threshold) | parent |
+| After the leftover is older than the threshold (bounded poll of the same newest-mtime measure the sweep uses), B, idle for the same time, writes one more batch (the flush refreshes the segment mtime) and sweeps: A's leftover is removed, B's live directory is kept and still serves all 488 rows | parent |
+| Orderly exit of B removes its directory; the cache is empty | `quit` |
+
+Reliability: every sweep that must keep a directory uses a 60 s threshold; only the final stale check uses 2 s, and it runs inside one child (`touch_sweep`: write a batch, wait written, sweep in-process) so no IPC sits in the window; the only wait is the bounded poll for the leftover to age (about 2.2 s). The residual risk is an in-process stall above 2 s between the write and the sweep. `sweep_stale_at` takes an injectable clock; the sweep reads mtimes by path (`fs::metadata(path)`), not from `DirEntry::metadata`, because on Windows the enumeration entry is updated lazily for files held open (unit test `open_appended_segment_keeps_directory_fresh_by_path_stat`). Repeated 5 times on Linux without failure. The segment writer flushes after every batch, which is what makes a live writer refresh the mtime the sweep reads. Not run on Windows yet (until CI runs it this stays unverified there; the child protocol uses only std pipes and `Child::kill`).
+
+## Long recording qualification (opt-in, not in default CI)
+
+Tool: `cargo run --release -p canexus-core --example long_recording -- --bytes 8GiB --dir <path> [--rollover 64MiB] [--queue-batches N] [--spill-quota 64MiB] [--seed S] [--keep]`; workflow `.github/workflows/long-recording.yml` (`workflow_dispatch` only, ubuntu and windows, size input default 8 GiB, free disk printed; the recording must stay complete for the independent read, so the runner needs about `size` free; ubuntu-latest has about 14 GB free on `/`, windows-latest more on the D: drive used by `RUNNER_TEMP`: not confirmed on a runner yet).
+
+What it does: deterministic mixed classic CAN, CAN FD (BRS/ESI) and remote frames over 4 channels go through `BoundedIngest` with a `BatchBudget` (about 3.5 MiB at the default 64 recorder batches) into the real `RollingRecorder` (rolling PCAPNG, 64 MiB segments, recorder file-buffer budget 132 KiB) until the encoded size reaches `--bytes`. It samples every 100 ms: encoded bytes, bytes actually on disk (directory listing), buffered events, and both pools' live bytes (fails if live exceeds the limit; final peaks are checked too). The recorder's unwritten backlog is bounded by the throttle and checked at every sample. The digest covers identifier, DLC, payload, format, BRS, ESI, remote and direction. It fails if the destination did not grow during recording, or if on-disk bytes before Stop trail encoded bytes by more than 512 KiB. After `publish_completion` an independent streaming pass opens each segment with `PcapNgReader` (1 MiB read buffer, one frame at a time), recomputes the expected frame for every ordinal and checks sequence, timeline, digest, continuity across every segment boundary, count and an order-sensitive checksum. With `--spill-quota` the same stream also feeds a `TraceSpill` with its own quota and cache directory: committed bytes must never exceed the quota and the sampled on-disk peak may exceed it by at most one in-flight batch (checked against quota plus 64 KiB), no drops or write errors, and the retained rows are read back and compared with the fixture. One JSON line is printed on stdout (including `peak_rss_kib` from `VmHWM`, Linux only).
+
+Measured on this Linux VM (release build, local disk), with `--spill-quota 64MiB`:
+
+| Run | Result |
+|---|---|
+| 512 MiB (32 MiB spill quota) | 2,913,792 events, 9 segments, write 1.9 s (271 MiB/s, 1.53 M events/s), read 1.4 s (358 MiB/s), ok |
+| 8 GiB (64 MiB spill quota) | 46,054,912 events, 129 segments, 8,592,912,748 bytes, write 30.1 s (272 MiB/s, 1.53 M events/s), independent read 24.2 s (339 MiB/s), 257 samples all with growing disk use, max 15,872 events buffered, ingest pool peak 2,363,392 of 3,545,088 bytes, recorder pool peak 66,048 of 132,096, peak RSS 5.3 MiB, spill peak disk 67,135,420 B for a 67,108,864 B quota, checksum verified, ok |
+
+Throughput caveat: writes are buffered by the page cache without fsync on a container disk, so write MiB/s is not a sustained SSD figure. The workflow checks free space (size plus 3 GiB) before running.
+
+Not verified: runs on Windows or on a GitHub runner (page cache and disk speed differ; this VM's read pass is largely served from cache), a real SSD sustained-write measurement, steady-state RSS on Windows (the tool reports no RSS there), a full or failing destination volume during the long run (covered only by the small injected tests above), reopening the 8 GiB recording in the CLI/desktop, and an external third-party reader on the 8 GiB set (only `PcapNgReader` was used; the third-party check lives in the `recording-format` workflow on small files).
 
 ## Remaining for desktop integration
 
