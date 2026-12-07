@@ -6,6 +6,7 @@
 /// Transport-independent XCP protocol services.
 pub mod xcp;
 
+pub mod app_service;
 pub mod can;
 pub mod dbc;
 pub mod event;
