@@ -288,6 +288,7 @@ fn setup() -> (MutexGuard<'static, ()>, Adapter) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut state = fake();
     *state = Fake::new();
+    CHIP_REQUEST_INTERVAL_MS.store(500, Ordering::Relaxed);
     let can = XL_BUS_ACTIVE_CAP_CAN | 1;
     let channel = |index, serial, hw_channel, hw_type, bus_caps, caps| FakeChannel {
         index,
@@ -699,6 +700,130 @@ fn classic_bus_off_chip_state_blocks_transmit_and_other_events_pass() {
     fake().rx_v3.push_back(recovered);
     assert!(matches!(channel.poll(), Ok(Poll::BusStatus(8))));
     assert_eq!(channel.transmit(&sample).unwrap(), TxOutcome::Accepted);
+}
+
+fn v3_chip(bus: u8, tec: u8, rec: u8, ts: u64) -> XLevent {
+    let mut chip = XLevent::zeroed();
+    chip.tag = XL_CHIP_STATE;
+    chip.timeStamp = ts;
+    // SAFETY: writing the chip-state member of an all-integer union.
+    chip.tagData.chipState = s_xl_chip_state {
+        busStatus: bus,
+        txErrorCounter: tec,
+        rxErrorCounter: rec,
+    };
+    chip
+}
+
+#[test]
+fn classic_health_tracks_active_passive_bus_off_and_error_frames() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_classic(), OpenMode::ListenOnly).unwrap();
+    assert_eq!(channel.bus_health(), BusHealth::default());
+    let mut error_frame = v3_msg(0, XL_CAN_MSG_FLAG_ERROR_FRAME, 0, &[], 5);
+    error_frame.tag = XL_RECEIVE_MSG;
+    {
+        let mut state = fake();
+        state.rx_v3.push_back(v3_chip(8, 0, 0, 100));
+        state.rx_v3.push_back(error_frame);
+        state.rx_v3.push_back(v3_chip(4, 100, 12, 200));
+        state.rx_v3.push_back(v3_chip(2, 140, 12, 300));
+        state.rx_v3.push_back(v3_chip(1, 255, 12, 400));
+    }
+    let expect = |channel: &mut Channel, state, tec, rec, errors, reports, ticks| {
+        assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+        let health = channel.bus_health();
+        assert_eq!(
+            (
+                health.state,
+                health.tx_errors,
+                health.rx_errors,
+                health.error_frames,
+                health.chip_state_reports,
+                health.last_chip_state_ticks
+            ),
+            (state, tec, rec, errors, reports, Some(ticks))
+        );
+    };
+    expect(&mut channel, BusState::ErrorActive, 0, 0, 0, 1, 100);
+    // The error frame leaves the chip state untouched.
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    assert_eq!(channel.bus_health().error_frames, 1);
+    expect(&mut channel, BusState::ErrorWarning, 100, 12, 1, 2, 200);
+    expect(&mut channel, BusState::ErrorPassive, 140, 12, 1, 3, 300);
+    expect(&mut channel, BusState::BusOff, 255, 12, 1, 4, 400);
+}
+
+#[test]
+fn fd_health_maps_chip_state_and_counts_error_events() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_fd(), OpenMode::ListenOnly).unwrap();
+    let mut passive = v4_chip_state(2);
+    passive.timeStampSync = 77;
+    // Writing a Copy field of an all-integer union is safe.
+    passive.tagData.canChipState.txErrorCounter = 130;
+    passive.tagData.canChipState.rxErrorCounter = 9;
+    {
+        let mut state = fake();
+        state.rx_v4.push_back(passive);
+        state
+            .rx_v4
+            .push_back(v4_msg(XL_CAN_EV_TAG_RX_ERROR, 0, 0, 0, &[], 1));
+        state.rx_v4.push_back(v4_msg(
+            XL_CAN_EV_TAG_RX_OK,
+            1,
+            XL_CAN_RXMSG_FLAG_EF,
+            1,
+            &[0],
+            1,
+        ));
+        state.rx_v4.push_back(v4_chip_state(0x10));
+    }
+    for _ in 0..3 {
+        assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    }
+    let health = channel.bus_health();
+    assert_eq!(health.state, BusState::ErrorPassive);
+    assert_eq!((health.tx_errors, health.rx_errors), (130, 9));
+    assert_eq!(health.error_frames, 2);
+    assert_eq!(health.last_chip_state_ticks, Some(77));
+    // Unrecognised status bits do not claim a state.
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    assert_eq!(channel.bus_health().state, BusState::Unknown);
+    // A report without any error bit means no error.
+    fake().rx_v4.push_back(v4_chip_state(0));
+    assert!(matches!(channel.poll(), Ok(Poll::BusStatus(_))));
+    assert_eq!(channel.bus_health().state, BusState::ErrorActive);
+}
+
+#[test]
+fn chip_state_is_requested_periodically_off_the_receive_path() {
+    let (_guard, adapter) = setup();
+    let mut channel = open(&adapter, timing_classic(), OpenMode::ListenOnly).unwrap();
+    // One best-effort request at open; a fast poll loop does not add more.
+    assert_eq!(count("xlCanRequestChipState"), 1);
+    for _ in 0..50 {
+        assert!(matches!(channel.poll(), Ok(Poll::Empty)));
+    }
+    assert_eq!(count("xlCanRequestChipState"), 1);
+    CHIP_REQUEST_INTERVAL_MS.store(0, Ordering::Relaxed);
+    for _ in 0..3 {
+        assert!(matches!(channel.poll(), Ok(Poll::Empty)));
+    }
+    assert_eq!(count("xlCanRequestChipState"), 4);
+    // Under load the clock is consulted only every CLOCK_CHECK_READS reads.
+    {
+        let mut state = fake();
+        for n in 0..70 {
+            state.rx_v3.push_back(v3_msg(0x10, 0, 1, &[1], n));
+        }
+    }
+    for _ in 0..70 {
+        assert!(matches!(channel.poll(), Ok(Poll::Frame(_))));
+    }
+    // 3 empty polls above counted 3 reads; the 64th read overall adds one.
+    assert_eq!(count("xlCanRequestChipState"), 5);
+    CHIP_REQUEST_INTERVAL_MS.store(500, Ordering::Relaxed);
 }
 
 #[test]
