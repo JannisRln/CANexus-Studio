@@ -35,6 +35,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
+          components: rustfmt, clippy
       - name: Install pinned independent reader
         run: |
           python3 -m venv "$RUNNER_TEMP/mdf4-qualification-venv"
