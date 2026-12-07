@@ -38,6 +38,51 @@ use canexus_core::{
 
 /// Virtual channels the desktop capture exposes as transmit targets.
 pub const VIRTUAL_CHANNELS: [u32; 2] = [0, 1];
+
+/// Where the transmit engine sends: the virtual demo channels or one real
+/// adapter channel (DEV-DEC-016: physical needs the explicit per-session arm).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TxTarget {
+    /// The virtual demo channels [`VIRTUAL_CHANNELS`].
+    Virtual,
+    /// One physical hardware channel, mapped to desktop channel `channel`.
+    Physical {
+        /// Desktop channel id of the hardware channel.
+        channel: u32,
+        /// Human-readable device description for the arm indicator.
+        label: String,
+        /// Whether the channel was opened receive+transmit capable. A
+        /// listen-only channel can never be armed.
+        transmit: bool,
+    },
+}
+
+impl TxTarget {
+    /// Desktop channel ids that exist for this target.
+    #[must_use]
+    pub fn channels(&self) -> Vec<u32> {
+        match self {
+            Self::Virtual => VIRTUAL_CHANNELS.to_vec(),
+            Self::Physical { channel, .. } => vec![*channel],
+        }
+    }
+
+    /// Whether frames reach a real bus.
+    #[must_use]
+    pub const fn is_physical(&self) -> bool {
+        matches!(self, Self::Physical { .. })
+    }
+
+    /// Whether arming can ever succeed for this target.
+    #[must_use]
+    pub const fn can_arm(&self) -> bool {
+        match self {
+            Self::Virtual => true,
+            Self::Physical { transmit, .. } => *transmit,
+        }
+    }
+}
+
 /// Retained entries of the TX event log.
 pub const LOG_LIMIT: usize = 64;
 /// Retained per-row status entries; older inactive rows are forgotten first.
@@ -347,6 +392,9 @@ pub struct TxStatus {
     pub notice: Option<String>,
     /// Aggregate counters.
     pub totals: Totals,
+    /// Number of times the worker forced a disarm (hardware fault, bus-off,
+    /// disconnect). The panel compares it to drop its own armed flag.
+    pub forced_disarms: u32,
     /// Per-sequence state (bounded).
     pub sequences: SeqStatusMap,
     /// Most recent sequence events, oldest first.
@@ -382,6 +430,9 @@ pub struct TxEngine {
     dirty: bool,
     now: Duration,
     sequences: SequenceHost,
+    /// Whether the registered channels are physical.
+    physical: bool,
+    forced_disarms: u32,
 }
 
 impl Default for TxEngine {
@@ -399,16 +450,38 @@ impl TxEngine {
     /// count is below the scheduler's limit.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_target(&TxTarget::Virtual)
+    }
+
+    /// Creates a disarmed engine for `target`. A physical target registers
+    /// its channel as [`TargetKind::Physical`], so the scheduler itself
+    /// refuses it unless the engine is armed.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the configuration is fixed and the channel count
+    /// is below the scheduler's limit.
+    #[must_use]
+    pub fn with_target(target: &TxTarget) -> Self {
+        let physical = target.is_physical();
+        let kind = if physical {
+            TargetKind::Physical
+        } else {
+            TargetKind::Virtual
+        };
+        let channels: Vec<ChannelId> = target.channels().into_iter().map(ChannelId::new).collect();
         let config = TxConfig {
             late_tolerance: LATE_TOLERANCE,
             ..TxConfig::default()
         };
         let mut scheduler = TxScheduler::new(config).expect("fixed scheduler configuration");
-        for channel in VIRTUAL_CHANNELS {
+        for channel in &channels {
             scheduler
-                .register_channel(ChannelId::new(channel), TargetKind::Virtual)
-                .expect("fixed virtual channels");
+                .register_channel(*channel, kind)
+                .expect("fixed transmit channels");
         }
+        let mut sequences = SequenceHost::new();
+        sequences.set_target(channels.clone(), physical);
         Self {
             scheduler,
             armed: false,
@@ -421,8 +494,33 @@ impl TxEngine {
             notice: None,
             dirty: true,
             now: Duration::ZERO,
-            sequences: SequenceHost::new(),
+            sequences,
+            physical,
+            forced_disarms: 0,
         }
+    }
+
+    /// Refuses an arm request that the adapter denied (for example a
+    /// listen-only channel); the engine stays disarmed and shows `reason`.
+    pub fn refuse_arm(&mut self, reason: &str) {
+        self.armed = false;
+        self.notice = Some(reason.to_owned());
+        self.dirty = true;
+    }
+
+    /// Shows a command-level message next to the arm control.
+    pub fn note(&mut self, message: &str) {
+        self.notice = Some(message.to_owned());
+        self.dirty = true;
+    }
+
+    /// Disarms because the adapter or worker can no longer transmit
+    /// (fault, bus-off, disconnect). Stops every job and tells the panel.
+    pub fn force_disarm(&mut self, reason: &str, now: Duration) {
+        self.apply(TxCommand::Arm(false), now);
+        self.forced_disarms = self.forced_disarms.wrapping_add(1);
+        self.notice = Some(reason.to_owned());
+        self.dirty = true;
     }
 
     /// Whether transmission is currently armed (the check a manual Start and
@@ -536,10 +634,18 @@ impl TxEngine {
 
     /// Reports that the virtual adapter emitted the frame at adapter time `at`.
     pub fn confirm(&mut self, request: RequestId, at: Duration) {
-        if let Err(error) = self
-            .scheduler
-            .confirm(request, at, TimestampOrigin::Synthetic)
-        {
+        self.confirm_with(request, at, TimestampOrigin::Synthetic);
+    }
+
+    /// Reports that a real driver accepted the frame at host time `at`. The
+    /// bus-level result is the Tx-direction echo delivered by the capture
+    /// path with a hardware timestamp; no second Tx event is synthesized.
+    pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
+        self.confirm_with(request, at, TimestampOrigin::Host);
+    }
+
+    fn confirm_with(&mut self, request: RequestId, at: Duration, origin: TimestampOrigin) {
+        if let Err(error) = self.scheduler.confirm(request, at, origin) {
             self.notice = Some(format!("Confirmation refused: {error:?}"));
         }
         self.collect_events();
@@ -625,6 +731,7 @@ impl TxEngine {
                 cancelled: stats.cancelled,
                 pending: self.scheduler.pending_requests(),
             },
+            forced_disarms: self.forced_disarms,
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
         }
@@ -651,7 +758,7 @@ impl TxEngine {
                 return;
             }
         };
-        let auth = TxAuthorization::new([channel]);
+        let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
         match self.scheduler.start(spec, &auth, now) {
             Ok(job) => {
                 self.bind(row, job, dbc);

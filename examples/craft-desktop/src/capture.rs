@@ -1,6 +1,7 @@
 use crate::{
-    recording_controller::{RecordingTap, CHANNELS, CLOCK_DOMAIN},
-    send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus},
+    hardware_source::{fatal_text, HardwareRequest, HardwareStatus, TxBridge, HARDWARE_CHANNEL},
+    recording_controller::{CaptureClock, RecordingTap, CHANNELS, CLOCK_DOMAIN},
+    send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
     trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
@@ -19,6 +20,10 @@ use canexus_core::{
     transmit::{DisposeReason, TxFailure},
     virtual_can::{fixtures, VirtualCanAdapter, VirtualCanFixture},
     SourceId,
+};
+use canexus_hardware::{
+    worker::{CaptureWorker, WorkerConfig},
+    Adapter, OpenMode,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -301,6 +306,8 @@ pub struct TxLink {
     jobs: JobRegistry,
     /// Safety requests that must never be lost to a full command queue.
     safety: Arc<AtomicU8>,
+    /// Where this session transmits.
+    target: TxTarget,
 }
 
 /// Safety flag: stop every job.
@@ -384,8 +391,16 @@ impl TxLink {
             status: Arc::new(Mutex::new(TxStatus::default())),
             jobs: JobRegistry::default(),
             safety: Arc::new(AtomicU8::new(0)),
+            target: TxTarget::Virtual,
         };
         (link, receiver)
+    }
+
+    /// The transmit target of this session (virtual demo or one physical
+    /// hardware channel).
+    #[must_use]
+    pub const fn target(&self) -> &TxTarget {
+        &self.target
     }
 
     /// Latest published transmit status.
@@ -396,6 +411,16 @@ impl TxLink {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+}
+
+/// Where a capture session gets its frames.
+#[derive(Clone, Debug, Default)]
+pub enum CaptureSource {
+    /// The built-in demo traffic with loop-back transmission.
+    #[default]
+    Virtual,
+    /// A real adapter channel (Vector XL), opened by the capture worker.
+    Hardware(HardwareRequest),
 }
 
 /// Source of capture-session identifiers (never reused within a process).
@@ -487,6 +512,7 @@ pub struct Capture {
     thread: JoinHandle<()>,
     tx: TxLink,
     triggers: TriggerLink,
+    hardware: Arc<Mutex<Option<HardwareStatus>>>,
 }
 
 impl Capture {
@@ -503,6 +529,7 @@ impl Capture {
 
     /// Starts a capture, optionally with the temporary disk history of
     /// REQ-LOG-006. `None` creates no cache directory and no files.
+    #[cfg(test)]
     pub fn start_with_spill(
         output: Arc<Mutex<Snapshot>>,
         manager: ResourceManager,
@@ -511,6 +538,36 @@ impl Capture {
         signals: Option<SignalFeed>,
         spill: Option<SpillRequest>,
     ) -> io::Result<Self> {
+        Self::start_with_source(
+            output,
+            manager,
+            pages,
+            tap,
+            signals,
+            spill,
+            CaptureSource::Virtual,
+        )
+    }
+
+    /// Starts a capture from `source`. A hardware source is opened by the
+    /// worker thread, never by the caller; open failures arrive as the
+    /// snapshot error.
+    pub fn start_with_source(
+        output: Arc<Mutex<Snapshot>>,
+        manager: ResourceManager,
+        pages: Arc<Mutex<PageRequests>>,
+        tap: Arc<RecordingTap>,
+        signals: Option<SignalFeed>,
+        spill: Option<SpillRequest>,
+        source: CaptureSource,
+    ) -> io::Result<Self> {
+        let target = match &source {
+            CaptureSource::Virtual => TxTarget::Virtual,
+            CaptureSource::Hardware(request) => request.target(),
+        };
+        let worker_target = target.clone();
+        let hardware = Arc::new(Mutex::new(None));
+        let worker_hardware = Arc::clone(&hardware);
         let (stop, command) = mpsc::sync_channel(1);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
@@ -540,6 +597,9 @@ impl Capture {
                     logging: &worker_logging,
                 };
                 let result = run(
+                    &source,
+                    &worker_target,
+                    &worker_hardware,
                     &command,
                     &output,
                     &manager,
@@ -563,7 +623,9 @@ impl Capture {
                 status: tx_status,
                 jobs,
                 safety,
+                target,
             },
+            hardware,
             triggers: TriggerLink {
                 commands: trigger_commands,
                 status: trigger_status,
@@ -577,6 +639,15 @@ impl Capture {
     #[must_use]
     pub fn tx(&self) -> TxLink {
         self.tx.clone()
+    }
+
+    /// Latest hardware health, if this session captures from an adapter.
+    #[must_use]
+    pub fn hardware_status(&self) -> Option<HardwareStatus> {
+        self.hardware
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Handle for driving the trigger engine of this session.
@@ -783,12 +854,15 @@ fn segment_bytes(quota_bytes: u64) -> u64 {
     (quota_bytes / 8).clamp(1 << 20, 64 << 20)
 }
 
-fn start_spill(request: &SpillRequest, anchor_unix_ns: u64) -> Result<TraceSpill, String> {
-    let resolution = TimestampResolution::new(1_000_000, 1).ok_or("Invalid capture clock")?;
+fn start_spill(
+    request: &SpillRequest,
+    anchor_unix_ns: u64,
+    capture_clock: CaptureClock,
+) -> Result<TraceSpill, String> {
     let clock = PcapNgClock {
         domain: CLOCK_DOMAIN,
-        resolution,
-        anchor_ticks: 0,
+        resolution: capture_clock.resolution,
+        anchor_ticks: capture_clock.anchor_ticks,
         anchor_unix_ns,
     };
     TraceSpill::start(SpillConfig {
@@ -815,9 +889,109 @@ fn start_spill(request: &SpillRequest, anchor_unix_ns: u64) -> Result<TraceSpill
     })
 }
 
+/// The running hardware channel of a session (worker-thread owned).
+struct HardwareRuntime {
+    worker: CaptureWorker,
+    bridge: TxBridge<canexus_hardware::worker::TxHandle>,
+    mode: OpenMode,
+    label: String,
+    seen_frames: u64,
+    last_publish: Duration,
+}
+
+/// Loads the shim, rediscovers the channel by identity and starts the
+/// hardware worker. Runs on the capture thread; the UI never waits for it.
+fn start_hardware(
+    request: &HardwareRequest,
+    input: canexus_core::session::TypedCaptureInput<CanFrame>,
+) -> Result<HardwareRuntime, String> {
+    // SAFETY: the shim path came from `locate_shim` (operator-chosen
+    // environment variable or the executable's folder); the hardware crate's
+    // contract is a trusted CANexus ABI library.
+    let adapter = unsafe { Adapter::load(&request.shim) }
+        .map_err(|error| crate::hardware_source::describe_error(&error))?;
+    let devices = adapter
+        .discover()
+        .map_err(|error| crate::hardware_source::describe_error(&error))?;
+    let device = devices
+        .into_iter()
+        .find(|d| {
+            d.channel == request.device.channel
+                && d.device_id == request.device.device_id
+                && d.controller == request.device.controller
+        })
+        .ok_or_else(|| {
+            crate::hardware_source::describe_status(canexus_hardware::status::NOT_FOUND)
+        })?;
+    let config = WorkerConfig {
+        device,
+        timing: request.timing,
+        mode: request.mode,
+        source: SOURCE,
+        channel: ChannelId::new(HARDWARE_CHANNEL),
+        domain: CLOCK_DOMAIN,
+    };
+    let worker = CaptureWorker::start(adapter, config, input)
+        .map_err(|error| format!("Cannot start the hardware worker: {error}"))?;
+    Ok(HardwareRuntime {
+        bridge: TxBridge::new(worker.tx()),
+        worker,
+        mode: request.mode,
+        label: request.label(),
+        seen_frames: 0,
+        last_publish: Duration::ZERO,
+    })
+}
+
+/// Hardware timestamps are raw driver ticks: anchor the recording and spill
+/// clocks at the first delivered frame (approximate wall clock, documented).
+fn adopt_hardware_clock(
+    batch: &canexus_core::ingest::SharedBatch<CanFrame>,
+    tap: &RecordingTap,
+    spill_request: Option<&SpillRequest>,
+    history: &mut TraceHistory<CanFrame>,
+    spill: &mut Option<Arc<TraceSpill>>,
+) -> Result<bool, String> {
+    let Some(first) = batch.events().first() else {
+        return Ok(false);
+    };
+    tap.set_clock(CaptureClock {
+        anchor_ticks: first.timestamp.ticks,
+        resolution: first.timestamp.resolution,
+    });
+    tap.mark_epoch_now();
+    if let Some(request) = spill_request {
+        let started = Arc::new(start_spill(request, tap.epoch().unwrap_or(0), tap.clock())?);
+        history.set_eviction_sink(Some(started.sink().into_eviction_sink()));
+        history.set_pressure_loss_sink(Some(started.sink().into_pressure_sink()));
+        *spill = Some(started);
+    }
+    Ok(true)
+}
+
+/// Applies a UI command, routing arm/disarm through the adapter bridge for a
+/// hardware session.
+fn apply_command(
+    hw: Option<&HardwareRuntime>,
+    engine: &mut TxEngine,
+    command: TxCommand,
+    now: Duration,
+) {
+    match hw {
+        Some(hw) => hw.bridge.apply(engine, command, now),
+        None => engine.apply(command, now),
+    }
+}
+
+/// Wait granularity of a hardware session (reports and health).
+const HARDWARE_WAIT: Duration = Duration::from_millis(2);
+
 /// Capture worker. The arguments are the worker-side ends of the UI channels.
 #[allow(clippy::too_many_arguments)]
 fn run(
+    source: &CaptureSource,
+    target: &TxTarget,
+    hardware_status: &Mutex<Option<HardwareStatus>>,
     command: &mpsc::Receiver<()>,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
@@ -869,8 +1043,14 @@ fn run(
     let mut history = TraceHistory::new(SOURCE, limits);
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
+    let mut hw = match source {
+        CaptureSource::Virtual => None,
+        CaptureSource::Hardware(request) => Some(start_hardware(request, session.input())?),
+    };
+    let mut hw_error: Option<String> = None;
+    let mut clock_ready = hw.is_none();
     let mut runtime = TxRuntime {
-        engine: TxEngine::new(),
+        engine: TxEngine::with_target(target),
         status: tx.status,
         last_status: Duration::ZERO,
     };
@@ -892,19 +1072,26 @@ fn run(
     let mut publish_at: Option<Duration> = None;
     // The worker clock drives the fixture cadence and the TX scheduler.
     let clock = Instant::now();
-    // Tick 0 of the synthetic clock maps to this instant in recordings.
-    tap.mark_epoch_now();
-    let spill = match spill_request {
-        Some(request) => Some(Arc::new(start_spill(request, tap.epoch().unwrap_or(0))?)),
-        None => None,
-    };
+    // Tick 0 of the synthetic clock maps to this instant in recordings. A
+    // hardware session anchors its clock at the first frame instead.
+    let mut spill = None;
+    if hw.is_none() {
+        tap.mark_epoch_now();
+        if let Some(request) = spill_request {
+            spill = Some(Arc::new(start_spill(
+                request,
+                tap.epoch().unwrap_or(0),
+                tap.clock(),
+            )?));
+        }
+    }
     if let Some(spill) = &spill {
         history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
         history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
     }
     loop {
         let now = clock.elapsed();
-        if now >= next_rx {
+        if hw.is_none() && now >= next_rx {
             let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
             let scheduled = rx_index
                 .checked_mul(PERIOD.as_millis() as u64)
@@ -930,7 +1117,12 @@ fn run(
         }
         // Safety requests first: they cannot be lost to a full queue. Queued
         // starts are discarded so nothing restarts after a central stop.
-        let stop_requested = apply_safety_flags(tx, &mut runtime.engine, now);
+        let stop_requested = apply_safety_flags(
+            tx,
+            &mut runtime.engine,
+            hw.as_ref().map(|hw| &hw.bridge),
+            now,
+        );
         // Evaluate triggers and dispatch their TX and logging actions on this
         // thread, after the safety flags above, so a disarm or Stop all
         // requested by the UI always wins over a start in the same pass.
@@ -950,7 +1142,15 @@ fn run(
         trigger_runtime.publish(now, false);
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
-        for emission in runtime.engine.step(now, TX_BATCH) {
+        let emissions = runtime.engine.step(now, TX_BATCH);
+        let emissions = match &hw {
+            Some(hw) => {
+                hw.bridge.execute(&mut runtime.engine, emissions, now);
+                Vec::new()
+            }
+            None => emissions,
+        };
+        for emission in emissions {
             last_tick = last_tick.max(millis(now));
             let fixture = VirtualCanFixture {
                 at_tick: last_tick,
@@ -973,10 +1173,43 @@ fn run(
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
             }
         }
+        if let Some(hw) = &mut hw {
+            hw.bridge.pump_reports(&mut runtime.engine, now);
+            hw.bridge.reconcile(&mut runtime.engine, now);
+            if now >= hw.last_publish + STATUS_INTERVAL {
+                hw.last_publish = now;
+                let health = hw.worker.health();
+                if health.received_frames != hw.seen_frames {
+                    hw.seen_frames = health.received_frames;
+                    publish_at.get_or_insert(now + PUBLISH_DELAY);
+                }
+                let fatal = fatal_text(&health);
+                *hardware_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(HardwareStatus {
+                    health,
+                    mode: hw.mode,
+                    label: hw.label.clone(),
+                });
+                if let Some(text) = fatal {
+                    hw_error = Some(text);
+                    break;
+                }
+            }
+        }
         runtime.publish(now, false);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
+                if !clock_ready {
+                    clock_ready = adopt_hardware_clock(
+                        &delivery.batch,
+                        tap,
+                        spill_request,
+                        &mut history,
+                        &mut spill,
+                    )?;
+                }
                 tap.submit(&delivery.batch);
                 submit_signals(signals, &delivery.batch);
                 trigger_runtime.feed(&delivery.batch);
@@ -1006,7 +1239,11 @@ fn run(
             Err(mpsc::TryRecvError::Empty) => {}
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
         }
-        let mut wake = next_rx.min(now + MAX_WAIT);
+        let mut wake = if hw.is_some() {
+            now + HARDWARE_WAIT
+        } else {
+            next_rx.min(now + MAX_WAIT)
+        };
         if let Some(due) = publish_at {
             wake = wake.min(due);
         }
@@ -1016,7 +1253,9 @@ fn run(
         let wait = wake.saturating_sub(clock.elapsed());
         if commands_open {
             match tx.commands.recv_timeout(wait) {
-                Ok(request) => runtime.engine.apply(request, clock.elapsed()),
+                Ok(request) => {
+                    apply_command(hw.as_ref(), &mut runtime.engine, request, clock.elapsed());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     commands_open = false;
@@ -1026,11 +1265,37 @@ fn run(
             thread::sleep(wait);
         }
     }
-    // Capture stop ends every transmit job before the session drains.
+    // Capture stop ends every transmit job before the session drains. The
+    // adapter is disarmed first, so nothing queued can still be sent.
+    if let Some(hw) = &hw {
+        hw.bridge.disarm();
+    }
     drop(runtime);
+    if let Some(hw) = &mut hw {
+        // Closes the channel and joins the hardware thread; the session must
+        // outlive it so no frame is submitted into a stopped session.
+        let _ = hw.worker.stop();
+        let final_health = hw.worker.health();
+        *hardware_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(HardwareStatus {
+            health: final_health,
+            mode: hw.mode,
+            label: hw.label.clone(),
+        });
+    }
     thread::scope(|scope| {
         scope.spawn(|| session.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
+            if !clock_ready {
+                clock_ready = adopt_hardware_clock(
+                    &delivery.batch,
+                    tap,
+                    spill_request,
+                    &mut history,
+                    &mut spill,
+                )?;
+            }
             tap.submit(&delivery.batch);
             submit_signals(signals, &delivery.batch);
             trigger_runtime.feed(&delivery.batch);
@@ -1053,9 +1318,15 @@ fn run(
         epoch,
         spill.as_ref(),
     )?;
-    output.lock().expect("trace snapshot").archive = Some(Arc::new(StoppedHistory {
-        history: Some(history),
-    }));
+    {
+        let mut snapshot = output.lock().expect("trace snapshot");
+        snapshot.archive = Some(Arc::new(StoppedHistory {
+            history: Some(history),
+        }));
+        if hw_error.is_some() {
+            snapshot.error = hw_error;
+        }
+    }
     Ok(())
 }
 
@@ -1064,7 +1335,12 @@ fn run(
 /// actions are dispatched in the same pass, so a pending disarm or Stop all
 /// always wins over a trigger-initiated start. Returns whether a safety
 /// request was handled; the caller then blocks trigger starts for this pass.
-fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> bool {
+fn apply_safety_flags(
+    tx: &TxPort<'_>,
+    engine: &mut TxEngine,
+    bridge: Option<&TxBridge<canexus_hardware::worker::TxHandle>>,
+    now: Duration,
+) -> bool {
     let flags = tx.safety.swap(0, Ordering::SeqCst);
     if flags == 0 {
         return false;
@@ -1074,11 +1350,17 @@ fn apply_safety_flags(tx: &TxPort<'_>, engine: &mut TxEngine, now: Duration) -> 
             request,
             TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
         ) {
-            engine.apply(request, now);
+            match bridge {
+                Some(bridge) => bridge.apply(engine, request, now),
+                None => engine.apply(request, now),
+            }
         }
     }
     if flags & SAFETY_DISARM != 0 {
-        engine.apply(TxCommand::Arm(false), now);
+        match bridge {
+            Some(bridge) => bridge.apply(engine, TxCommand::Arm(false), now),
+            None => engine.apply(TxCommand::Arm(false), now),
+        }
     }
     if flags & SAFETY_STOP_ALL != 0 {
         engine.apply(TxCommand::StopAll, now);
@@ -2469,7 +2751,7 @@ mod tests {
                 kind: crate::trigger_host::EffectKind::StartTx(TxJobRef(1)),
             };
             // The worker's order inside one pass: safety flags, then dispatch.
-            let blocked = apply_safety_flags(&port, &mut engine, Duration::ZERO);
+            let blocked = apply_safety_flags(&port, &mut engine, None, Duration::ZERO);
             assert!(blocked);
             dispatch(
                 &mut host,
@@ -2519,5 +2801,130 @@ mod tests {
         });
         assert!(!recording.is_recording(), "the recording did not run on");
         stop_and_wait(&mut capture);
+    }
+
+    // ---- Hardware path against the mock shim (CANEXUS_TEST_SHIM) ----
+
+    use canexus_hardware::{worker::Phase, Device, Timing};
+
+    fn mock_request(mode: OpenMode) -> HardwareRequest {
+        let shim = std::env::var_os("CANEXUS_TEST_SHIM")
+            .map(PathBuf::from)
+            .expect("CANEXUS_TEST_SHIM names the mock shim");
+        HardwareRequest {
+            shim,
+            device: Device {
+                channel: 42,
+                device_id: 123,
+                controller: 1,
+                capabilities: 1,
+            },
+            timing: Timing {
+                nominal_bitrate: 500_000,
+                ..Timing::default()
+            },
+            mode,
+        }
+    }
+
+    fn start_hardware_capture(mode: OpenMode) -> (Capture, Arc<Mutex<Snapshot>>) {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let capture = Capture::start_with_source(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+            None,
+            CaptureSource::Hardware(mock_request(mode)),
+        )
+        .unwrap();
+        (capture, snapshot)
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn hardware_receive_reaches_trace_with_hardware_timestamps_and_reports_the_fault() {
+        let (capture, snapshot) = start_hardware_capture(OpenMode::ListenOnly);
+        // The mock script ends with a driver fault: the capture stops itself.
+        wait_until("the capture to end", || capture.is_finished());
+        let snapshot = snapshot.lock().unwrap().clone();
+        assert_eq!(
+            snapshot.rows.len(),
+            3,
+            "two Classic frames and one FD frame"
+        );
+        assert!(snapshot
+            .rows
+            .iter()
+            .all(|row| row.timestamp.origin == TimestampOrigin::Hardware
+                && row.channel == ChannelId::new(HARDWARE_CHANNEL)));
+        assert!(snapshot.error.as_deref().is_some_and(|e| e.contains("99")));
+        let status = capture.hardware_status().expect("health was published");
+        assert_eq!(status.health.phase, Phase::Faulted);
+    }
+
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn hardware_transmit_needs_the_arm_and_disarms_on_request_and_stop() {
+        let (mut capture, snapshot) = start_hardware_capture(OpenMode::Transmit);
+        let tx = capture.tx();
+        assert!(tx.target().is_physical() && tx.target().can_arm());
+        let start = |row: RowId, channel: u32| TxCommand::Start {
+            row,
+            job: RowJob::Frame {
+                channel: ChannelId::new(channel),
+                frame: CanFrame::new(
+                    CanId::standard(TEST_ID).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    3,
+                    &[1, 2, 3],
+                )
+                .unwrap(),
+                schedule: Schedule::OneShot,
+            },
+        };
+        // Disarmed: refused, nothing reaches the adapter.
+        tx.send(start(1, HARDWARE_CHANNEL)).unwrap();
+        wait_until("the refusal", || tx.status().rows.contains_key(&1));
+        assert_eq!(tx_frames(&snapshot), 0);
+        // Armed: the echo of the sent frame arrives as a Tx observation.
+        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("armed", || tx.status().armed);
+        wait_until("adapter armed", || {
+            capture
+                .hardware_status()
+                .is_some_and(|status| status.health.tx_armed)
+        });
+        tx.send(start(2, HARDWARE_CHANNEL)).unwrap();
+        wait_until("the Tx echo", || tx_frames(&snapshot) >= 1);
+        wait_until("accepted", || {
+            capture
+                .hardware_status()
+                .is_some_and(|status| status.health.tx_accepted >= 1)
+        });
+        // A channel that does not exist on this capture is refused per row.
+        tx.send(start(3, 1)).unwrap();
+        wait_until("the row refusal", || {
+            tx.status()
+                .rows
+                .get(&3)
+                .is_some_and(|row| row.error.is_some())
+        });
+        // Disarm flag: engine and adapter disarm.
+        tx.request_disarm();
+        wait_until("disarm", || !tx.status().armed);
+        wait_until("adapter disarmed", || {
+            capture
+                .hardware_status()
+                .is_some_and(|status| !status.health.tx_armed)
+        });
+        // Re-arm, then stop: the final health shows a disarmed adapter.
+        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("re-armed", || tx.status().armed);
+        stop_and_wait(&mut capture);
+        let status = capture.hardware_status().unwrap();
+        assert!(!status.health.tx_armed);
+        assert!(tx.status().disposed && !tx.status().armed);
     }
 }
