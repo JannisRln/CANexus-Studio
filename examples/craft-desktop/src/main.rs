@@ -1600,9 +1600,7 @@ impl App {
         if floating
             && ui
                 .button("Dock floating panels")
-                .on_hover_text(
-                    "Return every floating panel to the workspace so Save layout is available.",
-                )
+                .on_hover_text("Return every floating panel to the main workspace.")
                 .clicked()
         {
             self.layout_message = Some(match dock_all_floating(&mut self.layout) {
@@ -1691,19 +1689,12 @@ impl App {
                 return Some(reason);
             }
         }
-        let unavailable = command_unavailable_reason(
+        command_unavailable_reason(
             id,
             self.capture.is_some(),
             self.capture.as_ref().is_some_and(Capture::is_stopping),
             self.layout_path.is_some(),
-        );
-        if unavailable.is_some() {
-            return unavailable;
-        }
-        if id == CommandId::SaveLayout && !self.layout.floating.is_empty() {
-            return Some("Dock floating panels before saving the workspace.");
-        }
-        None
+        )
     }
 
     fn execute_command(&mut self, id: CommandId) {
@@ -2285,7 +2276,7 @@ fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
     }
 }
 
-/// Redocks all floating windows transactionally for the existing dock-only save format.
+/// Returns all floating panels to the main workspace in a single layout change.
 fn dock_all_floating(layout: &mut Layout<Panel>) -> Result<(), craft_ui::docking::DockError> {
     let mut docked = layout.clone();
     while let Some(panel) = docked
@@ -2431,7 +2422,7 @@ mod tests {
     }
 
     #[test]
-    fn dock_all_floating_panels_handles_empty_root_and_restores_saveability() {
+    fn dock_all_floating_panels_recovers_the_docked_root() {
         let floating_root = Node::Split {
             axis: SplitAxis::Vertical,
             size: SplitSize::Ratio(0.5),
