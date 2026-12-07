@@ -4,32 +4,31 @@ Owner checklist for the first real run (DEV-010 GUI integration). Use a bench
 bus with a second node (ACK, termination), never a vehicle. Transmission is
 disarmed at every session start and never persisted (DEV-DEC-016).
 
-## 1. Build (Windows x64)
+## 1. Install and start (Windows x64, no SDK, MSVC or CMake)
 
-Prerequisites (`vxlapi64.dll` must be resolvable by the Windows loader, see
-the Windows developer guide in DEV-010-vector-pcan.md): Vector driver + XL Driver Library runtime (`vxlapi64.dll`),
-Vector XL Driver Library SDK (headers, `vxlapi64.lib`), Visual Studio 2022
-Build Tools, CMake >= 3.18, Rust 1.100.
+Prerequisite on the PC: the **Vector driver setup**, which provides
+`vxlapi64.dll`. If the DLL is not present, install the free "XL Driver
+Library" from Vector, or set `CANEXUS_VECTOR_DLL` to the absolute path of
+`vxlapi64.dll`. CANexus Studio loads the DLL at runtime and bundles nothing
+from Vector.
 
-```powershell
-$sdk = "C:\Users\Public\Documents\Vector\XL Driver Library 20.30.14\bin"
-cmake -S crates/canexus-hardware/native -B build/native -A x64 `
-  -DCX_VECTOR=ON -DVECTOR_INCLUDE_DIR="$sdk" -DVECTOR_LIBRARY="$sdk\vxlapi64.lib"
-cmake --build build/native --config Release
-$env:CANEXUS_VECTOR_SHIM = "$PWD\build\native\Release\canexus_vector.dll"
-cargo run -p canexus-studio --release
-```
+1. GitHub -> Actions -> **Virtual desktop app** -> the latest successful run on
+   `main` (after the direct-backend PR is merged) -> Artifacts ->
+   **CANexus-Studio-windows-latest**. Download and unzip it.
+2. Run the `*-setup.exe` (per-user install).
+3. Start **CANexus Studio**.
 
-The shim may instead sit next to `canexus-studio.exe`. Sanity check without the
-GUI (prints channels): `cargo run --locked -p canexus-hardware --example
-hardware_probe -- vector`.
+Sanity check without the GUI is only available from a source checkout (needs
+Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
+-- vector` (prints channels).
 
 ## 2. Test steps
 
 1. Source selector (toolbar): choose **Vector (XL)**. Discovery runs on a
    worker thread. Expected: channel list with `SN <serial> / HW channel <n> /
-   CAN FD capable|Classic only`. If the shim is missing the panel names
-   `CANEXUS_VECTOR_SHIM` and the expected file name; Start stays disabled.
+   CAN FD capable|Classic only`. If the driver library is missing the panel
+   says "Vector driver library vxlapi64.dll not found - install the Vector
+   driver / XL Driver Library"; Start stays disabled.
 2. Listen-only RX: pick the channel, bitrate (Classic 125k/250k/500k/1M, or
    CAN FD nominal + data with sample points), mode **Listen-only**, Start.
    Check the health line: `running (Listen-only) | RX n | driver overflow
@@ -67,7 +66,8 @@ hardware_probe -- vector`.
 
 - The full health line (copy from the status bar) and any red/yellow message
   (Send panel notice, capture error).
-- `hardware_probe -- vector` output (discovery), and for RX/TX smoke:
+- Where available (source checkout): `hardware_probe -- vector` output
+  (discovery), and for RX/TX smoke:
   `hardware_probe -- vector <ch> <serial> <ctrl> <bitrate> 10 [--tx --arm-tx]`.
 - Vector driver/library version, VN model + firmware, Windows version, whether
   CANoe/other tools were running, bitrate settings, Classic vs FD.
@@ -81,5 +81,6 @@ hardware_probe -- vector`.
 - One hardware channel per session; it appears as desktop channel CAN 1.
 - Recording and the temporary disk history anchor their wall clock at the
   first received frame (approximate).
-- Mock-shim tests prove the host logic only; the real driver, timestamps and
-  bus-off behaviour are unverified until this run.
+- The fake-driver and mock tests prove the host and backend logic only; the
+  real driver's acceptance of the struct layouts, timestamps and bus-off
+  behaviour are unverified until this run.
