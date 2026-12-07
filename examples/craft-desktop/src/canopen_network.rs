@@ -24,7 +24,7 @@ use canexus_core::{
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
 };
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 const SOURCE: SourceId = SourceId::new(1);
 const CHANNEL: ChannelId = ChannelId::new(0);
@@ -33,6 +33,7 @@ pub(crate) const POSITION: Address = Address::new(0x2000, 0);
 pub(crate) const IDENTITY: Address = Address::new(0x2001, 0);
 const PERIOD: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_millis(300);
+const HISTORY_LIMIT: usize = 128;
 
 /// Explicitly injected local failure; the real bus is never touched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,6 +80,26 @@ pub(crate) struct Verified {
     pub(crate) readback: u32,
 }
 
+/// Bounded local audit trail. Failures are retained as failures, including
+/// a lost acknowledgement where the write may have taken effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuditResult {
+    Read(Result<u32, OperationError>),
+    Write {
+        requested: u32,
+        fault: Fault,
+        result: Result<Verified, OperationError>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Audit {
+    pub(crate) at: Duration,
+    pub(crate) node: NodeId,
+    pub(crate) address: Address,
+    pub(crate) result: AuditResult,
+}
+
 struct Device {
     node: Node,
     description: Description,
@@ -108,6 +129,7 @@ pub(crate) struct Network {
     sequence: u64,
     generation: u64,
     authorized: bool,
+    history: VecDeque<Audit>,
 }
 
 fn wire(address: Address) -> Object {
@@ -206,6 +228,7 @@ impl Network {
             sequence: 0,
             generation: 0,
             authorized: false,
+            history: VecDeque::with_capacity(HISTORY_LIMIT),
         };
         network.heartbeats()?;
         network.advance()?;
@@ -225,6 +248,37 @@ impl Network {
 
     pub(crate) fn authorize(&mut self, value: bool) {
         self.authorized = value;
+    }
+
+    pub(crate) fn history(&self) -> impl DoubleEndedIterator<Item = &Audit> {
+        self.history.iter()
+    }
+
+    fn audit(&mut self, node: NodeId, address: Address, result: AuditResult) {
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(Audit {
+            at: self.now,
+            node,
+            address,
+            result,
+        });
+    }
+
+    /// The observed heartbeat must be fresh and match the actual local
+    /// simulator state. A previous report or an NMT request is insufficient.
+    pub(crate) fn ready_for_sdo(&self, node: NodeId) -> bool {
+        if !self.authorized {
+            return false;
+        }
+        let Ok(index) = self.index(node) else {
+            return false;
+        };
+        let report = self.monitor.node(node).and_then(|row| row.heartbeat).map(|event| event.value);
+        matches!(self.monitor.presence(node, self.now, TIMEOUT), Ok(Presence::Fresh { .. }))
+            && matches!(report, Some(Heartbeat::PreOperational | Heartbeat::Operational))
+            && report == self.devices[index].node.state()
     }
 
     pub(crate) fn now(&self) -> Duration {
@@ -420,6 +474,10 @@ impl Network {
         if self.devices[index].node.state().is_none() {
             return Err(OperationError::Offline);
         }
+        self.heartbeats()?;
+        if !self.ready_for_sdo(node) {
+            return Err(OperationError::Protocol(client::Error::Unauthorized));
+        }
         self.generation += 1;
         let endpoint = Endpoint {
             source: SOURCE,
@@ -445,6 +503,7 @@ impl Network {
         let mut transfer = Transfer::new(config, wire(address), request, auth, self.now)?;
         for _ in 0..128 {
             self.now += Duration::from_millis(1);
+            self.heartbeats()?;
             match transfer.poll(self.now, auth)? {
                 Poll::Pending => {}
                 Poll::Complete(_) => break,
@@ -494,14 +553,32 @@ impl Network {
         Err(OperationError::StepLimit)
     }
 
-    pub(crate) fn read(&mut self, node: NodeId, address: Address) -> Result<u32, OperationError> {
+    fn read_scalar(&mut self, node: NodeId, address: Address) -> Result<u32, OperationError> {
         self.exchange(node, address, Request::Upload, Fault::None)?
             .ok_or(OperationError::VerificationMismatch)
+    }
+
+    pub(crate) fn read(&mut self, node: NodeId, address: Address) -> Result<u32, OperationError> {
+        let result = self.read_scalar(node, address);
+        self.audit(node, address, AuditResult::Read(result));
+        result
     }
 
     /// A valid write must be acknowledged and followed by a separate upload.
     /// No positive report is emitted for a timeout or disconnected node.
     pub(crate) fn write(
+        &mut self,
+        node: NodeId,
+        address: Address,
+        value: u32,
+        fault: Fault,
+    ) -> Result<Verified, OperationError> {
+        let result = self.write_scalar(node, address, value, fault);
+        self.audit(node, address, AuditResult::Write { requested: value, fault, result });
+        result
+    }
+
+    fn write_scalar(
         &mut self,
         node: NodeId,
         address: Address,
@@ -538,9 +615,9 @@ impl Network {
             .data_type
             .encode(proposed)
             .map_err(|_| OperationError::InvalidValue)?;
-        let before = self.read(node, address)?;
+        let before = self.read_scalar(node, address)?;
         self.exchange(node, address, Request::Download(bytes.bytes()), fault)?;
-        let readback = self.read(node, address)?;
+        let readback = self.read_scalar(node, address)?;
         if readback != value {
             return Err(OperationError::VerificationMismatch);
         }
@@ -668,6 +745,30 @@ mod tests {
         assert!(!network.authorized());
         network.authorize(true);
         assert_eq!(network.read(id(1), POSITION), Ok(1));
+    }
+
+    #[test]
+    fn history_preserves_failed_write_and_success_and_is_bounded() {
+        let mut network = Network::new().unwrap();
+        network.authorize(true);
+        assert!(network.write(id(1), POSITION, 55, Fault::LostAck).is_err());
+        let entry = *network.history().next_back().unwrap();
+        assert_eq!(entry.node, id(1));
+        assert_eq!(entry.address, POSITION);
+        assert!(matches!(entry.result, AuditResult::Write {
+            requested: 55, result: Err(OperationError::Protocol(client::Error::ResponseTimeout)), ..
+        }));
+        let report = network.write(id(1), POSITION, 56, Fault::None).unwrap();
+        assert_eq!(report.before, 55);
+        assert!(matches!(network.history().next_back().unwrap().result, AuditResult::Write {
+            requested: 56, result: Ok(verified), .. 
+        } if verified.readback == 56));
+        for _ in 0..HISTORY_LIMIT {
+            network.read(id(2), POSITION).unwrap();
+        }
+        assert_eq!(network.history().count(), HISTORY_LIMIT);
+        assert!(network.history().all(|entry| entry.node == id(2)));
+        assert!(network.ready_for_sdo(id(1)));
     }
 
     #[test]

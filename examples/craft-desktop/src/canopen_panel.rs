@@ -3,7 +3,7 @@
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 
-use crate::canopen_network::{emergency_text, Fault, Network, OperationError, IDENTITY, POSITION};
+use crate::canopen_network::{emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION};
 
 pub(crate) struct CanopenPanel {
     network: Result<Network, OperationError>,
@@ -183,8 +183,7 @@ impl CanopenPanel {
                 ui.label("Communication and PDO mapping rows are descriptive. The virtual server exposes 2000:00 and 2001:00.");
                 ui.separator();
                 ui.strong(format!("SDO 0x{:04X}:{:02X}", self.address.index, self.address.subindex));
-                let enabled = network.authorized() && row.connected
-                    && matches!(row.snapshot.and_then(|snapshot| snapshot.heartbeat).map(|report| report.value), Some(Heartbeat::PreOperational | Heartbeat::Operational));
+                let enabled = network.ready_for_sdo(node);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(enabled, egui::Button::new("Read SDO")).clicked() {
                         self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));
@@ -217,6 +216,30 @@ impl CanopenPanel {
                         ui.label("A failed or lost acknowledgement does not prove that the value is unchanged. Read again before retrying.");
                     }
                 }
+                ui.separator();
+                ui.strong("SDO session audit (latest 128 attempts)");
+                egui::Grid::new("canopen-audit").striped(true).show(ui, |ui| {
+                    for label in ["Time (ms)", "Node", "Object", "Result"] {
+                        ui.strong(label);
+                    }
+                    ui.end_row();
+                    for entry in network.history().rev() {
+                        ui.label(entry.at.as_millis().to_string());
+                        ui.label(entry.node.get().to_string());
+                        ui.label(format!("{:04X}:{:02X}", entry.address.index, entry.address.subindex));
+                        match entry.result {
+                            AuditResult::Read(Ok(value)) => { ui.label(format!("Read verified: {value}")); }
+                            AuditResult::Read(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, format!("Read failed: {error:?}")); }
+                            AuditResult::Write { result: Ok(report), .. } => {
+                                ui.label(format!("Write verified: {} → {}", report.before, report.readback));
+                            }
+                            AuditResult::Write { requested, fault, result: Err(error) } => {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("Write {requested}, {fault:?}: not verified ({error:?})"));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
             });
     }
 }
