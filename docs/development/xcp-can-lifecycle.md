@@ -38,12 +38,12 @@ is implemented here.
 
 ## Acceptance evidence
 
-Partial REQ-XCP-001/004/007/008/010 and REQ-TX-007/008/009: eight new tests
+Partial REQ-XCP-001/004/007/008/010 and REQ-TX-007/008/009: ten new tests
 in the real DWARF fixture suite cover typed end-to-end calibration through
 the central scheduler and virtual ECU, targeted cancellation after poll,
 live physical permission/revision changes, queue/confirmation/response
 deadlines, unrelated/unsolicited traffic, early responses, duplicate
-dispatch, adapter failure/central stop/capture loss and independent owners.
+dispatch, adapter failure/central stop/capture loss independent owners, lost DOWNLOAD acknowledgement/readback, stale idle bindings and altered scheduler requests.
 No timing or hardware qualification claim. Existing #223's seven CAN/FD
 framing tests are predecessors. No new dependencies. Exact-head workspace
 and native validation required before integration. Actual host worker and
