@@ -72,7 +72,13 @@ pub(crate) struct TracePreferences {
     pub(crate) fixed: ModePreferences,
     pub(crate) time_mode: TimeMode,
     pub(crate) number_base: NumberBase,
+    /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
+    /// milliseconds since the first frame. Old expressions are dropped on load.
+    pub(crate) time_filter_version: u8,
 }
+
+/// Current meaning of the saved Time filter.
+const TIME_FILTER_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -152,10 +158,17 @@ impl TraceControls {
             fixed: ModePreferences::from(self.get(TraceMode::Fixed)),
             time_mode: self.display.time_mode,
             number_base: self.display.base,
+            time_filter_version: TIME_FILTER_VERSION,
         }
     }
 
-    pub(crate) fn restore_preferences(&mut self, preferences: TracePreferences) {
+    pub(crate) fn restore_preferences(&mut self, mut preferences: TracePreferences) {
+        if preferences.time_filter_version < TIME_FILTER_VERSION {
+            // The old expression meant raw clock milliseconds; it would now
+            // select different frames, so it is cleared instead of reinterpreted.
+            preferences.chronological.time_ms.clear();
+            preferences.fixed.time_ms.clear();
+        }
         preferences
             .chronological
             .restore_into(self.get_mut(TraceMode::Chronological));
@@ -354,7 +367,9 @@ impl ModeControls {
         match column {
             Column::Sequence => self.sequence = format!("{prefix}{}", row.first_sequence),
             Column::Time => {
-                self.time_ms = format!("{prefix}{}", ctx.relative_ms(&event.timestamp));
+                if let Some(ms) = ctx.relative_ms(&event.timestamp) {
+                    self.time_ms = format!("{prefix}{ms}");
+                }
             }
             Column::Channel => {
                 self.channel = format!("{prefix}{}", u64::from(event.channel.get()) + 1);
@@ -556,10 +571,10 @@ impl TraceFilters {
         self.sequence
             .as_ref()
             .is_none_or(|filter| filter.matches(row.first_sequence))
-            && self
-                .time_ms
-                .as_ref()
-                .is_none_or(|filter| filter.matches(ctx.relative_ms(&event.timestamp)))
+            && self.time_ms.as_ref().is_none_or(|filter| {
+                ctx.relative_ms(&event.timestamp)
+                    .is_some_and(|ms| filter.matches(ms))
+            })
             && self
                 .channel
                 .as_ref()
@@ -592,7 +607,7 @@ impl TraceFilters {
                 // Looked up per candidate row of the bounded page, and only
                 // while a Name filter is set.
                 ctx.message_name(event.channel, event.value.id())
-                    .is_some_and(|name| name.to_lowercase().contains(needle.as_str()))
+                    .is_some_and(|name| contains_ignore_ascii_case(name, needle.as_bytes()))
             })
     }
 }
@@ -618,6 +633,16 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         Column::Flags => Some(flags_bits(event.value.flags())),
         Column::Data | Column::Name => None,
     }
+}
+
+/// Whether `haystack` contains the already lower-cased `needle`, ignoring ASCII
+/// case, without allocating. Non-ASCII characters compare exactly.
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 const MAX_ID_LIST: usize = 64;
@@ -893,9 +918,19 @@ mod tests {
         };
         let ms = TimestampResolution::new(1_000_000, 1).unwrap();
         let ns = TimestampResolution::new(1, 1).unwrap();
-        let ctx = ViewContext::default();
-        assert_eq!(ctx.relative_ms(&stamp(25, ms)), 25);
-        assert_eq!(ctx.relative_ms(&stamp(25_900_000, ns)), 25);
+        let mut origins = crate::trace_format::TimeOrigins::default();
+        let frame = |ticks, res| {
+            let mut event = crate::trace_projection::test_event(0);
+            event.timestamp = stamp(ticks, res);
+            event
+        };
+        origins.record_first(&[frame(0, ms), frame(0, ns)]);
+        let ctx = ViewContext {
+            origins: Some(&origins),
+            ..ViewContext::default()
+        };
+        assert_eq!(ctx.relative_ms(&stamp(25, ms)), Some(25));
+        assert_eq!(ctx.relative_ms(&stamp(25_900_000, ns)), Some(25));
     }
     use crate::trace_projection::project_rows;
     use canexus_core::{
@@ -1249,9 +1284,15 @@ mod tests {
         latest.id.sequence = 12;
         latest.timestamp.ticks = 25;
         let events = [first, latest];
+        let mut origins = crate::trace_format::TimeOrigins::default();
+        origins.record_first(&events);
+        let ctx = ViewContext {
+            origins: Some(&origins),
+            ..ViewContext::default()
+        };
         let controls = ModeControls {
             sequence: "10".into(),
-            time_ms: "20..30".into(),
+            time_ms: "10..20".into(),
             channel: "2".into(),
             id: "100..1ff".into(),
             format: Some(CanFormat::Classic),
@@ -1262,34 +1303,61 @@ mod tests {
         };
         let filters = controls.parse_filters().unwrap();
         let mut fixed = project_rows(&events, TraceMode::Fixed);
-        fixed.retain(|row| filters.matches(row, &ViewContext::default()));
+        fixed.retain(|row| filters.matches(row, &ctx));
         assert_eq!(fixed.len(), 1);
         assert_eq!(fixed[0].count, 2);
         let mut controls = controls;
         controls.data = "12 FF".into();
-        assert!(!controls
-            .parse_filters()
-            .unwrap()
-            .matches(&fixed[0], &ViewContext::default()));
+        assert!(!controls.parse_filters().unwrap().matches(&fixed[0], &ctx));
         controls.data.clear();
         controls.count = "3".into();
-        assert!(!controls
-            .parse_filters()
-            .unwrap()
-            .matches(&fixed[0], &ViewContext::default()));
+        assert!(!controls.parse_filters().unwrap().matches(&fixed[0], &ctx));
         controls.count.clear();
         fixed[0].cycle_ticks = None;
-        assert!(!controls
-            .parse_filters()
-            .unwrap()
-            .matches(&fixed[0], &ViewContext::default()));
+        assert!(!controls.parse_filters().unwrap().matches(&fixed[0], &ctx));
         controls.cycle_ms.clear();
-        assert!(controls
-            .parse_filters()
-            .unwrap()
-            .matches(&fixed[0], &ViewContext::default()));
+        assert!(controls.parse_filters().unwrap().matches(&fixed[0], &ctx));
         assert!(project_rows(&events, TraceMode::Chronological)
             .iter()
-            .all(|row| !filters.matches(row, &ViewContext::default())));
+            .all(|row| !filters.matches(row, &ctx)));
+    }
+
+    #[test]
+    fn time_filter_never_matches_without_an_origin() {
+        let events = [crate::trace_projection::test_event(3)];
+        let rows = project_rows(&events, TraceMode::Chronological);
+        let controls = ModeControls {
+            time_ms: "0..1000000".into(),
+            ..ModeControls::default()
+        };
+        let filters = controls.parse_filters().unwrap();
+        assert!(!filters.matches(&rows[0], &ViewContext::default()));
+    }
+
+    #[test]
+    fn old_time_filters_are_dropped_and_new_ones_kept() {
+        let old: TracePreferences = serde_json::from_str(
+            r#"{"chronological":{"time_ms":"10..20","id":"123"},"fixed":{"time_ms":"5"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.time_filter_version, 0);
+        let mut controls = TraceControls::default();
+        controls.restore_preferences(old);
+        assert!(controls.get(TraceMode::Chronological).time_ms.is_empty());
+        assert!(controls.get(TraceMode::Fixed).time_ms.is_empty());
+        assert_eq!(controls.get(TraceMode::Chronological).id, "123");
+        controls.get_mut(TraceMode::Fixed).time_ms = "5".into();
+        let saved = controls.preferences();
+        assert_eq!(saved.time_filter_version, 1);
+        let mut again = TraceControls::default();
+        again.restore_preferences(saved);
+        assert_eq!(again.get(TraceMode::Fixed).time_ms, "5");
+    }
+
+    #[test]
+    fn name_matching_ignores_ascii_case_without_allocating() {
+        assert!(contains_ignore_ascii_case("EngineStatus", b"gines"));
+        assert!(contains_ignore_ascii_case("EngineStatus", b""));
+        assert!(!contains_ignore_ascii_case("Eng", b"engine"));
     }
 }

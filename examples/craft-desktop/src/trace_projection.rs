@@ -104,14 +104,18 @@ pub(crate) fn project_rows<'a>(
     rows
 }
 
+/// Reusable map of the previous timestamp per ID and channel, so a view does
+/// not allocate one every frame.
+pub(crate) type DeltaScratch = HashMap<(SourceId, ChannelId, CanId), EventTimestamp>;
+
 /// Sets `delta_ns` of chronological rows to the time since the previous frame
 /// with the same ID on the same channel. `rows` must be in capture order. The
 /// first frame of an ID, a different clock, a clock discontinuity or an
 /// out-of-order timestamp leave the delta unset. Costs O(rows) and one map
-/// bounded by the distinct IDs of the page, only while a view shows the Delta
+/// bounded by the distinct IDs of the page (reused via `last`), only while a view shows the Delta
 /// column.
-pub(crate) fn annotate_same_id_deltas(rows: &mut [TraceRow<'_>]) {
-    let mut last: HashMap<(SourceId, ChannelId, CanId), EventTimestamp> = HashMap::new();
+pub(crate) fn annotate_same_id_deltas(rows: &mut [TraceRow<'_>], last: &mut DeltaScratch) {
+    last.clear();
     for row in rows {
         let event = row.event;
         let key = (event.id.source, event.channel, event.value.id());
@@ -128,18 +132,15 @@ pub(crate) fn annotate_same_id_deltas(rows: &mut [TraceRow<'_>]) {
     }
 }
 
+/// Classic frame 0x123 on channel 0 at `10 * sequence` ms, for tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) fn test_event(sequence: u64) -> Observed<CanFrame> {
     use canexus_core::{
         can::CanFrameFlags,
         event::RawEventId,
-        time::{
-            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
-        },
+        time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     };
-
-    fn event(sequence: u64) -> Observed<CanFrame> {
+    {
         Observed {
             id: RawEventId {
                 source: SourceId::new(0),
@@ -162,6 +163,16 @@ mod tests {
             )
             .unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::{can::CanFrameFlags, event::RawEventId, time::ClockDomainId};
+
+    fn event(sequence: u64) -> Observed<CanFrame> {
+        test_event(sequence)
     }
 
     #[test]
@@ -255,7 +266,7 @@ mod tests {
         };
         let events = [event(1), other, event(3), other, event(6)];
         let mut rows = project_rows(&events, TraceMode::Chronological);
-        annotate_same_id_deltas(&mut rows);
+        annotate_same_id_deltas(&mut rows, &mut DeltaScratch::new());
         let deltas: Vec<_> = rows.iter().map(|row| row.delta_ns).collect();
         // Virtual ticks are milliseconds; 10 ticks per sequence step.
         assert_eq!(

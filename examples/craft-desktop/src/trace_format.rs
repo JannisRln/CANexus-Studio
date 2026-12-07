@@ -89,40 +89,43 @@ impl WallClock {
     }
 }
 
-/// Earliest timestamp seen per clock domain by one Trace view since its
-/// session began. Used as the "measurement start" for relative time.
+/// First-frame timestamp per (clock domain, resolution) of one capture.
 ///
-/// The Core keeps no session-start timestamp, and this view must not change the
-/// capture pipeline, so the earliest displayed frame stands in for it. Paging
-/// back to older retained frames can only move the origin earlier.
+/// The capture worker records it once per capture epoch and publishes it in the
+/// snapshot, so every view shows the same time for a frame and the origin never
+/// moves when a view pages. At most [`MAX_ORIGINS`] clocks are tracked; frames
+/// of further clocks have no origin and are shown marked.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimeOrigins {
-    epoch: u64,
     origins: Vec<EventTimestamp>,
 }
 
 impl TimeOrigins {
-    /// Updates the origins from a page of frames. A new capture `epoch`
-    /// starts a new measurement.
-    pub(crate) fn observe(&mut self, epoch: u64, rows: &[Observed<CanFrame>]) {
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.origins.clear();
-        }
+    /// Records the first frame seen for each clock; later frames never move it.
+    /// Cheap per event: one comparison against the last seen clock.
+    pub(crate) fn record_first(&mut self, rows: &[Observed<CanFrame>]) {
+        let mut last: Option<(ClockDomainId, TimestampResolution)> = None;
         for row in rows {
             let ts = row.timestamp;
-            if let Some(origin) = self.origins.iter_mut().find(|o| o.domain == ts.domain) {
-                if origin.resolution == ts.resolution && ts.ticks < origin.ticks {
-                    *origin = ts;
-                }
-            } else if self.origins.len() < MAX_ORIGINS {
+            let key = (ts.domain, ts.resolution);
+            if last == Some(key) {
+                continue;
+            }
+            last = Some(key);
+            if self.origin(ts.domain, ts.resolution).is_none() && self.origins.len() < MAX_ORIGINS {
                 self.origins.push(ts);
             }
         }
     }
 
-    fn origin(&self, domain: ClockDomainId) -> Option<&EventTimestamp> {
-        self.origins.iter().find(|o| o.domain == domain)
+    fn origin(
+        &self,
+        domain: ClockDomainId,
+        resolution: TimestampResolution,
+    ) -> Option<&EventTimestamp> {
+        self.origins
+            .iter()
+            .find(|o| o.domain == domain && o.resolution == resolution)
     }
 }
 
@@ -170,6 +173,7 @@ pub(crate) fn format_seconds(ns: i128, decimals: u8) -> String {
 /// Everything a cell or filter needs besides the row itself.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewContext<'a> {
+    /// First-frame origins of the capture (`Snapshot::time_origins`).
     pub(crate) origins: Option<&'a TimeOrigins>,
     pub(crate) wall: Option<&'a WallClock>,
     pub(crate) dbc: &'a [DbcSlot],
@@ -193,27 +197,50 @@ impl Default for ViewContext<'_> {
 }
 
 impl ViewContext<'_> {
-    /// Nanoseconds since measurement start; without an origin, since the
-    /// clock domain's zero tick.
-    pub(crate) fn relative_ns(&self, timestamp: &EventTimestamp) -> i128 {
+    /// Nanoseconds since the capture's first frame and whether that value is
+    /// trustworthy. Without an origin the value counts from the clock's zero
+    /// tick and is flagged inexact; a discontinuous clock is flagged too.
+    pub(crate) fn relative_ns(&self, timestamp: &EventTimestamp) -> (i128, bool) {
         let origin = self
             .origins
-            .and_then(|origins| origins.origin(timestamp.domain))
-            .filter(|origin| origin.resolution == timestamp.resolution)
-            .map_or(0, |origin| i128::from(origin.ticks));
-        ticks_to_ns(i128::from(timestamp.ticks) - origin, timestamp.resolution)
+            .and_then(|origins| origins.origin(timestamp.domain, timestamp.resolution))
+            .map(|origin| i128::from(origin.ticks));
+        let exact = origin.is_some() && timestamp.quality != TimestampQuality::Discontinuous;
+        (
+            ticks_to_ns(
+                i128::from(timestamp.ticks) - origin.unwrap_or(0),
+                timestamp.resolution,
+            ),
+            exact,
+        )
     }
 
-    /// Whole milliseconds since measurement start, the unit of the Time filter.
-    pub(crate) fn relative_ms(&self, timestamp: &EventTimestamp) -> u64 {
-        u64::try_from(self.relative_ns(timestamp) / 1_000_000).unwrap_or(0)
+    /// Whole milliseconds since the first frame, the unit of the Time filter.
+    /// `None` (never matches) before the origin, without one, or on a
+    /// discontinuous clock.
+    pub(crate) fn relative_ms(&self, timestamp: &EventTimestamp) -> Option<u64> {
+        let (ns, exact) = self.relative_ns(timestamp);
+        if exact {
+            u64::try_from(ns / 1_000_000).ok()
+        } else {
+            None
+        }
     }
 
     /// Text of the Time column for `timestamp` in this view's time mode.
     pub(crate) fn time_cell(&self, timestamp: &EventTimestamp) -> String {
         let decimals = source_decimals(timestamp.resolution).min(COLUMN_MAX_DECIMALS);
         match self.time_mode {
-            TimeMode::Relative => format_seconds(self.relative_ns(timestamp), decimals),
+            TimeMode::Relative => {
+                let (ns, exact) = self.relative_ns(timestamp);
+                let text = format_seconds(ns, decimals);
+                // "~": no origin or discontinuous clock, not since first frame.
+                if exact {
+                    text
+                } else {
+                    format!("~{text}")
+                }
+            }
             TimeMode::Absolute => self
                 .wall
                 .and_then(|wall| wall.unix_ns(timestamp))
@@ -357,10 +384,12 @@ pub(crate) fn time_provenance_lines(
 ) -> Vec<String> {
     let decimals = source_decimals(timestamp.resolution);
     let resolution = timestamp.resolution;
+    let (relative_ns, relative_exact) = ctx.relative_ns(timestamp);
     let mut lines = vec![
         format!(
-            "Time {} s since measurement start (source precision {} digits)",
-            format_seconds(ctx.relative_ns(timestamp), decimals),
+            "Time {}{} s since first frame (source precision {} digits)",
+            if relative_exact { "" } else { "~" },
+            format_seconds(relative_ns, decimals),
             decimals
         ),
         format!(
@@ -425,25 +454,15 @@ mod tests {
         assert_eq!(format_seconds(-400, 6), "0.000000", "no negative zero");
     }
 
-    #[test]
-    fn millisecond_sources_never_show_microseconds() {
-        let ctx = ViewContext::default();
-        assert_eq!(ctx.time_cell(&stamp(12_345, res(1_000_000))), "12.345");
-        assert_eq!(ctx.time_cell(&stamp(12_345_678_901, res(1))), "12.345678");
-        assert_eq!(ctx.time_cell(&stamp(1_234_567, res(1_000))), "1.234567");
-    }
-
-    #[test]
-    fn relative_time_uses_the_observed_measurement_start() {
-        let mut origins = TimeOrigins::default();
-        let frame = |ticks: u64| Observed {
+    fn frame_at(ticks: u64, resolution: TimestampResolution) -> Observed<CanFrame> {
+        Observed {
             id: RawEventId {
                 source: SourceId::new(0),
                 sequence: ticks,
             },
             channel: ChannelId::new(0),
             direction: EventDirection::Rx,
-            timestamp: stamp(ticks, res(1)),
+            timestamp: stamp(ticks, resolution),
             value: CanFrame::new(
                 CanId::standard(0x100).unwrap(),
                 CanFrameFlags::CLASSIC,
@@ -451,33 +470,72 @@ mod tests {
                 &[],
             )
             .unwrap(),
+        }
+    }
+
+    #[test]
+    fn millisecond_sources_never_show_microseconds() {
+        let mut origins = TimeOrigins::default();
+        origins.record_first(&[frame_at(0, res(1_000_000)), frame_at(0, res(1))]);
+        let ctx = ViewContext {
+            origins: Some(&origins),
+            ..ViewContext::default()
         };
-        origins.observe(1, &[frame(5_000_000_000), frame(5_000_001_000)]);
+        assert_eq!(ctx.time_cell(&stamp(12_345, res(1_000_000))), "12.345");
+        assert_eq!(ctx.time_cell(&stamp(12_345_678_901, res(1))), "12.345678");
+    }
+
+    #[test]
+    fn origin_is_the_first_frame_and_never_moves() {
+        let mut origins = TimeOrigins::default();
+        origins.record_first(&[frame_at(5_000_000_000, res(1))]);
+        // Earlier and later frames seen afterwards leave the origin alone.
+        origins.record_first(&[frame_at(4_000_000_000, res(1)), frame_at(9, res(1))]);
         let ctx = ViewContext {
             origins: Some(&origins),
             ..ViewContext::default()
         };
         assert_eq!(ctx.time_cell(&stamp(5_000_001_000, res(1))), "0.000001");
-        assert_eq!(ctx.relative_ms(&stamp(6_500_000_000, res(1))), 1500);
-        // Paging back to older frames moves the origin earlier, never later.
-        origins.observe(1, &[frame(4_000_000_000)]);
+        assert_eq!(ctx.relative_ms(&stamp(6_500_000_000, res(1))), Some(1500));
+        // A frame before the origin is shown negative, marked by no "~" but
+        // never matches a time filter.
+        assert_eq!(ctx.time_cell(&stamp(4_000_000_000, res(1))), "-1.000000");
+        assert_eq!(ctx.relative_ms(&stamp(4_000_000_000, res(1))), None);
+    }
+
+    #[test]
+    fn unknown_origin_and_discontinuity_are_marked_never_silent() {
+        let ts = stamp(2_500_000, res(1));
+        let none = ViewContext::default();
+        assert_eq!(none.time_cell(&ts), "~0.002500");
+        assert_eq!(none.relative_ms(&ts), None);
+        let mut origins = TimeOrigins::default();
+        origins.record_first(&[frame_at(0, res(1))]);
         let ctx = ViewContext {
             origins: Some(&origins),
             ..ViewContext::default()
         };
-        assert_eq!(ctx.time_cell(&stamp(5_000_000_000, res(1))), "1.000000");
-        // Without an origin the value is relative to the clock's zero tick.
-        assert_eq!(
-            ViewContext::default().relative_ms(&stamp(2_500_000, res(1))),
-            2
-        );
-        // A new capture epoch starts a new measurement.
-        origins.observe(2, &[frame(9_000_000_000)]);
+        assert_eq!(ctx.time_cell(&ts), "0.002500");
+        let mut broken = ts;
+        broken.quality = TimestampQuality::Discontinuous;
+        assert_eq!(ctx.time_cell(&broken), "~0.002500");
+        assert_eq!(ctx.relative_ms(&broken), None);
+        // A different resolution of the same domain is a different clock.
+        assert!(ctx.time_cell(&stamp(5, res(1_000))).starts_with('~'));
+        // Clocks beyond the bound have no origin.
+        let mut many = TimeOrigins::default();
+        for domain in 0..=MAX_ORIGINS as u64 {
+            let mut frame = frame_at(0, res(1));
+            frame.timestamp.domain = ClockDomainId::new(domain + 10);
+            many.record_first(&[frame]);
+        }
         let ctx = ViewContext {
-            origins: Some(&origins),
+            origins: Some(&many),
             ..ViewContext::default()
         };
-        assert_eq!(ctx.time_cell(&stamp(9_000_000_000, res(1))), "0.000000");
+        let mut last = ts;
+        last.domain = ClockDomainId::new(MAX_ORIGINS as u64 + 10);
+        assert!(ctx.time_cell(&last).starts_with('~'));
     }
 
     #[test]
@@ -556,7 +614,7 @@ mod tests {
     #[test]
     fn time_provenance_states_precision_and_missing_wall_clock() {
         let lines = time_provenance_lines(&stamp(12_345_678_901, res(1)), &ViewContext::default());
-        assert!(lines[0].contains("12.345678901 s"));
+        assert!(lines[0].contains("~12.345678901 s since first frame"));
         assert!(lines[1].contains("1/1 ns"));
         assert!(lines[2].contains("Hardware clock"));
         assert!(lines[3].contains("unavailable"));

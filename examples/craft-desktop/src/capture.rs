@@ -237,6 +237,8 @@ pub struct Snapshot {
     pub(crate) spill: Option<Arc<TraceSpill>>,
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
+    /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
+    pub(crate) time_origins: crate::trace_format::TimeOrigins,
 }
 
 impl Snapshot {
@@ -1660,6 +1662,7 @@ fn run(
         HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
             .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
     let mut history = TraceHistory::new(SOURCE, limits);
+    let mut time_origins = crate::trace_format::TimeOrigins::default();
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
     let mut hw = match (source, capture_runtime.bound.as_ref()) {
@@ -1897,7 +1900,7 @@ fn run(
                 bus_stats.observe(delivery.batch.events());
                 trigger_runtime.feed(&delivery.batch);
                 runtime.engine.feed_frames(delivery.batch.events(), now);
-                append(&mut history, delivery.batch)?;
+                append(&mut history, &mut time_origins, delivery.batch)?;
             }
             tap.note_loss(
                 upstream_loss(session, &receiver)
@@ -1919,6 +1922,7 @@ fn run(
                 pages,
                 epoch,
                 spill.as_ref(),
+                &time_origins,
             )?;
         }
         match command.try_recv() {
@@ -1984,7 +1988,7 @@ fn run(
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             trigger_runtime.feed(&delivery.batch);
-            append(&mut history, delivery.batch)?;
+            append(&mut history, &mut time_origins, delivery.batch)?;
         }
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
@@ -2005,6 +2009,7 @@ fn run(
         pages,
         epoch,
         spill.as_ref(),
+        &time_origins,
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -2111,8 +2116,10 @@ fn wait_for_release(
 
 fn append(
     history: &mut TraceHistory<CanFrame>,
+    origins: &mut crate::trace_format::TimeOrigins,
     batch: canexus_core::ingest::SharedBatch<CanFrame>,
 ) -> Result<(), String> {
+    origins.record_first(batch.events());
     history
         .append(batch)
         .map_err(|error| format!("Trace history: {error:?}"))?;
@@ -2129,6 +2136,7 @@ fn publish(
     pages: &Mutex<PageRequests>,
     epoch: u64,
     spill: Option<&Arc<TraceSpill>>,
+    time_origins: &crate::trace_format::TimeOrigins,
 ) -> Result<(), String> {
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
@@ -2157,6 +2165,7 @@ fn publish(
         waiting_for_release: false,
         spill: spill.cloned(),
         gaps: Default::default(),
+        time_origins: time_origins.clone(),
     };
     Ok(())
 }
@@ -2352,6 +2361,18 @@ mod tests {
         let result = snapshot.lock().unwrap().clone();
         assert!(result.error.is_none(), "{:?}", result.error);
         result
+    }
+
+    #[test]
+    fn snapshot_publishes_the_first_frame_as_a_stable_time_origin() {
+        let result = run_to_stop(None);
+        let first = result.rows.first().expect("rows").timestamp;
+        let ctx = crate::trace_format::ViewContext {
+            origins: Some(&result.time_origins),
+            ..Default::default()
+        };
+        // The first retained frame is at or after the origin and is exact.
+        assert!(ctx.relative_ms(&first).is_some());
     }
 
     #[test]

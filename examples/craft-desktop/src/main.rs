@@ -58,7 +58,7 @@ use std::{
     time::Duration,
 };
 use trace_controls::{Column, ModeControls, TraceControls};
-use trace_format::{NumberBase, TimeMode, TimeOrigins, ViewContext};
+use trace_format::{NumberBase, TimeMode, ViewContext};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -153,8 +153,8 @@ struct Trace {
     unseen: trace_unseen::UnseenTracker,
     /// Label of the last report, drawn while the view is not following live.
     unseen_label: Option<String>,
-    /// Measurement start of this view for relative time; see `trace_format`.
-    time_origins: TimeOrigins,
+    /// Reused by the Delta column so no map is allocated per frame.
+    delta_scratch: std::cell::RefCell<trace_projection::DeltaScratch>,
 }
 
 impl Default for Trace {
@@ -172,7 +172,7 @@ impl Default for Trace {
             columns_open: false,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
-            time_origins: TimeOrigins::default(),
+            delta_scratch: Default::default(),
         }
     }
 }
@@ -249,7 +249,10 @@ impl Trace {
         if self.mode == TraceMode::Chronological
             && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
         {
-            trace_projection::annotate_same_id_deltas(&mut rows);
+            trace_projection::annotate_same_id_deltas(
+                &mut rows,
+                &mut self.delta_scratch.borrow_mut(),
+            );
         }
         rows.retain(|row| filters.matches(row, ctx));
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
@@ -264,10 +267,11 @@ impl Trace {
                     .cmp(&(b.event.value.data(), b.first_sequence))
             });
         } else if controls.sort == Column::Name {
-            let name =
-                |row: &TraceRow<'_>| ctx.message_name(row.event.channel, row.event.value.id());
-            rows.sort_unstable_by(|a, b| {
-                (name(a), a.first_sequence).cmp(&(name(b), b.first_sequence))
+            rows.sort_by_cached_key(|row| {
+                (
+                    ctx.message_name(row.event.channel, row.event.value.id()),
+                    row.first_sequence,
+                )
             });
         } else {
             rows.sort_unstable_by_key(|row| {
@@ -493,7 +497,7 @@ impl DockContent<Panel> for Panels<'_> {
                     (&mut self.primary, "Trace", self.snapshot)
                 };
                 let view = ViewContext {
-                    origins: Some(&trace.time_origins),
+                    origins: Some(&snapshot.time_origins),
                     dbc: self.signals.dbc_library().slots(),
                     base: trace.controls.display.base,
                     ..ViewContext::default()
@@ -769,6 +773,7 @@ impl Panels<'_> {
                         "Value/range/list",
                     );
                 }
+                ui.small("Time filter: ms since first frame");
                 ui.label("Frame format");
                 ui.selectable_value(&mut controls.format, None, "All");
                 ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
@@ -941,7 +946,10 @@ impl Panels<'_> {
                         [width, 24.0],
                         egui::Button::new(label.clone()).sense(egui::Sense::click_and_drag()),
                     );
-                    header.clone().on_hover_text("Shift+F10 to open column filter");
+                    header.clone().on_hover_text(format!(
+                        "{}Shift+F10 to open column filter",
+                        column_tooltip(column)
+                    ));
                     if header.clicked() {
                         trace.set_sort(column);
                     }
@@ -1037,9 +1045,8 @@ impl Panels<'_> {
                 }
             });
             ui.separator();
-            trace.time_origins.observe(snapshot.epoch, &snapshot.rows);
             let view = ViewContext {
-                origins: Some(&trace.time_origins),
+                origins: Some(&snapshot.time_origins),
                 wall: None,
                 dbc,
                 time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
@@ -1259,6 +1266,19 @@ fn column_filter_menu(
     }
     if ui.button("Done").clicked() {
         ui.close();
+    }
+}
+
+/// Extra header tooltip lines for columns whose meaning needs explaining.
+fn column_tooltip(column: Column) -> &'static str {
+    match column {
+        Column::Time => {
+            "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value follows display order and is negative when a later row is shown first.\n"
+        }
+        Column::Delta => {
+            "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence in this page; the delta restarts at page boundaries.\n"
+        }
+        _ => "",
     }
 }
 
@@ -4087,9 +4107,9 @@ mod tests {
     #[test]
     fn time_filter_uses_milliseconds_since_the_views_measurement_start() {
         let snapshot = captured_fixture();
-        let mut origins = TimeOrigins::default();
+        let mut origins = trace_format::TimeOrigins::default();
         // The fixture starts at tick 0 (ms); an origin of 10 ms shifts the filter.
-        origins.observe(1, &snapshot.rows[1..]);
+        origins.record_first(&snapshot.rows[1..]);
         let view = ViewContext {
             origins: Some(&origins),
             ..ViewContext::default()
