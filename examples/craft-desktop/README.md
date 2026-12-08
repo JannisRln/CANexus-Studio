@@ -12,6 +12,8 @@ Right-click a panel tab and choose **Float Panel**, or hold Ctrl while dragging 
 
 **Save layout** captures both docked and floating panels. **Restore layout** reopens the saved arrangement, and **Reset panels** returns to the built-in layout. Docked-only saves retain the existing file format. Workspaces with floating panels use format version 2.
 
+The native host queries connected monitors off the GUI thread while floating panels are present. On desktops with a common DPI scale, saved native positions are matched against the connected displays, and a topology change moves unreachable windows onto the main window's display without changing their panel contents. Mixed-scale displays and unavailable monitor information use the existing Craft fallback; **Dock floating panels** remains the explicit recovery action. Physical hot-plug and mixed-DPI acceptance are tracked separately.
+
 For a visual review, open **Virtual desktop app** under the pull request's checks, then download **CANexus-Studio-desktop-screenshot** under the run's artifacts. It contains PNGs of both modes captured from the native Ubuntu app with virtual CAN data.
 
 ## Install
