@@ -1421,4 +1421,49 @@ mod tests {
         let wide: TraceColumns = serde_json::from_str(r#"{"width_flags":9999.0}"#).unwrap();
         assert!(wide.validate().is_err());
     }
+
+    #[test]
+    fn plot_preferences_round_trip_and_reject_invalid_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let layout = default_layout();
+        save_layout(&path, &layout).unwrap();
+        assert!(load(&path).unwrap().unwrap().plot_preferences.is_none());
+        let preferences = PlotPreferences {
+            lanes: crate::plot::LaneMode::Lanes,
+            follow: false,
+            follow_window: 12.5,
+        };
+        let columns = TraceColumns::default();
+        save_with_preferences(
+            &path,
+            &layout,
+            &columns,
+            &columns,
+            &[],
+            (None, None, Some(preferences)),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap().unwrap().plot_preferences,
+            Some(preferences)
+        );
+        let invalid = PlotPreferences {
+            follow_window: -1.0,
+            ..preferences
+        };
+        assert!(save_with_preferences(
+            &path,
+            &layout,
+            &columns,
+            &columns,
+            &[],
+            (None, None, Some(invalid)),
+        )
+        .is_err());
+        assert_eq!(
+            load(&path).unwrap().unwrap().plot_preferences,
+            Some(preferences)
+        );
+    }
 }
