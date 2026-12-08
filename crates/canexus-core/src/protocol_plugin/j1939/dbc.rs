@@ -67,10 +67,7 @@ impl Catalog {
     /// Consumes ordered resources, rejecting PGN collisions within one file.
     /// Priority, source address and PDU1 destination do not affect lookup.
     /// Standard identifiers and extended data pages are outside this profile.
-    pub fn new(
-        route: DbcChannel,
-        sources: Vec<DbcSource<DbcMessage>>,
-    ) -> Result<Self, Error> {
+    pub fn new(route: DbcChannel, sources: Vec<DbcSource<DbcMessage>>) -> Result<Self, Error> {
         let mut identities = HashSet::with_capacity(sources.len());
         let mut indexed = Vec::with_capacity(sources.len());
         for source in sources {

@@ -54,26 +54,26 @@ fn event(sequence: u64, id: u32, bytes: &[u8]) -> Observed<CanFrame> {
     }
 }
 
-fn resource(id: u64, can_id: u32, length: u8, bit: u16) -> DbcSource<canexus_core::dbc::import::DbcMessage> {
+fn resource(
+    id: u64,
+    can_id: u32,
+    length: u8,
+    bit: u16,
+) -> DbcSource<canexus_core::dbc::import::DbcMessage> {
     let dbc = format!(
         "BO_ {} Example: {} ECU\n SG_ Value : {}|8@1+ (0.5,1) [0|128] \"\" ECU\n",
         can_id | 0x80000000,
         length,
         bit,
     );
-    import_dbc(DbcSourceId::new(id), true, &dbc)
-        .unwrap()
-        .source
+    import_dbc(DbcSourceId::new(id), true, &dbc).unwrap().source
 }
 
 #[test]
 fn pdu1_selection_ignores_addresses_and_preserves_resource_priority() {
     let mut catalog = Catalog::new(
         route(),
-        vec![
-            resource(1, 0x18ef0080, 3, 0),
-            resource(2, 0x0cef9900, 3, 8),
-        ],
+        vec![resource(1, 0x18ef0080, 3, 0), resource(2, 0x0cef9900, 3, 8)],
     )
     .unwrap();
     let raw = event(1, 0x0cef4211, &[10, 20, 30]);
@@ -111,7 +111,8 @@ fn bam_decodes_signal_beyond_first_can_frame_without_fabrication() {
         monitor.observe(&dt1, Duration::from_millis(50)),
         Ok(Outcome::Pending)
     );
-    let Outcome::Message(message) = monitor.observe(&dt2, Duration::from_millis(100)).unwrap() else {
+    let Outcome::Message(message) = monitor.observe(&dt2, Duration::from_millis(100)).unwrap()
+    else {
         panic!("expected completed payload");
     };
     let selected = catalog.default_interpretation(&message).unwrap();
