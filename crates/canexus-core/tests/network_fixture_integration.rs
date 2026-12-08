@@ -1,8 +1,17 @@
 //! End-to-end deterministic capture through the shared session implementation.
 
-use std::{collections::VecDeque, io, mem::size_of, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    mem::size_of,
+    time::{Duration, Instant},
+};
 
 use canexus_core::{
+    app_service::{
+        AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply,
+        Scope, SessionHandle, TxEndpoint, SERVICE_VERSION,
+    },
     can::CanFrame,
     event::{
         ethernet::{
@@ -17,8 +26,8 @@ use canexus_core::{
     },
     recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     session::{
-        provider::{CaptureProviders, ProviderId, StartedProvider, CONTRACT_VERSION},
-        EthernetCaptureSession, FlushClock, SessionConfig, SessionError,
+        provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
+        EthernetCaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase, SessionStatus,
     },
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -39,6 +48,63 @@ fn config() -> SessionConfig {
         stop_grace: Duration::ZERO,
         clock: FlushClock::Manual,
     }
+}
+
+fn connect(service: &mut AppService, project: ProjectHandle) -> ClientHandle {
+    service
+        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .unwrap()
+}
+
+fn start(
+    service: &mut AppService,
+    client: ClientHandle,
+    project: ProjectHandle,
+    provider: ProviderId,
+) -> SessionHandle {
+    let command = Command::StartCapture { project, provider };
+    assert_eq!(
+        service
+            .dispatch(client, SERVICE_VERSION, command)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    service
+        .grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(provider),
+        )
+        .unwrap();
+    let Reply::Started(session) = service.dispatch(client, SERVICE_VERSION, command).unwrap() else {
+        panic!("expected capture");
+    };
+    assert_eq!(session.project(), project);
+    session
+}
+
+fn stop(service: &mut AppService, client: ClientHandle, session: SessionHandle) -> SessionStatus {
+    service
+        .grant(client, Scope::Session(session), Permission::StopCapture)
+        .unwrap();
+    let Reply::Stopped(status) = service
+        .dispatch(client, SERVICE_VERSION, Command::StopCapture(session))
+        .unwrap()
+    else {
+        panic!("expected final health");
+    };
+    assert_eq!(status.phase, SessionPhase::Stopped);
+    assert_eq!(status.generation, session.generation());
+    assert!(service.capture(session).is_none());
+    assert_eq!(
+        service
+            .dispatch(client, SERVICE_VERSION, Command::ReadHealth(session))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleHandle
+    );
+    (*status).clone()
 }
 
 fn frame<const N: usize>() -> [u8; N] {
@@ -92,7 +158,6 @@ impl RecordingWriter<BudgetedBytes> for CheckingWriter {
 #[test]
 fn registered_providers_replay_independent_clocks_into_trace_and_recorder() {
     let config = config();
-    let host = CaptureProviders::new(true);
     let short = frame::<60>();
     let long = frame::<1514>();
     let jumbo = frame::<9014>();
@@ -108,28 +173,30 @@ fn registered_providers_replay_independent_clocks_into_trace_and_recorder() {
     let can_inline = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
     let budget =
         BatchBudget::new(3 * eth_inline + short.len() + long.len() + jumbo.len() + can_inline);
-    let StartedProvider::Ethernet(ethernet) = host
-        .start(
-            ProviderId::SyntheticEthernet,
-            CONTRACT_VERSION,
-            config,
-            budget.clone(),
-            &[ETH],
-        )
+    let mut service = AppService::new(CaptureProviders::new(true), config, budget.clone());
+    let project = service.open_project(&[ETH, CAN]).unwrap();
+    let client = connect(&mut service, project);
+    service
+        .grant(client, Scope::Project(project), Permission::Discover)
+        .unwrap();
+    let Reply::Providers(providers) = service
+        .dispatch(client, SERVICE_VERSION, Command::Discover(project))
         .unwrap()
     else {
+        panic!("expected capabilities");
+    };
+    assert_eq!(
+        providers.iter().map(|p| p.transport).collect::<Vec<_>>(),
+        [Transport::Can, Transport::Ethernet]
+    );
+    assert!(providers.iter().all(|p| p.capture && !p.physical_device));
+    let eth_handle = start(&mut service, client, project, ProviderId::SyntheticEthernet);
+    let can_handle = start(&mut service, client, project, ProviderId::VirtualCan);
+    assert_ne!(eth_handle.generation(), can_handle.generation());
+    let Some(StartedProvider::Ethernet(ethernet)) = service.capture(eth_handle) else {
         panic!("wrong transport");
     };
-    let StartedProvider::Can(can) = host
-        .start(
-            ProviderId::VirtualCan,
-            CONTRACT_VERSION,
-            config,
-            budget.clone(),
-            &[CAN],
-        )
-        .unwrap()
-    else {
+    let Some(StartedProvider::Can(can)) = service.capture(can_handle) else {
         panic!("wrong transport");
     };
 
@@ -210,8 +277,10 @@ fn registered_providers_replay_independent_clocks_into_trace_and_recorder() {
     assert!(cursor.is_none());
     eth.stop().unwrap();
     virtual_can.stop().unwrap();
-    assert_eq!(ethernet.stop().sources[0].ingest.accepted_events, 3);
-    assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
+    let eth_done = stop(&mut service, client, eth_handle);
+    let can_done = stop(&mut service, client, can_handle);
+    assert_eq!(eth_done.sources[0].ingest.accepted_events, 3);
+    assert_eq!(can_done.sources[1].ingest.accepted_events, 3);
     let status = recorder.finish(WAIT);
     assert_eq!(status.phase, RecordingPhase::Complete);
     assert_eq!(status.written_events, 3);
@@ -290,7 +359,6 @@ fn borrowed_adapter_does_not_copy_fixture_bytes() {
 #[test]
 fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     let config = config();
-    let host = CaptureProviders::new(true);
     let bytes = frame::<128>();
     let script = [fixture(0, &bytes), fixture(1, &bytes), fixture(2, &bytes)];
     let eth_inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
@@ -298,28 +366,16 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     let common = eth_inline + bytes.len();
     let manager =
         ResourceManager::new(MemoryProfile::new(common + can_inline, can_inline, 0).unwrap());
-    let StartedProvider::Ethernet(ethernet) = host
-        .start(
-            ProviderId::SyntheticEthernet,
-            CONTRACT_VERSION,
-            config,
-            manager.flexible_budget(),
-            &[ETH],
-        )
-        .unwrap()
-    else {
+    let mut service =
+        AppService::with_resource_manager(CaptureProviders::new(true), config, &manager);
+    let project = service.open_project(&[ETH, CAN]).unwrap();
+    let client = connect(&mut service, project);
+    let eth_handle = start(&mut service, client, project, ProviderId::SyntheticEthernet);
+    let can_handle = start(&mut service, client, project, ProviderId::VirtualCan);
+    let Some(StartedProvider::Ethernet(ethernet)) = service.capture(eth_handle) else {
         panic!("wrong transport");
     };
-    let StartedProvider::Can(can) = host
-        .start(
-            ProviderId::VirtualCan,
-            CONTRACT_VERSION,
-            config,
-            manager.capture_budget(),
-            &[CAN],
-        )
-        .unwrap()
-    else {
+    let Some(StartedProvider::Can(can)) = service.capture(can_handle) else {
         panic!("wrong transport");
     };
 
@@ -372,10 +428,15 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     let delivery = stalled.recv_timeout(WAIT).unwrap();
     assert_eq!(delivery.batch.events()[0].id.sequence, 2);
     drop(delivery);
-    let done = ethernet.stop();
+    let done = stop(&mut service, client, eth_handle);
     assert_eq!(done.sources[0].ingest.accepted_events, 2);
     assert_eq!(done.sources[0].payload_rejections, 1);
-    assert_eq!(can.stop().sources[0].ingest.accepted_events, 3);
+    assert_eq!(
+        stop(&mut service, client, can_handle).sources[1]
+            .ingest
+            .accepted_events,
+        3
+    );
     let mut recorder = Recorder::start(
         CheckingWriter {
             expected: VecDeque::new(),
@@ -393,4 +454,44 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     assert_eq!(status.upstream_lost_events, 1);
     assert!(status.worker_exited);
     assert_eq!(manager.usage().live_bytes(), 0);
+}
+
+#[test]
+fn ethernet_capture_is_read_only_and_disabled_provider_never_gets_a_grant() {
+    let mut service = AppService::new(CaptureProviders::new(true), config(), BatchBudget::new(4096));
+    let project = service.open_project(&[ETH]).unwrap();
+    let client = connect(&mut service, project);
+    let session = start(&mut service, client, project, ProviderId::SyntheticEthernet);
+    for permission in [
+        Permission::ArmTransmit(TxEndpoint::Virtual(0)),
+        Permission::Transmit(TxEndpoint::Virtual(0)),
+        Permission::DiagnosticRequest(TxEndpoint::Virtual(0)),
+        Permission::CalibrationWrite(TxEndpoint::Virtual(0)),
+    ] {
+        assert_eq!(
+            service
+                .grant(client, Scope::Session(session), permission)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidScope
+        );
+    }
+    stop(&mut service, client, session);
+
+    let mut service = AppService::new(CaptureProviders::new(false), config(), BatchBudget::new(4096));
+    let project = service.open_project(&[CAN]).unwrap();
+    let client = connect(&mut service, project);
+    assert_eq!(
+        service
+            .grant(
+                client,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::SyntheticEthernet),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unavailable
+    );
+    let session = start(&mut service, client, project, ProviderId::VirtualCan);
+    stop(&mut service, client, session);
 }
