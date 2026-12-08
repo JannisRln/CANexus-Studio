@@ -28,9 +28,8 @@ on:
       - 'rust-toolchain'
       - '.cargo/**'
       - 'LICENSE'
-      - 'crates/canexus-studio/**'
-      - 'crates/canexus-core/**'
-      - 'crates/canexus-hardware/**'
+      # Every workspace crate can change a distributed desktop build.
+      - 'crates/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   workflow_dispatch:

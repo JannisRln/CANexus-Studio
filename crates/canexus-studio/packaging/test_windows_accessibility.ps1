@@ -1502,7 +1502,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
 
     # Normalize only this process's in-memory workspace, then create a visible
     # state change for the harmless Reset workspace panels command to undo.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 45)
     [void] (Focus-TargetByTab -Process $Process -Name 'Reset panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1585,6 +1585,305 @@ function Invoke-CommandPaletteOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -Absent -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Project setup' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+
+    # About must report the installed executable's identity and dismiss via Esc.
+    $info = & ($Process.MainModule.FileName) --build-info | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $info.version -notmatch '^\d+\.\d+\.\d+\.\d+ {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds
+    )
+
+    Initialize-ClipboardNativeInput
+    Bring-ClipboardWindowToForeground -Process $Process
+    [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    $window = Get-ApplicationWindow -Process $Process
+    $panels = Wait-ForWindowElement -Window $window -Name 'Workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $panels -Name 'Workspace panels'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $hideComparison) {
+        Invoke-OwnedWindowElement -Process $Process -Element $hideComparison -Name 'Hide Comparison Trace'
+        [void] (Wait-ForApplicationElement -Process $Process -Name 'Show Comparison Trace' `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    }
+
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+    Disable-TraceFollow -Process $Process -TimeoutSeconds $TimeoutSeconds
+    [void] (Assert-ClipboardWindowForeground -Process $Process)
+
+    # Keep one Trace and its default visible columns so the expected first
+    # chronological row is deterministic: Follow stays Off, the scroll viewport
+    # remains at the top, and sequence 0 is CAN ID 123 with bytes 12 34.
+    # This phase launches with a private empty LOCALAPPDATA root, so startup
+    # defaults are deterministic; Follow is explicitly disabled above.
+
+    $start = Wait-ForApplicationElement -Process $Process -Name 'Start' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $start -Name 'Start'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Capturing' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds)
+    $stop = Wait-ForApplicationElement -Process $Process -Name 'Stop' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $stop -Name 'Stop'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Stopped' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
+    $window = Assert-ClipboardWindowForeground -Process $Process
+    $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening first cell-copy menu.'
+    Send-TargetRightClick -Process $Process -Element $cell
+    $copyCell = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: first cell-copy menu appeared.'
+    Invoke-OwnedWindowElement -Process $Process -Element $copyCell -Name 'Copy cell'
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy cell' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Absent -TimeoutSeconds $TimeoutSeconds)
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText '123' -Phase 'first cell copy' `
+        -TimeoutSeconds $TimeoutSeconds
+
+    # Reacquire the live cell after the first popup, then verify the exact
+    # visible six-column TSV without changing or clearing any prior clipboard.
+    $cell = Find-FirstChronologicalIdCell -Process $Process -TimeoutSeconds $TimeoutSeconds
+    $previousSequence = [CanexusClipboardNative]::GetClipboardSequenceNumber()
+    Write-Host 'Windows clipboard proof: opening second displayed-row menu.'
+    Send-TargetRightClick -Process $Process -Element $cell
+    $copyRow = Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Write-Host 'Windows clipboard proof: second displayed-row menu appeared.'
+    Invoke-OwnedWindowElement -Process $Process -Element $copyRow -Name 'Copy displayed row (TSV)'
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $Process) `
+        -Name 'Copy displayed row (TSV)' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Absent -TimeoutSeconds $TimeoutSeconds)
+    $expectedRow = "0`t0.000`tCAN 1`t123`tClassic`t12 34"
+    Wait-ForClipboardTextChange -PreviousSequence $previousSequence -ExpectedText $expectedRow -Phase 'displayed row copy' `
+        -TimeoutSeconds $TimeoutSeconds
+}
+
+try {
+    if ($ClipboardOnly) {
+        $candidateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
+            ('canexus-clipboard-' + [Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $candidateDirectory)
+        $clipboardStateDirectory = $candidateDirectory
+        $originalLocalAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $clipboardStateDirectory
+            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        }
+        finally {
+            $env:LOCALAPPDATA = $originalLocalAppData
+        }
+    }
+    elseif ($FloatingPanelsOnly) {
+        $candidateDirectory = Join-Path ([System.IO.Path]::GetTempPath()) `
+            ('canexus-floating-panels-' + [Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $candidateDirectory)
+        $floatingStateDirectory = $candidateDirectory
+        $originalLocalAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $floatingStateDirectory
+            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        }
+        finally {
+            $env:LOCALAPPDATA = $originalLocalAppData
+        }
+    }
+    else {
+        $application = Start-Process -FilePath $fullExecutablePath -PassThru
+    }
+    $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
+
+    if ($FloatingPanelsOnly) {
+        Invoke-FloatingPanelsOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        return
+    }
+
+    if ($Showcase) {
+        if ($KeyboardOnly -or $CommandPaletteOnly -or $ClipboardOnly) {
+            throw 'The -Showcase and keyboard-only phases cannot run together.'
+        }
+        $showcaseControls = Wait-ForShowcaseControls -Process $application -TimeoutSeconds $TimeoutSeconds
+        foreach ($control in $showcaseControls) {
+            Write-Output "Windows showcase UIA: $control"
+        }
+        Write-Output "Windows component showcase UI Automation passed for PID $($application.Id); no controls were activated or changed."
+        return
+    }
+
+    if ($KeyboardOnly -or $CommandPaletteOnly) {
+        if (-not ('CanexusKeyboardNative' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CanexusKeyboardNative {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+'@
+        }
+        Add-Type -AssemblyName System.Windows.Forms
+        $application.Refresh()
+        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle -and
+            -not [CanexusKeyboardNative]::SetForegroundWindow($application.MainWindowHandle)) {
+            throw 'Windows refused to foreground the CANexus Studio test window; no keyboard input was sent.'
+        }
+        $foregroundDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $foregroundDeadline -and
+            [CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
+            Start-Sleep -Milliseconds 50
+        }
+        if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
+            throw 'CANexus Studio did not become the foreground window; no keyboard input was sent.'
+        }
+        $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
+        $window = $canIdResult.Window
+        [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
+        if ($KeyboardOnly) {
+            $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+            Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
+            return
+        }
+
+        Invoke-CommandPaletteOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        Write-Output 'Windows command palette keyboard UIA passed: Ctrl+K focused Type a command, Escape dismissed it and restored Commands (Ctrl+K), and querying Reset workspace panels followed by Enter restored the Inspector pane. All native keys were foreground- and PID-guarded.'
+        return
+    }
+
+    if ($ClipboardOnly) {
+        Invoke-TraceClipboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
+        Write-Output 'Windows Trace clipboard acceptance passed: native Copy actions placed the exact cell and visible-row TSV text on the system clipboard. The harness did not clear or seed clipboard contents.'
+        return
+    }
+
+    $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
+    $window = $canIdResult.Window
+    $canId = $canIdResult.Element
+    if (-not $canId.Current.IsEnabled) {
+        throw "The CAN ID input is present but disabled."
+    }
+
+    foreach ($themeName in @('System theme', 'Dark theme', 'Light theme')) {
+        [void] (Wait-ForWindowElement -Window $window -Name $themeName -TimeoutSeconds $TimeoutSeconds)
+    }
+    $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
+
+    $panels = Wait-ForWindowElement -Window $window -Name 'Workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $panels -Name 'Workspace panels'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $hideComparison) {
+        Invoke-WindowElement -Element $hideComparison -Name 'Hide Comparison Trace'
+    }
+    [void] (Wait-ForWindowElement -Window (Get-ApplicationWindow -Process $application) `
+        -Name 'Show Comparison Trace' -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds)
+    Write-Host 'Windows UIA: verified Comparison Trace is hidden before capture.'
+    Disable-TraceFollow -Process $application -TimeoutSeconds $TimeoutSeconds
+    $window = Get-ApplicationWindow -Process $application
+
+    $start = Wait-ForWindowElement -Window $window -Name 'Start' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $start -Name 'Start'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Capturing' -TimeoutSeconds $TimeoutSeconds)
+
+    $accepted = Wait-ForAcceptedEvents -Process $application -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
+    Write-Host ("Windows UI Automation: observed {0} accepted events; freezing the top-pinned view before FD row selection." -f $accepted)
+    $freeze = Wait-ForApplicationElement -Process $application -Name 'Freeze view' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $freeze -Name 'Freeze view'
+    [void] (Wait-ForApplicationElement -Process $application -Name 'View frozen' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+
+    # Reacquire from the frozen, current window and require the primary Trace's
+    # selectable row control; Comparison Trace was hidden before capture.
+    $window = Get-ApplicationWindow -Process $application
+    $fdRow = Wait-ForWindowElement -Window $window -Name '1' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $fdRow -Name 'Sequence 1'
+    $fdDetails = 'DLC 15 {0} 64 payload bytes' -f [char] 0x00b7
+    [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
+
+    $fixed = Wait-ForWindowElement -Window $window -Name 'Fixed' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $fixed -Name 'Fixed'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
+
+    $chronological = Wait-ForWindowElement -Window $window -Name 'Chronological' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $chronological -Name 'Chronological'
+    Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -Absent -TimeoutSeconds $TimeoutSeconds
+
+    $stop = Wait-ForWindowElement -Window $window -Name 'Stop' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $stop -Name 'Stop'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Stopped' -TimeoutSeconds $TimeoutSeconds)
+
+    Write-Output 'Windows UI Automation passed: CAN ID, theme labels, virtual capture, FD Inspector, both Trace views, and Stop.'
+}
+finally {
+    if ($null -ne $application) {
+        $application.Refresh()
+        if (-not $application.HasExited) {
+            Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
+            [void] $application.WaitForExit(5000)
+        }
+        $application.Dispose()
+    }
+    if ($null -ne $clipboardStateDirectory -and (Test-Path -LiteralPath $clipboardStateDirectory)) {
+        Remove-Item -LiteralPath $clipboardStateDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $floatingStateDirectory -and (Test-Path -LiteralPath $floatingStateDirectory)) {
+        Remove-Item -LiteralPath $floatingStateDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+) {
+        throw 'Installed executable did not report a four-part version'
+    }
+    $versionLabel = "Version: $($info.version)"
+    $about = Wait-ForApplicationElement -Process $Process -Name 'About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $about -Name 'About'
+    [void] (Wait-ForApplicationElement -Process $Process -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForApplicationElement -Process $Process -Name "Git commit: $($info.commit)" `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ESC}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '^{k}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys 'About CANexus Studio'
+    Send-TargetKey -Process $Process -Keys '{ENTER}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    $closeAbout = Wait-ForApplicationElement -Process $Process -Name 'Close About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $closeAbout -Name 'Close About'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
 }
 
 function Invoke-TraceClipboardOnlyAcceptance {

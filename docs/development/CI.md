@@ -7,7 +7,7 @@ The objective is fast pre-release iteration without weakening the locked Windows
 | Core-only source/test PR to main | Required: project state, fmt, Clippy, build, all-target tests (including the desktop), opt-in publication benchmark | Not automatically triggered unless explicitly opted in; dispatch or opt in before merge if the change affects desktop-visible behavior or distribution |
 | Desktop source, examples or packaging PR to main | Required | Required: native release, installers, smoke, accessibility and lifecycle fixtures; PR screenshots |
 | Workspace manifest/lockfile, Core manifest/build script, Rust toolchain, Cargo config, license or either CI workflow PR to main | Required | Required |
-| Push to main touching Core, desktop, shared build inputs or CI workflows | Required | Required: native release, packaging and platform fixtures |
+| Push to main touching workspace crates, shared build inputs or CI workflows | Required | Required: native release, packaging and platform fixtures |
 | PR changing a native validation note under `docs/development/native-validation/` | Required | Required: the same full native PR suite; explicit opt-in for a selected revision |
 | Other PR/push to main (e.g. documentation only) | Required | Not automatically triggered |
 | Manual desktop dispatch on a selected branch | Dispatch workspace CI separately when needed | Full native suite plus standalone desktop fmt, Clippy and tests |

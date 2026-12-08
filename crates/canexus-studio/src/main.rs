@@ -2711,6 +2711,9 @@ impl App {
                 about.request_focus();
             }
             if about.clicked() {
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
+                }
                 self.execute_command(CommandId::About);
             }
         });
@@ -2736,7 +2739,10 @@ impl App {
                 std::env::consts::ARCH
             ));
             ui.label(format!("License: {}", env!("CARGO_PKG_LICENSE")));
-            ui.hyperlink_to("Project repository", "https://github.com/JannisRln/CANexus-Studio");
+            ui.hyperlink_to(
+                "Project repository",
+                "https://github.com/JannisRln/CANexus-Studio",
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Copy build information").clicked() {

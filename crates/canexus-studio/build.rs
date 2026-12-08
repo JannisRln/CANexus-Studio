@@ -14,7 +14,11 @@ fn main() {
     let channel = env::var("CANEXUS_BUILD_CHANNEL").unwrap_or_else(|_| "local".into());
     let commit = env::var("CANEXUS_BUILD_COMMIT").unwrap_or_else(|_| "unknown".into());
     let parsed = number.parse::<u64>().expect("Invalid CANEXUS_BUILD_NUMBER");
-    assert_eq!(parsed.to_string(), number, "Build number must be canonical decimal");
+    assert_eq!(
+        parsed.to_string(),
+        number,
+        "Build number must be canonical decimal"
+    );
     assert!(
         matches!(channel.as_str(), "main-ci" | "validation" | "local"),
         "Invalid CANEXUS_BUILD_CHANNEL"
@@ -27,7 +31,9 @@ fn main() {
     assert!(
         (channel == "local" && commit == "unknown")
             || (commit.len() == 40
-                && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
         "Invalid CANEXUS_BUILD_COMMIT"
     );
     println!("cargo:rustc-env=CANEXUS_EMBEDDED_BUILD_NUMBER={number}");
