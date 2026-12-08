@@ -79,6 +79,22 @@ impl MonitorTracker {
         }
     }
 
+    fn remember_topology(&mut self, monitors: &[Monitor], effective_scale: Option<f32>) {
+        // A transient empty enumeration is not evidence that every monitor
+        // disappeared. Keep the last comparable topology for the next valid
+        // sample, but never reuse it for drawing. Invalid/mixed-scale data or
+        // a changed root scale invalidate the previous coordinate space.
+        if self.sample.as_ref().is_some_and(Vec::is_empty)
+            && self.previous.first().is_some_and(|old| {
+                effective_scale.is_some_and(|scale| (old.scale - scale).abs() <= SCALE_TOLERANCE)
+            })
+        {
+            return;
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(monitors);
+    }
+
     /// At most one OS monitor query is outstanding. No monitor enumeration or
     /// worker join runs on the GUI thread, and docked-only layouts do not poll.
     pub(crate) fn poll(
@@ -165,19 +181,10 @@ impl MonitorTracker {
         } else {
             0
         };
-        // A transient empty enumeration is not evidence that every monitor
-        // disappeared. Keep the last comparable topology for the next valid
-        // sample, but never reuse it for drawing. Invalid/mixed-scale data or
-        // a changed root scale invalidate the previous coordinate space.
-        if !self.sample.as_ref().is_some_and(Vec::is_empty)
-            || !self.previous.first().is_some_and(|old| {
-                native_scale.is_some_and(|scale| {
-                    (old.scale - scale * ctx.zoom_factor()).abs() <= SCALE_TOLERANCE
-                })
-            })
-        {
-            self.previous.clone_from(&monitors);
-        }
+        self.remember_topology(
+            &monitors,
+            native_scale.map(|scale| scale * ctx.zoom_factor()),
+        );
         MonitorUpdate {
             monitors,
             waiting,
@@ -362,6 +369,26 @@ mod tests {
         assert!(tracker.pending.is_none());
         assert!(tracker.sample.is_none());
         assert!(tracker.started.is_none());
+    }
+
+    #[test]
+    fn empty_probe_retains_only_a_comparable_previous_topology() {
+        let old = logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0);
+        let mut tracker = MonitorTracker {
+            sample: Some(Vec::new()),
+            previous: old.clone(),
+            ..MonitorTracker::default()
+        };
+        tracker.remember_topology(&[], Some(1.0));
+        assert_eq!(tracker.previous, old);
+
+        tracker.remember_topology(&[], Some(1.5));
+        assert!(tracker.previous.is_empty());
+
+        tracker.previous = old;
+        tracker.sample = Some(vec![physical(0, 1920, 1.0), physical(1920, 1920, 1.5)]);
+        tracker.remember_topology(&[], Some(1.0));
+        assert!(tracker.previous.is_empty());
     }
 
     #[test]

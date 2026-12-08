@@ -43,9 +43,12 @@ public static class CanexusRecoveryWindows {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] private struct MONITORINFO {
         public uint Size;
@@ -76,15 +79,21 @@ public static class CanexusRecoveryWindows {
         if (previous == IntPtr.Zero) throw new InvalidOperationException("Cannot enter per-monitor DPI context.");
         try {
             RECT rect;
-            if (!GetWindowRect(hwnd, out rect)) return false;
+            if (!GetClientRect(hwnd, out rect)) return false;
+            var origin = new POINT();
+            if (!ClientToScreen(hwnd, ref origin)) return false;
+            uint dpi = GetDpiForWindow(hwnd);
+            if (dpi == 0) return false;
+            int barHeight = (int)Math.Ceiling(18.0 * dpi / 96.0);
+            int minWidth = (int)Math.Ceiling(40.0 * dpi / 96.0);
             IntPtr monitor = MonitorFromWindow(hwnd, 0);
             if (monitor == IntPtr.Zero) return false;
             var info = new MONITORINFO();
             info.Size = (uint)Marshal.SizeOf(typeof(MONITORINFO));
             if (!GetMonitorInfo(monitor, ref info)) return false;
-            int width = Math.Min(rect.Right, info.Work.Right) - Math.Max(rect.Left, info.Work.Left);
-            int height = Math.Min(rect.Top + 48, info.Work.Bottom) - Math.Max(rect.Top, info.Work.Top);
-            return rect.Right > rect.Left && rect.Bottom > rect.Top && width >= 80 && height >= 16;
+            int width = Math.Min(origin.X + rect.Right, info.Work.Right) - Math.Max(origin.X, info.Work.Left);
+            int height = Math.Min(origin.Y + barHeight, info.Work.Bottom) - Math.Max(origin.Y, info.Work.Top);
+            return rect.Right > 0 && rect.Bottom >= barHeight && width >= minWidth && height >= barHeight / 2;
         } finally {
             SetThreadDpiAwarenessContext(previous);
         }
