@@ -259,7 +259,10 @@ impl CompiledGenerator {
         let mut definitions = Vec::with_capacity(waveforms.len());
         let mut signals = Vec::with_capacity(waveforms.len());
         for (index, wave) in waveforms.iter().enumerate() {
-            if waveforms[..index].iter().any(|other| other.name == wave.name) {
+            if waveforms[..index]
+                .iter()
+                .any(|other| other.name == wave.name)
+            {
                 return Err(GeneratorError::DuplicateSignal(wave.name.clone()));
             }
             let definition = target
@@ -288,8 +291,7 @@ impl CompiledGenerator {
                 let value = wave.waveform.sample(phase, slots);
                 let unspecified = definition.minimum == 0.0 && definition.maximum == 0.0;
                 if !value.is_finite()
-                    || (!unspecified
-                        && !(definition.minimum..=definition.maximum).contains(&value))
+                    || (!unspecified && !(definition.minimum..=definition.maximum).contains(&value))
                 {
                     return Err(GeneratorError::OutOfRange {
                         slot,
@@ -385,7 +387,10 @@ mod tests {
         (id, source)
     }
 
-    fn compile(waveforms: &[SignalWaveform], slots: u32) -> Result<CompiledGenerator, GeneratorError> {
+    fn compile(
+        waveforms: &[SignalWaveform],
+        slots: u32,
+    ) -> Result<CompiledGenerator, GeneratorError> {
         let (id, source) = fixture();
         CompiledGenerator::compile(
             GeneratorTarget {
@@ -475,7 +480,10 @@ mod tests {
                 },
                 [3.0, 1.0, 1.0, 1.0],
             ),
-            (Waveform::Samples(vec![0.0, 1.0, 2.0, 3.0]), [0.0, 1.0, 2.0, 3.0]),
+            (
+                Waveform::Samples(vec![0.0, 1.0, 2.0, 3.0]),
+                [0.0, 1.0, 2.0, 3.0],
+            ),
         ];
         for (waveform, expected) in variants {
             let mut input = wave("B", waveform);
@@ -504,7 +512,10 @@ mod tests {
         ));
         assert!(matches!(
             compile(
-                &[wave("A", Waveform::Constant(0.0)), wave("A", Waveform::Constant(1.0))],
+                &[
+                    wave("A", Waveform::Constant(0.0)),
+                    wave("A", Waveform::Constant(1.0))
+                ],
                 4,
             ),
             Err(GeneratorError::DuplicateSignal(_))
@@ -514,7 +525,10 @@ mod tests {
             Err(GeneratorError::InvalidWaveform(_))
         ));
         assert!(matches!(
-            compile(&[wave("A", Waveform::Constant(0.0))], MAX_GENERATOR_SLOTS + 1),
+            compile(
+                &[wave("A", Waveform::Constant(0.0))],
+                MAX_GENERATOR_SLOTS + 1
+            ),
             Err(GeneratorError::InvalidSlotCount)
         ));
     }
@@ -522,13 +536,17 @@ mod tests {
     #[test]
     fn shared_scheduler_repeats_and_withdraws_generated_frames() {
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-        scheduler.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Virtual)
+            .unwrap();
         let auth = TxAuthorization::new([CHANNEL]);
         let run = GeneratorRun {
             initial_delay: Duration::from_millis(5),
             cycles: NonZeroU32::new(2),
         };
-        let job = scheduler.start_generator(ramp(), run, &auth, Duration::ZERO).unwrap();
+        let job = scheduler
+            .start_generator(ramp(), run, &auth, Duration::ZERO)
+            .unwrap();
         assert!(scheduler.is_generator(job));
         assert!(scheduler.poll(Duration::from_millis(4)).unwrap().is_empty());
         for slot in 0..5 {
@@ -538,13 +556,19 @@ mod tests {
             let request = &requests[0];
             assert_eq!(request.job, job);
             assert_eq!(request.scheduled, at);
-            assert_eq!(request.frame.data(), &[[254, 0, 2, 4][slot as usize % 4], 42]);
+            assert_eq!(
+                request.frame.data(),
+                &[[254, 0, 2, 4][slot as usize % 4], 42]
+            );
             assert!(scheduler.validate_dispatch(request, &auth).is_ok());
         }
         assert!(scheduler.withdraw_job(job));
         assert!(!scheduler.is_generator(job));
         assert_eq!(scheduler.pending_requests(), 0);
-        assert!(scheduler.poll(Duration::from_millis(100)).unwrap().is_empty());
+        assert!(scheduler
+            .poll(Duration::from_millis(100))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -554,7 +578,9 @@ mod tests {
             ..TxConfig::default()
         })
         .unwrap();
-        scheduler.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Virtual)
+            .unwrap();
         let auth = TxAuthorization::new([CHANNEL]);
         scheduler
             .start_generator(ramp(), GeneratorRun::default(), &auth, Duration::ZERO)
@@ -563,7 +589,12 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].frame.data(), &[4, 42]);
         assert_eq!(scheduler.stats().missed_slots, 3);
-        assert_eq!(scheduler.poll(Duration::from_millis(40)).unwrap()[0].frame.data(), &[254, 42]);
+        assert_eq!(
+            scheduler.poll(Duration::from_millis(40)).unwrap()[0]
+                .frame
+                .data(),
+            &[254, 42]
+        );
         scheduler.stop_all();
         assert_eq!(scheduler.pending_requests(), 0);
     }
@@ -571,7 +602,9 @@ mod tests {
     #[test]
     fn physical_requires_explicit_confirmation_and_finite_run_is_bounded() {
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-        scheduler.register_channel(CHANNEL, TargetKind::Physical).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Physical)
+            .unwrap();
         let auth = TxAuthorization::new([CHANNEL]);
         assert_eq!(
             scheduler.start_generator(ramp(), GeneratorRun::default(), &auth, Duration::ZERO),
@@ -593,13 +626,18 @@ mod tests {
             cycles: NonZeroU32::new(1),
         };
         let confirmed = auth.with_allow_physical(true);
-        let job = scheduler.start_generator(ramp(), run, &confirmed, Duration::ZERO).unwrap();
+        let job = scheduler
+            .start_generator(ramp(), run, &confirmed, Duration::ZERO)
+            .unwrap();
         for slot in 0..4 {
             let requests = scheduler.poll(Duration::from_millis(slot * 10)).unwrap();
             assert_eq!(requests.len(), 1);
         }
         assert!(!scheduler.is_generator(job));
-        assert!(scheduler.poll(Duration::from_millis(40)).unwrap().is_empty());
+        assert!(scheduler
+            .poll(Duration::from_millis(40))
+            .unwrap()
+            .is_empty());
         assert!(scheduler.withdraw_job(job));
         assert_eq!(scheduler.pending_requests(), 0);
     }
