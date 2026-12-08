@@ -13,7 +13,9 @@ use canexus_core::{
         Sha256Digest, Target,
     },
 };
-use canexus_plugin_native::panel_session::{self, Operation, Prepared, ServiceBinding, Session, Snapshot};
+use canexus_plugin_native::panel_session::{
+    self, Operation, Prepared, ServiceBinding, Session, Snapshot,
+};
 use canexus_project::{LoadedProject, PluginRequirements, PluginState, Severity};
 use eframe::egui;
 use std::{
