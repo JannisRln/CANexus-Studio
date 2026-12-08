@@ -227,6 +227,7 @@ pub(crate) struct SpillUi {
     check: Option<DirCheck>,
     save_job: Option<mpsc::Receiver<io::Result<()>>>,
     save_queued: Option<SpillSettings>,
+    edits_pending: bool,
 }
 
 /// Directory check result for one (directory, recording base) pair.
@@ -270,6 +271,7 @@ impl SpillUi {
             check: None,
             save_job: None,
             save_queued: None,
+            edits_pending: false,
         }
     }
 
@@ -304,20 +306,31 @@ impl SpillUi {
     pub(crate) fn start_blocker(&self, recording_base: &str) -> Option<&'static str> {
         match self.capture_request(recording_base) {
             Ok(_) => None,
-            Err(_)
-                if self.settings.validate(self.default_dir.as_deref()).is_ok()
-                    && self.check_pending() =>
-            {
+            Err(_) if self.check_pending(recording_base) => {
                 Some("Checking disk history directory.")
             }
             Err(_) => Some("Disk history settings are invalid."),
         }
     }
 
-    fn check_pending(&self) -> bool {
+    fn check_pending(&self, recording_base: &str) -> bool {
+        let Ok(Some(request)) = self.settings.validate(self.default_dir.as_deref()) else {
+            return false;
+        };
+        let key = (request.directory, recording_base.to_owned());
         self.check
             .as_ref()
-            .is_none_or(|check| matches!(check.state, CheckState::Pending(_)))
+            .is_none_or(|check| check.key != key || matches!(check.state, CheckState::Pending(_)))
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.clear_job.is_some()
+            || self.save_job.is_some()
+            || self.save_queued.is_some()
+            || self
+                .check
+                .as_ref()
+                .is_some_and(|check| matches!(check.state, CheckState::Pending(_)))
     }
 
     /// Starts or polls the worker check for the current directory text.
@@ -326,7 +339,9 @@ impl SpillUi {
             if let CheckState::Pending(receiver) = &check.state {
                 match receiver.try_recv() {
                     Ok(result) => check.state = CheckState::Done(result),
-                    Err(mpsc::TryRecvError::Empty) => {}
+                    // Do not spawn another filesystem check while this one
+                    // is still in flight, even if the user edits its path.
+                    Err(mpsc::TryRecvError::Empty) => return,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         check.state = CheckState::Done(Err("Directory check failed".into()));
                     }
@@ -436,18 +451,46 @@ impl SpillUi {
         }
     }
 
-    /// Draws the setup row. Returns true when a cache clear just finished,
-    /// so cached spilled pages must be dropped.
-    pub(crate) fn toolbar(
+    /// Finish an editor change even when its setup tab is hidden.
+    pub(crate) fn finish_edit(&mut self) {
+        if self.edits_pending && self.settings.validate(self.default_dir.as_deref()).is_ok() {
+            self.persist();
+            self.edits_pending = false;
+        }
+    }
+
+    /// Poll all disk-history workers irrespective of editor visibility.
+    /// Returns true when the spilled-page cache must be invalidated.
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, recording_base: &str) -> bool {
+        let cleared = self.poll_clear();
+        self.pump_check(recording_base);
+        self.pump_save();
+        if self.has_background_work() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        cleared
+    }
+
+    /// Persistent history state and errors.
+    pub(crate) fn status(&self, ui: &mut egui::Ui, recording_base: &str) {
+        if self.settings.enabled {
+            ui.label("Disk history on");
+            if let Err(error) = self.capture_request(recording_base) {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+    }
+
+    /// Render only the selected editor; worker polling stays in tick.
+    pub(crate) fn setup(
         &mut self,
         ui: &mut egui::Ui,
         capturing: bool,
         spill: Option<&Arc<TraceSpill>>,
-        recording_base: &str,
-    ) -> bool {
-        let cleared = self.poll_clear();
-        self.pump_check(recording_base);
-        self.pump_save();
+    ) {
         ui.horizontal_wrapped(|ui| {
             let mut commit = false;
             let toggle = ui
@@ -459,6 +502,7 @@ impl SpillUi {
                     "Keeps events older than the RAM window in a disposable cache so the \
                      Trace can page back. Independent of file logging; deleted on exit.",
                 );
+            self.edits_pending |= toggle.changed();
             commit |= toggle.changed();
             let hint = self
                 .default_dir
@@ -470,6 +514,7 @@ impl SpillUi {
                     .desired_width(220.0)
                     .hint_text(hint),
             );
+            self.edits_pending |= directory.changed();
             commit |= directory.lost_focus();
             ui.label("Quota MiB");
             let quota = ui.add_enabled(
@@ -477,29 +522,16 @@ impl SpillUi {
                 egui::TextEdit::singleline(&mut self.quota_text).desired_width(70.0),
             );
             if quota.changed() {
+                self.edits_pending = true;
                 self.settings.quota_mib = self.quota_text.trim().parse().unwrap_or(0);
             }
             commit |= quota.lost_focus();
             if commit {
-                self.persist();
-            }
-            if self.settings.enabled {
-                if let Err(error) = self.capture_request(recording_base) {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+                self.finish_edit();
+                ui.ctx().request_repaint();
             }
             self.clear_controls(ui, capturing, spill);
-            if let Some(message) = &self.message {
-                ui.label(message);
-            }
         });
-        if self.clear_job.is_some()
-            || self.save_job.is_some()
-            || (self.settings.enabled && self.check_pending())
-        {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        cleared
     }
 
     fn clear_controls(
@@ -640,6 +672,69 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(ui.start_blocker("").is_some());
+    }
+
+    #[test]
+    fn directory_edit_does_not_spawn_parallel_checks_and_hidden_tick_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let old_path = root.path().join("old");
+        let new_path = root.path().join("new");
+        let mut ui = SpillUi::with_store(None, None);
+        ui.settings = on(new_path.to_str().unwrap(), 64);
+        let (sender, receiver) = mpsc::channel();
+        ui.check = Some(DirCheck {
+            key: (old_path.clone(), String::new()),
+            state: CheckState::Pending(receiver),
+        });
+        let context = egui::Context::default();
+        for _ in 0..10 {
+            assert!(!ui.tick(&context, ""));
+            assert_eq!(ui.check.as_ref().unwrap().key.0, old_path);
+            assert!(ui.capture_request("").is_err());
+        }
+        sender.send(Ok(())).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            ui.tick(&context, "");
+            if let Ok(Some(request)) = ui.capture_request("") {
+                assert_eq!(request.directory, new_path);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn invalid_hidden_history_settings_do_not_keep_an_idle_repaint_timer_alive() {
+        let mut ui = SpillUi::with_store(None, None);
+        ui.settings = on("relative/cache", 64);
+        assert!(ui.start_blocker("").is_some());
+        assert!(!ui.check_pending(""));
+        ui.tick(&egui::Context::default(), "");
+        assert!(!ui.has_background_work());
+    }
+
+    #[test]
+    fn closing_editor_persists_pending_settings_without_rendering_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join(STORE_FILE);
+        let mut ui = SpillUi::with_store(Some(store.clone()), None);
+        ui.settings = on(root.path().join("cache").to_str().unwrap(), 64);
+        ui.edits_pending = true;
+        ui.finish_edit();
+        let context = egui::Context::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.exists() {
+            ui.tick(&context, "");
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            SpillSettings::load(&store).unwrap(),
+            Some(ui.settings.clone())
+        );
+        assert!(!ui.edits_pending);
     }
 
     #[test]

@@ -313,12 +313,11 @@ impl ProjectUi {
         }
     }
 
-    /// Draws the project row. `dbc_notes` are per-file DBC import failures.
-    pub fn toolbar(
+    /// Draws project configuration and mapping editors.
+    pub fn setup(
         &mut self,
         ui: &mut egui::Ui,
         dbc_notes: &[String],
-        project_dbcs: usize,
         devices: &[crate::hardware_source::ChannelRow],
     ) {
         let mut open = false;
@@ -371,17 +370,6 @@ impl ProjectUi {
             {
                 close = true;
             }
-            if let Some(job) = &self.job {
-                ui.spinner();
-                ui.label(format!("Opening {}", job.label));
-            } else if let Some(project) = &self.open {
-                ui.strong(&project.definition.name);
-                ui.label(format!(
-                    "{}  {} diagnostics  {project_dbcs} DBC loaded",
-                    project.instance.context().project_dir().display(),
-                    project.diagnostics.len(),
-                ));
-            }
         });
         if close && ui.is_enabled() {
             self.request_close();
@@ -390,6 +378,40 @@ impl ProjectUi {
             self.request_open(&path);
         } else if reload && ui.is_enabled() {
             self.request_reload();
+        }
+        if self.close_pending {
+            return;
+        }
+        if let Some(project) = &self.open {
+            egui::CollapsingHeader::new("Project details")
+                .id_salt("project-details")
+                .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
+            egui::CollapsingHeader::new("Channel mappings")
+                .id_salt("project-channel-map")
+                .show(ui, |ui| self.channels.ui(ui, project, devices));
+        }
+    }
+
+    /// Keep project identity, background progress and stale-resource warnings
+    /// visible independently of the project editor.
+    pub fn status(&self, ui: &mut egui::Ui, project_dbcs: usize) {
+        if let Some(job) = &self.job {
+            ui.spinner();
+            ui.label(format!("Opening {}", job.label));
+        } else if let Some(project) = &self.open {
+            ui.label(format!(
+                "Project: {} | {} diagnostics | {project_dbcs} DBC loaded",
+                project.definition.name,
+                project.diagnostics.len(),
+            ))
+            .on_hover_text(
+                project
+                    .instance
+                    .context()
+                    .project_dir()
+                    .display()
+                    .to_string(),
+            );
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
@@ -408,17 +430,6 @@ impl ProjectUi {
         }
         if self.watch.as_ref().is_some_and(|watch| !watch.is_empty()) {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
-        }
-        if self.close_pending {
-            return;
-        }
-        if let Some(project) = &self.open {
-            egui::CollapsingHeader::new("Project details")
-                .id_salt("project-details")
-                .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
-            egui::CollapsingHeader::new("Channel mappings")
-                .id_salt("project-channel-map")
-                .show(ui, |ui| self.channels.ui(ui, project, devices));
         }
     }
 }

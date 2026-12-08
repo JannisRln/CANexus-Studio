@@ -1566,6 +1566,25 @@ function Invoke-CommandPaletteOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForWindowElement -Window $window -Name 'Show Inspector' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds)
+
+    # The compact shell opens configuration through the same command palette.
+    [void] (Wait-ForWindowElement -Window $window -Name 'Project file' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -Absent -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '^{k}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys 'Project setup'
+    Send-TargetKey -Process $Process -Keys '{ENTER}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name 'Project file' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    $closeSetup = Wait-ForApplicationElement -Process $Process -Name 'Close setup' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $closeSetup -Name 'Close setup'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name 'Project file' `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -Absent -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Project setup' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
 }
 
 function Invoke-TraceClipboardOnlyAcceptance {

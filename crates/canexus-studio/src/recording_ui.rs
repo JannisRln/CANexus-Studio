@@ -271,74 +271,95 @@ impl RecordingUi {
         self.controller.is_recording()
     }
 
-    /// Row with the output directory, "Record…" toggle and "Open recording…".
-    pub fn toolbar(
+    /// Immediate recording controls stay available regardless of setup visibility.
+    pub fn capture_controls(
         &mut self,
         ui: &mut egui::Ui,
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
     ) {
+        if self.controller.is_recording() || self.controller.is_starting() {
+            if ui.button("Stop recording").clicked() {
+                self.controller.stop();
+            }
+        } else {
+            let reason = if self.controller.is_busy() {
+                Some("Recording is finalizing.")
+            } else if !capture_running {
+                Some("Start a capture to record it.")
+            } else if self.controller.selected_filter().is_err() {
+                Some("Correct the recording filter before starting.")
+            } else if recorder_budget.is_none() {
+                Some("Managed RAM profile unavailable.")
+            } else {
+                None
+            };
+            let response = ui.add_enabled(reason.is_none(), egui::Button::new("Record…"));
+            if let Some(reason) = reason {
+                response.on_disabled_hover_text(reason);
+            } else if response.clicked() {
+                if let Some(budget) = recorder_budget {
+                    self.controller.start(budget);
+                }
+            }
+        }
+    }
+
+    /// Edit the next recording and select an offline recording to open.
+    pub fn setup(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Record to");
+            let label = ui.label("Record to");
             ui.add_enabled(
                 !self.controller.is_busy(),
                 egui::TextEdit::singleline(&mut self.controller.directory_text)
                     .desired_width(220.0)
                     .hint_text("output directory"),
             )
+            .labelled_by(label.id)
             .on_hover_text(
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
-            if self.controller.is_recording() || self.controller.is_starting() {
-                if ui.button("Stop recording").clicked() {
-                    self.controller.stop();
-                }
-            } else {
-                let reason = if self.controller.is_busy() {
-                    Some("Recording is finalizing.")
-                } else if !capture_running {
-                    Some("Start a capture to record it.")
-                } else if self.controller.selected_filter().is_err() {
-                    Some("Correct the recording filter before starting.")
-                } else if recorder_budget.is_none() {
-                    Some("Managed RAM profile unavailable.")
-                } else {
-                    None
-                };
-                let response = ui.add_enabled(reason.is_none(), egui::Button::new("Record…"));
-                if let Some(reason) = reason {
-                    response.on_disabled_hover_text(reason);
-                } else if response.clicked() {
-                    if let Some(budget) = recorder_budget {
-                        self.controller.start(budget);
-                    }
-                }
+            ui.label(match self.controller.format {
+                RecordingFormat::Pcapng => "Format: PCAPNG",
+                RecordingFormat::Mdf4 => "Format: MDF4",
+            });
+            if ui.button("Recording settings").clicked() {
+                self.settings_open = true;
             }
-            ui.separator();
-            ui.menu_button(
-                match self.controller.format {
-                    RecordingFormat::Pcapng => "PCAPNG ▾",
-                    RecordingFormat::Mdf4 => "MDF4 ▾",
-                },
-                |ui| {
-                    if ui.button("Recording settings").clicked() {
-                        self.settings_open = true;
-                        ui.close();
-                    }
-                    if ui.button("Recover recording").clicked() {
-                        self.recovery_open = true;
-                        ui.close();
-                    }
-                },
-            )
-            .response
-            .on_hover_text("Recording format, filters, rollover and recovery");
+            if ui.button("Recover recording").clicked() {
+                self.recovery_open = true;
+            }
+        });
+        ui.separator();
+        ui.strong("Open an existing recording");
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Recording path");
             ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
-            );
+            )
+            .labelled_by(label.id);
+            // Opening another recording cancels a running open or import.
+            if ui
+                .add_enabled(
+                    !self.open_path.trim().is_empty(),
+                    egui::Button::new("Open recording…"),
+                )
+                .clicked()
+            {
+                self.begin_open();
+            }
+        });
+    }
+
+    /// Opening progress and cancellation remain available when setup is closed.
+    pub fn open_status(&mut self, ui: &mut egui::Ui) {
+        if self.open_job.is_none() && self.open_message.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.open_job {
                 let (done, total) = job.progress();
                 let percent = if total == 0 {
@@ -360,31 +381,25 @@ impl RecordingUi {
                     job.cancel();
                 }
             }
-            // Opening another recording cancels a running open or import.
-            if ui
-                .add_enabled(
-                    !self.open_path.trim().is_empty(),
-                    egui::Button::new("Open recording…"),
-                )
-                .clicked()
-            {
-                self.begin_open();
+            if let Some(message) = &self.open_message {
+                ui.label(message);
             }
         });
-        if let Some(message) = &self.open_message {
-            ui.label(message);
-        }
+    }
+
+    /// Draw subsidiary dialogs even after leaving the setup window.
+    pub fn dialogs(&mut self, ctx: &egui::Context) {
         let mut settings_open = self.settings_open;
         egui::Window::new("Recording settings")
             .open(&mut settings_open)
             .default_width(620.0)
-            .show(ui.ctx(), |ui| self.recording_settings(ui));
+            .show(ctx, |ui| self.recording_settings(ui));
         self.settings_open = settings_open;
         let mut recovery_open = self.recovery_open;
         egui::Window::new("Recover recording")
             .open(&mut recovery_open)
             .default_width(460.0)
-            .show(ui.ctx(), |ui| {
+            .show(ctx, |ui| {
                 self.recovery.show(ui, self.controller.is_busy());
             });
         self.recovery_open = recovery_open;

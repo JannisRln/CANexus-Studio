@@ -23,6 +23,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 
 
 current_app = None
+comparison_tab_y = None
 
 
 def walk(node):
@@ -47,6 +48,7 @@ def normalized_role(node):
 
 
 def poll(check, label, process=None, timeout=8):
+    global comparison_tab_y
     process = process or current_app
     deadline = time.monotonic() + timeout
     last_nodes = []
@@ -66,6 +68,13 @@ def poll(check, label, process=None, timeout=8):
                 nodes.extend((normalized_role(node), node.get_name() or "", node)
                              for node in walk(app_node))
             last_nodes = [(role, name) for role, name, _ in nodes if name][:40]
+            comparison_tab_y = None
+            for role, name, node in nodes:
+                if role == "page tab" and name == "Comparison Trace":
+                    rect = node.get_extents(Atspi.CoordType.SCREEN)
+                    if rect.width > 0 and rect.height > 0:
+                        comparison_tab_y = rect.y
+                        break
             result = check(nodes)
             if result is not None:
                 return result
@@ -580,7 +589,7 @@ def trace_headers(nodes, panel):
             continue
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
-            if (panel == "primary" and rect.y < 420) or (panel == "comparison" and rect.y >= 420):
+            if trace_panel_contains_y(panel, rect.y):
                 rows.append((rect.x, rect.y, rect.width, rect.height, label, node))
         except (AttributeError, GLib.Error):
             continue
@@ -630,7 +639,7 @@ def trace_spins(panel):
             continue
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
-            if (panel == "primary" and rect.y < 420) or (panel == "comparison" and rect.y >= 420):
+            if trace_panel_contains_y(panel, rect.y):
                 result.append((rect.x, node.get_current_value(), node))
         except (AttributeError, GLib.Error):
             continue
@@ -638,7 +647,10 @@ def trace_spins(panel):
 
 
 def trace_panel_contains_y(panel, y):
-    return (panel == "primary" and y < 420) or (panel == "comparison" and y >= 420)
+    if comparison_tab_y is None:
+        return panel == "primary"
+    return ((panel == "primary" and y < comparison_tab_y)
+            or (panel == "comparison" and y >= comparison_tab_y))
 
 
 def trace_sort_from_nodes(nodes, panel):
@@ -1401,6 +1413,71 @@ def verify_floating_panels(app):
     print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
+def verify_setup_workflow():
+    """Configuration changes must not interrupt measurement or recording."""
+    state = Path(os.environ["XDG_STATE_HOME"])
+    output = state / "recordings"
+    output.mkdir()
+    project_dir = state / "fixture-project"
+    project_dir.mkdir()
+    project_file = project_dir / "canexus.toml"
+    project_file.write_text('schema_version = 1\n[project]\nname = "Setup fixture"\n',
+                            encoding="utf-8")
+
+    def absent(name):
+        poll(lambda nodes: True if not any(n == name for _, n, _ in nodes) else None,
+             f"{name!r} remained in the compact shell")
+
+    for name in ("Project file", "Record to", "Temporary disk history", "Close setup"):
+        absent(name)
+    click("Recording setup")
+    find("Close setup", "button")
+    enter("Record to", str(output))
+    click("Close setup")
+    absent("Record to")
+
+    click("Start")
+    find("Capturing", "label")
+    before = poll(lambda nodes: n if (n := accepted(nodes)) is not None and n >= 8 else None,
+                  "capture did not begin")
+    click("Record…")
+    find("Stop recording", "button")
+    poll(lambda nodes: True if any(re.match(r"Recording: [1-9]\d* frames", n)
+                                   for _, n, _ in nodes) else None,
+         "recording did not receive frames", timeout=15)
+
+    click("Project setup")
+    enter("Project file", str(project_file))
+    click("Open project")
+    click("Close setup")
+    poll(lambda nodes: True if any(n.startswith("Project: Setup fixture") for _, n, _ in nodes)
+         else None, "project load did not finish with its editor closed", timeout=15)
+    absent("Project file")
+    click("Disk history setup")
+    history = poll(lambda nodes: next((node for _, name, node in nodes
+                                       if name == "Temporary disk history"), None),
+                   "history settings missing")
+    assert not history.get_state_set().contains(Atspi.StateType.ENABLED), \
+        "disk history setup must remain locked while capturing"
+    click("Device", "toggle button")
+    find("Virtual CAN / CAN FD (demo) needs no physical channel setup.", "label")
+    click("Close setup")
+    absent("Close setup")
+    poll(lambda nodes: n if (n := accepted(nodes)) is not None and n > before else None,
+         "capture stopped while switching setup tabs")
+    find("Stop recording", "button")
+    click("Stop recording")
+    poll(lambda nodes: True if any(n.startswith("Recording complete:") for _, n, _ in nodes)
+         else None, "recording did not finalize", timeout=15)
+    find("Capturing", "label")
+    assert any(p.is_file() and p.stat().st_size > 0 for p in output.rglob("*.pcapng")), \
+        "no finalized PCAPNG file"
+    click("Stop")
+    find("Stopped", "label")
+    assert list(project_dir.iterdir()) == [project_file], "project checkout was modified"
+    print("Passed compact shell, setup tabs, background project load and recording continuity")
+
+
 def verify_missing_monitor_recovery(app, root_window):
     """Restore a v2 layout saved on a now-absent display, on a real X11 window."""
     screen_width, screen_height = map(
@@ -1738,6 +1815,8 @@ def run_on_display(binary, phase):
                 verify_trace_preferences(app)
             elif phase == "floating-panels":
                 verify_floating_panels(app)
+            elif phase == "setup-workflow":
+                verify_setup_workflow()
             elif phase == "monitor-recovery":
                 verify_missing_monitor_recovery(app, windows[0])
             elif phase == "trace-live":
@@ -1858,7 +1937,7 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels", "monitor-recovery", "trace-live", "trace-loss", "canopen-descriptions"),
+                                             "floating-panels", "monitor-recovery", "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1870,6 +1949,8 @@ def main():
                         help="run per-view freeze, scroll-away pause, unseen count and eviction acceptance")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
+    parser.add_argument("--setup-workflow", action="store_true",
+                        help="exercise compact shell setup during capture and recording")
     parser.add_argument("--monitor-recovery", action="store_true",
                         help="restore an offscreen native layout on a connected X11 display")
     parser.add_argument("--canopen-descriptions", action="store_true",
@@ -1912,6 +1993,11 @@ def main():
         with TemporaryDirectory(prefix="canexus-x11-trace-loss-") as directory:
             run_isolated(binary, "trace-loss", Path(directory),
                          {"CANEXUS_TEST_RETENTION_BATCHES": "4"})
+        return
+
+    if args.setup_workflow:
+        with TemporaryDirectory(prefix="canexus-x11-setup-") as directory:
+            run_isolated(binary, "setup-workflow", Path(directory))
         return
 
     if args.monitor_recovery:

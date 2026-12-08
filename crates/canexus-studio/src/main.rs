@@ -2171,6 +2171,40 @@ struct App {
     palette_focus_ids: Vec<egui::Id>,
     dock_focus_pending: bool,
     workspace_panels_open: bool,
+    setup_section: Option<SetupSection>,
+    setup_focus_pending: bool,
+    setup_restore_focus: Option<SetupSection>,
+}
+
+/// User-local editor navigation, independent of capture and dock layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SetupSection {
+    Device,
+    Project,
+    Recording,
+    History,
+}
+
+impl SetupSection {
+    const ALL: [Self; 4] = [Self::Device, Self::Project, Self::Recording, Self::History];
+
+    fn tab(self) -> &'static str {
+        match self {
+            Self::Device => "Device",
+            Self::Project => "Project",
+            Self::Recording => "Recording",
+            Self::History => "Disk history",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Device => "Device setup",
+            Self::Project => "Project setup",
+            Self::Recording => "Recording setup",
+            Self::History => "Disk history setup",
+        }
+    }
 }
 
 /// Frame source selectable in the capture setup.
@@ -2193,6 +2227,7 @@ enum CommandId {
     DockFloatingPanels,
     FloatPanel(Panel),
     DockPanel(Panel),
+    OpenSetup(SetupSection),
     ShowBusStatistics,
     ShowAccessAudit,
     ArmTransmit,
@@ -2375,6 +2410,26 @@ const COMMANDS: &[Command] = &[
         label: "Dock Access & Audit",
         keywords: "redock panel window",
     },
+    Command {
+        id: CommandId::OpenSetup(SetupSection::Device),
+        label: "Device setup",
+        keywords: "configure hardware channels adapter",
+    },
+    Command {
+        id: CommandId::OpenSetup(SetupSection::Project),
+        label: "Project setup",
+        keywords: "open project file channel mappings",
+    },
+    Command {
+        id: CommandId::OpenSetup(SetupSection::Recording),
+        label: "Recording setup",
+        keywords: "open recording logging replay import",
+    },
+    Command {
+        id: CommandId::OpenSetup(SetupSection::History),
+        label: "Disk history setup",
+        keywords: "temporary cache storage quota",
+    },
 ];
 
 fn matching_commands(query: &str) -> Vec<&'static Command> {
@@ -2549,6 +2604,9 @@ impl App {
             palette_focus_ids: Vec::new(),
             dock_focus_pending: false,
             workspace_panels_open: false,
+            setup_section: None,
+            setup_focus_pending: false,
+            setup_restore_focus: None,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2670,6 +2728,110 @@ impl App {
         }
     }
 
+    fn set_setup_section(&mut self, section: Option<SetupSection>) {
+        if section == self.setup_section {
+            return;
+        }
+        if self.setup_section == Some(SetupSection::History) {
+            self.spill.finish_edit();
+        }
+        if section.is_none() {
+            self.setup_restore_focus = self.setup_section;
+            self.setup_focus_pending = false;
+        } else {
+            self.setup_focus_pending = self.setup_section.is_none();
+            self.setup_restore_focus = None;
+        }
+        self.setup_section = section;
+    }
+
+    fn setup_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        let Some(mut section) = self.setup_section else {
+            return;
+        };
+        let mut open = true;
+        let mut close_requested = false;
+        let focus_tab = std::mem::take(&mut self.setup_focus_pending);
+        egui::Window::new("Measurement setup")
+            .id(egui::Id::unique("measurement-setup"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(620.0)
+            .default_height(320.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for tab in SetupSection::ALL {
+                        let response = ui.selectable_value(&mut section, tab, tab.tab());
+                        if focus_tab && section == tab {
+                            response.request_focus();
+                        }
+                    }
+                    ui.separator();
+                    close_requested = ui.button("Close setup").clicked();
+                });
+                ui.separator();
+                ui.push_id(section.tab(), |ui| match section {
+                    SetupSection::Device => self.device_setup(ui),
+                    SetupSection::Project => {
+                        let locked =
+                            self.capture.is_some() && self.source_choice == SourceChoice::Vector;
+                        ui.add_enabled_ui(!locked, |ui| {
+                            self.project.setup(
+                                ui,
+                                self.signals.project_notes(),
+                                self.hardware.discovered_channels(),
+                            );
+                        });
+                        if locked {
+                            ui.label("Project measurement setup locked during capture.");
+                        }
+                    }
+                    SetupSection::Recording => self.recording.setup(ui),
+                    SetupSection::History => {
+                        self.spill
+                            .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
+                    }
+                });
+            });
+        let next = (open && !close_requested).then_some(section);
+        if next != self.setup_section {
+            self.set_setup_section(next);
+            ctx.request_repaint();
+        }
+    }
+
+    fn device_setup(&mut self, ui: &mut egui::Ui) {
+        if self.source_choice != SourceChoice::Vector {
+            ui.label("Virtual CAN / CAN FD (demo) needs no physical channel setup.");
+            ui.label("Select Vector (XL) in the source selector to configure hardware.");
+            return;
+        }
+        match self.project.hardware_setup() {
+            Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
+            setup => {
+                self.hardware.discovery_ui(ui, self.capture.is_some());
+                if self.capture.is_some() {
+                    ui.label("Project measurement setup locked during capture.");
+                } else {
+                    match setup {
+                        Ok(Some((project, mappings))) => self.hardware.project_setup_ui(
+                            ui,
+                            project,
+                            mappings,
+                            self.project.hardware_setup_revision(),
+                        ),
+                        Err(error) => {
+                            self.hardware.clear_project_modes();
+                            ui.label(error);
+                        }
+                        Ok(None) => {}
+                    }
+                }
+            }
+        }
+    }
+
     fn hardware_request(&self) -> Result<hardware_source::HardwareRequest, String> {
         match self.project.hardware_setup()? {
             Some((project, mappings)) => self.hardware.project_request_with_modes(
@@ -2764,7 +2926,7 @@ impl App {
             && self.source_choice == SourceChoice::Vector
             && self.hardware_request().is_err()
         {
-            return Some("Complete the Vector channel setup below first.");
+            return Some("Complete the Vector channel setup in Device setup first.");
         }
         if id == CommandId::StartCapture && self.capture.is_none() {
             if let Some(reason) = self.spill.start_blocker(self.recording.directory()) {
@@ -2811,6 +2973,7 @@ impl App {
             return;
         }
         match id {
+            CommandId::OpenSetup(section) => self.set_setup_section(Some(section)),
             CommandId::StartCapture => self.start(),
             CommandId::StopCapture => {
                 if let Some(capture) = &mut self.capture {
@@ -3381,6 +3544,16 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
         self.plugins.poll(ui.ctx());
+        self.hardware.poll();
+        if self.hardware.is_discovering() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        let recording_base = self.recording.directory().to_owned();
+        if self.spill.tick(ui.ctx(), &recording_base) {
+            self.spill_pager.invalidate();
+            self.trace.query.reset();
+            self.comparison_trace.query.reset();
+        }
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
             self.bus_stats = capture.bus_statistics();
@@ -3404,6 +3577,10 @@ impl eframe::App for App {
         if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
+        }
+        // Invalidate ephemeral project modes even when Device setup is hidden.
+        if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {
+            self.hardware.clear_project_modes();
         }
         self.signals.poll();
         self.signals
@@ -3487,6 +3664,11 @@ impl eframe::App for App {
                     .copied();
             }
         }
+        let recorder_budget = self
+            .resource_manager
+            .as_ref()
+            .ok()
+            .map(ResourceManager::recorder_budget);
         ui.horizontal_wrapped(|ui| {
             ui.heading("CANexus Studio");
             ui.separator();
@@ -3515,6 +3697,9 @@ impl eframe::App for App {
             });
             if before != self.source_choice {
                 self.hardware.clear_project_modes();
+                if self.source_choice == SourceChoice::Vector {
+                    self.set_setup_section(Some(SetupSection::Device));
+                }
             }
             if before != self.source_choice
                 && self.source_choice == SourceChoice::Vector
@@ -3536,6 +3721,8 @@ impl eframe::App for App {
             } else if stop.clicked() {
                 self.execute_command(CommandId::StopCapture);
             }
+            self.recording
+                .capture_controls(ui, capture_running, recorder_budget.clone());
             // The originating tab or Dock button may have disappeared. Return
             // keyboard focus to a stable root control after a successful redock.
             let restore_focus = std::mem::take(&mut self.dock_focus_pending);
@@ -3568,6 +3755,21 @@ impl eframe::App for App {
             if ui.button("Plugins").clicked() {
                 self.plugins.open();
             }
+            ui.separator();
+            ui.strong("Setup");
+            let restore_focus = self.setup_restore_focus.take();
+            for section in SetupSection::ALL {
+                let response = ui
+                    .button(section.action())
+                    .on_hover_text("Open or close this configuration tab");
+                if restore_focus == Some(section) {
+                    response.request_focus();
+                }
+                if response.clicked() {
+                    let target = (self.setup_section != Some(section)).then_some(section);
+                    self.set_setup_section(target);
+                }
+            }
         });
         if self.workspace_panels_open {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -3578,29 +3780,12 @@ impl eframe::App for App {
             });
         }
         self.plugins.window(ui.ctx());
-        if self.source_choice == SourceChoice::Vector {
-            match self.project.hardware_setup() {
-                Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
-                setup => {
-                    self.hardware.discovery_ui(ui, self.capture.is_some());
-                    if self.capture.is_some() {
-                        ui.label("Project measurement setup locked during capture.");
-                    } else {
-                        match setup {
-                            Ok(Some((project, mappings))) => self.hardware.project_setup_ui(
-                                ui,
-                                project,
-                                mappings,
-                                self.project.hardware_setup_revision(),
-                            ),
-                            Err(error) => {
-                                self.hardware.clear_project_modes();
-                                ui.label(error);
-                            }
-                            Ok(None) => {}
-                        }
-                    }
-                }
+        self.setup_window(ui.ctx(), &snapshot);
+        self.recording.dialogs(ui.ctx());
+        self.recording.open_status(ui);
+        if self.source_choice == SourceChoice::Vector && self.capture.is_none() {
+            if let Err(reason) = self.hardware_request() {
+                ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
         }
         // One health line per hardware channel: phase, bus state, overflow
@@ -3618,33 +3803,6 @@ impl eframe::App for App {
                 ui.label(line);
             }
         }
-        let recorder_budget = self
-            .resource_manager
-            .as_ref()
-            .ok()
-            .map(ResourceManager::recorder_budget);
-        self.recording
-            .toolbar(ui, capture_running, recorder_budget.clone());
-        let recording_base = self.recording.directory().to_owned();
-        if self.spill.toolbar(
-            ui,
-            self.capture.is_some(),
-            snapshot.spill.as_ref(),
-            &recording_base,
-        ) {
-            self.spill_pager.invalidate();
-            self.trace.query.reset();
-            self.comparison_trace.query.reset();
-        }
-        let project_locked = self.capture.is_some() && self.source_choice == SourceChoice::Vector;
-        ui.add_enabled_ui(!project_locked, |ui| {
-            self.project.toolbar(
-                ui,
-                self.signals.project_notes(),
-                self.signals.project_dbc_count(),
-                self.hardware.discovered_channels(),
-            );
-        });
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
@@ -3717,6 +3875,8 @@ impl eframe::App for App {
                 ui.label("Comparison view frozen");
             }
             self.recording.status(ui);
+            self.project.status(ui, self.signals.project_dbc_count());
+            self.spill.status(ui, self.recording.directory());
         });
         if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
             ui.label(error);
@@ -4251,6 +4411,27 @@ mod tests {
         ids.sort_by_key(|id| format!("{id:?}"));
         ids.dedup();
         assert_eq!(ids.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn setup_navigation_is_independent_of_trace_and_dock_state() {
+        let mut app = App::new(false, None);
+        let before = app.layout.clone();
+        app.trace.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        assert_eq!(app.setup_section, None);
+        for section in SetupSection::ALL {
+            let command = CommandId::OpenSetup(section);
+            assert_eq!(
+                keyboard_activated_command(section.action(), 0, true),
+                Some(command)
+            );
+            assert!(app.command_availability(command).is_none());
+            app.execute_command(command);
+            assert_eq!(app.setup_section, Some(section));
+        }
+        app.set_setup_section(None);
+        assert_eq!(app.layout, before);
+        assert_eq!(app.trace.controls.get(TraceMode::Chronological).id, "123");
     }
 
     #[test]
