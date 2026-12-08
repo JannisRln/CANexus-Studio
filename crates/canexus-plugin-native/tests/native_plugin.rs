@@ -958,10 +958,26 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
         panic!("restored view not bound");
     };
     assert_ne!(restored_token, current);
-    restored.submit(Operation::Invoke { token: current, control: "value".into() }).unwrap();
-    assert!(matches!(poll(&mut restored).result, Err(SessionError::Panel(_))));
-    restored.submit(Operation::Invoke { token: restored_token, control: "value".into() }).unwrap();
-    assert_eq!(poll(&mut restored).result, Ok(Some(Reply::Readout("0".into()))));
+    restored
+        .submit(Operation::Invoke {
+            token: current,
+            control: "value".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        poll(&mut restored).result,
+        Err(SessionError::Panel(_))
+    ));
+    restored
+        .submit(Operation::Invoke {
+            token: restored_token,
+            control: "value".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        poll(&mut restored).result,
+        Ok(Some(Reply::Readout("0".into())))
+    );
     restored.submit(Operation::Shutdown).unwrap();
     assert!(poll(&mut restored).closed);
 }
