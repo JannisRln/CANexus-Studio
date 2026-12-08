@@ -23,7 +23,7 @@ Scope: partial DEV-008 / REQ-TRACE-020. REQ-TRACE-020 stays **Proposed**; no req
 
 ## Code
 
-`examples/craft-desktop/src/trace_bookmarks.rs` holds the model, persistence, CSV and egui hooks. Hooks elsewhere: `main.rs` (shared handle in `Trace`, toolbar call, Ctrl+B call, marker, context item, Inspector button, scope switch on source change and capture start, `apply_bookmark_requests`, `show_sequence_in`, one linking and loading block in `App::new`), `recording_ui.rs` (`offline_identity`), `trace_export.rs` (`publish` made `pub(crate)`), `trace_tools.rs` (`is_active` made `pub(crate)`).
+`crates/canexus-studio/src/trace_bookmarks.rs` holds the model, persistence, CSV and egui hooks. Hooks elsewhere: `main.rs` (shared handle in `Trace`, toolbar call, Ctrl+B call, marker, context item, Inspector button, scope switch on source change and capture start, `apply_bookmark_requests`, `show_sequence_in`, one linking and loading block in `App::new`), `recording_ui.rs` (`offline_identity`), `trace_export.rs` (`publish` made `pub(crate)`), `trace_tools.rs` (`is_active` made `pub(crate)`).
 
 ## Verification
 

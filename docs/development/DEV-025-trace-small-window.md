@@ -8,7 +8,7 @@ At 1260x760 (and 1440x900 at scale 1) the stacked primary and Comparison Trace
 spent almost all panel height on controls; only about 3 frame rows were visible
 in the primary Trace.
 
-## Change (examples/craft-desktop)
+## Change (crates/canexus-studio)
 
 - Paging controls, mode switch and "Jump to Live" now share one wrapping row.
 - The "View filters" and "Data filter" rows are a single wrapping flow, so

@@ -1,6 +1,6 @@
 # DEV-041 increment — Desktop Trigger panel
 
-**Branch:** `feat/DEV-041-desktop-trigger-panel` · **Scope:** `examples/craft-desktop/src/**` (package `canexus-studio`). `canexus-core` is unchanged. Builds on the headless engine in [DEV-041-trigger-engine.md](DEV-041-trigger-engine.md).
+**Branch:** `feat/DEV-041-desktop-trigger-panel` · **Scope:** `crates/canexus-studio/src/**` (package `canexus-studio`). `canexus-core` is unchanged. Builds on the headless engine in [DEV-041-trigger-engine.md](DEV-041-trigger-engine.md).
 
 ## What it adds
 

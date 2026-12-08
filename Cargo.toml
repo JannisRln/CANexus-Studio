@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/canexus-core", "crates/canexus-project", "crates/canexus-cli", "crates/canexus-hardware", "crates/canexus-plugin-native", "examples/craft-desktop"]
+members = ["crates/canexus-core", "crates/canexus-project", "crates/canexus-cli", "crates/canexus-hardware", "crates/canexus-plugin-native", "crates/canexus-studio"]
 resolver = "2"
 
 [workspace.package]

@@ -13,7 +13,7 @@ other payloads.
 | `0x0` | CAN 2 | unchanged |
 
 Bytes of `0x1ABCDE` (little endian, pure functions of the virtual tick in
-`examples/craft-desktop/src/demo_traffic.rs`):
+`crates/canexus-studio/src/demo_traffic.rs`):
 
 | Bytes | Signal | Behaviour |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ Bytes of `0x1ABCDE` (little endian, pure functions of the virtual tick in
 The varying bytes never form the sequence `12 34`, so the Trace data filter
 `12 34` still matches only `0x123`.
 
-`examples/craft-desktop/assets/demo.dbc` describes this traffic and is the
+`crates/canexus-studio/assets/demo.dbc` describes this traffic and is the
 text behind the "Load demo DBC" button in the Signals panel (embedded with
 `include_str!`; it can also be loaded from disk). It is not loaded
 automatically. Select signals such as `FdWord`, `FdCounter` and `FdTriangle`

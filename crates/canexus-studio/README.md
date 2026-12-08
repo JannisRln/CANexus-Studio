@@ -35,13 +35,13 @@ To exercise the Linux/X11 app, pass a built or extracted binary to the [native w
 The [keyboard-only X11 test](packaging/test_x11_keyboard.py) verifies starting capture, focusing and filtering by CAN ID, selecting a visible frame, reading Inspector details, and stopping capture using Tab, Space, and typed keys. AT-SPI is read-only in this test. Run it against a built or extracted binary:
 
 ```sh
-/usr/bin/python3 examples/craft-desktop/packaging/test_x11_keyboard.py /path/to/canexus-studio
+/usr/bin/python3 crates/canexus-studio/packaging/test_x11_keyboard.py /path/to/canexus-studio
 ```
 
 To exercise extended Trace filter expressions, header editors, cell actions and per-column clearing with native X11 keyboard and pointer input, run:
 
 ```sh
-/usr/bin/python3 examples/craft-desktop/packaging/test_x11_workflow.py /path/to/canexus-studio --trace-filters
+/usr/bin/python3 crates/canexus-studio/packaging/test_x11_workflow.py /path/to/canexus-studio --trace-filters
 ```
 
 This isolated fixture uses a stopped virtual capture, verifies expected ID sets, match counts and the real X11 clipboard via `xclip`, and does not modify user workspace state. It additionally requires `xclip`.
@@ -49,7 +49,7 @@ This isolated fixture uses a stopped virtual capture, verifies expected ID sets,
 For the standalone `component_showcase` example, the opt-in [Linux/X11 AT-SPI check](packaging/test_showcase_x11_atspi.py) verifies the showcase process identity, the named **Synthetic state** combo box and **Alarm threshold (mV, 0–5000)** entry, their visible labels, and Tab focus on a theme control. It does not launch the CANexus Studio analyzer or exercise capture. Run it against a built or extracted showcase binary:
 
 ```sh
-xvfb-run -a dbus-run-session -- /usr/bin/python3 examples/craft-desktop/packaging/test_showcase_x11_atspi.py /path/to/component_showcase
+xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/canexus-studio/packaging/test_showcase_x11_atspi.py /path/to/component_showcase
 ```
 
 This check needs the system Python with PyGObject and the Atspi typelib, `at-spi2-core`, D-Bus, `gdbus`, `xdotool`, Xvfb, and xauth. It enables AT-SPI before launch, uses fresh temporary app state, and terminates the showcase when finished.
@@ -57,7 +57,7 @@ This check needs the system Python with PyGObject and the Atspi typelib, `at-spi
 For an opt-in headless Wayland AT-SPI check, run [`run_atspi_wayland.sh`](packaging/run_atspi_wayland.sh) with an installed or extracted binary:
 
 ```sh
-examples/craft-desktop/packaging/run_atspi_wayland.sh /path/to/canexus-studio
+crates/canexus-studio/packaging/run_atspi_wayland.sh /path/to/canexus-studio
 ```
 
 The X11 keyboard test needs the system Python with PyGObject and the Atspi typelib, `at-spi2-core`, D-Bus, Xvfb, xauth, and xdotool. The Wayland harness starts private D-Bus and Weston sessions, unsets `DISPLAY`, and runs the same AT-SPI checker; it needs Weston with the headless GL backend and `timeout`. Both harnesses isolate app state. Automated checks cover UI focus and AT-SPI actions, not human Orca or Narrator acceptance.
@@ -69,7 +69,7 @@ This preview uses the pinned Craft, egui and winit family from DEV-024. The crat
 ## Native docking fixture
 
 ```sh
-cargo run --locked --manifest-path examples/craft-desktop/Cargo.toml --release --example dock_proof
+cargo run --locked --manifest-path crates/canexus-studio/Cargo.toml --release --example dock_proof
 ```
 
 The DEV-024 example renders synthetic Trace and Plot panels in a split dock using the
