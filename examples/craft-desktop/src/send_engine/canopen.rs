@@ -272,9 +272,7 @@ impl Controller {
         now: Duration,
     ) -> Live<'a> {
         let endpoint = request.plan.endpoint();
-        let state = self.heartbeat[usize::from(endpoint.node.get() - 1)]
-            .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
-            .map(|(state, _)| state);
+        let state = self.fresh_state(request, now);
         Live {
             device: Authorization {
                 endpoint,
@@ -284,6 +282,12 @@ impl Controller {
             revision: endpoint.generation,
             transmit: tx,
         }
+    }
+
+    fn fresh_state(&self, request: ReadRequest, now: Duration) -> Option<Heartbeat> {
+        self.heartbeat[usize::from(request.plan.endpoint().node.get() - 1)]
+            .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
+            .map(|(state, _)| state)
     }
 
     fn reject(&mut self, reason: &str, scheduler: &mut TxScheduler) {
@@ -401,8 +405,11 @@ impl Controller {
         armed: bool,
         now: Duration,
     ) -> bool {
-        let Some(selection) = self.request else {
+        if self.read.is_none() {
             return true;
+        }
+        let Some(selection) = self.request else {
+            return false;
         };
         let auth = Self::auth(selection, armed);
         let live = self.live(selection, &auth, now);
@@ -475,7 +482,8 @@ impl Controller {
                 } {
                     self.seen_sdo[node as usize] = true;
                 }
-                match canopen::decode(&frame.value) {
+                if id == 0 || (0x701..=0x77f).contains(&id) {
+                    match canopen::decode(&frame.value) {
                     Ok(Some(Message::Heartbeat(node, state)))
                         if frame.direction == EventDirection::Rx =>
                     {
@@ -492,6 +500,7 @@ impl Controller {
                         self.heartbeat.fill(None);
                     }
                     _ => {}
+                    }
                 }
             }
             if self.loss && self.busy() {
@@ -502,18 +511,397 @@ impl Controller {
                 continue;
             }
             let selection = self.request.expect("registered read selection");
-            let auth = Self::auth(selection, armed);
-            let live = self.live(selection, &auth, now);
             if !matches!(
-                live.device.state,
+                self.fresh_state(selection, now),
                 Some(Heartbeat::Operational | Heartbeat::PreOperational)
             ) {
                 self.reject("Fresh operational/pre-operational heartbeat lost", scheduler);
                 continue;
             }
+            let node = u32::from(selection.plan.endpoint().node.get());
+            let id = frame.value.id().raw();
+            if frame.value.id().is_extended()
+                || (id != 0x580 + node && id != 0x600 + node && id != 0x700 + node)
+            {
+                continue;
+            }
+            let auth = Self::auth(selection, armed);
+            let live = self.live(selection, &auth, now);
             let read = self.read.as_mut().expect("active read");
             let _ = read.observe(context.generation, frame, live, scheduler, now);
             self.dirty = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hardware_source::{BridgeChannel, TxBackend, TxBridge},
+        send_engine::{PhysicalChannel, RowJob, Schedule, TxCommand, TxEngine, TxTarget},
+    };
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        canopen::{dictionary::Address, sdo::client::Endpoint, NodeId},
+        event::RawEventId,
+        time::{ClockDomainId, EventTimestamp, TimestampResolution},
+    };
+    use canexus_hardware::{
+        worker::{TxFault, TxReport},
+        BusHealth, ChannelCaps,
+    };
+    use std::{cell::RefCell, collections::VecDeque, time::Instant};
+
+    const SOURCE: SourceId = SourceId::new(1);
+    const CHANNEL: ChannelId = ChannelId::new(2);
+    const GENERATION: u64 = 9;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    fn request() -> ReadRequest {
+        ReadRequest {
+            plan: ReadPlan::raw(
+                Endpoint {
+                    source: SOURCE,
+                    channel: CHANNEL,
+                    node: NodeId::new(3).unwrap(),
+                    generation: 0,
+                },
+                Address::new(0x2000, 0),
+            )
+            .unwrap(),
+            heartbeat_timeout: ms(1000),
+            exclusive_bench: true,
+        }
+    }
+
+    fn frame(id: u16, data: &[u8]) -> CanFrame {
+        CanFrame::new(
+            CanId::standard(id).unwrap(),
+            CanFrameFlags::CLASSIC,
+            u8::try_from(data.len()).unwrap(),
+            data,
+        )
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        armed: bool,
+        queued: VecDeque<(RequestId, CanFrame)>,
+        reports: VecDeque<TxReport>,
+    }
+
+    impl TxBackend for RefCell<Mock> {
+        fn arm(&self) -> Result<(), TxFault> {
+            self.borrow_mut().armed = true;
+            Ok(())
+        }
+
+        fn disarm(&self) {
+            self.borrow_mut().armed = false;
+        }
+
+        fn is_armed(&self) -> bool {
+            self.borrow().armed
+        }
+
+        fn submit(&self, request: RequestId, frame: CanFrame) -> Result<(), TxFault> {
+            let mut state = self.borrow_mut();
+            if !state.armed {
+                return Err(TxFault::Disarmed);
+            }
+            state.queued.push_back((request, frame));
+            Ok(())
+        }
+
+        fn withdraw_stale(&self, pending: &mut dyn FnMut(RequestId) -> bool) -> usize {
+            let mut state = self.borrow_mut();
+            let before = state.queued.len();
+            state.queued.retain(|(id, _)| pending(*id));
+            before - state.queued.len()
+        }
+
+        fn take_reports(&self, max: usize) -> Vec<TxReport> {
+            let mut state = self.borrow_mut();
+            let count = max.min(state.reports.len());
+            state.reports.drain(..count).collect()
+        }
+    }
+
+    struct Fixture {
+        engine: TxEngine,
+        bridge: TxBridge<RefCell<Mock>>,
+        health: Health,
+        next: u64,
+        loss: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut engine = TxEngine::with_target(&TxTarget::Physical {
+                channels: vec![PhysicalChannel {
+                    channel: CHANNEL.get(),
+                    label: "fixture".into(),
+                    transmit: true,
+                }],
+            });
+            let bridge = TxBridge::with_channels(vec![BridgeChannel {
+                channel: CHANNEL.get(),
+                label: "fixture".into(),
+                transmit: true,
+                backend: RefCell::new(Mock::default()),
+            }]);
+            bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
+            let health = Health {
+                phase: Phase::Running,
+                caps: Some(ChannelCaps {
+                    transmit: true,
+                    shared_without_init: false,
+                }),
+                bus: BusHealth {
+                    state: BusState::ErrorActive,
+                    chip_state_reports: 1,
+                    ..BusHealth::default()
+                },
+                ..Health::default()
+            };
+            let mut fixture = Self {
+                engine,
+                bridge,
+                health,
+                next: 0,
+                loss: 0,
+            };
+            fixture.refresh();
+            fixture.observe(EventDirection::Rx, frame(0x703, &[127]), 0);
+            fixture.empty_poll();
+            fixture
+        }
+
+        fn refresh(&mut self) {
+            self.health.tx_armed = self.bridge.backend().is_armed();
+            self.engine.update_canopen_context(Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: self.health,
+                queue_empty: self.bridge.backend().borrow().queued.is_empty(),
+                capture_loss: self.loss,
+            });
+        }
+
+        fn observe(&mut self, direction: EventDirection, value: CanFrame, at: u64) {
+            let event = Observed {
+                id: RawEventId {
+                    source: SOURCE,
+                    sequence: self.next,
+                },
+                channel: CHANNEL,
+                timestamp: EventTimestamp::new(
+                    at,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1_000_000, 1).unwrap(),
+                    TimestampOrigin::Hardware,
+                    TimestampQuality::Uncorrelated,
+                ),
+                direction,
+                value,
+            };
+            self.health.last_received_sequence = Some(self.next);
+            self.next += 1;
+            self.health.received_frames = self.next;
+            self.health.submitted_frames = self.next;
+            self.engine.feed_frames(&[event], ms(at));
+        }
+
+        fn empty_poll(&mut self) {
+            self.health.rx_drain.empty_polls += 1;
+            self.health.rx_drain.through_sequence = self.health.last_received_sequence;
+        }
+
+        fn start(&mut self) {
+            self.engine.apply(TxCommand::CanopenRead(request()), ms(0));
+            self.tick(0);
+        }
+
+        fn tick(&mut self, now: u64) {
+            self.refresh();
+            let emissions = self.engine.step(ms(now), 16);
+            self.bridge.execute(&mut self.engine, emissions, ms(now));
+        }
+
+        fn admit(&mut self) {
+            self.start();
+            self.empty_poll();
+            self.tick(250);
+            assert_eq!(self.bridge.backend().borrow().queued.len(), 1);
+        }
+
+        fn accept(&mut self, now: u64) -> CanFrame {
+            let (request, frame) = self.bridge.backend().borrow_mut().queued.pop_front().unwrap();
+            self.bridge.backend().borrow_mut().reports.push_back(TxReport {
+                request,
+                at: Instant::now(),
+                result: Ok(()),
+            });
+            self.health.tx_accepted += 1;
+            self.bridge.pump_reports(&mut self.engine, ms(now));
+            frame
+        }
+
+        fn candidate(&mut self) {
+            self.admit();
+            let request = self.accept(251);
+            assert_eq!(self.engine.snapshot().totals.pending, 1);
+            self.observe(EventDirection::Tx, request, 252);
+            self.observe(
+                EventDirection::Rx,
+                frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+                253,
+            );
+            assert_eq!(self.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+            self.tick(254);
+        }
+    }
+
+    #[test]
+    fn read_uses_actual_bridge_and_requires_fresh_preflight_and_final_drain() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.empty_poll();
+        fixture.tick(251);
+        let sent = fixture.accept(252);
+        assert_eq!(sent.data(), &[0x40, 0, 0x20, 0, 0, 0, 0, 0]);
+        assert_eq!(fixture.engine.snapshot().totals.pending, 1);
+        fixture.observe(EventDirection::Tx, sent, 253);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+            254,
+        );
+        fixture.tick(255);
+        fixture.tick(256);
+        assert_eq!(fixture.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+        // Driver has drained a newer frame, but the subscriber has not yet
+        // delivered that sequence. A driver-empty report alone is insufficient.
+        fixture.health.last_received_sequence = Some(fixture.next);
+        fixture.health.received_frames += 1;
+        fixture.health.submitted_frames += 1;
+        fixture.empty_poll();
+        fixture.tick(257);
+        assert_eq!(fixture.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+        fixture.observe(EventDirection::Rx, frame(0x123, &[1]), 258);
+        fixture.tick(259);
+        let status = fixture.engine.snapshot();
+        let ReadPhase::Verified {
+            bytes, completion, echo, ..
+        } = status.canopen.phase
+        else {
+            panic!("expected verified physical read");
+        };
+        assert_eq!(bytes, [42]);
+        assert_eq!(completion.response.event.sequence, 2);
+        assert_eq!(echo.id.sequence, 1);
+        assert_eq!(status.canopen.plan.unwrap().endpoint().generation, GENERATION);
+        assert_eq!(status.totals.pending, 0);
+        assert_eq!(status.log.iter().filter(|entry| entry.text.contains("confirmed #")).count(), 1);
+        fixture.engine.apply(TxCommand::CanopenRead(request()), ms(260));
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Verified { .. }));
+        assert!(fixture.engine.step(ms(261), 16).is_empty());
+    }
+
+    #[test]
+    fn stop_all_withdraws_unclaimed_sdo_from_actual_bridge_queue() {
+        let mut fixture = Fixture::new();
+        fixture.admit();
+        fixture.bridge.apply(&mut fixture.engine, TxCommand::StopAll, ms(251));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert_eq!(fixture.engine.snapshot().totals.pending, 0);
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        fixture.tick(252);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn loss_disarm_or_stopped_capture_invalidates_provisional_response() {
+        for case in 0..3 {
+            let mut fixture = Fixture::new();
+            fixture.candidate();
+            fixture.empty_poll();
+            match case {
+                0 => fixture.loss = 1,
+                1 => fixture.bridge.apply(&mut fixture.engine, TxCommand::Arm(false), ms(255)),
+                _ => fixture.engine.dispose(canexus_core::transmit::DisposeReason::AdapterDisconnected),
+            }
+            fixture.tick(256);
+            assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn competing_master_and_missing_arm_fail_without_transmitting() {
+        let mut fixture = Fixture::new();
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
+            0,
+        );
+        fixture.start();
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+
+        let mut fixture = Fixture::new();
+        fixture.bridge.apply(&mut fixture.engine, TxCommand::Arm(false), ms(0));
+        fixture.start();
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn ordinary_tx_is_refused_during_preflight_and_reserved_route_after_read() {
+        let mut fixture = Fixture::new();
+        let job = RowJob::Frame {
+            channel: CHANNEL,
+            frame: frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
+            schedule: Schedule::OneShot,
+        };
+        fixture.start();
+        fixture.engine.apply(TxCommand::Start { row: 1, job: job.clone() }, ms(0));
+        assert!(fixture.engine.row_error(1).is_some());
+        fixture.empty_poll();
+        fixture.tick(250);
+        let sent = fixture.accept(251);
+        fixture.observe(EventDirection::Tx, sent, 252);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+            253,
+        );
+        fixture.tick(254);
+        fixture.empty_poll();
+        fixture.tick(255);
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Verified { .. }));
+        fixture.engine.apply(TxCommand::Start { row: 2, job }, ms(256));
+        fixture.tick(257);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert_eq!(fixture.engine.snapshot().totals.pending, 0);
+    }
+
+    #[test]
+    fn unknown_bus_health_cannot_admit_read() {
+        let mut fixture = Fixture::new();
+        fixture.health.bus.state = BusState::Unknown;
+        fixture.start();
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.tick(3000);
+        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
     }
 }
