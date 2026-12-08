@@ -341,7 +341,10 @@ impl Monitor {
     /// Discards all partial data after reported capture loss.
     /// Subsequent observations at or before the loss watermark are rejected.
     pub fn note_loss_through(&mut self, sequence: u64) -> usize {
-        self.last_sequence = Some(self.last_sequence.map_or(sequence, |last| last.max(sequence)));
+        self.last_sequence = Some(
+            self.last_sequence
+                .map_or(sequence, |last| last.max(sequence)),
+        );
         let discarded = self.transfers.len();
         self.transfers.clear();
         discarded

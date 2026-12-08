@@ -4,7 +4,7 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::{
-        j1939::{Config, Dtc, Error, Header, J1939, Monitor, Outcome, Pgn, BAM_TIMEOUT},
+        j1939::{Config, Dtc, Error, Header, Monitor, Outcome, Pgn, BAM_TIMEOUT, J1939},
         Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -95,8 +95,18 @@ fn identifier_round_trips_and_canonical_pgns() {
     assert!(Pgn::new(0xea01).is_none());
     assert!(Pgn::new(0x40000).is_none());
     let header = Header::decode(CanId::extended(0x18ea802a).unwrap()).unwrap();
-    assert!(Header { priority: 8, ..header }.encode().is_none());
-    assert!(Header { destination: None, ..header }.encode().is_none());
+    assert!(Header {
+        priority: 8,
+        ..header
+    }
+    .encode()
+    .is_none());
+    assert!(Header {
+        destination: None,
+        ..header
+    }
+    .encode()
+    .is_none());
 }
 
 #[test]
@@ -174,7 +184,10 @@ fn interleaved_bam_and_multiframe_dm1() {
     assert_eq!(message.last.id, last.id);
     assert_eq!(message.priority, None);
     assert_eq!(message.source, 0x80);
-    assert_eq!(message.payload.as_ref(), &[0, 0xff, 1, 2, 0xe3, 4, 5, 6, 7, 127]);
+    assert_eq!(
+        message.payload.as_ref(),
+        &[0, 0xff, 1, 2, 0xe3, 4, 5, 6, 7, 127]
+    );
     let dm = message.dm1().unwrap().unwrap();
     assert_eq!(
         dm.dtcs().collect::<Vec<_>>(),
@@ -236,7 +249,10 @@ fn transport_faults_discard_state_without_partial_output() {
         monitor.observe(&bam(1, 1, 1786, 0xf004), ms(0)),
         Err(Error::InvalidTransport)
     );
-    assert_eq!(monitor.observe(&bam(2, 1, 10, 0xf004), ms(1)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(2, 1, 10, 0xf004), ms(1)),
+        Ok(Outcome::Pending)
+    );
     assert_eq!(
         monitor.observe(&bam(3, 2, 10, 0xf004), ms(1)),
         Err(Error::TransferLimit)
@@ -250,13 +266,19 @@ fn transport_faults_discard_state_without_partial_output() {
         monitor.observe(&packet(5, 1, 1, &[1; 7]), ms(60)),
         Err(Error::UnexpectedPacket)
     );
-    assert_eq!(monitor.observe(&bam(6, 1, 10, 0xf004), ms(70)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(6, 1, 10, 0xf004), ms(70)),
+        Ok(Outcome::Pending)
+    );
     assert_eq!(
         monitor.observe(&bam(7, 1, 10, 0xf004), ms(80)),
         Err(Error::ReplacedTransfer)
     );
     assert_eq!(monitor.pending(), 0);
-    assert_eq!(monitor.observe(&bam(8, 1, 10, 0xf004), ms(90)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(8, 1, 10, 0xf004), ms(90)),
+        Ok(Outcome::Pending)
+    );
     assert_eq!(
         monitor.observe(&packet(9, 1, 1, &[0; 7]), ms(140)),
         Ok(Outcome::Pending)
@@ -271,7 +293,10 @@ fn transport_faults_discard_state_without_partial_output() {
 #[test]
 fn timeout_loss_foreign_routes_and_stale_sequences() {
     let mut monitor = Monitor::new(config()).unwrap();
-    assert_eq!(monitor.observe(&bam(1, 1, 10, 0xf004), ms(0)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(1, 1, 10, 0xf004), ms(0)),
+        Ok(Outcome::Pending)
+    );
     let mut foreign = packet(2, 1, 1, &[0; 7]);
     foreign.channel = ChannelId::new(9);
     assert_eq!(monitor.observe(&foreign, ms(1000)), Ok(Outcome::Ignored));
@@ -302,22 +327,37 @@ fn registry_lifecycle_is_passive_and_instances_are_independent() {
     let mut registry = Registry::new(1, 2);
     registry.register::<J1939>().unwrap();
     assert_eq!(registry.discover().collect::<Vec<_>>(), [J1939::MANIFEST]);
-    assert!(!J1939::MANIFEST.request_planning);
+    assert!(!registry.discover().next().unwrap().request_planning);
     assert_eq!(
-        registry.open::<J1939>(CONTRACT_VERSION, Config { max_transfers: 0, ..config() }),
+        registry.open::<J1939>(
+            CONTRACT_VERSION,
+            Config {
+                max_transfers: 0,
+                ..config()
+            }
+        ),
         Err(OpenError::Factory(Error::InvalidLimit))
     );
     let first = registry.open::<J1939>(CONTRACT_VERSION, config()).unwrap();
     let second = registry.open::<J1939>(CONTRACT_VERSION, config()).unwrap();
     let event = bam(1, 1, 10, 0xf004);
     assert_eq!(
-        registry.get_mut::<J1939>(first).unwrap().observe(&event, ms(0)),
+        registry
+            .get_mut::<J1939>(first)
+            .unwrap()
+            .observe(&event, ms(0)),
         Ok(Outcome::Pending)
     );
     assert_eq!(registry.get::<J1939>(second).unwrap().pending(), 0);
-    assert_eq!(registry.set_enabled(J1939::MANIFEST.id, false), Err(HostError::Busy));
+    assert_eq!(
+        registry.set_enabled(J1939::MANIFEST.id, false),
+        Err(HostError::Busy)
+    );
     registry.close(first).unwrap();
-    assert!(matches!(registry.get::<J1939>(first), Err(HostError::StaleHandle)));
+    assert!(matches!(
+        registry.get::<J1939>(first),
+        Err(HostError::StaleHandle)
+    ));
     registry.close(second).unwrap();
     registry.set_enabled(J1939::MANIFEST.id, false).unwrap();
     assert_eq!(registry.discover().count(), 0);
