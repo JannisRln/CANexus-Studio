@@ -226,7 +226,11 @@ fn bar_reachable(window: [f32; 4], monitors: &[Monitor]) -> bool {
 /// Recover only unreachable native windows after a compatible topology change.
 /// Keep the window identity, tab tree, active panel and minimized state intact.
 /// Invalid geometry is rejected atomically.
-fn recover_unreachable(layout: &mut Layout<Panel>, monitors: &[Monitor], root: egui::Rect) -> usize {
+fn recover_unreachable(
+    layout: &mut Layout<Panel>,
+    monitors: &[Monitor],
+    root: egui::Rect,
+) -> usize {
     if !root.is_finite() {
         return 0;
     }
@@ -306,12 +310,9 @@ mod tests {
         .is_empty());
         assert!(logical_monitors(&[physical(0, 0, 1.0)], 1.0, 1.0).is_empty());
         assert!(logical_monitors(&[physical(0, 1920, 1.0)], 1.0, f32::NAN).is_empty());
-        assert!(logical_monitors(
-            &vec![physical(0, 1920, 1.0); MAX_MONITORS + 1],
-            1.0,
-            1.0
-        )
-        .is_empty());
+        assert!(
+            logical_monitors(&vec![physical(0, 1920, 1.0); MAX_MONITORS + 1], 1.0, 1.0).is_empty()
+        );
     }
 
     #[test]

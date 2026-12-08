@@ -3444,9 +3444,7 @@ impl eframe::App for App {
         let comparison_snapshot = self.frozen[1]
             .clone()
             .unwrap_or_else(|| snapshot.comparison_view());
-        let monitor_update = self
-            .native_monitors
-            .poll(frame, ui.ctx(), &mut self.layout);
+        let monitor_update = self.native_monitors.poll(frame, ui.ctx(), &mut self.layout);
         if monitor_update.recovered > 0 {
             self.layout_message = Some(format!(
                 "Recovered {} floating window(s) onto a connected display.",
