@@ -180,8 +180,11 @@ pub trait ServiceAccess {
         client: ClientHandle,
     ) -> Result<(), ErrorKind>;
 
-    fn dispatch_plugin(&mut self, client: ClientHandle, command: Command)
-        -> Result<Reply, ErrorKind>;
+    fn dispatch_plugin(
+        &mut self,
+        client: ClientHandle,
+        command: Command,
+    ) -> Result<Reply, ErrorKind>;
 
     fn disconnect_plugin(&mut self, client: ClientHandle);
 }
