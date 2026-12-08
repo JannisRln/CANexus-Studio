@@ -1,9 +1,11 @@
 """Exercise the CANexus Studio accessibility tree through AT-SPI."""
 
 import argparse
+import json
 import os
 import re
 from functools import partial
+from pathlib import Path
 from time import monotonic, sleep
 
 import pyatspi
@@ -238,27 +240,90 @@ def click_main_window(name, role=None, *, app_process):
     raise AssertionError(f"No AT-SPI click action on {name!r} in the main window")
 
 
-def verify_floating_docking_fallback(app_process):
-    """Dock the saved floating Inspector through the Wayland in-window fallback."""
-    following = find_main_window("Following Trace", pyatspi.ROLE_LABEL, app_process=app_process)
-    dock = find_main_window(
-        "Dock floating panels",
-        pyatspi.ROLE_PUSH_BUTTON,
-        actionable=True,
-        app_process=app_process,
-    )
-    assert following is not None and dock is not None
+def accepted_at_least(app_process, minimum, timeout=8):
+    """Wait for a live capture counter to reach a bound on a fresh tree."""
+    pattern = re.compile(r"^Accepted (\d+)\s+RAM rejected")
+    deadline = monotonic() + timeout
 
-    click_main_window("Dock floating panels", pyatspi.ROLE_PUSH_BUTTON, app_process=app_process)
-    find_main_window(
-        "Dock floating panels", pyatspi.ROLE_PUSH_BUTTON, absent=True, app_process=app_process
-    )
-    click_main_window("Inspector", pyatspi.ROLE_PAGE_TAB, app_process=app_process)
-    find_main_window("Following Trace", pyatspi.ROLE_LABEL, app_process=app_process)
-    print(
-        "Wayland AT-SPI fallback passed: floating Inspector content and Dock action shared "
-        "the main window; docking restored a usable Inspector tab"
-    )
+    def query():
+        nodes, _ = query_nodes(pattern, pyatspi.ROLE_LABEL, app_process)
+        counts = [int(pattern.match(node.name).group(1)) for node in nodes]
+        return max(counts, default=-1)
+
+    while monotonic() < deadline:
+        count = query_with_transient_retry(query, deadline, app_process)
+        if count is _RETRY_DEADLINE:
+            break
+        if count >= minimum:
+            return count
+        sleep(0.05)
+    raise AssertionError(f"Capture counter did not reach {minimum} during docking")
+
+
+def verify_saved_floating_layout(path):
+    data = path.read_bytes()
+    layout = json.loads(data)
+    assert layout["version"] == 2, layout
+    floating = layout["floating"]
+    assert len(floating) == 1, floating
+    assert floating[0]["id"] == 72831, floating
+    assert floating[0]["root"]["panels"] == ["inspector"], floating
+    return data
+
+
+def verify_floating_docking_fallback(app_process, restart=False):
+    """Verify one-window Wayland fallback, layout roundtrip and live capture."""
+    find_root = partial(find_main_window, app_process=app_process)
+    click_root = partial(click_main_window, app_process=app_process)
+    button = pyatspi.ROLE_PUSH_BUTTON
+    label = pyatspi.ROLE_LABEL
+    layout_path = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
+
+    def assert_floating():
+        find_root("Following Trace", label)
+        find_root("Dock floating panels", button, actionable=True)
+
+    def redock():
+        click_root("Dock floating panels", button)
+        find_root("Dock floating panels", button, absent=True)
+        click_root("Inspector", pyatspi.ROLE_PAGE_TAB)
+        find_root("Following Trace", label)
+
+    original = verify_saved_floating_layout(layout_path)
+    assert_floating()
+    assert layout_path.read_bytes() == original, "Startup rewrote the layout"
+
+    if restart:
+        redock()
+        assert layout_path.read_bytes() == original, "Redocking rewrote saved layout"
+        print("PASS Wayland restart: saved floating identity and usable embedded Inspector")
+        return
+
+    find_root("Stopped", label)
+    click_root("Start", button)
+    find_root("Capturing", label)
+    accepted_at_least(app_process, 8)
+    click_root("Save layout", button)
+    find_root("Layout saved", label)
+    saved = verify_saved_floating_layout(layout_path)
+
+    before_dock = accepted_at_least(app_process, 8)
+    redock()
+    find_root("Capturing", label)
+    after_dock = accepted_at_least(app_process, before_dock)
+    accepted_at_least(app_process, after_dock + 2)
+    assert layout_path.read_bytes() == saved, "Redocking rewrote saved layout"
+
+    click_root("Restore layout", button)
+    find_root("Layout restored", label)
+    assert_floating()
+    find_root("Capturing", label)
+    after_restore = accepted_at_least(app_process, after_dock + 2)
+    accepted_at_least(app_process, after_restore + 2)
+    click_root("Stop", button)
+    find_root("Stopped", label)
+    assert layout_path.read_bytes() == saved, "Restore or capture stop rewrote saved layout"
+    print("PASS Wayland fallback: single window, saved identity, capture continuity, redock, restore")
 
 
 def verify_trace_control_names(find_app, click_app):
@@ -306,13 +371,14 @@ def main():
     parser.add_argument("--app-pid", type=int, required=True)
     parser.add_argument("--app-path", required=True)
     parser.add_argument("--floating-docking", action="store_true")
+    parser.add_argument("--floating-docking-restart", action="store_true")
     args = parser.parse_args()
     app_process = AppProcess(args.app_pid, os.path.realpath(args.app_path))
     find_app = partial(find, app_process=app_process)
     click_app = partial(click, app_process=app_process)
 
-    if args.floating_docking:
-        verify_floating_docking_fallback(app_process)
+    if args.floating_docking or args.floating_docking_restart:
+        verify_floating_docking_fallback(app_process, restart=args.floating_docking_restart)
         return
 
     verify_trace_control_names(find_app, click_app)
