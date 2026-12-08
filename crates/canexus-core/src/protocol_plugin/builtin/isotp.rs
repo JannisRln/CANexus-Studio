@@ -99,9 +99,29 @@ pub enum Action {
     Complete,
 }
 
+impl From<FlowPoll> for Action {
+    fn from(poll: FlowPoll) -> Self {
+        match poll {
+            FlowPoll::Pending => Self::Pending,
+            FlowPoll::Frame { index, frame } => Self::Frame { index, frame },
+            FlowPoll::Complete => Self::Complete,
+        }
+    }
+}
+
+impl From<Poll> for Action {
+    fn from(poll: Poll) -> Self {
+        match poll {
+            Poll::Pending => Self::Pending,
+            Poll::Frame { index, frame } => Self::Frame { index, frame },
+            Poll::Complete => Self::Complete,
+        }
+    }
+}
+
 enum State {
     Passive(Reassembler<Vec<u8>>),
-    Receive(ReceiveTransfer<Vec<u8>>),
+    Receive(Box<ReceiveTransfer<Vec<u8>>>),
     Transmit(SendTransfer<Box<[u8]>>),
 }
 
@@ -168,18 +188,11 @@ impl Instance {
     pub fn poll(&mut self, now: Duration) -> Result<Action, Error> {
         match &mut self.state {
             State::Passive(_) => Err(Error::WrongMode),
-            State::Receive(receiver) => {
-                match receiver.poll_flow(now).map_err(Error::Receive)? {
-                    FlowPoll::Pending => Ok(Action::Pending),
-                    FlowPoll::Frame { index, frame } => Ok(Action::Frame { index, frame }),
-                    FlowPoll::Complete => Ok(Action::Complete),
-                }
-            }
-            State::Transmit(sender) => match sender.poll(now).map_err(Error::Transmit)? {
-                Poll::Pending => Ok(Action::Pending),
-                Poll::Frame { index, frame } => Ok(Action::Frame { index, frame }),
-                Poll::Complete => Ok(Action::Complete),
-            },
+            State::Receive(receiver) => receiver
+                .poll_flow(now)
+                .map(Action::from)
+                .map_err(Error::Receive),
+            State::Transmit(sender) => sender.poll(now).map(Action::from).map_err(Error::Transmit),
         }
     }
 
@@ -259,9 +272,9 @@ impl ProtocolPlugin for Isotp {
                 config,
                 capacity,
                 now,
-            } => State::Receive(
+            } => State::Receive(Box::new(
                 ReceiveTransfer::new(config, buffer(capacity)?, now).map_err(Error::Receive)?,
-            ),
+            )),
             Mode::Transmit {
                 config,
                 payload,
