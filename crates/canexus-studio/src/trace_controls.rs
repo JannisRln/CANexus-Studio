@@ -82,6 +82,7 @@ pub(crate) struct TracePreferences {
     /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
     /// milliseconds since the first frame. Old expressions are dropped on load.
     pub(crate) time_filter_version: u8,
+    #[serde(skip_serializing_if = "FilterGroups::is_default")]
     pub(crate) groups: FilterGroups,
 }
 
