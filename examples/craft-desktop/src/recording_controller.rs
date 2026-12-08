@@ -1,4 +1,4 @@
-//! Durable PCAPNG recording of the live capture, independent of the RAM Trace.
+//! Durable PCAPNG and MDF4 recording of the live capture, independent of the RAM Trace.
 //!
 //! REQ-LOG-006: RAM-only capture and optional durable recording are separate.
 //! REQ-ARCH-013: the capture worker never waits for disk. It only offers
@@ -19,17 +19,22 @@ use std::{
 };
 
 use canexus_core::{
-    can::CanFrame,
+    can::CanId,
     event::ChannelId,
-    ingest::{BatchBudget, SharedBatch},
+    ingest::BatchBudget,
     recording::{
+        mdf4::{
+            rolling::{RollingMdf4Config, RollingMdf4Recorder},
+            Mdf4RecordingConfig, Mdf4Route,
+        },
         pcapng::{
             rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
             PcapNgClock, PcapNgInterface,
         },
         RecordingFailure, RecordingPhase, RecordingStatus,
     },
-    time::{ClockDomainId, TimestampResolution},
+    session::{CaptureBatch, Generation},
+    time::{correlation::ClockCalibration, ClockDomainId, TimestampResolution},
     SourceId,
 };
 
@@ -61,7 +66,8 @@ fn unix_ns_now() -> u64 {
 /// install, inspect or remove the recorder, never across I/O.
 #[derive(Default)]
 pub struct RecordingTap {
-    recorder: Mutex<Option<RollingRecorder>>,
+    recorder: Mutex<Option<ActiveRecorder>>,
+    generation: Mutex<Option<Generation>>,
     /// Unix nanoseconds of tick 0 of the capture clock; zero when not capturing.
     epoch_unix_ns: AtomicU64,
     /// Last observed monotonic upstream loss total.
@@ -107,10 +113,16 @@ impl RecordingTap {
     /// Clears the capture clock mapping (capture not running).
     pub fn reset_epoch(&self) {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
+        *lock(&self.generation) = None;
         self.observed_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
         lock(&self.channels).clear();
         self.awaiting_first_frame.store(false, Ordering::SeqCst);
+    }
+
+    /// Binds subsequent deliveries to the actual capture session.
+    pub fn set_generation(&self, generation: Generation) {
+        *lock(&self.generation) = Some(generation);
     }
 
     /// Declares the desktop channels of the running capture; recordings and
@@ -172,9 +184,11 @@ impl RecordingTap {
     ///
     /// Never blocks on disk. Admission failure fences the recorder, which the
     /// controller reports; the capture path ignores it by design.
-    pub fn submit(&self, batch: &SharedBatch<CanFrame>) {
+    pub fn submit(&self, delivery: &CaptureBatch) {
         if let Some(recorder) = lock(&self.recorder).as_mut() {
-            let _ = recorder.try_submit(batch.clone());
+            if recorder.generation == delivery.generation {
+                recorder.writer.submit(delivery);
+            }
         }
     }
 
@@ -185,23 +199,98 @@ impl RecordingTap {
         let previous = self.observed_loss.swap(total, Ordering::SeqCst);
         if total > previous {
             if let Some(recorder) = lock(&self.recorder).as_mut() {
-                recorder.report_upstream_loss(total - previous);
+                recorder.writer.report_upstream_loss(total - previous);
             }
         }
     }
 
-    fn install(&self, recorder: RollingRecorder) {
+    fn install(&self, recorder: ActiveRecorder) -> Result<(), ActiveRecorder> {
+        let generation = lock(&self.generation);
+        if *generation != Some(recorder.generation) {
+            return Err(recorder);
+        }
         *lock(&self.recorder) = Some(recorder);
+        Ok(())
     }
 
-    fn take(&self) -> Option<RollingRecorder> {
+    fn take(&self) -> Option<ActiveRecorder> {
         lock(&self.recorder).take()
     }
 
     fn sample(&self) -> Option<(RecordingStatus, Counters)> {
         lock(&self.recorder)
             .as_ref()
-            .map(|recorder| (recorder.status(), Counters::sample(recorder)))
+            .map(|recorder| {
+                (recorder.writer.status(), Counters::sample(&recorder.writer))
+            })
+    }
+}
+
+/// File format selected before a recording starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RecordingFormat {
+    /// Preserve original CAN timestamp and source metadata.
+    #[default]
+    Pcapng,
+    /// Native ASAM MDF4 bus logging on the capture's relative clock.
+    Mdf4,
+}
+
+struct ActiveRecorder {
+    generation: Generation,
+    writer: Writer,
+}
+
+enum Writer {
+    Pcapng(RollingRecorder),
+    Mdf4(RollingMdf4Recorder),
+}
+
+impl Writer {
+    fn submit(&mut self, delivery: &CaptureBatch) {
+        match self {
+            Self::Pcapng(writer) => {
+                let _ = writer.try_submit(delivery.batch.clone());
+            }
+            Self::Mdf4(writer) => {
+                let _ = writer.try_submit(CaptureBatch {
+                    generation: delivery.generation,
+                    batch: delivery.batch.clone(),
+                });
+            }
+        }
+    }
+
+    fn report_upstream_loss(&mut self, count: u64) {
+        match self {
+            Self::Pcapng(writer) => {
+                writer.report_upstream_loss(count);
+            }
+            Self::Mdf4(writer) => {
+                writer.report_upstream_loss(count);
+            }
+        }
+    }
+
+    fn status(&self) -> RecordingStatus {
+        match self {
+            Self::Pcapng(writer) => writer.status(),
+            Self::Mdf4(writer) => writer.status(),
+        }
+    }
+
+    fn finish(&mut self, timeout: Duration) -> RecordingStatus {
+        match self {
+            Self::Pcapng(writer) => writer.finish(timeout),
+            Self::Mdf4(writer) => writer.finish(timeout),
+        }
+    }
+
+    fn publish_completion(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Pcapng(writer) => writer.publish_completion(),
+            Self::Mdf4(writer) => writer.publish_completion(),
+        }
     }
 }
 
@@ -250,8 +339,10 @@ pub enum RecordingPhaseView {
 /// Counters of one recording run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counters {
-    /// Frames handed to the PCAPNG encoder.
+    /// Frames handed to the selected format encoder.
     pub frames: u64,
+    /// Frames intentionally excluded by the independent recording filter.
+    pub filtered: u64,
     /// Bytes in sealed and active segments.
     pub bytes: u64,
     /// Sealed segments plus the active one.
@@ -261,15 +352,35 @@ pub struct Counters {
 }
 
 impl Counters {
-    fn sample(recorder: &RollingRecorder) -> Self {
-        let segments = recorder.segment_status();
+    fn sample(recorder: &Writer) -> Self {
+        let (frames, filtered, sealed_bytes, active_bytes, sealed_segments) = match recorder {
+            Writer::Pcapng(writer) => {
+                let s = writer.segment_status();
+                (
+                    s.encoded_events,
+                    s.filtered_events,
+                    s.sealed_bytes,
+                    s.active_bytes,
+                    s.sealed_segments,
+                )
+            }
+            Writer::Mdf4(writer) => {
+                let s = writer.progress();
+                (
+                    s.recorded_events,
+                    s.filtered_events,
+                    s.sealed_bytes,
+                    s.active_bytes,
+                    s.sealed_segments,
+                )
+            }
+        };
         let status = recorder.status();
         Self {
-            frames: segments.encoded_events,
-            bytes: segments.sealed_bytes.saturating_add(segments.active_bytes),
-            segments: segments
-                .sealed_segments
-                .saturating_add(u64::from(segments.active_bytes != 0)),
+            frames,
+            filtered,
+            bytes: sealed_bytes.saturating_add(active_bytes),
+            segments: sealed_segments.saturating_add(u64::from(active_bytes != 0)),
             lost: status
                 .rejected_events
                 .saturating_add(status.upstream_lost_events),
@@ -300,7 +411,7 @@ enum State {
     /// Directory creation and recorder start run on a worker thread.
     Starting {
         directory: PathBuf,
-        result: Arc<Mutex<Option<Result<RollingRecorder, String>>>>,
+        result: Arc<Mutex<Option<Result<ActiveRecorder, String>>>>,
     },
     Recording {
         directory: PathBuf,
@@ -349,6 +460,10 @@ pub struct RecordingController {
     /// Editable output base directory (a new subdirectory is created per run).
     pub directory_text: String,
     settings: RecordingSettings,
+    pub(crate) format: RecordingFormat,
+    pub(crate) filter: CanRecordingFilter,
+    pub(crate) filter_id: String,
+    pub(crate) extended_id: bool,
     state: State,
     runs: u32,
     /// A stop arrived while the recorder was still starting: applied as soon
@@ -376,10 +491,62 @@ impl RecordingController {
             tap,
             directory_text: default_directory().display().to_string(),
             settings,
+            format: RecordingFormat::default(),
+            filter: CanRecordingFilter::default(),
+            filter_id: String::new(),
+            extended_id: false,
             state: State::Idle,
             runs: 0,
             stop_when_started: false,
         }
+    }
+
+    /// Available recording channels, independent of Trace view selection.
+    pub(crate) fn channels(&self) -> Vec<u32> {
+        self.tap.channels()
+    }
+
+    /// The policy for the next run (immutable while recording).
+    pub(crate) fn rollover(&self) -> RolloverPolicy {
+        self.settings.rollover
+    }
+
+    /// Updates the next recording's rollover policy.
+    pub(crate) fn set_rollover(&mut self, policy: RolloverPolicy) {
+        if !self.is_busy() {
+            self.settings.rollover = policy;
+        }
+    }
+
+    /// Validates the exact ID selection; blank means every ID.
+    pub(crate) fn selected_filter(&self) -> Result<CanRecordingFilter, String> {
+        let text = self.filter_id.trim();
+        let mut filter = self.filter;
+        filter.id = if text.is_empty() {
+            None
+        } else {
+            let digits = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text);
+            let value = u32::from_str_radix(digits, 16)
+                .map_err(|_| "Recording ID must be hexadecimal".to_owned())?;
+            Some(
+                if self.extended_id {
+                    CanId::extended(value)
+                } else {
+                    u16::try_from(value).ok().and_then(CanId::standard)
+                }
+                .ok_or_else(|| "Recording ID exceeds the selected CAN ID width".to_owned())?,
+            )
+        };
+        if filter
+            .channel
+            .is_some_and(|channel| !self.channels().contains(&channel.get()))
+        {
+            return Err("Recording channel is not available in this capture".into());
+        }
+        Ok(filter)
     }
 
     /// True while batches are being accepted.
@@ -434,6 +601,17 @@ impl RecordingController {
             );
             return;
         };
+        let Some(generation) = *lock(&self.tap.generation) else {
+            self.state = failed("Capture generation is unavailable".into());
+            return;
+        };
+        let filter = match self.selected_filter() {
+            Ok(filter) => filter,
+            Err(error) => {
+                self.state = failed(error);
+                return;
+            }
+        };
         let capture_clock = self.tap.clock();
         self.runs = self.runs.saturating_add(1);
         let stamp = anchor_unix_ns / 1_000_000_000;
@@ -444,24 +622,10 @@ impl RecordingController {
             anchor_ticks: capture_clock.anchor_ticks,
             anchor_unix_ns,
         };
-        let config = RollingConfig {
-            directory: directory.clone(),
-            interfaces: self
-                .tap
-                .channels()
-                .into_iter()
-                .map(|channel| PcapNgInterface {
-                    source: SOURCE,
-                    channel: ChannelId::new(channel),
-                    clock,
-                })
-                .collect(),
-            filter: CanRecordingFilter::default(),
-            rollover: self.settings.rollover,
-            buffer_budget: budget,
-            queue_batches: self.settings.queue_batches,
-            max_events_per_batch: self.settings.max_events_per_batch,
-        };
+        let channels = self.tap.channels();
+        let settings = self.settings;
+        let format = self.format;
+        let destination = directory.clone();
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
         let spawned = thread::Builder::new()
@@ -470,9 +634,65 @@ impl RecordingController {
                 let outcome = fs::create_dir_all(&base)
                     .map_err(|error| format!("Cannot use output directory {base}: {error}"))
                     .and_then(|()| {
-                        let place = config.directory.display().to_string();
-                        RollingRecorder::start(config)
-                            .map_err(|error| format!("Cannot start recording in {place}: {error}"))
+                        let place = destination.display().to_string();
+                        let writer = match format {
+                            RecordingFormat::Pcapng => RollingRecorder::start(RollingConfig {
+                                directory: destination,
+                                interfaces: channels
+                                    .into_iter()
+                                    .map(|channel| PcapNgInterface {
+                                        source: SOURCE,
+                                        channel: ChannelId::new(channel),
+                                        clock,
+                                    })
+                                    .collect(),
+                                filter,
+                                rollover: settings.rollover,
+                                buffer_budget: budget,
+                                queue_batches: settings.queue_batches,
+                                max_events_per_batch: settings.max_events_per_batch,
+                            })
+                            .map(Writer::Pcapng),
+                            RecordingFormat::Mdf4 => {
+                                // A single native capture clock, not a UTC or
+                                // cross-device synchronization assertion.
+                                let reference = generation.clock_epoch(CLOCK_DOMAIN);
+                                let routes = channels
+                                    .into_iter()
+                                    .map(|channel| Mdf4Route {
+                                        source: SOURCE,
+                                        channel: ChannelId::new(channel),
+                                        output_channel: ChannelId::new(channel),
+                                        calibration: ClockCalibration {
+                                            source: reference,
+                                            source_resolution: capture_clock.resolution,
+                                            reference,
+                                            anchor_tick: capture_clock.anchor_ticks,
+                                            anchor_ns: 0,
+                                            rate: capture_clock.resolution,
+                                            valid_ticks: capture_clock.anchor_ticks..=u64::MAX,
+                                            uncertainty_ns: 0,
+                                        },
+                                    })
+                                    .collect();
+                                RollingMdf4Recorder::start(RollingMdf4Config {
+                                    recording: Mdf4RecordingConfig {
+                                        destination,
+                                        generation,
+                                        reference,
+                                        routes,
+                                        filter,
+                                        buffer_budget: budget,
+                                        queue_batches: settings.queue_batches,
+                                        max_events_per_batch: settings.max_events_per_batch,
+                                    },
+                                    rollover: settings.rollover,
+                                })
+                                .map(Writer::Mdf4)
+                            }
+                        }
+                        .map_err(|error| format!("Cannot start recording in {place}: {error}"))?;
+                        Ok(ActiveRecorder { generation, writer })
                     });
                 *lock(&slot) = Some(outcome);
             });
@@ -503,22 +723,22 @@ impl RecordingController {
             };
             return;
         };
-        let last = Counters::sample(&recorder);
+        let last = Counters::sample(&recorder.writer);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
         let spawned = thread::Builder::new()
             .name("recording-finalize".into())
             .spawn(move || {
-                let status = recorder.finish(FINISH_TIMEOUT);
+                let status = recorder.writer.finish(FINISH_TIMEOUT);
                 let mut error = status_error(status);
                 if error.is_none() && status.phase == RecordingPhase::Complete {
-                    if let Err(failure) = recorder.publish_completion() {
+                    if let Err(failure) = recorder.writer.publish_completion() {
                         error = Some(format!("completion marker not written: {failure}"));
                     }
                 } else if error.is_none() {
                     error = Some("recording did not complete".into());
                 }
-                let counters = Counters::sample(&recorder);
+                let counters = Counters::sample(&recorder.writer);
                 *lock(&slot) = Some(Final { counters, error });
             });
         self.state = match spawned {
@@ -543,7 +763,20 @@ impl RecordingController {
                 match finished {
                     Some(Ok(recorder)) => {
                         let directory = directory.clone();
-                        self.tap.install(recorder);
+                        if let Err(recorder) = self.tap.install(recorder) {
+                            let _ = thread::Builder::new()
+                                .name("recording-release".into())
+                                .spawn(move || drop(recorder));
+                            self.stop_when_started = false;
+                            self.state = State::Done {
+                                directory: Some(directory),
+                                counters: Counters::default(),
+                                error: Some(
+                                    "Capture ended or changed while starting recording".into(),
+                                ),
+                            };
+                            return;
+                        }
                         self.state = State::Recording { directory };
                         if std::mem::take(&mut self.stop_when_started) {
                             self.stop();
@@ -892,6 +1125,74 @@ mod tests {
         let ram = rig.finish();
         assert!(ram.error.is_none());
         assert_eq!(ram.receiver_loss, 0);
+    }
+
+    #[test]
+    fn native_mdf4_filter_reopens_without_conversion() {
+        use canexus_core::recording::replay::FrameSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 64 * 1024);
+        controller.format = RecordingFormat::Mdf4;
+        controller.filter.channel = Some(ChannelId::new(0));
+        start_recording(&mut controller, &rig);
+        assert_eq!(
+            controller.view().phase,
+            RecordingPhaseView::Recording,
+            "{:?}",
+            controller.view()
+        );
+        wait_until("filtered MDF4 frames", || {
+            controller.poll();
+            let counters = controller.view().counters;
+            counters.frames >= 8 && counters.filtered >= 1
+        });
+        controller.stop();
+        let ram = rig.finish();
+        wait_until("MDF4 finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+        assert_eq!(view.counters.lost, 0);
+        assert!(ram.rows.iter().any(|event| event.channel.get() == 1));
+        let opened = open_recording(
+            &view.directory.unwrap(),
+            &CancelToken::new(),
+            &Arc::new(Progress::default()),
+        )
+        .unwrap();
+        assert_eq!(opened.frames, view.counters.frames);
+        let mut source = opened.source;
+        let mut count = 0;
+        while let Some(frame) = source.next_frame().unwrap() {
+            assert_eq!(frame.observed.channel.get(), 0);
+            count += 1;
+        }
+        assert_eq!(count, view.counters.frames);
+    }
+
+    #[test]
+    fn exact_recording_filter_distinguishes_standard_and_extended_ids() {
+        let mut controller = RecordingController::new(RecordingTap::new());
+        controller.filter_id = "0x123".into();
+        assert_eq!(
+            controller.selected_filter().unwrap().id,
+            CanId::standard(0x123)
+        );
+        controller.extended_id = true;
+        assert_eq!(
+            controller.selected_filter().unwrap().id,
+            CanId::extended(0x123)
+        );
+        controller.filter_id = "20000000".into();
+        assert!(controller.selected_filter().is_err());
+        controller.filter_id.clear();
+        assert_eq!(controller.selected_filter().unwrap().id, None);
+        controller.filter.channel = Some(ChannelId::new(99));
+        assert!(controller.selected_filter().is_err());
     }
 
     #[test]

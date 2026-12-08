@@ -1733,6 +1733,7 @@ fn run(
     let mut time_origins = crate::trace_format::TimeOrigins::default();
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
+    tap.set_generation(input.generation());
     let mut hw = match (source, capture_runtime.bound.as_ref()) {
         (CaptureSource::Hardware(_), Some(authorized)) => {
             match start_hardware(authorized, &input, &config, &budget, command)? {
@@ -1974,7 +1975,7 @@ fn run(
                         &mut spill,
                     )?;
                 }
-                tap.submit(&delivery.batch);
+                tap.submit(&delivery);
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 trigger_runtime.feed(&delivery.batch);
@@ -2067,7 +2068,7 @@ fn run(
                     &mut spill,
                 )?;
             }
-            tap.submit(&delivery.batch);
+            tap.submit(&delivery);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             trigger_runtime.feed(&delivery.batch);
@@ -2076,6 +2077,14 @@ fn run(
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
+    let rejected = final_status
+        .sources
+        .first()
+        .map_or(0, |source| source.ingest.rejected_events);
+    let dropped = receiver
+        .status()
+        .map_or(0, |status| status.delivery.dropped_events);
+    tap.note_loss(rejected.saturating_add(dropped));
     // Final (not live) snapshot; an early error return publishes it on drop.
     drop(bus_stats);
     if let Some(spill) = &spill {

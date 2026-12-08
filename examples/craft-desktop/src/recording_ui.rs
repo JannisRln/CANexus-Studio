@@ -10,6 +10,8 @@ use std::{
 };
 
 use canexus_core::{
+    can::CanFormat,
+    event::{ChannelId, EventDirection},
     ingest::BatchBudget,
     recording::replay::{ReplayState, Speed},
 };
@@ -18,7 +20,9 @@ use eframe::egui;
 use crate::{
     capture::{PageRequests, Snapshot},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
-    recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
+    recording_controller::{
+        RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
+    },
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
 };
@@ -135,7 +139,7 @@ impl RecordingUi {
     /// its final drain; the recorder is finalized only after that, so the last
     /// delivered batches are never lost.
     pub fn tick(&mut self, capture_alive: bool) -> Option<ViewChange> {
-        if !capture_alive && self.controller.is_recording() {
+        if !capture_alive && (self.controller.is_recording() || self.controller.is_starting()) {
             self.controller.stop();
         }
         self.controller.poll();
@@ -183,6 +187,9 @@ impl RecordingUi {
         if self.controller.directory_text.trim().is_empty() {
             return LoggingOutcome::NoDirectory;
         }
+        if self.controller.selected_filter().is_err() {
+            return LoggingOutcome::Unavailable;
+        }
         match recorder_budget {
             Some(budget) if capture_running => {
                 self.controller.start(budget);
@@ -228,6 +235,7 @@ impl RecordingUi {
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
     ) {
+        self.recording_settings(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label("Record to");
             ui.add_enabled(
@@ -240,7 +248,7 @@ impl RecordingUi {
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
-            if self.controller.is_recording() {
+            if self.controller.is_recording() || self.controller.is_starting() {
                 if ui.button("Stop recording").clicked() {
                     self.controller.stop();
                 }
@@ -249,6 +257,8 @@ impl RecordingUi {
                     Some("Recording is finalizing.")
                 } else if !capture_running {
                     Some("Start a capture to record it.")
+                } else if self.controller.selected_filter().is_err() {
+                    Some("Correct the recording filter before starting.")
                 } else if recorder_budget.is_none() {
                     Some("Managed RAM profile unavailable.")
                 } else {
@@ -304,6 +314,94 @@ impl RecordingUi {
         });
         if let Some(message) = &self.open_message {
             ui.label(message);
+        }
+    }
+
+    fn recording_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Recording format");
+                ui.selectable_value(
+                    &mut self.controller.format,
+                    RecordingFormat::Pcapng,
+                    "PCAPNG",
+                );
+                ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
+                    .on_hover_text(
+                        "Relative capture time; original source and clock metadata are not stored.",
+                    );
+                let mut policy = self.controller.rollover();
+                let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
+                let mut age = policy.max_duration.unwrap_or_default().as_secs();
+                ui.label("Split MiB (0 = off)");
+                let size_changed = ui
+                    .add(egui::DragValue::new(&mut size).range(0..=1_048_576))
+                    .changed();
+                ui.label("Split seconds (0 = off)");
+                let age_changed = ui
+                    .add(egui::DragValue::new(&mut age).range(0..=604_800))
+                    .changed();
+                if size_changed {
+                    policy.max_bytes = (size != 0).then_some(size * 1_048_576);
+                }
+                if age_changed {
+                    policy.max_duration = (age != 0).then_some(Duration::from_secs(age));
+                }
+                if size_changed || age_changed {
+                    self.controller.set_rollover(policy);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Recording filter (independent of Trace)");
+                let channels = self.controller.channels();
+                let filter = &mut self.controller.filter;
+                egui::ComboBox::from_id_salt("recording-filter-channel")
+                    .selected_text(filter.channel.map_or_else(
+                        || "All channels".to_owned(),
+                        |channel| format!("Channel {}", channel.get() + 1),
+                    ))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.channel, None, "All channels");
+                        for channel in channels {
+                            ui.selectable_value(
+                                &mut filter.channel,
+                                Some(ChannelId::new(channel)),
+                                format!("Channel {}", channel + 1),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_id_salt("recording-filter-format")
+                    .selected_text(match filter.format {
+                        None => "All CAN",
+                        Some(CanFormat::Classic) => "Classic",
+                        Some(CanFormat::Fd) => "FD",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.format, None, "All CAN");
+                        ui.selectable_value(&mut filter.format, Some(CanFormat::Classic), "Classic");
+                        ui.selectable_value(&mut filter.format, Some(CanFormat::Fd), "FD");
+                    });
+                egui::ComboBox::from_id_salt("recording-filter-direction")
+                    .selected_text(match filter.direction {
+                        None => "RX + TX",
+                        Some(EventDirection::Rx) => "RX",
+                        Some(EventDirection::Tx) => "TX",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.direction, None, "RX + TX");
+                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Rx), "RX");
+                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Tx), "TX");
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.controller.filter_id)
+                        .desired_width(90.0)
+                        .hint_text("Any ID (hex)"),
+                );
+                ui.checkbox(&mut self.controller.extended_id, "Extended ID");
+            });
+        });
+        if let Err(error) = self.controller.selected_filter() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
@@ -676,8 +774,9 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         .as_ref()
         .map_or(String::new(), |path| format!("   → {}", path.display()));
     format!(
-        "{state}: {} frames, {:.1} KiB, {} segment(s), {} lost{place}",
+        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost{place}",
         counters.frames,
+        counters.filtered,
         counters.bytes as f64 / 1024.0,
         counters.segments,
         counters.lost,
