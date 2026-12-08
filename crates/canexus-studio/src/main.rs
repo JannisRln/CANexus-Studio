@@ -923,7 +923,9 @@ impl Panels<'_> {
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
             let side = ui
                 .selectable_label(trace.side_tools, "Side tools")
-                .on_hover_text("Move Filters and Columns to a side pane when there is enough space.");
+                .on_hover_text(
+                    "Move Filters and Columns to a side pane when there is enough space.",
+                );
             if *panel == Panel::ComparisonTrace {
                 side.clone().accessible_name("Comparison Side tools");
             }
@@ -2942,9 +2944,8 @@ impl App {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
         if self.palette_open
             && (open_shortcut
-                || ctx.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                }))
+                || ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.close_command_palette(ctx);
             return;
@@ -4403,7 +4404,6 @@ mod tests {
             &[palette_search]
         ));
         assert!(!palette_has_keyboard_focus(None, &[palette_search]));
-
     }
 
     #[test]
