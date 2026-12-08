@@ -376,19 +376,18 @@ try {
         [void] (Wait-NativeWindow $app 'CANexus Studio')
         $child = Wait-NativeWindow $app 'Inspector' -Reachable
         [void] (Wait-Ui $app '^Trace
-)
-        Wait-Text $app '^Stopped
+        Wait-Text $app '^Stopped$'
 
         Assert-FileBytes $layout $original 'Missing monitor startup'
 
         Invoke-Button $app 'Start'
-        Wait-Text $app '^Capturing
+        Wait-Text $app '^Capturing$'
 
         $counterPattern = '^Accepted (\d+)\s+RAM rejected'
         $counter = Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted 8
         $before = [long] ([regex]::Match($counter.Current.Name, $counterPattern).Groups[1].Value)
         Invoke-Button $app 'Save layout'
-        Wait-Text $app '^Layout saved
+        Wait-Text $app '^Layout saved$'
 
         $saved = [IO.File]::ReadAllText($layout) | ConvertFrom-Json
         if ($saved.version -ne 2 -or @($saved.floating).Count -ne 1) {
@@ -404,11 +403,71 @@ try {
         Invoke-Button $app 'Dock floating panels'
         Wait-NativeWindowClosed $app $child
         Assert-DefaultWorkspace $app
-        Wait-Text $app '^Capturing
+        Wait-Text $app '^Capturing$'
 
         [void] (Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted ($before + 2))
         Invoke-Button $app 'Stop'
-        Wait-Text $app '^Stopped
+        Wait-Text $app '^Stopped$'
+
+
+        # The saved native window must also be reachable after a fresh process.
+        $savedBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($layout))
+        $closing = $app
+        $app = $null
+        Close-TestApp $closing
+        Assert-FileBytes $layout $savedBytes 'Exit after redock'
+        $app = Start-IsolatedApp $localState
+        $child = Wait-NativeWindow $app 'Inspector' -Reachable
+        Invoke-Button $app 'Dock floating panels'
+        Wait-NativeWindowClosed $app $child
+        Assert-DefaultWorkspace $app
+        $closing = $app
+        $app = $null
+        Close-TestApp $closing
+        Assert-FileBytes $layout $savedBytes 'Restart after monitor recovery'
+        Write-Output 'PASS missing_monitor: reachable HWND, saved identity, capture continuity, redock, restart.'
+    }
+    finally {
+        Stop-TestApp $app
+    }
+
+}
+finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
+)
+        Wait-Text $app '^Stopped$'
+
+        Assert-FileBytes $layout $original 'Missing monitor startup'
+
+        Invoke-Button $app 'Start'
+        Wait-Text $app '^Capturing$'
+
+        $counterPattern = '^Accepted (\d+)\s+RAM rejected'
+        $counter = Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted 8
+        $before = [long] ([regex]::Match($counter.Current.Name, $counterPattern).Groups[1].Value)
+        Invoke-Button $app 'Save layout'
+        Wait-Text $app '^Layout saved$'
+
+        $saved = [IO.File]::ReadAllText($layout) | ConvertFrom-Json
+        if ($saved.version -ne 2 -or @($saved.floating).Count -ne 1) {
+            throw 'Expected a single persisted native floating window.'
+        }
+        $floating = $saved.floating[0]
+        if ($floating.id -ne 72831 -or @($floating.root.panels).Count -ne 1 -or
+            $floating.root.panels[0] -cne 'inspector' -or
+            $floating.monitor.name -ceq 'removed-display' -or
+            $floating.native[0] -ge 90000) {
+            throw 'Recovery did not persist the connected monitor and original panel identity.'
+        }
+        Invoke-Button $app 'Dock floating panels'
+        Wait-NativeWindowClosed $app $child
+        Assert-DefaultWorkspace $app
+        Wait-Text $app '^Capturing$'
+
+        [void] (Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted ($before + 2))
+        Invoke-Button $app 'Stop'
+        Wait-Text $app '^Stopped$'
 
 
         # The saved native window must also be reachable after a fresh process.
