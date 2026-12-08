@@ -1009,7 +1009,9 @@ fn native_mdf4_four_storage_modes_preserve_independent_history_and_recording() {
         let half = BATCHES / 2;
         for index in 0..BATCHES {
             for offset in 0..BATCH_EVENTS as u64 {
-                input.submit(generation, event(index * BATCH_EVENTS as u64 + offset)).unwrap();
+                input
+                    .submit(generation, event(index * BATCH_EVENTS as u64 + offset))
+                    .unwrap();
             }
             let shown = display.recv_timeout(WAIT).unwrap();
             let logged = recording.recv_timeout(WAIT).unwrap();
@@ -1047,8 +1049,8 @@ fn native_mdf4_four_storage_modes_preserve_independent_history_and_recording() {
             let report = inspect_run(root.recording().as_path(), &cancel).unwrap();
             assert_eq!(report.state, RunState::Committed);
             assert!(report.sealed_segments > 1);
-            let mut reader = RunReader::open(&root.recording(), ReadMode::CommittedOnly, &cancel)
-                .unwrap();
+            let mut reader =
+                RunReader::open(&root.recording(), ReadMode::CommittedOnly, &cancel).unwrap();
             let mut rows = Vec::new();
             while let Some(row) = reader.next_frame(&cancel).unwrap() {
                 rows.push(row);
