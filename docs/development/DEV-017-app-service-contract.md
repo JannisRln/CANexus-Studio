@@ -186,24 +186,64 @@ behavioural change is that `connect` refuses the external kinds `Mcp` and
   always allowed, plugin/MCP denied, unauthenticated MCP denied, limits,
   approvals listing and no persistence across a restart.
 
+## Desktop and CLI migration (DEV-017 migration increment)
+
+Additive core APIs: `PhysicalStarter::release(session)` (default no-op; called
+once per started session after the service removed it and before the typed
+session stops, on authorized stop, owner stop and project close) and
+`AppService::verify_approval(client, session, permission)` (read-only,
+unaudited check used at dispatch time by hosts).
+
+Desktop (`examples/craft-desktop/src/tx_service.rs`, `capture.rs`):
+
+- A desktop `TxAuthority` and `TxGate` live in the service on the capture
+  worker thread. Send panel Arm, Vector "Arm TX (real bus)" (all channels,
+  all-or-nothing), Disarm and Stop all are translated by the worker into
+  `ArmTransmit`, `DisarmTransmit` and `StopAllTx` dispatches of a GUI client.
+  The scheduler/`TxHandle` checks remain a second gate. DEV-DEC-016 holds:
+  never auto-armed, never persisted; engine fault, bus-off and disconnect
+  disarm the engine and revoke the service approvals, and a service disarm or
+  revocation disarms the engine and stops sequences. The 24 h GUI lease is
+  renewed by the worker; it is a host session lease, not a persisted grant.
+- Stop all now also disarms (service semantics). The pre-existing safety flag
+  path stays as the fallback and still works when the service rejects every
+  other command; the authority tolerates a disarm for an endpoint it never or
+  only partly armed.
+- Sequences, trigger TX starts and CANopen SDO check the service approval at
+  dispatch (`StartGate`, `SdoGate`). SDO uses the operation registry with a
+  scope-pinned ticket, so a response after revoke, session change or disarm is
+  rejected.
+- The Vector driver handle is owned by the service session: the
+  `PhysicalStarter` creates it (fail-closed `HardwareRequest::bind` kept),
+  `release` closes it on stop. The worker only borrows it and must not hold it
+  across a service stop.
+- `DesktopTraceProvider` serves bounded pages from the retained Trace history;
+  `DesktopProjectInfoProvider` reports project facts published by the project
+  UI.
+- Test `gui_and_cli_clients_get_equivalent_results_and_audit` shows GUI-kind
+  and CLI-kind clients obtain equivalent results and audit (after normalizing
+  the connect origin).
+
+CLI: `canexus-cli service demo` connects as `Origin::Cli`, starts a virtual
+capture, arms a virtual endpoint through a demo `TxAuthority`, transmits via
+the operation registry, queries the trace through a `TraceProvider`, disarms
+and shows the refused transmit (`crates/canexus-cli/tests/service_demo.rs`).
+
+Script and macro TX: no script or macro transmit entry points exist in the
+repository yet, so nothing was routed; they must use `Origin::Script` /
+`Origin::Macro` clients when they appear.
+
 ## Known gaps (independent review)
 
-- The device open still runs in the desktop worker after the service start,
-  not inside the service, but it is now bound to the authorization: the start
-  hook (`VectorStarter`) binds the hardware request 1:1 to the authorized
-  endpoints (`HardwareRequest::bind`, fail closed before any session exists)
-  and `start_hardware` accepts only the resulting `AuthorizedHardware`, so a
-  different channel or a transmit-capable open under a listen-only grant is
-  refused before any driver load or worker spawn. The service itself still
-  does not own the driver handle. Hardware discovery and TX arming are not
-  service commands.
-- Pending after contract v2 core (follow-up desktop-migration agent): the
-  desktop, CLI, script, macro and plugin entry points do not yet arm through
-  the service (the desktop still uses its own `TxCommand::Arm`), no concrete
-  `TxAuthority`, `TraceProvider` or `ProjectInfoProvider` is wired, and the
-  service-owned driver handle is not done. The statement above that TX arming
-  is not a service command is superseded by contract v2 for adopting callers.
-  No MCP transport exists; `Authenticator` is only the contract hook. The
+- `QueryTrace` has a provider and a CLI demo but no GUI surface; the
+  ProjectInfo facts are a process-global published by the project UI.
+- The SDO gate keeps its own internal service and session; it is not the
+  capture worker's service, so its approvals are not listed with the worker's.
+- Per-start checks use the read-only `verify_approval` and are not audited.
+- Scripts and macros have no transmit entry points yet; plugins receive no
+  active permissions. The plugin manager and host were not touched.
+- Hardware discovery is not a service command.
+- No MCP transport exists; `Authenticator` is only the contract hook. The
   async registry has no worker pool: the host runs workers and delivers
   results. Rate limiting is per client, not global.
 - Audit is volatile and in-process; the rejected ring can still lose old
@@ -212,10 +252,9 @@ behavioural change is that `connect` refuses the external kinds `Mcp` and
 
 ## Remaining DEV-017 acceptance
 
-The command-permission decision (DEV-DEC-021), bounded query services, async
-operation handles, approvals, adapter authentication and limits are implemented
-in the core (contract v2). Still open: migrate remaining GUI/script/plugin/macro
-commands and active TX/diagnostic/calibration entry points to the shared
-boundary without replacing existing scheduler checks. Demonstrate equivalent
-actions from actual independent entry points (core fixtures exist; real GUI/CLI
-adoption is pending) and wire the host providers before MCP. DEV-018..021 remain separate and no full requirement is marked Verified.
+Done in this increment: desktop Arm/Disarm/Stop all, sequences, trigger TX and
+SDO through the service, service-owned driver handle, desktop providers and a
+CLI entry point. Still open: script, macro and plugin entry points; a GUI
+surface for trace and project queries; unifying the SDO gate with the worker's
+service; DEV-018..021 remain separate and no full requirement is marked
+Verified. Real-bus behavior is not verified here (mock driver only).

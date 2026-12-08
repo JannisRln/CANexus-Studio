@@ -1923,9 +1923,8 @@ impl CaptureRuntime {
         if flags & SAFETY_STOP_ALL != 0 {
             self.gate.stop_all(&mut self.service);
             if engine.is_armed() {
-                match hw {
-                    Some(hw) => hw.bridge.disarm(),
-                    None => {}
+                if let Some(hw) = hw {
+                    hw.bridge.disarm();
                 }
                 engine.force_disarm("Stop all also disarmed transmission", now);
             }

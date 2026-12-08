@@ -244,13 +244,6 @@ impl TxGate {
         }
     }
 
-    /// The endpoints this gate arms.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn endpoints(&self) -> &[TxEndpoint] {
-        &self.endpoints
-    }
-
     /// The GUI client, once it connected (an arm connects it).
     #[must_use]
     pub fn client(&self) -> Option<ClientHandle> {
@@ -894,17 +887,13 @@ mod tests {
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
     use canexus_core::{
-        app_service::{
-            AuditAction, PhysicalSelection, PhysicalStartError, PhysicalStartRequest,
-            PhysicalStarter,
-        },
+        app_service::{PhysicalStartError, PhysicalStartRequest, PhysicalStarter},
         can::{CanFrameFlags, CanId},
         event::ChannelId,
         session::{
             provider::{StartedProvider, Transport},
             CaptureSession,
         },
-        trace_history::{HistoryLimits, TraceHistory},
         transmit::sequence::{SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout},
         trigger::{Condition, FrameCondition, IdMatch},
         SourceId,
@@ -1007,7 +996,6 @@ mod tests {
     struct Rig {
         service: AppService,
         gate: TxGate,
-        shared: Arc<GateShared>,
         engine: TxEngine,
         project: ProjectHandle,
         session: SessionHandle,
@@ -1065,7 +1053,6 @@ mod tests {
         Rig {
             service,
             gate,
-            shared,
             engine: TxEngine::new(),
             project,
             session,
@@ -1114,8 +1101,7 @@ mod tests {
         Rig {
             service,
             gate,
-            shared,
-            engine: TxEngine::with_target(&target),
+            engine: TxEngine::new(),
             project,
             session,
             ports,
