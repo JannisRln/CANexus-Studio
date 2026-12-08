@@ -25,7 +25,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
         Arc,
     },
@@ -168,6 +168,7 @@ pub struct Session {
     tx: Option<SyncSender<Operation>>,
     rx: Receiver<Update>,
     pending: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -191,12 +192,14 @@ impl Session {
         let slot = Slot::acquire()?;
         let (tx, requests) = mpsc::sync_channel(1);
         let (updates, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         thread::Builder::new()
             .name("canexus-panel-owner".into())
             .spawn(move || {
                 let _slot = slot;
                 // SAFETY: caller provides the independent native trust contract.
-                let result = unsafe { run(prepare, saved, requests, &updates) };
+                let result = unsafe { run(prepare, saved, requests, &updates, &worker_cancelled) };
                 if let Err(error) = result {
                     let _ = updates.send(Update {
                         result: Err(error),
@@ -210,6 +213,7 @@ impl Session {
             tx: Some(tx),
             rx,
             pending: true,
+            cancelled,
         })
     }
 
@@ -256,6 +260,13 @@ impl Session {
             }
             Err(TryRecvError::Disconnected) => None,
         }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.tx.take();
     }
 }
 
@@ -357,6 +368,7 @@ unsafe fn run<F>(
     saved: Option<Vec<u8>>,
     requests: Receiver<Operation>,
     updates: &SyncSender<Update>,
+    cancelled: &AtomicBool,
 ) -> Result<(), Error>
 where
     F: FnOnce() -> Result<Prepared, Error>,
@@ -368,6 +380,9 @@ where
         trust_path,
         workspace_file,
     } = prepare()?;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if image.manifest().kind() != Kind::Panel
         || image.manifest().capabilities() != Capabilities::default()
     {
@@ -407,6 +422,9 @@ where
     } else {
         Workspace::new(project)
     };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     host.set_enabled(id, true)?;
     let instance = host.open(
         &mut service,
@@ -420,6 +438,9 @@ where
     )?;
     // Always perform explicit shutdown, including invalid schema or receiver loss.
     let outcome: Result<bool, Error> = (|| {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let catalog = Catalog::query(&mut host, &mut service, instance)?;
         bind_visible(&host, &service, &catalog, &mut workspace);
         if updates
@@ -433,6 +454,9 @@ where
             return Ok(false);
         }
         while let Ok(operation) = requests.recv() {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             if matches!(operation, Operation::Shutdown) {
                 return Ok(true);
             }
@@ -444,12 +468,18 @@ where
                     *current = next.unwrap_or_default();
                 }
             }
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             workspace.prune(&host, &service);
             let result = if matches!(operation, Operation::Save) {
-                workspace_file.as_deref().ok_or(Error::InvalidRequest).and_then(|path| {
-                    save_workspace(path, &workspace.encode()?)?;
-                    Ok(None)
-                })
+                workspace_file
+                    .as_deref()
+                    .ok_or(Error::InvalidRequest)
+                    .and_then(|path| {
+                        save_workspace(path, &workspace.encode()?)?;
+                        Ok(None)
+                    })
             } else {
                 apply(operation, &mut host, &mut service, &catalog, &mut workspace)
             };
@@ -516,7 +546,9 @@ fn read_workspace(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     if !regular(&file.metadata().map_err(storage)?) {
         return Err(Error::Storage("workspace is not a regular file".into()));
     }
-    file.take(MAX_WORKSPACE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(storage)?;
+    file.take(MAX_WORKSPACE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(storage)?;
     if bytes.len() > MAX_WORKSPACE_BYTES {
         return Err(Error::Storage("workspace exceeds size limit".into()));
     }
@@ -534,6 +566,8 @@ fn save_workspace(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(storage)?;
     temporary.write_all(bytes).map_err(storage)?;
     temporary.as_file().sync_all().map_err(storage)?;
-    temporary.persist(path).map_err(|error| storage(error.error))?;
+    temporary
+        .persist(path)
+        .map_err(|error| storage(error.error))?;
     Ok(())
 }

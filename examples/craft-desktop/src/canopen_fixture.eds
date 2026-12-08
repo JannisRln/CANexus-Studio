@@ -1,0 +1,46 @@
+[FileInfo]
+FileName=virtual-network.eds
+[DeviceInfo]
+VendorName=CANexus virtual fixture
+Granularity=8
+[2000]
+ParameterName=Position
+DataType=7
+AccessType=rw
+PDOMapping=1
+DefaultValue=$NODEID
+LowLimit=0
+HighLimit=1000
+[2001]
+ParameterName=Fixture node identity
+DataType=7
+AccessType=ro
+DefaultValue=$NODEID
+[1800]
+ParameterName=TPDO communication
+ObjectType=9
+SubNumber=2
+[1800sub0]
+ParameterName=Highest subindex
+DataType=5
+AccessType=ro
+DefaultValue=1
+[1800sub1]
+ParameterName=COB-ID
+DataType=7
+AccessType=rw
+DefaultValue=$NODEID+0x180
+[1A00]
+ParameterName=TPDO mapping
+ObjectType=9
+SubNumber=2
+[1A00sub0]
+ParameterName=Count
+DataType=5
+AccessType=rw
+DefaultValue=1
+[1A00sub1]
+ParameterName=Position mapping
+DataType=7
+AccessType=rw
+DefaultValue=0x20000020

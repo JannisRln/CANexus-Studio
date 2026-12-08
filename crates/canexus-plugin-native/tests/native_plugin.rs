@@ -930,4 +930,38 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert!(root.join("views.json").is_file());
+
+    let mut store = Store::default();
+    store.approve(image.pin().clone()).unwrap();
+    fs::write(&trust_path, store.encode().unwrap()).unwrap();
+    let prepare = {
+        let root = root.clone();
+        let image = Arc::clone(&image);
+        move || {
+            Ok(Prepared {
+                image,
+                trust: Arc::new(RwLock::new(store)),
+                workspace_file: Some(root.join("views.json")),
+                stage_root: root,
+                trust_path: Some(trust_path),
+            })
+        }
+    };
+    // SAFETY: same independently compiled fixture and private stage.
+    let mut restored = unsafe { Session::start(prepare, None) }.unwrap();
+    let startup = poll(&mut restored);
+    assert_eq!(startup.result, Ok(None));
+    let restored_view = &startup.snapshot.as_ref().unwrap().views[0];
+    assert_eq!(restored_view.saved.state(), b"state");
+    assert_eq!(restored_view.saved.placement(), Placement::Floating);
+    let Status::Bound(restored_token) = restored_view.status else {
+        panic!("restored view not bound");
+    };
+    assert_ne!(restored_token, current);
+    restored.submit(Operation::Invoke { token: current, control: "value".into() }).unwrap();
+    assert!(matches!(poll(&mut restored).result, Err(SessionError::Panel(_))));
+    restored.submit(Operation::Invoke { token: restored_token, control: "value".into() }).unwrap();
+    assert_eq!(poll(&mut restored).result, Ok(Some(Reply::Readout("0".into()))));
+    restored.submit(Operation::Shutdown).unwrap();
+    assert!(poll(&mut restored).closed);
 }

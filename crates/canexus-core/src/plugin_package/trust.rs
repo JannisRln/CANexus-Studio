@@ -170,9 +170,11 @@ impl Store {
             return Err(TrustError::Limit);
         }
         let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(Problem::from)?
-            .take(MAX_STORE_BYTES as u64 + 1)
+        let file = File::open(path).map_err(Problem::from)?;
+        if !file.metadata().map_err(Problem::from)?.is_file() {
+            return Err(Problem::NotRegularFile.into());
+        }
+        file.take(MAX_STORE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(Problem::from)?;
         Self::decode(&bytes)

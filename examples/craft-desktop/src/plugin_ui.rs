@@ -2,14 +2,26 @@
 //! the GUI thread. The initial renderer lives in a manager window; the
 //! independent Craft docking adapter is a separate integration gate.
 
-use std::{path::{Path, PathBuf}, sync::{mpsc, Arc, RwLock}, thread, time::Duration};
 use canexus_core::{
-    plugin_host::{panel::{Control, Reply, Status, MAX_VIEWS}, Capabilities, Kind},
-    plugin_package::{self, trust::{Pin, Store}, Sha256Digest, Target},
+    plugin_host::{
+        panel::{Control, Reply, Status, MAX_VIEWS},
+        Capabilities, Kind,
+    },
+    plugin_package::{
+        self,
+        trust::{Pin, Store},
+        Sha256Digest, Target,
+    },
 };
 use canexus_plugin_native::panel_session::{self, Operation, Prepared, Session, Snapshot};
 use canexus_project::{LoadedProject, PluginRequirements, PluginState, Severity};
 use eframe::egui;
+use std::{
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, RwLock},
+    thread,
+    time::Duration,
+};
 
 const MAX_PATH: usize = 4096;
 
@@ -24,14 +36,26 @@ impl From<&LoadedProject> for Project {
         Self {
             file: project.instance.project_file().to_owned(),
             requirements: project.definition.plugins.clone(),
-            invalid: project.diagnostics.iter().any(|d| d.severity == Severity::Error && (d.key_path == "plugins" || d.key_path.starts_with("plugins."))),
+            invalid: project.diagnostics.iter().any(|d| {
+                d.severity == Severity::Error
+                    && (d.key_path == "plugins" || d.key_path.starts_with("plugins."))
+            }),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Config { root: String, trust: String, stage: String }
-struct Paths { root: PathBuf, trust: PathBuf, stage: PathBuf, project: PathBuf }
+struct Config {
+    root: String,
+    trust: String,
+    stage: String,
+}
+struct Paths {
+    root: PathBuf,
+    trust: PathBuf,
+    stage: PathBuf,
+    project: PathBuf,
+}
 
 fn external(path: &str, project: &Path, directory: bool) -> Result<PathBuf, String> {
     let raw = Path::new(path);
@@ -39,13 +63,18 @@ fn external(path: &str, project: &Path, directory: bool) -> Result<PathBuf, Stri
         return Err("Local paths must be absolute and at most 4096 bytes".into());
     }
     let meta = std::fs::symlink_metadata(raw).map_err(|error| error.to_string())?;
-    if meta.file_type().is_symlink() || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+    if meta.file_type().is_symlink()
+        || (directory && !meta.is_dir())
+        || (!directory && !meta.is_file())
+    {
         return Err("Local paths must name real directories or regular files".into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { return Err("Reparse points are not allowed".into()); }
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("Reparse points are not allowed".into());
+        }
     }
     let canonical = std::fs::canonicalize(raw).map_err(|error| error.to_string())?;
     if canonical.starts_with(project) || (directory && project.starts_with(&canonical)) {
@@ -63,7 +92,12 @@ fn paths(project: &Project, config: &Config) -> Result<Paths, String> {
     if root.starts_with(&stage) || stage.starts_with(&root) || trust.starts_with(&root) {
         return Err("Use separate package, trust and stage locations".into());
     }
-    Ok(Paths { root, trust, stage, project: file })
+    Ok(Paths {
+        root,
+        trust,
+        stage,
+        project: file,
+    })
 }
 
 fn workspace_file(paths: &Paths, id: &str) -> PathBuf {
@@ -72,11 +106,18 @@ fn workspace_file(paths: &Paths, id: &str) -> PathBuf {
     identity.extend_from_slice(&(path.len() as u64).to_le_bytes());
     identity.extend_from_slice(path);
     identity.extend_from_slice(id.as_bytes());
-    paths.stage.join(format!("views-{}.json", Sha256Digest::of(&identity)))
+    paths
+        .stage
+        .join(format!("views-{}.json", Sha256Digest::of(&identity)))
 }
 
 #[derive(Clone)]
-struct Row { id: String, status: String, pin: Option<Pin>, activatable: bool }
+struct Row {
+    id: String,
+    status: String,
+    pin: Option<Pin>,
+    activatable: bool,
+}
 
 fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
     let paths = paths(project, config)?;
@@ -84,21 +125,48 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
     let catalog = plugin_package::discover(&[paths.root])
         .map_err(|error| format!("{:?}: {:?}", error.path, error.problem))?;
     let trust = Store::load(&paths.trust).map_err(|error| format!("Local trust: {error:?}"))?;
-    Ok(project.requirements.resolve(&catalog, target, &trust).into_iter().map(|row| {
-        let id = row.requirement.id().to_owned();
-        match row.state {
-            PluginState::Unavailable(error) => Row { id, status: format!("{error:?}"), pin: None, activatable: false },
-            PluginState::Available { pin, approved } => {
-                let package = catalog.resolve(row.requirement.requirement(), target).expect("same catalog resolution");
-                let eligible = package.manifest().kind() == Kind::Panel && package.manifest().capabilities() == Capabilities::default();
-                let [a,b,c] = pin.version();
-                Row {
-                    id, status: format!("{a}.{b}.{c} · {} · {}", if approved { "Approved metadata" } else { "Unapproved" }, if eligible { "Command-only panel" } else { "Runtime integration not available" }),
-                    pin: Some(pin), activatable: approved && eligible && !project.invalid,
+    Ok(project
+        .requirements
+        .resolve(&catalog, target, &trust)
+        .into_iter()
+        .map(|row| {
+            let id = row.requirement.id().to_owned();
+            match row.state {
+                PluginState::Unavailable(error) => Row {
+                    id,
+                    status: format!("{error:?}"),
+                    pin: None,
+                    activatable: false,
+                },
+                PluginState::Available { pin, approved } => {
+                    let package = catalog
+                        .resolve(row.requirement.requirement(), target)
+                        .expect("same catalog resolution");
+                    let eligible = package.manifest().kind() == Kind::Panel
+                        && package.manifest().capabilities() == Capabilities::default();
+                    let [a, b, c] = pin.version();
+                    Row {
+                        id,
+                        status: format!(
+                            "{a}.{b}.{c} · {} · {}",
+                            if approved {
+                                "Approved metadata"
+                            } else {
+                                "Unapproved"
+                            },
+                            if eligible {
+                                "Command-only panel"
+                            } else {
+                                "Runtime integration not available"
+                            }
+                        ),
+                        pin: Some(pin),
+                        activatable: approved && eligible && !project.invalid,
+                    }
                 }
             }
-        }
-    }).collect())
+        })
+        .collect())
 }
 
 fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel_session::Error> {
@@ -108,17 +176,27 @@ fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel
     let catalog = plugin_package::discover(std::slice::from_ref(&paths.root))
         .map_err(|error| fail(format!("Catalog: {:?}", error.problem)))?;
     let trust = Store::load(&paths.trust).map_err(|error| fail(format!("Trust: {error:?}")))?;
-    let image = project.requirements.prepare(pin.id(), &catalog, target, &trust)
+    let image = project
+        .requirements
+        .prepare(pin.id(), &catalog, target, &trust)
         .map_err(|error| fail(format!("Preparation: {error:?}")))?;
-    if image.pin() != &pin { return Err(fail("Package identity changed; scan again".into())); }
+    if image.pin() != &pin {
+        return Err(fail("Package identity changed; scan again".into()));
+    }
     Ok(Prepared {
         workspace_file: Some(workspace_file(&paths, pin.id())),
-        image: Arc::new(image), trust: Arc::new(RwLock::new(trust)),
-        stage_root: paths.stage, trust_path: Some(paths.trust),
+        image: Arc::new(image),
+        trust: Arc::new(RwLock::new(trust)),
+        stage_root: paths.stage,
+        trust_path: Some(paths.trust),
     })
 }
 
-struct ScanJob { generation: u64, config: Config, receiver: mpsc::Receiver<Result<Vec<Row>, String>> }
+struct ScanJob {
+    generation: u64,
+    config: Config,
+    receiver: mpsc::Receiver<Result<Vec<Row>, String>>,
+}
 
 pub(crate) struct PluginUi {
     open: bool,
@@ -138,18 +216,37 @@ pub(crate) struct PluginUi {
 
 impl PluginUi {
     pub(crate) fn new() -> Self {
-        let config = crate::workspace_layout::state_dir().map(|dir| Config {
-            root: dir.join("plugins").display().to_string(),
-            trust: dir.join("plugin-trust.json").display().to_string(),
-            stage: dir.join("plugin-stage").display().to_string(),
-        }).unwrap_or_default();
-        Self { open: false, project: None, generation: 0, config, rows: Vec::new(), scanned: false, consent: false, job: None, session: None, snapshot: None, message: None, last_reply: None, pending_reply: None }
+        let config = crate::workspace_layout::state_dir()
+            .map(|dir| Config {
+                root: dir.join("plugins").display().to_string(),
+                trust: dir.join("plugin-trust.json").display().to_string(),
+                stage: dir.join("plugin-stage").display().to_string(),
+            })
+            .unwrap_or_default();
+        Self {
+            open: false,
+            project: None,
+            generation: 0,
+            config,
+            rows: Vec::new(),
+            scanned: false,
+            consent: false,
+            job: None,
+            session: None,
+            snapshot: None,
+            message: None,
+            last_reply: None,
+            pending_reply: None,
+        }
     }
 
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
         self.session = None;
         self.snapshot = None;
-        self.generation = self.generation.checked_add(1).expect("project generation exhausted");
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("project generation exhausted");
         self.project = project.map(Project::from);
         self.rows.clear();
         self.scanned = false;
@@ -158,20 +255,35 @@ impl PluginUi {
         self.last_reply = None;
         self.pending_reply = None;
     }
-    pub(crate) fn open(&mut self) { self.open = true; }
+    pub(crate) fn open(&mut self) {
+        self.open = true;
+    }
 
     fn start_scan(&mut self) {
-        let Some(project) = self.project.clone() else { return; };
-        if self.job.is_some() || self.session.is_some() { return; }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if self.job.is_some() || self.session.is_some() {
+            return;
+        }
         let config = self.config.clone();
         let worker_config = config.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
-        match thread::Builder::new().name("canexus-plugin-catalog".into()).spawn(move || {
-            let _ = sender.send(scan(&project, &worker_config));
-        }) {
+        match thread::Builder::new()
+            .name("canexus-plugin-catalog".into())
+            .spawn(move || {
+                let _ = sender.send(scan(&project, &worker_config));
+            }) {
             Ok(_) => {
-                self.job = Some(ScanJob { generation: self.generation, config, receiver });
-                self.rows.clear(); self.scanned = false; self.consent = false; self.message = None;
+                self.job = Some(ScanJob {
+                    generation: self.generation,
+                    config,
+                    receiver,
+                });
+                self.rows.clear();
+                self.scanned = false;
+                self.consent = false;
+                self.message = None;
             }
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -187,28 +299,41 @@ impl PluginUi {
             if let Some(result) = result {
                 let current = job.generation == self.generation && job.config == self.config;
                 self.job = None;
-                if current { match result {
-                    Ok(rows) => { self.rows = rows; self.scanned = true; }
-                    Err(error) => self.message = Some(error),
-                }}
+                if current {
+                    match result {
+                        Ok(rows) => {
+                            self.rows = rows;
+                            self.scanned = true;
+                        }
+                        Err(error) => self.message = Some(error),
+                    }
+                }
             }
         }
         if let Some(update) = self.session.as_mut().and_then(Session::poll) {
-            if let Some(snapshot) = update.snapshot { self.snapshot = Some(snapshot); }
+            if let Some(snapshot) = update.snapshot {
+                self.snapshot = Some(snapshot);
+            }
             match update.result {
                 Ok(Some(reply)) => {
                     let text = match reply {
                         Reply::Readout(text) => text,
                         Reply::Command(bytes) => format!("{bytes:02X?}"),
                     };
-                    if let Some((view, control)) = self.pending_reply.take() { self.last_reply = Some((view, control, text)); }
+                    if let Some((view, control)) = self.pending_reply.take() {
+                        self.last_reply = Some((view, control, text));
+                    }
                     self.message = None;
                 }
                 Ok(None) => self.message = None,
                 Err(error) => self.message = Some(format!("{error:?}")),
             }
             self.pending_reply = None;
-            if update.closed { self.session = None; self.snapshot = None; self.consent = false; }
+            if update.closed {
+                self.session = None;
+                self.snapshot = None;
+                self.consent = false;
+            }
         }
         if self.job.is_some() || self.session.as_ref().is_some_and(Session::busy) {
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -216,54 +341,114 @@ impl PluginUi {
     }
 
     fn activate(&mut self, pin: Pin) {
-        if !self.consent || self.session.is_some() || !self.scanned { return; }
-        let Some(project) = self.project.clone() else { return; };
-        if project.invalid || !self.rows.iter().any(|row| row.activatable && row.pin.as_ref() == Some(&pin)) { return; }
+        if !self.consent || self.session.is_some() || !self.scanned {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if project.invalid
+            || !self
+                .rows
+                .iter()
+                .any(|row| row.activatable && row.pin.as_ref() == Some(&pin))
+        {
+            return;
+        }
         let config = self.config.clone();
         // SAFETY: explicit local-owner consent is tied to the exact approved
         // pin; preparation rechecks identity and external protected staging.
         // Native code and its dependencies are trusted, not sandboxed.
         match unsafe { Session::start(move || prepare(project, config, pin), None) } {
-            Ok(session) => { self.session = Some(session); self.snapshot = None; self.message = None; self.last_reply = None; }
+            Ok(session) => {
+                self.session = Some(session);
+                self.snapshot = None;
+                self.message = None;
+                self.last_reply = None;
+            }
             Err(error) => self.message = Some(format!("{error:?}")),
         }
         self.consent = false;
     }
 
-    fn submit(&mut self, operation: Operation, reply: Option<(String,String)>) {
+    fn submit(&mut self, operation: Operation, reply: Option<(String, String)>) {
         if let Some(session) = self.session.as_mut() {
             match session.submit(operation) {
-                Ok(()) => { self.pending_reply = reply; self.message = None; }
+                Ok(()) => {
+                    if reply.is_none() {
+                        self.last_reply = None;
+                    }
+                    self.pending_reply = reply;
+                    self.message = None;
+                }
                 Err(error) => self.message = Some(format!("{error:?}")),
             }
         }
     }
 
     pub(crate) fn window(&mut self, ctx: &egui::Context) {
-        if !self.open { return; }
+        if !self.open {
+            return;
+        }
         let mut open = self.open;
-        egui::Window::new("Plugin Manager").open(&mut open).default_width(620.0)
-            .show(ctx, |ui| { egui::ScrollArea::vertical().show(ui, |ui| self.render(ui)); });
+        egui::Window::new("Plugin Manager")
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
+            });
         self.open = open;
     }
 
     fn render(&mut self, ui: &mut egui::Ui) {
-        let Some(project) = &self.project else { ui.label("Open a CANexus project before resolving plugin dependencies."); return; };
+        let Some(project) = &self.project else {
+            ui.label("Open a CANexus project before resolving plugin dependencies.");
+            return;
+        };
         ui.label(format!("Project: {}", project.file.display()));
-        if project.invalid { ui.label("Invalid plugin declarations; activation blocked."); }
-        if project.requirements.is_empty() { ui.label("No plugin dependencies declared in canexus.toml."); }
+        if project.invalid {
+            ui.label("Invalid plugin declarations; activation blocked.");
+        }
+        if project.requirements.is_empty() {
+            ui.label("No plugin dependencies declared in canexus.toml.");
+        }
         let active = self.session.is_some();
         let busy = self.session.as_ref().is_some_and(Session::busy);
         let before = self.config.clone();
         ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
-            for (label, text) in [("Installed package root", &mut self.config.root), ("Local approval file", &mut self.config.trust), ("Private local stage/state directory", &mut self.config.stage)] {
+            for (label, text) in [
+                ("Installed package root", &mut self.config.root),
+                ("Local approval file", &mut self.config.trust),
+                (
+                    "Private local stage/state directory",
+                    &mut self.config.stage,
+                ),
+            ] {
                 ui.label(label);
-                ui.add(egui::TextEdit::singleline(text).char_limit(MAX_PATH).desired_width(520.0));
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .char_limit(MAX_PATH)
+                        .desired_width(520.0),
+                );
             }
         });
-        if before != self.config { self.scanned = false; self.rows.clear(); self.consent = false; }
-        if ui.add_enabled(!active && self.job.is_none(), egui::Button::new("Scan plugin requirements")).clicked() { self.start_scan(); }
-        if self.job.is_some() { ui.spinner(); }
+        if before != self.config {
+            self.scanned = false;
+            self.rows.clear();
+            self.consent = false;
+        }
+        if ui
+            .add_enabled(
+                !active && self.job.is_none(),
+                egui::Button::new("Scan plugin requirements"),
+            )
+            .clicked()
+        {
+            self.start_scan();
+        }
+        if self.job.is_some() {
+            ui.spinner();
+        }
         ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No capture or transmit permissions are available here.");
         ui.add_enabled_ui(self.scanned && !active, |ui| {
             ui.checkbox(&mut self.consent, "I trust the selected native binary, all dependencies and ABI, and control the protected local stage directory.");
@@ -272,24 +457,53 @@ impl PluginUi {
         for row in &self.rows {
             ui.push_id(&row.id, |ui| {
                 ui.group(|ui| {
-                    ui.strong(&row.id); ui.label(&row.status);
+                    ui.strong(&row.id);
+                    ui.label(&row.status);
                     if let Some(pin) = &row.pin {
                         ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
-                        if ui.add_enabled(row.activatable && self.consent && !active, egui::Button::new("Activate")).clicked() { selected = Some(pin.clone()); }
+                        if ui
+                            .add_enabled(
+                                row.activatable && self.consent && !active,
+                                egui::Button::new("Activate"),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(pin.clone());
+                        }
                     }
                 });
             });
         }
-        if let Some(pin) = selected { self.activate(pin); }
+        if let Some(pin) = selected {
+            self.activate(pin);
+        }
         if active {
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy && self.snapshot.is_some(), egui::Button::new("Save plugin views")).clicked() { self.submit(Operation::Save, None); }
-                if ui.add_enabled(!busy, egui::Button::new("Deactivate")).clicked() { self.submit(Operation::Shutdown, None); }
-                if busy { ui.spinner(); ui.label("Plugin worker busy"); }
+                if ui
+                    .add_enabled(
+                        !busy && self.snapshot.is_some(),
+                        egui::Button::new("Save plugin views"),
+                    )
+                    .clicked()
+                {
+                    self.submit(Operation::Save, None);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Deactivate"))
+                    .clicked()
+                {
+                    self.submit(Operation::Shutdown, None);
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label("Plugin worker busy");
+                }
             });
         }
-        if let Some(message) = &self.message { ui.label(message); }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
         if let Some(snapshot) = self.snapshot.as_ref() {
             let mut action = None;
             let mut reply = None;
@@ -343,7 +557,9 @@ impl PluginUi {
                     });
                 }
             });
-            if let Some(operation) = action { self.submit(operation, reply); }
+            if let Some(operation) = action {
+                self.submit(operation, reply);
+            }
         }
     }
 }
@@ -357,19 +573,32 @@ mod tests {
         let checkout = base.path().join("ecu");
         let root = base.path().join("plugins");
         let stage = base.path().join("stage");
-        for directory in [&checkout, &root, &stage] { std::fs::create_dir(directory).unwrap(); }
+        for directory in [&checkout, &root, &stage] {
+            std::fs::create_dir(directory).unwrap();
+        }
         let file = checkout.join("canexus.toml");
-        std::fs::write(&file, "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.panel]\nminimum=[1,0,0]\n").unwrap();
+        std::fs::write(
+            &file,
+            "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.panel]\nminimum=[1,0,0]\n",
+        )
+        .unwrap();
         let trust = base.path().join("trust.json");
         std::fs::write(&trust, Store::default().encode().unwrap()).unwrap();
         let project = Project::from(&canexus_project::load(&file).unwrap());
-        let config = Config { root: root.display().to_string(), trust: trust.display().to_string(), stage: stage.display().to_string() };
+        let config = Config {
+            root: root.display().to_string(),
+            trust: trust.display().to_string(),
+            stage: stage.display().to_string(),
+        };
         let resolved = paths(&project, &config).unwrap();
         let rows = scan(&project, &config).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].activatable);
         assert!(rows[0].status.contains("Missing"));
-        assert_ne!(workspace_file(&resolved, "panel"), workspace_file(&resolved, "other"));
+        assert_ne!(
+            workspace_file(&resolved, "panel"),
+            workspace_file(&resolved, "other")
+        );
         let mut bad = config.clone();
         bad.stage = checkout.display().to_string();
         assert!(paths(&project, &bad).is_err());
