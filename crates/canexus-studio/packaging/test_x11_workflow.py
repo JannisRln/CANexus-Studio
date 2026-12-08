@@ -125,6 +125,13 @@ def ids(expected):
 
 
 def verify_workflow():
+    # The compact shell hides panel-management controls until requested.
+    poll(
+        lambda nodes: True if not any(name == "Hide Inspector" for _, name, _ in nodes) else None,
+        "panel management was expanded on startup",
+    )
+    click("Workspace panels")
+    find("Hide Inspector", "button")
     click("Start")
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
@@ -415,6 +422,7 @@ def verify_trace_filters():
 
     # Keep one Trace visible so the ID and count assertions cannot read the
     # independently filtered Comparison Trace. The Rust suite tests isolation.
+    click("Workspace panels")
     click_at_screen_position("Hide Comparison Trace", "button")
     find("Show Comparison Trace", "button")
     click_at_screen_position("Start", "button")
@@ -507,6 +515,7 @@ def verify_trace_filters():
 
 def verify_restart():
     find("Trace", "page tab")
+    click("Workspace panels")
     find("Show Inspector", "button")
     click("Show Inspector")
     find("Inspector", "page tab")

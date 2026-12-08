@@ -2159,6 +2159,7 @@ struct App {
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
     dock_focus_pending: bool,
+    workspace_panels_open: bool,
 }
 
 /// Frame source selectable in the capture setup.
@@ -2536,6 +2537,7 @@ impl App {
             palette_return_focus: None,
             palette_focus_ids: Vec::new(),
             dock_focus_pending: false,
+            workspace_panels_open: false,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2592,6 +2594,19 @@ impl App {
             self.execute_command(CommandId::DockFloatingPanels);
             ui.ctx().request_repaint();
         }
+        if ui
+            .button("Workspace panels")
+            .on_hover_text("Show or hide the panel-management controls.")
+            .clicked()
+        {
+            self.workspace_panels_open = !self.workspace_panels_open;
+        }
+        if let Some(message) = &self.layout_message {
+            ui.label(message);
+        }
+    }
+
+    fn panel_controls(&mut self, ui: &mut egui::Ui) {
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
             (
@@ -2641,9 +2656,6 @@ impl App {
             ) {
                 self.layout_message = Some(format!("Unable to change panels: {error:?}"));
             }
-        }
-        if let Some(message) = &self.layout_message {
-            ui.label(message);
         }
     }
 
@@ -3533,6 +3545,7 @@ impl eframe::App for App {
                     );
                 }
             }
+            ui.separator();
             let mut theme = ui.options(|options| options.theme_preference);
             ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
             ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
@@ -3540,11 +3553,20 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| {
+            ui.strong("Workspace");
             self.layout_controls(ui);
             if ui.button("Plugins").clicked() {
                 self.plugins.open();
             }
         });
+        if self.workspace_panels_open {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Panels");
+                    self.panel_controls(ui);
+                });
+            });
+        }
         self.plugins.window(ui.ctx());
         if self.source_choice == SourceChoice::Vector {
             match self.project.hardware_setup() {

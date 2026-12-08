@@ -1375,6 +1375,9 @@ function Invoke-KeyboardOnlyAcceptance {
     # focus/ownership assertions and exact target; allow a bounded CI budget
     # for the traversal itself, not a product responsiveness target.
     $navigationTimeout = [Math]::Max($TimeoutSeconds, 90)
+    [void] (Focus-TargetByTab -Process $Process -Name 'Workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
     [void] (Focus-TargetByTab -Process $Process -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1492,12 +1495,15 @@ function Invoke-CommandPaletteOnlyAcceptance {
         [int] $TimeoutSeconds
     )
 
-    $paletteInstructions = 'Search commands ' + [char]0x00B7 + ' ' + [char]0x2191 + '/' + [char]0x2193 + ' to select ' + [char]0x00B7 + ' Enter to run ' + [char]0x00B7 + ' Esc to close'
+    $paletteInstructions = 'Search commands - Up/Down to select - Enter to run - Esc to close'
 
     # Normalize only this process's in-memory workspace, then create a visible
     # state change for the harmless Reset workspace panels command to undo.
     $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
     [void] (Focus-TargetByTab -Process $Process -Name 'Reset panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Focus-TargetByTab -Process $Process -Name 'Workspace panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Focus-TargetByTab -Process $Process -Name 'Hide Inspector' `
@@ -1572,6 +1578,11 @@ function Invoke-TraceClipboardOnlyAcceptance {
 
     [void] (Assert-ClipboardWindowForeground -Process $Process)
     $window = Get-ApplicationWindow -Process $Process
+    $panels = Wait-ForWindowElement -Window $window -Name 'Workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-OwnedWindowElement -Process $Process -Element $panels -Name 'Workspace panels'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button)
     if ($null -ne $hideComparison) {
@@ -1747,6 +1758,11 @@ public static class CanexusKeyboardNative {
     $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
 
+    $panels = Wait-ForWindowElement -Window $window -Name 'Workspace panels' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $panels -Name 'Workspace panels'
+    [void] (Wait-ForWindowElement -Window $window -Name 'Hide Comparison Trace' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
     $hideComparison = Find-WindowElement -Window $window -Name 'Hide Comparison Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Button)
     if ($null -ne $hideComparison) {
