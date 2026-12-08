@@ -1010,9 +1010,11 @@ fn project_channels(
     mappings: &[DisplayRow],
     discovered: &[ChannelRow],
 ) -> Result<Vec<ChannelRequest>, String> {
-    if let Some(diagnostic) = project.diagnostics.iter().find(|d| {
-        d.key_path == "channels" || d.key_path.starts_with("channels.")
-    }) {
+    if let Some(diagnostic) = project
+        .diagnostics
+        .iter()
+        .find(|d| d.key_path == "channels" || d.key_path.starts_with("channels."))
+    {
         return Err(format!("Invalid project channel configuration: {diagnostic}"));
     }
     let definitions = &project.definition.channels;
@@ -1035,9 +1037,19 @@ fn project_channels(
         let hardware_channel = mapping
             .channel()
             .ok_or_else(|| format!("{name}: specify the Vector hardware channel number"))?;
+        let serial = mapping
+            .device()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| value.to_string() == mapping.device())
+            .ok_or_else(|| format!("{name}: specify a decimal Vector device serial"))?;
+        let channel_number = hardware_channel
+            .parse::<u32>()
+            .ok()
+            .filter(|value| value.to_string() == hardware_channel)
+            .ok_or_else(|| format!("{name}: specify a decimal Vector hardware channel number"))?;
         let mut matches = discovered.iter().filter(|row| {
-            row.device.device_id.to_string() == mapping.device()
-                && row.device.channel.to_string() == hardware_channel
+            row.device.device_id == serial && row.device.channel == channel_number
         });
         let row = matches
             .next()
@@ -1954,6 +1966,53 @@ data_bitrate = 2000000
         assert!(project_channels(&project, &mappings, &found.channels).is_err());
         found.channels[0].device.capabilities = 1;
         found.channels.push(found.channels[0]);
+        assert!(project_channels(&project, &mappings, &found.channels).is_err());
+    }
+
+    #[test]
+    fn project_mapping_rejects_unsupported_or_noncanonical_selectors() {
+        let project = mapped_project();
+        let found = discovered(2);
+        let drive = mapped_row("Drive", "1");
+        let mut power = mapped_row("Power", "0");
+        for (backend, device, channel) in [
+            ("pcan", "4711", Some("0")),
+            ("vector", "04711", Some("0")),
+            ("vector", "4711", Some("00")),
+            ("vector", "4711", None),
+        ] {
+            power.selector =
+                Some(canexus_project::DeviceSelector::new(backend, device, channel).unwrap());
+            assert!(project_channels(
+                &project,
+                &[drive.clone(), power.clone()],
+                &found.channels
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn project_mapping_rejects_invalid_timing_and_unsynchronized_adapters() {
+        let mut project = mapped_project();
+        let mut found = discovered(2);
+        let mut mappings = [mapped_row("Drive", "1"), mapped_row("Power", "0")];
+        project
+            .definition
+            .channels
+            .get_mut("Power")
+            .unwrap()
+            .data_bitrate = None;
+        assert!(project_channels(&project, &mappings, &found.channels).is_err());
+        project
+            .definition
+            .channels
+            .get_mut("Power")
+            .unwrap()
+            .data_bitrate = Some(2_000_000);
+        found.channels[0].device.device_id = 4712;
+        mappings[1].selector =
+            Some(canexus_project::DeviceSelector::new("vector", "4712", Some("0")).unwrap());
         assert!(project_channels(&project, &mappings, &found.channels).is_err());
     }
 
