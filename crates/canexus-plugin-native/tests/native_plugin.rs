@@ -837,6 +837,7 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
             Ok(Prepared {
                 image,
                 trust,
+                workspace_file: Some(root.join("views.json")),
                 stage_root: root,
                 trust_path: Some(trust_path),
             })
@@ -905,6 +906,9 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
         poll(&mut session).result,
         Ok(Some(Reply::Readout("3".into())))
     );
+    session.submit(Operation::Save).unwrap();
+    assert_eq!(poll(&mut session).result, Ok(None));
+    assert_eq!(fs::read(root.join("views.json")).unwrap(), moved.saved);
     fs::write(&trust_path, Store::default().encode().unwrap()).unwrap();
     session
         .submit(Operation::Invoke {
@@ -924,5 +928,6 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
         session.submit(Operation::Shutdown),
         Err(SessionError::Closed)
     );
-    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(root.join("views.json").is_file());
 }

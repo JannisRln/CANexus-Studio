@@ -572,6 +572,7 @@ dependencies = [
  "canexus-core",
  "libloading",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

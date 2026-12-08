@@ -21,7 +21,9 @@ use canexus_core::{
     SourceId,
 };
 use std::{
-    path::PathBuf,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
@@ -60,6 +62,7 @@ pub enum Error {
     Worker,
     InvalidRequest,
     Preparation(String),
+    Storage(String),
     UnsupportedPlugin,
     Host(HostError),
     Panel(panel::Error),
@@ -83,6 +86,8 @@ pub struct Prepared {
     pub trust: SharedTrust,
     pub stage_root: PathBuf,
     pub trust_path: Option<PathBuf>,
+    /// Explicit owner-local file, outside the ECU project.
+    pub workspace_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -115,6 +120,7 @@ pub enum Operation {
     Reset {
         view: String,
     },
+    Save,
     Shutdown,
 }
 
@@ -339,7 +345,7 @@ fn apply(
             workspace.show(&view)?;
             workspace.bind(host, service, &view, catalog)?;
         }
-        Operation::Shutdown => return Err(Error::InvalidRequest),
+        Operation::Save | Operation::Shutdown => return Err(Error::InvalidRequest),
     }
     Ok(None)
 }
@@ -360,6 +366,7 @@ where
         trust,
         stage_root,
         trust_path,
+        workspace_file,
     } = prepare()?;
     if image.manifest().kind() != Kind::Panel
         || image.manifest().capabilities() != Capabilities::default()
@@ -387,6 +394,10 @@ where
     unsafe { definition.register(&mut host, Arc::clone(&trust), stage_root) }?;
     let id = image.manifest().id();
     let version = image.manifest().version();
+    let saved = match (saved, workspace_file.as_deref()) {
+        (None, Some(path)) => read_workspace(path)?,
+        (saved, _) => saved,
+    };
     let mut workspace = if let Some(bytes) = saved {
         let workspace = Workspace::decode(project, &bytes)?;
         if workspace.saved().any(|saved| saved.plugin_id() != id) {
@@ -434,7 +445,14 @@ where
                 }
             }
             workspace.prune(&host, &service);
-            let result = apply(operation, &mut host, &mut service, &catalog, &mut workspace);
+            let result = if matches!(operation, Operation::Save) {
+                workspace_file.as_deref().ok_or(Error::InvalidRequest).and_then(|path| {
+                    save_workspace(path, &workspace.encode()?)?;
+                    Ok(None)
+                })
+            } else {
+                apply(operation, &mut host, &mut service, &catalog, &mut workspace)
+            };
             if updates
                 .send(Update {
                     result,
@@ -460,5 +478,62 @@ where
             closed: true,
         });
     }
+    Ok(())
+}
+
+fn storage(error: std::io::Error) -> Error {
+    Error::Storage(error.to_string())
+}
+
+fn regular(metadata: &fs::Metadata) -> bool {
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_workspace(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    if !path.is_absolute() {
+        return Err(Error::InvalidRequest);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(storage(error)),
+    };
+    if !regular(&metadata) || metadata.len() > MAX_WORKSPACE_BYTES as u64 {
+        return Err(Error::Storage("invalid local workspace file".into()));
+    }
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(storage)?;
+    if !regular(&file.metadata().map_err(storage)?) {
+        return Err(Error::Storage("workspace is not a regular file".into()));
+    }
+    file.take(MAX_WORKSPACE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(storage)?;
+    if bytes.len() > MAX_WORKSPACE_BYTES {
+        return Err(Error::Storage("workspace exceeds size limit".into()));
+    }
+    Ok(Some(bytes))
+}
+
+fn save_workspace(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if !path.is_absolute() || bytes.len() > MAX_WORKSPACE_BYTES {
+        return Err(Error::InvalidRequest);
+    }
+    // Reject links and special files. Owner-protected ancestors are a
+    // precondition of native activation, not supplied by a project.
+    let _ = read_workspace(path)?;
+    let directory = path.parent().ok_or(Error::InvalidRequest)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(storage)?;
+    temporary.write_all(bytes).map_err(storage)?;
+    temporary.as_file().sync_all().map_err(storage)?;
+    temporary.persist(path).map_err(|error| storage(error.error))?;
     Ok(())
 }
