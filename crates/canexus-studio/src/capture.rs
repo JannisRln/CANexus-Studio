@@ -293,6 +293,8 @@ pub struct Snapshot {
     /// worker answers it between loop passes. `None` for stopped, imported
     /// and replayed snapshots.
     pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
+    /// Page-only service of the bounded replay window. Never a whole-history source.
+    pub(crate) replay_page_probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
     /// Whole-history query state of each Trace view, set per frame by
     /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
@@ -2792,6 +2794,7 @@ fn publish(
         spill: spill.cloned(),
         gaps: Default::default(),
         probe: Some(probe.clone()),
+        replay_page_probe: None,
         query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,

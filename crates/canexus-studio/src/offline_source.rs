@@ -44,7 +44,8 @@ use canexus_core::{
             SegmentIssue, SegmentReader, SegmentSet, SetError, SetIndex, MAX_SET_INDEX_ENTRIES,
         },
     },
-    trace_history::SequenceAnchor,
+    trace_history::{PageError, SequenceAnchor},
+    trace_query::HistoryProbe,
 };
 
 use crate::{
@@ -745,6 +746,8 @@ pub fn range_error_text(error: ReplayError) -> String {
 pub struct OfflinePlayer<S: FrameSource> {
     engine: ReplayEngine<S>,
     window: VecDeque<Observed<CanFrame>>,
+    page_probe: HistoryProbe<CanFrame>,
+    page_epoch: u64,
     scratch: Vec<RecordedFrame>,
     first_ns: u64,
     duration_ns: u64,
@@ -792,6 +795,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
         Ok(Self {
             engine,
             window: VecDeque::new(),
+            page_probe: HistoryProbe::new(),
+            page_epoch: 0,
             scratch: Vec::new(),
             first_ns,
             duration_ns,
@@ -850,12 +855,20 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.dirty = true;
     }
 
+    /// Invalidates pending view requests before changing the replay window.
+    fn clear_window(&mut self) {
+        self.window.clear();
+        self.page_probe.close();
+        self.page_probe = HistoryProbe::new();
+        self.page_epoch = self.page_epoch.wrapping_add(1);
+    }
+
     /// Seeks to `relative_ns` after the first frame and clears the Trace window.
     pub fn seek(&mut self, now: Duration, relative_ns: u64) {
         let target = self
             .first_ns
             .saturating_add(relative_ns.min(self.duration_ns));
-        self.window.clear();
+        self.clear_window();
         if let Some(feed) = &self.signals {
             feed.reset();
         }
@@ -876,7 +889,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             Ok(()) => {
                 self.range_error = None;
                 // The position may have snapped into the new range.
-                self.window.clear();
+                self.clear_window();
                 if let Some(feed) = &self.signals {
                     feed.reset();
                 }
@@ -976,7 +989,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
     }
 
     /// Index range `[start, end)` of the page selected by `anchor`.
-    fn page_range(&self, anchor: SequenceAnchor) -> (usize, usize) {
+    fn page_range(&self, anchor: SequenceAnchor, limit: usize) -> (usize, usize) {
         let len = self.window.len();
         let first_at_or_after = |sequence: u64| {
             self.window
@@ -985,21 +998,32 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 .unwrap_or(len)
         };
         match anchor {
-            SequenceAnchor::Latest => (len.saturating_sub(ROW_LIMIT), len),
+            SequenceAnchor::Latest => (len.saturating_sub(limit), len),
             SequenceAnchor::AtOrAfter(sequence) => {
                 let start = first_at_or_after(sequence);
-                (start, (start + ROW_LIMIT).min(len))
+                (start, (start + limit).min(len))
             }
             SequenceAnchor::Before(sequence) => {
                 let end = first_at_or_after(sequence);
-                (end.saturating_sub(ROW_LIMIT), end)
+                (end.saturating_sub(limit), end)
             }
         }
     }
 
     fn page(&self, anchor: SequenceAnchor) -> Arc<[Observed<CanFrame>]> {
-        let (start, end) = self.page_range(anchor);
+        let (start, end) = self.page_range(anchor, ROW_LIMIT);
         self.window.range(start..end).copied().collect()
+    }
+
+    /// Serves only requested pages, on the replay worker even when paused.
+    fn serve_pages(&self) {
+        self.page_probe.serve_pages_with(|anchor, limit| {
+            if limit == 0 || limit > ROW_LIMIT {
+                return Err(PageError::PageLimitExceeded);
+            }
+            let (start, end) = self.page_range(anchor, limit);
+            Ok(self.window.range(start..end).copied().collect())
+        });
     }
 
     /// Builds the display snapshot for the requested pages and clears the
@@ -1020,10 +1044,18 @@ impl<S: FrameSource> OfflinePlayer<S> {
             oldest: self.window.front().map(|event| event.id.sequence),
             newest: self.window.back().map(|event| event.id.sequence),
             accepted: self.engine.emitted(),
+            epoch: self.page_epoch,
+            replay_page_probe: Some(self.page_probe.clone()),
             error: self.error.clone(),
             time_origins: self.time_origins.clone(),
             ..Snapshot::default()
         }
+    }
+}
+
+impl<S: FrameSource> Drop for OfflinePlayer<S> {
+    fn drop(&mut self) {
+        self.page_probe.close();
     }
 }
 
@@ -1227,6 +1259,7 @@ fn run_worker<S: FrameSource>(
             last_anchors = Some(anchors);
             last_publish = Some(Instant::now());
         }
+        player.serve_pages();
         wait = match (current.state, next_due) {
             (ReplayState::Playing, Some(due)) if due.is_zero() => Duration::from_millis(1),
             (ReplayState::Playing, Some(due)) => due.min(TICK),
@@ -1620,6 +1653,39 @@ mod tests {
             crate::trace_projection::TraceMode::Chronological,
         );
         assert!(filter.matches(&rows[0], &ctx));
+    }
+
+    #[test]
+    fn independent_replay_pages_are_bounded_and_invalidated_on_seek() {
+        use canexus_core::trace_query::SequencePageError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let mut player = player(open(&set).unwrap());
+        drain(&mut player);
+        let snapshot = player.snapshot(PageRequests::default());
+        let probe = snapshot.replay_page_probe.as_ref().unwrap();
+        assert!(snapshot.probe.is_none());
+        let a = probe.request_page(SequenceAnchor::AtOrAfter(10), 8).unwrap();
+        let b = probe.request_page(SequenceAnchor::Before(150), 5).unwrap();
+        let invalid = probe.request_page(SequenceAnchor::Latest, ROW_LIMIT + 1).unwrap();
+        player.serve_pages();
+        let a = a.poll().unwrap().unwrap();
+        let b = b.poll().unwrap().unwrap();
+        assert_eq!(a.len(), 8);
+        assert_eq!(a[0], frame(10));
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[0], frame(145));
+        assert!(matches!(invalid.poll(), Err(SequencePageError::InvalidPage(PageError::PageLimitExceeded))));
+        let pending = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
+        player.seek(Duration::ZERO, 100 * STEP_NS);
+        assert!(matches!(pending.poll(), Err(SequencePageError::Closed)));
+        assert!(matches!(probe.request_page(SequenceAnchor::Latest, 1), Err(SequencePageError::Closed)));
+        let after = player.snapshot(PageRequests::default());
+        assert_ne!(after.epoch, snapshot.epoch);
+        let empty = after.replay_page_probe.unwrap().request_page(SequenceAnchor::Latest, 8).unwrap();
+        player.serve_pages();
+        assert!(empty.poll().unwrap().unwrap().is_empty());
     }
 
     #[test]

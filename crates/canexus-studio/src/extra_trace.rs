@@ -23,16 +23,17 @@ use std::{
 };
 
 type Rows = Arc<[Observed<CanFrame>]>;
+type PageVersion = (Option<u64>, Option<u64>, u64);
 struct Pending {
     anchor: SequenceAnchor,
-    newest: Option<u64>,
+    version: PageVersion,
     ticket: SequencePageTicket<CanFrame>,
     started: Instant,
 }
 #[derive(Default)]
 struct Pager {
     pending: Option<Pending>,
-    cached: Option<(SequenceAnchor, Option<u64>, Rows)>,
+    cached: Option<(SequenceAnchor, PageVersion, Rows)>,
     spill: SpillPager,
 }
 impl Pager {
@@ -80,11 +81,11 @@ impl Pager {
                 Err(error) => Some(format!("Trace page: {error:?}")),
             };
         }
-        let Some(probe) = &snapshot.probe else {
+        let Some(probe) = snapshot.probe.as_ref().or(snapshot.replay_page_probe.as_ref()) else {
             snapshot.anchors[0] = anchor;
-            return Some("Independent paging is not available for this replay source. Use Jump to Live or the primary replay Trace.".into());
+            return Some("No independent page source is available. Use Jump to Live.".into());
         };
-        let newest = snapshot.newest;
+        let version = (snapshot.oldest, snapshot.newest, snapshot.accepted);
         if self
             .pending
             .as_ref()
@@ -95,7 +96,7 @@ impl Pager {
         if let Some(pending) = &self.pending {
             match pending.ticket.poll() {
                 Ok(Some(rows)) => {
-                    self.cached = Some((pending.anchor, pending.newest, rows));
+                    self.cached = Some((pending.anchor, pending.version, rows));
                     self.pending = None;
                 }
                 Ok(None) => {}
@@ -105,11 +106,11 @@ impl Pager {
                 }
             }
         }
-        let fresh = if let Some((cached_anchor, cached_newest, rows)) = &self.cached {
+        let fresh = if let Some((cached_anchor, cached_version, rows)) = &self.cached {
             if *cached_anchor == anchor {
                 snapshot.rows = Arc::clone(rows);
                 snapshot.anchors[0] = anchor;
-                *cached_newest == newest
+                *cached_version == version
             } else {
                 false
             }
@@ -121,7 +122,7 @@ impl Pager {
                 Ok(ticket) => {
                     self.pending = Some(Pending {
                         anchor,
-                        newest,
+                        version,
                         ticket,
                         started: Instant::now(),
                     })
