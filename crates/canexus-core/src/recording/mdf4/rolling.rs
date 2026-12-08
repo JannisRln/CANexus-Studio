@@ -349,7 +349,12 @@ impl RollingMdf4Recorder {
             .write(true)
             .create_new(true)
             .open(&pending)?;
-        let version = if self.has_provenance {
+        let bus_events = crate::recording::bus_events::companion_count(&self.directory)?;
+        let version = if bus_events.is_some() && self.has_provenance {
+            "canexus-mdf4-recording-v3"
+        } else if bus_events.is_some() {
+            "canexus-mdf4-recording-v4"
+        } else if self.has_provenance {
             "canexus-mdf4-recording-v2"
         } else {
             "canexus-mdf4-recording-v1"
@@ -362,6 +367,9 @@ impl RollingMdf4Recorder {
             "{version}\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
             stats.sealed_segments, stats.sealed_events, stats.filtered_events, stats.sealed_bytes
         )?;
+        if let Some(count) = bus_events {
+            writeln!(file, "bus_events={count}")?;
+        }
         file.sync_all()?;
         drop(file);
         fs::hard_link(&pending, final_path)?;
