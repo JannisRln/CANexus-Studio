@@ -473,7 +473,12 @@ fn trace_panel_visible(layout: &Layout<Panel>, panel: Panel) -> bool {
         match node {
             Node::Tabs { panels, active } => panels.get(*active) == Some(&panel),
             Node::Split { first, second, .. } => visible(first, panel) || visible(second, panel),
-            _ => true,
+            Node::Stack { entries } => entries.iter().any(|entry| entry.panel == panel && entry.open),
+            Node::Dock { columns, .. } => columns
+                .iter()
+                .flat_map(|column| &column.groups)
+                .any(|group| !group.minimized && group.active_panel() == Some(&panel)),
+            _ => false,
         }
     }
     layout.contains(&panel)
@@ -2900,6 +2905,7 @@ impl App {
         views.comparison.restore(&mut self.comparison_trace, true);
         if !preserve_runtime {
             self.extra_traces.clear();
+            self.inspector_source = Panel::Trace;
         }
         let pages = self.project_pages.as_ref();
         self.extra_traces.retain(|panel, trace| {
@@ -2975,18 +2981,15 @@ impl App {
     }
 
     fn refresh_project_trace_source(&mut self) {
-        if self.project_pages.is_some() {
-            if !self.layout.contains(&self.inspector_source)
-                || !self.extra_traces.contains_key(&self.inspector_source)
-            {
-                self.inspector_source = self
-                    .project_trace_panels()
-                    .first()
-                    .copied()
-                    .unwrap_or(Panel::Trace);
-            }
-        } else {
-            self.inspector_source = Panel::Trace;
+        if self.project_pages.is_some()
+            && (!self.layout.contains(&self.inspector_source)
+                || !self.extra_traces.contains_key(&self.inspector_source))
+        {
+            self.inspector_source = self
+                .project_trace_panels()
+                .first()
+                .copied()
+                .unwrap_or(Panel::Trace);
         }
     }
 
@@ -4157,6 +4160,7 @@ impl App {
         self.comparison_trace.reset_unseen();
         self.trace.page_anchor = SequenceAnchor::Latest;
         self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+        self.inspector_source = Panel::Trace;
         self.refresh_project_trace_source();
         self.frozen = [None, None];
     }
@@ -5651,6 +5655,46 @@ mod tests {
             rows,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn hidden_trace_tab_or_collapsed_stack_is_not_a_visible_consumer() {
+        let layout = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace, Panel::ComparisonTrace],
+                active: 0,
+            }),
+            floating: Vec::new(),
+        };
+        assert!(trace_panel_visible(&layout, Panel::Trace));
+        assert!(!trace_panel_visible(&layout, Panel::ComparisonTrace));
+        let layout = Layout {
+            root: Some(Node::Stack {
+                entries: vec![
+                    craft_ui::docking::StackEntry {
+                        panel: Panel::Trace,
+                        open: false,
+                        height: None,
+                    },
+                    craft_ui::docking::StackEntry {
+                        panel: Panel::ComparisonTrace,
+                        open: true,
+                        height: None,
+                    },
+                ],
+            }),
+            floating: Vec::new(),
+        };
+        assert!(!trace_panel_visible(&layout, Panel::Trace));
+        assert!(trace_panel_visible(&layout, Panel::ComparisonTrace));
+    }
+
+    #[test]
+    fn standalone_inspector_keeps_comparison_source() {
+        let mut app = App::new(false, None);
+        app.inspector_source = Panel::ComparisonTrace;
+        app.refresh_project_trace_source();
+        assert_eq!(app.inspector_source, Panel::ComparisonTrace);
     }
 
     #[test]
