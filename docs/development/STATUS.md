@@ -1,5 +1,12 @@
 # Implementation status
 
+## Active CANopen SDO integration — 2026-12-08
+
+- [#285](https://github.com/JannisRln/CANexus-Studio/pull/285) merged as [`bda838d`](https://github.com/JannisRln/CANexus-Studio/commit/bda838d519645f3d87933aeb2b13a542aa022888), including the original histories of [#275](https://github.com/JannisRln/CANexus-Studio/pull/275) and [#281](https://github.com/JannisRln/CANexus-Studio/pull/281). All three PRs are merged and closed. Preserved the concurrent recording, DWARF and DEV-017 integrations.
+- Exact combined head `be4885e`: all eight Windows/Linux jobs passed: [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48009308394), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48009308402), [hardware ABI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48009308433). The exact merge-commit [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48013569516), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48013569532), [hardware ABI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48013569522) and [CANopen bench probe](https://github.com/JannisRln/CANexus-Studio/actions/runs/48013569517) runs started; final conclusions not yet recorded.
+- Integrated: active live SDO read and typed EDS/DCF write via the central capture TX scheduler and adapter queue, operation-specific DiagnosticRequest/CalibrationWrite grants, separate exact write consent, hardware echo and drained ECU response evidence, loss/stop/authorization fences. Ten additional write tests plus prior read and transport tests. See [active SDO scope](CANopen-desktop-active-write.md). No independent reviewer sign-off or real ECU qualification. One admitted operation per single physical channel capture; safe repetition/readback, multi-channel, block-transfer UI and persistence commands remain open. No full requirement status promoted. Coordinate remaining DEV-017 service UI changes with #287.
+
+
 ## Recorder follow-up — 2026-12-08
 
 - [#279](https://github.com/JannisRln/CANexus-Studio/pull/279), merge `8825263`: actual isolated ext4 ENOSPC tests for recording and spill, workspace/format/desktop exact-main runs [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48003115209), [format](https://github.com/JannisRln/CANexus-Studio/actions/runs/48003115161), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48003115051) all passed.
