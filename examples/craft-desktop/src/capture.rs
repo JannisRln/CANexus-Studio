@@ -741,10 +741,11 @@ impl Capture {
                     &triggers,
                     spill.as_ref(),
                 );
-                tap.reset_epoch();
                 if let Err(error) = result {
+                    tap.note_capture_failure(&error);
                     output.lock().expect("trace snapshot").error = Some(error);
                 }
+                tap.reset_epoch();
             })?;
         Ok(Self {
             stop: Some(stop),
@@ -1779,6 +1780,8 @@ fn run(
     let mut time_origins = crate::trace_format::TimeOrigins::default();
     let fixtures = fixtures::mixed_classic_fd();
     let input = session.input();
+    tap.set_generation(input.generation());
+    tap.set_spill_directory(spill_request.map(|request| request.directory.clone()));
     let mut hw = match (source, capture_runtime.bound.as_ref()) {
         (CaptureSource::Hardware(_), Some(authorized)) => {
             match start_hardware(authorized, &input, &config, &budget, command)? {
@@ -2067,7 +2070,7 @@ fn run(
                         &mut spill,
                     )?;
                 }
-                tap.submit(&delivery.batch);
+                tap.submit(&delivery);
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 canopen.observe(delivery.batch.events(), clock.elapsed());
@@ -2076,6 +2079,7 @@ fn run(
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
             tap.note_loss(
+                input.generation(),
                 upstream_loss(session, &receiver)
                     .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
             );
@@ -2177,7 +2181,7 @@ fn run(
                     &mut spill,
                 )?;
             }
-            tap.submit(&delivery.batch);
+            tap.submit(&delivery);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             canopen.observe(delivery.batch.events(), clock.elapsed());
@@ -2198,6 +2202,13 @@ fn run(
                 .status()
                 .map_or(0, |status| status.delivery.dropped_events),
         );
+    tap.note_loss(
+        input.generation(),
+        final_loss.saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+    );
+    if let Some(error) = &hw_error {
+        tap.note_capture_failure(error);
+    }
     canopen.tick(clock.elapsed(), final_loss);
     drop(canopen);
     if let Some(spill) = &spill {
