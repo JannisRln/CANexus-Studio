@@ -1289,7 +1289,9 @@ def verify_floating_panels(app):
                 try:
                     if not node.get_state_set().contains(Atspi.StateType.FOCUSED):
                         continue
-                    return node.get_text(0, -1)
+                    text = node.get_text_iface()
+                    count = Atspi.Text.get_character_count(text)
+                    return Atspi.Text.get_text(text, 0, count)
                 except (AttributeError, GLib.Error):
                     continue
             return None
