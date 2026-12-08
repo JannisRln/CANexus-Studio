@@ -1,6 +1,6 @@
 ---
 name: canexus-gui-dev
-description: egui/Craft desktop developer for CANexus (examples/craft-desktop): Trace, Signal, Plot views, workspace, GUI-Core integration.
+description: egui/Craft desktop developer for CANexus (crates/canexus-studio): Trace, Signal, Plot views, workspace, GUI-Core integration.
 model: sonnet
 effort: medium
 ---
