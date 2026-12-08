@@ -8,10 +8,10 @@
 //! of the retained history; the scan that finds those extrema is bounded by
 //! the ring capacity of each signal.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::PathBuf};
 
 use canexus_core::{
-    can::CanFrame,
+    can::{CanFrame, CanId},
     event::{Observed, RawEventId},
     statistics::{summarize, SampleStatistics},
 };
@@ -181,13 +181,47 @@ pub enum LaneMode {
     Lanes,
 }
 
+/// Stable signal binding, independent of the catalog's runtime import ID.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignalBinding {
+    /// Absolute DBC path, or None for the bundled demo.
+    pub(crate) path: Option<PathBuf>,
+    /// None means all channels; otherwise the exact configured channel.
+    pub(crate) channel: Option<u32>,
+    pub(crate) message: u32,
+    pub(crate) extended: bool,
+    pub(crate) signal: String,
+}
+
+impl SignalBinding {
+    pub(crate) fn can_id(&self) -> Option<CanId> {
+        if self.extended {
+            CanId::extended(self.message)
+        } else {
+            CanId::standard(u16::try_from(self.message).ok()?)
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.can_id().is_some()
+            && !self.signal.is_empty()
+            && self.signal.len() <= 1024
+            && self.path.as_ref().is_none_or(|path| {
+                path.is_absolute() && path.as_os_str().len() <= 8192
+            })
+    }
+}
+
 /// Machine-local plot preferences, independent of the current data epoch.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlotPreferences {
     pub(crate) lanes: LaneMode,
     pub(crate) follow: bool,
     pub(crate) follow_window: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bindings: Vec<SignalBinding>,
 }
 
 impl Default for PlotPreferences {
@@ -196,13 +230,18 @@ impl Default for PlotPreferences {
             lanes: LaneMode::Overlay,
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            bindings: Vec::new(),
         }
     }
 }
 
 impl PlotPreferences {
-    pub(crate) fn valid(self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
+            && self.bindings.len() <= crate::signal_store::MAX_SELECTED
+            && self.bindings.iter().all(SignalBinding::valid)
+            && self.bindings.iter().collect::<std::collections::HashSet<_>>().len()
+                == self.bindings.len()
     }
 }
 
@@ -265,10 +304,11 @@ impl PlotState {
             lanes: self.lanes,
             follow: self.follow,
             follow_window: self.follow_window,
+            bindings: Vec::new(),
         }
     }
 
-    pub(crate) fn restore_preferences(&mut self, preferences: PlotPreferences) {
+    pub(crate) fn restore_preferences(&mut self, preferences: &PlotPreferences) {
         self.reset_session();
         self.lanes = preferences.lanes;
         self.follow = preferences.follow;
@@ -1298,9 +1338,10 @@ mod tests {
             lanes: LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            bindings: Vec::new(),
         };
         let mut plot = PlotState::default();
-        plot.restore_preferences(preferences);
+        plot.restore_preferences(&preferences);
         plot.pinned_t = Some(1.0);
         plot.measurement = Some((1.0, 2.0));
         plot.view = Some((0.0, 2.0));
