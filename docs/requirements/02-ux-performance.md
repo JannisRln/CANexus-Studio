@@ -23,7 +23,7 @@ Performance includes both high-throughput CAN processing **and perceived respons
 | REQ-UX-009 | P1 | Proposed | Floating/multi-monitor window behavior is validated on both supported OSes. |
 | REQ-UX-010 | P1 | Proposed | UI performance is continuously measured with repeatable representative datasets. |
 | REQ-UX-012 | P0 | Proposed | Visible desktop views repaint on input, timers or new view data within configured update budgets. Idle and hidden views avoid recurring rendering work without a source of change. |
-| REQ-UX-013 | P1 | Proposed | The desktop restores versioned, user-local workspace layouts across viewport changes and reports a recoverable state for unavailable monitors or panels. |
+| REQ-UX-013 | P1 | Proposed | The desktop restores versioned project workspace layouts from `canexus.toml` (application-local only when no project is open), across viewport changes, and reports a recoverable state for unavailable monitors or panels. Machine-specific monitor placement remains local. See REQ-PROJ-011. |
 | REQ-UX-014 | P1 | Accepted | The desktop exposes a top menu and About dialog with its embedded MAJOR.MINOR.PATCH.BUILD, build channel, and Git commit (when known). Main CI desktop builds use an increasing build number shared by both OS distributions; local and validation builds are identifiable separately. Installer and executable versions agree. |
 
 The Trace must support per-column filter/sort operations and both chronological and fixed-position modes; the corresponding accepted product decisions and proposed measurable detail requirements reside in [Trace Viewer](06-trace-viewer.md). Shared signal browsing and module-specific panels are specified in [Signal Workspace](07-signal-workspace.md).
@@ -46,7 +46,7 @@ These are measurement hypotheses, not current guarantees. Define reference syste
 
 ## Open decisions
 
-Command palette presentation, global search, keyboard-first details, plugin-panel ABI/lifecycle, layout persistence rules, accessibility, light/dark themes and high-DPI behavior. The configurable command system and dockable external panels are now accepted product requirements.
+Command palette presentation, global search, keyboard-first details, plugin-panel ABI/lifecycle, layout schema details, accessibility, light/dark themes and high-DPI behavior. The configurable command system and dockable external panels are now accepted product requirements.
 
 ## v0.6 accepted decisions
 

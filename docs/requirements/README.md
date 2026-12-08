@@ -75,7 +75,7 @@ Propose in discussion → write/update Markdown → review contradictions, feasi
 - Independent per-panel Trace presets.
 - Direct-to-standard-format recording; standard choice TBD (MDF4 candidate).
 - Python primary scripting language; external public plugin SDK; GUI and headless CLI testing.
-- Logical channels mapped to local hardware; personal UI settings local, shared settings in project.
+- Logical channels mapped to local hardware; personal UI settings local, project window layout in `canexus.toml` by default (owner clarification 2026-12-08, REQ-PROJ-011).
 - Interactive UI first; project resources load in background.
 
 See [v0.6 decisions and conflict register](11-decisions-v0.6.md).

@@ -13,7 +13,7 @@ This proposal covers **both**:
 
 AI is not required for normal local operation. AI suggestions are not verified engineering facts, and model output never grants itself permission to perform risky actions. Features absent from CANexus (for example, production UDS/XCP or dashboard editor capabilities) must appear as unavailable, not as functional MCP endpoints.
 
-**Existing constraints remain authoritative:** headless Rust core, bounded queues and toolkit-neutral service contracts; typed CAN fast path extensible to Ethernet; a single CANexus configuration file inside an ECU checkout; user-local layouts by default; explicit authorized TX/diagnostic/calibration/flash operations; Python worker isolation; reusable command dispatcher; no implicit script auto-run.
+**Existing constraints remain authoritative:** headless Rust core, bounded queues and toolkit-neutral service contracts; typed CAN fast path extensible to Ethernet; a single CANexus configuration file inside an ECU checkout; project layouts in `canexus.toml` by default, application-only layouts user-local; explicit authorized TX/diagnostic/calibration/flash operations; Python worker isolation; reusable command dispatcher; no implicit script auto-run.
 
 The [desktop migration](26-adr-012-egui-craft-ui.md) separates development-time inspection from this runtime surface. UI test drivers and any optional Craft developer tools operate on synthetic fixtures in explicit development builds, with inspection ports disabled by default. Runtime MCP continues to use application commands, capability checks, budgeted queries and audited authorization. Evaluate a pinned release of `rmcp` for local stdio and optional Craft provider interfaces separately. Normal engineering workflows remain available offline.
 
@@ -116,7 +116,7 @@ The tool catalog below is illustrative. Exact service/tool names and output sche
 2. Discover typed signal catalog, physical units, real/virtual availability and suitable built-in or installed widget types.
 3. Construct a validated draft dashboard: named plots/numerics, signal bindings, axes and a dock/layout model, with stable widget IDs.
 4. Preview changes (including missing signals or unavailable plugins), without resetting live acquisitions or the recorder.
-5. Apply/save to user-local workspace by default; write to the single project file only when explicitly shared and supported by the project schema.
+5. Apply/save an opened project's workspace layout to the single project file only after explicit preview/approval and when supported by the project schema; use application-local storage for a workspace without a project. Reusable shared dashboard definitions retain their separate file contract (ADR-007).
 6. Reopen the dashboard and verify bindings, layout, ownership and signal quality; edits must remain possible manually.
 
 ### D. Test and automation authoring
