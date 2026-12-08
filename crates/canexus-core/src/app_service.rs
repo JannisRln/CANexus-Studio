@@ -6,6 +6,7 @@
 //! boundary is not a native-plugin sandbox or a wire authentication protocol.
 
 mod auth;
+mod hardware;
 mod operations;
 mod query;
 mod tx;
@@ -13,6 +14,10 @@ mod tx;
 pub use auth::{
     AuthDenied, Authenticator, ClientLimits, MAX_COMMANDS_HARD, MAX_CREDENTIAL_BYTES,
     MAX_IN_FLIGHT_HARD,
+};
+pub use hardware::{
+    DiscoveredEndpoint, HardwareDiscovery, HardwareReport, MAX_DISCOVERED_ENDPOINTS,
+    MAX_DISCOVERED_TEXT,
 };
 pub use operations::{
     OperationId, OperationResult, OperationState, OperationStatus, MAX_OPERATIONS,
@@ -332,6 +337,9 @@ pub struct CommandDescriptor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     Discover(ProjectHandle),
+    /// Read-only, bounded hardware enumeration through the host provider
+    /// (`Permission::Discover`). It opens no channel and starts no session.
+    DiscoverHardware(ProjectHandle),
     StartCapture {
         project: ProjectHandle,
         provider: ProviderId,
@@ -379,6 +387,11 @@ impl Command {
         match self {
             Self::Discover(_) => CommandDescriptor {
                 id: "capture.providers",
+                permission: Permission::Discover,
+                mutates: false,
+            },
+            Self::DiscoverHardware(_) => CommandDescriptor {
+                id: "hardware.discover",
                 permission: Permission::Discover,
                 mutates: false,
             },
@@ -433,6 +446,7 @@ impl Command {
     const fn scope(self) -> Scope {
         match self {
             Self::Discover(project)
+            | Self::DiscoverHardware(project)
             | Self::StartCapture { project, .. }
             | Self::StartPhysical { project, .. }
             | Self::ProjectInfo(project)
@@ -450,6 +464,8 @@ impl Command {
 #[derive(Debug)]
 pub enum Reply {
     Providers(Vec<ProviderDescriptor>),
+    /// Bounded hardware discovery result.
+    Hardware(HardwareReport),
     Started(SessionHandle),
     Health(SessionStatus),
     Stopped(Arc<SessionStatus>),
@@ -583,6 +599,19 @@ pub struct AuditEntry {
     pub outcome: Result<(), ErrorKind>,
 }
 
+/// Read-only summary of one connected client for owner displays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientSummary {
+    pub client: ClientHandle,
+    pub project: ProjectHandle,
+    pub origin: Origin,
+    pub limits: ClientLimits,
+    /// Remaining lease time (zero once expired).
+    pub expires_in: std::time::Duration,
+    /// Number of grants held (read and capture control plus active).
+    pub grants: usize,
+}
+
 struct Client {
     project: ProjectHandle,
     origin: Origin,
@@ -637,6 +666,7 @@ pub struct AppService {
     armed: HashMap<(SessionHandle, TxEndpoint), ArmRecord>,
     trace: Option<Box<dyn TraceProvider>>,
     project_info: Option<Box<dyn ProjectInfoProvider>>,
+    hardware: Option<Box<dyn HardwareDiscovery>>,
     authenticator: Option<Box<dyn Authenticator>>,
     operations: OperationRegistry,
     /// Owner mutations and accepted mutating commands (control ring).
@@ -672,6 +702,7 @@ impl AppService {
             armed: HashMap::new(),
             trace: None,
             project_info: None,
+            hardware: None,
             authenticator: None,
             operations: OperationRegistry::default(),
             audit: VecDeque::new(),
@@ -754,7 +785,7 @@ impl AppService {
                 };
             if !allowed {
                 self.record(
-                    Ring::Rejected,
+                    AuditRing::Rejected,
                     None,
                     Some(origin),
                     SERVICE_VERSION,
@@ -794,7 +825,7 @@ impl AppService {
             },
         );
         self.record(
-            Ring::Routine,
+            AuditRing::Routine,
             Some(handle),
             Some(origin),
             SERVICE_VERSION,
@@ -1174,11 +1205,11 @@ impl AppService {
             Vec::new()
         };
         let ring = if result.is_err() {
-            Ring::Rejected
+            AuditRing::Rejected
         } else if command.descriptor().mutates && !noop_safety {
-            Ring::Control
+            AuditRing::Control
         } else {
-            Ring::Routine
+            AuditRing::Routine
         };
         self.record(
             ring,
@@ -1219,6 +1250,42 @@ impl AppService {
                 .min()?;
             rings[next.1].next()
         })
+    }
+
+    /// Owner-only: the newest `max` retained records of one ring, oldest
+    /// first. Bounded by the ring size; read-only and unaudited.
+    #[must_use]
+    pub fn audit_tail(&self, ring: AuditRing, max: usize) -> Vec<AuditEntry> {
+        let ring = match ring {
+            AuditRing::Control => &self.audit,
+            AuditRing::Routine => &self.audit_routine,
+            AuditRing::Rejected => &self.audit_rejected,
+        };
+        ring.iter()
+            .skip(ring.len().saturating_sub(max))
+            .copied()
+            .collect()
+    }
+
+    /// Owner-only: summaries of every connected client with its limits, in
+    /// handle order (at most 128).
+    #[must_use]
+    pub fn client_summaries(&self) -> Vec<ClientSummary> {
+        let now = Instant::now();
+        let mut list: Vec<ClientSummary> = self
+            .clients
+            .iter()
+            .map(|(&client, entry)| ClientSummary {
+                client,
+                project: entry.project,
+                origin: entry.origin,
+                limits: entry.limits,
+                expires_in: entry.expires_at.saturating_duration_since(now),
+                grants: entry.grants.len(),
+            })
+            .collect();
+        list.sort_by_key(|summary| summary.client.0);
+        list
     }
 
     /// Number of overwritten audit records in all rings, not hidden.
@@ -1267,7 +1334,7 @@ impl AppService {
         outcome: Result<(), ErrorKind>,
     ) {
         self.record(
-            Ring::Control,
+            AuditRing::Control,
             client,
             origin,
             SERVICE_VERSION,
@@ -1280,7 +1347,7 @@ impl AppService {
     #[allow(clippy::too_many_arguments)] // Flat audit record fields, internal helper.
     fn record(
         &mut self,
-        ring: Ring,
+        ring: AuditRing,
         client: Option<ClientHandle>,
         origin: Option<Origin>,
         version: u16,
@@ -1300,13 +1367,13 @@ impl AppService {
             outcome,
         };
         match ring {
-            Ring::Control => push_ring(&mut self.audit, &mut self.audit_dropped, entry),
-            Ring::Routine => push_ring(
+            AuditRing::Control => push_ring(&mut self.audit, &mut self.audit_dropped, entry),
+            AuditRing::Routine => push_ring(
                 &mut self.audit_routine,
                 &mut self.audit_dropped_routine,
                 entry,
             ),
-            Ring::Rejected => push_ring(
+            AuditRing::Rejected => push_ring(
                 &mut self.audit_rejected,
                 &mut self.audit_dropped_rejected,
                 entry,
@@ -1383,6 +1450,31 @@ impl AppService {
 
         match command {
             Command::Discover(_) => Ok(Reply::Providers(self.providers.discover().collect())),
+            Command::DiscoverHardware(project) => {
+                let provider = self.hardware.as_ref().ok_or(ErrorKind::Unavailable)?;
+                // The host enumeration is contained like the other hooks.
+                let found = catch_unwind(AssertUnwindSafe(|| {
+                    provider.discover(project, MAX_DISCOVERED_ENDPOINTS.saturating_add(1))
+                }));
+                match found {
+                    Ok(Ok(endpoints)) => Ok(Reply::Hardware(hardware::bound_report(endpoints))),
+                    Ok(Err(error)) => Err(ServiceError::Host(error)),
+                    Err(_) => {
+                        self.record(
+                            AuditRing::Rejected,
+                            None,
+                            None,
+                            SERVICE_VERSION,
+                            AuditAction::HostFault,
+                            None,
+                            Err(ErrorKind::ProviderFailure),
+                        );
+                        Err(ServiceError::Host(HostError(
+                            "hardware discovery panicked".into(),
+                        )))
+                    }
+                }
+            }
             Command::StartCapture { project, provider } => {
                 if self.sessions.len() == MAX_SESSIONS {
                     return Err(ErrorKind::LimitReached.into());
@@ -1591,6 +1683,12 @@ impl AppService {
         self.trace = Some(provider);
     }
 
+    /// Owner-only: registers the host hardware enumeration. It is read-only
+    /// by contract and never opens a channel for transmission.
+    pub fn set_hardware_discovery(&mut self, provider: Box<dyn HardwareDiscovery>) {
+        self.hardware = Some(provider);
+    }
+
     /// Owner-only: registers the host project-facts provider.
     pub fn set_project_info_provider(&mut self, provider: Box<dyn ProjectInfoProvider>) {
         self.project_info = Some(provider);
@@ -1666,7 +1764,7 @@ impl AppService {
             Ok(value) => Some(Ok(value)),
             Err(_) => {
                 self.record(
-                    Ring::Rejected,
+                    AuditRing::Rejected,
                     None,
                     None,
                     SERVICE_VERSION,
@@ -1767,7 +1865,7 @@ impl AppService {
             });
             if reason != RevokeReason::Explicit {
                 self.record(
-                    Ring::Control,
+                    AuditRing::Control,
                     Some(client),
                     Some(origin),
                     SERVICE_VERSION,
@@ -1884,13 +1982,13 @@ impl AppService {
         let (action, ring, outcome) = match &result {
             Ok(id) => (
                 AuditAction::Operation(*id, OperationEvent::Begin),
-                Ring::Routine,
+                AuditRing::Routine,
                 Ok(()),
             ),
             // No id exists yet; the refusal names the exact scope and permission.
             Err(error) => (
                 AuditAction::OperationRefused(scope, permission),
-                Ring::Rejected,
+                AuditRing::Rejected,
                 Err(error.kind()),
             ),
         };
@@ -1961,7 +2059,7 @@ impl AppService {
                     op.state = OperationState::Running;
                 }
                 self.record(
-                    Ring::Routine,
+                    AuditRing::Routine,
                     Some(client),
                     origin,
                     SERVICE_VERSION,
@@ -1978,7 +2076,7 @@ impl AppService {
                     }
                 }
                 self.record(
-                    Ring::Rejected,
+                    AuditRing::Rejected,
                     Some(client),
                     origin,
                     SERVICE_VERSION,
@@ -2062,9 +2160,9 @@ impl AppService {
             }
         };
         let ring = if result.is_ok() {
-            Ring::Routine
+            AuditRing::Routine
         } else {
-            Ring::Rejected
+            AuditRing::Rejected
         };
         self.record(
             ring,
@@ -2119,9 +2217,9 @@ impl AppService {
         };
         self.record(
             if cancelled {
-                Ring::Routine
+                AuditRing::Routine
             } else {
-                Ring::Rejected
+                AuditRing::Rejected
             },
             Some(client),
             origin,
@@ -2167,8 +2265,8 @@ impl AppService {
 }
 
 /// Which audit ring an entry belongs to.
-#[derive(Clone, Copy)]
-enum Ring {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditRing {
     Control,
     Routine,
     Rejected,

@@ -10,12 +10,13 @@ use std::{
 
 use canexus_core::{
     app_service::{
-        AppService, ApprovalInfo, AuditAction, AuthDenied, Authenticator, ClientHandle,
-        ClientLimits, Command, ErrorKind, HostError, OperationEvent, OperationState, Origin,
-        Permission, PhysicalEndpoint, PhysicalSelection, PhysicalStartError, PhysicalStartRequest,
-        PhysicalStarter, ProjectDetails, ProjectHandle, ProjectInfoProvider, Reply, ResourceInfo,
-        ResourceStatus, RevokeReason, Scope, ServiceError, SessionHandle, TraceProvider,
-        TraceQuery, TraceRow, TraceSelector, TxArmRequest, TxAuthority, TxEndpoint,
+        AppService, ApprovalInfo, AuditAction, AuditRing, AuthDenied, Authenticator, ClientHandle,
+        ClientLimits, Command, DiscoveredEndpoint, ErrorKind, HardwareDiscovery, HostError,
+        OperationEvent, OperationState, Origin, Permission, PhysicalEndpoint, PhysicalSelection,
+        PhysicalStartError, PhysicalStartRequest, PhysicalStarter, ProjectDetails, ProjectHandle,
+        ProjectInfoProvider, Reply, ResourceInfo, ResourceStatus, RevokeReason, Scope,
+        ServiceError, SessionHandle, TraceProvider, TraceQuery, TraceRow, TraceSelector,
+        TxArmRequest, TxAuthority, TxEndpoint, MAX_DISCOVERED_ENDPOINTS, MAX_DISCOVERED_TEXT,
         MAX_RECORDS_PER_CLIENT, MAX_RESULT_BYTES, MAX_TRACE_PAGE, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
@@ -2208,4 +2209,141 @@ fn explicit_disarm_audits_each_revoked_approval() {
             ..
         }
     )));
+}
+
+/// Enumerates `count` endpoints and counts calls. Opens nothing.
+struct FakeDiscovery {
+    count: usize,
+    long_text: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HardwareDiscovery for FakeDiscovery {
+    fn discover(
+        &self,
+        _project: ProjectHandle,
+        max: usize,
+    ) -> Result<Vec<DiscoveredEndpoint>, HostError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // A misbehaving host may ignore `max`; the service still bounds it.
+        let _ = max;
+        Ok((0..self.count)
+            .map(|index| DiscoveredEndpoint {
+                backend: "fake".into(),
+                device: if self.long_text {
+                    "x".repeat(MAX_DISCOVERED_TEXT * 2)
+                } else {
+                    format!("{index}")
+                },
+                channel: u32::try_from(index).unwrap(),
+                controller: 0,
+                flags: 1,
+                label: format!("ch {index}"),
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn hardware_discovery_is_a_granted_bounded_read_only_command() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let command = Command::DiscoverHardware(project);
+    assert_eq!(command.descriptor().id, "hardware.discover");
+    assert_eq!(command.descriptor().permission, Permission::Discover);
+    assert!(!command.descriptor().mutates);
+    // Deny by default, then Unavailable without a provider.
+    error(run(&mut host, client, command), ErrorKind::PermissionDenied);
+    host.grant(client, Scope::Project(project), Permission::Discover)
+        .unwrap();
+    error(run(&mut host, client, command), ErrorKind::Unavailable);
+    let calls = Arc::new(AtomicUsize::new(0));
+    host.set_hardware_discovery(Box::new(FakeDiscovery {
+        count: MAX_DISCOVERED_ENDPOINTS + 40,
+        long_text: true,
+        calls: Arc::clone(&calls),
+    }));
+    let Reply::Hardware(report) = run(&mut host, client, command).unwrap() else {
+        panic!("expected a hardware report");
+    };
+    assert_eq!(report.endpoints.len(), MAX_DISCOVERED_ENDPOINTS);
+    assert!(report.truncated);
+    assert!(report
+        .endpoints
+        .iter()
+        .all(|endpoint| endpoint.device.len() <= MAX_DISCOVERED_TEXT));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Discovery is routine and never creates a session, arms or opens TX.
+    assert!(host
+        .audit_tail(AuditRing::Routine, 8)
+        .iter()
+        .any(|entry| matches!(
+            entry.action,
+            AuditAction::Command(Command::DiscoverHardware(_))
+        )));
+    assert!(host.active_approvals().is_empty());
+    host.grant(client, Scope::Project(project), Permission::ProjectInfo)
+        .unwrap();
+    host.set_project_info_provider(Box::new(FakeInfo));
+    let Reply::Project(report) = run(&mut host, client, Command::ProjectInfo(project)).unwrap()
+    else {
+        panic!("expected project");
+    };
+    assert!(report.sessions.is_empty(), "discovery started no session");
+}
+
+#[test]
+fn hardware_discovery_is_denied_to_other_projects_and_ungranted_kinds() {
+    let mut host = service(false);
+    let first = host.open_project(&[SOURCE]).unwrap();
+    let second = host.open_project(&[SourceId::new(2)]).unwrap();
+    host.set_hardware_discovery(Box::new(FakeDiscovery {
+        count: 2,
+        long_text: false,
+        calls: Arc::default(),
+    }));
+    let client = connect(&mut host, first, Origin::Cli);
+    host.grant(client, Scope::Project(first), Permission::Discover)
+        .unwrap();
+    assert!(run(&mut host, client, Command::DiscoverHardware(first)).is_ok());
+    error(
+        run(&mut host, client, Command::DiscoverHardware(second)),
+        ErrorKind::PermissionDenied,
+    );
+    // A listen-only discovery grant never implies a capture start or arm.
+    error(
+        run(
+            &mut host,
+            client,
+            Command::StartCapture {
+                project: first,
+                provider: ProviderId::VirtualCan,
+            },
+        ),
+        ErrorKind::PermissionDenied,
+    );
+}
+
+#[test]
+fn audit_tail_and_client_summaries_are_bounded_read_only_views() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Script);
+    for _ in 0..5 {
+        let _ = run(&mut host, client, Command::Discover(project));
+    }
+    let tail = host.audit_tail(AuditRing::Rejected, 3);
+    assert_eq!(tail.len(), 3);
+    assert!(tail.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    assert!(host.audit_tail(AuditRing::Control, 0).is_empty());
+    let summaries = host.client_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].client, client);
+    assert_eq!(summaries[0].origin, Origin::Script);
+    assert_eq!(
+        summaries[0].limits,
+        ClientLimits::for_origin(Origin::Script)
+    );
+    assert_eq!(summaries[0].grants, 0);
 }
