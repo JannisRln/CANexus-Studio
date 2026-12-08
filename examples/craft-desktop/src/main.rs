@@ -2331,7 +2331,34 @@ impl App {
         }
     }
 
+    fn hardware_request(&self) -> Result<hardware_source::HardwareRequest, String> {
+        match self.project.hardware_setup()? {
+            Some((project, mappings)) => self.hardware.project_request_with_modes(
+                project,
+                mappings,
+                self.project.hardware_setup_revision(),
+            ),
+            None => self.hardware.request(),
+        }
+    }
+
     fn start(&mut self) {
+        let hardware_request = if self.source_choice == SourceChoice::Vector {
+            Some(self.hardware_request())
+        } else {
+            None
+        };
+        self.hardware.clear_project_modes();
+        let source = match hardware_request {
+            None => capture::CaptureSource::Virtual,
+            Some(result) => match result {
+                Ok(request) => capture::CaptureSource::Hardware(request),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
+        };
         let manager = match &self.resource_manager {
             Ok(manager) => manager.clone(),
             Err(error) => {
@@ -2361,16 +2388,6 @@ impl App {
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
-        let source = match self.source_choice {
-            SourceChoice::Virtual => capture::CaptureSource::Virtual,
-            SourceChoice::Vector => match self.hardware.request() {
-                Ok(request) => capture::CaptureSource::Hardware(request),
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
-            },
-        };
         match Capture::start_with_source(
             Arc::clone(&self.output),
             manager,
@@ -2392,7 +2409,7 @@ impl App {
         if id == CommandId::StartCapture
             && self.capture.is_none()
             && self.source_choice == SourceChoice::Vector
-            && self.hardware.start_blocker().is_some()
+            && self.hardware_request().is_err()
         {
             return Some("Complete the Vector channel setup below first.");
         }
@@ -3047,6 +3064,9 @@ impl eframe::App for App {
                     .response
                     .on_hover_text("Frame source of the next capture");
             });
+            if before != self.source_choice {
+                self.hardware.clear_project_modes();
+            }
             if before != self.source_choice
                 && self.source_choice == SourceChoice::Vector
                 && self.hardware.is_idle()
@@ -3097,7 +3117,29 @@ impl eframe::App for App {
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
         if self.source_choice == SourceChoice::Vector {
-            self.hardware.ui(ui, self.capture.is_some());
+            match self.project.hardware_setup() {
+                Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
+                setup => {
+                    self.hardware.discovery_ui(ui, self.capture.is_some());
+                    if self.capture.is_some() {
+                        ui.label("Project measurement setup locked during capture.");
+                    } else {
+                        match setup {
+                            Ok(Some((project, mappings))) => self.hardware.project_setup_ui(
+                                ui,
+                                project,
+                                mappings,
+                                self.project.hardware_setup_revision(),
+                            ),
+                            Err(error) => {
+                                self.hardware.clear_project_modes();
+                                ui.label(error);
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
         }
         // One health line per hardware channel: phase, bus state, overflow
         // and transmit counters.
@@ -3132,11 +3174,15 @@ impl eframe::App for App {
             self.trace.query.reset();
             self.comparison_trace.query.reset();
         }
-        self.project.toolbar(
-            ui,
-            self.signals.project_notes(),
-            self.signals.project_dbc_count(),
-        );
+        let project_locked = self.capture.is_some() && self.source_choice == SourceChoice::Vector;
+        ui.add_enabled_ui(!project_locked, |ui| {
+            self.project.toolbar(
+                ui,
+                self.signals.project_notes(),
+                self.signals.project_dbc_count(),
+                self.hardware.discovered_channels(),
+            );
+        });
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }

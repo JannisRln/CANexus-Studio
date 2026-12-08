@@ -100,6 +100,7 @@ pub struct ProjectUi {
     path_text: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
+    close_pending: bool,
     error: Option<String>,
     channels: ChannelMapUi,
     watch: Option<Arc<ResourceWatch>>,
@@ -124,6 +125,7 @@ impl ProjectUi {
             path_text: String::new(),
             job: None,
             open: None,
+            close_pending: false,
             error: None,
             channels: ChannelMapUi::new(store_path),
             watch: None,
@@ -139,7 +141,41 @@ impl ProjectUi {
     /// (repaint hint).
     #[must_use]
     pub fn is_loading(&self) -> bool {
-        self.job.is_some() || self.channels.is_busy() || self.scan_job.is_some()
+        self.close_pending
+            || self.job.is_some()
+            || self.channels.is_busy()
+            || self.scan_job.is_some()
+    }
+
+    /// Returns only resolved, saved mappings of the current open project.
+    /// Pending loads and failed mapping operations must not allow a start.
+    pub(crate) fn hardware_setup(
+        &self,
+    ) -> Result<Option<(&LoadedProject, &[crate::channel_map_ui::DisplayRow])>, String> {
+        if self.close_pending {
+            return Err("Project is closing".into());
+        }
+        if self.job.is_some() {
+            return Err("Project is loading".into());
+        }
+        if let Some(error) = &self.error {
+            return Err(format!("Project: {error}"));
+        }
+        let Some(project) = &self.open else {
+            return Ok(None);
+        };
+        if self.channels.is_busy() {
+            return Err("Channel mappings are loading or saving".into());
+        }
+        if let Some(error) = self.channels.error() {
+            return Err(error.to_owned());
+        }
+        Ok(Some((project, self.channels.rows())))
+    }
+
+    /// Identity of the currently loaded/saved mapping state.
+    pub(crate) fn hardware_setup_revision(&self) -> u64 {
+        self.channels.revision()
     }
 
     /// Currently open project, if any.
@@ -159,7 +195,7 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.job.is_some() || path.is_empty() {
+        if self.close_pending || self.job.is_some() || path.is_empty() {
             return;
         }
         self.error = None;
@@ -172,7 +208,7 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.job.is_some() {
+        if self.close_pending || self.job.is_some() {
             return;
         }
         if let Some(project) = &self.open {
@@ -183,10 +219,30 @@ impl ProjectUi {
         }
     }
 
-    /// Polls project loading and metadata scans. Only an explicit open or
-    /// reload publishes a new set of DBC inputs.
+    /// Schedules an explicit close; submitted store edits are not discarded.
+    fn request_close(&mut self) {
+        if self.job.is_none() && !self.channels.is_busy() {
+            self.close_pending = true;
+        }
+    }
+
+    /// Polls project loading and metadata scans. Only an explicit open,
+    /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
-        self.channels.poll(self.open.as_ref());
+        if self.close_pending {
+            self.close_pending = false;
+            self.open = None;
+            self.error = None;
+            self.path_text.clear();
+            self.channels.close_project();
+            self.watch_generation += 1;
+            self.watch = None;
+            self.changes.clear();
+            self.scan_error = None;
+            crate::tx_service::project_facts().publish(None);
+            return Some(Vec::new());
+        }
+        self.channels.poll();
         let now = Instant::now();
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
@@ -259,9 +315,16 @@ impl ProjectUi {
     }
 
     /// Draws the project row. `dbc_notes` are per-file DBC import failures.
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, dbc_notes: &[String], project_dbcs: usize) {
+    pub fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        dbc_notes: &[String],
+        project_dbcs: usize,
+        devices: &[crate::hardware_source::ChannelRow],
+    ) {
         let mut open = false;
         let mut reload = false;
+        let mut close = false;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Project file");
             let edit = ui.add_enabled(
@@ -294,6 +357,21 @@ impl ProjectUi {
             {
                 reload = true;
             }
+            if ui
+                .add_enabled(
+                    !self.close_pending
+                        && self.job.is_none()
+                        && !self.channels.is_busy()
+                        && (self.open.is_some() || self.error.is_some()),
+                    egui::Button::new("Close project"),
+                )
+                .on_hover_text(
+                    "Clear project resources and local mapping view; keep saved mappings",
+                )
+                .clicked()
+            {
+                close = true;
+            }
             if let Some(job) = &self.job {
                 ui.spinner();
                 ui.label(format!("Opening {}", job.label));
@@ -306,10 +384,12 @@ impl ProjectUi {
                 ));
             }
         });
-        if open {
+        if close && ui.is_enabled() {
+            self.request_close();
+        } else if open && ui.is_enabled() {
             let path = self.path_text.clone();
             self.request_open(&path);
-        } else if reload {
+        } else if reload && ui.is_enabled() {
             self.request_reload();
         }
         if let Some(error) = &self.error {
@@ -330,13 +410,16 @@ impl ProjectUi {
         if self.watch.as_ref().is_some_and(|watch| !watch.is_empty()) {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
         }
+        if self.close_pending {
+            return;
+        }
         if let Some(project) = &self.open {
             egui::CollapsingHeader::new("Project details")
                 .id_salt("project-details")
                 .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
             egui::CollapsingHeader::new("Channel mappings")
                 .id_salt("project-channel-map")
-                .show(ui, |ui| self.channels.ui(ui));
+                .show(ui, |ui| self.channels.ui(ui, project, devices));
         }
     }
 }
@@ -541,6 +624,82 @@ mod tests {
             assert!(Instant::now() < deadline, "project load timed out");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn close_clears_project_and_invalidates_setup_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Close\"\n").unwrap();
+        let mut ui = ProjectUi::with_store_path(Some(dir.path().join("map.toml")));
+        ui.request_open(file.to_str().unwrap());
+        for _ in 0..2000 {
+            ui.poll();
+            if !ui.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ui.hardware_setup().unwrap().is_some());
+        let revision = ui.hardware_setup_revision();
+        ui.request_close();
+        assert!(ui.hardware_setup().is_err());
+        assert!(ui.poll().is_some_and(|inputs| inputs.is_empty()));
+        assert!(ui.hardware_setup().unwrap().is_none());
+        assert_ne!(ui.hardware_setup_revision(), revision);
+        assert!(ui.open_project().is_none());
+        assert!(!dir.path().join("map.toml").exists());
+    }
+
+    #[test]
+    fn hardware_setup_uses_only_saved_current_project_mappings() {
+        use canexus_project::{DeviceSelector, LocalChannelMap, ProjectKey};
+
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let store = local.path().join("channel-map.toml");
+        let text = concat!(
+            "schema_version = 1\n[project]\nname = \"ecu\"\n",
+            "[channels.Bus]\ntype = \"can\"\nbitrate = 500000\n"
+        );
+        let fa = write_project(a.path(), text, &[]);
+        let fb = write_project(b.path(), text, &[]);
+        let mut map = LocalChannelMap::load(&store).unwrap();
+        let key = ProjectKey::from_project_file(&fa).unwrap();
+        map.set_mapping(
+            &key,
+            None,
+            "Bus",
+            DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
+        )
+        .unwrap();
+        map.save(&store).unwrap();
+
+        let mut ui = ProjectUi::with_store_path(Some(store.clone()));
+        let mut signals = SignalWorkspace::new();
+        assert!(ui.hardware_setup().unwrap().is_none());
+        ui.request_open(&fa.display().to_string());
+        assert!(ui.hardware_setup().is_err());
+        open(&mut ui, &mut signals, &fa);
+        let (_, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Mapped);
+
+        ui.request_open(&fb.display().to_string());
+        assert!(ui.hardware_setup().is_err());
+        open(&mut ui, &mut signals, &fb);
+        let (_, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert_eq!(
+            mappings[0].label,
+            crate::channel_map_ui::StateLabel::Unmapped
+        );
+
+        fs::write(&store, "not valid toml").unwrap();
+        open(&mut ui, &mut signals, &fa);
+        assert!(ui.hardware_setup().is_err());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "not valid toml");
+        assert_eq!(fs::read_dir(a.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(b.path()).unwrap().count(), 1);
     }
 
     #[test]
