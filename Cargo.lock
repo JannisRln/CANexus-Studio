@@ -566,6 +566,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-plugin-isotp"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
+]
+
+[[package]]
 name = "canexus-plugin-native"
 version = "0.1.0"
 dependencies = [
@@ -591,6 +598,7 @@ version = "0.1.0"
 dependencies = [
  "canexus-core",
  "canexus-hardware",
+ "canexus-plugin-isotp",
  "canexus-plugin-native",
  "canexus-project",
  "chrono",

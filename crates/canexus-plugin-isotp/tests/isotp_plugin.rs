@@ -3,23 +3,17 @@
 use std::time::Duration;
 
 use canexus_core::{
-    can::{
-        isotp::{
-            receive::{RxConfig, RxError, RxEvent, RxStatus},
-            transmit::{Padding, Status as TxStatus, TxConfig, TxError, TxLink},
-            Addressing, Outcome, Progress, ReceiveError, SeparationTime,
-        },
-        CanFrame, CanFrameFlags, CanId,
-    },
+    can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    protocol_plugin::{
-        builtin::isotp::{
-            Action, Config, Error, Isotp, Mode, Observation, Route, Status, MAX_PAYLOAD,
-        },
-        Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
-    },
+    protocol_plugin::{Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
+};
+use canexus_plugin_isotp::{
+    plugin::{Action, Config, Error, Isotp, Mode, Observation, Route, Status, MAX_PAYLOAD},
+    receive::{RxConfig, RxError, RxEvent, RxStatus},
+    transmit::{Padding, Status as TxStatus, TxConfig, TxError, TxLink},
+    Addressing, Outcome, Progress, ReceiveError, SeparationTime,
 };
 
 const NOW: Duration = Duration::ZERO;

@@ -14,9 +14,9 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
-use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
-use canexus_core::can::isotp::{Addressing, SeparationTime};
+use canexus_plugin_isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
+use canexus_plugin_isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
+use canexus_plugin_isotp::{Addressing, SeparationTime};
 use canexus_core::can::{CanFrameFlags, CanId};
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DataRecord, DidAccess, DidEntry, DtcRecord, DtcReport,

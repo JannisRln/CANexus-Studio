@@ -10,7 +10,7 @@ use super::{
     decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, Reassembler,
     ReceiveError, SeparationTime,
 };
-use crate::can::{CanFrame, CanId};
+use canexus_core::can::{CanFrame, CanId};
 
 /// Configuration for one receive transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

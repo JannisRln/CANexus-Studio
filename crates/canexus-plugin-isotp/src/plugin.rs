@@ -5,18 +5,17 @@
 
 use std::time::Duration;
 
-use crate::{
-    can::{
-        isotp::{
-            receive::{FlowPoll, ReceiveTransfer, RxConfig, RxError, RxEvent, RxStatus},
-            transmit::{Poll, SendTransfer, Status as TxStatus, TxConfig, TxError},
-            Addressing, Outcome, Progress, Reassembler, ReceiveError,
-        },
-        CanFrame, CanId,
-    },
+use canexus_core::{
+    can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
     protocol_plugin::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION},
     SourceId,
+};
+
+use crate::{
+    receive::{FlowPoll, ReceiveTransfer, RxConfig, RxError, RxEvent, RxStatus},
+    transmit::{Poll, SendTransfer, Status as TxStatus, TxConfig, TxError},
+    Addressing, Outcome, Progress, Reassembler, ReceiveError,
 };
 
 /// Hard per-instance payload ceiling for the built-in plugin, not a wire limit.

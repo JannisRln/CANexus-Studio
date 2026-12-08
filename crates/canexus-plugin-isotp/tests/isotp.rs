@@ -1,4 +1,4 @@
-use canexus_core::can::isotp::{
+use canexus_plugin_isotp::{
     decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, ReceiveError,
     Receiver, SeparationTime,
 };

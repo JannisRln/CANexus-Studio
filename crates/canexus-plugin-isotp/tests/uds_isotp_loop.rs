@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
-use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
-use canexus_core::can::isotp::{decode, Addressing, Pci, SeparationTime};
+use canexus_plugin_isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
+use canexus_plugin_isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
+use canexus_plugin_isotp::{decode, Addressing, Pci, SeparationTime};
 use canexus_core::can::{CanFrameFlags, CanId};
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DidAccess, DidEntry, DtcRecord, Nrc, ReadDtc, Request,

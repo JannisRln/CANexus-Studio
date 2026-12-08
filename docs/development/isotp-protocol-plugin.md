@@ -11,8 +11,12 @@ The application explicitly registers it and opens a separate handle per
 source, logical channel, observation direction, capture epoch and transfer.
 Passive monitoring is reusable; active RX/TX instances are single-transfer.
 
-The existing passive reassembler, confirmed sender and active receiver
-now support owned or borrowed storage through the same implementations.
+The complete ISO-TP implementation lives in `crates/canexus-plugin-isotp`.
+The Core exports the typed CAN frames and generic protocol registry only;
+it neither depends on nor re-exports the ISO-TP crate. The desktop depends
+on the plugin and UDS continues to consume complete transport messages.
+The passive reassembler, confirmed sender and active receiver support
+owned or borrowed storage through the same implementations.
 The original borrowed API names remain available as type aliases.
 The plugin owns a bounded buffer (up to 1 MiB per instance), allocated at
 creation; TX takes ownership of an already allocated boxed payload.
@@ -39,11 +43,14 @@ DEV-DEC-021 remains unchanged.
 | REQ-DIAG-006 | Proposal/confirmation boundary, cancellation and no hardware handles | Duplicate proposal, wrong confirmation, gap and timeout tests | Partial; central live authorization binding not added |
 | REQ-PLG-001/002/010 | Existing internal versioned registry and immutable manifest | Discovery, disable and stale-handle tests | Partial; no public SDK or external ABI |
 
-The new test suite is `crates/canexus-core/tests/isotp_plugin.rs`.
+All four ISO-TP suites (codec/reassembly, active receive, active transmit,
+registry) and the existing UDS/ISO-TP loop regression suite now live in
+`crates/canexus-plugin-isotp/tests/`. They are workspace all-target tests.
 Local Rust tooling and repository clone access were unavailable in this
 session. Exact-head Windows/Linux workspace formatting, Clippy, build
-and tests must be confirmed before merge. Existing ISO-TP/UDS consumers
-retain their original APIs; desktop/CLI integration, persisted plugin
+and tests must be confirmed before merge. Existing borrowed ISO-TP API names remain available in the new crate;
+imports move from `canexus_core::can::isotp` to `canexus_plugin_isotp`.
+The virtual desktop diagnostic path uses the new crate. Live desktop/CLI integration, persisted plugin
 configuration, multi-channel orchestration, real adapter qualification
 and a public SDK are separate follow-ups. No new dependencies or GUI
 changes are included. Shared STATUS/BACKLOG updates are deferred until

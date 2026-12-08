@@ -1,10 +1,11 @@
-//! Passive ISO-TP PCI decoding and bounded message reassembly.
+//! Standalone ISO-TP protocol plugin: PCI decoding, reassembly and active transfers.
 //!
 //! This module does not transmit, schedule, or infer a diagnostic connection.
 //! The caller owns routing, capture-gap notification and transport timing.
 
-use super::{CanFormat, CanFrame, CanId};
+use canexus_core::can::{CanFormat, CanFrame, CanId};
 
+pub mod plugin;
 pub mod receive;
 pub mod transmit;
 
