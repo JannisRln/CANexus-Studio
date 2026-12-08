@@ -3,7 +3,7 @@
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    canopen::{NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
+    canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
     event::{ChannelId, EventDirection, Observed},
     time::TimestampQuality,
     SourceId,
@@ -74,6 +74,31 @@ fn pdo_counts(counts: &[u64; 8]) -> String {
     )
 }
 
+/// Latest SDO frame interpretation, without claiming transaction correlation.
+#[derive(Clone, Copy, Debug)]
+struct SdoObservation {
+    sequence: u64,
+    direction: EventDirection,
+    message: Result<sdo::Message, sdo::DecodeError>,
+}
+
+fn sdo_text(observation: SdoObservation) -> String {
+    let detail = match observation.message {
+        Ok(sdo::Message::Abort(object, code)) => format!(
+            "Abort {:04X}:{:02X} 0x{code:08X}: {}",
+            object.index,
+            object.subindex,
+            sdo::abort_description(code).unwrap_or("Unknown abort code")
+        ),
+        Ok(message) => format!("{message:?}"),
+        Err(error) => format!("Invalid SDO frame: {error:?}"),
+    };
+    format!(
+        "seq {} {:?} · {detail}",
+        observation.sequence, observation.direction
+    )
+}
+
 #[derive(Clone, Debug)]
 struct Row {
     node: NodeId,
@@ -81,6 +106,7 @@ struct Row {
     command: Option<NmtCommand>,
     sdo_requests: u64,
     sdo_responses: u64,
+    sdo_last: Option<SdoObservation>,
     pdo: PdoActivity,
 }
 
@@ -124,6 +150,7 @@ struct ChannelState {
     label: String,
     monitor: NetworkMonitor,
     sdo: [[u64; 2]; 127],
+    sdo_last: [Option<SdoObservation>; 127],
     pdo: [PdoActivity; 127],
     overflow_reports: u64,
     rejected_frames: u64,
@@ -156,6 +183,7 @@ impl<'a> Collector<'a> {
                 label,
                 monitor: NetworkMonitor::new(source, channel),
                 sdo: [[0; 2]; 127],
+                sdo_last: [None; 127],
                 pdo: [PdoActivity::default(); 127],
                 overflow_reports: 0,
                 rejected_frames: 0,
@@ -222,6 +250,17 @@ impl<'a> Collector<'a> {
             }
             let count = &mut channel.sdo[node as usize - 1][side];
             *count = count.saturating_add(1);
+            // This is a frame-level interpretation, not a transfer result.
+            let message = match sdo::decode(frame) {
+                Ok(Some(decoded)) => Ok(decoded.message),
+                Err(error) => Err(error),
+                Ok(None) => continue,
+            };
+            channel.sdo_last[node as usize - 1] = Some(SdoObservation {
+                sequence: event.id.sequence,
+                direction: event.direction,
+                message,
+            });
         }
     }
 
@@ -292,6 +331,7 @@ impl<'a> Collector<'a> {
                             command,
                             sdo_requests,
                             sdo_responses,
+                            sdo_last: channel.sdo_last[usize::from(raw - 1)],
                             pdo,
                         })
                     })
@@ -355,6 +395,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
     ui.heading("Live CANopen");
     ui.label("Passive monitoring — no automatic CANopen transmission.");
     ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
+    ui.label("SDO details describe individual observed frames, not a verified transfer or stored ECU value.");
     ui.label("PDO counts: T = TPDO, R = RPDO, numbered 1–4. RX and local TX are separate; PDO activity does not establish heartbeat presence.");
     let running = active && !snapshot.finished;
     ui.label(if running {
@@ -393,7 +434,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                     return;
                 }
                 egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
-                    for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
+                    for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
                         ui.strong(label);
                     }
                     ui.end_row();
@@ -415,6 +456,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                         }
                         ui.label(row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}")));
                         ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
+                        ui.label(row.sdo_last.map_or_else(|| "None observed".into(), sdo_text));
                         ui.label(pdo_counts(&row.pdo.rx));
                         ui.label(pdo_counts(&row.pdo.tx));
                         if let Some(last) = row.pdo.last {
@@ -528,6 +570,34 @@ mod tests {
         assert_eq!(last.direction, EventDirection::Tx);
         assert_eq!(&last.bytes[..last.len], &[0x12, 0x34]);
         assert_eq!(presence(&snapshot, a, row, ms(100)), Presence::Unknown);
+    }
+
+    #[test]
+    fn sdo_abort_details_are_frame_evidence_not_heartbeat() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector =
+            Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        collector.observe(
+            &[event(0, 0, 0x583, &[0x80, 0, 0x20, 1, 0, 0, 2, 6])],
+            ms(0),
+        );
+        collector.tick(ms(0), 0);
+        let snapshot = output.lock().unwrap().clone();
+        let channel = &snapshot.channels[0];
+        let row = &channel.rows[0];
+        let observation = row.sdo_last.unwrap();
+        assert_eq!(
+            observation.message,
+            Ok(sdo::Message::Abort(
+                sdo::Object {
+                    index: 0x2000,
+                    subindex: 1,
+                },
+                0x0602_0000
+            ))
+        );
+        assert!(sdo_text(observation).contains("Object does not exist"));
+        assert_eq!(presence(&snapshot, channel, row, ms(100)), Presence::Unknown);
     }
 
     #[test]
