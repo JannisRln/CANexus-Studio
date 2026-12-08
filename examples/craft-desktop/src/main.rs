@@ -2844,7 +2844,9 @@ impl App {
                             .unwrap_or(entries.len() - 1);
                     }
                 }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
                         for (index, item) in entries.iter().enumerate() {
                             let reason = self.command_availability(item.id);
                             let text = if let Some(reason) = reason {
@@ -2871,7 +2873,7 @@ impl App {
                                 selected = Some(item.id);
                             }
                         }
-                });
+                    });
             });
         self.palette_focus_ids = focus_ids;
         let current_focus = ctx.memory(|memory| memory.focused());
@@ -3749,8 +3751,7 @@ fn dock_one_panel(
     }
     let mut docked = layout.clone();
     if let Some(root) = &docked.root {
-        let anchor =
-            first_docked_panel(root).ok_or(craft_ui::docking::DockError::MissingTarget)?;
+        let anchor = first_docked_panel(root).ok_or(craft_ui::docking::DockError::MissingTarget)?;
         docked.apply_with_permissions(
             Action::MovePanel {
                 panel,

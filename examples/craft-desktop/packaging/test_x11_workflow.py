@@ -1271,7 +1271,35 @@ def verify_floating_panels(app):
         lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
         "root Trace/Inspector state did not survive redocking",
     )
-    print("Passed Craft panel float/redock, layout save/restore, and Inspector selection")
+    # Keep the existing mouse and saved-layout coverage. Exercise the new
+    # per-panel command path using real keyboard events in the root window.
+    root_window = next(iter(main_windows))
+
+    def keyboard_command(label):
+        subprocess.run(
+            ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
+            check=True, timeout=5,
+        )
+        find("Search commands · ↑/↓ to select · Enter to run · Esc to close", "label")
+        subprocess.run(["xdotool", "type", label], check=True, timeout=5)
+        find(label, "button")
+        subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+
+    keyboard_command("Float Comparison Trace")
+    poll(
+        one_floating_window,
+        "keyboard float did not create its own visible X11 window",
+        process=app,
+    )
+    keyboard_command("Dock Comparison Trace")
+    poll(
+        lambda _nodes: True if visible_x11_windows(app.pid) == main_windows else None,
+        "keyboard redock did not close the native X11 window",
+        process=app,
+    )
+    find("Comparison Trace docked.", "label")
+    find("Comparison Trace", "page tab")
+    print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
 def trace_drag(source, target):
