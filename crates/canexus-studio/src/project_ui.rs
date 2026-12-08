@@ -17,9 +17,10 @@ use std::{
 };
 
 use canexus_project::{
-    Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
-    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
-    WorkspaceSaveOutcome,
+    ChannelDefinition, ChannelKind, Diagnostic, LoadedProject, ResolvedResource, ResourceChange,
+    ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition,
+    WorkspaceEdit, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN,
+    NOMINAL_BITRATE_RANGE,
 };
 use eframe::egui;
 
@@ -104,6 +105,12 @@ impl ResourceScanJob {
 }
 
 type WorkspaceSaveResult = (WorkspaceEdit, Result<WorkspaceSaveOutcome, String>);
+type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
+type ChannelSaveResult = (
+    WorkspaceEdit,
+    ChannelDefinitions,
+    Result<WorkspaceSaveOutcome, String>,
+);
 
 /// State of the project control.
 pub struct ProjectUi {
@@ -113,6 +120,10 @@ pub struct ProjectUi {
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
+    channel_draft: ChannelDefinitions,
+    new_channel_name: String,
+    channel_save: Option<mpsc::Receiver<ChannelSaveResult>>,
+    channel_message: Option<String>,
     close_pending: bool,
     error: Option<String>,
     channels: ChannelMapUi,
@@ -141,6 +152,10 @@ impl ProjectUi {
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
+            channel_draft: BTreeMap::new(),
+            new_channel_name: String::new(),
+            channel_save: None,
+            channel_message: None,
             close_pending: false,
             error: None,
             channels: ChannelMapUi::new(store_path),
@@ -160,6 +175,7 @@ impl ProjectUi {
         self.close_pending
             || self.job.is_some()
             || self.workspace_save.is_some()
+            || self.channel_save.is_some()
             || self.channels.is_busy()
             || self.scan_job.is_some()
     }
@@ -181,6 +197,9 @@ impl ProjectUi {
         let Some(project) = &self.open else {
             return Ok(None);
         };
+        if self.channel_save.is_some() || self.channel_draft_dirty() {
+            return Err("Save or discard measurement channel changes before starting".into());
+        }
         if self.channels.is_busy() {
             return Err("Channel mappings are loading or saving".into());
         }
@@ -202,7 +221,65 @@ impl ProjectUi {
     }
 
     pub(crate) fn workspace_busy(&self) -> bool {
-        self.workspace_save.is_some() || self.job.is_some() || self.close_pending
+        self.workspace_save.is_some()
+            || self.channel_save.is_some()
+            || self.job.is_some()
+            || self.close_pending
+    }
+
+    fn channel_draft_dirty(&self) -> bool {
+        self.open.as_ref().is_some_and(|project| {
+            self.channel_draft != project.definition.channels
+        })
+    }
+
+    fn request_channel_save(&mut self) -> Result<(), String> {
+        if self.workspace_busy() || self.channels.is_busy() {
+            return Err("A project or mapping operation is already in progress".into());
+        }
+        let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        let channels = self.channel_draft.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("project-channel-save".into())
+            .spawn(move || {
+                let result = editor
+                    .save_channels(&channels)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send((editor, channels, result));
+            })
+            .map_err(|error| error.to_string())?;
+        self.channel_save = Some(receiver);
+        self.channel_message = Some("Saving measurement channels…".into());
+        Ok(())
+    }
+
+    fn poll_channel_save(&mut self) {
+        let Some(receiver) = &self.channel_save else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.channel_save = None;
+        self.channel_message = Some(match result {
+            Some((editor, channels, Ok(outcome))) => {
+                if let Some(project) = &mut self.open {
+                    project.definition.channels = channels;
+                    self.channels.start_load(project);
+                }
+                self.workspace_edit = Some(editor);
+                self.publish_facts();
+                match outcome {
+                    WorkspaceSaveOutcome::Unchanged => "Measurement channels unchanged".into(),
+                    WorkspaceSaveOutcome::Updated => "Measurement channels saved in canexus.toml".into(),
+                }
+            }
+            Some((_, _, Err(error))) => format!("Unable to save measurement channels: {error}"),
+            None => "Measurement channel save worker stopped unexpectedly".into(),
+        });
     }
 
     /// Saves the current project's workspace on a worker using the original bytes.
@@ -267,7 +344,7 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.workspace_busy() || path.is_empty() {
+        if self.workspace_busy() || self.channel_draft_dirty() || path.is_empty() {
             return;
         }
         self.error = None;
@@ -280,7 +357,7 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.workspace_busy() {
+        if self.workspace_busy() || self.channel_draft_dirty() {
             return;
         }
         if let Some(project) = &self.open {
@@ -293,7 +370,7 @@ impl ProjectUi {
 
     /// Schedules an explicit close; submitted store edits are not discarded.
     fn request_close(&mut self) {
-        if !self.workspace_busy() && !self.channels.is_busy() {
+        if !self.workspace_busy() && !self.channels.is_busy() && !self.channel_draft_dirty() {
             self.close_pending = true;
         }
     }
@@ -302,11 +379,15 @@ impl ProjectUi {
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
         self.poll_workspace_save();
+        self.poll_channel_save();
         if self.close_pending {
             self.close_pending = false;
             self.open = None;
             self.workspace_edit = None;
             self.workspace_message = None;
+            self.channel_draft.clear();
+            self.new_channel_name.clear();
+            self.channel_message = None;
             self.error = None;
             self.path_text.clear();
             self.channels.close_project();
@@ -325,6 +406,9 @@ impl ProjectUi {
                 Ok((project, editor)) => {
                     self.workspace_edit = Some(editor);
                     self.workspace_message = None;
+                    self.channel_draft = project.definition.channels.clone();
+                    self.new_channel_name.clear();
+                    self.channel_message = None;
                     let dbcs = present_dbcs(&project);
                     self.watch_generation += 1;
                     self.watch = Some(Arc::new(ResourceWatch::new(&project)));
@@ -399,7 +483,11 @@ impl ProjectUi {
         devices: &[crate::hardware_source::ChannelRow],
         workspace_dirty: bool,
     ) {
-        let can_change_project = !workspace_dirty && !self.workspace_busy();
+        let can_change_project =
+            !workspace_dirty && !self.workspace_busy() && !self.channel_draft_dirty();
+        if self.channel_draft_dirty() {
+            ui.label("Save or discard the measurement channel changes before switching projects.");
+        }
         if workspace_dirty {
             ui.label("Save or discard the project layout before opening, reloading or closing a project.");
         }
@@ -464,13 +552,153 @@ impl ProjectUi {
         if self.close_pending {
             return;
         }
+        if self.open.is_some() {
+            egui::CollapsingHeader::new("Measurement configuration")
+                .id_salt("project-measurement-channels")
+                .default_open(true)
+                .show(ui, |ui| self.measurement_channels(ui));
+        }
+        let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
         if let Some(project) = &self.open {
             egui::CollapsingHeader::new("Project details")
                 .id_salt("project-details")
                 .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
             egui::CollapsingHeader::new("Channel mappings")
                 .id_salt("project-channel-map")
-                .show(ui, |ui| self.channels.ui(ui, project, devices));
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(mapping_enabled, |ui| {
+                        self.channels.ui(ui, project, devices);
+                    });
+                });
+        }
+    }
+
+    /// Edits the portable draft only. Physical mappings remain in their own
+    /// local store and are resolved again after a successful explicit save.
+    fn measurement_channels(&mut self, ui: &mut egui::Ui) {
+        let Some(project) = &self.open else {
+            return;
+        };
+        if let Some(diagnostic) = project.diagnostics.iter().find(|diagnostic| {
+            diagnostic.key_path == "channels" || diagnostic.key_path.starts_with("channels.")
+        }) {
+            ui.colored_label(ui.visuals().error_fg_color, diagnostic.to_string());
+            ui.label("Repair the channel section in canexus.toml and reload before editing.");
+            return;
+        }
+        let saved = project.definition.channels.clone();
+        let enabled = !self.workspace_busy() && !self.channels.is_busy();
+        ui.label("Portable logical CAN channels. Assign physical devices below. No transmit permission is saved.");
+        ui.add_enabled_ui(enabled, |ui| {
+            let mut remove = None;
+            for (name, channel) in &mut self.channel_draft {
+                ui.push_id(name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(name.as_str());
+                        let previous = channel.kind;
+                        egui::ComboBox::from_id_salt("channel-kind")
+                            .selected_text(channel.kind.key())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut channel.kind, ChannelKind::Can, "CAN");
+                                ui.selectable_value(
+                                    &mut channel.kind,
+                                    ChannelKind::CanFd,
+                                    "CAN FD",
+                                );
+                            });
+                        if channel.kind != previous {
+                            channel.data_bitrate =
+                                (channel.kind == ChannelKind::CanFd).then_some(2_000_000);
+                        }
+                        let nominal = ui.label("Nominal bit/s");
+                        ui.add(
+                            egui::DragValue::new(&mut channel.bitrate)
+                                .range(NOMINAL_BITRATE_RANGE)
+                                .speed(10_000),
+                        )
+                        .labelled_by(nominal.id);
+                        if channel.kind == ChannelKind::CanFd {
+                            if let Some(rate) = &mut channel.data_bitrate {
+                                let data = ui.label("Data bit/s");
+                                ui.add(
+                                    egui::DragValue::new(rate)
+                                        .range(DATA_BITRATE_RANGE)
+                                        .speed(10_000),
+                                )
+                                .labelled_by(data.id);
+                            } else if ui.button("Set data bitrate").clicked() {
+                                channel.data_bitrate = Some(2_000_000);
+                            } else {
+                                ui.label("Data bitrate not configured");
+                            }
+                            if channel.data_bitrate.is_some_and(|rate| rate < channel.bitrate) {
+                                ui.colored_label(ui.visuals().error_fg_color, "Data bitrate below nominal");
+                            }
+                        }
+                        if ui.button("Remove channel").clicked() {
+                            remove = Some(name.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(name) = remove {
+                self.channel_draft.remove(&name);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("New logical channel");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_channel_name)
+                        .char_limit(MAX_CHANNEL_NAME_LEN)
+                        .desired_width(140.0),
+                )
+                .labelled_by(label.id);
+                let name = self.new_channel_name.trim();
+                let valid = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    && !self.channel_draft.contains_key(name)
+                    && self.channel_draft.len() < MAX_CHANNELS;
+                if ui
+                    .add_enabled(valid, egui::Button::new("Add channel"))
+                    .on_disabled_hover_text("Use a unique name (ASCII letters, digits, _ or -; maximum 32 channels)")
+                    .clicked()
+                {
+                    self.channel_draft.insert(
+                        name.to_owned(),
+                        ChannelDefinition {
+                            kind: ChannelKind::Can,
+                            bitrate: 500_000,
+                            data_bitrate: None,
+                        },
+                    );
+                    self.new_channel_name.clear();
+                }
+            });
+            let dirty = self.channel_draft != saved;
+            if dirty {
+                ui.label("Unsaved measurement channels; capture uses only saved settings.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(dirty, egui::Button::new("Save measurement channels"))
+                    .clicked()
+                {
+                    if let Err(error) = self.request_channel_save() {
+                        self.channel_message = Some(error);
+                    }
+                }
+                if ui
+                    .add_enabled(dirty, egui::Button::new("Discard channel changes"))
+                    .clicked()
+                {
+                    self.channel_draft = saved;
+                    self.channel_message = None;
+                }
+            });
+        });
+        if let Some(message) = &self.channel_message {
+            ui.label(message);
         }
     }
 
@@ -798,6 +1026,48 @@ mod tests {
         assert_ne!(ui.hardware_setup_revision(), revision);
         assert!(ui.open_project().is_none());
         assert!(!dir.path().join("map.toml").exists());
+    }
+
+    #[test]
+    fn channel_draft_blocks_physical_setup_and_save_refreshes_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let file = write_project(
+            dir.path(),
+            &toml("ecu", &[]),
+            &[],
+        );
+        let mut ui = ProjectUi::with_store_path(Some(local.path().join("map.toml")));
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        assert!(ui.hardware_setup().is_err());
+        ui.request_close();
+        assert!(!ui.close_pending);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        ui.request_channel_save().unwrap();
+        assert!(ui.hardware_setup().is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline, "channel save timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (project, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert_eq!(project.definition.channels["Drive"].bitrate, 250_000);
+        assert_eq!(mappings[0].name, "Drive");
+        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Unmapped);
+        assert!(!ui.channel_draft_dirty());
+        assert_eq!(load(&file).unwrap().definition.channels, ui.channel_draft);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
