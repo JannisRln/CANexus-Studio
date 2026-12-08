@@ -63,6 +63,7 @@ pub(super) struct Binding {
     session: Option<SessionHandle>,
     closed: AtomicBool,
     events: Mutex<Vec<CanEvents>>,
+    requires_channel: bool,
 }
 
 impl Binding {
@@ -113,6 +114,7 @@ impl Binding {
             service.disconnect(client);
             return Err(error.kind());
         }
+        let requires_channel = access.can_channels.len() > 1;
         let mut events = Vec::with_capacity(access.can_channels.len());
         for channel in access.can_channels {
             let session = access.session.expect("validated CAN scope");
@@ -144,6 +146,7 @@ impl Binding {
             session: access.session,
             closed: AtomicBool::new(false),
             events: Mutex::new(events),
+            requires_channel,
         })
     }
 
@@ -193,7 +196,7 @@ impl Binding {
             return Err("unknown_client");
         }
         let mut events = self.events.lock().map_err(|_| "unavailable")?;
-        let index = channel_index(&events, channel)?;
+        let index = channel_index(&events, channel, self.requires_channel)?;
         let source = events[index].channel.source;
         if let Err(error) =
             service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
@@ -394,7 +397,11 @@ fn validate_channels(channels: &[ScriptCanChannel]) -> Result<(), ErrorKind> {
     Ok(())
 }
 
-fn channel_index(events: &[CanEvents], channel: Option<&str>) -> Result<usize, &'static str> {
+fn channel_index(
+    events: &[CanEvents],
+    channel: Option<&str>,
+    requires_channel: bool,
+) -> Result<usize, &'static str> {
     if events.is_empty() {
         return Err("permission_denied");
     }
@@ -403,7 +410,7 @@ fn channel_index(events: &[CanEvents], channel: Option<&str>) -> Result<usize, &
             .iter()
             .position(|state| state.channel.name == name)
             .ok_or("unknown_channel"),
-        None if events.len() == 1 => Ok(0),
+        None if !requires_channel && events.len() == 1 => Ok(0),
         None => Err("channel_required"),
     }
 }
