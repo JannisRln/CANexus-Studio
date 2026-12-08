@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use canexus_core::event::EventDirection;
 
+use crate::dbc_library::DbcSlot;
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
 use crate::trace_projection::{TraceMode, TraceRow};
+use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +100,8 @@ pub(crate) struct ModePreferences {
     pub(crate) dir: Option<TraceDirection>,
     pub(crate) name: String,
     pub(crate) dlc: String,
+    /// Signal-value filter, `[Message.]Signal <op> <value>` (DEV-008).
+    pub(crate) signal: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
 }
@@ -149,6 +153,7 @@ impl Default for ModePreferences {
             dir: None,
             name: String::new(),
             dlc: String::new(),
+            signal: String::new(),
             sort: Column::Sequence,
             descending: false,
         }
@@ -219,6 +224,7 @@ impl From<&ModeControls> for ModePreferences {
             dir: controls.dir.map(TraceDirection::from),
             name: controls.name.clone(),
             dlc: controls.dlc.clone(),
+            signal: controls.signal.clone(),
             sort: controls.sort,
             descending: controls.descending,
         }
@@ -243,6 +249,7 @@ impl ModePreferences {
             dir: self.dir.map(EventDirection::from),
             name: self.name,
             dlc: self.dlc,
+            signal: self.signal,
             sort: self.sort,
             descending: self.descending,
             // Follow is transient and intentionally remains as the user currently set it.
@@ -276,17 +283,20 @@ impl ModePreferences {
         if self.id.len() > ID_EXPRESSION_MAX {
             return Err("Trace ID filter is too long");
         }
-        if self.name.len() > NAME_FILTER_MAX {
+        if self.name.chars().count() > NAME_FILTER_MAX {
             return Err("Trace name filter is too long");
         }
         if self.data.len() > DATA_EXPRESSION_MAX {
             return Err("Trace payload filter is too long");
         }
+        if self.signal.chars().count() > SIGNAL_FILTER_MAX {
+            return Err("Trace signal filter is too long");
+        }
         Ok(())
     }
 }
 
-/// Longest saved message-name filter in bytes.
+/// Longest saved message-name filter in characters (the editor limit).
 pub(crate) const NAME_FILTER_MAX: usize = 128;
 
 pub(crate) struct ModeControls {
@@ -302,6 +312,8 @@ pub(crate) struct ModeControls {
     /// Case-insensitive substring of the DBC message name.
     pub(crate) name: String,
     pub(crate) dlc: String,
+    /// Signal-value filter text, `[Message.]Signal <op> <value>` (DEV-008).
+    pub(crate) signal: String,
     pub(crate) sort: Column,
     pub(crate) descending: bool,
     pub(crate) follow: bool,
@@ -337,6 +349,7 @@ impl Default for ModeControls {
             dir: None,
             name: String::new(),
             dlc: String::new(),
+            signal: String::new(),
             sort: Column::Sequence,
             descending: false,
             follow: true,
@@ -357,6 +370,7 @@ impl ModeControls {
         self.dir = None;
         self.name.clear();
         self.dlc.clear();
+        self.signal.clear();
     }
 
     /// Replace only the selected column's filter using its projected row value.
@@ -478,6 +492,23 @@ impl ModeControls {
         ]
         .into_iter()
         .any(|column| self.column_filter_active(column))
+            || self.signal_filter_active()
+    }
+
+    /// Whether a signal-value filter text is set (valid or not).
+    pub(crate) fn signal_filter_active(&self) -> bool {
+        !self.signal.trim().is_empty()
+    }
+
+    /// Inline error of the signal filter against the loaded DBC, if any. A
+    /// filter with an error does not filter.
+    pub(crate) fn signal_filter_error(&self, dbc: &[DbcSlot]) -> Option<String> {
+        trace_signal_filter::check(&self.signal, dbc).0
+    }
+
+    /// Advisory note of the signal filter (e.g. its message is shadowed).
+    pub(crate) fn signal_filter_note(&self, dbc: &[DbcSlot]) -> Option<String> {
+        trace_signal_filter::check(&self.signal, dbc).1
     }
 
     pub(crate) fn column_filter_text_mut(&mut self, column: Column) -> Option<&mut String> {
@@ -530,8 +561,18 @@ impl ModeControls {
         }
     }
 
+    /// Parses every column filter without a DBC; the signal filter is not
+    /// bound (it needs the DBC, see [`Self::parse_filters_with`]).
     pub(crate) fn parse_filters(&self) -> Result<TraceFilters, &'static str> {
+        self.parse_filters_with(&[])
+    }
+
+    /// Parses every filter; the signal filter is bound to `dbc`. A signal
+    /// filter that does not parse or resolve is left out (the view is not
+    /// filtered by it); [`Self::signal_filter_error`] reports why.
+    pub(crate) fn parse_filters_with(&self, dbc: &[DbcSlot]) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
+            signal: trace_signal_filter::parse(&self.signal, dbc).ok().flatten(),
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
                 .ok_or(SEQUENCE_FILTER_ERROR)?,
             time_ms: parse_number_filter(&self.time_ms, |value| value.parse::<u64>().ok())
@@ -569,9 +610,16 @@ pub(crate) struct TraceFilters {
     /// Lower-cased substring of the DBC message name.
     name: Option<String>,
     dlc: Option<NumberFilter<u64>>,
+    /// Signal-value filter bound to the DBC set it was parsed with.
+    signal: Option<SignalFilter>,
 }
 
 impl TraceFilters {
+    /// Rows the signal filter could not decode so far.
+    pub(crate) fn signal_undecodable(&self) -> u64 {
+        self.signal.as_ref().map_or(0, SignalFilter::undecodable)
+    }
+
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
         self.sequence
@@ -609,6 +657,10 @@ impl TraceFilters {
                 .dlc
                 .as_ref()
                 .is_none_or(|filter| filter.matches(u64::from(event.value.dlc())))
+            && self
+                .signal
+                .as_ref()
+                .is_none_or(|filter| filter.matches(ctx.dbc, event))
             && self.name.as_ref().is_none_or(|needle| {
                 // Looked up per candidate row of the bounded page, and only
                 // while a Name filter is set.
@@ -1365,5 +1417,75 @@ mod tests {
         assert!(contains_ignore_ascii_case("EngineStatus", b"gines"));
         assert!(contains_ignore_ascii_case("EngineStatus", b""));
         assert!(!contains_ignore_ascii_case("Eng", b"engine"));
+    }
+
+    #[test]
+    fn the_signal_filter_is_per_mode_saved_validated_and_cleared() {
+        let mut controls = TraceControls::default();
+        controls.get_mut(TraceMode::Chronological).signal = "EngineSpeed > 1000".into();
+        assert!(controls
+            .get(TraceMode::Chronological)
+            .signal_filter_active());
+        assert!(controls.get(TraceMode::Chronological).any_filter_active());
+        assert!(!controls.get(TraceMode::Fixed).any_filter_active());
+        let saved = controls.preferences();
+        assert!(saved.chronological.validate().is_ok());
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: TracePreferences = serde_json::from_str(&json).unwrap();
+        let mut again = TraceControls::default();
+        again.restore_preferences(loaded);
+        assert_eq!(
+            again.get(TraceMode::Chronological).signal,
+            "EngineSpeed > 1000"
+        );
+        assert!(again.get(TraceMode::Fixed).signal.is_empty());
+        // Files saved before the filter existed load with it empty.
+        let old: TracePreferences =
+            serde_json::from_str(r#"{"chronological":{"id":"123"}}"#).unwrap();
+        assert!(old.chronological.signal.is_empty());
+        let mut long = saved.chronological.clone();
+        long.signal = "x".repeat(SIGNAL_FILTER_MAX + 1);
+        assert!(long.validate().is_err());
+        again.get_mut(TraceMode::Chronological).clear_filters();
+        assert!(again.get(TraceMode::Chronological).signal.is_empty());
+    }
+
+    #[test]
+    fn a_signal_filter_that_does_not_resolve_leaves_rows_unfiltered() {
+        let controls = ModeControls {
+            signal: "Nope > 1".into(),
+            ..ModeControls::default()
+        };
+        // Parsing the column filters still succeeds; the error is separate.
+        let filters = controls.parse_filters_with(&[]).unwrap();
+        let events = [crate::trace_query::tests::traffic(3)];
+        let rows = project_rows(&events, TraceMode::Chronological);
+        assert!(filters.matches(&rows[0], &ViewContext::default()));
+        assert!(controls
+            .signal_filter_error(&[])
+            .is_some_and(|error| error.contains("Unknown signal")));
+        assert_eq!(filters.signal_undecodable(), 0);
+    }
+
+    #[test]
+    fn non_ascii_filters_at_the_character_limit_save_and_reload() {
+        // 128 two-byte characters are 256 bytes: within the editor limit.
+        let signal = "é".repeat(SIGNAL_FILTER_MAX);
+        let name = "ü".repeat(NAME_FILTER_MAX);
+        let mut controls = TraceControls::default();
+        controls.get_mut(TraceMode::Chronological).signal = signal.clone();
+        controls.get_mut(TraceMode::Chronological).name = name.clone();
+        let saved = controls.preferences();
+        assert!(saved.chronological.validate().is_ok());
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: TracePreferences = serde_json::from_str(&json).unwrap();
+        assert!(loaded.chronological.validate().is_ok());
+        let mut again = TraceControls::default();
+        again.restore_preferences(loaded);
+        assert_eq!(again.get(TraceMode::Chronological).signal, signal);
+        assert_eq!(again.get(TraceMode::Chronological).name, name);
+        let mut over = saved.chronological.clone();
+        over.signal.push('é');
+        assert!(over.validate().is_err());
     }
 }

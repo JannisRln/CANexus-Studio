@@ -111,6 +111,9 @@ pub struct DbcEntry {
     pub diagnostics_truncated: bool,
     /// The file was not valid UTF-8 and was decoded lossily.
     pub lossy_text: bool,
+    /// Process-unique number of this import; a reload or re-import never
+    /// reuses it, unlike an `Arc` address. Keys derived caches.
+    pub generation: u64,
 }
 
 impl DbcEntry {
@@ -322,7 +325,20 @@ pub fn import_text(
         diagnostics,
         diagnostics_truncated,
         lossy_text,
+        generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     })
+}
+
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Identity of a DBC set for caches: import generation, enabled flag and
+/// scope of every slot in priority order.
+#[must_use]
+pub fn set_key(slots: &[DbcSlot]) -> Vec<(u64, bool, ChannelScope)> {
+    slots
+        .iter()
+        .map(|slot| (slot.entry.generation, slot.enabled, slot.scope))
+        .collect()
 }
 
 /// Collects the identifiers declared by `BO_` lines (bounded, deduplicated).

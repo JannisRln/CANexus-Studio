@@ -51,6 +51,7 @@ use crate::{
     trace_controls::{numeric_sort_key, Column, TraceFilters},
     trace_format::{dbc_message_name, TimeOrigins, ViewContext},
     trace_projection::{cycle_ms, delta_ns, MessageIdentity, TraceMode, TraceRow},
+    trace_signal_filter::undecodable_note,
 };
 
 /// Default entry cap of one result index. About 40 bytes per entry, so the
@@ -110,7 +111,10 @@ pub(crate) enum RamSource {
 }
 
 impl HistorySource {
-    fn ram_view(&self, cancel: &CancelToken) -> Result<RetainedView<CanFrame>, QueryError> {
+    pub(crate) fn ram_view(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<RetainedView<CanFrame>, QueryError> {
         match &self.ram {
             RamSource::Archive(archive) => Ok(RetainedView::from_history(archive.history())),
             RamSource::Live(probe) => probe
@@ -665,6 +669,7 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
             scanner.delta_dropped
         ));
     }
+    notes.extend(undecodable_note(spec.filters.signal_undecodable()));
     progress.done.store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
     let memory_bytes = entries.capacity() * size_of::<Entry>()
