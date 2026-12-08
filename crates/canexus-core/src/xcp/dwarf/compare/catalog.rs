@@ -282,8 +282,7 @@ impl<'elf> Iterator for Diff<'_, 'elf> {
                 after: Some(LayoutError::LimitExceeded),
             })
         } else {
-            let a =
-                metadata::resolve_root(self.before, before_node.expect("unique before"), &[]);
+            let a = metadata::resolve_root(self.before, before_node.expect("unique before"), &[]);
             let b = metadata::resolve_root(self.after, after_node.expect("unique after"), &[]);
             let result = compare_results(self.before, self.after, a, b, &mut self.budget);
             comparison = Some(result);
