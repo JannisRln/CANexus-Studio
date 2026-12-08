@@ -643,7 +643,11 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     if let Some(preferences) = &saved.comparison_preferences {
         validate_preferences(preferences)?;
     }
-    if saved.plot_preferences.as_ref().is_some_and(|preferences| !preferences.valid()) {
+    if saved
+        .plot_preferences
+        .as_ref()
+        .is_some_and(|preferences| !preferences.valid())
+    {
         return Err(invalid("Invalid plot preferences or signal bindings"));
     }
     let floating = match (saved.version, saved.floating) {
@@ -729,10 +733,17 @@ pub(crate) fn save_with_preferences(
     trace_columns: &TraceColumns,
     comparison_columns: &TraceColumns,
     column_presets: &[ColumnPreset],
-    preferences: (Option<&TracePreferences>, Option<&TracePreferences>, Option<PlotPreferences>),
+    preferences: (
+        Option<&TracePreferences>,
+        Option<&TracePreferences>,
+        Option<PlotPreferences>,
+    ),
 ) -> io::Result<()> {
     let (trace_preferences, comparison_preferences, plot_preferences) = preferences;
-    if plot_preferences.as_ref().is_some_and(|preferences| !preferences.valid()) {
+    if plot_preferences
+        .as_ref()
+        .is_some_and(|preferences| !preferences.valid())
+    {
         return Err(invalid("Invalid plot preferences or signal bindings"));
     }
     validate(layout)?;
