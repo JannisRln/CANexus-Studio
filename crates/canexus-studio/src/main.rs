@@ -197,6 +197,7 @@ struct Trace {
     delta_scratch: std::cell::RefCell<trace_projection::DeltaScratch>,
     /// Selection, search and export of this view (REQ-TRACE-012/013/017).
     tools: trace_tools::TraceTools,
+    filter_ui: trace_filter_ui::FilterUiState,
     /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
     expansion: trace_signals::Expansion,
     /// Whole-history query of this view (REQ-TRACE-048/051).
@@ -227,6 +228,7 @@ impl Default for Trace {
             unseen_label: None,
             delta_scratch: Default::default(),
             tools: Default::default(),
+            filter_ui: Default::default(),
             expansion: Default::default(),
             query: Default::default(),
             query_active: false,
@@ -1059,6 +1061,12 @@ impl Panels<'_> {
             }
         });
         let mode = trace.mode;
+        let groups = &trace.controls.get(mode).groups;
+        if groups.active() {
+            if let Err(error) = groups.compile(preset_ui.dbc) {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+            }
+        }
         ui.push_id(mode == TraceMode::Fixed, |ui| {
             Self::trace_view(
                 ui,
@@ -1244,7 +1252,7 @@ impl Panels<'_> {
                 });
             });
             let mut groups = trace.controls.get(mode).groups.clone();
-            trace_filter_ui::show(ui, panel, &mut groups, dbc);
+            trace_filter_ui::show(ui, &mut trace.filter_ui, &mut groups, dbc);
             if groups != trace.controls.get(mode).groups {
                 trace.controls.set_groups(groups);
                 ui.ctx().request_repaint();
