@@ -1,5 +1,7 @@
 //! Built-in protocol factories using existing independent Core modules.
 
+pub mod isotp;
+
 use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
 use crate::{canopen, event::ChannelId, xcp, SourceId};
 use std::convert::Infallible;
