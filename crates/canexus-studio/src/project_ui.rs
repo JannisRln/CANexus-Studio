@@ -753,7 +753,11 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         let current = ui.open_project().unwrap();
-        assert_eq!(current.instance.project_file(), file.as_path());
+        // Windows temp paths may use an 8.3 alias for the same directory.
+        assert_eq!(
+            fs::canonicalize(current.instance.project_file()).unwrap(),
+            fs::canonicalize(&file).unwrap()
+        );
         assert_eq!(current.definition.workspace.as_ref(), Some(&model));
         assert!(fs::read_to_string(&file).unwrap().contains("# keep this"));
         assert_eq!(fs::read_to_string(&other).unwrap(), original);
