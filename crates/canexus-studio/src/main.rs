@@ -178,6 +178,8 @@ struct Trace {
     matching_rows: usize,
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
+    /// Per-view placement preference; narrow panes keep the inline editors.
+    side_tools: bool,
     /// Unseen-event reference of this view; see `trace_unseen`.
     unseen: trace_unseen::UnseenTracker,
     /// Label of the last report, drawn while the view is not following live.
@@ -211,6 +213,7 @@ impl Default for Trace {
             filters_open: true,
             matching_rows: 0,
             columns_open: false,
+            side_tools: false,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
@@ -894,6 +897,9 @@ impl Panels<'_> {
             }
             if toggle.clicked() {
                 trace.filters_open = !trace.filters_open;
+                if trace.side_tools && trace.filters_open {
+                    trace.columns_open = false;
+                }
             }
             let columns = ui.selectable_label(trace.columns_open, "Columns");
             if *panel == Panel::ComparisonTrace {
@@ -901,6 +907,9 @@ impl Panels<'_> {
             }
             if columns.clicked() {
                 trace.columns_open = !trace.columns_open;
+                if trace.side_tools && trace.columns_open {
+                    trace.filters_open = false;
+                }
             }
             trace_bus_events::toolbar(
                 ui,
@@ -912,6 +921,23 @@ impl Panels<'_> {
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
+            let side = ui
+                .selectable_label(trace.side_tools, "Side tools")
+                .on_hover_text("Move Filters and Columns to a side pane when there is enough space.");
+            if *panel == Panel::ComparisonTrace {
+                side.clone().accessible_name("Comparison Side tools");
+            }
+            if side.clicked() {
+                trace.side_tools = !trace.side_tools;
+                if trace.side_tools {
+                    if !trace.filters_open && !trace.columns_open {
+                        trace.filters_open = true;
+                    }
+                    if trace.filters_open {
+                        trace.columns_open = false;
+                    }
+                }
+            }
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
@@ -933,6 +959,46 @@ impl Panels<'_> {
         mode: TraceMode,
         trace: &mut Trace,
         inspector_source: &mut Panel,
+        panel: &Panel,
+        preset_ui: PresetUi<'_>,
+    ) {
+        let dbc = preset_ui.dbc;
+        let side_width = trace_side_width(trace.side_tools, ui.available_width());
+        if let Some(width) = side_width.filter(|_| trace.filters_open || trace.columns_open) {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        egui::ScrollArea::vertical()
+                            .id_salt("trace-side-tools")
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+                            });
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc),
+                );
+            });
+        } else {
+            Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+            Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc);
+        }
+    }
+
+    fn trace_settings(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        mode: TraceMode,
+        trace: &mut Trace,
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
@@ -1202,6 +1268,17 @@ impl Panels<'_> {
         if columns_open {
             columns_body(ui);
         }
+    }
+
+    fn trace_table(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        mode: TraceMode,
+        trace: &mut Trace,
+        inspector_source: &mut Panel,
+        panel: &Panel,
+        dbc: &[dbc_library::DbcSlot],
+    ) {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1662,6 +1739,11 @@ impl Panels<'_> {
             }
         });
     }
+}
+
+/// The side editor must never displace the entire table in a small viewport.
+fn trace_side_width(enabled: bool, available: f32) -> Option<f32> {
+    (enabled && available >= 740.0).then(|| (available * 0.26).clamp(210.0, 280.0))
 }
 
 /// Paint one square table header while preserving the original Button interaction.
@@ -5191,6 +5273,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(presets.len(), 16);
+    }
+
+    #[test]
+    fn side_tools_are_per_view_and_fall_back_in_narrow_panes() {
+        let mut primary = Trace::default();
+        let comparison = Trace::default();
+        primary.side_tools = true;
+        primary.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        assert_eq!(trace_side_width(primary.side_tools, 1000.0), Some(260.0));
+        assert_eq!(trace_side_width(primary.side_tools, 740.0), Some(210.0));
+        assert_eq!(trace_side_width(primary.side_tools, 739.0), None);
+        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), None);
+        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
+    }
+
+    #[test]
+    fn light_and_dark_clear_colors_match_the_opaque_panel_background() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let app = App::new(false, None);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                let visuals = ui.visuals();
+                assert_eq!(
+                    eframe::App::clear_color(&app, visuals),
+                    visuals.panel_fill.to_normalized_gamma_f32()
+                );
+                assert_eq!(visuals.panel_fill.a(), 255);
+                assert_eq!(visuals.dark_mode, theme == egui::Theme::Dark);
+            });
+        }
     }
 
     #[test]

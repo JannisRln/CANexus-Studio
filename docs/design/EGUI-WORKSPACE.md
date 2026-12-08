@@ -7,7 +7,7 @@
 | Workspace | Default composition and primary workflow |
 |---|---|
 | Welcome | Open Demo, Open Recording or Configure Device. Demo uses bundled virtual CAN and labels its source. Recent projects show missing resources and a repair action. The main window becomes interactive while optional resources load. |
-| Analyze | Signal Explorer, dominant Trace, on-demand Inspector, bottom Events/Problems. The toolbar exposes source, capture, record, pause view and search as separate actions. Display filters show scope and reset. Trace supports chronological/Fixed, per-column filter and sort, stable selection, raw/decoded details and differences. |
+| Analyze | Signal Explorer, dominant Trace, on-demand Inspector, bottom Events/Problems. The shell toolbar exposes source, capture and record; Freeze/Resume, Jump to Live, sorting, filters and search belong to each Trace panel. Display filters show scope and reset. Trace supports chronological/Fixed, per-column filter and sort, stable selection, raw/decoded details and differences. |
 | Measure | Signal Explorer, time-series Plot and Numeric Values. Shared timeline links active views by choice. Channel/time quality, units, staleness and data gaps remain visible. Live, Replay and Offline share viewer semantics. |
 | Diagnostics and Calibration | Reuse status, explorer and command patterns. Use dedicated service forms, ECU identity, progress and result views. Calibration drafts stay local until an authorized write. Failed or unsupported operations show a targeted explanation and recovery action. |
 | Automation | Test discovery, run results, output/traceback, status and cancellation. Open scripts in an external editor. Present GUI and CLI results with the same test IDs. |
@@ -38,3 +38,9 @@ DEV-025 delivers an interactive showcase with these families using deterministic
 - Keep the persisted layout version, identifiers and portable project fields independent of Craft serialization internals. Save settings atomically. Test invalid layout, fresh install, missing provider and migration/reset. The existing Slint spike's in-memory state can serve as an interaction reference without creating a migration dependency for real customer layout files.
 
 See [DEV-024/025 acceptance and benchmark profiles](../development/GUI-MIGRATION.md) for the proof sequence and evidence rules.
+
+## Owner feedback — 2026-12-08 (DEV-025)
+
+- Escape dismisses an open command palette independently of its current widget focus; Ctrl+K and its toolbar button toggle it, and a title-bar close action is available. Arrow navigation and Enter are limited to palette focus. Focus returns to the opener.
+- System, Dark and Light resolve an opaque theme-matched host background. Table headers are square, contiguous visual cells with geometric sort/filter indicators and accessible header names. Preserve keyboard sort/filter, column dragging, row selection and virtualized rows.
+- Freeze and Resume are per Trace, not global. Filters and Columns retain existing per-view/per-mode state; a per-view Side tools option places the selected editor alongside the table when the Trace is wide enough and falls back to inline at smaller widths. Opening a side tab does not clear filters. This is a staged UX improvement; complete shell navigation, workspace/task grouping, visual regression baselines and physical DPI acceptance remain open.

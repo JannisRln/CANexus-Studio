@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 usability correction — 2026-12-08
+
+- Owner reported Escape not dismissing an open palette, unreadable Light shell background, button-like Trace headers and poor toolbar organization. Active branch `fix/DEV-025-desktop-usability`, GUI session, based on the merged desktop relocation #291 (`d3cb716b`). Scope: palette dismiss/toggle and focus, opaque Light/Dark host clear, square table headers and rows, per-Trace Freeze and optional side tools. Keep existing capture/filter/query/recording semantics. See [workspace design](../design/EGUI-WORKSPACE.md). CI and native acceptance pending; DEV-025 remains In Progress.
+
 ## DEV-022/025 keyboard docking integration — 2026-12-08
 
 - [#289](https://github.com/JannisRln/CANexus-Studio/pull/289) merged as [`1fd2af1b`](https://github.com/JannisRln/CANexus-Studio/commit/1fd2af1bdf9acbdea01308fb806c517718577302). All six exact-head checks at `8523c16` passed: [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48036364177), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48036364127). All six exact-main checks passed: [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48038204134), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48038204340). X11 and Windows exercised individual keyboard float/redock, actual secondary windows and root toolbar focus recovery. X11 also checked preserved Inspector selection.

@@ -1280,7 +1280,7 @@ def verify_floating_panels(app):
             ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
             check=True, timeout=5,
         )
-        find("Search commands · ↑/↓ to select · Enter to run · Esc to close", "label")
+        find("Search commands - Up/Down to select - Enter to run - Esc to close", "label")
 
         def focused_search_text(nodes):
             for role, name, node in nodes:
@@ -1318,6 +1318,22 @@ def verify_floating_panels(app):
 
         poll(available_command, f"enabled command {label!r} missing", process=app)
         subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+
+    # Escape must dismiss the palette even after an unrelated widget receives focus.
+    hint = "Search commands - Up/Down to select - Enter to run - Esc to close"
+    subprocess.run(
+        ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
+        check=True, timeout=5,
+    )
+    find(hint, "label")
+    click_at_screen_position("Light theme", "toggle button")
+    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    poll(
+        lambda nodes: True if not any(name == hint for _, name, _ in nodes) else None,
+        "Escape failed to dismiss the palette after external focus",
+        process=app,
+    )
+    click("Dark theme", "toggle button")
 
     keyboard_command("Float Comparison Trace")
     poll(
