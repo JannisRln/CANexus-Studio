@@ -56,12 +56,7 @@ fn header(bytes: &[u8], limit: u16) -> Result<(usize, u16), Error> {
 
 /// Encodes one complete frame into caller-owned storage without allocation.
 /// On error the output is unchanged. The caller supplies any required fill.
-pub fn encode(
-    counter: u16,
-    payload: &[u8],
-    limit: u16,
-    output: &mut [u8],
-) -> Result<usize, Error> {
+pub fn encode(counter: u16, payload: &[u8], limit: u16, output: &mut [u8]) -> Result<usize, Error> {
     let length = checked_length(payload.len(), limit)?;
     let required = HEADER_BYTES + length;
     if output.len() < required {
@@ -258,7 +253,10 @@ mod tests {
     fn header_is_little_endian_and_preserves_fill() {
         let mut output = [0xaa; 12];
         assert_eq!(encode(0x1234, &[0xff, 0, 0, 0], 8, &mut output), Ok(8));
-        assert_eq!(output, [4, 0, 0x34, 0x12, 0xff, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+        assert_eq!(
+            output,
+            [4, 0, 0x34, 0x12, 0xff, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
         let mut frames = Datagram::new(&output[..8], 8).unwrap();
         assert_eq!(
             frames.next(),
@@ -366,7 +364,10 @@ mod tests {
                 maximum: 8,
             })
         );
-        assert_eq!(decoder.push(&[1, 0, 0, 0, 0xff]), Err(Error::RecoveryRequired));
+        assert_eq!(
+            decoder.push(&[1, 0, 0, 0, 0xff]),
+            Err(Error::RecoveryRequired)
+        );
         assert_eq!(decoder.finish(), Err(Error::RecoveryRequired));
     }
 
@@ -384,10 +385,7 @@ mod tests {
     fn maximum_wire_length_stays_bounded() {
         let payload = vec![0x42; usize::from(u16::MAX)];
         let mut output = vec![0; HEADER_BYTES + payload.len()];
-        assert_eq!(
-            encode(0, &payload, u16::MAX, &mut output),
-            Ok(output.len())
-        );
+        assert_eq!(encode(0, &payload, u16::MAX, &mut output), Ok(output.len()));
         let mut decoder = TcpDecoder::new(u16::MAX).unwrap();
         let capacity = decoder.buffer.capacity();
         let (used, frame) = decoder.push(&output).unwrap();
@@ -464,7 +462,10 @@ mod tests {
                     command = session.short_upload(0x1234, 0, 2).unwrap();
                 }
                 1 => {
-                    assert_eq!(session.receive(frame.payload), Ok(Response::Read(&[0xab, 0xcd])));
+                    assert_eq!(
+                        session.receive(frame.payload),
+                        Ok(Response::Read(&[0xab, 0xcd]))
+                    );
                     command = session.disconnect().unwrap();
                 }
                 _ => assert_eq!(session.receive(frame.payload), Ok(Response::Disconnected)),
