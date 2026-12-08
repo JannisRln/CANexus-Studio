@@ -198,6 +198,16 @@ pub trait PhysicalStarter: Send {
         &self,
         request: PhysicalStartRequest<'_>,
     ) -> Result<StartedProvider, PhysicalStartError>;
+    /// Called once for every session this hook started, after the service
+    /// removed it from its registry and before the typed capture session is
+    /// stopped (authorized stop, owner stop and project close alike).
+    ///
+    /// A backend that opened device handles in [`Self::start`] closes them
+    /// here, so the service session is the only owner of the device
+    /// lifetime. The session is still live, so a backend can drain data it
+    /// still holds into it. Must not fail and must be idempotent. The default
+    /// does nothing.
+    fn release(&self, _session: SessionHandle) {}
 }
 
 /// Origin assigned by the trusted host, not by the command payload.
@@ -603,6 +613,8 @@ pub struct AppService {
     clients: HashMap<ClientHandle, Client>,
     sessions: HashMap<SessionHandle, StartedProvider>,
     physical: HashMap<&'static str, Box<dyn PhysicalStarter>>,
+    /// Which backend started each live physical session (for `release`).
+    physical_sessions: HashMap<SessionHandle, &'static str>,
     authority: Option<Box<dyn TxAuthority>>,
     armed: HashMap<(SessionHandle, TxEndpoint), ArmRecord>,
     trace: Option<Box<dyn TraceProvider>>,
@@ -633,6 +645,7 @@ impl AppService {
             clients: HashMap::new(),
             sessions: HashMap::new(),
             physical: HashMap::new(),
+            physical_sessions: HashMap::new(),
             authority: None,
             armed: HashMap::new(),
             trace: None,
@@ -1006,14 +1019,18 @@ impl AppService {
                 .forget_matching(|op| op.scope.project() == project);
         }
         self.clients.retain(|_, client| client.project != project);
-        self.sessions.retain(|handle, session| {
-            if handle.project == project {
-                stop_provider(session);
-                false
-            } else {
-                true
+        let closing: Vec<SessionHandle> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|handle| handle.project == project)
+            .collect();
+        for handle in closing {
+            if let Some(session) = self.sessions.remove(&handle) {
+                self.release_physical(handle);
+                stop_provider(&session);
             }
-        });
+        }
         self.projects.remove(&project);
         self.owner_audit(None, AuditAction::CloseProject(project), None, outcome);
     }
@@ -1042,6 +1059,7 @@ impl AppService {
             .sessions
             .remove(&handle)
             .ok_or(ErrorKind::StaleHandle)?;
+        self.release_physical(handle);
         let status = stop_provider(&session);
         self.revoke_active(RevokeReason::SessionStopped, |_, scope, _| {
             scope == Scope::Session(handle)
@@ -1342,6 +1360,7 @@ impl AppService {
                     generation,
                 };
                 self.sessions.insert(handle, session);
+                self.physical_sessions.insert(handle, first.backend);
                 Ok(Reply::Started(handle))
             }
             Command::ReadHealth(handle) => {
@@ -1424,6 +1443,39 @@ impl AppService {
                 count: self.disarm_project(project),
             }),
         }
+    }
+
+    /// Tells the starting backend that its session ends (device close).
+    fn release_physical(&mut self, handle: SessionHandle) {
+        if let Some(backend) = self.physical_sessions.remove(&handle) {
+            if let Some(starter) = self.physical.get(backend) {
+                starter.release(handle);
+            }
+        }
+    }
+
+    /// Read-only dispatch-time check that `client` still holds the exact
+    /// approval for `permission` in `session`: the client is live, the session
+    /// generation is current, the grant exists and, for every active
+    /// permission except arming itself, the endpoint is armed.
+    ///
+    /// It changes no state and writes no audit record, so a host may call it
+    /// before every emission of an already authorized job (sequence step,
+    /// trigger start) without evicting control records. It is not an
+    /// authorization token: the approval can be revoked right after.
+    ///
+    /// # Errors
+    ///
+    /// The category of the first failed check (`UnknownClient`,
+    /// `ExpiredClient`, `StaleHandle`, `PermissionDenied`, `InvalidScope`).
+    pub fn verify_approval(
+        &self,
+        client: ClientHandle,
+        session: SessionHandle,
+        permission: Permission,
+    ) -> Result<(), ServiceError> {
+        self.authorize_operation(client, Scope::Session(session), permission)
+            .map_err(ServiceError::from)
     }
 
     /// Owner-only: registers the host arming hook. There is no other arming
