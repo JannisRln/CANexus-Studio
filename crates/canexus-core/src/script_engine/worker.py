@@ -4,6 +4,7 @@ import os
 import runpy
 import sys
 import threading
+import time
 import types
 
 _VERSION = 1
@@ -88,6 +89,60 @@ def trace(limit=64, *, after=None):
     return _call("trace", {"limit": limit, "after": after})
 
 
+def poll_can(limit=32):
+    """Read live CAN observations and cumulative subscription overflow."""
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ValueError("limit must be an integer from 1 to 32")
+    return _call("poll_can", {"limit": limit})
+
+
+def run(*, on_frame=None, on_timer=None, on_loss=None, interval_ms=100,
+        poll_ms=20, stop=None):
+    """Run callbacks serially on this script thread until stop() is true.
+
+    Timers use host monotonic time, skip missed ticks and do not claim real-time
+    or replay-clock scheduling. Callback exceptions terminate the loop.
+    on_loss receives the cumulative subscription overflow count.
+    """
+    if on_frame is None and on_timer is None:
+        raise ValueError("at least one callback is required")
+    if on_loss is not None and on_frame is None:
+        raise ValueError("on_loss requires on_frame")
+    if any(fn is not None and not callable(fn)
+           for fn in (on_frame, on_timer, on_loss, stop)):
+        raise TypeError("callbacks must be callable")
+    if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
+        raise ValueError("interval_ms must be 10..3600000")
+    if type(poll_ms) is not int or not 10 <= poll_ms <= 1000:
+        raise ValueError("poll_ms must be 10..1000")
+    period = interval_ms / 1000
+    next_timer = time.monotonic() + period
+    overflow = 0
+    while stop is None or not stop():
+        if on_frame is not None:
+            try:
+                page = poll_can()
+            except ScriptApiError as error:
+                if error.code not in ("unavailable", "rate_limited"):
+                    raise
+            else:
+                if page["overflow_events"] != overflow:
+                    overflow = page["overflow_events"]
+                    if on_loss is not None:
+                        on_loss(overflow)
+                for frame in page["frames"]:
+                    if stop is not None and stop():
+                        return
+                    on_frame(frame)
+        now = time.monotonic()
+        if on_timer is not None and now >= next_timer:
+            on_timer()
+            # Skip missed periods without a burst of callbacks.
+            now = time.monotonic()
+            next_timer += (int((now - next_timer) / period) + 1) * period
+        time.sleep(poll_ms / 1000)
+
+
 # Inject only the host-owned API into the interpreter. No ECU-side install.
 sdk = types.ModuleType("canexus")
 sdk.__doc__ = "Internal CANexus-Studio script API, IPC revision 1."
@@ -95,6 +150,8 @@ sdk.ScriptApiError = ScriptApiError
 sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
+sdk.poll_can = poll_can
+sdk.run = run
 sys.modules["canexus"] = sdk
 
 script = sys.argv[1]
