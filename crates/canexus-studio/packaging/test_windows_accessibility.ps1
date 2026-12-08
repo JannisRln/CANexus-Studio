@@ -1396,8 +1396,11 @@ function Invoke-KeyboardOnlyAcceptance {
     # while keeping the frozen table and keyboard focus path deterministic.
     $accepted = Wait-ForAcceptedEvents -Process $Process -MinimumAccepted 8 -TimeoutSeconds $TimeoutSeconds
     Write-Host ("Keyboard acceptance: observed {0} accepted events; freezing the view." -f $accepted)
+    # Freeze is now inside the Trace pane rather than the top toolbar.
+    # Use the same bounded traversal budget as Jump to Live and the filters;
+    # activation and capture-continuity checks retain their original deadlines.
     [void] (Focus-TargetByTab -Process $Process -Name 'Freeze view' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
     [void] (Wait-ForApplicationElement -Process $Process -Name 'View frozen' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
