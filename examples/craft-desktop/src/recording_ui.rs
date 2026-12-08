@@ -400,7 +400,7 @@ impl RecordingUi {
                 );
                 ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
                     .on_hover_text(
-                        "Relative capture time; original source and clock metadata are not stored.",
+                        "Relative replay time; original source and clock metadata are preserved in a companion.",
                     );
                 let mut policy = self.controller.rollover();
                 let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
