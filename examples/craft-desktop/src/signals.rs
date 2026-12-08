@@ -866,12 +866,17 @@ impl SignalWorkspace {
         self.plot.take_inspection(self.hub.as_ref()?)
     }
 
+    /// Current decoded dataset generation for an outstanding navigation request.
+    pub(crate) fn data_generation(&self) -> Option<u64> {
+        self.hub.as_ref().map(|hub| hub.with_state(|state| state.data_generation()))
+    }
+
     /// Reports the result of raw frame navigation in the plot panel.
     pub fn report_link(&mut self, message: &str) {
         self.plot.report_link(message);
     }
 
-    /// Draws the Plot panel.
+    /// Returns machine-local preferences including unresolved bindings.
     pub(crate) fn plot_preferences(&self) -> PlotPreferences {
         let mut preferences = self.plot.preferences();
         if let Some(hub) = &self.hub {
@@ -908,6 +913,7 @@ impl SignalWorkspace {
         self.resolve_pending_bindings();
     }
 
+    /// Draws the Plot panel.
     pub fn show_plot(&mut self, ui: &mut egui::Ui) {
         self.show_pending_bindings(ui);
         let Some(hub) = &self.hub else {
@@ -1415,4 +1421,41 @@ mod tests {
         assert_eq!(selected(&workspace), 0);
         assert_eq!(tokens("  A  b "), ["a", "b"]);
     }
+    #[test]
+    fn saved_binding_restores_after_import_id_changes_and_missing_resources() {
+        let mut original = SignalWorkspace::new();
+        original.load_demo_blocking();
+        original.select_by_name("Throttle");
+        let saved = original.plot_preferences();
+        assert_eq!(saved.bindings.len(), 1);
+        let mut restored = SignalWorkspace::new();
+        restored.restore_plot_preferences(saved.clone());
+        assert_eq!(restored.selected_count(), 0);
+        assert_eq!(restored.pending_bindings, saved.bindings);
+        // Keep unresolved selections on a save/restore before the resource arrives.
+        assert_eq!(restored.plot_preferences(), saved);
+        restored.library.allocate_id();
+        restored.load_demo_blocking();
+        assert_eq!(restored.selected_count(), 1);
+        assert!(restored.pending_bindings.is_empty());
+        assert_eq!(restored.plot_preferences(), saved);
+    }
+
+    #[test]
+    fn binding_never_guesses_between_duplicate_dbc_resources_or_channel_scopes() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let saved = workspace.plot_preferences();
+        workspace.load_demo_blocking();
+        workspace.restore_plot_preferences(saved.clone());
+        assert_eq!(workspace.selected_count(), 0);
+        assert_eq!(workspace.pending_bindings.len(), 1);
+        let mut wrong_scope = saved;
+        wrong_scope.bindings[0].channel = Some(2);
+        workspace.restore_plot_preferences(wrong_scope);
+        assert_eq!(workspace.selected_count(), 0);
+        assert_eq!(workspace.pending_bindings.len(), 1);
+    }
+
 }
