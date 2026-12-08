@@ -1666,9 +1666,13 @@ mod tests {
         let snapshot = player.snapshot(PageRequests::default());
         let probe = snapshot.replay_page_probe.as_ref().unwrap();
         assert!(snapshot.probe.is_none());
-        let a = probe.request_page(SequenceAnchor::AtOrAfter(10), 8).unwrap();
+        let a = probe
+            .request_page(SequenceAnchor::AtOrAfter(10), 8)
+            .unwrap();
         let b = probe.request_page(SequenceAnchor::Before(150), 5).unwrap();
-        let invalid = probe.request_page(SequenceAnchor::Latest, ROW_LIMIT + 1).unwrap();
+        let invalid = probe
+            .request_page(SequenceAnchor::Latest, ROW_LIMIT + 1)
+            .unwrap();
         player.serve_pages();
         let a = a.poll().unwrap().unwrap();
         let b = b.poll().unwrap().unwrap();
@@ -1676,16 +1680,68 @@ mod tests {
         assert_eq!(a[0], frame(10));
         assert_eq!(b.len(), 5);
         assert_eq!(b[0], frame(145));
-        assert!(matches!(invalid.poll(), Err(SequencePageError::InvalidPage(PageError::PageLimitExceeded))));
+        assert!(matches!(
+            invalid.poll(),
+            Err(SequencePageError::InvalidPage(PageError::PageLimitExceeded))
+        ));
         let pending = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
         player.seek(Duration::ZERO, 100 * STEP_NS);
         assert!(matches!(pending.poll(), Err(SequencePageError::Closed)));
-        assert!(matches!(probe.request_page(SequenceAnchor::Latest, 1), Err(SequencePageError::Closed)));
+        assert!(matches!(
+            probe.request_page(SequenceAnchor::Latest, 1),
+            Err(SequencePageError::Closed)
+        ));
         let after = player.snapshot(PageRequests::default());
         assert_ne!(after.epoch, snapshot.epoch);
-        let empty = after.replay_page_probe.unwrap().request_page(SequenceAnchor::Latest, 8).unwrap();
+        let empty = after
+            .replay_page_probe
+            .unwrap()
+            .request_page(SequenceAnchor::Latest, 8)
+            .unwrap();
         player.serve_pages();
         assert!(empty.poll().unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_widgets_keep_independent_pages_and_freeze() {
+        use crate::{extra_trace::ExtraTrace, project_pages::TraceView, trace_bookmarks};
+
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let mut player = player(open(&set).unwrap());
+        drain(&mut player);
+        let raw = player.snapshot(PageRequests::default());
+        let ctx = eframe::egui::Context::default();
+        let bookmarks = trace_bookmarks::BookmarkStore::shared();
+        let mut a = ExtraTrace::new(TraceView::default(), bookmarks.clone());
+        let mut b = ExtraTrace::new(TraceView::default(), bookmarks);
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        a.show_sequence(10);
+        b.show_sequence(150);
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        player.serve_pages();
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        assert_eq!(a.parts().1.rows[0], frame(10));
+        assert_eq!(b.parts().1.rows[0], frame(150));
+        a.toggle_freeze();
+        b.show_sequence(50);
+        b.sync(&raw, &[], &ctx);
+        player.serve_pages();
+        b.sync(&raw, &[], &ctx);
+        assert!(a.is_frozen());
+        assert_eq!(a.parts().1.rows[0], frame(10));
+        assert_eq!(b.parts().1.rows[0], frame(50));
+
+        player.seek(Duration::ZERO, 100 * STEP_NS);
+        let after = player.snapshot(PageRequests::default());
+        a.sync(&after, &[], &ctx);
+        b.sync(&after, &[], &ctx);
+        assert!(!a.is_frozen());
+        assert!(a.parts().1.rows.is_empty());
+        assert!(b.parts().1.rows.is_empty());
     }
 
     #[test]

@@ -81,7 +81,11 @@ impl Pager {
                 Err(error) => Some(format!("Trace page: {error:?}")),
             };
         }
-        let Some(probe) = snapshot.probe.as_ref().or(snapshot.replay_page_probe.as_ref()) else {
+        let Some(probe) = snapshot
+            .probe
+            .as_ref()
+            .or(snapshot.replay_page_probe.as_ref())
+        else {
             snapshot.anchors[0] = anchor;
             return Some("No independent page source is available. Use Jump to Live.".into());
         };

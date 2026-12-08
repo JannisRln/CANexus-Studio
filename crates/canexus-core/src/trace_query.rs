@@ -319,7 +319,8 @@ impl<T> HistoryProbe<T> {
             requests
         };
         for request in requests {
-            let result = page(request.anchor, request.limit).map_err(SequencePageError::InvalidPage);
+            let result =
+                page(request.anchor, request.limit).map_err(SequencePageError::InvalidPage);
             let _ = request.reply.send(result);
         }
     }
