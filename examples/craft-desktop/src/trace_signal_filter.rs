@@ -1,13 +1,16 @@
 //! Per-view signal-value filter of the Trace (DEV-008, REQ-TRACE-005/006/014).
 //!
-//! Text form: `[Message.]Signal <op> <value>` with `op` one of
+//! Text form: `[Message.]Signal <op> <value>`, optionally prefixed with
+//! `@DBC file label::` to select an enabled interpretation independently of
+//! priority. With no prefix, the default interpretation remains in effect.
+//! Operators are
 //! `= != < <= > >=`, or a range `Signal low..high`. The value is a number
 //! (physical, after scaling) or, for `=` and `!=`, a value-table text such as
 //! `Gear = "Drive"`.
 //!
 //! Parsing is pure ([`parse_syntax`]); [`resolve`] binds the text to the
 //! loaded DBC slots and reports unknown or ambiguous signal names. Evaluation
-//! uses the same message lookup and decoder as the Inspector and signal rows
+//! uses the same default message lookup and decoder as the Inspector and signal rows
 //! ([`find_message`] and `DbcMessage::decode_signals`). It runs inside the
 //! whole-history query worker, never on the UI thread, and counts rows it
 //! could not decode.
@@ -58,6 +61,8 @@ pub(crate) enum Condition {
 /// A syntactically valid filter, not yet bound to a DBC.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Syntax {
+    /// Exact DBC display label, when explicitly selecting an interpretation.
+    pub(crate) source: Option<String>,
     pub(crate) message: Option<String>,
     pub(crate) signal: String,
     pub(crate) condition: Condition,
@@ -78,7 +83,7 @@ fn take_ident(text: &str) -> (&str, &str) {
 }
 
 const SYNTAX_HELP: &str =
-    "Use [Message.]Signal <op> <value>, op one of = != < <= > >= or a range 20..80; text values in quotes.";
+    "Use [Message.]Signal <op> <value>, op one of = != < <= > >= or a range 20..80; text values in quotes. Prefix @DBC file label:: for an alternative DBC.";
 
 /// Parses a signal filter. `Ok(None)` for empty text.
 pub(crate) fn parse_syntax(text: &str) -> Result<Option<Syntax>, String> {
@@ -89,6 +94,17 @@ pub(crate) fn parse_syntax(text: &str) -> Result<Option<Syntax>, String> {
     if text.chars().count() > SIGNAL_FILTER_MAX {
         return Err("Signal filter is too long".to_owned());
     }
+    let (source, text) = if let Some(after) = text.strip_prefix('@') {
+        let (label, expression) = after
+            .split_once("::")
+            .ok_or("Expected @DBC file label:: before the signal name")?;
+        if label.is_empty() {
+            return Err("Missing DBC file label".to_owned());
+        }
+        (Some(label.to_owned()), expression.trim_start())
+    } else {
+        (None, text)
+    };
     let (first, rest) = take_ident(text);
     if first.is_empty() {
         return Err(format!("Expected a signal name. {SYNTAX_HELP}"));
@@ -126,6 +142,7 @@ pub(crate) fn parse_syntax(text: &str) -> Result<Option<Syntax>, String> {
     }
     let condition = parse_value(op, value)?;
     Ok(Some(Syntax {
+        source,
         message,
         signal,
         condition,
@@ -236,6 +253,8 @@ fn text_condition(op: Option<Op>, text: String) -> Result<Condition, String> {
 /// A filter bound to a DBC set: what to look for and where.
 #[derive(Clone, Debug)]
 pub(crate) struct Resolved {
+    /// Exact loaded revision of an explicitly selected DBC, if any.
+    source_generation: Option<u64>,
     /// Name of the one message that carries the signal.
     message: String,
     /// Signal name as declared in the DBC.
@@ -256,6 +275,21 @@ pub(crate) struct SignalFilter {
 /// Binds `syntax` to `slots`: finds the message of the signal, or reports an
 /// unknown, ambiguous or value-table-less name.
 pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, String> {
+    let (slots, source_generation) = if let Some(label) = &syntax.source {
+        let mut matching = slots.iter().filter(|slot| slot.entry.label == *label);
+        let slot = matching
+            .next()
+            .ok_or_else(|| format!("Unknown DBC '{label}'"))?;
+        if matching.next().is_some() {
+            return Err(format!("DBC label '{label}' is ambiguous"));
+        }
+        if !slot.enabled {
+            return Err(format!("DBC '{label}' is disabled"));
+        }
+        (std::slice::from_ref(slot), Some(slot.entry.generation))
+    } else {
+        (slots, None)
+    };
     // Distinct (message, signal) pairs of enabled slots, exact name first.
     let find = |exact: bool| {
         let same = |a: &str, b: &str| {
@@ -325,6 +359,22 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, Str
         ));
     }
     let (message, signal) = found.remove(0);
+    if source_generation.is_some()
+        && slots[0]
+            .entry
+            .messages
+            .iter()
+            .filter(|candidate| {
+                candidate.message.name == message
+                    && candidate.message.signals.iter().any(|s| s.name == signal)
+            })
+            .count()
+            > 1
+    {
+        return Err(format!(
+            "Signal '{message}.{signal}' has multiple CAN IDs in the selected DBC"
+        ));
+    }
     if let Condition::Text { text, .. } = &syntax.condition {
         let has_text = slots.iter().filter(|slot| slot.enabled).any(|slot| {
             slot.entry.messages.iter().any(|candidate| {
@@ -346,6 +396,7 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, Str
     }
     let note = visibility_note(slots, &message);
     Ok(Resolved {
+        source_generation,
         message,
         signal,
         condition: syntax.condition,
@@ -472,7 +523,18 @@ impl SignalFilter {
     /// counted.
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
         let this = &self.resolved;
-        let Some((_, found)) = find_message(slots, event.channel, event.value.id()) else {
+        let found = match this.source_generation {
+            Some(generation) => slots
+                .iter()
+                .find(|slot| {
+                    slot.entry.generation == generation
+                        && slot.enabled
+                        && slot.scope.applies_to(event.channel)
+                })
+                .and_then(|slot| slot.entry.message(event.value.id())),
+            None => find_message(slots, event.channel, event.value.id()).map(|(_, found)| found),
+        };
+        let Some(found) = found else {
             return false;
         };
         if found.message.name != this.message {

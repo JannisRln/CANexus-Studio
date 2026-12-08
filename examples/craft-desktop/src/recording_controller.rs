@@ -733,7 +733,7 @@ impl RecordingController {
                                             },
                                         })
                                         .collect();
-                                    RollingMdf4Recorder::start(RollingMdf4Config {
+                                    RollingMdf4Recorder::start_with_provenance(RollingMdf4Config {
                                         recording: Mdf4RecordingConfig {
                                             destination,
                                             generation,
