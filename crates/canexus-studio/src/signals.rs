@@ -803,7 +803,8 @@ impl SignalWorkspace {
                 .iter_mut()
                 .find(|view| Some(view.panel) == graphics.target)
             else {
-                self.message = Some("Add a Graphics or Numeric Display widget to this page first.".into());
+                self.message =
+                    Some("Add a Graphics or Numeric Display widget to this page first.".into());
                 return;
             };
             let Some(binding) = binding else {
@@ -919,7 +920,9 @@ impl SignalWorkspace {
                 .active
                 .iter()
                 .find(|(panel, _, _)| Some(*panel) == graphics.target)
-                .map_or("No measurement widget on this page", |(_, title, _)| title.as_str());
+                .map_or("No measurement widget on this page", |(_, title, _)| {
+                    title.as_str()
+                });
             egui::ComboBox::from_id_salt("graphics-target")
                 .selected_text(title)
                 .show_ui(ui, |ui| {
@@ -1048,10 +1051,17 @@ impl SignalWorkspace {
     pub fn focus_frame(&mut self, event: &Observed<CanFrame>) {
         if let Some(hub) = &self.hub {
             if let Some(graphics) = &mut self.project_graphics {
-                let target = graphics.active.iter().find(|(panel, _, numeric)| !numeric && Some(*panel) == graphics.target)
+                let target = graphics
+                    .active
+                    .iter()
+                    .find(|(panel, _, numeric)| !numeric && Some(*panel) == graphics.target)
                     .or_else(|| graphics.active.iter().find(|(_, _, numeric)| !numeric))
                     .map(|(panel, _, _)| *panel);
-                if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == target) {
+                if let Some(view) = graphics
+                    .instances
+                    .iter_mut()
+                    .find(|view| Some(view.panel) == target)
+                {
                     view.plot.focus_frame(hub, event);
                 }
             } else {
@@ -1154,7 +1164,10 @@ impl SignalWorkspace {
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
-        let numeric = graphics.active.iter().any(|(id, _, numeric)| *id == panel && *numeric);
+        let numeric = graphics
+            .active
+            .iter()
+            .any(|(id, _, numeric)| *id == panel && *numeric);
         let view = graphics
             .instances
             .iter_mut()
@@ -1291,12 +1304,23 @@ struct NumericRow {
     sample: Option<(RawEventId, f64)>,
 }
 
-fn numeric_rows(state: &crate::signal_store::StoreState, keys: &HashSet<SignalKey>) -> Vec<NumericRow> {
+fn numeric_rows(
+    state: &crate::signal_store::StoreState,
+    keys: &HashSet<SignalKey>,
+) -> Vec<NumericRow> {
     let mut rows = Vec::new();
-    for meta in state.selection().iter().filter(|meta| keys.contains(&meta.key)) {
+    for meta in state
+        .selection()
+        .iter()
+        .filter(|meta| keys.contains(&meta.key))
+    {
         let start = rows.len();
         let name = format!("{}.{}", meta.message_name, meta.key.signal);
-        for series in state.series().iter().filter(|series| series.meta.key == meta.key) {
+        for series in state
+            .series()
+            .iter()
+            .filter(|series| series.meta.key == meta.key)
+        {
             let age_s = state.effective_age(series);
             let sample = series.latest;
             let value = match sample {
@@ -1346,7 +1370,8 @@ fn show_numeric(
     hub: &SignalHub,
     keys: &HashSet<SignalKey>,
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
-    let (generation, rows) = hub.with_state(|state| (state.data_generation(), numeric_rows(state, keys)));
+    let (generation, rows) =
+        hub.with_state(|state| (state.data_generation(), numeric_rows(state, keys)));
     let mut removed = Vec::new();
     let mut inspect = None;
     ui.label("Latest decoded values · select bindings in Signal Explorer");
@@ -1363,9 +1388,15 @@ fn show_numeric(
                     ui.label(format!("Raw: {}", row.raw));
                 }
                 match row.freshness {
-                    Freshness::Fresh => { ui.weak("fresh"); }
-                    Freshness::Stale => { ui.colored_label(ui.visuals().warn_fg_color, "stale"); }
-                    Freshness::NoData => { ui.weak("no data"); }
+                    Freshness::Fresh => {
+                        ui.weak("fresh");
+                    }
+                    Freshness::Stale => {
+                        ui.colored_label(ui.visuals().warn_fg_color, "stale");
+                    }
+                    Freshness::NoData => {
+                        ui.weak("no data");
+                    }
                 }
                 if let Some(age) = row.age_s {
                     ui.weak(format!("age {:.3} s", age));
@@ -1899,7 +1930,9 @@ mod tests {
             vec![(a, saved), (b, other)]
         );
         let hub = workspace.hub.as_ref().unwrap();
-        let keys = workspace.project_graphics.as_ref().unwrap().instances[1].resolved.clone();
+        let keys = workspace.project_graphics.as_ref().unwrap().instances[1]
+            .resolved
+            .clone();
         let empty = hub.with_state(|state| numeric_rows(state, &keys));
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].value, "no data");
@@ -1907,7 +1940,9 @@ mod tests {
         let hub = workspace.hub.as_ref().unwrap();
         let values = hub.with_state(|state| numeric_rows(state, &keys));
         assert!(!values.is_empty());
-        assert!(values.iter().all(|row| row.sample.is_some() && row.freshness == Freshness::Fresh));
+        assert!(values
+            .iter()
+            .all(|row| row.sample.is_some() && row.freshness == Freshness::Fresh));
         let retained = hub.with_state(|state| state.series()[0].len());
         assert!(retained > 0);
         workspace.project_graphics.as_mut().unwrap().target = Some(b);

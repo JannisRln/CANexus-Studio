@@ -395,7 +395,9 @@ fn read_view(
 fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
     match view {
         View::Trace(value) => encode(value),
-        View::Plot(value) | View::Numeric(value) => encode(&portable_plot(value.clone(), directory)?),
+        View::Plot(value) | View::Numeric(value) => {
+            encode(&portable_plot(value.clone(), directory)?)
+        }
         View::Canopen(value) => encode(value),
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
@@ -451,9 +453,12 @@ fn projected_binding(
         read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
     };
     let panel = match &view {
-        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) | View::Plot(_) | View::Numeric(_) => {
-            slots.panel(&instance.id)?
-        }
+        View::Unavailable(_)
+        | View::Monitor(_)
+        | View::Xcp(_)
+        | View::Trace(_)
+        | View::Plot(_)
+        | View::Numeric(_) => slots.panel(&instance.id)?,
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
     used.insert(panel);
@@ -640,7 +645,9 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value) | View::Numeric(value), panel) => views.graphics.push((panel, value.clone())),
+            (View::Plot(value) | View::Numeric(value), panel) => {
+                views.graphics.push((panel, value.clone()))
+            }
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
         }
@@ -897,7 +904,13 @@ impl ProjectPages {
         self.bindings
             .iter()
             .filter(|binding| matches!(binding.view, View::Plot(_) | View::Numeric(_)))
-            .map(|binding| (binding.panel, binding.title().to_owned(), matches!(binding.view, View::Numeric(_))))
+            .map(|binding| {
+                (
+                    binding.panel,
+                    binding.title().to_owned(),
+                    matches!(binding.view, View::Numeric(_)),
+                )
+            })
     }
 
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
@@ -942,7 +955,9 @@ impl ProjectPages {
                 }
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-                Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_) | View::Numeric(_)) => {
+                Panel::ProjectWidget(_)
+                    if matches!(binding.view, View::Plot(_) | View::Numeric(_)) =>
+                {
                     if let Some((_, settings)) = views
                         .graphics
                         .iter()
@@ -1079,9 +1094,10 @@ impl ProjectPages {
                         .count();
                     let available = match kind {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.numeric" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
-                            true
-                        }
+                        "builtin.graphics"
+                        | "builtin.numeric"
+                        | "builtin.canopen.monitor"
+                        | "builtin.xcp.monitor" => true,
                         _ => count == 0,
                     };
                     if ui
@@ -1242,9 +1258,10 @@ impl ProjectPages {
                         .count();
                     let room = match widget.kind.as_str() {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.numeric" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
-                            true
-                        }
+                        "builtin.graphics"
+                        | "builtin.numeric"
+                        | "builtin.canopen.monitor"
+                        | "builtin.xcp.monitor" => true,
                         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
                     };
                     if ui
@@ -1416,7 +1433,9 @@ mod tests {
         let (mut pages, layout, mut views) =
             ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
         assert_eq!(views.graphics.len(), 3);
-        assert!(pages.graphics_panels().any(|(panel, _, numeric)| numeric && panel == views.graphics[2].0));
+        assert!(pages
+            .graphics_panels()
+            .any(|(panel, _, numeric)| numeric && panel == views.graphics[2].0));
         let first = views.graphics[0].0;
         let second = views.graphics[1].0;
         assert_ne!(first, second);
