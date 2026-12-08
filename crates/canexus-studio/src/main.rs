@@ -1217,7 +1217,7 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                if ui.button("Clear filters").clicked() {
+                if ui.button("Clear filters").on_hover_text("Clear column and text signal filters; named Pass/Stop groups are retained.").clicked() {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
