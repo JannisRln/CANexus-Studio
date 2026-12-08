@@ -3510,6 +3510,73 @@ mod tests {
     }
 
     #[test]
+    fn generator_produces_confirmed_virtual_tx_samples_only_when_armed() {
+        use canexus_core::{
+            dbc::{import::parse_dbc_source, DbcSourceId},
+            transmit::generator::{
+                CompiledGenerator, GeneratorRun, GeneratorTarget, SignalWaveform, Waveform,
+            },
+        };
+        use std::num::NonZeroU32;
+
+        let dbc = "BO_ 1957 Wave: 1 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+        let source = parse_dbc_source(DbcSourceId::new(1), true, dbc).unwrap();
+        let id = CanId::standard(TEST_ID).unwrap();
+        let program = CompiledGenerator::compile(
+            GeneratorTarget {
+                channel: ChannelId::new(1),
+                id,
+                flags: CanFrameFlags::CLASSIC,
+                message: source.message(id).unwrap(),
+            },
+            Duration::from_millis(150),
+            3,
+            &[SignalWaveform {
+                name: "A".to_owned(),
+                waveform: Waveform::Ramp {
+                    start: 1.0,
+                    end: 3.0,
+                },
+                phase_slots: 0,
+            }],
+        )
+        .unwrap();
+        let start = || TxCommand::Start {
+            row: 1,
+            job: RowJob::Generator {
+                program: program.clone(),
+                run: GeneratorRun {
+                    initial_delay: Duration::from_millis(100),
+                    cycles: NonZeroU32::new(1),
+                },
+            },
+        };
+        let mut harness = Harness::start();
+        harness.tx.send(start()).unwrap();
+        harness.wait_for("generator refusal", |h| {
+            h.tx.status().rows.get(&1).map(|r| r.state) == Some(RowState::Rejected)
+        });
+        assert!(harness.test_frames().is_empty());
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.tx.send(start()).unwrap();
+        harness.wait_for("generated frames", |h| h.test_frames().len() >= 3);
+        harness.wait_for("generator completion", |h| {
+            h.tx.status().rows.get(&1).map(|r| (r.state, r.confirmed))
+                == Some((RowState::Completed, 3))
+        });
+        thread::sleep(Duration::from_millis(300));
+        let frames = harness.test_frames();
+        assert_eq!(frames.len(), 3);
+        for (frame, expected) in frames.iter().zip([1, 2, 3]) {
+            assert_eq!(frame.direction, EventDirection::Tx);
+            assert_eq!(frame.channel, ChannelId::new(1));
+            assert_eq!(frame.value.data(), &[expected]);
+            assert_eq!(frame.timestamp.origin, TimestampOrigin::Synthetic);
+        }
+        harness.finish();
+    }
+
+    #[test]
     fn armed_one_shot_appears_exactly_once_as_a_confirmed_tx_observation() {
         let mut harness = Harness::start();
         harness.tx.send(TxCommand::Arm(true)).unwrap();

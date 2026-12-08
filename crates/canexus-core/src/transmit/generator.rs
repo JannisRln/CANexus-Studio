@@ -453,6 +453,37 @@ mod tests {
     }
 
     #[test]
+    fn fd_multiplexed_pattern_encodes_selector_and_rejects_conflicts() {
+        let id = CanId::standard(123).unwrap();
+        let dbc = "BO_ 123 Mux: 12 ECU\n SG_ Mode M : 0|8@1+ (1,0) [0|255] \"\" ECU\n SG_ A m1 : 8|8@1- (0.5,-1) [-65|62.5] \"V\" ECU\n SG_ B m2 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
+        let source = parse_dbc_source(DbcSourceId::new(1), true, dbc).unwrap();
+        let target = GeneratorTarget {
+            channel: CHANNEL,
+            id,
+            flags: CanFrameFlags::FD,
+            message: source.message(id).unwrap(),
+        };
+        let period = Duration::from_millis(10);
+        let program =
+            CompiledGenerator::compile(target, period, 1, &[wave("A", Waveform::Constant(-2.0))])
+                .unwrap();
+        let sample = program.sample(0).unwrap();
+        assert_eq!(sample.frame.data(), &[1, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            CompiledGenerator::compile(
+                target,
+                period,
+                1,
+                &[
+                    wave("A", Waveform::Constant(-2.0)),
+                    wave("B", Waveform::Constant(1.0))
+                ],
+            ),
+            Err(GeneratorError::Encode { slot: 0, .. })
+        ));
+    }
+
+    #[test]
     fn waveforms_and_phase_are_deterministic() {
         let variants = [
             (Waveform::Constant(2.0), [2.0, 2.0, 2.0, 2.0]),

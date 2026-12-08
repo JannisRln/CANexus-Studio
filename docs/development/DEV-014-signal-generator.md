@@ -17,9 +17,9 @@ Status: implementation branch, not accepted or integrated. Owner requested TX si
 | --- | --- | --- |
 | REQ-GEN-001 | CompiledGenerator and explicit start_generator API | Partial; Send-panel editor added, native acceptance pending |
 | REQ-GEN-002 | waveform, phase and invalid input tests | Partial; test execution pending |
-| REQ-GEN-003 | known signed/scaled frame bytes; existing DBC encoder | Partial; FD/multiplex integration acceptance pending |
+| REQ-GEN-003 | known signed/scaled frame bytes; FD multiplex selector and conflict regression | Partial; CI/native acceptance pending |
 | REQ-GEN-004 | scheduler admission, physical refusal, repeat, withdrawal and skipped-slot tests | Partial; standard desktop row lifecycle added, native acceptance pending |
-| REQ-GEN-005 | pure preview and virtual scheduler fixture | Partial; desktop engine virtual fixture added, actual adapter and native acceptance pending |
+| REQ-GEN-005 | pure preview and virtual scheduler fixture | Partial; desktop engine and capture-worker virtual fixtures added, CI/native acceptance pending |
 | REQ-GEN-006 | existing request/job IDs and missed-slot reporting | Partial; active generator status and counters added, dedicated Trace/recording provenance absent |
 | REQ-GEN-007 | existing deterministic scheduler ordering | Partial; exclusive target policy open |
 | REQ-GEN-008/009 | waveform independent of CAN encoding; no public SDK change | Partial; mock/XCP target contract not delivered |
