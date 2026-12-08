@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use super::transmit::{EncodeError, TxLink};
 use super::{
-    decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, ReceiveError,
-    Reassembler, SeparationTime,
+    decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, Reassembler,
+    ReceiveError, SeparationTime,
 };
 use crate::can::{CanFrame, CanId};
 
