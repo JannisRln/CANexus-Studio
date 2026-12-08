@@ -521,7 +521,11 @@ impl SignalFilter {
         predicate: &str,
     ) -> Result<Self, String> {
         let message = slot.entry.message(id).ok_or("Missing DBC message")?;
-        let mut signals = message.message.signals.iter().filter(|signal| signal.name == name);
+        let mut signals = message
+            .message
+            .signals
+            .iter()
+            .filter(|signal| signal.name == name);
         let signal = signals.next().ok_or("Missing DBC signal")?;
         if signals.next().is_some() {
             return Err("Ambiguous DBC signal".to_owned());
@@ -531,10 +535,16 @@ impl SignalFilter {
         } else {
             let expression = format!("S {predicate}");
             // The common grammar caps the complete expression, including S.
-            parse_syntax(&expression)?.ok_or("Missing signal condition")?.condition
+            parse_syntax(&expression)?
+                .ok_or("Missing signal condition")?
+                .condition
         };
         if let Condition::Text { text, .. } = &condition {
-            if !signal.value_table.iter().any(|entry| entry.label.eq_ignore_ascii_case(text)) {
+            if !signal
+                .value_table
+                .iter()
+                .any(|entry| entry.label.eq_ignore_ascii_case(text))
+            {
                 return Err(format!("Signal has no value text '{text}'"));
             }
         }

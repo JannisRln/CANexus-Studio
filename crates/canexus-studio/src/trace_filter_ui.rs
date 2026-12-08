@@ -1,7 +1,10 @@
 //! egui adapter for named Trace filters. Drag payloads carry typed targets or
 //! stable rule IDs; filter state is modified only after a successful drop.
 
-use std::{collections::BTreeSet, sync::atomic::{AtomicU64, Ordering}};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use eframe::egui;
 
@@ -145,7 +148,10 @@ impl SourceSelection {
                 self.indices.insert(index);
                 self.anchor = Some(index);
             }
-            stage(ui, self.indices.iter().filter_map(|row| target(*row)).collect());
+            stage(
+                ui,
+                self.indices.iter().filter_map(|row| target(*row)).collect(),
+            );
         }
         if response.drag_started() {
             let targets = if self.indices.contains(&index) {
@@ -182,12 +188,16 @@ pub(crate) fn show(
     let owner = egui::Id::new(("trace-filter-groups", state.instance));
     let selection = &mut state.selection;
     let group_list = &groups.groups;
-    let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop].into_iter()
+    let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop]
+        .into_iter()
         .flat_map(|kind| group_list.iter().filter(move |group| group.kind == kind))
         .flat_map(|group| &group.rules)
-        .map(|rule| rule.key).collect();
+        .map(|rule| rule.key)
+        .collect();
     selection.selected.retain(|key| ordered.contains(key));
-    let staged = ui.ctx().data(|data| data.get_temp::<Vec<Target>>(stage_id()))
+    let staged = ui
+        .ctx()
+        .data(|data| data.get_temp::<Vec<Target>>(stage_id()))
         .unwrap_or_default();
     let mut actions = Vec::new();
     egui::CollapsingHeader::new(format!("Pass / Stop filters ({})", groups.active_count()))
@@ -324,10 +334,16 @@ pub(crate) fn show(
                 groups.remove_rules(&keys);
                 Ok(())
             }
-            Action::Drop(destination, DragPayload::Add(targets)) => groups.add_targets(destination, &targets),
-            Action::Drop(destination, DragPayload::Move { owner: source, rules }) if source == owner => {
-                groups.move_rules(destination, &rules)
+            Action::Drop(destination, DragPayload::Add(targets)) => {
+                groups.add_targets(destination, &targets)
             }
+            Action::Drop(
+                destination,
+                DragPayload::Move {
+                    owner: source,
+                    rules,
+                },
+            ) if source == owner => groups.move_rules(destination, &rules),
             Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),
         };
         selection.notice = result.err().map(str::to_owned);

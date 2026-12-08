@@ -637,17 +637,21 @@ impl TraceFilters {
 
     /// Rows the signal filter could not decode so far.
     pub(crate) fn signal_undecodable(&self) -> u64 {
-        self.signal.as_ref().map_or(0, SignalFilter::undecodable).saturating_add(
-            self.groups.as_ref().map_or(0, Compiled::undecodable),
-        )
+        self.signal
+            .as_ref()
+            .map_or(0, SignalFilter::undecodable)
+            .saturating_add(self.groups.as_ref().map_or(0, Compiled::undecodable))
     }
 
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
-        self.groups.as_ref().is_ok_and(|groups| groups.matches(ctx.dbc, event))
-            && self.sequence
+        self.groups
             .as_ref()
-            .is_none_or(|filter| filter.matches(row.first_sequence))
+            .is_ok_and(|groups| groups.matches(ctx.dbc, event))
+            && self
+                .sequence
+                .as_ref()
+                .is_none_or(|filter| filter.matches(row.first_sequence))
             && self.time_ms.as_ref().is_none_or(|filter| {
                 ctx.relative_ms(&event.timestamp)
                     .is_some_and(|ms| filter.matches(ms))

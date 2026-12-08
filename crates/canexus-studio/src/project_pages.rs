@@ -1494,7 +1494,9 @@ mod tests {
         view.preferences.groups.groups[0].rules[0].condition = "> 42".into();
         let mut instance = widget("trace-a", "builtin.trace", "A");
         instance.configuration = encode_view(&View::Trace(Box::new(view)), first.path()).unwrap();
-        assert!(!instance.configuration.contains(&first.path().display().to_string()));
+        assert!(!instance
+            .configuration
+            .contains(&first.path().display().to_string()));
         let View::Trace(relocated) = read_view(&instance, second.path(), None).unwrap() else {
             panic!("expected Trace configuration");
         };

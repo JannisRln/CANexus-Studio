@@ -1534,16 +1534,20 @@ mod tests {
             canexus_core::can::CanId::standard(0x100).unwrap(),
             Some("Byte0"),
             None,
-        ).unwrap();
+        )
+        .unwrap();
         pass.groups.add_targets(key, &[target]).unwrap();
         pass.groups.groups[0].rules[0].condition = ">= 128".into();
         let mut stop = ModeControls::default();
         stop.groups = pass.groups.clone();
         stop.groups.groups[0].kind = FilterKind::Stop;
-        let expected = (0..count).map(traffic).filter(|event| {
-            event.value.id().raw() == 0x100
-                && event.value.data().first().is_some_and(|byte| *byte >= 128)
-        }).count();
+        let expected = (0..count)
+            .map(traffic)
+            .filter(|event| {
+                event.value.id().raw() == 0x100
+                    && event.value.data().first().is_some_and(|byte| *byte >= 128)
+            })
+            .count();
         assert!(expected > 0);
         let mut first = ViewQuery::default();
         let mut second = ViewQuery::default();
@@ -1553,8 +1557,14 @@ mod tests {
         stop_input.dbc = &dbc;
         let done = settle(&mut first, &base, 0, &pass_input);
         let excluded = settle(&mut second, &base, 0, &stop_input);
-        assert_eq!(done.query[0].as_ref().unwrap().state.total_matches, expected as u64);
-        assert_eq!(excluded.query[0].as_ref().unwrap().state.total_matches, (count as usize - expected) as u64);
+        assert_eq!(
+            done.query[0].as_ref().unwrap().state.total_matches,
+            expected as u64
+        );
+        assert_eq!(
+            excluded.query[0].as_ref().unwrap().state.total_matches,
+            (count as usize - expected) as u64
+        );
         let generation = first.generation();
         pass.groups.groups[0].name = "Engine".into();
         let mut renamed = input(&pass, TraceMode::Chronological);
@@ -1566,7 +1576,10 @@ mod tests {
         let unresolved = settle(&mut first, &base, 0, &renamed);
         let state = &unresolved.query[0].as_ref().unwrap().state;
         assert_eq!(state.total_matches, 0);
-        assert!(state.notes.iter().any(|note| note.contains("Pass/Stop filter unresolved")));
+        assert!(state
+            .notes
+            .iter()
+            .any(|note| note.contains("Pass/Stop filter unresolved")));
         assert_eq!(second.generation(), 1);
     }
 

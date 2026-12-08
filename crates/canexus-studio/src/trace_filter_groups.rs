@@ -113,11 +113,7 @@ impl Target {
     }
 
     pub(crate) fn label(&self) -> String {
-        let id = format!(
-            "0x{:X}{}",
-            self.id,
-            if self.extended { " ext" } else { "" }
-        );
+        let id = format!("0x{:X}{}", self.id, if self.extended { " ext" } else { "" });
         let channel = self.channel.map_or_else(
             || "all channels".to_owned(),
             |channel| format!("CAN {}", u64::from(channel) + 1),
@@ -128,10 +124,10 @@ impl Target {
                     || binding.message.clone(),
                     |signal| format!("{}.{}", binding.message, signal),
                 );
-                let source = binding.path.as_ref().map_or_else(
-                    || "demo".to_owned(),
-                    |path| path.display().to_string(),
-                );
+                let source = binding
+                    .path
+                    .as_ref()
+                    .map_or_else(|| "demo".to_owned(), |path| path.display().to_string());
                 format!("{name} · {id} · {channel} · {source}")
             }
             None => format!("{id} · {channel}"),
@@ -139,7 +135,9 @@ impl Target {
     }
 
     pub(crate) fn is_signal(&self) -> bool {
-        self.dbc.as_ref().is_some_and(|binding| binding.signal.is_some())
+        self.dbc
+            .as_ref()
+            .is_some_and(|binding| binding.signal.is_some())
     }
 
     fn valid(&self) -> bool {
@@ -147,13 +145,17 @@ impl Target {
             && self.dbc.as_ref().is_none_or(|binding| {
                 !binding.message.is_empty()
                     && binding.message.len() <= 1024
-                    && binding.signal.as_ref().is_none_or(|signal| {
-                        !signal.is_empty() && signal.len() <= 1024
-                    })
-                    && binding.path.as_ref().is_none_or(|path| {
-                        path.is_absolute() && path.as_os_str().len() <= 8192
-                    })
-                    && binding.scope.is_none_or(|channel| self.channel == Some(channel))
+                    && binding
+                        .signal
+                        .as_ref()
+                        .is_none_or(|signal| !signal.is_empty() && signal.len() <= 1024)
+                    && binding
+                        .path
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute() && path.as_os_str().len() <= 8192)
+                    && binding
+                        .scope
+                        .is_none_or(|channel| self.channel == Some(channel))
             })
     }
 }
@@ -192,14 +194,20 @@ impl FilterGroups {
 
     pub(crate) fn active(&self) -> bool {
         !self.bypass
-            && self.groups.iter().any(|group| group.enabled && !group.rules.is_empty())
+            && self
+                .groups
+                .iter()
+                .any(|group| group.enabled && !group.rules.is_empty())
     }
 
     pub(crate) fn active_count(&self) -> usize {
         if self.bypass {
             0
         } else {
-            self.groups.iter().filter(|group| group.enabled && !group.rules.is_empty()).count()
+            self.groups
+                .iter()
+                .filter(|group| group.enabled && !group.rules.is_empty())
+                .count()
         }
     }
 
@@ -225,7 +233,8 @@ impl FilterGroups {
                     || rule.key > self.next_key
                     || !keys.insert(rule.key)
                     || !rule.target.valid()
-                    || rule.condition.chars().count() > crate::trace_signal_filter::SIGNAL_FILTER_MAX
+                    || rule.condition.chars().count()
+                        > crate::trace_signal_filter::SIGNAL_FILTER_MAX
                     || (!rule.target.is_signal() && !rule.condition.is_empty())
                 {
                     return Err("Invalid or excessive Trace filter rules");
@@ -236,7 +245,10 @@ impl FilterGroups {
     }
 
     fn key(&mut self) -> Result<u64, &'static str> {
-        self.next_key = self.next_key.checked_add(1).ok_or("Filter identity exhausted")?;
+        self.next_key = self
+            .next_key
+            .checked_add(1)
+            .ok_or("Filter identity exhausted")?;
         Ok(self.next_key)
     }
 
@@ -264,8 +276,12 @@ impl FilterGroups {
     }
 
     pub(crate) fn duplicate_group(&mut self, key: u64) -> Result<(), &'static str> {
-        let mut copy = self.groups.iter().find(|group| group.key == key)
-            .cloned().ok_or("Filter group no longer exists")?;
+        let mut copy = self
+            .groups
+            .iter()
+            .find(|group| group.key == key)
+            .cloned()
+            .ok_or("Filter group no longer exists")?;
         if self.groups.len() >= MAX_GROUPS || self.rule_count() + copy.rules.len() > MAX_RULES {
             return Err("Filter limit reached");
         }
@@ -274,7 +290,10 @@ impl FilterGroups {
         let suffix = format!(" (copy {})", copy.key);
         copy.name = format!(
             "{}{suffix}",
-            copy.name.chars().take(MAX_NAME - suffix.len()).collect::<String>()
+            copy.name
+                .chars()
+                .take(MAX_NAME - suffix.len())
+                .collect::<String>()
         );
         copy.enabled = false;
         for rule in &mut copy.rules {
@@ -287,18 +306,29 @@ impl FilterGroups {
     }
 
     /// Add a batch without partially applying an invalid or oversized drop.
-    pub(crate) fn add_targets(&mut self, destination: u64, targets: &[Target]) -> Result<(), &'static str> {
+    pub(crate) fn add_targets(
+        &mut self,
+        destination: u64,
+        targets: &[Target],
+    ) -> Result<(), &'static str> {
         if targets.len() > MAX_RULES {
             return Err("Filter rule limit reached");
         }
         let mut next = self.clone();
-        let index = next.groups.iter().position(|group| group.key == destination)
+        let index = next
+            .groups
+            .iter()
+            .position(|group| group.key == destination)
             .ok_or("Filter group no longer exists")?;
         for target in targets {
             if !target.valid() {
                 return Err("Incompatible filter target");
             }
-            if next.groups[index].rules.iter().any(|rule| rule.target == *target && rule.condition.is_empty()) {
+            if next.groups[index]
+                .rules
+                .iter()
+                .any(|rule| rule.target == *target && rule.condition.is_empty())
+            {
                 continue;
             }
             if next.rule_count() >= MAX_RULES {
@@ -318,16 +348,28 @@ impl FilterGroups {
 
     /// Move the entire batch by stable rule identity. Exact duplicate predicates
     /// coalesce; different conditions on the same target remain distinct.
-    pub(crate) fn move_rules(&mut self, destination: u64, keys: &[u64]) -> Result<(), &'static str> {
+    pub(crate) fn move_rules(
+        &mut self,
+        destination: u64,
+        keys: &[u64],
+    ) -> Result<(), &'static str> {
         if keys.len() > MAX_RULES {
             return Err("Filter rule limit reached");
         }
         let wanted: HashSet<_> = keys.iter().copied().collect();
         let mut next = self.clone();
-        let index = next.groups.iter().position(|group| group.key == destination)
+        let index = next
+            .groups
+            .iter()
+            .position(|group| group.key == destination)
             .ok_or("Filter group no longer exists")?;
-        if next.groups.iter().flat_map(|group| &group.rules)
-            .filter(|rule| wanted.contains(&rule.key)).count() != wanted.len()
+        if next
+            .groups
+            .iter()
+            .flat_map(|group| &group.rules)
+            .filter(|rule| wanted.contains(&rule.key))
+            .count()
+            != wanted.len()
         {
             return Err("Selected filter rules changed; repeat the drag");
         }
@@ -367,16 +409,23 @@ impl FilterGroups {
         if self.bypass {
             return Vec::new();
         }
-        self.groups.iter()
+        self.groups
+            .iter()
             .filter(|group| group.enabled)
-            .flat_map(|group| group.rules.iter().map(move |rule| {
-                (group.kind, rule.target.clone(), rule.condition.clone())
-            }))
+            .flat_map(|group| {
+                group
+                    .rules
+                    .iter()
+                    .map(move |rule| (group.kind, rule.target.clone(), rule.condition.clone()))
+            })
             .collect()
     }
 
     pub(crate) fn group_error(group: &Group, slots: &[DbcSlot]) -> Option<String> {
-        group.rules.iter().find_map(|rule| CompiledRule::new(rule, slots).err())
+        group
+            .rules
+            .iter()
+            .find_map(|rule| CompiledRule::new(rule, slots).err())
     }
 
     pub(crate) fn compile(&self, slots: &[DbcSlot]) -> Result<Compiled, String> {
@@ -390,8 +439,12 @@ impl FilterGroups {
                 let resolved = CompiledRule::new(rule, slots)
                     .map_err(|error| format!("{}: {error}", group.name))?;
                 match group.kind {
-                    FilterKind::Pass => compiled.pass.entry(resolved.id).or_default().push(resolved),
-                    FilterKind::Stop => compiled.stop.entry(resolved.id).or_default().push(resolved),
+                    FilterKind::Pass => {
+                        compiled.pass.entry(resolved.id).or_default().push(resolved)
+                    }
+                    FilterKind::Stop => {
+                        compiled.stop.entry(resolved.id).or_default().push(resolved)
+                    }
                 }
             }
         }
@@ -413,11 +466,19 @@ impl CompiledRule {
             let mut matching = slots.iter().filter(|slot| {
                 scope(slot) == binding.scope && path(slot).ok().as_ref() == Some(&binding.path)
             });
-            let slot = matching.next().ok_or_else(|| format!("Missing DBC for {}", rule.target.label()))?;
+            let slot = matching
+                .next()
+                .ok_or_else(|| format!("Missing DBC for {}", rule.target.label()))?;
             if matching.next().is_some() || !slot.enabled {
-                return Err(format!("Ambiguous or disabled DBC for {}", rule.target.label()));
+                return Err(format!(
+                    "Ambiguous or disabled DBC for {}",
+                    rule.target.label()
+                ));
             }
-            let message = slot.entry.message(id).ok_or("DBC message no longer exists")?;
+            let message = slot
+                .entry
+                .message(id)
+                .ok_or("DBC message no longer exists")?;
             if message.message.name != binding.message {
                 return Err("DBC message identity changed".to_owned());
             }
@@ -434,8 +495,13 @@ impl CompiledRule {
 
     fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
         self.id == event.value.id()
-            && self.channel.is_none_or(|channel| channel == event.channel.get())
-            && self.signal.as_ref().is_none_or(|signal| signal.matches(slots, event))
+            && self
+                .channel
+                .is_none_or(|channel| channel == event.channel.get())
+            && self
+                .signal
+                .as_ref()
+                .is_none_or(|signal| signal.matches(slots, event))
     }
 
     fn undecodable(&self) -> u64 {
@@ -453,14 +519,20 @@ impl Compiled {
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
         let id = event.value.id();
         let any = |rules: &HashMap<CanId, Vec<CompiledRule>>| {
-            rules.get(&id).is_some_and(|rules| rules.iter().any(|rule| rule.matches(slots, event)))
+            rules
+                .get(&id)
+                .is_some_and(|rules| rules.iter().any(|rule| rule.matches(slots, event)))
         };
         !any(&self.stop) && (self.pass.is_empty() || any(&self.pass))
     }
 
     pub(crate) fn undecodable(&self) -> u64 {
-        self.pass.values().chain(self.stop.values()).flatten()
-            .map(CompiledRule::undecodable).fold(0, u64::saturating_add)
+        self.pass
+            .values()
+            .chain(self.stop.values())
+            .flatten()
+            .map(CompiledRule::undecodable)
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -480,7 +552,9 @@ mod tests {
         let mut second = first;
         second.channel = ChannelId::new(1);
         groups.add_targets(pass, &[Target::frame(&first)]).unwrap();
-        groups.add_targets(other, &[Target::frame(&second)]).unwrap();
+        groups
+            .add_targets(other, &[Target::frame(&second)])
+            .unwrap();
         groups.add_targets(stop, &[Target::frame(&first)]).unwrap();
         let compiled = groups.compile(&[]).unwrap();
         assert!(!compiled.matches(&[], &first));
@@ -502,7 +576,9 @@ mod tests {
         let first = test_event(1);
         let mut second = first;
         second.channel = ChannelId::new(1);
-        groups.add_targets(pass, &[Target::frame(&first), Target::frame(&second)]).unwrap();
+        groups
+            .add_targets(pass, &[Target::frame(&first), Target::frame(&second)])
+            .unwrap();
         let keys: Vec<_> = groups.groups[0].rules.iter().map(|rule| rule.key).collect();
         let before = groups.clone();
         assert!(groups.move_rules(stop, &[keys[0], u64::MAX]).is_err());
@@ -515,7 +591,10 @@ mod tests {
         assert!(!groups.groups[2].enabled);
         assert_ne!(groups.groups[2].rules[0].key, keys[0]);
         let encoded = serde_json::to_string(&groups).unwrap();
-        assert_eq!(serde_json::from_str::<FilterGroups>(&encoded).unwrap(), groups);
+        assert_eq!(
+            serde_json::from_str::<FilterGroups>(&encoded).unwrap(),
+            groups
+        );
     }
 
     #[test]
@@ -530,13 +609,16 @@ SG_ Sel M : 0|8@1+ (1,0) [0|255] \"\" ECU\n \
 SG_ A m0 : 8|8@1+ (1,0) [0|255] \"\" ECU\n \
 SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
         let slot = DbcSlot {
-            entry: Arc::new(import_text(
-                DbcSourceId::new(1),
-                "fixture.dbc".into(),
-                None,
-                fixture,
-                false,
-            ).unwrap()),
+            entry: Arc::new(
+                import_text(
+                    DbcSourceId::new(1),
+                    "fixture.dbc".into(),
+                    None,
+                    fixture,
+                    false,
+                )
+                .unwrap(),
+            ),
             scope: ChannelScope::All,
             enabled: true,
         };
