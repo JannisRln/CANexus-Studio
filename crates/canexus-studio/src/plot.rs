@@ -8,7 +8,7 @@
 //! of the retained history; the scan that finds those extrema is bounded by
 //! the ring capacity of each signal.
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::{HashSet, VecDeque}, path::PathBuf};
 
 use canexus_core::{
     can::{CanFrame, CanId},
@@ -268,6 +268,8 @@ pub struct PlotState {
     pinned_event: Option<RawEventId>,
     inspection: Option<(u64, RawEventId)>,
     link_status: Option<String>,
+    /// None selects the standalone view; Some filters the shared decoded series.
+    selection: Option<HashSet<SignalKey>>,
 }
 
 impl Default for PlotState {
@@ -284,11 +286,20 @@ impl Default for PlotState {
             pinned_event: None,
             inspection: None,
             link_status: None,
+            selection: None,
         }
     }
 }
 
 impl PlotState {
+    pub(crate) fn set_selection(&mut self, keys: HashSet<SignalKey>) {
+        self.selection = Some(keys);
+    }
+
+    fn includes(&self, key: &SignalKey) -> bool {
+        self.selection.as_ref().is_none_or(|keys| keys.contains(key))
+    }
+
     /// Restores follow mode with the default window.
     pub fn reset_view(&mut self) {
         self.follow = true;
@@ -340,8 +351,8 @@ impl PlotState {
     pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) {
         hub.with_state(|state| {
             self.sync_generation(state.data_generation());
-            if let Some(time) = state.time_for_event(event) {
-                let view = self.resolve_view(data_extent(state));
+            if let Some(time) = state.time_for_selected_event(event, |key| self.includes(key)) {
+                let view = self.resolve_view(data_extent(state, self));
                 let span = view.1 - view.0;
                 self.follow = false;
                 self.view = Some((time - span / 2.0, time + span / 2.0));
@@ -531,8 +542,8 @@ pub struct Capture {
     measurements: Vec<RangeSamples>,
 }
 
-fn data_extent(state: &StoreState) -> Option<(f64, f64)> {
-    let extent = state.series().iter().filter_map(Series::time_range).fold(
+fn data_extent(state: &StoreState, plot: &PlotState) -> Option<(f64, f64)> {
+    let extent = state.series().iter().filter(|series| plot.includes(&series.meta.key)).filter_map(Series::time_range).fold(
         None,
         |acc: Option<(f64, f64)>, (lo, hi)| {
             Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
@@ -549,11 +560,11 @@ fn data_extent(state: &StoreState) -> Option<(f64, f64)> {
 /// Both are bounded by the retained ring capacity; reductions run afterwards.
 #[must_use]
 pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
-    let view = plot.resolve_view(data_extent(state));
+    let view = plot.resolve_view(data_extent(state, plot));
     let mut windows = Vec::new();
     let mut legend = Vec::new();
     let mut measurements = Vec::new();
-    for series in state.series() {
+    for series in state.series().iter().filter(|series| plot.includes(&series.meta.key)) {
         let samples = series.samples();
         if let Some(range) = plot.measurement {
             measurements.push(range_samples(samples, range));
@@ -755,7 +766,7 @@ impl PlotState {
         let captured = hub.with_state(|state| {
             self.sync_generation(state.data_generation());
             if measure_visible {
-                self.measurement = Some(self.resolve_view(data_extent(state)));
+                self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
             capture(state, self, self.pinned_t.or(self.cursor_t))
         });

@@ -655,6 +655,13 @@ impl DockContent<Panel> for Panels<'_> {
                             (&mut *self.jump_to_live, &mut *self.freeze_toggle),
                         );
                     });
+                } else if self.signals.has_project_graphics(*panel) {
+                    ui.push_id(*panel, |ui| {
+                        if let Some(request) = self.signals.show_project_graphics(ui, *panel) {
+                            *self.plot_jump = Some(request);
+                            ui.ctx().request_repaint();
+                        }
+                    });
                 } else if let Some(binding) =
                     self.project_bindings.as_deref_mut().and_then(|bindings| {
                         bindings
@@ -2891,6 +2898,7 @@ impl App {
                 .map(|(panel, trace)| (*panel, trace.settings()))
                 .collect(),
             plot: self.signals.plot_preferences(),
+            graphics: self.signals.project_graphics_preferences(),
             canopen: self.canopen.view_preferences(),
         }
     }
@@ -2922,7 +2930,16 @@ impl App {
                 extra_trace::ExtraTrace::new(view, Rc::clone(&self.trace.bookmarks))
             });
         }
-        if self.signals.plot_preferences() != views.plot {
+        if let Some(pages) = pages {
+            let active = pages.graphics_panels().filter(|(panel, _)| self.layout.contains(panel)).collect();
+            self.signals.install_project_graphics(
+                views.graphics,
+                active,
+                |panel| pages.contains_dynamic_panel(panel),
+                preserve_runtime,
+            );
+        } else {
+            self.signals.leave_project_graphics();
             self.signals.restore_plot_preferences(views.plot);
         }
         self.canopen.restore_view_preferences(views.canopen);
@@ -2998,10 +3015,11 @@ impl App {
     /// The legacy palette aliases address the first two Trace instances of
     /// the current page; all project instances use their own runtime keys.
     fn resolve_command_panel(&self, panel: Panel) -> Panel {
-        if self.project_pages.is_some() {
+        if let Some(pages) = &self.project_pages {
             let index = match panel {
                 Panel::Trace => 0,
                 Panel::ComparisonTrace => 1,
+                Panel::Plot => return pages.graphics_panels().find(|(panel, _)| self.layout.contains(panel)).map_or(panel, |(panel, _)| panel),
                 _ => return panel,
             };
             return self
@@ -3033,10 +3051,11 @@ impl App {
             return Ok(());
         }
         let views = self.current_workspace_views();
-        self.project_pages
-            .as_mut()
-            .expect("checked above")
-            .capture(&self.layout, &views)
+        let pages = self.project_pages.as_mut().expect("checked above");
+        pages.capture(&self.layout, &views)?;
+        let active = pages.graphics_panels().filter(|(panel, _)| self.layout.contains(panel)).collect();
+        self.signals.update_project_graphics(active, |panel| pages.contains_dynamic_panel(panel));
+        Ok(())
     }
 
     fn project_workspace_dirty(&mut self) -> bool {

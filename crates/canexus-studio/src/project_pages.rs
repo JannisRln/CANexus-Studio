@@ -107,6 +107,7 @@ pub(crate) struct Views {
     pub(crate) comparison: TraceView,
     pub(crate) extras: Vec<(Panel, TraceView)>,
     pub(crate) plot: PlotPreferences,
+    pub(crate) graphics: Vec<(Panel, PlotPreferences)>,
     pub(crate) canopen: CanopenPreferences,
 }
 
@@ -363,7 +364,7 @@ fn read_view(
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
         }
-        "builtin.graphics" if slot.is_some() => Ok(View::Plot(decode_plot(config, directory)?)),
+        "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
             let value: CanopenPreferences = decode(config)?;
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
@@ -447,7 +448,7 @@ fn projected_binding(
         read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
     };
     let panel = match &view {
-        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) => {
+        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) | View::Plot(_) => {
             slots.panel(&instance.id)?
         }
         _ => slot.ok_or("Widget has no renderer slot")?,
@@ -636,7 +637,7 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value), Panel::Plot) => views.plot = value.clone(),
+            (View::Plot(value), panel) => views.graphics.push((panel, value.clone())),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
         }
@@ -889,6 +890,12 @@ impl ProjectPages {
             .filter_map(|binding| matches!(binding.view, View::Trace(_)).then_some(binding.panel))
     }
 
+    pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String)> + '_ {
+        self.bindings.iter().filter_map(|binding| {
+            matches!(binding.view, View::Plot(_)).then(|| (binding.panel, binding.title().to_owned()))
+        })
+    }
+
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
         self.slots.contains(panel)
     }
@@ -931,6 +938,11 @@ impl ProjectPages {
                 }
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
+                Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_)) => {
+                    if let Some((_, settings)) = views.graphics.iter().find(|(panel, _)| *panel == binding.panel) {
+                        binding.view = View::Plot(settings.clone());
+                    }
+                }
                 Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
                     if let Some((_, settings)) = views
                         .extras
@@ -1055,7 +1067,7 @@ impl ProjectPages {
                         .count();
                     let available = match kind {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
                         _ => count == 0,
                     };
                     if ui
@@ -1216,7 +1228,7 @@ impl ProjectPages {
                         .count();
                     let room = match widget.kind.as_str() {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
                         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
                     };
                     if ui
@@ -1370,6 +1382,27 @@ mod tests {
             .unwrap();
         assert!(!pages.contains_dynamic_panel(original));
         assert!(pages.contains_dynamic_panel(copy));
+    }
+
+    #[test]
+    fn multiple_graphics_round_trip_independent_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let page = tab_page("test", "Test", vec![
+            widget("a", "builtin.graphics", "A"),
+            widget("b", "builtin.graphics", "B"),
+        ]);
+        let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
+        let (mut pages, layout, mut views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        assert_eq!(views.graphics.len(), 2);
+        let first = views.graphics[0].0;
+        let second = views.graphics[1].0;
+        assert_ne!(first, second);
+        views.graphics[0].1.follow = false;
+        views.graphics[1].1.follow_window = 10.0;
+        pages.capture(&layout, &views).unwrap();
+        let (_, restored) = pages.restore_saved(Some(pages.model().clone())).unwrap();
+        assert_eq!(restored.graphics, views.graphics);
     }
 
     #[test]

@@ -28,6 +28,7 @@ use eframe::egui;
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
     plot::{format_value, PlotPreferences, PlotState, SignalBinding},
+    Panel,
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
@@ -284,7 +285,98 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
     ))
 }
 
-/// Owns DBCs, the signal store and the plot state shared by both panels.
+/// A project Graphics instance owns its view and portable subscriptions, never a decoder.
+struct GraphicsInstance {
+    panel: Panel,
+    plot: PlotState,
+    bindings: Vec<SignalBinding>,
+    resolved: HashSet<SignalKey>,
+    unresolved: Vec<SignalBinding>,
+}
+
+impl GraphicsInstance {
+    fn new(panel: Panel, preferences: PlotPreferences) -> Self {
+        let mut plot = PlotState::default();
+        plot.restore_preferences(&preferences);
+        plot.set_selection(HashSet::new());
+        Self {
+            panel,
+            plot,
+            bindings: preferences.bindings,
+            resolved: HashSet::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn preferences(&self) -> PlotPreferences {
+        let mut preferences = self.plot.preferences();
+        preferences.bindings.clone_from(&self.bindings);
+        preferences
+    }
+}
+
+#[derive(Default)]
+struct ProjectGraphics {
+    instances: Vec<GraphicsInstance>,
+    active: Vec<(Panel, String)>,
+    target: Option<Panel>,
+    navigation_target: Option<Panel>,
+}
+
+impl ProjectGraphics {
+    fn update_active(&mut self, active: Vec<(Panel, String)>, keep: impl Fn(Panel) -> bool) {
+        self.instances.retain(|view| keep(view.panel));
+        self.active = active;
+        if !self.target.is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target)) {
+            self.target = self.active.first().map(|(panel, _)| *panel);
+        }
+        if !self.navigation_target.is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target)) {
+            self.navigation_target = None;
+        }
+    }
+
+    /// Reconcile the union once, not once per paint. Shared selections retain
+    /// their original sample rings until their final consumer is removed.
+    fn reconcile(&mut self, slots: &[DbcSlot], hub: Option<&SignalHub>) {
+        let mut wanted = Vec::<SeriesMeta>::new();
+        let mut keys = HashSet::new();
+        for view in &mut self.instances {
+            view.resolved.clear();
+            view.unresolved.clear();
+            for binding in &view.bindings {
+                if let Some(meta) = resolve_binding(slots, binding) {
+                    if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
+                        view.resolved.insert(meta.key.clone());
+                        if keys.insert(meta.key.clone()) {
+                            wanted.push(meta);
+                        }
+                        continue;
+                    }
+                }
+                view.unresolved.push(binding.clone());
+            }
+            view.plot.set_selection(view.resolved.clone());
+        }
+        if let Some(hub) = hub {
+            hub.with_state(|state| {
+                let unused: Vec<_> = state.selection().iter()
+                    .filter(|meta| !keys.contains(&meta.key))
+                    .map(|meta| meta.key.clone())
+                    .collect();
+                for key in unused {
+                    state.deselect(&key);
+                }
+                for meta in wanted {
+                    if !state.is_selected(&meta.key) {
+                        let _ = state.select(meta);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Owns the shared DBC library, decoded sample store and independent plot views.
 pub struct SignalWorkspace {
     hub: Option<SignalHub>,
     startup_error: Option<String>,
@@ -313,6 +405,7 @@ pub struct SignalWorkspace {
     revision: u64,
     plot: PlotState,
     pending_bindings: Vec<SignalBinding>,
+    project_graphics: Option<ProjectGraphics>,
 }
 
 impl Default for SignalWorkspace {
@@ -352,6 +445,7 @@ impl SignalWorkspace {
             revision: 0,
             plot: PlotState::default(),
             pending_bindings: Vec::new(),
+            project_graphics: None,
         }
     }
 
@@ -384,6 +478,11 @@ impl SignalWorkspace {
             hub.reset();
         }
         self.plot.reset_session();
+        if let Some(graphics) = &mut self.project_graphics {
+            for view in &mut graphics.instances {
+                view.plot.reset_session();
+            }
+        }
     }
 
     /// True while a DBC import runs or project DBCs are queued (repaint hint).
@@ -399,8 +498,9 @@ impl SignalWorkspace {
     /// the others (REQ-PATH-012).
     pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
         let old = std::mem::take(&mut self.project_ids);
-        // Keep selections from the departing project's exact resources pending.
-        if let Some(hub) = &self.hub {
+        // Project widgets already own their portable bindings, including unresolved ones.
+        // Standalone selections must not be polluted with project subscriptions.
+        if let Some(hub) = self.hub.as_ref().filter(|_| self.project_graphics.is_none()) {
             let bindings = hub.with_state(|state| {
                 state
                     .selection()
@@ -549,7 +649,11 @@ impl SignalWorkspace {
                 state.retain_dbcs(|id| loaded.contains(&id));
             });
         }
-        self.resolve_pending_bindings();
+        if let Some(graphics) = &mut self.project_graphics {
+            graphics.reconcile(self.library.slots(), self.hub.as_ref());
+        } else {
+            self.resolve_pending_bindings();
+        }
     }
 
     fn resolve_pending_bindings(&mut self) {
@@ -599,7 +703,16 @@ impl SignalWorkspace {
             match action {
                 Action::Select(slot, message, signal) => self.select(slot, message, signal),
                 Action::Deselect(key) => {
-                    if let Some(hub) = &self.hub {
+                    if let Some(graphics) = &mut self.project_graphics {
+                        if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) {
+                            if let Some(slot) = self.library.slots().iter().find(|slot| slot.entry.id.get() == key.dbc) {
+                                if let Some(binding) = binding_for(slot, &key) {
+                                    view.bindings.retain(|candidate| candidate != &binding);
+                                }
+                            }
+                        }
+                        graphics.reconcile(self.library.slots(), self.hub.as_ref());
+                    } else if let Some(hub) = &self.hub {
                         hub.with_state(|state| state.deselect(&key));
                     }
                 }
@@ -663,6 +776,26 @@ impl SignalWorkspace {
             signal,
         );
         let binding = binding_for(slot, &meta.key);
+        if let Some(graphics) = &mut self.project_graphics {
+            let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) else {
+                self.message = Some("Add a Graphics widget to this page first.".into());
+                return;
+            };
+            let Some(binding) = binding else {
+                self.message = Some("Signal has no stable resource identity.".into());
+                return;
+            };
+            if !view.bindings.contains(&binding) {
+                if view.bindings.len() >= MAX_SELECTED {
+                    self.message = Some(format!("At most {MAX_SELECTED} bindings per Graphics widget."));
+                    return;
+                }
+                view.bindings.push(binding);
+            }
+            graphics.reconcile(self.library.slots(), self.hub.as_ref());
+            self.message = None;
+            return;
+        }
         let pending_match = binding
             .as_ref()
             .is_some_and(|binding| self.pending_bindings.contains(binding));
@@ -695,7 +828,12 @@ impl SignalWorkspace {
         };
         hub.with_state(|state| {
             let mut live = Live {
-                selected: state.selection().iter().map(|m| m.key.clone()).collect(),
+                selected: if let Some(graphics) = &self.project_graphics {
+                    graphics.instances.iter().find(|view| Some(view.panel) == graphics.target)
+                        .map_or_else(HashSet::new, |view| view.resolved.clone())
+                } else {
+                    state.selection().iter().map(|m| m.key.clone()).collect()
+                },
                 views: HashMap::new(),
             };
             for series in state.series() {
@@ -746,7 +884,20 @@ impl SignalWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         self.load_controls(ui);
-        self.show_pending_bindings(ui);
+        if let Some(graphics) = &mut self.project_graphics {
+            let title = graphics.active.iter().find(|(panel, _)| Some(*panel) == graphics.target)
+                .map_or("No Graphics on this page", |(_, title)| title.as_str());
+            egui::ComboBox::from_id_salt("graphics-target")
+                .selected_text(title)
+                .show_ui(ui, |ui| {
+                    for (panel, title) in &graphics.active {
+                        ui.selectable_value(&mut graphics.target, Some(*panel), title);
+                    }
+                });
+            ui.weak(format!("Signal checkboxes edit the selected Graphics widget. Shared decoder budget: {MAX_SELECTED} distinct signals."));
+        } else {
+            self.show_pending_bindings(ui);
+        }
         let latest = self.latest_views();
         let selected = latest.selected.len();
         ui.horizontal_wrapped(|ui| {
@@ -863,7 +1014,13 @@ impl SignalWorkspace {
     /// Moves the plot cursor to an exact decoded raw frame, if retained.
     pub fn focus_frame(&mut self, event: &Observed<CanFrame>) {
         if let Some(hub) = &self.hub {
-            self.plot.focus_frame(hub, event);
+            if let Some(graphics) = &mut self.project_graphics {
+                if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) {
+                    view.plot.focus_frame(hub, event);
+                }
+            } else {
+                self.plot.focus_frame(hub, event);
+            }
         }
     }
 
@@ -881,13 +1038,105 @@ impl SignalWorkspace {
 
     /// Reports the result of raw frame navigation in the plot panel.
     pub fn report_link(&mut self, message: &str) {
-        self.plot.report_link(message);
+        if let Some(graphics) = &mut self.project_graphics {
+            if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.navigation_target) {
+                view.plot.report_link(message);
+            }
+        } else {
+            self.plot.report_link(message);
+        }
+    }
+
+    pub(crate) fn project_graphics_preferences(&self) -> Vec<(Panel, PlotPreferences)> {
+        self.project_graphics.as_ref().map_or_else(Vec::new, |graphics| {
+            graphics.instances.iter().map(|view| (view.panel, view.preferences())).collect()
+        })
+    }
+
+    pub(crate) fn install_project_graphics(
+        &mut self,
+        views: Vec<(Panel, PlotPreferences)>,
+        active: Vec<(Panel, String)>,
+        keep: impl Fn(Panel) -> bool,
+        preserve: bool,
+    ) {
+        if !preserve || self.project_graphics.is_none() {
+            self.project_graphics = Some(ProjectGraphics::default());
+        }
+        let graphics = self.project_graphics.as_mut().expect("project Graphics initialized");
+        graphics.update_active(active, keep);
+        for (panel, preferences) in views {
+            if !graphics.instances.iter().any(|view| view.panel == panel) {
+                graphics.instances.push(GraphicsInstance::new(panel, preferences));
+            }
+        }
+        graphics.reconcile(self.library.slots(), self.hub.as_ref());
+    }
+
+    pub(crate) fn update_project_graphics(
+        &mut self,
+        active: Vec<(Panel, String)>,
+        keep: impl Fn(Panel) -> bool,
+    ) {
+        if let Some(graphics) = &mut self.project_graphics {
+            let before = graphics.instances.len();
+            graphics.update_active(active, keep);
+            if before != graphics.instances.len() {
+                graphics.reconcile(self.library.slots(), self.hub.as_ref());
+            }
+        }
+    }
+
+    pub(crate) fn leave_project_graphics(&mut self) {
+        self.project_graphics = None;
+    }
+
+    pub(crate) fn has_project_graphics(&self, panel: Panel) -> bool {
+        self.project_graphics.as_ref().is_some_and(|graphics| graphics.instances.iter().any(|view| view.panel == panel))
+    }
+
+    pub(crate) fn show_project_graphics(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
+        let graphics = self.project_graphics.as_mut()?;
+        let view = graphics.instances.iter_mut().find(|view| view.panel == panel)?;
+        if !view.unresolved.is_empty() {
+            egui::CollapsingHeader::new("Unresolved Graphics bindings").default_open(true).show(ui, |ui| {
+                ui.label("Resource missing or ambiguous, or the shared decoder budget is exhausted. Bindings are retained until explicitly removed.");
+                for binding in &view.unresolved {
+                    ui.label(format!("{} · 0x{:X} · {}", binding.path.as_ref().map_or_else(|| "Bundled demo".into(), |path| path.display().to_string()), binding.message, binding.signal));
+                }
+                if ui.button("Forget unresolved bindings").clicked() {
+                    view.bindings.retain(|binding| !view.unresolved.contains(binding));
+                }
+            });
+        }
+        let Some(hub) = &self.hub else {
+            ui.label("Signal decoder unavailable.");
+            return None;
+        };
+        let removed = view.plot.show(ui, hub);
+        let mut changed = view.unresolved.iter().any(|binding| !view.bindings.contains(binding));
+        for key in removed {
+            if let Some(slot) = self.library.slots().iter().find(|slot| slot.entry.id.get() == key.dbc) {
+                if let Some(binding) = binding_for(slot, &key) {
+                    view.bindings.retain(|candidate| candidate != &binding);
+                    changed = true;
+                }
+            }
+        }
+        let request = view.plot.take_inspection(hub);
+        if request.is_some() {
+            graphics.navigation_target = Some(panel);
+        }
+        if changed {
+            graphics.reconcile(self.library.slots(), Some(hub));
+        }
+        request
     }
 
     /// Returns machine-local preferences including unresolved bindings.
     pub(crate) fn plot_preferences(&self) -> PlotPreferences {
         let mut preferences = self.plot.preferences();
-        if let Some(hub) = &self.hub {
+        if let Some(hub) = self.hub.as_ref().filter(|_| self.project_graphics.is_none()) {
             preferences.bindings = hub.with_state(|state| {
                 state
                     .selection()
@@ -1443,6 +1692,31 @@ mod tests {
         assert_eq!(selected(&workspace), 0);
         assert_eq!(tokens("  A  b "), ["a", "b"]);
     }
+    #[test]
+    fn project_graphics_share_decoder_but_not_bindings_or_view_state() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let saved = workspace.plot_preferences();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        let mut other = saved.clone();
+        other.follow = false;
+        other.follow_window = 10.0;
+        workspace.install_project_graphics(
+            vec![(a, saved.clone()), (b, other.clone())],
+            vec![(a, "A".into()), (b, "B".into())],
+            |_| true,
+            false,
+        );
+        assert_eq!(workspace.selected_count(), 1);
+        assert_eq!(workspace.project_graphics_preferences(), vec![(a, saved), (b, other)]);
+        workspace.update_project_graphics(vec![(b, "B".into())], |panel| panel == b);
+        assert_eq!(workspace.selected_count(), 1);
+        workspace.update_project_graphics(Vec::new(), |_| false);
+        assert_eq!(workspace.selected_count(), 0);
+    }
+
     #[test]
     fn saved_binding_restores_after_import_id_changes_and_missing_resources() {
         let mut original = SignalWorkspace::new();
