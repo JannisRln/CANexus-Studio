@@ -302,12 +302,27 @@ impl From<Error> for Fault {
     }
 }
 
+/// Evidence of an actual empty driver receive poll in this worker's source.
+/// The capture owner must separately establish downstream delivery and loss
+/// accounting. This does not guarantee that the bus remains quiet.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReceiveDrain {
+    /// Number of actual empty driver polls (saturating, never reused).
+    pub empty_polls: u64,
+    /// Last frame sequence observed at the most recent empty poll.
+    pub through_sequence: Option<u64>,
+}
+
 /// Fixed-size health snapshot, independent of bounded subscriber queues.
 /// Driver overflow reports are counts of reports, not estimates of lost frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Health {
     pub phase: Phase,
     pub received_frames: u64,
+    /// Last source-qualified frame sequence returned by the driver.
+    pub last_received_sequence: Option<u64>,
+    /// Actual receive queue drain evidence, never inferred from elapsed time.
+    pub rx_drain: ReceiveDrain,
     pub submitted_frames: u64,
     pub rejected_frames: u64,
     pub driver_overflow_reports: u64,
@@ -338,6 +353,8 @@ impl Default for Health {
         Self {
             phase: Phase::Starting,
             received_frames: 0,
+            last_received_sequence: None,
+            rx_drain: ReceiveDrain::default(),
             submitted_frames: 0,
             rejected_frames: 0,
             driver_overflow_reports: 0,
@@ -355,6 +372,41 @@ impl Default for Health {
             last_tx_status: None,
             bus: crate::BusHealth::default(),
         }
+    }
+}
+
+impl Health {
+    fn record_frame(&mut self, sequence: u64) {
+        self.received_frames = self.received_frames.saturating_add(1);
+        self.last_received_sequence = Some(sequence);
+    }
+
+    fn record_empty(&mut self) {
+        self.rx_drain.empty_polls = self.rx_drain.empty_polls.saturating_add(1);
+        self.rx_drain.through_sequence = self.last_received_sequence;
+    }
+
+    /// Returns a new, loss-free driver-empty boundary containing a received
+    /// frame, strictly after the caller's previous empty-poll counter.
+    /// The caller must additionally prove subscriber delivery through this
+    /// source sequence, current device health/permission, exclusive routing,
+    /// and absence of downstream losses. Relay-assigned sequence numbers
+    /// cannot be substituted for the original worker sequence.
+    #[must_use]
+    pub fn drained_sequence(&self, after_empty_poll: u64) -> Option<u64> {
+        if self.phase != Phase::Running
+            || self.fault.is_some()
+            || self.close_fault.is_some()
+            || self.driver_overflow_reports != 0
+            || self.rejected_frames != 0
+            || self.received_frames != self.submitted_frames
+            || self.tx_reports_dropped != 0
+            || self.rx_drain.empty_polls <= after_empty_poll
+            || self.rx_drain.through_sequence != self.last_received_sequence
+        {
+            return None;
+        }
+        self.rx_drain.through_sequence
     }
 }
 
@@ -617,11 +669,12 @@ fn run(
             }
             match channel.poll() {
                 Ok(Poll::Empty) => {
+                    health.record_empty();
                     idle = true;
                     break;
                 }
                 Ok(Poll::Frame(frame)) => {
-                    health.received_frames = health.received_frames.saturating_add(1);
+                    health.record_frame(frame.id.sequence);
                     match input.submit(generation, frame) {
                         Ok(()) => {
                             health.submitted_frames = health.submitted_frames.saturating_add(1);
@@ -724,6 +777,63 @@ mod tests {
             .unwrap();
         let request = scheduler.poll(Duration::ZERO).unwrap().remove(0);
         (request.request, frame)
+    }
+
+    #[test]
+    fn driver_drain_requires_a_new_empty_poll_and_no_new_unobserved_frame() {
+        let mut health = Health {
+            phase: Phase::Running,
+            ..Health::default()
+        };
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_frame(0);
+        health.submitted_frames = 1;
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(1), Some(0));
+        assert_eq!(health.drained_sequence(2), None);
+        health.record_frame(1);
+        health.submitted_frames = 2;
+        assert_eq!(health.drained_sequence(1), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(2), Some(1));
+        health.driver_overflow_reports = 1;
+        assert_eq!(health.drained_sequence(2), None);
+    }
+
+    #[test]
+    fn driver_drain_refuses_rejected_frames_report_loss_and_stopped_worker() {
+        let mut healthy = Health {
+            phase: Phase::Running,
+            ..Health::default()
+        };
+        healthy.record_frame(5);
+        healthy.record_empty();
+        assert_eq!(healthy.drained_sequence(0), None);
+        healthy.submitted_frames = 1;
+        assert_eq!(healthy.drained_sequence(0), Some(5));
+        for health in [
+            Health {
+                rejected_frames: 1,
+                ..healthy
+            },
+            Health {
+                tx_reports_dropped: 1,
+                ..healthy
+            },
+            Health {
+                phase: Phase::Stopped,
+                ..healthy
+            },
+            Health {
+                fault: Some(Fault::Other),
+                ..healthy
+            },
+        ] {
+            assert_eq!(health.drained_sequence(0), None);
+        }
     }
 
     #[test]
