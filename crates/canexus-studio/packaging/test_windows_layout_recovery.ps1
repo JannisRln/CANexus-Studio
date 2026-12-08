@@ -375,7 +375,7 @@ try {
         $app = Start-IsolatedApp $localState
         [void] (Wait-NativeWindow $app 'CANexus Studio')
         $child = Wait-NativeWindow $app 'Inspector' -Reachable
-        [void] (Wait-Ui $app '^Trace
+        [void] (Wait-Ui $app '^Trace$')
         Wait-Text $app '^Stopped$'
 
         Assert-FileBytes $layout $original 'Missing monitor startup'
