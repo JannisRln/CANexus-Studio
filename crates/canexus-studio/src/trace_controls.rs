@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use canexus_core::event::EventDirection;
 
 use crate::dbc_library::DbcSlot;
+use crate::trace_filter_groups::{Compiled, FilterGroups};
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
@@ -81,6 +82,7 @@ pub(crate) struct TracePreferences {
     /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
     /// milliseconds since the first frame. Old expressions are dropped on load.
     pub(crate) time_filter_version: u8,
+    pub(crate) groups: FilterGroups,
 }
 
 /// Current meaning of the saved Time filter.
@@ -169,6 +171,7 @@ impl TraceControls {
             number_base: self.display.base,
             time_utc: self.display.utc,
             time_filter_version: TIME_FILTER_VERSION,
+            groups: self.chronological.groups.clone(),
         }
     }
 
@@ -185,11 +188,17 @@ impl TraceControls {
         preferences
             .fixed
             .restore_into(self.get_mut(TraceMode::Fixed));
+        self.set_groups(preferences.groups);
         self.display = ViewDisplay {
             time_mode: preferences.time_mode,
             base: preferences.number_base,
             utc: preferences.time_utc,
         };
+    }
+
+    pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
+        self.chronological.groups = groups.clone();
+        self.fixed.groups = groups;
     }
 
     pub(crate) fn get(&self, mode: TraceMode) -> &ModeControls {
@@ -254,6 +263,7 @@ impl ModePreferences {
             descending: self.descending,
             // Follow is transient and intentionally remains as the user currently set it.
             follow,
+            groups: FilterGroups::default(),
         };
     }
 }
@@ -317,6 +327,7 @@ pub(crate) struct ModeControls {
     pub(crate) sort: Column,
     pub(crate) descending: bool,
     pub(crate) follow: bool,
+    pub(crate) groups: FilterGroups,
 }
 
 const SEQUENCE_FILTER_ERROR: &str =
@@ -353,6 +364,7 @@ impl Default for ModeControls {
             sort: Column::Sequence,
             descending: false,
             follow: true,
+            groups: FilterGroups::default(),
         }
     }
 }
@@ -493,6 +505,7 @@ impl ModeControls {
         .into_iter()
         .any(|column| self.column_filter_active(column))
             || self.signal_filter_active()
+            || self.groups.active()
     }
 
     /// Whether a signal-value filter text is set (valid or not).
@@ -572,6 +585,7 @@ impl ModeControls {
     /// filtered by it); [`Self::signal_filter_error`] reports why.
     pub(crate) fn parse_filters_with(&self, dbc: &[DbcSlot]) -> Result<TraceFilters, &'static str> {
         Ok(TraceFilters {
+            groups: self.groups.compile(dbc),
             signal: trace_signal_filter::parse(&self.signal, dbc).ok().flatten(),
             sequence: parse_number_filter(&self.sequence, |value| value.parse::<u64>().ok())
                 .ok_or(SEQUENCE_FILTER_ERROR)?,
@@ -612,17 +626,21 @@ pub(crate) struct TraceFilters {
     dlc: Option<NumberFilter<u64>>,
     /// Signal-value filter bound to the DBC set it was parsed with.
     signal: Option<SignalFilter>,
+    groups: Result<Compiled, String>,
 }
 
 impl TraceFilters {
     /// Rows the signal filter could not decode so far.
     pub(crate) fn signal_undecodable(&self) -> u64 {
-        self.signal.as_ref().map_or(0, SignalFilter::undecodable)
+        self.signal.as_ref().map_or(0, SignalFilter::undecodable).saturating_add(
+            self.groups.as_ref().map_or(0, Compiled::undecodable),
+        )
     }
 
     pub(crate) fn matches(&self, row: &TraceRow<'_>, ctx: &ViewContext<'_>) -> bool {
         let event = row.event;
-        self.sequence
+        self.groups.as_ref().is_ok_and(|groups| groups.matches(ctx.dbc, event))
+            && self.sequence
             .as_ref()
             .is_none_or(|filter| filter.matches(row.first_sequence))
             && self.time_ms.as_ref().is_none_or(|filter| {
