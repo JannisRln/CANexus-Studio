@@ -112,7 +112,9 @@ impl<T> DbcSource<T> {
     /// Enumerates imported definitions in unspecified order for resource
     /// browsers. No frames are fabricated and no definitions are cloned.
     pub fn messages(&self) -> impl Iterator<Item = (CanId, &T)> {
-        self.messages.iter().map(|(&id, definition)| (id, definition))
+        self.messages
+            .iter()
+            .map(|(&id, definition)| (id, definition))
     }
 
     /// Transfers the imported definitions to a resource browser without
