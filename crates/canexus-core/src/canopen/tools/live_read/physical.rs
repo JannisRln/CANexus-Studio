@@ -200,7 +200,8 @@ impl PhysicalRead {
 
     fn fail<T>(&mut self, scheduler: &mut TxScheduler, error: Error) -> Result<T, Error> {
         if self.failure.is_none() && !self.verified {
-            let _ = self.host.cancel(self.plan().endpoint(), scheduler);
+            let endpoint = self.plan().endpoint();
+            let _ = self.host.cancel(endpoint, scheduler);
             self.flight = None;
             self.failure = Some(error.clone());
         }
@@ -401,17 +402,19 @@ impl PhysicalRead {
             Ok(Routed::Endpoint {
                 result: Report::Confirmed(result),
                 ..
-            }) => self.advance_response(result),
+            }) => {
+                self.advance_response(result);
+                Ok(())
+            }
             Ok(_) => self.fail(scheduler, Error::UnexpectedEcho),
             Err(error) => self.fail(scheduler, Error::Host(error)),
         }
     }
 
-    fn advance_response(&mut self, result: Receive) -> Result<(), Error> {
+    fn advance_response(&mut self, result: Receive) {
         if matches!(result, Receive::Progress | Receive::Complete(_)) {
             self.flight = None;
         }
-        Ok(())
     }
 
     /// Consume a generation-fenced observation from the actual capture
@@ -497,7 +500,7 @@ impl PhysicalRead {
             now,
         ) {
             Ok(Routed::Endpoint { result, .. }) => {
-                self.advance_response(result)?;
+                self.advance_response(result);
             }
             Ok(Routed::Unrelated) if heartbeat => {}
             Ok(Routed::Unrelated) => return self.fail(scheduler, Error::UnexpectedResponse),
