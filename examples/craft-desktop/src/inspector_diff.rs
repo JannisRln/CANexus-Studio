@@ -103,7 +103,10 @@ fn show_signals(
         ui.label("No enabled DBC interpretation for signal differences.");
         return;
     };
-    ui.label(format!("Signal differences · current DBC: {}", slot.entry.label));
+    ui.label(format!(
+        "Signal differences · current DBC: {}",
+        slot.entry.label
+    ));
     let (Ok(before), Ok(after)) = (
         definition.message.decode_signals(&before.value),
         definition.message.decode_signals(&after.value),
