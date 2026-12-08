@@ -2924,7 +2924,12 @@ impl eframe::App for App {
                                     for (name, channel) in
                                         project.definition.channels.keys().zip(&request.channels)
                                     {
-                                        ui.label(format!("{name}: {}", channel.label()));
+                                        ui.label(format!(
+                                            "{name}: {} / nominal {} bit/s / data {} bit/s",
+                                            channel.label(),
+                                            channel.timing.nominal_bitrate,
+                                            channel.timing.data_bitrate
+                                        ));
                                     }
                                 }
                                 Err(error) => {
