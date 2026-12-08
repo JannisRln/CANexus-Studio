@@ -40,7 +40,6 @@ impl PdoActivity {
         let counts = match event.direction {
             EventDirection::Rx => &mut self.rx,
             EventDirection::Tx => &mut self.tx,
-            _ => return,
         };
         counts[slot] = counts[slot].saturating_add(1);
         let data = event.value.data();
