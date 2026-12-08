@@ -35,7 +35,10 @@ use canexus_hardware::{
     worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
     Adapter, BusState, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
 };
+use canexus_project::{ChannelKind, LoadedProject};
 use eframe::egui;
+
+use crate::channel_map_ui::{DisplayRow, StateLabel};
 
 use crate::send_engine::{
     PhysicalChannel, TxCommand, TxEmission, TxEngine, TxTarget, MAX_DESKTOP_CHANNELS,
@@ -1000,6 +1003,81 @@ pub fn build_channels(
     Ok(channels)
 }
 
+/// Builds the complete project capture plan from saved mappings and discovery.
+/// No device is opened or selected by default; all declared channels must resolve.
+fn project_channels(
+    project: &LoadedProject,
+    mappings: &[DisplayRow],
+    discovered: &[ChannelRow],
+) -> Result<Vec<ChannelRequest>, String> {
+    if let Some(diagnostic) = project.diagnostics.iter().find(|d| {
+        d.key_path == "channels" || d.key_path.starts_with("channels.")
+    }) {
+        return Err(format!("Invalid project channel configuration: {diagnostic}"));
+    }
+    let definitions = &project.definition.channels;
+    if definitions.is_empty() || definitions.len() > MAX_HARDWARE_CHANNELS {
+        return Err(format!(
+            "Project must declare 1 to {MAX_HARDWARE_CHANNELS} channels for Vector capture"
+        ));
+    }
+    let mut channels: Vec<ChannelRequest> = Vec::with_capacity(definitions.len());
+    for (index, (name, definition)) in definitions.iter().enumerate() {
+        let mapping = mappings
+            .iter()
+            .find(|row| row.name == *name && row.declared)
+            .filter(|row| row.label == StateLabel::Mapped)
+            .and_then(|row| row.selector.as_ref())
+            .ok_or_else(|| format!("{name}: save an unambiguous channel mapping first"))?;
+        if mapping.backend() != "vector" {
+            return Err(format!("{name}: backend is not Vector"));
+        }
+        let hardware_channel = mapping
+            .channel()
+            .ok_or_else(|| format!("{name}: specify the Vector hardware channel number"))?;
+        let mut matches = discovered.iter().filter(|row| {
+            row.device.device_id.to_string() == mapping.device()
+                && row.device.channel.to_string() == hardware_channel
+        });
+        let row = matches
+            .next()
+            .ok_or_else(|| format!("{name}: mapped Vector channel is not discovered"))?;
+        if matches.next().is_some() {
+            return Err(format!("{name}: mapped Vector channel is ambiguous"));
+        }
+        if channels.iter().any(|channel| channel.device == row.device) {
+            return Err(format!("{name}: mapped hardware channel is already assigned"));
+        }
+        let fd = definition.kind == ChannelKind::CanFd;
+        if fd && !row.device.supports_fd() {
+            return Err(format!("{name}: mapped hardware is not CAN FD capable"));
+        }
+        let data = if fd {
+            definition
+                .data_bitrate
+                .ok_or_else(|| format!("{name}: CAN FD requires an explicit data_bitrate"))?
+        } else {
+            0
+        };
+        let timing = BitrateSettings {
+            nominal: definition.bitrate,
+            data,
+            fd,
+            ..BitrateSettings::default()
+        }
+        .timing()
+        .map_err(|error| format!("{name}: {error}"))?;
+        channels.push(ChannelRequest {
+            device: row.device,
+            timing,
+            mode: OpenMode::ListenOnly,
+            desktop_channel: index as u32,
+        });
+    }
+    validate_assignment(&channels)?;
+    Ok(channels)
+}
+
 /// Capture-setup state of the hardware source.
 pub struct HardwareUi {
     discovery: Discovery,
@@ -1127,8 +1205,26 @@ impl HardwareUi {
         })
     }
 
-    /// Draws the setup controls. `locked` disables them during a capture.
-    pub fn ui(&mut self, ui: &mut egui::Ui, locked: bool) {
+    /// Builds a project-bound request without using any manual selections.
+    pub(crate) fn project_request(
+        &self,
+        project: &LoadedProject,
+        mappings: &[DisplayRow],
+    ) -> Result<HardwareRequest, String> {
+        let found = match &self.discovery {
+            Discovery::Done(found) => found,
+            Discovery::Failed(message) => return Err(message.clone()),
+            Discovery::Idle => return Err("Press Discover first".into()),
+            Discovery::Running(..) => return Err("Discovery is running".into()),
+        };
+        Ok(HardwareRequest {
+            driver: found.driver.clone(),
+            channels: project_channels(project, mappings, &found.channels)?,
+        })
+    }
+
+    /// Draws the shared asynchronous discovery controls.
+    pub(crate) fn discovery_ui(&mut self, ui: &mut egui::Ui, locked: bool) {
         self.poll();
         if self.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -1159,6 +1255,11 @@ impl HardwareUi {
                 _ => {}
             }
         });
+    }
+
+    /// Draws the manual setup controls. `locked` disables them during capture.
+    pub fn ui(&mut self, ui: &mut egui::Ui, locked: bool) {
+        self.discovery_ui(ui, locked);
         let channels: Vec<ChannelRow> = match &self.discovery {
             Discovery::Done(found) => found.channels.clone(),
             _ => Vec::new(),
@@ -1776,6 +1877,84 @@ mod tests {
             driver: DriverSource::Shim(PathBuf::from("/x/shim")),
             channels: (0..count).map(|i| row(i, i)).collect(),
         }
+    }
+
+    fn mapped_project() -> LoadedProject {
+        canexus_project::load_str(
+            &std::env::temp_dir().join("canexus.toml"),
+            r#"schema_version = 1
+[project]
+name = "Bench"
+[channels.Drive]
+type = "can"
+bitrate = 250000
+[channels.Power]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+"#,
+        )
+        .unwrap()
+    }
+
+    fn mapped_row(name: &str, channel: &str) -> DisplayRow {
+        DisplayRow {
+            name: name.into(),
+            label: StateLabel::Mapped,
+            detail: String::new(),
+            selector: Some(
+                canexus_project::DeviceSelector::new("vector", "4711", Some(channel)).unwrap(),
+            ),
+            declared: true,
+        }
+    }
+
+    #[test]
+    fn project_mapping_controls_identity_timing_and_receive_only_mode() {
+        let project = mapped_project();
+        let mappings = [mapped_row("Power", "0"), mapped_row("Drive", "1")];
+        let mut ui = HardwareUi::new();
+        ui.set_done(discovered(2));
+        ui.setups_mut()[0].transmit = true;
+        let request = ui.project_request(&project, &mappings).unwrap();
+        let drive = request.channels[0];
+        let power = request.channels[1];
+        assert_eq!((drive.desktop_channel, drive.device.channel), (0, 1));
+        assert_eq!((power.desktop_channel, power.device.channel), (1, 0));
+        assert_eq!(drive.timing.nominal_bitrate, 250_000);
+        assert_eq!(drive.timing.data_bitrate, 0);
+        assert_eq!(power.timing.nominal_bitrate, 500_000);
+        assert_eq!(power.timing.data_bitrate, 2_000_000);
+        assert!(!request.target().can_arm());
+    }
+
+    #[test]
+    fn project_mapping_never_falls_back_to_manual_or_partial_selection() {
+        let project = mapped_project();
+        let mut ui = HardwareUi::new();
+        ui.set_done(discovered(2));
+        let drive = mapped_row("Drive", "1");
+        assert!(ui.project_request(&project, std::slice::from_ref(&drive)).is_err());
+        let mut power = mapped_row("Power", "0");
+        power.label = StateLabel::Ambiguous;
+        assert!(ui.project_request(&project, &[drive.clone(), power]).is_err());
+        let missing = mapped_row("Power", "9");
+        assert!(ui.project_request(&project, &[drive.clone(), missing]).is_err());
+        let duplicate = mapped_row("Power", "1");
+        assert!(ui.project_request(&project, &[drive, duplicate]).is_err());
+        assert!(ui.request().is_ok(), "manual setup is independent");
+    }
+
+    #[test]
+    fn project_mapping_rejects_non_fd_device_and_duplicate_discovery() {
+        let project = mapped_project();
+        let mappings = [mapped_row("Drive", "1"), mapped_row("Power", "0")];
+        let mut found = discovered(2);
+        found.channels[0].device.capabilities = 0;
+        assert!(project_channels(&project, &mappings, &found.channels).is_err());
+        found.channels[0].device.capabilities = 1;
+        found.channels.push(found.channels[0]);
+        assert!(project_channels(&project, &mappings, &found.channels).is_err());
     }
 
     #[test]
