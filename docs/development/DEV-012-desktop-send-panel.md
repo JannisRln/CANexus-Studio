@@ -1,6 +1,6 @@
 # DEV-012 — Desktop Send panel (increment 2)
 
-**Branch:** `feat/DEV-012-desktop-send-panel` · **Scope:** `examples/craft-desktop` only; virtual targets only (REQ-TX-017). No core, CLI, script binding or real hardware path.
+**Branch:** `feat/DEV-012-desktop-send-panel` · **Scope:** `crates/canexus-studio` only; virtual targets only (REQ-TX-017). No core, CLI, script binding or real hardware path.
 
 ## Authorization (OPEN decision, strictest behaviour)
 

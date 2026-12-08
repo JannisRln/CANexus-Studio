@@ -1,6 +1,6 @@
 # DEV-012 — Desktop Sequences section (Send panel)
 
-**Branch:** `feat/DEV-012-sequence-panel` · **Scope:** `examples/craft-desktop` only; virtual channels only (REQ-TX-017). Integrates the headless engine of `docs/development/DEV-012-tx-sequences.md` into the Send panel. Requirement statuses are unchanged (REQ-TX-001 Accepted; REQ-TX-004/007/009/010 Proposed).
+**Branch:** `feat/DEV-012-sequence-panel` · **Scope:** `crates/canexus-studio` only; virtual channels only (REQ-TX-017). Integrates the headless engine of `docs/development/DEV-012-tx-sequences.md` into the Send panel. Requirement statuses are unchanged (REQ-TX-001 Accepted; REQ-TX-004/007/009/010 Proposed).
 
 ## Design
 
