@@ -1505,6 +1505,8 @@ def verify_missing_monitor_recovery(app, root_window):
         int, subprocess.check_output(["xdotool", "getdisplaygeometry"], text=True, timeout=5).split()
     )
 
+    scale = float(os.environ["WINIT_X11_SCALE_FACTOR"])
+
     def recovered_window(_nodes):
         children = visible_x11_windows(app.pid) - {root_window}
         if len(children) != 1:
@@ -1517,6 +1519,8 @@ def verify_missing_monitor_recovery(app, root_window):
         x, y, width, height = (int(geometry[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
         if x >= 0 and y >= 0 and width > 0 and height > 0 and (
             x + width <= screen_width and y + height <= screen_height
+            and abs(width - 480 * scale) <= 2
+            and abs(height - 360 * scale) <= 2
         ):
             return child
         return None
@@ -1546,10 +1550,14 @@ def verify_missing_monitor_recovery(app, root_window):
     floating = saved["floating"][0]
     assert floating["id"] == 72831, "recovery changed the floating window identity"
     assert floating["root"]["panels"] == ["inspector"], "recovery changed panel ownership"
-    assert floating["monitor"]["rect"] == [0, 0, screen_width, screen_height], floating
-    assert floating["monitor"]["scale"] == 1, floating
+    logical_width = screen_width / scale
+    logical_height = screen_height / scale
+    assert floating["monitor"]["rect"] == [0, 0, logical_width, logical_height], floating
+    assert floating["monitor"]["scale"] == scale, floating
     assert floating["monitor"]["name"] != "removed-display", floating
-    assert floating["native"][0] < screen_width and floating["native"][1] < screen_height, floating
+    x, y, width, height = floating["native"]
+    assert x >= 0 and y >= 0 and x + width <= logical_width and y + height <= logical_height, floating
+    assert abs(width - 480) <= 2 / scale and abs(height - 360) <= 2 / scale, floating
     click("Dock floating panels", "button")
     poll(lambda _nodes: True if child not in visible_x11_windows(app.pid) else None,
          "recovered native window did not redock", process=app)
@@ -1577,7 +1585,8 @@ def verify_missing_monitor_recovery(app, root_window):
         ) else None,
         "redocked Inspector did not show the selected Trace sequence",
     )
-    print("Passed native X11 missing-monitor restore, monitor metadata, redock and capture continuity")
+    print(f"Passed native X11 missing-monitor restore at {scale:g}x DPI, "
+          "monitor metadata, redock and capture continuity")
 
 
 def trace_drag(source, target):
@@ -1864,7 +1873,7 @@ def run_on_display(binary, phase):
                     app.wait(timeout=3)
 
 
-def run_isolated(binary, phase, state_path, extra_env=None):
+def run_isolated(binary, phase, state_path, extra_env=None, scale=1.0):
     environment = dict(os.environ)
     for name in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS"):
         environment.pop(name, None)
@@ -1872,15 +1881,16 @@ def run_isolated(binary, phase, state_path, extra_env=None):
         XDG_STATE_HOME=str(state_path),
         XDG_SESSION_TYPE="x11",
         LIBGL_ALWAYS_SOFTWARE="1",
-        WINIT_X11_SCALE_FACTOR="1",
+        WINIT_X11_SCALE_FACTOR=str(scale),
     )
     environment.update(extra_env or {})
+    screen = f"{round(1440 * scale)}x{round(900 * scale)}x24"
     # trace-live and trace-loss wait for capture growth several times.
     phase_timeout = 150 if phase in ("trace-live", "trace-loss") else 60
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
     xvfb_run = shutil.which("xvfb-run")
     if xvfb_run:
-        isolated = [xvfb_run, "-a", "-s", "-screen 0 1440x900x24", "dbus-run-session", "--", *command]
+        isolated = [xvfb_run, "-a", "-s", f"-screen 0 {screen}", "dbus-run-session", "--", *command]
     else:
         sysroot = Path("/workspace/work/toolchain/apt/sysroot")
         tool_dir = Path("/workspace/work/dual-trace-native/x11-tools/usr")
@@ -1892,7 +1902,7 @@ def run_isolated(binary, phase, state_path, extra_env=None):
             GSETTINGS_BACKEND="memory",
         )
         isolated = [str(sysroot / "usr/bin/Xvfb"), "-displayfd", "1", "-screen", "0",
-                    "1440x900x24", "-nolisten", "tcp"]
+                    screen, "-nolisten", "tcp"]
         xvfb = subprocess.Popen(isolated, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, env=environment)
         try:
@@ -1974,9 +1984,13 @@ def main():
                         help="exercise compact shell setup during capture and recording")
     parser.add_argument("--monitor-recovery", action="store_true",
                         help="restore an offscreen native layout on a connected X11 display")
+    parser.add_argument("--monitor-scale", type=float, choices=(1.0, 1.5), default=1.0,
+                        help="uniform X11 scale for --monitor-recovery (default 1.0)")
     parser.add_argument("--canopen-descriptions", action="store_true",
                         help="run native CANopen EDS/PDO workbench acceptance")
     args = parser.parse_args()
+    if args.monitor_scale != 1.0 and not args.monitor_recovery:
+        parser.error("--monitor-scale requires --monitor-recovery")
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
@@ -2038,7 +2052,7 @@ def main():
                                 "scale": 1.0},
                 }],
             }), encoding="utf-8")
-            run_isolated(binary, "monitor-recovery", state_path)
+            run_isolated(binary, "monitor-recovery", state_path, scale=args.monitor_scale)
         return
 
     if args.floating_panels:

@@ -155,6 +155,12 @@ jobs:
         run: |
           PATH="/usr/bin:$PATH" /usr/bin/python3 packaging/test_x11_workflow.py \
             installed/usr/bin/canexus-studio --monitor-recovery
+      - name: Recover a saved floating window at 150 percent uniform DPI on X11
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          PATH="/usr/bin:$PATH" /usr/bin/python3 packaging/test_x11_workflow.py \
+            installed/usr/bin/canexus-studio --monitor-recovery --monitor-scale 1.5
       - name: Exercise native CANopen EDS and PDO workbench on X11
         if: runner.os == 'Linux'
         timeout-minutes: 2
