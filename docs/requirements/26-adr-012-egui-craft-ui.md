@@ -2,7 +2,9 @@
 
 **Decision date** 2026-11-24 · **Direction** Accepted by the project owner · **Dependency pins and technical details** Proposed pending DEV-024
 
-**Owner clarification, 2026-12-03:** Slint/pbSlintDock must not remain in the active source/build/CI. DEV-DEC-013 supersedes the active retention clause below, preserving the earlier host in Git history at `98e73db`. The existing egui/Craft package at `crates/canexus-studio` is the active desktop member of the root workspace; the earlier `crates/canexus-gui` path is historical. This changes toolkit retention, not the native, accessibility, layout, performance or product acceptance requirements.
+**Owner clarification, 2026-12-03:** Slint/pbSlintDock must not remain in the active source/build/CI. DEV-DEC-013 supersedes the active retention clause below, preserving the earlier host in Git history at `98e73db`. The egui/Craft package became the active desktop member of the root workspace. The earlier `crates/canexus-gui` path is historical. This changes toolkit retention, not the native, accessibility, layout, performance or product acceptance requirements.
+
+**Owner clarification, 2026-12-08:** The production desktop package moves from `examples/craft-desktop` to `crates/canexus-studio`. Its package name, toolkit pins, workspace lockfile, state locations and independent Cargo examples stay unchanged. This supersedes the former directory placement only, not the native acceptance gates.
 
 ## Context and decision
 
