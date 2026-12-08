@@ -1755,8 +1755,21 @@ impl Panels<'_> {
                                     egui::Button::selectable(selected, text)
                                         .truncate()
                                         .corner_radius(0)
-                                        .frame_when_inactive(false),
+                                        .frame_when_inactive(false)
+                                        .sense(egui::Sense::click_and_drag()),
                                 );
+                                if response.drag_started() {
+                                    let targets = if trace.tools.selection.contains(row.first_sequence) {
+                                        rows.iter()
+                                            .filter(|candidate| trace.tools.selection.contains(candidate.first_sequence))
+                                            .take(trace_filter_groups::MAX_RULES + 1)
+                                            .map(|candidate| trace_filter_groups::Target::frame(candidate.event))
+                                            .collect()
+                                    } else {
+                                        vec![trace_filter_groups::Target::frame(event)]
+                                    };
+                                    trace_filter_ui::source_payload(ui, &response, targets);
+                                }
                                 if response.clicked() {
                                     trace.selected = Some(*event);
                                     trace.bus_events.selected = None;
@@ -1799,6 +1812,12 @@ impl Panels<'_> {
                                     .tools
                                     .selection
                                     .click(row.first_sequence, kind, &rows);
+                                let targets = rows.iter()
+                                    .filter(|candidate| trace.tools.selection.contains(candidate.first_sequence))
+                                    .take(trace_filter_groups::MAX_RULES + 1)
+                                    .map(|candidate| trace_filter_groups::Target::frame(candidate.event))
+                                    .collect();
+                                trace_filter_ui::stage(ui, targets);
                             }
                             paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
