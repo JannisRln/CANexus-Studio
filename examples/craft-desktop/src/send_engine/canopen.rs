@@ -1018,4 +1018,81 @@ mod tests {
             SdoPhase::Failed(_)
         ));
     }
+
+    fn write_request() -> SdoRequest {
+        use canexus_core::canopen::{
+            eds::{Description, Format, Limits},
+            tools::live_write::WritePlan,
+        };
+        let mut request = request();
+        let endpoint = request.plan.endpoint();
+        let description = Description::parse(
+            include_bytes!("../canopen_fixture.eds"),
+            Format::Eds,
+            Some(endpoint.node),
+            Limits::default(),
+        ).unwrap();
+        request.plan = Plan::Write(WritePlan::described(
+            endpoint, &description, Address::new(0x2000, 0), "42",
+        ).unwrap());
+        request.write_confirmed = true;
+        request
+    }
+
+    #[test]
+    fn typed_download_through_actual_bridge_shows_only_acknowledgement() {
+        let mut fixture = Fixture::new();
+        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        let sent = fixture.accept(251);
+        assert_eq!(sent.data(), &[0x23, 0, 0x20, 0, 42, 0, 0, 0]);
+        assert_eq!(fixture.engine.snapshot().totals.pending, 1);
+        fixture.observe(EventDirection::Tx, sent, 252);
+        fixture.observe(EventDirection::Rx, frame(0x583, &[0x60, 0, 0x20, 0, 0, 0, 0, 0]), 253);
+        fixture.tick(254);
+        assert_eq!(fixture.engine.canopen_status().phase, SdoPhase::AwaitingDrain);
+        fixture.empty_poll();
+        fixture.tick(255);
+        let SdoPhase::Acknowledged(result) = fixture.engine.canopen_status().phase else {
+            panic!("expected drained write acknowledgement, not readback");
+        };
+        assert_eq!(result.bytes, [42, 0, 0, 0]);
+    }
+
+    #[test]
+    fn download_without_separate_confirmation_or_preoperational_state_does_not_send() {
+        let mut fixture = Fixture::new();
+        let mut request = write_request();
+        request.write_confirmed = false;
+        fixture.engine.apply(TxCommand::CanopenSdo(request), ms(0));
+        fixture.tick(0);
+        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+
+        let mut fixture = Fixture::new();
+        fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 0);
+        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.tick(3000);
+        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+    }
+
+    #[test]
+    fn changing_heartbeat_state_withdraws_queued_download() {
+        let mut fixture = Fixture::new();
+        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert_eq!(fixture.bridge.backend().borrow().queued.len(), 1);
+        fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 251);
+        fixture.tick(252);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+    }
 }

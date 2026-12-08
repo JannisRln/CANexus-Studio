@@ -1861,4 +1861,72 @@ mod tests {
         gate.fail(ticket, ErrorKind::ProviderFailure);
         gate.begin().unwrap();
     }
+
+    fn physical_sdo_request(write: bool) -> SdoRequest {
+        use canexus_core::canopen::{
+            dictionary::Address,
+            eds::{Description, Format, Limits},
+            sdo::client::Endpoint,
+            tools::{
+                live_read::{physical::Plan, ReadPlan},
+                live_write::WritePlan,
+            },
+            NodeId,
+        };
+        let endpoint = Endpoint {
+            source: SOURCE,
+            channel: ChannelId::new(0),
+            node: NodeId::new(3).unwrap(),
+            generation: 0,
+        };
+        let address = Address::new(0x2000, 0);
+        let plan = if write {
+            let description = Description::parse(
+                include_bytes!("canopen_fixture.eds"),
+                Format::Eds,
+                Some(endpoint.node),
+                Limits::default(),
+            ).unwrap();
+            Plan::Write(WritePlan::described(endpoint, &description, address, "42").unwrap())
+        } else {
+            Plan::Read(ReadPlan::raw(endpoint, address).unwrap())
+        };
+        SdoRequest {
+            plan,
+            heartbeat_timeout: Duration::from_secs(1),
+            exclusive_bench: true,
+            write_confirmed: write,
+        }
+    }
+
+    #[test]
+    fn physical_sdo_permissions_are_separate_and_revocation_disarms() {
+        for write in [false, true] {
+            let mut rig = physical_rig(&[OpenMode::Transmit]);
+            rig.arm().unwrap();
+            let client = rig.gate.client().unwrap();
+            let endpoint = rig.gate.endpoints[0];
+            let diagnostic = Permission::DiagnosticRequest(endpoint);
+            let calibration = Permission::CalibrationWrite(endpoint);
+            assert!(rig.service.verify_approval(client, rig.session, diagnostic).is_err());
+            assert!(rig.service.verify_approval(client, rig.session, calibration).is_err());
+            let request = physical_sdo_request(write);
+            if write {
+                let mut unconfirmed = request;
+                unconfirmed.write_confirmed = false;
+                assert!(rig.gate.begin_canopen(&mut rig.service, unconfirmed).is_err());
+            }
+            rig.gate.begin_canopen(&mut rig.service, request).unwrap();
+            let granted = if write { calibration } else { diagnostic };
+            let denied = if write { diagnostic } else { calibration };
+            assert!(rig.service.verify_approval(client, rig.session, granted).is_ok());
+            assert!(rig.service.verify_approval(client, rig.session, denied).is_err());
+            rig.service.revoke(client, Scope::Session(rig.session), granted);
+            rig.gate.reconcile_canopen(&mut rig.service, &mut rig.engine, Duration::ZERO);
+            assert!(!rig.engine.is_armed());
+            assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+            assert!(rig.gate.canopen.is_none());
+            assert!(rig.service.active_approvals().is_empty());
+        }
+    }
 }
