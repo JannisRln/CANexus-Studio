@@ -8,6 +8,7 @@ mod diagnostics;
 mod diagnostics_panel;
 mod hardware_source;
 mod import;
+mod inspector_diff;
 mod native_renderer;
 mod offline_source;
 mod plot;
@@ -150,6 +151,8 @@ struct Trace {
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    /// Immutable user-selected comparison frame, scoped to this view/session.
+    diff_reference: Option<Observed<CanFrame>>,
     /// Bus-event display state of this view (REQ-TRACE-019).
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
@@ -187,6 +190,7 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            diff_reference: None,
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
@@ -571,14 +575,15 @@ impl DockContent<Panel> for Panels<'_> {
                     if clear_selection {
                         trace.selected = None;
                     }
-                    if let Some(event) = trace.inspected_frame(snapshot) {
+                    if let Some(event) = trace.inspected_frame(snapshot).copied() {
                         let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                         trace.bookmarks.borrow_mut().action_button(
                             ui,
                             *self.inspector_source,
-                            event,
+                            &event,
                             rel,
                         );
+                        inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
                     }
                 }
                 ui.label(format!("Following {}", name));
@@ -2677,7 +2682,9 @@ impl App {
             recording_ui::ViewChange::Seeked => {
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
-                // The replay window changed; an old reference would miscount.
+                // The replay window changed; old comparison references are invalid.
+                self.trace.diff_reference = None;
+                self.comparison_trace.diff_reference = None;
                 self.trace.reset_unseen();
                 self.comparison_trace.reset_unseen();
             }
@@ -2687,6 +2694,8 @@ impl App {
     fn reset_session_view(&mut self) {
         self.trace.selected = None;
         self.comparison_trace.selected = None;
+        self.trace.diff_reference = None;
+        self.comparison_trace.diff_reference = None;
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
         self.trace.tools.reset_session();
