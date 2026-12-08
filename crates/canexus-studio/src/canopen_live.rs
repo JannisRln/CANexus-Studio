@@ -621,8 +621,7 @@ mod tests {
     #[test]
     fn sdo_abort_details_are_frame_evidence_not_heartbeat() {
         let output = Mutex::new(Snapshot::default());
-        let mut collector =
-            Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
         collector.observe(
             &[event(0, 0, 0x583, &[0x80, 0, 0x20, 1, 0, 0, 2, 6])],
             ms(0),
@@ -643,14 +642,16 @@ mod tests {
             ))
         );
         assert!(sdo_text(observation).contains("Object does not exist"));
-        assert_eq!(presence(&snapshot, channel, row, ms(100)), Presence::Unknown);
+        assert_eq!(
+            presence(&snapshot, channel, row, ms(100)),
+            Presence::Unknown
+        );
     }
 
     #[test]
     fn matched_sdo_is_not_reported_after_capture_loss() {
         let output = Mutex::new(Snapshot::default());
-        let mut collector =
-            Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
         collector.observe(
             &[
                 event(0, 0, 0x603, &[0x40, 0, 0x20, 1, 0, 0, 0, 0]),
