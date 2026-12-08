@@ -2,9 +2,7 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    dbc::{
-        import::import_dbc, DbcCatalog, DbcCatalogError, DbcChannel, DbcSource, DbcSourceId,
-    },
+    dbc::{import::import_dbc, DbcCatalog, DbcCatalogError, DbcChannel, DbcSource, DbcSourceId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
@@ -261,8 +259,7 @@ fn imported_collision_decodes_independent_channel_and_source_qualified_values() 
         vec![import(FIRST, PRIMARY), import(SECOND, ALTERNATIVE)],
     )
     .unwrap();
-    let independent =
-        DbcCatalog::new(other_channel, vec![import(THIRD, OTHER_CHANNEL)]).unwrap();
+    let independent = DbcCatalog::new(other_channel, vec![import(THIRD, OTHER_CHANNEL)]).unwrap();
     let raw = observation(CHANNEL, standard());
     let original = raw;
     let decoded: Vec<_> = catalog
@@ -309,10 +306,16 @@ fn imported_collision_decodes_independent_channel_and_source_qualified_values() 
     let found = independent.default_interpretation(&other).unwrap();
     assert_eq!(found.dbc_source, THIRD);
     assert_eq!(found.channel, other_channel);
-    assert_eq!(found.definition.decode(&other.value).unwrap()[0].physical, 513.0);
+    assert_eq!(
+        found.definition.decode(&other.value).unwrap()[0].physical,
+        513.0
+    );
     let ext = observation(CHANNEL, extended());
     let found = catalog.default_interpretation(&ext).unwrap();
     assert_eq!(found.dbc_source, SECOND);
-    assert_eq!(found.definition.decode(&ext.value).unwrap()[0].physical, 684.0);
+    assert_eq!(
+        found.definition.decode(&ext.value).unwrap()[0].physical,
+        684.0
+    );
     assert_eq!(raw, original);
 }
