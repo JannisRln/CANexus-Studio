@@ -1,7 +1,8 @@
-# J1939 passive protocol plugin — first increment
+# J1939 passive protocol plugin
 
-Branch: feat/j1939-passive-plugin. Status: implemented on branch, verification
-pending. Not integrated into the desktop or public native ABI.
+Branch: feat/j1939-passive-plugin. Status: partial implementation on branch.
+Core baseline verified on Windows/Linux at 47b9dfc; subsequent changes
+require exact-head CI. Offline CLI implemented; no desktop or public ABI.
 
 The explicit internal factory org.canexus.j1939 is registered by the owner
 using Registry::register::<J1939>(). It consumes typed Observed<CanFrame>
@@ -26,12 +27,12 @@ workers, new dependencies or external ABI changes.
 
 | Proposed requirement | Branch evidence | Remaining |
 |---|---|---|
-| REQ-J1939-001 | Header/Pgn validation and round-trip fixtures | Windows/Linux CI |
-| REQ-J1939-002 | Interleaved and 1785-byte BAM, malformed sequence, resource cap, timeout/loss fixtures | CI, throughput and wire interoperability |
-| REQ-J1939-003 | Address Claimed NAME, Request PGN, DM1 DTC/lamp fixtures | CI, NAME inventory, additional DM messages |
-| REQ-J1939-004 | Typed factory, explicit registration, lifecycle and isolated instances | CI, actual project/session subscription |
-| REQ-J1939-005 | Not implemented | Project config, Trace/live/replay, DBC/SPN definitions, UI |
-| REQ-J1939-006 | Not implemented | Authorized active operations, RTS/CTS, hardware qualification |
+| REQ-J1939-001 | Header/Pgn validation and round-trip fixtures; baseline CI passed | Latest-head CI, formal acceptance |
+| REQ-J1939-002 | Interleaved and 1785-byte BAM, malformed sequence, resource cap, timeout/loss fixtures; baseline CI passed | Latest-head CI, throughput and wire interoperability |
+| REQ-J1939-003 | NAME inventory, Request PGN, DM1/DM2 lists and bounded diagnostic snapshots | Latest-head CI, additional DM messages |
+| REQ-J1939-004 | Typed factory, explicit registration, lifecycle and isolated instances; offline CLI | Latest-head CI, live project/session subscription |
+| REQ-J1939-005 | PGN-aware DBC, logical payload decode, offline CLI reports | Latest-head CI, project config, Trace/live/replay, SPN validity, UI |
+| REQ-J1939-006 | Passive RTS/CTS, CTS hold/rewind, EOM ACK, abort and NAME evidence | Latest-head CI, authorized active operations, hardware qualification |
 
 Related partial architecture evidence: REQ-CORE-001/004, REQ-PLG-001/002/005,
 REQ-NET-005/009/010. No existing requirement status is promoted. The public
