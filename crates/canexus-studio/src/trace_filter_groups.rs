@@ -184,6 +184,10 @@ pub(crate) struct FilterGroups {
 }
 
 impl FilterGroups {
+    pub(crate) fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
     pub(crate) fn active(&self) -> bool {
         !self.bypass
             && self.groups.iter().any(|group| group.enabled && !group.rules.is_empty())
@@ -350,6 +354,10 @@ impl FilterGroups {
         for group in &mut self.groups {
             group.rules.retain(|rule| !keys.contains(&rule.key));
         }
+    }
+
+    pub(crate) fn group_error(group: &Group, slots: &[DbcSlot]) -> Option<String> {
+        group.rules.iter().find_map(|rule| CompiledRule::new(rule, slots).err())
     }
 
     pub(crate) fn compile(&self, slots: &[DbcSlot]) -> Result<Compiled, String> {
