@@ -1402,6 +1402,10 @@ def verify_missing_monitor_recovery(app, root_window):
          "recovered native window did not redock", process=app)
     poll(lambda nodes: True if (n := accepted(nodes)) is not None and n > before else None,
          "redocking the recovered window stopped the independent capture")
+    # Stop only after proving the independent capture advanced across redock.
+    # Virtualized live rows may scroll away between lookup and activation.
+    click("Stop")
+    find("Stopped", "label")
     click("Trace", "page tab")
     sequence = poll(
         lambda nodes: next(
@@ -1420,8 +1424,6 @@ def verify_missing_monitor_recovery(app, root_window):
         ) else None,
         "redocked Inspector did not show the selected Trace sequence",
     )
-    click("Stop")
-    find("Stopped", "label")
     print("Passed native X11 missing-monitor restore, monitor metadata, redock and capture continuity")
 
 
