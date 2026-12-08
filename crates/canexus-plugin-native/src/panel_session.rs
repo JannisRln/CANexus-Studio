@@ -223,8 +223,16 @@ impl Session {
             .spawn(move || {
                 let _slot = slot;
                 // SAFETY: caller provides the independent native trust contract.
-                let result =
-                    unsafe { run(prepare, saved, binding, requests, &updates, &worker_cancelled) };
+                let result = unsafe {
+                    run(
+                        prepare,
+                        saved,
+                        binding,
+                        requests,
+                        &updates,
+                        &worker_cancelled,
+                    )
+                };
                 if let Err(error) = result {
                     let _ = updates.send(Update {
                         result: Err(error),
@@ -512,7 +520,13 @@ where
                         Ok(None)
                     })
             } else {
-                apply(operation, &mut host, service.as_mut(), &catalog, &mut workspace)
+                apply(
+                    operation,
+                    &mut host,
+                    service.as_mut(),
+                    &catalog,
+                    &mut workspace,
+                )
             };
             if updates
                 .send(Update {
