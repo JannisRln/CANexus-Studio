@@ -142,6 +142,29 @@ impl ProjectUi {
         self.job.is_some() || self.channels.is_busy() || self.scan_job.is_some()
     }
 
+    /// Returns only resolved, saved mappings of the current open project.
+    /// Pending loads and failed mapping operations must not allow a start.
+    pub(crate) fn hardware_setup(
+        &self,
+    ) -> Result<Option<(&LoadedProject, &[crate::channel_map_ui::DisplayRow])>, String> {
+        if self.job.is_some() {
+            return Err("Project is loading".into());
+        }
+        if let Some(error) = &self.error {
+            return Err(format!("Project: {error}"));
+        }
+        let Some(project) = &self.open else {
+            return Ok(None);
+        };
+        if self.channels.is_busy() {
+            return Err("Channel mappings are loading or saving".into());
+        }
+        if let Some(error) = self.channels.error() {
+            return Err(error.to_owned());
+        }
+        Ok(Some((project, self.channels.rows())))
+    }
+
     /// Currently open project, if any.
     #[cfg(test)]
     #[must_use]
@@ -295,10 +318,10 @@ impl ProjectUi {
                 ));
             }
         });
-        if open {
+        if open && ui.is_enabled() {
             let path = self.path_text.clone();
             self.request_open(&path);
-        } else if reload {
+        } else if reload && ui.is_enabled() {
             self.request_reload();
         }
         if let Some(error) = &self.error {
