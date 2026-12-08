@@ -67,9 +67,13 @@ fn stage_id() -> egui::Id {
 /// The last explicitly selected compatible source objects can also be added
 /// through a group's menu, without a pointer drag.
 pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
-    if !targets.is_empty() && targets.len() <= MAX_RULES {
-        ui.ctx().data_mut(|data| data.insert_temp(stage_id(), targets));
-    }
+    ui.ctx().data_mut(|data| {
+        if targets.is_empty() || targets.len() > MAX_RULES {
+            data.remove::<Vec<Target>>(stage_id());
+        } else {
+            data.insert_temp(stage_id(), targets);
+        }
+    });
 }
 
 pub(crate) fn source_payload(ui: &egui::Ui, response: &egui::Response, targets: Vec<Target>) {
