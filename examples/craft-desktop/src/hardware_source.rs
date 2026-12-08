@@ -2191,11 +2191,9 @@ data_bitrate = 2000000
             .unwrap()
             .data_bitrate = Some(2_000_000);
         found.channels[0].device.device_id = 4712;
-        mappings[1].selector =
-            Some(
-                canexus_project::DeviceSelector::new("vector", "4712", Some("controller:0"))
-                    .unwrap(),
-            );
+        mappings[1].selector = Some(
+            canexus_project::DeviceSelector::new("vector", "4712", Some("controller:0")).unwrap(),
+        );
         assert!(project_channels(&project, &mappings, &found.channels).is_err());
     }
 
