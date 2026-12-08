@@ -954,7 +954,12 @@ fn apply_comment(
         diagnostics.push(line, id, signal, None, DbcSeverity::Warning, kind);
     };
     if text.len() > MAX_STATEMENT_BYTES {
-        warn(diagnostics, None, None, DbcDiagnosticKind::StatementLimitExceeded);
+        warn(
+            diagnostics,
+            None,
+            None,
+            DbcDiagnosticKind::StatementLimitExceeded,
+        );
         return;
     }
     let Some(end) = statement_end_index(text) else {
@@ -1505,8 +1510,8 @@ fn parse_signal(line: &str) -> Result<(DbcSignal, Marker), DbcImportErrorKind> {
     let unit = quoted_prefix(unit_start).ok_or(DbcImportErrorKind::UnterminatedString)?;
     let unit = unquote(unit).ok_or(invalid)?;
 
-    let layout = DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness)
-        .map_err(|_| invalid)?;
+    let layout =
+        DbcSignalLayout::new(start_bit, bit_length, byte_order, signedness).map_err(|_| invalid)?;
     let conversion = DbcPhysicalConversion::new(factor, offset).map_err(|_| invalid)?;
 
     Ok((
