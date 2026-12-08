@@ -169,9 +169,11 @@ impl Binding {
         let Some(state) = events.as_mut() else {
             return Err("permission_denied");
         };
-        if let Err(error) =
-            service.verify_approval(self.client, session, Permission::ReceiveCapture(state.source))
-        {
+        if let Err(error) = service.verify_approval(
+            self.client,
+            session,
+            Permission::ReceiveCapture(state.source),
+        ) {
             *events = None;
             return Err(error_name(error.kind()));
         }
