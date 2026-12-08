@@ -356,9 +356,9 @@ impl PlotState {
     }
 
     /// Takes an explicit Inspector request if its dataset is still current.
-    pub fn take_inspection(&mut self, hub: &SignalHub) -> Option<RawEventId> {
+    pub fn take_inspection(&mut self, hub: &SignalHub) -> Option<(u64, RawEventId)> {
         let (generation, id) = self.inspection.take()?;
-        hub.with_state(|state| (state.data_generation() == generation).then_some(id))
+        hub.with_state(|state| (state.data_generation() == generation).then_some((generation, id)))
     }
 
     /// Reports whether the raw frame was available to the Inspector.
