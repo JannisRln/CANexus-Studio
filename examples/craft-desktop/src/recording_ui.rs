@@ -217,11 +217,12 @@ impl RecordingUi {
     /// Applies a trigger-forwarded StartLogging on this UI frame. Never
     /// blocks (the recorder starts on its own thread). Ignored with a reason
     /// when a recording is active or finalizing, or no directory is set.
-    /// Frames before the call are not recorded retroactively.
+    /// The trigger's source-clock time selects the configured bounded history.
     pub fn trigger_start(
         &mut self,
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
+        fired_at: Duration,
     ) -> LoggingOutcome {
         if self.controller.is_busy() {
             return LoggingOutcome::AlreadyRecording;
@@ -234,7 +235,7 @@ impl RecordingUi {
         }
         match recorder_budget {
             Some(budget) if capture_running => {
-                self.controller.start(budget);
+                self.controller.start_triggered(budget, fired_at);
                 LoggingOutcome::StartRequested
             }
             _ => LoggingOutcome::Unavailable,
@@ -400,7 +401,7 @@ impl RecordingUi {
                 );
                 ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
                     .on_hover_text(
-                        "Relative capture time; original source and clock metadata are not stored.",
+                        "Relative replay time; original source and clock metadata are preserved in a companion.",
                     );
                 let mut policy = self.controller.rollover();
                 let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
@@ -422,6 +423,17 @@ impl RecordingUi {
                 if size_changed || age_changed {
                     self.controller.set_rollover(policy);
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pre-trigger seconds (0 = off)");
+                let mut seconds = self.controller.pretrigger_seconds();
+                if ui
+                    .add(egui::DragValue::new(&mut seconds).range(0..=60))
+                    .changed()
+                {
+                    self.controller.set_pretrigger_seconds(seconds);
+                }
+                ui.label("Bounded RAM history: up to 512 capture batches; truncation is reported.");
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Recording filter (independent of Trace)");
@@ -566,6 +578,9 @@ impl RecordingUi {
         }
         if let Some(error) = &view.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Recording: {error}"));
+        }
+        if let Some(notice) = &self.controller.pretrigger_notice {
+            ui.label(notice);
         }
     }
 
