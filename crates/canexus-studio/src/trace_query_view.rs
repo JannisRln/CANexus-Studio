@@ -192,6 +192,7 @@ pub(crate) struct SyncInput<'a> {
 struct SpecKey {
     mode: TraceMode,
     controls: ModePreferences,
+    groups: crate::trace_filter_groups::FilterGroups,
     need_delta: bool,
     /// The view follows the live end, so truncation keeps the newest rows.
     keep_last: bool,
@@ -363,7 +364,8 @@ impl ViewQuery {
         // library re-runs the query.
         let name_used = !controls.name.trim().is_empty()
             || controls.sort == Column::Name
-            || !controls.signal.trim().is_empty();
+            || !controls.signal.trim().is_empty()
+            || input.controls.groups.active();
         SpecKey {
             mode: input.mode,
             keep_last: input.follow_tail,
@@ -375,6 +377,7 @@ impl ViewQuery {
                 Vec::new()
             },
             controls,
+            groups: input.controls.groups.clone(),
             max_results: self.max_results,
         }
     }
