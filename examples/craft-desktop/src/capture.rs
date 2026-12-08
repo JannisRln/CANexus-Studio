@@ -1901,11 +1901,7 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
-    loop {
-        match command.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => {}
-            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
-        }
+    while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
         if probe.has_request() {
             probe.serve(&history);
