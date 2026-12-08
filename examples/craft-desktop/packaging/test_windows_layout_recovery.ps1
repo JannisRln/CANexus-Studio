@@ -37,14 +37,14 @@ function Get-OwnedElements {
         return
     }
 
-    $window = [Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
     if ($window.Current.ProcessId -ne $App.Id) {
         throw 'Main HWND does not belong to the launched application.'
     }
-    $owner = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::ProcessIdProperty, $App.Id
+    $owner = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $App.Id
     )
-    foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $owner)) {
+    foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $owner)) {
         $element
     }
 }
@@ -53,7 +53,7 @@ function Wait-Ui {
     param(
         [Diagnostics.Process] $App,
         [string] $NamePattern,
-        [Windows.Automation.ControlType] $ControlType,
+        [System.Windows.Automation.ControlType] $ControlType,
         [int] $MinimumAccepted = -1
     )
 
@@ -80,7 +80,7 @@ function Wait-Ui {
                 return $element
             }
         }
-        catch [Windows.Automation.ElementNotAvailableException] {
+        catch [System.Windows.Automation.ElementNotAvailableException] {
             # AccessKit can replace the tree between queries; reacquire the HWND.
         }
         Start-Sleep -Milliseconds 100
@@ -91,20 +91,20 @@ function Wait-Ui {
 function Invoke-Button {
     param([Diagnostics.Process] $App, [string] $Name)
 
-    $button = Wait-Ui $App ('^' + [regex]::Escape($Name) + '$') ([Windows.Automation.ControlType]::Button)
+    $button = Wait-Ui $App ('^' + [regex]::Escape($Name) + '$') ([System.Windows.Automation.ControlType]::Button)
     if (-not $button.Current.IsEnabled -or $button.Current.ProcessId -ne $App.Id) {
         throw "Button '$Name' is disabled or not owned by the test application."
     }
     $pattern = $null
-    if (-not $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref] $pattern)) {
+    if (-not $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref] $pattern)) {
         throw "Button '$Name' does not expose the UIA Invoke pattern."
     }
-    ([Windows.Automation.InvokePattern] $pattern).Invoke()
+    ([System.Windows.Automation.InvokePattern] $pattern).Invoke()
 }
 
 function Wait-Text {
     param([Diagnostics.Process] $App, [string] $Pattern)
-    [void] (Wait-Ui $App $Pattern ([Windows.Automation.ControlType]::Text))
+    [void] (Wait-Ui $App $Pattern ([System.Windows.Automation.ControlType]::Text))
 }
 
 function Assert-DefaultWorkspace {
@@ -201,7 +201,7 @@ try {
             Invoke-Button $app 'Start'
             Wait-Text $app '^Capturing$'
             $counterPattern = '^Accepted (\d+)\s+RAM rejected'
-            $counter = Wait-Ui $app $counterPattern ([Windows.Automation.ControlType]::Text) -MinimumAccepted 8
+            $counter = Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted 8
             $before = [int] ([regex]::Match($counter.Current.Name, $counterPattern).Groups[1].Value)
 
             # A failed restore during capture must not replace the live workspace
@@ -210,7 +210,9 @@ try {
             Wait-Text $app '^Unable to restore layout:'
             Assert-DefaultWorkspace $app
             Wait-Text $app '^Capturing$'
-            [void] (Wait-Ui $app $counterPattern ([Windows.Automation.ControlType]::Text) -MinimumAccepted ($before + 2))
+            $afterRestore = Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted $before
+            $after = [int] ([regex]::Match($afterRestore.Current.Name, $counterPattern).Groups[1].Value)
+            [void] (Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted ($after + 2))
             Assert-FileBytes $layout $original 'Failed restore'
 
             Invoke-Button $app 'Stop'
