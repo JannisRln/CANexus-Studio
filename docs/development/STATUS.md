@@ -1,5 +1,11 @@
 # Implementation status
 
+## CANopen integration checkpoint — 2026-12-08
+
+- [#247](https://github.com/JannisRln/CANexus-Studio/pull/247) and [#265](https://github.com/JannisRln/CANexus-Studio/pull/265) merged together with original ancestry as [`da5452b`](https://github.com/JannisRln/CANexus-Studio/commit/da5452b06030b0bc4edbf97d7cb2e6ae2883571a). Conflict resolution preserves the newer Trace changes, adapter queue withdrawal #244, and concurrent plugin work #242/#260.
+- Combined head `f1356f4`: all six [workspace/project-state](https://github.com/JannisRln/CANexus-Studio/actions/runs/47990445496) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47990445438) jobs passed on Windows/Linux. Exact merge commit: [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47991299898), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47991299751) and [CANopen bench probe](https://github.com/JannisRln/CANexus-Studio/actions/runs/47991299761) all succeeded. No independent review or physical hardware qualification recorded.
+- Integrated scope: passive live network explorer, EDS/PDO and virtual SDO, typed read plan and scheduler-backed read API. Active physical SDO from the desktop remains unqualified and is not enabled. [#275](https://github.com/JannisRln/CANexus-Studio/pull/275) owns the next evidence-gate increment (physical TX echo, final drain, adapter receive-drain evidence). Desktop capture/TxHandle binding, source sequence fences, live read UI and real hardware validation remain open. No full requirement status promoted.
+
 ## DEV-029 integration checkpoint — 2026-12-07
 
 - [#236](https://github.com/JannisRln/CANexus-Studio/pull/236) merged as `9bca0ab`: scoped resource containment, revision monitoring and ELF artifact lifetime. [#257](https://github.com/JannisRln/CANexus-Studio/pull/257) merged as `e3eff7e`: selected-symbol semantic build comparison.

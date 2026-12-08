@@ -56,6 +56,8 @@ pub struct RecordingUi {
     tap: Arc<RecordingTap>,
     controller: RecordingController,
     recovery: recovery::RecoveryUi,
+    settings_open: bool,
+    recovery_open: bool,
     open_path: String,
     open_job: Option<OpenJob>,
     open_message: Option<String>,
@@ -79,6 +81,8 @@ impl RecordingUi {
         Self {
             controller: RecordingController::new(Arc::clone(&tap)),
             recovery: recovery::RecoveryUi::default(),
+            settings_open: false,
+            recovery_open: false,
             tap,
             open_path: String::new(),
             open_job: None,
@@ -243,10 +247,6 @@ impl RecordingUi {
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
     ) {
-        ui.collapsing("Recording settings", |ui| self.recording_settings(ui));
-        ui.collapsing("Recover recording", |ui| {
-            self.recovery.show(ui, self.controller.is_busy());
-        });
         ui.horizontal_wrapped(|ui| {
             ui.label("Record to");
             ui.add_enabled(
@@ -259,10 +259,6 @@ impl RecordingUi {
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
-            ui.label(match self.controller.format {
-                RecordingFormat::Pcapng => "PCAPNG",
-                RecordingFormat::Mdf4 => "MDF4",
-            });
             if self.controller.is_recording() || self.controller.is_starting() {
                 if ui.button("Stop recording").clicked() {
                     self.controller.stop();
@@ -289,7 +285,24 @@ impl RecordingUi {
                 }
             }
             ui.separator();
-            ui.label("Recording");
+            ui.menu_button(
+                match self.controller.format {
+                    RecordingFormat::Pcapng => "PCAPNG ▾",
+                    RecordingFormat::Mdf4 => "MDF4 ▾",
+                },
+                |ui| {
+                    if ui.button("Recording settings").clicked() {
+                        self.settings_open = true;
+                        ui.close();
+                    }
+                    if ui.button("Recover recording").clicked() {
+                        self.recovery_open = true;
+                        ui.close();
+                    }
+                },
+            )
+            .response
+            .on_hover_text("Recording format, filters, rollover and recovery");
             ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
@@ -330,6 +343,20 @@ impl RecordingUi {
         if let Some(message) = &self.open_message {
             ui.label(message);
         }
+        let mut settings_open = self.settings_open;
+        egui::Window::new("Recording settings")
+            .open(&mut settings_open)
+            .default_width(620.0)
+            .show(ui.ctx(), |ui| self.recording_settings(ui));
+        self.settings_open = settings_open;
+        let mut recovery_open = self.recovery_open;
+        egui::Window::new("Recover recording")
+            .open(&mut recovery_open)
+            .default_width(460.0)
+            .show(ui.ctx(), |ui| {
+                self.recovery.show(ui, self.controller.is_busy());
+            });
+        self.recovery_open = recovery_open;
     }
 
     fn recording_settings(&mut self, ui: &mut egui::Ui) {

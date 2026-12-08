@@ -68,6 +68,7 @@ fn unix_ns_now() -> u64 {
 pub struct RecordingTap {
     recorder: Mutex<Option<ActiveRecorder>>,
     generation: Mutex<Option<Generation>>,
+    spill_directory: Mutex<Option<PathBuf>>,
     /// Unix nanoseconds of tick 0 of the capture clock; zero when not capturing.
     epoch_unix_ns: AtomicU64,
     /// Last observed monotonic upstream loss total.
@@ -114,6 +115,7 @@ impl RecordingTap {
     pub fn reset_epoch(&self) {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
         *lock(&self.generation) = None;
+        *lock(&self.spill_directory) = None;
         self.observed_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
         lock(&self.channels).clear();
@@ -123,6 +125,11 @@ impl RecordingTap {
     /// Binds subsequent deliveries to the actual capture session.
     pub fn set_generation(&self, generation: Generation) {
         *lock(&self.generation) = Some(generation);
+    }
+
+    /// Temporary history destination of this capture, independent of file logging.
+    pub fn set_spill_directory(&self, directory: Option<PathBuf>) {
+        *lock(&self.spill_directory) = directory;
     }
 
     /// Declares the desktop channels of the running capture; recordings and
@@ -492,6 +499,32 @@ pub fn default_directory() -> PathBuf {
     std::env::temp_dir().join("canexus-recordings")
 }
 
+/// Checks the output before creating any directories. Resolves existing path
+/// aliases so changing the recording destination during capture cannot bypass
+/// the independent temporary Trace history policy.
+fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), String> {
+    use crate::spill_ui::{enclosing_project, resolve_existing_prefix};
+
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err("Choose an absolute output directory without parent traversal".into());
+    }
+    let resolved = resolve_existing_prefix(base);
+    if enclosing_project(base).is_some() || enclosing_project(&resolved).is_some() {
+        return Err("Recording output directory must be outside ECU projects".into());
+    }
+    if let Some(spill) = spill {
+        let spill = resolve_existing_prefix(spill);
+        if resolved.starts_with(&spill) || spill.starts_with(&resolved) {
+            return Err("Recording output directory must not overlap disk history".into());
+        }
+    }
+    Ok(())
+}
+
 impl RecordingController {
     /// Creates a controller feeding from `tap`.
     #[must_use]
@@ -641,13 +674,17 @@ impl RecordingController {
         let settings = self.settings;
         let format = self.format;
         let destination = directory.clone();
+        let spill_directory = lock(&self.tap.spill_directory).clone();
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
         let spawned = thread::Builder::new()
             .name("recording-start".into())
             .spawn(move || {
-                let outcome = fs::create_dir_all(&base)
-                    .map_err(|error| format!("Cannot use output directory {base}: {error}"))
+                let outcome = validate_output_directory(Path::new(&base), spill_directory.as_deref())
+                    .and_then(|()| {
+                        fs::create_dir_all(&base)
+                            .map_err(|error| format!("Cannot use output directory {base}: {error}"))
+                    })
                     .and_then(|()| {
                         let place = destination.display().to_string();
                         let writer = match format {
@@ -985,6 +1022,40 @@ mod tests {
         );
         controller.directory_text = base.display().to_string();
         controller
+    }
+
+    #[test]
+    fn output_validation_refuses_projects_and_overlapping_cache_before_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("canexus.toml"), "").unwrap();
+        let inside = project.join("logs");
+        assert!(validate_output_directory(&inside, None).is_err());
+        assert!(!inside.exists());
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        assert!(validate_output_directory(&cache.join("recordings"), Some(&cache)).is_err());
+        assert!(validate_output_directory(temp.path(), Some(&cache)).is_err());
+        assert!(validate_output_directory(&temp.path().join("logs"), Some(&cache)).is_ok());
+        assert!(validate_output_directory(Path::new("relative/logs"), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_validation_resolves_aliases_into_projects_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("canexus.toml"), "").unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        assert!(validate_output_directory(&alias.join("new"), None).is_err());
+        fs::remove_file(&alias).unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        assert!(validate_output_directory(&alias.join("new"), Some(&cache)).is_err());
     }
 
     #[test]
