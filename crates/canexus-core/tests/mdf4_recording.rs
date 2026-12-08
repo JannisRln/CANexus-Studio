@@ -834,3 +834,74 @@ fn inventory_empty_committed_run_is_readable_without_segments() {
     assert!(reader.next_frame(&cancel).unwrap().is_none());
     session.stop();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/full_volume.rs"]
+mod full_volume;
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated small mounted filesystem; run the qualification workflow"]
+fn real_volume_mdf4_rollover_failure_keeps_sealed_prefix_and_capture_continues() {
+    use full_volume::FullVolume;
+
+    let volume = FullVolume::new();
+    let temp = TempDir::new();
+    let session = session();
+    let input = session.input();
+    let routing = session.subscribe(SOURCE, 4).unwrap();
+    let trace = session.subscribe(SOURCE, 4).unwrap();
+    let header = header_bytes(&temp, input.generation());
+    let directory = volume.path().join("recording");
+    let mut recorder = RollingMdf4Recorder::start(RollingMdf4Config {
+        recording: config(directory.clone(), input.generation()),
+        rollover: RolloverPolicy {
+            max_bytes: Some(header + 86),
+            max_duration: None,
+        },
+    })
+    .unwrap();
+    let expected = observations();
+    for (index, event) in expected.iter().copied().take(2).enumerate() {
+        submit_rolling(&mut recorder, &session, &routing, event);
+        wait_rolling(&recorder, index as u64 + 1);
+        assert_eq!(trace.recv_timeout(WAIT).unwrap().batch.events(), &[event]);
+    }
+    assert_eq!(recorder.progress().sealed_segments, 1);
+    let sealed = segment_path(&directory, 1);
+    let original = fs::read(&sealed).unwrap();
+
+    volume.fill();
+    submit_rolling(&mut recorder, &session, &routing, expected[2]);
+    assert_eq!(
+        trace.recv_timeout(WAIT).unwrap().batch.events(),
+        &[expected[2]]
+    );
+    let deadline = Instant::now() + WAIT;
+    while recorder.status().phase == RecordingPhase::Recording {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        recorder.finish(WAIT).phase,
+        RecordingPhase::Incomplete(RecordingFailure::Write(std::io::ErrorKind::StorageFull))
+    );
+    assert!(recorder.publish_completion().is_err());
+    assert!(!directory.join("mdf4-recording.complete").exists());
+    assert_eq!(fs::read(&sealed).unwrap(), original);
+    assert_eq!(read(&sealed).len(), 1);
+    assert_eq!(read(&sealed)[0].value, expected[0].value);
+
+    // Independent capture remains operational after the recorder is fenced.
+    input.submit(input.generation(), expected[3]).unwrap();
+    session
+        .advance_clock(Duration::from_millis(expected[3].id.sequence + 1))
+        .unwrap();
+    assert_eq!(
+        trace.recv_timeout(WAIT).unwrap().batch.events(),
+        &[expected[3]]
+    );
+    let _ = routing.recv_timeout(WAIT).unwrap();
+    volume.release();
+    session.stop();
+}

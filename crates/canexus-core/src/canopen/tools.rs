@@ -297,3 +297,6 @@ pub fn simulate_scalar(
 
 /// Read-only, typed configuration comparison and candidate change planning.
 pub mod compare;
+
+/// Scheduler-backed read-only operations for live hosts.
+pub mod live_read;
