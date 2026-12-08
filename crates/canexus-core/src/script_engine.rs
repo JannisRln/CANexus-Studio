@@ -689,6 +689,12 @@ mod tests {
             "sdk.py",
             r#"import canexus
 assert canexus.ping() == {"ipc_version": 1}
+try:
+    canexus.poll_signals()
+except canexus.ScriptApiError as error:
+    assert error.code == "missing_dbc"
+else:
+    raise AssertionError("unexpected DBC catalog")
 assert canexus.project_info()["name"] == "fixture"
 page = canexus.trace(1)
 assert page["rows"][0]["data"] == [0, 255]
@@ -726,6 +732,7 @@ print("denial success")
                         project_info: approved,
                         trace: approved,
                         can_source: None,
+                        dbc: None,
                     },
                 )
                 .unwrap();
@@ -767,6 +774,7 @@ print("denial success")
     fn sdk_can_callbacks_report_overflow_and_revoke() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
         use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::dbc::{import::parse_dbc_source, DbcCatalog, DbcChannel, DbcSourceId};
         use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
         use crate::session::provider::{ProviderId, StartedProvider};
         use crate::time::{
@@ -811,6 +819,20 @@ print("denial success")
             )
         };
 
+        let definition = r#"BO_ 291 Engine: 1 ECU
+ SG_ Speed : 0|8@1+ (0.5,1) [0|128.5] "km/h" ECU
+VAL_ 291 Speed 42 "Running" ;
+"#;
+        let dbc = Arc::new(
+            DbcCatalog::new(
+                DbcChannel {
+                    source,
+                    channel: ChannelId::new(1),
+                },
+                vec![parse_dbc_source(DbcSourceId::new(7), true, definition).unwrap()],
+            )
+            .unwrap(),
+        );
         let fixture = Fixture::new();
         fixture.write(
             "events.py",
@@ -819,22 +841,33 @@ import pathlib
 import time
 while not pathlib.Path("published").exists():
     time.sleep(0.01)
-frames, losses, timers = [], [], []
+frames, losses, timers, signals = [], [], [], []
 canexus.run(on_frame=frames.append, on_loss=losses.append,
+            on_signal=lambda signal, frame: signals.append((signal, frame)),
             on_timer=lambda: timers.append(1), interval_ms=10,
-            stop=lambda: bool(frames and timers))
+            stop=lambda: bool(frames and timers and signals))
 assert frames[0]["can_id"] == 0x123
 assert frames[0]["data"] == [42]
 assert frames[0]["source"] == 1
 assert frames[0]["direction"] == "rx"
 assert frames[0]["timestamp_origin"] == "Synthetic"
 assert losses == [2], losses
+signal, frame = signals[0]
+assert signal["name"] == "Speed"
+assert signal["message"] == "Engine"
+assert signal["raw"] == 42
+assert signal["raw_kind"] == "unsigned"
+assert signal["physical"] == 22
+assert signal["unit"] == "km/h"
+assert signal["label"] == "Running"
+assert signal["dbc_source"] == 7
+assert frame["signals_omitted"] == 0
 pathlib.Path("received").touch()
 while not pathlib.Path("revoked").exists():
     time.sleep(0.01)
 while True:
     try:
-        canexus.poll_can()
+        canexus.poll_signals()
     except canexus.ScriptApiError as error:
         if error.code == "unavailable":
             time.sleep(0.02)
@@ -862,6 +895,7 @@ print("event success")
                     project_info: false,
                     trace: false,
                     can_source: Some(source),
+                    dbc: Some(dbc),
                 },
             )
             .unwrap();
