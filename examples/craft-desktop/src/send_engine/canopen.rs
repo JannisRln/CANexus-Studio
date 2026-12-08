@@ -396,7 +396,8 @@ impl Controller {
             }
             if let Some(sequence) = context.drained(poll, self.last_sequence) {
                 if read.verify_drained(sequence, live, scheduler, now).is_ok() {
-                    if let (State::Verified(result), Some(echo)) = (read.state(), read.final_echo()) {
+                    if let (State::Verified(result), Some(echo)) = (read.state(), read.final_echo())
+                    {
                         self.verified = Some(Arc::new(VerifiedRead {
                             bytes: result.bytes.to_vec(),
                             interpretation: result.interpretation,
