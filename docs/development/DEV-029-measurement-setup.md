@@ -14,7 +14,9 @@ noncanonical decimal aliases are not accepted by this backend. The preview
 shows logical channel names, assigned desktop channel IDs and configured
 nominal/data bitrates. Start uses exactly that validated plan. The project
 controls are locked during a physical capture; stop before changing the
-project or mapping. With no open project the existing manual setup remains.
+project or mapping. Close project clears the active project, project DBCs,
+mapping view and service project facts without modifying the saved mapping
+store. With no open project the existing manual setup remains.
 
 The current Vector capture implementation supports at most eight channels on
 one adapter. The deterministic logical-name order maps to CAN 1..CAN 8.

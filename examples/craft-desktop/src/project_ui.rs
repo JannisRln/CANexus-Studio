@@ -100,6 +100,7 @@ pub struct ProjectUi {
     path_text: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
+    close_pending: bool,
     error: Option<String>,
     channels: ChannelMapUi,
     watch: Option<Arc<ResourceWatch>>,
@@ -124,6 +125,7 @@ impl ProjectUi {
             path_text: String::new(),
             job: None,
             open: None,
+            close_pending: false,
             error: None,
             channels: ChannelMapUi::new(store_path),
             watch: None,
@@ -139,7 +141,10 @@ impl ProjectUi {
     /// (repaint hint).
     #[must_use]
     pub fn is_loading(&self) -> bool {
-        self.job.is_some() || self.channels.is_busy() || self.scan_job.is_some()
+        self.close_pending
+            || self.job.is_some()
+            || self.channels.is_busy()
+            || self.scan_job.is_some()
     }
 
     /// Returns only resolved, saved mappings of the current open project.
@@ -147,6 +152,9 @@ impl ProjectUi {
     pub(crate) fn hardware_setup(
         &self,
     ) -> Result<Option<(&LoadedProject, &[crate::channel_map_ui::DisplayRow])>, String> {
+        if self.close_pending {
+            return Err("Project is closing".into());
+        }
         if self.job.is_some() {
             return Err("Project is loading".into());
         }
@@ -187,7 +195,7 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.job.is_some() || path.is_empty() {
+        if self.close_pending || self.job.is_some() || path.is_empty() {
             return;
         }
         self.error = None;
@@ -200,7 +208,7 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.job.is_some() {
+        if self.close_pending || self.job.is_some() {
             return;
         }
         if let Some(project) = &self.open {
@@ -211,9 +219,29 @@ impl ProjectUi {
         }
     }
 
-    /// Polls project loading and metadata scans. Only an explicit open or
-    /// reload publishes a new set of DBC inputs.
+    /// Schedules an explicit close; submitted store edits are not discarded.
+    fn request_close(&mut self) {
+        if self.job.is_none() && !self.channels.is_busy() {
+            self.close_pending = true;
+        }
+    }
+
+    /// Polls project loading and metadata scans. Only an explicit open,
+    /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
+        if self.close_pending {
+            self.close_pending = false;
+            self.open = None;
+            self.error = None;
+            self.path_text.clear();
+            self.channels.close_project();
+            self.watch_generation += 1;
+            self.watch = None;
+            self.changes.clear();
+            self.scan_error = None;
+            crate::tx_service::project_facts().publish(None);
+            return Some(Vec::new());
+        }
         self.channels.poll(self.open.as_ref());
         let now = Instant::now();
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
@@ -296,6 +324,7 @@ impl ProjectUi {
     ) {
         let mut open = false;
         let mut reload = false;
+        let mut close = false;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Project file");
             let edit = ui.add_enabled(
@@ -328,6 +357,19 @@ impl ProjectUi {
             {
                 reload = true;
             }
+            if ui
+                .add_enabled(
+                    !self.close_pending
+                        && self.job.is_none()
+                        && !self.channels.is_busy()
+                        && (self.open.is_some() || self.error.is_some()),
+                    egui::Button::new("Close project"),
+                )
+                .on_hover_text("Clear project resources and local mapping view; keep saved mappings")
+                .clicked()
+            {
+                close = true;
+            }
             if let Some(job) = &self.job {
                 ui.spinner();
                 ui.label(format!("Opening {}", job.label));
@@ -340,7 +382,9 @@ impl ProjectUi {
                 ));
             }
         });
-        if open && ui.is_enabled() {
+        if close && ui.is_enabled() {
+            self.request_close();
+        } else if open && ui.is_enabled() {
             let path = self.path_text.clone();
             self.request_open(&path);
         } else if reload && ui.is_enabled() {
@@ -575,6 +619,31 @@ mod tests {
             assert!(Instant::now() < deadline, "project load timed out");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn close_clears_project_and_invalidates_setup_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Close\"\n").unwrap();
+        let mut ui = ProjectUi::with_store_path(Some(dir.path().join("map.toml")));
+        ui.request_open(file.to_str().unwrap());
+        for _ in 0..2000 {
+            ui.poll();
+            if !ui.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ui.hardware_setup().unwrap().is_some());
+        let revision = ui.hardware_setup_revision();
+        ui.request_close();
+        assert!(ui.hardware_setup().is_err());
+        assert!(ui.poll().is_some_and(|inputs| inputs.is_empty()));
+        assert!(ui.hardware_setup().unwrap().is_none());
+        assert_ne!(ui.hardware_setup_revision(), revision);
+        assert!(ui.open_project().is_none());
+        assert!(!dir.path().join("map.toml").exists());
     }
 
     #[test]

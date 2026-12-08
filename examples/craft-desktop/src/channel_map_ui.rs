@@ -268,6 +268,21 @@ impl ChannelMapUi {
         self.revision
     }
 
+    /// Clears the current project without changing the persistent store.
+    /// The caller must wait for submitted mapping operations to finish.
+    pub(crate) fn close_project(&mut self) {
+        debug_assert!(!self.is_busy());
+        self.generation += 1;
+        self.revision += 1;
+        self.project_file = None;
+        self.label.clear();
+        self.map = None;
+        self.rows.clear();
+        self.drafts.clear();
+        self.message = None;
+        self.error = None;
+    }
+
     /// Current saved mapping rows.
     pub(crate) fn rows(&self) -> &[DisplayRow] {
         &self.rows
