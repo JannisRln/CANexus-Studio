@@ -109,7 +109,9 @@ impl WorkspaceEdit {
         // Independently verify the generated manifest before touching disk.
         let (definition, _) = parse_definition(&edited)?;
         if definition.workspace.as_ref() != workspace {
-            return Err(WorkspaceSaveError::Edit("workspace round-trip failed".into()));
+            return Err(WorkspaceSaveError::Edit(
+                "workspace round-trip failed".into(),
+            ));
         }
         if without_workspace(&self.original)? != without_workspace(&edited)? {
             return Err(WorkspaceSaveError::Edit(

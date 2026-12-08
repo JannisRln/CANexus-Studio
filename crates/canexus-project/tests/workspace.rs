@@ -202,7 +202,10 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert!(saved.contains("# Project comment"));
     assert!(saved.contains("extra = \"kept\""));
     assert!(saved.contains("name = 'ECU' # name comment"));
-    assert_eq!(WorkspaceEdit::open(&path).unwrap().workspace(), Some(&model));
+    assert_eq!(
+        WorkspaceEdit::open(&path).unwrap().workspace(),
+        Some(&model)
+    );
     assert_eq!(
         edit.save(Some(&model)).unwrap(),
         WorkspaceSaveOutcome::Unchanged
@@ -211,7 +214,9 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
 
     assert_eq!(edit.save(None).unwrap(), WorkspaceSaveOutcome::Updated);
     assert!(WorkspaceEdit::open(&path).unwrap().workspace().is_none());
-    assert!(std::fs::read_to_string(&path).unwrap().contains("# name comment"));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("# name comment"));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
