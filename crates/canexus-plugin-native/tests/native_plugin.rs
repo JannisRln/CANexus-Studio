@@ -910,6 +910,9 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     assert_eq!(poll(&mut session).result, Ok(None));
     assert_eq!(fs::read(root.join("views.json")).unwrap(), moved.saved);
     fs::write(&trust_path, Store::default().encode().unwrap()).unwrap();
+    session.submit(Operation::Save).unwrap();
+    assert_eq!(poll(&mut session).result, Ok(None));
+    assert!(!trust.read().unwrap().is_approved(image.pin()));
     session
         .submit(Operation::Invoke {
             token: current,

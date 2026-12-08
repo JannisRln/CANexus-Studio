@@ -388,6 +388,7 @@ where
     {
         return Err(Error::UnsupportedPlugin);
     }
+    refresh_trust(&trust, trust_path.as_deref())?;
     let definition = Definition::new(&image);
     // This deliberately separate service grants no capture or hardware
     // permission. The production capture owner has not yet been integrated.
@@ -460,14 +461,7 @@ where
             if matches!(operation, Operation::Shutdown) {
                 return Ok(true);
             }
-            if matches!(operation, Operation::Invoke { .. }) {
-                if let Some(path) = &trust_path {
-                    // Read failure clears existing approval, never falls back.
-                    let next = Store::load(path);
-                    let mut current = trust.write().map_err(|_| Error::Worker)?;
-                    *current = next.unwrap_or_default();
-                }
-            }
+            refresh_trust(&trust, trust_path.as_deref())?;
             if cancelled.load(Ordering::Acquire) {
                 return Ok(false);
             }
@@ -507,6 +501,16 @@ where
             snapshot: None,
             closed: true,
         });
+    }
+    Ok(())
+}
+
+fn refresh_trust(trust: &SharedTrust, path: Option<&Path>) -> Result<(), Error> {
+    if let Some(path) = path {
+        // Read failure clears existing approval, never falls back.
+        let next = Store::load(path);
+        let mut current = trust.write().map_err(|_| Error::Worker)?;
+        *current = next.unwrap_or_default();
     }
     Ok(())
 }
