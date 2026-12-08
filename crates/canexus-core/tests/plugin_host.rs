@@ -2,13 +2,14 @@
 
 use canexus_core::{
     app_service::{
-        AppService, AuditAction, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply,
+        AppService, AuditAction, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle,
+        Reply,
         Scope, SessionHandle, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
         Action, Capabilities, Context, Error, Event, Fault, Host, Kind, Limits, Manifest,
-        Requirement, Runtime, ShutdownReport, CONTRACT_VERSION, MAX_PAYLOAD_BYTES,
+        Requirement, Runtime, ServiceAccess, ShutdownReport, CONTRACT_VERSION, MAX_PAYLOAD_BYTES,
         MAX_SERVICE_CALLS_PER_ACTION,
     },
     session::{
@@ -18,7 +19,10 @@ use canexus_core::{
     SourceId,
 };
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -767,4 +771,87 @@ fn health_grants_are_generation_scoped_for_both_transport_providers() {
     assert!(service.capture(sessions[1]).is_some());
     service.stop_capture(sessions[1]).unwrap();
     service.close_project(project);
+}
+
+struct RevocableService {
+    service: AppService,
+    live: Arc<AtomicBool>,
+}
+
+impl ServiceAccess for RevocableService {
+    fn connect_plugin(
+        &mut self,
+        project: ProjectHandle,
+        expiry: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        ServiceAccess::connect_plugin(&mut self.service, project, expiry)
+    }
+
+    fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        client: ClientHandle,
+    ) -> Result<(), ErrorKind> {
+        if !self.live.load(Ordering::Acquire) {
+            return Err(ErrorKind::StaleHandle);
+        }
+        ServiceAccess::validate_plugin_client(&self.service, project, client)
+    }
+
+    fn dispatch_plugin(
+        &mut self,
+        client: ClientHandle,
+        command: Command,
+    ) -> Result<Reply, ErrorKind> {
+        ServiceAccess::dispatch_plugin(&mut self.service, client, command)
+    }
+
+    fn disconnect_plugin(&mut self, client: ClientHandle) {
+        ServiceAccess::disconnect_plugin(&mut self.service, client);
+    }
+}
+
+struct LateReply(Arc<AtomicBool>);
+
+impl Runtime for LateReply {
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        reply: &mut [u8],
+        _: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        // Model the owner retiring the project while native code is running.
+        self.0.store(false, Ordering::Release);
+        reply[0] = 42;
+        Ok(1)
+    }
+}
+
+#[test]
+fn shared_service_rejects_and_clears_a_reply_after_owner_retirement() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let mut access = RevocableService {
+        service,
+        live: Arc::clone(&live),
+    };
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, move || Ok(LateReply(Arc::clone(&live))))
+        .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handle = host
+        .open(&mut access, requirement(), CONTRACT_VERSION, LIFETIME)
+        .unwrap();
+    let mut reply = [0; 4];
+    assert_eq!(
+        host.invoke(&mut access, handle, ACTION.id, &[], &mut reply),
+        Err(Error::Service(ErrorKind::StaleHandle))
+    );
+    assert_eq!(reply, [0; 4]);
+    assert!(host.commands(&access).is_empty());
+    assert_eq!(host.health(handle).unwrap().failed_calls, 1);
+    host.close(&mut access, handle).unwrap();
+    assert!(access.service.client_summaries().is_empty());
 }
