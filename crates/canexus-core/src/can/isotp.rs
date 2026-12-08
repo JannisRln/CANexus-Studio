@@ -225,16 +225,19 @@ struct Pending {
 /// separate receivers for distinct source/channel/direction/session streams.
 /// Call reset on capture loss, timeout, or epoch changes. Neither address
 /// inference nor active ISO-TP flow control is performed here.
-pub struct Receiver<'a> {
+pub struct Reassembler<B> {
     id: CanId,
     addressing: Addressing,
-    buffer: &'a mut [u8],
+    buffer: B,
     pending: Option<Pending>,
 }
 
-impl<'a> Receiver<'a> {
+/// Compatibility alias for a reassembler borrowing the caller's buffer.
+pub type Receiver<'a> = Reassembler<&'a mut [u8]>;
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Reassembler<B> {
     /// Creates an empty receiver with a hard message-size limit.
-    pub fn new(id: CanId, addressing: Addressing, buffer: &'a mut [u8]) -> Self {
+    pub fn new(id: CanId, addressing: Addressing, buffer: B) -> Self {
         Self {
             id,
             addressing,
@@ -275,16 +278,16 @@ impl<'a> Receiver<'a> {
             Pci::Single(data) => {
                 let interrupted = self.pending.take().is_some();
                 self.check_capacity(data.len() as u32)?;
-                self.buffer[..data.len()].copy_from_slice(data);
+                self.buffer.as_mut()[..data.len()].copy_from_slice(data);
                 Ok(Outcome::Complete {
-                    data: &self.buffer[..data.len()],
+                    data: &self.buffer.as_ref()[..data.len()],
                     interrupted,
                 })
             }
             Pci::First { total_len, data } => {
                 let interrupted = self.pending.take().is_some();
                 let total = self.check_capacity(total_len)?;
-                self.buffer[..data.len()].copy_from_slice(data);
+                self.buffer.as_mut()[..data.len()].copy_from_slice(data);
                 let progress = Progress {
                     received: data.len(),
                     total,
@@ -323,10 +326,10 @@ impl<'a> Receiver<'a> {
                 }
                 let count = data.len().min(remaining);
                 let end = pending.progress.received + count;
-                self.buffer[pending.progress.received..end].copy_from_slice(&data[..count]);
+                self.buffer.as_mut()[pending.progress.received..end].copy_from_slice(&data[..count]);
                 if end == pending.progress.total {
                     Ok(Outcome::Complete {
-                        data: &self.buffer[..end],
+                        data: &self.buffer.as_ref()[..end],
                         interrupted: false,
                     })
                 } else {
@@ -344,10 +347,10 @@ impl<'a> Receiver<'a> {
 
     fn check_capacity(&self, required: u32) -> Result<usize, ReceiveError> {
         match usize::try_from(required) {
-            Ok(length) if length <= self.buffer.len() => Ok(length),
+            Ok(length) if length <= self.buffer.as_ref().len() => Ok(length),
             _ => Err(ReceiveError::Capacity {
                 required,
-                available: self.buffer.len(),
+                available: self.buffer.as_ref().len(),
             }),
         }
     }
