@@ -28,6 +28,7 @@ use canexus_core::{
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
         EthernetCaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase, SessionStatus,
+        SourceStatus,
     },
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -105,6 +106,14 @@ fn stop(service: &mut AppService, client: ClientHandle, session: SessionHandle) 
         ErrorKind::StaleHandle
     );
     (*status).clone()
+}
+
+fn source_status(status: &SessionStatus, source: SourceId) -> &SourceStatus {
+    status
+        .sources
+        .iter()
+        .find(|entry| entry.source == source)
+        .unwrap()
 }
 
 fn frame<const N: usize>() -> [u8; N] {
@@ -279,8 +288,8 @@ fn registered_providers_replay_independent_clocks_into_trace_and_recorder() {
     virtual_can.stop().unwrap();
     let eth_done = stop(&mut service, client, eth_handle);
     let can_done = stop(&mut service, client, can_handle);
-    assert_eq!(eth_done.sources[0].ingest.accepted_events, 3);
-    assert_eq!(can_done.sources[1].ingest.accepted_events, 3);
+    assert_eq!(source_status(&eth_done, ETH).ingest.accepted_events, 3);
+    assert_eq!(source_status(&can_done, CAN).ingest.accepted_events, 3);
     let status = recorder.finish(WAIT);
     assert_eq!(status.phase, RecordingPhase::Complete);
     assert_eq!(status.written_events, 3);
@@ -403,7 +412,7 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     );
     assert_eq!(eth.remaining(), 1);
     assert_eq!(
-        ethernet.status().sources[0]
+        source_status(&ethernet.status(), ETH)
             .last_payload_rejection
             .unwrap()
             .id
@@ -429,14 +438,11 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
     assert_eq!(delivery.batch.events()[0].id.sequence, 2);
     drop(delivery);
     let done = stop(&mut service, client, eth_handle);
-    assert_eq!(done.sources[0].ingest.accepted_events, 2);
-    assert_eq!(done.sources[0].payload_rejections, 1);
-    assert_eq!(
-        stop(&mut service, client, can_handle).sources[1]
-            .ingest
-            .accepted_events,
-        3
-    );
+    let eth_status = source_status(&done, ETH);
+    assert_eq!(eth_status.ingest.accepted_events, 2);
+    assert_eq!(eth_status.payload_rejections, 1);
+    let can_done = stop(&mut service, client, can_handle);
+    assert_eq!(source_status(&can_done, CAN).ingest.accepted_events, 3);
     let mut recorder = Recorder::start(
         CheckingWriter {
             expected: VecDeque::new(),
@@ -445,7 +451,7 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
         1,
     )
     .unwrap();
-    assert!(recorder.report_upstream_loss(done.sources[0].payload_rejections));
+    assert!(recorder.report_upstream_loss(eth_status.payload_rejections));
     let status = recorder.finish(WAIT);
     assert_eq!(
         status.phase,
