@@ -31,7 +31,7 @@ The local ChatGPT environment has no Rust toolchain or Git checkout connectivity
 
 ## Next increment
 
-Extend live subscriptions to decoded signals and other event types, add a deterministic test runner, lifecycle integration with measurement stop/project close, and GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
+Extend subscriptions to multiple logical channels and other event types, add a deterministic test runner, lifecycle integration with measurement stop/project close, and GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
 
 ## Managed worker IPC — second increment
 
@@ -53,7 +53,7 @@ for row in canexus.trace(limit=16)["rows"]:
     print(row["timestamp_ns"], row["data"])
 ```
 
-Tests added: bounded/incomplete frames, extra envelope fields and duplicate JSON fields; real Python process round-trip with a virtual capture and a fixture trace provider; same project/capture with no grants must receive permission_denied; ordinary output remains separate, client is removed and audit records the disconnect. These new fixtures are not yet verified.
+Tests added: bounded/incomplete frames, extra envelope fields and duplicate JSON fields; real Python process round-trip with a virtual capture and a fixture trace provider; same project/capture with no grants must receive permission_denied; ordinary output remains separate, client is removed and audit records the disconnect. The managed Python round-trip and denial fixtures passed on both platforms at `af2e9d5`.
 
 ### CI evidence
 
@@ -68,7 +68,7 @@ Partial REQ-SCR-003/008/009/014, no change to requirement acceptance status.
 - `poll_can(limit=32)` checks the existing service authorization for each dequeue under the service guard, rejects stale/expired/revoked access, and releases the subscription on authorization failure or worker close. Local polling is capped at one successful attempt per 10 ms; this is a script-specific limit, not a new service-wide rate policy. Busy service returns `unavailable`. The current integration uses the service's existing `verify_approval` check, not a new public dispatcher operation or per-poll audit record. No changes to the service itself. A permission revoked while a worker is idle is enforced at its next poll; automatic proactive teardown on project/measurement stop remains open.
 - Frame records preserve source, sequence, channel, direction, standard/extended ID, Classic/FD flags, DLC, data, raw ticks, domain, resolution, origin and quality. Elapsed nanoseconds are not UTC. Numeric source IDs are process-local; portable logical channel binding remains open.
 - `canexus.run(on_frame=..., on_timer=..., on_loss=..., interval_ms=100, poll_ms=20, stop=...)` invokes synchronous callbacks serially on the Python thread. It retries only busy/rate-limited poll results, reports cumulative subscription loss before delivering a page, skips missed timer periods, and propagates callback or permission errors. Timer scheduling uses host monotonic time, not deterministic simulation or replay time. It does not imply hard real-time timing or lossless delivery. A script that stops in the middle of a returned page voluntarily discards the remainder.
-- Tests: a real Python process consumes a virtual CAN fixture while an independent core consumer receives every observation, verifies exact overflow, typed payload, timer callback and rejection after owner revocation. Existing no-grant fixture also checks live receive denial. Independent consumer is not a recorder, so recorder-under-load acceptance remains open. Signal callbacks and module-specific events are not implemented.
+- Tests: a real Python process consumes a virtual CAN fixture while an independent core consumer receives every observation, verifies exact overflow, typed payload, timer callback and rejection after owner revocation. Existing no-grant fixture also checks live receive denial. Independent consumer is not a recorder, so recorder-under-load acceptance remains open. Signal callbacks are added in the fourth increment below; other module-specific events remain open.
 
 ```python
 import canexus
@@ -83,3 +83,29 @@ canexus.run(on_frame=on_frame, on_loss=on_loss)
 ```
 
 Previous head `af2e9d5`: [Python worker CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48153963333) passed on Windows/Linux, including the read-only IPC round trip. [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48153963330) project-state jobs passed; Rust jobs failed at formatting. Commits `48a2ab1` and `354c922` apply the reported formatting changes. The new CAN callback increment needs fresh exact-head CI. No local Rust toolchain is installed; no merge or requirement completion is claimed.
+
+## DBC signals and callbacks — fourth increment
+
+Partial REQ-SCR-003/017; no requirement status changes.
+
+- Managed launches may receive an immutable, host-owned `Arc<DbcCatalog<DbcMessage>>` via `ScriptAccess.dbc`. The catalog must belong to the approved source; a mismatched catalog is rejected before connecting the script client. The catalog matches the exact source, channel and typed CAN ID. Its first enabled matching definition wins, just as in the existing DBC catalog; it is not loaded from a path supplied by Python.
+- `canexus.poll_signals(limit=4)` returns live frames with per-frame `signals` and `signals_omitted`. The existing DBC decoder preserves multiplexor selection, integer/float raw values, physical scaling, units, labels and per-signal decode errors. Frame provenance is retained in the same record; unknown IDs, unrelated channels and remote frames produce no signals. DBC decoding runs outside the service mutex and capture thread. Raw CAN polling still supports up to 32 observations and does not decode signals. Both methods consume the same subscription cursor, not independent streams.
+- Signal pages are limited to four frames, sixteen signal entries per frame and 768 serialized bytes per entry (plus bounded frame metadata). Entries exceeding these limits are explicitly counted; names and units above 128 bytes and labels above 256 bytes are also omitted, never silently truncated into ambiguous identities. This fits the existing 64 KiB response bound. The catalog itself is a trusted, already-imported shared snapshot; the existing importer limits still apply. No new parser or dependency.
+- `canexus.run(on_signal=..., on_frame=..., on_signal_loss=...)` passes each signal and its parent frame to `on_signal(signal, frame)`. Signal errors appear in the signal dictionary; absent fields are not fabricated. When entries are omitted, `on_signal_loss(count, frame)` is called or the loop raises `ScriptApiError("signal_page_truncated")`. Capture overflow remains reported separately via `on_loss`. A launch without a catalog returns `missing_dbc`.
+- Tests: real Python worker checks physical scaling, exact raw value, unit, value-table label, catalog identity, frame association and permission revocation; Rust fixture verifies default resource priority, disabled sources, typed standard/extended ID distinction, channel isolation and explicit omission. Dedicated CI now runs both IPC unit fixtures and process fixtures, including ignored Python-dependent tests, with `cargo test --locked -p canexus-core --lib script_ -- --include-ignored`.
+
+Example:
+
+```python
+import canexus
+
+def on_signal(signal, frame):
+    if signal["name"] == "Speed" and "physical" in signal:
+        print(frame["sequence"], signal["physical"], signal["unit"])
+
+canexus.run(on_signal=on_signal)
+```
+
+Remaining: project/desktop catalog binding, named signal selection for high-signal-count messages, multiple source/channel mappings, alternate interpretation selection, hot reload of catalog snapshots, cached latest-value lookups, derived signals, signal-change semantics, measurement lifecycle integration, replay clock and full test runner. This increment delivers live decode callbacks, not a complete signal workspace.
+
+Previous head `e16f224`: [Script engine workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570600) passed on Windows and Linux including live CAN callback/overflow/revocation fixtures. [Workspace workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570583) project-state jobs passed; Rust jobs stopped at a single formatting difference, corrected in `14e9a2c`. All fourth-increment changes still need exact-head CI. No local Rust compiler, rustfmt or Clippy available. No merge or Verified status claimed.
