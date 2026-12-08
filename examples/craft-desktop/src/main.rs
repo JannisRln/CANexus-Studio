@@ -2671,7 +2671,8 @@ impl App {
         self.pending_plot_jump = None;
         let (generation, id) = request;
         if self.signals.data_generation() != Some(generation) {
-            self.signals.report_link("Raw frame navigation cancelled; dataset changed.");
+            self.signals
+                .report_link("Raw frame navigation cancelled; dataset changed.");
             return;
         }
         let retained = snapshot
@@ -2710,14 +2711,18 @@ impl App {
                 && self.trace.select_exact_plot_sample(primary, id)
             {
                 self.inspector_source = Panel::Trace;
-                self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+                self.signals
+                    .report_link("Exact raw frame selected in Trace Inspector.");
                 return;
             }
             if self.layout.contains(&Panel::ComparisonTrace)
-                && self.comparison_trace.select_exact_plot_sample(&comparison, id)
+                && self
+                    .comparison_trace
+                    .select_exact_plot_sample(&comparison, id)
             {
                 self.inspector_source = Panel::ComparisonTrace;
-                self.signals.report_link("Exact raw frame selected in Comparison Trace Inspector.");
+                self.signals
+                    .report_link("Exact raw frame selected in Comparison Trace Inspector.");
                 return;
             }
             self.signals.report_link(
