@@ -109,8 +109,8 @@ impl<S: Sink> Live<S> {
             .ok_or(FeedError::ClockDiscontinuity)?;
         let nanos = ticks * u128::from(first.resolution.numerator_ns())
             / u128::from(first.resolution.denominator());
-        let seconds = u64::try_from(nanos / 1_000_000_000)
-            .map_err(|_| FeedError::ClockDiscontinuity)?;
+        let seconds =
+            u64::try_from(nanos / 1_000_000_000).map_err(|_| FeedError::ClockDiscontinuity)?;
         Ok(Duration::new(seconds, (nanos % 1_000_000_000) as u32))
     }
 

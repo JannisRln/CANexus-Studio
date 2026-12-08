@@ -512,10 +512,7 @@ fn diagnostic_inventory_keeps_dm1_and_dm2_independent_and_loss_aware() {
     assert_eq!(dm1.last.id, active.id);
     assert_eq!(dm1.age(ms(8)), Some(ms(6)));
     assert_eq!(dm1.dtcs()[0].spn, 1208);
-    assert_eq!(
-        ecu.previously_active.as_ref().unwrap().dtcs()[0].spn,
-        1209
-    );
+    assert_eq!(ecu.previously_active.as_ref().unwrap().dtcs()[0].spn, 1209);
     monitor.note_loss_through(4);
     let ecu = monitor.diagnostics().ecu(1).unwrap();
     assert!(ecu.active.as_ref().unwrap().uncertain);
@@ -530,7 +527,13 @@ fn diagnostic_inventory_keeps_dm1_and_dm2_independent_and_loss_aware() {
     assert!(ecu.previously_active.as_ref().unwrap().uncertain);
     let invalid = frame(7, 0x18feca01, &[1, 2]);
     monitor.observe(&invalid, ms(7)).unwrap();
-    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    let dm1 = monitor
+        .diagnostics()
+        .ecu(1)
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap();
     assert!(dm1.uncertain);
     assert_eq!(dm1.last.id, empty.id);
 }
@@ -544,7 +547,13 @@ fn diagnostic_inventory_does_not_reassign_evidence_to_new_name() {
     for event in [&claim, &active, &moved] {
         monitor.observe(event, ms(event.id.sequence)).unwrap();
     }
-    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    let dm1 = monitor
+        .diagnostics()
+        .ecu(1)
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap();
     assert!(dm1.uncertain);
     assert_eq!(dm1.name, Some(Name(42)));
     assert!(monitor.diagnostics().ecu(2).is_none());
@@ -552,7 +561,13 @@ fn diagnostic_inventory_does_not_reassign_evidence_to_new_name() {
     let next = frame(5, 0x18feca01, &[0, 0xff, 2, 0, 3, 1, 0xff, 0xff]);
     monitor.observe(&replacement, ms(4)).unwrap();
     monitor.observe(&next, ms(5)).unwrap();
-    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    let dm1 = monitor
+        .diagnostics()
+        .ecu(1)
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap();
     assert_eq!(dm1.name, Some(Name(43)));
     assert_eq!(dm1.dtcs()[0].spn, 2);
     assert!(!dm1.uncertain);

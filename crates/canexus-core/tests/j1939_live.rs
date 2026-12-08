@@ -1,7 +1,9 @@
 //! Real application-service/plugin-host J1939 feed integration.
 
 use canexus_core::{
-    app_service::{AppService, Command, ErrorKind, Origin, Permission, Reply, Scope, SERVICE_VERSION},
+    app_service::{
+        AppService, Command, ErrorKind, Origin, Permission, Reply, Scope, SERVICE_VERSION,
+    },
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, IngestConfig},
@@ -37,7 +39,11 @@ struct Probe(Arc<Mutex<Evidence>>);
 
 impl Sink for Probe {
     fn message(&mut self, message: &Message<'_>) {
-        self.0.lock().unwrap().messages.push(message.payload.to_vec());
+        self.0
+            .lock()
+            .unwrap()
+            .messages
+            .push(message.payload.to_vec());
     }
 
     fn batch(&mut self, monitor: &Monitor, report: Report) {
@@ -90,7 +96,11 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
     );
     let project = service.open_project(&[SOURCE]).unwrap();
     let client = service
-        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
+        )
         .unwrap();
     service
         .grant(
@@ -167,11 +177,11 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
             Ok(Poll::Delivered { events: 1 })
         );
     };
-    deliver(&mut host, frame(0, CHANNEL, 0x18eeff01, &42_u64.to_le_bytes()));
     deliver(
         &mut host,
-        frame(1, ChannelId::new(3), 0x18feca01, &[0; 8]),
+        frame(0, CHANNEL, 0x18eeff01, &42_u64.to_le_bytes()),
     );
+    deliver(&mut host, frame(1, ChannelId::new(3), 0x18feca01, &[0; 8]));
     deliver(
         &mut host,
         frame(2, CHANNEL, 0x18ecff01, &[0x20, 10, 0, 2, 0xff, 4, 0xf0, 0]),
@@ -186,7 +196,12 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
     input
         .submit(
             generation,
-            frame(4, CHANNEL, 0x18ebff01, &[2, 8, 9, 10, 0xff, 0xff, 0xff, 0xff]),
+            frame(
+                4,
+                CHANNEL,
+                0x18ebff01,
+                &[2, 8, 9, 10, 0xff, 0xff, 0xff, 0xff],
+            ),
         )
         .unwrap();
     assert_eq!(

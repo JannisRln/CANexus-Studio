@@ -122,10 +122,7 @@ fn incomplete_transport_does_not_publish_a_message() {
 #[test]
 fn skipped_input_between_packets_invalidates_transport() {
     let dir = Dir::new();
-    let data = LOG.replace(
-        "0.14 1 18EBFF01x",
-        "0.12 1 123 Rx d 9\n0.14 1 18EBFF01x",
-    );
+    let data = LOG.replace("0.14 1 18EBFF01x", "0.12 1 123 Rx d 9\n0.14 1 18EBFF01x");
     let log = dir.write("loss.asc", &data);
     let text = check(run(&log, ROUTE), 1);
     assert!(!text.contains("message pgn=0x0F004"));
