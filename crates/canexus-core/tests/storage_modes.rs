@@ -792,3 +792,135 @@ fn real_dev_full_makes_pcapng_writer_report_storage_full() {
         .expect("write must fail");
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/full_volume.rs"]
+mod full_volume;
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated small mounted filesystem; run the qualification workflow"]
+fn real_volume_pcapng_failure_preserves_sealed_segments_and_healthy_trace() {
+    use full_volume::FullVolume;
+
+    let volume = FullVolume::new();
+    let healthy = TempRoot::new();
+    let spill = TraceSpill::start(spill_config(&healthy, 4 << 20)).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let directory = volume.path().join("recording");
+    let mut rolling = RollingRecorder::start(RollingConfig {
+        directory: directory.clone(),
+        interfaces: interfaces(),
+        filter: CanRecordingFilter::default(),
+        rollover: RolloverPolicy {
+            max_bytes: Some(16 * 1024),
+            max_duration: None,
+        },
+        buffer_budget: BatchBudget::new(64 * 1024 + 512),
+        queue_batches: 1024,
+        max_events_per_batch: BATCH_EVENTS,
+    })
+    .unwrap();
+    let before = 64;
+    for index in 0..before {
+        let data = batch(index);
+        rolling.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    let deadline = std::time::Instant::now() + WAIT;
+    while rolling.status().written_events < before * BATCH_EVENTS as u64 {
+        assert_eq!(rolling.status().phase, RecordingPhase::Recording);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(rolling.segment_status().sealed_segments > 0);
+    let sealed = pcapng_files(&directory);
+    let original = fs::read(&sealed[0]).unwrap();
+
+    volume.fill();
+    for index in before..BATCHES {
+        let data = batch(index);
+        let _ = rolling.try_submit(data.clone());
+        trace.append(&data);
+    }
+    let status = rolling.finish(WAIT);
+    assert_eq!(
+        status.phase,
+        RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
+    );
+    assert!(rolling.publish_completion().is_err());
+    assert!(!directory.join("recording.complete").exists());
+    assert_eq!(fs::read(&sealed[0]).unwrap(), original);
+    assert!(!read_recording(&directory).is_empty());
+    volume.release();
+
+    let evicted = trace.history.stats().evicted_events;
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert_eq!((stats.written_events, stats.write_errors), (evicted, 0));
+    let (rows, gaps) = trace.spilled_rows();
+    assert!(gaps.is_empty());
+    assert_contiguous(&rows, 0);
+    assert_eq!(trace.ram_rows().last().unwrap().id.sequence, total_events() - 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated small mounted filesystem; run the qualification workflow"]
+fn real_volume_cache_failure_recovers_without_interrupting_recording() {
+    use full_volume::FullVolume;
+
+    let volume = FullVolume::new();
+    let healthy = TempRoot::new();
+    let mut config = spill_config(&healthy, 4 << 20);
+    config.directory = volume.path().join("cache");
+    let spill = TraceSpill::start(config).unwrap();
+    let mut trace = Trace::new(Some(spill));
+    let mut rolling = recorder(&healthy, CanRecordingFilter::default());
+    for index in 0..16 {
+        let data = batch(index);
+        rolling.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    let spill = trace.spill.as_ref().unwrap();
+    let evicted = trace.history.stats().evicted_events;
+    let deadline = std::time::Instant::now() + WAIT;
+    while spill.stats().written_events < evicted {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    volume.fill();
+    for index in 16..128 {
+        let data = batch(index);
+        rolling.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    let spill = trace.spill.as_ref().unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let evicted = trace.history.stats().evicted_events;
+    while spill.stats().written_events + spill.stats().failed_events < evicted {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let failed = spill.stats();
+    assert!(failed.storage_full_errors > 0);
+    assert!(failed.failed_events > 0);
+    volume.release();
+
+    for index in 128..BATCHES {
+        let data = batch(index);
+        rolling.try_submit(data.clone()).unwrap();
+        trace.append(&data);
+    }
+    assert_eq!(rolling.finish(WAIT).phase, RecordingPhase::Complete);
+    rolling.publish_completion().unwrap();
+    let recorded = read_recording(&healthy.recording());
+    assert_eq!(recorded.len() as u64, total_events());
+    assert_contiguous(&recorded, 0);
+    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    assert!(stats.written_events > failed.written_events);
+    assert!(stats.storage_full_errors >= failed.storage_full_errors);
+    let (_, gaps) = trace.spilled_rows();
+    assert!(gaps.iter().any(|gap| gap.reason == GapReason::WriteFailed));
+    assert_eq!(trace.ram_rows().last().unwrap().id.sequence, total_events() - 1);
+}
