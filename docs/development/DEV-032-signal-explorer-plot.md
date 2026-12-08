@@ -1,6 +1,6 @@
 # DEV-032 Signal Explorer and Plot (desktop vertical slice)
 
-First increment of DBC import -> decoding -> signal store -> plot in the egui desktop (`examples/craft-desktop`). Requirement statuses are unchanged; REQ-SIG-003/004/008/009 and REQ-DBC-002/003/008 stay Proposed, REQ-PLOT-002 stays Proposed.
+First increment of DBC import -> decoding -> signal store -> plot in the egui desktop (`crates/canexus-studio`). Requirement statuses are unchanged; REQ-SIG-003/004/008/009 and REQ-DBC-002/003/008 stay Proposed, REQ-PLOT-002 stays Proposed.
 
 | Requirement | Implementation | Tests |
 |---|---|---|
