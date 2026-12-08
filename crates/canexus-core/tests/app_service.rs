@@ -16,7 +16,7 @@ use canexus_core::{
         PhysicalStarter, ProjectDetails, ProjectHandle, ProjectInfoProvider, Reply, ResourceInfo,
         ResourceStatus, RevokeReason, Scope, ServiceError, SessionHandle, TraceProvider,
         TraceQuery, TraceRow, TraceSelector, TxArmRequest, TxAuthority, TxEndpoint,
-        MAX_RESULT_BYTES, MAX_TRACE_PAGE, SERVICE_VERSION,
+        MAX_RECORDS_PER_CLIENT, MAX_RESULT_BYTES, MAX_TRACE_PAGE, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     session::{
@@ -346,7 +346,7 @@ fn version_disabled_provider_and_invalid_scope_fail_closed() {
     let mut host = service(false);
     let project = host.open_project(&[SOURCE]).unwrap();
     assert_eq!(
-        host.connect(project, Origin::Mcp, Instant::now())
+        host.connect(project, Origin::Script, Instant::now())
             .unwrap_err()
             .kind(),
         ErrorKind::ExpiredClient
@@ -402,7 +402,8 @@ fn registry_and_audit_are_bounded_and_report_overwrite() {
             ErrorKind::PermissionDenied,
         );
     }
-    assert_eq!(host.audit().count(), 1024);
+    // 1024 retained rejected entries plus the routine connect record.
+    assert_eq!(host.audit().count(), 1025);
     assert_eq!(host.audit_dropped(), 76);
     assert_eq!(
         host.open_project(&[SOURCE, SOURCE]).unwrap_err().kind(),
@@ -721,7 +722,8 @@ fn routine_health_polling_cannot_evict_owner_and_start_records() {
     for _ in 0..3000 {
         run(&mut host, client, Command::ReadHealth(handle)).unwrap();
     }
-    assert_eq!(host.audit_dropped_routine(), 3000 - 1024);
+    // 3000 health reads, the routine connect and the start-session reads.
+    assert_eq!(host.audit_dropped_routine(), 3001 - 1024);
     assert_eq!(host.audit_dropped_accepted(), 0);
     host.stop_capture(handle).unwrap();
     let actions: Vec<_> = host.audit().map(|e| e.action).collect();
@@ -1848,4 +1850,362 @@ fn approvals_and_arming_are_never_persisted() {
         run(&mut host, client, arm(fresh, VCH)),
         ErrorKind::PermissionDenied,
     );
+}
+
+// ---- Review fixes ----
+
+/// Hook that records calls and can fail or panic on demand.
+struct ScriptedTx {
+    log: TxLog,
+    fail_arm: bool,
+    panic_on_stop: bool,
+}
+
+impl TxAuthority for ScriptedTx {
+    fn arm(&mut self, request: TxArmRequest) -> Result<(), HostError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("arm {:?}", request.endpoint));
+        if self.fail_arm {
+            return Err(HostError("partial arm".into()));
+        }
+        Ok(())
+    }
+
+    fn disarm(&mut self, _session: SessionHandle, endpoint: TxEndpoint) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("disarm {endpoint:?}"));
+        assert!(!self.panic_on_stop, "hook panic");
+    }
+
+    fn stop_all(&mut self, _project: ProjectHandle) {
+        self.log.lock().unwrap().push("stop_all".into());
+        assert!(!self.panic_on_stop, "hook panic");
+    }
+}
+
+fn scripted(fail_arm: bool, panic_on_stop: bool) -> (Fixture, ClientHandle) {
+    let mut f = fixture();
+    f.host.set_tx_authority(Box::new(ScriptedTx {
+        log: Arc::clone(&f.log),
+        fail_arm,
+        panic_on_stop,
+    }));
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, c, VCH);
+    (f, c)
+}
+
+#[test]
+fn failed_arm_compensates_with_a_disarm_call() {
+    let (mut f, c) = scripted(true, false);
+    error(
+        run(&mut f.host, c, arm(f.session, VCH)),
+        ErrorKind::ProviderFailure,
+    );
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert_eq!(
+        *f.log.lock().unwrap(),
+        vec![format!("arm {VCH:?}"), format!("disarm {VCH:?}")]
+    );
+}
+
+#[test]
+fn panicking_hook_cannot_leave_state_half_closed() {
+    // Stop-all.
+    let (mut f, c) = scripted(false, false);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::Transmit(VCH))
+        .unwrap();
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    let id = f
+        .host
+        .begin_operation(
+            c,
+            SERVICE_VERSION,
+            Scope::Session(f.session),
+            Permission::Transmit(VCH),
+        )
+        .unwrap();
+    f.host.set_tx_authority(Box::new(ScriptedTx {
+        log: Arc::clone(&f.log),
+        fail_arm: false,
+        panic_on_stop: true,
+    }));
+    assert!(matches!(
+        run(&mut f.host, c, Command::StopAllTx(f.project)).unwrap(),
+        Reply::TxStopped { count: 1 }
+    ));
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Cancelled
+    );
+    assert!(f
+        .host
+        .begin_operation(
+            c,
+            SERVICE_VERSION,
+            Scope::Session(f.session),
+            Permission::Transmit(VCH)
+        )
+        .is_err());
+    assert!(f.host.audit().any(|e| e.action == AuditAction::HostFault));
+
+    // Project close with a panicking hook.
+    let (mut f, c) = scripted(false, false);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    f.host.set_tx_authority(Box::new(ScriptedTx {
+        log: Arc::clone(&f.log),
+        fail_arm: false,
+        panic_on_stop: true,
+    }));
+    f.host.close_project(f.project);
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.host.audit().any(|e| e.action == AuditAction::HostFault));
+}
+
+#[test]
+fn physical_approval_requires_an_endpoint_the_session_opened() {
+    let (mut host, _) = physical_host(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let (a, b) = (endpoint(1, 0, true), endpoint(1, 1, true));
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(a),
+    )
+    .unwrap();
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(b),
+    )
+    .unwrap();
+    let handle = start_physical_session(&mut host, client, project, a);
+    // Other registered endpoint, or the same one with another open mode.
+    for other in [b, endpoint(1, 0, false)] {
+        assert_eq!(
+            host.grant(
+                client,
+                Scope::Session(handle),
+                Permission::ArmTransmit(TxEndpoint::Physical(other))
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidScope
+        );
+    }
+    host.grant(
+        client,
+        Scope::Session(handle),
+        Permission::ArmTransmit(TxEndpoint::Physical(a)),
+    )
+    .unwrap();
+    // A virtual session never accepts a physical endpoint approval.
+    let f = fixture();
+    let mut f = f;
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    assert!(f
+        .host
+        .grant(
+            c,
+            Scope::Session(f.session),
+            Permission::ArmTransmit(TxEndpoint::Physical(a))
+        )
+        .is_err());
+}
+
+#[test]
+fn safety_and_operation_floods_cannot_evict_owner_records() {
+    let (mut f, c) = scripted(false, false);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::ReadHealth)
+        .unwrap();
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    unthrottle(&mut f.host, c);
+    let flood = connect(&mut f.host, f.project, Origin::Cli);
+    let disarm = Command::DisarmTransmit {
+        session: f.session,
+        endpoint: VCH2,
+    };
+    for _ in 0..3000 {
+        run(&mut f.host, flood, disarm).unwrap();
+        run(&mut f.host, flood, Command::StopAllTx(f.project)).unwrap();
+    }
+    assert!(f.host.audit_deduped() > 5000);
+    // Operation lifecycle and failed cancels stay out of the control ring.
+    let scope = Scope::Session(f.session);
+    for _ in 0..1500 {
+        let id = f
+            .host
+            .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap();
+        f.host.start_operation(c, id).unwrap();
+        f.host.complete_operation(id, scope, vec![]).unwrap();
+        assert!(f.host.cancel_operation(c, id).is_err());
+    }
+    assert_eq!(f.host.audit_dropped_accepted(), 0);
+    let actions: Vec<_> = f.host.audit().map(|e| e.action).collect();
+    assert!(actions.contains(&AuditAction::Grant(scope, Permission::ArmTransmit(VCH))));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, AuditAction::Command(Command::ArmTransmit { .. }))));
+}
+
+#[test]
+fn operation_queries_need_a_live_client_and_results_are_dropped() {
+    let mut f = fixture();
+    let c = f
+        .host
+        .connect(
+            f.project,
+            Origin::Script,
+            Instant::now() + Duration::from_millis(60),
+        )
+        .unwrap();
+    let scope = Scope::Session(f.session);
+    f.host.grant(c, scope, Permission::ReadHealth).unwrap();
+    let make = |host: &mut AppService| {
+        let id = host
+            .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap();
+        host.start_operation(c, id).unwrap();
+        host.complete_operation(id, scope, vec![1]).unwrap();
+        id
+    };
+    // Explicit revoke drops the stored result.
+    let id = make(&mut f.host);
+    assert!(f.host.operation_status(c, id).unwrap().result.is_some());
+    f.host.revoke(c, scope, Permission::ReadHealth);
+    assert!(f.host.operation_status(c, id).unwrap().result.is_none());
+    // Expiry: status and cancel are refused and the result is gone.
+    f.host.grant(c, scope, Permission::ReadHealth).unwrap();
+    let id = make(&mut f.host);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap_err().kind(),
+        ErrorKind::ExpiredClient
+    );
+    assert_eq!(
+        f.host.cancel_operation(c, id).unwrap_err().kind(),
+        ErrorKind::ExpiredClient
+    );
+    f.host.sweep_expired();
+    assert_eq!(f.host.operation_count(), 0);
+    // Disconnect forgets results; a stranger cannot read.
+    let d = connect(&mut f.host, f.project, Origin::Cli);
+    f.host.disconnect(d);
+    assert_eq!(
+        f.host.operation_status(d, id).unwrap_err().kind(),
+        ErrorKind::UnknownClient
+    );
+}
+
+#[test]
+fn per_client_record_cap_protects_the_shared_registry() {
+    let mut f = fixture();
+    let scope = Scope::Session(f.session);
+    for _ in 0..3 {
+        let c = connect(&mut f.host, f.project, Origin::Cli);
+        f.host.grant(c, scope, Permission::ReadHealth).unwrap();
+        f.host
+            .set_client_limits(
+                c,
+                ClientLimits {
+                    max_in_flight: 64,
+                    max_commands: 10_000,
+                    window: Duration::from_secs(60),
+                },
+            )
+            .unwrap();
+        for _ in 0..MAX_RECORDS_PER_CLIENT {
+            f.host
+                .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+                .unwrap();
+        }
+        assert_eq!(
+            f.host
+                .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitReached
+        );
+    }
+    // Another client still gets capacity.
+    let other = connect(&mut f.host, f.project, Origin::Gui);
+    f.host.grant(other, scope, Permission::ReadHealth).unwrap();
+    f.host
+        .begin_operation(other, SERVICE_VERSION, scope, Permission::ReadHealth)
+        .unwrap();
+}
+
+#[test]
+fn authentication_is_first_rate_limited_and_connects_are_audited() {
+    let mut host = service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    // Bad credentials learn nothing about project or expiry validity.
+    let stale_project = host.open_project(&[SOURCE]).unwrap();
+    host.close_project(stale_project);
+    let err = host
+        .connect_authenticated(stale_project, Origin::Mcp, Instant::now(), b"bad")
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unauthenticated);
+    // Valid credentials with a bad project still fail with the project error.
+    assert_eq!(
+        host.connect_authenticated(
+            stale_project,
+            Origin::Mcp,
+            Instant::now() + Duration::from_secs(5),
+            b"test-token"
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::StaleHandle
+    );
+    // Successful connects are routine audit records.
+    let gui = connect(&mut host, project, Origin::Gui);
+    assert!(host
+        .audit()
+        .any(|e| e.action == AuditAction::Connect(Origin::Gui) && e.client == Some(gui)));
+    // Brute force is throttled: even the right token is refused in a burst.
+    let expiry = Instant::now() + Duration::from_secs(60);
+    let mut refused = 0;
+    for _ in 0..40 {
+        if host
+            .connect_authenticated(project, Origin::Mcp, expiry, b"test-token")
+            .is_err()
+        {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn explicit_disarm_audits_each_revoked_approval() {
+    let (mut f, c) = scripted(false, false);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    run(
+        &mut f.host,
+        c,
+        Command::DisarmTransmit {
+            session: f.session,
+            endpoint: VCH,
+        },
+    )
+    .unwrap();
+    assert!(f.host.audit().any(|e| matches!(
+        e.action,
+        AuditAction::ApprovalRevoked {
+            reason: RevokeReason::Disarmed,
+            ..
+        }
+    )));
 }

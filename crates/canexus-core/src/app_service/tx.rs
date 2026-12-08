@@ -11,6 +11,10 @@ pub const MAX_ARMED: usize = 64;
 pub const MAX_APPROVALS_PER_CLIENT: usize = 64;
 
 /// Failure reported by a host hook (arming authority or query provider).
+///
+/// The text is host-defined diagnostics for the owner and the log. Adapters
+/// (MCP, assistant) must not forward it verbatim to external clients; they
+/// map [`super::ServiceError::kind`] instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostError(pub String);
 
@@ -67,8 +71,12 @@ pub enum RevokeReason {
     ClientExpired,
     ClientDisconnected,
     StaleGeneration,
-    /// Explicit owner revoke, disarm or stop-all (audited by that action).
+    /// Explicit owner revoke (audited by that action).
     Explicit,
+    /// A disarm command or owner disarm dropped the approval.
+    Disarmed,
+    /// Stop-all dropped the approval.
+    StopAll,
 }
 
 /// One live active-operation approval, as listed by `active_approvals`.
