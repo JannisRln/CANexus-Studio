@@ -150,17 +150,16 @@ fn report_message(
             valid = false;
         }
     }
-    if let Some(interpretation) = catalog.and_then(|catalog| catalog.default_interpretation(message))
+    if let Some(interpretation) =
+        catalog.and_then(|catalog| catalog.default_interpretation(message))
     {
         match interpretation.decode() {
             Ok(signals) => {
                 for signal in signals {
                     let value = match signal.result {
-                        Ok(value) => format!(
-                            "raw={} physical={}",
-                            format_raw(value.raw),
-                            value.physical
-                        ),
+                        Ok(value) => {
+                            format!("raw={} physical={}", format_raw(value.raw), value.physical)
+                        }
                         Err(error) => {
                             valid = false;
                             format!("unavailable={error:?}")
@@ -213,7 +212,9 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
             },
         )
         .map_err(|e| format!("{e:?}"))?;
-    let monitor = registry.get_mut::<J1939>(handle).map_err(|e| format!("{e:?}"))?;
+    let monitor = registry
+        .get_mut::<J1939>(handle)
+        .map_err(|e| format!("{e:?}"))?;
     let mut first = None;
     let mut last_time = Duration::ZERO;
     let mut last_stamp = None;
@@ -248,7 +249,10 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
         let origin = *first.get_or_insert(event.timestamp);
         let at = elapsed(origin, event.timestamp)?;
         if last_stamp.is_some_and(|stamp| {
-            event.timestamp.delta_ticks(stamp).is_none_or(|delta| delta < 0)
+            event
+                .timestamp
+                .delta_ticks(stamp)
+                .is_none_or(|delta| delta < 0)
         }) || at < last_time
             || last_sequence.is_some_and(|seq| event.id.sequence <= seq)
         {
@@ -271,8 +275,12 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
             }
             Err(error) => {
                 invalid = invalid.saturating_add(1);
-                writeln!(out, "invalid sequence={} error={error:?}", event.id.sequence)
-                    .map_err(|e| e.to_string())?;
+                writeln!(
+                    out,
+                    "invalid sequence={} error={error:?}",
+                    event.id.sequence
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
     }

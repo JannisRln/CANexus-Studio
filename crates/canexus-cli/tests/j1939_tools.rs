@@ -104,7 +104,10 @@ fn missing_route_and_invalid_arguments_are_not_success() {
 #[test]
 fn incomplete_transport_does_not_publish_a_message() {
     let dir = Dir::new();
-    let log = dir.write("partial.asc", LOG.lines().take(8).collect::<Vec<_>>().join("\n").as_str());
+    let log = dir.write(
+        "partial.asc",
+        LOG.lines().take(8).collect::<Vec<_>>().join("\n").as_str(),
+    );
     let text = check(run(&log, ROUTE), 1);
     assert!(!text.contains("message pgn=0x0F004"));
     assert!(text.contains("incomplete=1"));
