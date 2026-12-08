@@ -1291,4 +1291,23 @@ mod tests {
         let colors: std::collections::HashSet<_> = (0..16).map(palette).collect();
         assert_eq!(colors.len(), 16);
     }
+
+    #[test]
+    fn plot_session_reset_preserves_preferences_but_not_cursors() {
+        let preferences = PlotPreferences {
+            lanes: LaneMode::Lanes,
+            follow: false,
+            follow_window: 12.5,
+        };
+        let mut plot = PlotState::default();
+        plot.restore_preferences(preferences);
+        plot.pinned_t = Some(1.0);
+        plot.measurement = Some((1.0, 2.0));
+        plot.view = Some((0.0, 2.0));
+        plot.reset_session();
+        assert_eq!(plot.preferences(), preferences);
+        assert!(plot.pinned_t.is_none());
+        assert!(plot.measurement.is_none());
+        assert!(plot.view.is_none());
+    }
 }
