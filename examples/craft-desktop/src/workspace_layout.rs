@@ -14,6 +14,7 @@ use craft_ui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::plot::PlotPreferences;
 use crate::trace_controls::{Column, TracePreferences};
 use crate::Panel;
 
@@ -313,6 +314,7 @@ pub(crate) struct SavedWorkspace {
     pub(crate) column_presets: Vec<ColumnPreset>,
     pub(crate) trace_preferences: Option<TracePreferences>,
     pub(crate) comparison_preferences: Option<TracePreferences>,
+    pub(crate) plot_preferences: Option<PlotPreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -336,6 +338,8 @@ struct SavedLayout {
     trace_preferences: Option<TracePreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comparison_preferences: Option<TracePreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plot_preferences: Option<PlotPreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -436,6 +440,7 @@ enum PanelId {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Canopen,
     Signals,
     Plot,
     Send,
@@ -450,6 +455,7 @@ impl From<Panel> for PanelId {
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
             Panel::Diagnostics => Self::Diagnostics,
+            Panel::Canopen => Self::Canopen,
             Panel::Signals => Self::Signals,
             Panel::Plot => Self::Plot,
             Panel::Send => Self::Send,
@@ -466,6 +472,7 @@ impl From<PanelId> for Panel {
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
             PanelId::Diagnostics => Self::Diagnostics,
+            PanelId::Canopen => Self::Canopen,
             PanelId::Signals => Self::Signals,
             PanelId::Plot => Self::Plot,
             PanelId::Send => Self::Send,
@@ -639,6 +646,13 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     if let Some(preferences) = &saved.comparison_preferences {
         validate_preferences(preferences)?;
     }
+    if saved
+        .plot_preferences
+        .as_ref()
+        .is_some_and(|preferences| !preferences.valid())
+    {
+        return Err(invalid("Invalid plot preferences or signal bindings"));
+    }
     let floating = match (saved.version, saved.floating) {
         (VERSION_DOCKED, None) => Vec::new(),
         (VERSION_DOCKED, Some(_)) => {
@@ -673,6 +687,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         column_presets: saved.column_presets,
         trace_preferences: saved.trace_preferences,
         comparison_preferences: saved.comparison_preferences,
+        plot_preferences: saved.plot_preferences,
     }))
 }
 
@@ -695,6 +710,7 @@ fn save(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_with_trace_preferences(
     path: &Path,
     layout: &Layout<Panel>,
@@ -704,6 +720,35 @@ pub(crate) fn save_with_trace_preferences(
     trace_preferences: Option<&TracePreferences>,
     comparison_preferences: Option<&TracePreferences>,
 ) -> io::Result<()> {
+    save_with_preferences(
+        path,
+        layout,
+        trace_columns,
+        comparison_columns,
+        column_presets,
+        (trace_preferences, comparison_preferences, None),
+    )
+}
+
+pub(crate) fn save_with_preferences(
+    path: &Path,
+    layout: &Layout<Panel>,
+    trace_columns: &TraceColumns,
+    comparison_columns: &TraceColumns,
+    column_presets: &[ColumnPreset],
+    preferences: (
+        Option<&TracePreferences>,
+        Option<&TracePreferences>,
+        Option<PlotPreferences>,
+    ),
+) -> io::Result<()> {
+    let (trace_preferences, comparison_preferences, plot_preferences) = preferences;
+    if plot_preferences
+        .as_ref()
+        .is_some_and(|preferences| !preferences.valid())
+    {
+        return Err(invalid("Invalid plot preferences or signal bindings"));
+    }
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
@@ -743,6 +788,7 @@ pub(crate) fn save_with_trace_preferences(
         column_presets: column_presets.to_vec(),
         trace_preferences: trace_preferences.cloned(),
         comparison_preferences: comparison_preferences.cloned(),
+        plot_preferences,
     };
     let directory = path
         .parent()
@@ -1159,6 +1205,36 @@ mod tests {
     }
 
     #[test]
+    fn canopen_panel_round_trips_docked_and_floating_without_changing_old_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        let old = crate::default_layout();
+        assert!(!old.contains(&Panel::Canopen));
+        save_layout(&path, &old).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(old));
+
+        let docked = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace, Panel::Canopen],
+                active: 1,
+            }),
+            floating: Vec::new(),
+        };
+        save_layout(&path, &docked).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"canopen\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(docked));
+
+        let floating = Layout {
+            root: None,
+            floating: vec![
+                Floating::single(vec![Panel::Canopen], 0, [60.0, 70.0, 480.0, 320.0]).with_id(51),
+            ],
+        };
+        save_layout(&path, &floating).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(floating));
+    }
+
+    #[test]
     fn layout_without_diagnostics_restores_and_diagnostics_round_trips() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("layout.json");
@@ -1388,5 +1464,57 @@ mod tests {
         assert!(partial.validate().is_err());
         let wide: TraceColumns = serde_json::from_str(r#"{"width_flags":9999.0}"#).unwrap();
         assert!(wide.validate().is_err());
+    }
+
+    #[test]
+    fn plot_preferences_round_trip_and_reject_invalid_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let layout = default_layout();
+        save_layout(&path, &layout).unwrap();
+        assert!(load(&path).unwrap().unwrap().plot_preferences.is_none());
+        let preferences = PlotPreferences {
+            lanes: crate::plot::LaneMode::Lanes,
+            follow: false,
+            follow_window: 12.5,
+            bindings: vec![crate::plot::SignalBinding {
+                path: None,
+                channel: Some(0),
+                message: 0x123,
+                extended: false,
+                signal: "Throttle".into(),
+            }],
+        };
+        let columns = TraceColumns::default();
+        save_with_preferences(
+            &path,
+            &layout,
+            &columns,
+            &columns,
+            &[],
+            (None, None, Some(preferences.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap().unwrap().plot_preferences,
+            Some(preferences.clone())
+        );
+        let invalid = PlotPreferences {
+            follow_window: -1.0,
+            ..preferences.clone()
+        };
+        assert!(save_with_preferences(
+            &path,
+            &layout,
+            &columns,
+            &columns,
+            &[],
+            (None, None, Some(invalid)),
+        )
+        .is_err());
+        assert_eq!(
+            load(&path).unwrap().unwrap().plot_preferences,
+            Some(preferences)
+        );
     }
 }

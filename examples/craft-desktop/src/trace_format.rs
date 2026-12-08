@@ -11,6 +11,8 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed},
     time::{ClockDomainId, EventTimestamp, TimestampQuality, TimestampResolution},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 use crate::dbc_library::DbcSlot;
@@ -61,21 +63,74 @@ pub(crate) enum NumberBase {
     Dec,
 }
 
+/// Where a wall-clock mapping comes from; decides the accuracy claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WallSource {
+    /// Host `SystemTime` read when the first frame of the clock was received
+    /// by the capture worker. Not the instant the frame was on the bus: the
+    /// absolute error includes driver and queue latency up to the worker
+    /// dequeue (typically milliseconds, not bounded). Offsets between frames keep the
+    /// source clock precision.
+    HostReceive,
+    /// Unix time stored in the file as UTC (BLF header start, MDF4 start,
+    /// PCAPNG packet timestamps). Accuracy is whatever the recorder had; a
+    /// CANexus live recording carries the host-estimated mapping above.
+    FileUtc,
+    /// ASC `date` line: the logging machine's local clock fields without a time
+    /// zone. Shown as written, never shifted by the UTC/local option.
+    FileLocalUnzoned,
+}
+
+impl WallSource {
+    /// One-line provenance for the tooltip and the Inspector.
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::HostReceive => {
+                "host clock read when the capture worker took the batch holding the \
+                 first frame of this clock; error includes driver and queue latency \
+                 (typically milliseconds, not bounded), offsets between frames keep \
+                 the source precision"
+            }
+            Self::FileUtc => {
+                "start or packet time stored in the file (UTC), not verified; in a \
+                 CANexus-written PCAPNG it is the host-estimated receive time of the \
+                 recording (milliseconds, not bounded)"
+            }
+            Self::FileLocalUnzoned => {
+                "ASC date line: local time of the logging machine, time zone not recorded"
+            }
+        }
+    }
+}
+
 /// Explicit mapping from a clock domain to Unix wall-clock time.
 ///
-/// No capture source supplies one yet, so Absolute time shows as unavailable
-/// instead of guessing a wall clock from driver-epoch ticks.
+/// Created only from a real reading (host clock at the first frame, or a time
+/// stored in a file). Without one, Absolute time shows as unavailable instead
+/// of guessing a wall clock from driver-epoch ticks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct WallClock {
     pub(crate) domain: ClockDomainId,
     pub(crate) resolution: TimestampResolution,
     pub(crate) anchor_tick: u64,
     /// Nanoseconds since the Unix epoch (UTC) at `anchor_tick`.
     pub(crate) anchor_unix_ns: i128,
+    pub(crate) source: WallSource,
 }
 
 impl WallClock {
+    /// Mapping of `timestamp`'s clock whose anchor is that frame, read from the
+    /// host clock `now`. Call it as close as possible to the frame's arrival.
+    pub(crate) fn host_receive(timestamp: &EventTimestamp, now: SystemTime) -> Option<Self> {
+        Some(Self {
+            domain: timestamp.domain,
+            resolution: timestamp.resolution,
+            anchor_tick: timestamp.ticks,
+            anchor_unix_ns: system_time_unix_ns(now)?,
+            source: WallSource::HostReceive,
+        })
+    }
+
     /// Unix nanoseconds of `timestamp`, if it belongs to the mapped clock.
     pub(crate) fn unix_ns(&self, timestamp: &EventTimestamp) -> Option<i128> {
         if timestamp.domain != self.domain
@@ -89,7 +144,23 @@ impl WallClock {
     }
 }
 
-/// First-frame timestamp per (clock domain, resolution) of one capture.
+/// Earliest Unix time (2000-01-01 UTC) accepted as a real wall clock from a
+/// file. Writers without a clock leave zero or a 1970 placeholder, and
+/// converted logs without a start use small tick values as Unix time.
+pub(crate) const MIN_PLAUSIBLE_UNIX_NS: i128 = 946_684_800 * NS_PER_S;
+
+/// Nanoseconds since the Unix epoch of `time`; `None` if it does not fit.
+pub(crate) fn system_time_unix_ns(time: SystemTime) -> Option<i128> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok(),
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()
+            .map(|ns| -ns),
+    }
+}
+
+/// First-frame timestamp per (clock domain, resolution) of one capture, with
+/// the wall-clock mapping recorded together with it.
 ///
 /// The capture worker records it once per capture epoch and publishes it in the
 /// snapshot, so every view shows the same time for a frame and the origin never
@@ -97,13 +168,31 @@ impl WallClock {
 /// of further clocks have no origin and are shown marked.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimeOrigins {
-    origins: Vec<EventTimestamp>,
+    origins: Vec<Origin>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Origin {
+    timestamp: EventTimestamp,
+    wall: Option<WallClock>,
 }
 
 impl TimeOrigins {
     /// Records the first frame seen for each clock; later frames never move it.
     /// Cheap per event: one comparison against the last seen clock.
+    #[cfg(test)]
     pub(crate) fn record_first(&mut self, rows: &[Observed<CanFrame>]) {
+        self.record_first_with(rows, &mut |_| None);
+    }
+
+    /// Like [`Self::record_first`]; `wall` is called once for each newly
+    /// recorded clock, with that clock's first timestamp, and supplies its
+    /// wall-clock mapping (for live capture: the host clock right now).
+    pub(crate) fn record_first_with(
+        &mut self,
+        rows: &[Observed<CanFrame>],
+        wall: &mut dyn FnMut(&EventTimestamp) -> Option<WallClock>,
+    ) {
         let mut last: Option<(ClockDomainId, TimestampResolution)> = None;
         for row in rows {
             let ts = row.timestamp;
@@ -113,7 +202,10 @@ impl TimeOrigins {
             }
             last = Some(key);
             if self.origin(ts.domain, ts.resolution).is_none() && self.origins.len() < MAX_ORIGINS {
-                self.origins.push(ts);
+                self.origins.push(Origin {
+                    timestamp: ts,
+                    wall: wall(&ts),
+                });
             }
         }
     }
@@ -123,9 +215,27 @@ impl TimeOrigins {
         domain: ClockDomainId,
         resolution: TimestampResolution,
     ) -> Option<&EventTimestamp> {
+        self.find(domain, resolution).map(|o| &o.timestamp)
+    }
+
+    fn find(&self, domain: ClockDomainId, resolution: TimestampResolution) -> Option<&Origin> {
         self.origins
             .iter()
-            .find(|o| o.domain == domain && o.resolution == resolution)
+            .find(|o| o.timestamp.domain == domain && o.timestamp.resolution == resolution)
+    }
+
+    /// Wall-clock mapping of `timestamp`'s clock, if one was recorded.
+    pub(crate) fn wall_clock(&self, timestamp: &EventTimestamp) -> Option<&WallClock> {
+        self.find(timestamp.domain, timestamp.resolution)?
+            .wall
+            .as_ref()
+    }
+
+    /// Unix nanoseconds and mapping source of `timestamp`. `None` without a
+    /// mapping for the clock or on a discontinuous timestamp.
+    pub(crate) fn wall_unix_ns(&self, timestamp: &EventTimestamp) -> Option<(i128, WallSource)> {
+        let wall = self.wall_clock(timestamp)?;
+        Some((wall.unix_ns(timestamp)?, wall.source))
     }
 }
 
@@ -170,12 +280,75 @@ pub(crate) fn format_seconds(ns: i128, decimals: u8) -> String {
     }
 }
 
+/// Time zone of the wall-clock display. Per view: UTC or the host's local zone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Zone {
+    /// Coordinated Universal Time (also the deterministic default in tests).
+    #[default]
+    Utc,
+    /// The host's local zone, resolved per timestamp from the OS time-zone
+    /// database through `chrono`, so DST transitions are followed.
+    Local,
+    /// Fixed offset east of UTC in seconds (deterministic tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fixed(i32),
+}
+
+impl Zone {
+    /// Zone of a view.
+    pub(crate) const fn for_view(utc: bool) -> Self {
+        if utc {
+            Self::Utc
+        } else {
+            Self::Local
+        }
+    }
+
+    /// Seconds east of UTC in effect at `unix_ns`. A host that cannot resolve
+    /// its zone yields UTC (offset 0).
+    fn offset_at(self, unix_ns: i128) -> i32 {
+        match self {
+            Self::Utc => 0,
+            Self::Fixed(seconds) => seconds,
+            Self::Local => self.local_offset(unix_ns).unwrap_or(0),
+        }
+    }
+
+    /// Host offset at `unix_ns`; `None` if the OS zone cannot be resolved.
+    fn local_offset(self, unix_ns: i128) -> Option<i32> {
+        use chrono::{Local, Offset, TimeZone};
+        let seconds = i64::try_from(unix_ns.div_euclid(NS_PER_S)).ok()?;
+        let time = Local.timestamp_opt(seconds, 0).single()?;
+        Some(time.offset().fix().local_minus_utc())
+    }
+
+    /// `UTC` or `local, UTC+02:00` for the offset in effect at `unix_ns`.
+    fn label_at(self, unix_ns: i128) -> String {
+        if self == Self::Utc {
+            return "UTC".to_owned();
+        }
+        if self == Self::Local && self.local_offset(unix_ns).is_none() {
+            return "UTC (local zone unavailable)".to_owned();
+        }
+        let seconds = self.offset_at(unix_ns);
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let minutes = seconds.unsigned_abs() / 60;
+        format!(
+            "{}UTC{sign}{:02}:{:02}",
+            if self == Self::Local { "local, " } else { "" },
+            minutes / 60,
+            minutes % 60
+        )
+    }
+}
+
 /// Everything a cell or filter needs besides the row itself.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewContext<'a> {
     /// First-frame origins of the capture (`Snapshot::time_origins`).
     pub(crate) origins: Option<&'a TimeOrigins>,
-    pub(crate) wall: Option<&'a WallClock>,
+    /// Zone of Absolute time (per view option).
+    pub(crate) zone: Zone,
     pub(crate) dbc: &'a [DbcSlot],
     pub(crate) time_mode: TimeMode,
     pub(crate) base: NumberBase,
@@ -187,7 +360,7 @@ impl Default for ViewContext<'_> {
     fn default() -> Self {
         Self {
             origins: None,
-            wall: None,
+            zone: Zone::Utc,
             dbc: &[],
             time_mode: TimeMode::Relative,
             base: NumberBase::Hex,
@@ -242,9 +415,8 @@ impl ViewContext<'_> {
                 }
             }
             TimeMode::Absolute => self
-                .wall
-                .and_then(|wall| wall.unix_ns(timestamp))
-                .map_or_else(|| "n/a".to_owned(), |ns| format_wall(ns, decimals)),
+                .wall_text(timestamp, decimals)
+                .unwrap_or_else(|| "n/a".to_owned()),
             TimeMode::Delta => self
                 .previous
                 .and_then(|previous| timestamp.delta_ticks(previous))
@@ -252,6 +424,63 @@ impl ViewContext<'_> {
                     || "—".to_owned(),
                     |ticks| format_seconds(ticks_to_ns(ticks, timestamp.resolution), decimals),
                 ),
+        }
+    }
+
+    /// Wall-clock text (`YYYY-MM-DD HH:MM:SS.ffffff`) in the view's zone.
+    /// ASC dates carry no zone and are shown as written.
+    fn wall_text(&self, timestamp: &EventTimestamp, decimals: u8) -> Option<String> {
+        let (ns, source) = self.origins?.wall_unix_ns(timestamp)?;
+        Some(format_wall(self.shifted(ns, source), decimals))
+    }
+
+    fn shifted(&self, unix_ns: i128, source: WallSource) -> i128 {
+        if source == WallSource::FileLocalUnzoned {
+            unix_ns
+        } else {
+            unix_ns + i128::from(self.zone.offset_at(unix_ns)) * NS_PER_S
+        }
+    }
+
+    /// Why Absolute time is unavailable for `timestamp`.
+    fn wall_unavailable_reason(&self, timestamp: &EventTimestamp) -> &'static str {
+        if timestamp.quality == TimestampQuality::Discontinuous {
+            "the timestamp is marked discontinuous, so no mapping applies"
+        } else if self
+            .origins
+            .is_some_and(|origins| origins.wall_clock(timestamp).is_some())
+        {
+            "the timestamp is not on the mapped clock"
+        } else {
+            "this recording or capture has no wall-clock reference for this clock \
+             (the file stores no usable start time)"
+        }
+    }
+
+    /// Tooltip of a Time cell; only in Absolute mode.
+    pub(crate) fn time_hover(&self, timestamp: &EventTimestamp) -> Option<String> {
+        if self.time_mode != TimeMode::Absolute {
+            return None;
+        }
+        let origins = self.origins;
+        Some(match origins.and_then(|o| o.wall_unix_ns(timestamp)) {
+            Some((ns, source)) => format!(
+                "Wall clock in {}. Mapping: {}.",
+                self.zone_text(source, ns),
+                source.description()
+            ),
+            None => format!(
+                "Absolute time unavailable: {}.",
+                self.wall_unavailable_reason(timestamp)
+            ),
+        })
+    }
+
+    fn zone_text(&self, source: WallSource, unix_ns: i128) -> String {
+        if source == WallSource::FileLocalUnzoned {
+            "the logger's local time".to_owned()
+        } else {
+            self.zone.label_at(unix_ns)
         }
     }
 
@@ -344,7 +573,8 @@ pub(crate) fn length_text(frame: &CanFrame) -> String {
     }
 }
 
-/// Formats Unix nanoseconds as `YYYY-MM-DD HH:MM:SS.ffffff` (UTC).
+/// Formats Unix nanoseconds, already shifted into the display zone, as
+/// `YYYY-MM-DD HH:MM:SS.ffffff`.
 fn format_wall(unix_ns: i128, decimals: u8) -> String {
     let seconds = unix_ns.div_euclid(NS_PER_S);
     let nanos = unix_ns.rem_euclid(NS_PER_S);
@@ -402,9 +632,17 @@ pub(crate) fn time_provenance_lines(
             timestamp.quality
         ),
     ];
-    lines.push(match ctx.wall.and_then(|wall| wall.unix_ns(timestamp)) {
-        Some(ns) => format!("Wall clock (UTC): {}", format_wall(ns, decimals)),
-        None => "Wall clock: unavailable (no wall-clock mapping for this source)".to_owned(),
+    lines.push(match ctx.origins.and_then(|o| o.wall_unix_ns(timestamp)) {
+        Some((ns, source)) => format!(
+            "Wall clock ({}): {}\nMapping: {}",
+            ctx.zone_text(source, ns),
+            format_wall(ctx.shifted(ns, source), decimals),
+            source.description()
+        ),
+        None => format!(
+            "Wall clock: unavailable ({})",
+            ctx.wall_unavailable_reason(timestamp)
+        ),
     });
     lines
 }
@@ -557,27 +795,183 @@ mod tests {
         assert_eq!(ctx.delta_cell(None, &now), "—");
     }
 
+    /// Unix ns of 2026-12-07 14:03:21.123456 UTC.
+    const T0_UNIX_NS: i128 = 1_796_652_201 * NS_PER_S + 123_456_000;
+
+    fn wall_at(ticks: u64, resolution: TimestampResolution, unix_ns: i128) -> WallClock {
+        WallClock {
+            domain: ClockDomainId::new(1),
+            resolution,
+            anchor_tick: ticks,
+            anchor_unix_ns: unix_ns,
+            source: WallSource::HostReceive,
+        }
+    }
+
+    fn origins_with(
+        first_ticks: u64,
+        resolution: TimestampResolution,
+        unix_ns: i128,
+    ) -> TimeOrigins {
+        let mut origins = TimeOrigins::default();
+        origins.record_first_with(&[frame_at(first_ticks, resolution)], &mut |ts| {
+            Some(WallClock {
+                source: WallSource::HostReceive,
+                ..wall_at(ts.ticks, ts.resolution, unix_ns)
+            })
+        });
+        origins
+    }
+
+    fn absolute_ctx(origins: &TimeOrigins, zone: Zone) -> ViewContext<'_> {
+        ViewContext {
+            origins: Some(origins),
+            zone,
+            time_mode: TimeMode::Absolute,
+            ..ViewContext::default()
+        }
+    }
+
     #[test]
     fn absolute_time_is_unavailable_without_a_mapping() {
         let ts = stamp(1_000, res(1_000_000));
-        let mut ctx = ViewContext {
+        let ctx = ViewContext {
             time_mode: TimeMode::Absolute,
             ..ViewContext::default()
         };
         assert_eq!(ctx.time_cell(&ts), "n/a");
-        let wall = WallClock {
-            domain: ts.domain,
-            resolution: ts.resolution,
-            anchor_tick: 0,
-            // 2024-02-29 12:00:00 UTC.
-            anchor_unix_ns: 1_709_208_000 * NS_PER_S,
-        };
-        ctx.wall = Some(&wall);
-        assert_eq!(ctx.time_cell(&ts), "2024-02-29 12:00:01.000");
-        let mut foreign = ts;
-        foreign.domain = ClockDomainId::new(2);
-        assert_eq!(ctx.time_cell(&foreign), "n/a");
+        // Origins exist (relative time works) but carry no wall clock.
+        let mut origins = TimeOrigins::default();
+        origins.record_first(&[frame_at(0, res(1_000_000))]);
+        let ctx = absolute_ctx(&origins, Zone::Utc);
+        assert_eq!(ctx.time_cell(&ts), "n/a");
+        let hover = ctx.time_hover(&ts).unwrap();
+        assert!(hover.contains("unavailable") && hover.contains("no wall-clock reference"));
         assert_eq!(format_wall(0, 0), "1970-01-01 00:00:00");
+    }
+
+    #[test]
+    fn wall_mapping_is_origin_plus_elapsed_ticks() {
+        // First frame at raw tick 5_000_000 (1 us ticks) read at T0.
+        let origins = origins_with(5_000_000, res(1_000), T0_UNIX_NS);
+        let ctx = absolute_ctx(&origins, Zone::Utc);
+        let at = |ticks| ctx.time_cell(&stamp(ticks, res(1_000)));
+        assert_eq!(at(5_000_000), "2026-12-07 14:03:21.123456");
+        assert_eq!(at(5_000_000 + 1_500_000), "2026-12-07 14:03:22.623456");
+        // Negative offset: a frame older than the first one.
+        assert_eq!(at(5_000_000 - 123_456), "2026-12-07 14:03:21.000000");
+        assert_eq!(at(5_000_000 - 3_123_456), "2026-12-07 14:03:18.000000");
+        // Rolls over midnight and the year.
+        let origins = origins_with(0, res(1_000_000), 1_798_761_599 * NS_PER_S);
+        let ctx = absolute_ctx(&origins, Zone::Utc);
+        assert_eq!(
+            ctx.time_cell(&stamp(1_500, res(1_000_000))),
+            "2027-01-01 00:00:00.500"
+        );
+    }
+
+    #[test]
+    fn unknown_domain_resolution_and_discontinuity_have_no_wall_time() {
+        let origins = origins_with(0, res(1_000_000), T0_UNIX_NS);
+        let ctx = absolute_ctx(&origins, Zone::Utc);
+        let mut other_domain = stamp(10, res(1_000_000));
+        other_domain.domain = ClockDomainId::new(2);
+        assert_eq!(ctx.time_cell(&other_domain), "n/a");
+        assert_eq!(
+            ctx.time_cell(&stamp(10, res(1_000))),
+            "n/a",
+            "other resolution"
+        );
+        let mut broken = stamp(10, res(1_000_000));
+        broken.quality = TimestampQuality::Discontinuous;
+        assert_eq!(ctx.time_cell(&broken), "n/a");
+        assert!(ctx.time_hover(&broken).unwrap().contains("discontinuous"));
+        // Quality other than discontinuous keeps the mapping.
+        let mut estimated = stamp(10, res(1_000_000));
+        estimated.quality = TimestampQuality::Estimated;
+        assert_ne!(ctx.time_cell(&estimated), "n/a");
+    }
+
+    #[test]
+    fn zones_shift_by_a_fixed_offset_independent_of_the_host() {
+        let origins = origins_with(0, res(1_000_000), T0_UNIX_NS);
+        let ts = stamp(0, res(1_000_000));
+        let utc = absolute_ctx(&origins, Zone::Utc);
+        assert_eq!(utc.time_cell(&ts), "2026-12-07 14:03:21.123");
+        let east = absolute_ctx(&origins, Zone::Fixed(2 * 3600));
+        assert_eq!(east.time_cell(&ts), "2026-12-07 16:03:21.123");
+        let west = absolute_ctx(&origins, Zone::Fixed(-(5 * 3600 + 30 * 60)));
+        assert_eq!(west.time_cell(&ts), "2026-12-07 08:33:21.123");
+        let date_line = absolute_ctx(&origins, Zone::Fixed(-14 * 3600));
+        assert_eq!(date_line.time_cell(&ts), "2026-12-07 00:03:21.123");
+        assert_eq!(Zone::Utc.label_at(0), "UTC");
+        assert_eq!(Zone::Fixed(5400).label_at(0), "UTC+01:30");
+        assert_eq!(Zone::Fixed(-3600).label_at(0), "UTC-01:00");
+        // Host zone: only the invariant that Local is a whole-minute offset
+        // consistent with its label (no host-specific value is asserted).
+        let local = Zone::Local.offset_at(T0_UNIX_NS);
+        assert_eq!(local % 60, 0);
+        assert!(Zone::Local.label_at(T0_UNIX_NS).starts_with("local, UTC"));
+        assert!(utc.time_hover(&ts).unwrap().contains("UTC"));
+        assert!(east.time_hover(&ts).unwrap().contains("UTC+02:00"));
+        // Relative mode has no wall tooltip.
+        assert!(ViewContext::default().time_hover(&ts).is_none());
+    }
+
+    #[test]
+    fn unzoned_file_times_are_not_shifted() {
+        let mut origins = TimeOrigins::default();
+        origins.record_first_with(&[frame_at(0, res(1))], &mut |ts| {
+            Some(WallClock {
+                source: WallSource::FileLocalUnzoned,
+                ..wall_at(ts.ticks, ts.resolution, T0_UNIX_NS)
+            })
+        });
+        let ts = stamp(0, res(1));
+        let ctx = absolute_ctx(&origins, Zone::Fixed(7200));
+        assert_eq!(ctx.time_cell(&ts), "2026-12-07 14:03:21.123456");
+        assert!(ctx
+            .time_hover(&ts)
+            .unwrap()
+            .contains("time zone not recorded"));
+    }
+
+    #[test]
+    fn origin_wall_clock_is_taken_once_per_domain() {
+        let mut origins = TimeOrigins::default();
+        let mut calls = 0;
+        let mut feed = |origins: &mut TimeOrigins, rows: &[Observed<CanFrame>], unix: i128| {
+            origins.record_first_with(rows, &mut |ts| {
+                calls += 1;
+                Some(wall_at(ts.ticks, ts.resolution, unix))
+            });
+        };
+        feed(
+            &mut origins,
+            &[frame_at(10, res(1)), frame_at(11, res(1))],
+            100,
+        );
+        feed(&mut origins, &[frame_at(500, res(1))], 999);
+        let mut other = frame_at(7, res(1));
+        other.timestamp.domain = ClockDomainId::new(3);
+        feed(&mut origins, &[other], 555);
+        assert_eq!(calls, 2, "once for domain 1, once for domain 3");
+        let first = origins.wall_clock(&stamp(0, res(1))).unwrap();
+        assert_eq!((first.anchor_tick, first.anchor_unix_ns), (10, 100));
+        let second = origins.wall_clock(&other.timestamp).unwrap();
+        assert_eq!((second.anchor_tick, second.anchor_unix_ns), (7, 555));
+    }
+
+    #[test]
+    fn host_receive_mapping_uses_the_given_system_time() {
+        let ts = stamp(42, res(1_000));
+        let at = UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000_000);
+        let wall = WallClock::host_receive(&ts, at).unwrap();
+        assert_eq!(wall.source, WallSource::HostReceive);
+        assert_eq!((wall.anchor_tick, wall.anchor_unix_ns), (42, 1_500_000_000));
+        assert_eq!(wall.unix_ns(&stamp(43, res(1_000))), Some(1_500_001_000));
+        let before = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(system_time_unix_ns(before), Some(-NS_PER_S));
     }
 
     #[test]
@@ -615,5 +1009,20 @@ mod tests {
         assert!(lines[1].contains("1/1 ns"));
         assert!(lines[2].contains("Hardware clock"));
         assert!(lines[3].contains("unavailable"));
+        assert!(lines[3].contains("no wall-clock reference"));
+    }
+
+    #[test]
+    fn provenance_states_mapping_source_and_uncertainty() {
+        let origins = origins_with(0, res(1_000_000), T0_UNIX_NS);
+        let ctx = absolute_ctx(&origins, Zone::Fixed(3600));
+        let lines = time_provenance_lines(&stamp(0, res(1_000_000)), &ctx);
+        let wall = &lines[3];
+        assert!(wall.contains("2026-12-07 15:03:21.123"), "{wall}");
+        assert!(wall.contains("UTC+01:00"), "{wall}");
+        assert!(
+            wall.contains("queue latency") && wall.contains("not bounded"),
+            "{wall}"
+        );
     }
 }

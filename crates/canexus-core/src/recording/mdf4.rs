@@ -5,7 +5,9 @@
 //! never silently combine raw ticks from unrelated devices. Original clock
 //! provenance, uncertainty and source IDs are not encoded in this dialect.
 
+pub mod index;
 pub mod inventory;
+pub mod provenance;
 pub mod rolling;
 
 use std::{

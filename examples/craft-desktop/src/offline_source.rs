@@ -74,8 +74,59 @@ pub enum RecordingSource {
     File(FileSource<BufReader<File>>),
     /// A rolled segment directory.
     Set(SegmentReader),
+    /// Native indexed MDF4 segment directory (no conversion).
+    Mdf4(Box<canexus_core::recording::mdf4::index::IndexedReader>),
     /// A temporary PCAPNG converted from an `.asc`, `.blf` or `.mf4` log.
     Imported(Box<ImportedSource>),
+}
+
+/// Wall-clock start of an imported log: the Unix time of tick 0 of its
+/// clock (interchange readers stamp nanosecond ticks since the file start in
+/// clock domain 0).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ImportWall {
+    /// Nanoseconds since the Unix epoch at tick 0.
+    pub(crate) unix_ns: i128,
+    /// How trustworthy and how zoned the value is.
+    pub(crate) source: crate::trace_format::WallSource,
+}
+
+/// Wall-clock mapping of the first frame of a clock, for the Time origin.
+///
+/// * With an import `hint`, the log's recorded start time applies to the
+///   interchange clock (domain 0, 1 ns ticks) and to nothing else.
+/// * Without one the replayed PCAPNG packet time is the mapping, if it looks
+///   like real Unix time (see [`MIN_PLAUSIBLE_UNIX_NS`]). Temporary imports
+///   without a start store ticks as time, which is rejected here, so they
+///   show Absolute as unavailable.
+fn wall_clock_for(
+    timestamp: &canexus_core::time::EventTimestamp,
+    timeline_ns: u64,
+    hint: Option<ImportWall>,
+) -> Option<crate::trace_format::WallClock> {
+    use crate::trace_format::{WallClock, WallSource, MIN_PLAUSIBLE_UNIX_NS};
+    match hint {
+        Some(wall) => (timestamp.domain == canexus_core::time::ClockDomainId::new(0)
+            && timestamp.resolution.numerator_ns() == 1
+            && timestamp.resolution.denominator() == 1)
+            .then_some(WallClock {
+                domain: timestamp.domain,
+                resolution: timestamp.resolution,
+                anchor_tick: 0,
+                anchor_unix_ns: wall.unix_ns,
+                source: wall.source,
+            }),
+        None => {
+            let unix_ns = i128::from(timeline_ns);
+            (unix_ns >= MIN_PLAUSIBLE_UNIX_NS).then_some(WallClock {
+                domain: timestamp.domain,
+                resolution: timestamp.resolution,
+                anchor_tick: timestamp.ticks,
+                anchor_unix_ns: unix_ns,
+                source: WallSource::FileUtc,
+            })
+        }
+    }
 }
 
 /// Converted log together with the temporary directory that holds it.
@@ -84,15 +135,31 @@ pub enum RecordingSource {
 /// directory is removed, which Windows requires.
 pub struct ImportedSource {
     source: FileSource<BufReader<File>>,
+    wall: Option<ImportWall>,
     _temp: TempDir,
 }
 
 impl ImportedSource {
     /// Pairs an opened temporary PCAPNG with its owning directory.
-    pub(crate) const fn new(source: FileSource<BufReader<File>>, temp: TempDir) -> Self {
+    pub(crate) const fn new(
+        source: FileSource<BufReader<File>>,
+        wall: Option<ImportWall>,
+        temp: TempDir,
+    ) -> Self {
         Self {
             source,
+            wall,
             _temp: temp,
+        }
+    }
+}
+
+impl RecordingSource {
+    /// Start time recorded in an imported log, if the format stores one.
+    pub(crate) const fn wall_hint(&self) -> Option<ImportWall> {
+        match self {
+            Self::Imported(source) => source.wall,
+            Self::File(_) | Self::Set(_) | Self::Mdf4(_) => None,
         }
     }
 }
@@ -102,6 +169,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.next_frame(),
             Self::Set(source) => source.next_frame(),
+            Self::Mdf4(source) => source.next_frame(),
             Self::Imported(source) => source.source.next_frame(),
         }
     }
@@ -110,6 +178,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.seek_to_time(timeline_ns),
             Self::Set(source) => source.seek_to_time(timeline_ns),
+            Self::Mdf4(source) => source.seek_to_time(timeline_ns),
             Self::Imported(source) => source.source.seek_to_time(timeline_ns),
         }
     }
@@ -118,6 +187,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.bounds(),
             Self::Set(source) => source.bounds(),
+            Self::Mdf4(source) => source.bounds(),
             Self::Imported(source) => source.source.bounds(),
         }
     }
@@ -320,10 +390,60 @@ pub(crate) fn open_recording_in(
         );
     }
     if metadata.is_dir() {
-        open_set(path, label, cancel, progress, limits)
+        if is_mdf4_directory(path, cancel)? {
+            open_mdf4_set(path, label, cancel)
+        } else {
+            open_set(path, label, cancel, progress, limits)
+        }
     } else {
         open_file(path, label, cancel, progress, limits)
     }
+}
+
+fn is_mdf4_directory(path: &Path, cancel: &CancelToken) -> Result<bool, OpenError> {
+    for entry in fs::read_dir(path).map_err(|error| io_error(path, &error))? {
+        if cancel.is_cancelled() {
+            return Err(OpenError::Cancelled);
+        }
+        let entry = entry.map_err(|error| io_error(path, &error))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("mdf4-recording.complete")
+            || (name.starts_with("segment-")
+                && (name.ends_with(".mf4") || name.ends_with(".mf4.partial")))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_mdf4_set(
+    path: &Path,
+    label: String,
+    cancel: &CancelToken,
+) -> Result<OpenedRecording, OpenError> {
+    use canexus_core::recording::mdf4::index::{IndexConfig, IndexError, RunIndex};
+
+    let index = Arc::new(
+        RunIndex::build(path, IndexConfig::default(), cancel).map_err(|error| match error {
+            IndexError::Cancelled => OpenError::Cancelled,
+            _ => OpenError::Failed(format!(
+                "Cannot open native MDF4 run: {error}. An incomplete run requires recovery."
+            )),
+        })?,
+    );
+    if !index.ordered() {
+        return Err(OpenError::Failed(
+            "Native MDF4 run timestamps are not ordered".into(),
+        ));
+    }
+    Ok(OpenedRecording {
+        frames: index.frames(),
+        source: RecordingSource::Mdf4(Box::new(index.cursor(CancelToken::new()))),
+        label,
+        warnings: Vec::new(),
+    })
 }
 
 pub(crate) fn open_file(
@@ -635,11 +755,25 @@ pub struct OfflinePlayer<S: FrameSource> {
     signals: Option<SignalFeed>,
     /// First-frame time origin of the open file; never moved by seek, range or loop.
     time_origins: crate::trace_format::TimeOrigins,
+    /// Start time of an imported log; `None` uses the PCAPNG packet time.
+    wall_hint: Option<ImportWall>,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
     /// Creates a paused player at the start of the recording.
-    pub fn new(mut source: S, total_frames: u64, batch: usize) -> Result<Self, String> {
+    #[cfg(test)]
+    pub fn new(source: S, total_frames: u64, batch: usize) -> Result<Self, String> {
+        Self::with_wall_hint(source, total_frames, batch, None)
+    }
+
+    /// Like [`new`](Self::new) with the start time of an imported log, which
+    /// gives the Absolute time mode its wall-clock mapping.
+    pub(crate) fn with_wall_hint(
+        mut source: S,
+        total_frames: u64,
+        batch: usize,
+        wall_hint: Option<ImportWall>,
+    ) -> Result<Self, String> {
         let (first_ns, duration_ns) = source
             .bounds()
             .map_or((0, 0), |(first, last)| (first, last.saturating_sub(first)));
@@ -648,7 +782,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         // only means the origin is recorded from the first frame emitted.
         let mut time_origins = crate::trace_format::TimeOrigins::default();
         if let Ok(Some(first)) = source.next_frame() {
-            time_origins.record_first(&[first.observed]);
+            time_origins.record_first_with(&[first.observed], &mut |ts| {
+                wall_clock_for(ts, first.timeline_ns, wall_hint)
+            });
             let _ = source.seek_to_time(first_ns);
         }
         let engine = ReplayEngine::new(source, batch)
@@ -665,6 +801,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             range_error: None,
             signals: None,
             time_origins,
+            wall_hint,
         })
     }
 
@@ -786,7 +923,11 @@ impl<S: FrameSource> OfflinePlayer<S> {
                     self.window.pop_front();
                 }
                 // Only adds clocks not seen before; existing origins stay.
-                self.time_origins.record_first(&[frame.observed]);
+                let hint = self.wall_hint;
+                self.time_origins
+                    .record_first_with(&[frame.observed], &mut |ts| {
+                        wall_clock_for(ts, frame.timeline_ns, hint)
+                    });
                 self.window.push_back(frame.observed);
             }
         }
@@ -927,7 +1068,8 @@ impl OfflineSession {
             label,
             warnings,
         } = opened;
-        let mut player = OfflinePlayer::new(source, frames, POLL_BATCH)?;
+        let wall_hint = source.wall_hint();
+        let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
         player.set_signal_feed(signals);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
@@ -1398,6 +1540,54 @@ mod tests {
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
         assert_eq!(first.value, 100.0);
+    }
+
+    #[test]
+    fn replayed_recording_maps_absolute_time_from_its_packet_timestamps() {
+        use crate::trace_format::{TimeMode, ViewContext, Zone};
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 200, 4096);
+        let mut player = player(open(&set).unwrap());
+        player.seek(Duration::ZERO, 100 * STEP_NS);
+        drain(&mut player);
+        let snapshot = player.snapshot(PageRequests::default());
+        let ctx = ViewContext {
+            origins: Some(&snapshot.time_origins),
+            time_mode: TimeMode::Absolute,
+            zone: Zone::Utc,
+            ..ViewContext::default()
+        };
+        let first = snapshot.rows.first().expect("rows after the seek");
+        // The fixture anchors tick 0 at 1.7e9 s (2023-11-14 22:13:20 UTC) and
+        // the seek lands 100 steps (1 ms each) into the file.
+        assert_eq!(ctx.time_cell(&first.timestamp), "2023-11-14 22:13:20.100");
+        let hover = ctx.time_hover(&first.timestamp).unwrap();
+        assert!(hover.contains("stored in the file"), "{hover}");
+    }
+
+    #[test]
+    fn plausibility_floor_and_import_hint_decide_the_wall_mapping() {
+        use crate::trace_format::{WallSource, MIN_PLAUSIBLE_UNIX_NS};
+        let ts = frame(3).timestamp;
+        // Packet time of a log converted without a start: ticks as time.
+        assert!(wall_clock_for(&ts, 3 * STEP_NS, None).is_none());
+        assert!(wall_clock_for(&ts, 0, None).is_none());
+        let wall = wall_clock_for(&ts, 1_700_000_000_000_000_000, None).unwrap();
+        assert_eq!(wall.anchor_unix_ns, 1_700_000_000_000_000_000);
+        // Import hints apply to the interchange clock only.
+        let hint = ImportWall {
+            unix_ns: MIN_PLAUSIBLE_UNIX_NS,
+            source: WallSource::FileUtc,
+        };
+        assert!(wall_clock_for(&ts, 0, Some(hint)).is_none(), "domain 1");
+        let mut interchange = ts;
+        interchange.domain = canexus_core::time::ClockDomainId::new(0);
+        interchange.resolution = canexus_core::time::TimestampResolution::new(1, 1).unwrap();
+        let wall = wall_clock_for(&interchange, 0, Some(hint)).unwrap();
+        assert_eq!(
+            (wall.anchor_tick, wall.anchor_unix_ns),
+            (0, MIN_PLAUSIBLE_UNIX_NS)
+        );
     }
 
     #[test]

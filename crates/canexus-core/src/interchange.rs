@@ -85,6 +85,53 @@ impl TimeBase {
     }
 }
 
+/// Converts a proleptic Gregorian calendar time to nanoseconds since the Unix
+/// epoch, reading the fields as if they were UTC.
+///
+/// Returns `None` for an impossible date or time (month 0, 31 April,
+/// 24:00:00, ...). A leap second `second == 60` is rejected.
+#[must_use]
+pub fn civil_to_unix_ns(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millisecond: u32,
+) -> Option<i128> {
+    const fn leap(year: i32) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap(year) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0
+        || day > days_in_month
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || millisecond > 999
+    {
+        return None;
+    }
+    // Days from civil, after H. Hinnant.
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    Some(i128::from(seconds) * 1_000_000_000 + i128::from(millisecond) * 1_000_000)
+}
+
 /// Formats nanoseconds as seconds with six decimals (rounded to nearest µs).
 pub(crate) fn seconds_6(ns: u64) -> String {
     let micros = (u128::from(ns) + 500) / 1_000;
@@ -106,6 +153,31 @@ pub(crate) const fn direction_name(direction: EventDirection) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_dates_convert_to_unix_nanoseconds() {
+        let ns = |s: i128| s * 1_000_000_000;
+        assert_eq!(civil_to_unix_ns(1970, 1, 1, 0, 0, 0, 0), Some(0));
+        assert_eq!(
+            civil_to_unix_ns(2024, 2, 29, 12, 0, 0, 0),
+            Some(ns(1_709_208_000))
+        );
+        assert_eq!(
+            civil_to_unix_ns(2026, 12, 7, 14, 3, 21, 123),
+            Some(ns(1_796_652_201) + 123_000_000)
+        );
+        assert_eq!(civil_to_unix_ns(1969, 12, 31, 23, 59, 59, 0), Some(ns(-1)));
+        for bad in [
+            civil_to_unix_ns(2023, 2, 29, 0, 0, 0, 0),
+            civil_to_unix_ns(2024, 13, 1, 0, 0, 0, 0),
+            civil_to_unix_ns(2024, 0, 1, 0, 0, 0, 0),
+            civil_to_unix_ns(2024, 4, 31, 0, 0, 0, 0),
+            civil_to_unix_ns(2024, 1, 1, 24, 0, 0, 0),
+            civil_to_unix_ns(2024, 1, 1, 0, 0, 60, 0),
+        ] {
+            assert_eq!(bad, None);
+        }
+    }
 
     #[test]
     fn channel_mapping_is_one_based_and_bounded() {

@@ -1,0 +1,939 @@
+//! Read-only EDS/DCF workbench. Imports and semantic validation run off the UI
+//! thread; a draft PDO mapping never changes the resource or sends a frame.
+
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags},
+    canopen::{
+        dictionary::{Address, Value},
+        eds::{Description, Diagnostic, Format, Limits, Problem},
+        pdo::{Kind, Mapping, Number, Sample},
+        NodeId,
+    },
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    SourceId,
+};
+use eframe::egui;
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::Duration,
+};
+
+const SOURCE: SourceId = SourceId::new(0);
+const CHANNEL: ChannelId = ChannelId::new(0);
+const MAX_PATH: usize = 4096;
+const MAX_WORD_TEXT: usize = 1024;
+const MAX_FILTER: usize = 128;
+
+fn address_text(address: Address) -> String {
+    format!("{:04X}:{:02X}", address.index, address.subindex)
+}
+
+fn value_text(value: Value) -> String {
+    match value {
+        Value::Boolean(value) => value.to_string(),
+        Value::Signed(value) => value.to_string(),
+        Value::Unsigned(value) => value.to_string(),
+        Value::Real32Bits(bits) => format!("{} (0x{bits:08X})", f32::from_bits(bits)),
+        Value::Real64Bits(bits) => format!("{} (0x{bits:016X})", f64::from_bits(bits)),
+    }
+}
+
+fn selected_node(text: &str) -> Result<Option<NodeId>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u8>()
+        .ok()
+        .and_then(NodeId::new)
+        .map(Some)
+        .ok_or_else(|| "Node ID must be blank or 1–127.".into())
+}
+
+struct Loaded {
+    path: PathBuf,
+    description: Description,
+    diagnostics: Vec<Diagnostic>,
+    addresses: Vec<Address>,
+    errors: usize,
+}
+
+impl Loaded {
+    fn read(path: PathBuf, node: Option<NodeId>) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("Select an absolute EDS/DCF file path.".into());
+        }
+        let format = match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("eds") => Format::Eds,
+            Some(ext) if ext.eq_ignore_ascii_case("dcf") => Format::Dcf,
+            _ => return Err("Expected an .eds or .dcf file.".into()),
+        };
+        // Explicit manual input only. Project-relative references require the
+        // project owner's containment API. Do not follow a final symlink.
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if !metadata.file_type().is_file() {
+            return Err("Description must be a regular file, not a symlink or device.".into());
+        }
+        let limits = Limits::default();
+        if metadata.len() > limits.bytes as u64 {
+            return Err("Description exceeds the input byte limit.".into());
+        }
+        let file = File::open(&path).map_err(|error| error.to_string())?;
+        if !file
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            return Err("Opened description is not a regular file.".into());
+        }
+        let description = Description::read(file, format, node, limits)
+            .map_err(|error| format!("Description import: {error:?}"))?;
+        let diagnostics = description.validate();
+        let errors = diagnostics
+            .iter()
+            .filter(|d| d.error.problem != Problem::Unsupported)
+            .count();
+        let addresses = description.objects().map(|object| object.address).collect();
+        Ok(Self {
+            path,
+            description,
+            diagnostics,
+            addresses,
+            errors,
+        })
+    }
+
+    fn filter(&self, query: &str) -> Vec<Address> {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return self.addresses.clone();
+        }
+        self.description
+            .objects()
+            .filter(|object| {
+                address_text(object.address)
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                    || object.name.to_ascii_lowercase().contains(&query)
+            })
+            .map(|object| object.address)
+            .collect()
+    }
+}
+
+struct LoadJob {
+    receiver: Receiver<Result<Loaded, String>>,
+}
+
+impl LoadJob {
+    fn start(path: PathBuf, node: Option<NodeId>) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("canopen-description-load".into())
+            .spawn(move || {
+                let _ = sender.send(Loaded::read(path, node));
+            })
+            .map_err(|error| format!("Cannot start description worker: {error}"))?;
+        Ok(Self { receiver })
+    }
+
+    fn poll(&self) -> Option<Result<Loaded, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("Description worker stopped.".into())),
+        }
+    }
+}
+
+fn mapping_word(text: &str) -> Option<u32> {
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(text, 16).ok()
+}
+
+fn words(text: &str) -> Result<Vec<u32>, String> {
+    if text.len() > MAX_WORD_TEXT {
+        return Err("Mapping text exceeds limit.".into());
+    }
+    let mut result = Vec::new();
+    for token in text.split_ascii_whitespace() {
+        if result.len() == 64 {
+            return Err("At most 64 mapping entries.".into());
+        }
+        result.push(mapping_word(token).ok_or("Each mapping word must contain eight hex digits.")?);
+    }
+    if result.is_empty() {
+        return Err("Enter at least one mapping word.".into());
+    }
+    Ok(result)
+}
+
+fn payload(text: &str) -> Result<Vec<u8>, String> {
+    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.len() > 16
+        || !compact.len().is_multiple_of(2)
+        || !compact.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Enter at most eight complete hexadecimal bytes.".into());
+    }
+    (0..compact.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&compact[i..i + 2], 16).map_err(|error| error.to_string()))
+        .collect()
+}
+
+// The importer already checks this property when compiling the original PDO.
+// Preserve the zero (static mapping) case rather than silently permitting edits.
+fn granularity(description: &Description) -> Result<u8, String> {
+    let Some(value) = description
+        .section("DeviceInfo")
+        .and_then(|section| section.get("Granularity"))
+    else {
+        return Ok(8);
+    };
+    let value = value.value.trim();
+    let (digits, radix) = if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if value.len() > 1 && value.starts_with('0') {
+        (value, 8)
+    } else {
+        (value, 10)
+    };
+    u8::from_str_radix(digits, radix).map_err(|_| "Invalid mapping granularity.".into())
+}
+
+struct Draft {
+    original: Mapping,
+    replacement: Option<Mapping>,
+    words: String,
+    original_words: String,
+    dirty: bool,
+    granularity: u8,
+}
+
+impl Draft {
+    fn load(description: &Description, kind: Kind, number: Number) -> Result<Self, String> {
+        let original = description
+            .compile_pdo(SOURCE, CHANNEL, kind, number, 0)
+            .map_err(|error| format!("Original mapping: {error:?}"))?
+            .ok_or("PDO is disabled or has no active mapping.")?;
+        let original_words = original
+            .fields()
+            .map(|field| {
+                let address = field.descriptor.address;
+                format!(
+                    "{:04X}{:02X}{:02X}",
+                    address.index, address.subindex, field.descriptor.bits
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(Self {
+            original,
+            replacement: None,
+            words: original_words.clone(),
+            original_words,
+            dirty: false,
+            granularity: granularity(description)?,
+        })
+    }
+
+    fn edit(&mut self) {
+        self.replacement = None;
+        self.dirty = true;
+    }
+
+    fn compile(&mut self, description: &Description) -> Result<(), String> {
+        self.edit();
+        if self.granularity == 0 {
+            return Err("Static mapping: draft edits are not supported.".into());
+        }
+        let words = words(&self.words)?;
+        self.replacement = Some(
+            Mapping::compile_with_granularity(
+                self.original.route(),
+                1,
+                description.dictionary(),
+                &words,
+                self.granularity,
+            )
+            .map_err(|error| format!("Draft mapping: {error:?}"))?,
+        );
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        self.words.clone_from(&self.original_words);
+        self.replacement = None;
+        self.dirty = false;
+    }
+
+    fn mapping(&self) -> Option<&Mapping> {
+        if self.dirty {
+            None
+        } else {
+            Some(self.replacement.as_ref().unwrap_or(&self.original))
+        }
+    }
+
+    fn decode(&self, text: &str) -> Result<Vec<Sample>, String> {
+        let mapping = self.mapping().ok_or("Validate the edited mapping first.")?;
+        let bytes = payload(text)?;
+        let route = mapping.route();
+        let frame = CanFrame::new(route.id, CanFrameFlags::CLASSIC, bytes.len() as u8, &bytes)
+            .map_err(|error| format!("Payload: {error:?}"))?;
+        let event = Observed {
+            id: RawEventId {
+                source: route.source,
+                sequence: 0,
+            },
+            channel: route.channel,
+            timestamp: EventTimestamp::new(
+                0,
+                ClockDomainId::new(0),
+                TimestampResolution::new(1_000_000, 1).expect("positive resolution"),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: frame,
+        };
+        let decoded = mapping
+            .decode(&event, Duration::ZERO)
+            .map_err(|error| format!("PDO decode: {error:?}"))?
+            .ok_or("Mapping route mismatch.")?;
+        Ok(decoded.samples().collect())
+    }
+}
+
+struct PdoEditor {
+    kind: Kind,
+    number: String,
+    draft: Option<Draft>,
+    payload: String,
+    decoded: Option<Vec<Sample>>,
+    error: Option<String>,
+}
+
+impl Default for PdoEditor {
+    fn default() -> Self {
+        Self {
+            kind: Kind::Transmit,
+            number: "1".into(),
+            draft: None,
+            payload: String::new(),
+            decoded: None,
+            error: None,
+        }
+    }
+}
+
+impl PdoEditor {
+    fn invalidate(&mut self) {
+        self.draft = None;
+        self.decoded = None;
+        self.error = None;
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, loaded: &Loaded) {
+        ui.heading("PDO mapping workbench");
+        ui.label("Original mapping and local draft only. Neither changes the EDS/DCF nor configures a node.");
+        ui.horizontal_wrapped(|ui| {
+            let old = self.kind;
+            ui.selectable_value(&mut self.kind, Kind::Transmit, "TPDO");
+            ui.selectable_value(&mut self.kind, Kind::Receive, "RPDO");
+            let label = ui.label("PDO number");
+            let changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.number)
+                        .char_limit(3)
+                        .desired_width(60.0),
+                )
+                .labelled_by(label.id)
+                .changed();
+            if changed || old != self.kind {
+                self.invalidate();
+            }
+            if ui.button("Load configured mapping").clicked() {
+                self.invalidate();
+                let result = self
+                    .number
+                    .parse::<u16>()
+                    .ok()
+                    .and_then(Number::new)
+                    .ok_or_else(|| "PDO number must be 1–512.".to_string())
+                    .and_then(|number| Draft::load(&loaded.description, self.kind, number));
+                match result {
+                    Ok(draft) => self.draft = Some(draft),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+        });
+        if let Some(draft) = &mut self.draft {
+            let route = draft.original.route();
+            ui.label(format!(
+                "Node {} · {:?} {} · COB-ID 0x{:X} · {} · granularity {}",
+                route.node.get(),
+                route.kind,
+                route.number.get(),
+                route.id.raw(),
+                if route.id.is_extended() {
+                    "extended"
+                } else {
+                    "standard"
+                },
+                draft.granularity
+            ));
+            let label = ui.label("Mapping words (index / subindex / bit length, hexadecimal)");
+            let changed = ui
+                .add_enabled(
+                    draft.granularity != 0,
+                    egui::TextEdit::multiline(&mut draft.words)
+                        .char_limit(MAX_WORD_TEXT)
+                        .desired_rows(4)
+                        .desired_width(280.0),
+                )
+                .labelled_by(label.id)
+                .changed();
+            if changed {
+                draft.edit();
+                self.decoded = None;
+                self.error = None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        draft.granularity != 0,
+                        egui::Button::new("Validate mapping draft"),
+                    )
+                    .clicked()
+                {
+                    self.decoded = None;
+                    self.error = draft.compile(&loaded.description).err();
+                }
+                if ui.button("Restore original mapping").clicked() {
+                    draft.restore();
+                    self.decoded = None;
+                    self.error = None;
+                }
+            });
+            if let Some(mapping) = draft.mapping() {
+                ui.label(format!(
+                    "{} mapping: {} bits, {} bytes",
+                    if draft.replacement.is_some() {
+                        "Validated draft"
+                    } else {
+                        "Original"
+                    },
+                    mapping.payload_bits(),
+                    mapping.payload_len()
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("canopen-mapping-slots")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for (i, field) in mapping.fields().enumerate() {
+                            ui.monospace(format!(
+                                "{}  {}  bit {}  width {}{}",
+                                i + 1,
+                                address_text(field.descriptor.address),
+                                field.bit_offset,
+                                field.descriptor.bits,
+                                if field.entry.is_none() {
+                                    " (dummy)"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                    });
+            } else {
+                ui.label("Mapping changed; validate before decoding.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Test payload (hex)");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.payload)
+                            .char_limit(32)
+                            .desired_width(180.0),
+                    )
+                    .labelled_by(label.id)
+                    .changed()
+                {
+                    self.decoded = None;
+                }
+                if ui
+                    .add_enabled(
+                        draft.mapping().is_some(),
+                        egui::Button::new("Decode test payload"),
+                    )
+                    .clicked()
+                {
+                    self.decoded = None;
+                    self.error = None;
+                    match draft.decode(&self.payload) {
+                        Ok(samples) => self.decoded = Some(samples),
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            });
+            if let Some(samples) = &self.decoded {
+                ui.label(format!(
+                    "Decoded {} values (synthetic payload)",
+                    samples.len()
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("canopen-mapping-values")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for sample in samples {
+                            ui.monospace(format!(
+                                "{}  {} = {}",
+                                sample.slot,
+                                address_text(sample.entry.address),
+                                value_text(sample.value)
+                            ));
+                        }
+                    });
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DescriptionWorkbench {
+    path: String,
+    node: String,
+    job: Option<LoadJob>,
+    loaded: Option<Loaded>,
+    error: Option<String>,
+    filter: String,
+    matching: Vec<Address>,
+    selected: Option<Address>,
+    pdo: PdoEditor,
+    show_pdo: bool,
+}
+
+impl DescriptionWorkbench {
+    fn start(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.error = None;
+        let result = if self.path.len() > MAX_PATH || self.path.trim().is_empty() {
+            Err("Enter a description path (maximum 4096 bytes).".into())
+        } else {
+            selected_node(&self.node)
+                .and_then(|node| LoadJob::start(PathBuf::from(self.path.trim()), node))
+        };
+        match result {
+            Ok(job) => self.job = Some(job),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let Some(result) = self.job.as_ref().and_then(LoadJob::poll) else {
+            return;
+        };
+        self.job = None;
+        match result {
+            Ok(loaded) => {
+                self.matching = loaded.filter(&self.filter);
+                self.loaded = Some(loaded);
+                self.selected = None;
+                self.pdo = PdoEditor::default();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// Snapshot a readable selected object; metadata is not TX permission.
+    pub(crate) fn selected_read_plan(
+        &self,
+        endpoint: canexus_core::canopen::sdo::client::Endpoint,
+    ) -> Result<canexus_core::canopen::tools::live_read::ReadPlan, String> {
+        if self.job.is_some() || self.error.is_some() {
+            return Err("Description is loading or has an import error".into());
+        }
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or("Import a device description first")?;
+        if loaded.errors != 0 {
+            return Err("Resolve description validation errors before a typed read".into());
+        }
+        let address = self
+            .selected
+            .ok_or("Select an Object Dictionary entry first")?;
+        canexus_core::canopen::tools::live_read::ReadPlan::described(
+            endpoint,
+            &loaded.description,
+            address,
+        )
+        .map_err(|error| format!("Selected object: {error:?}"))
+    }
+
+    /// Build a typed write plan from the selected validated description.
+    pub(crate) fn selected_write_plan(
+        &self,
+        endpoint: canexus_core::canopen::sdo::client::Endpoint,
+        value: &str,
+    ) -> Result<canexus_core::canopen::tools::live_write::WritePlan, String> {
+        if self.job.is_some() || self.error.is_some() {
+            return Err("Description is loading or has an import error".into());
+        }
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or("Import a device description first")?;
+        if loaded.errors != 0 {
+            return Err("Resolve description validation errors before a typed write".into());
+        }
+        let address = self
+            .selected
+            .ok_or("Select an Object Dictionary entry first")?;
+        canexus_core::canopen::tools::live_write::WritePlan::described(
+            endpoint,
+            &loaded.description,
+            address,
+            value,
+        )
+        .map_err(|error| format!("Selected object: {error:?}"))
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        self.poll();
+        ui.heading("CANopen device descriptions");
+        ui.label("Read-only manual import. A description is not evidence of a connected device.");
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("EDS/DCF file");
+            ui.add_enabled(
+                self.job.is_none(),
+                egui::TextEdit::singleline(&mut self.path)
+                    .desired_width(340.0)
+                    .char_limit(MAX_PATH),
+            )
+            .labelled_by(label.id);
+            let label = ui.label("Node ID (optional for DCF)");
+            ui.add_enabled(
+                self.job.is_none(),
+                egui::TextEdit::singleline(&mut self.node)
+                    .desired_width(60.0)
+                    .char_limit(3),
+            )
+            .labelled_by(label.id);
+            if ui
+                .add_enabled(self.job.is_none(), egui::Button::new("Import description"))
+                .clicked()
+            {
+                self.start();
+            }
+        });
+        if self.job.is_some() {
+            ui.spinner();
+            ui.label("Loading description on worker…");
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        ui.label(format!(
+            "Loaded: {} · {:?} · node {:?} · {} objects · {} errors · {} warnings",
+            loaded.path.display(),
+            loaded.description.format(),
+            loaded.description.node().map(NodeId::get),
+            loaded.addresses.len(),
+            loaded.errors,
+            loaded.diagnostics.len() - loaded.errors
+        ));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.show_pdo, false, "Object Dictionary");
+            ui.selectable_value(&mut self.show_pdo, true, "PDO mapping");
+        });
+        if self.show_pdo {
+            egui::ScrollArea::vertical()
+                .id_salt("canopen-pdo-editor")
+                .show(ui, |ui| self.pdo.show(ui, loaded));
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Filter object address/name");
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER))
+                .labelled_by(label.id)
+                .changed()
+            {
+                self.matching = loaded.filter(&self.filter);
+            }
+            ui.label(format!("{} matching objects", self.matching.len()));
+        });
+        // Only visible rows are formatted/rendered, independent of total OD size.
+        egui::ScrollArea::both()
+            .id_salt("canopen-imported-objects")
+            .max_height(220.0)
+            .show_rows(ui, 23.0, self.matching.len(), |ui, visible| {
+                for &address in &self.matching[visible] {
+                    let Some(object) = loaded.description.object(address) else {
+                        continue;
+                    };
+                    ui.push_id((address.index, address.subindex), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    [85.0, 23.0],
+                                    egui::Button::selectable(
+                                        self.selected == Some(address),
+                                        address_text(address),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.selected = Some(address);
+                            }
+                            let name: String = object.name.chars().take(100).collect();
+                            ui.add_sized([240.0, 23.0], egui::Label::new(name).truncate());
+                            ui.monospace(format!(
+                                "0x{:04X} {:?} {:?}",
+                                object.type_code, object.access, object.pdo
+                            ));
+                            let value = match loaded.description.value(address) {
+                                Ok(Some(value)) => value_text(value),
+                                Ok(None) => "No value".into(),
+                                Err(error) => format!("Invalid: {:?}", error.problem),
+                            };
+                            ui.label(value);
+                        });
+                    });
+                }
+            });
+        if let Some(object) = self
+            .selected
+            .and_then(|address| loaded.description.object(address))
+        {
+            egui::CollapsingHeader::new("Selected object details")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "{} · line {} · {}",
+                        address_text(object.address),
+                        object.line,
+                        object.name
+                    ));
+                    for (name, property) in [
+                        ("DefaultValue", &object.default),
+                        ("ParameterValue", &object.parameter),
+                        ("LowLimit", &object.low_limit),
+                        ("HighLimit", &object.high_limit),
+                    ] {
+                        if let Some(property) = property {
+                            let text: String = property.value.chars().take(512).collect();
+                            ui.label(format!("{name} (line {}): {text}", property.line));
+                        }
+                    }
+                });
+        }
+        egui::CollapsingHeader::new(format!("Import diagnostics ({})", loaded.diagnostics.len()))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("canopen-import-diagnostics")
+                    .max_height(140.0)
+                    .show_rows(ui, 23.0, loaded.diagnostics.len(), |ui, visible| {
+                        for diagnostic in &loaded.diagnostics[visible] {
+                            let text = format!(
+                                "Line {} · {:?} · {:?}",
+                                diagnostic.error.line, diagnostic.address, diagnostic.error.problem
+                            );
+                            if diagnostic.error.problem == Problem::Unsupported {
+                                ui.label(text);
+                            } else {
+                                ui.colored_label(ui.visuals().error_fg_color, text);
+                            }
+                        }
+                    });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const EDS: &str = include_str!("canopen_fixture.eds");
+
+    fn description(text: &str) -> Description {
+        Description::parse(
+            text.as_bytes(),
+            Format::Eds,
+            NodeId::new(3),
+            Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn await_load(workbench: &mut DescriptionWorkbench) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workbench.job.is_some() {
+            workbench.poll();
+            assert!(Instant::now() < deadline, "description load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn asynchronous_load_retains_previous_resource_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.EDS");
+        fs::write(&path, EDS).unwrap();
+        let mut workbench = DescriptionWorkbench {
+            path: path.display().to_string(),
+            node: "3".into(),
+            ..Default::default()
+        };
+        workbench.start();
+        await_load(&mut workbench);
+        let loaded = workbench.loaded.as_ref().unwrap();
+        assert_eq!(loaded.description.node(), NodeId::new(3));
+        assert_eq!(loaded.errors, 0);
+        assert_eq!(
+            loaded.filter("position"),
+            [Address::new(0x1a00, 1), Address::new(0x2000, 0)]
+        );
+        assert_eq!(loaded.filter("2001:00"), [Address::new(0x2001, 0)]);
+        workbench.path = dir.path().join("absent.eds").display().to_string();
+        workbench.start();
+        await_load(&mut workbench);
+        assert!(workbench.error.is_some());
+        assert_eq!(workbench.loaded.as_ref().unwrap().path, path);
+        assert_eq!(fs::read_to_string(path).unwrap(), EDS);
+    }
+
+    #[test]
+    fn import_is_bounded_and_dcf_identity_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.dcf");
+        let text = format!("{EDS}\n[DeviceComissioning]\nNodeID=5\n");
+        fs::write(&path, &text).unwrap();
+        assert_eq!(
+            Loaded::read(path.clone(), None).unwrap().description.node(),
+            NodeId::new(5)
+        );
+        assert!(Loaded::read(path, NodeId::new(6)).is_err());
+        let large = dir.path().join("large.eds");
+        let file = File::create(&large).unwrap();
+        file.set_len(Limits::default().bytes as u64 + 1).unwrap();
+        assert!(Loaded::read(large, None).is_err());
+        assert!(Loaded::read(PathBuf::from("relative.eds"), None).is_err());
+        assert!(Loaded::read(dir.path().to_path_buf(), None).is_err());
+        assert!(selected_node("0").is_err());
+        assert_eq!(selected_node(""), Ok(None));
+    }
+
+    #[test]
+    fn mapping_edits_invalidate_old_results_and_restore_original() {
+        let description = description(EDS);
+        let mut draft = Draft::load(&description, Kind::Transmit, Number::new(1).unwrap()).unwrap();
+        assert_eq!(draft.original_words, "20000020");
+        assert_eq!(
+            draft.decode("2A 00 00 00").unwrap()[0].value,
+            Value::Unsigned(42)
+        );
+        draft.words = "20000020\n20000020".into();
+        draft.edit();
+        assert!(draft.decode("2A000000").is_err());
+        draft.compile(&description).unwrap();
+        let samples = draft.decode("010000002A000000").unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[1].value, Value::Unsigned(42));
+        draft.words = "20000020\n20010020".into();
+        assert!(draft.compile(&description).is_err());
+        assert!(draft.mapping().is_none());
+        draft.restore();
+        assert_eq!(
+            draft.decode("2A000000").unwrap()[0].value,
+            Value::Unsigned(42)
+        );
+        assert_eq!(
+            description.value(Address::new(0x2000, 0)).unwrap(),
+            Some(Value::Unsigned(3))
+        );
+    }
+
+    #[test]
+    fn static_mapping_remains_decodable_but_is_not_editable() {
+        let description = description(&EDS.replace("Granularity=8", "Granularity=0"));
+        let mut draft = Draft::load(&description, Kind::Transmit, Number::new(1).unwrap()).unwrap();
+        assert_eq!(draft.granularity, 0);
+        assert!(draft.decode("01000000").is_ok());
+        assert!(draft.compile(&description).is_err());
+        draft.restore();
+        assert!(draft.decode("01000000").is_ok());
+    }
+
+    #[test]
+    fn malformed_payload_mapping_and_oversized_inputs_are_rejected() {
+        for input in ["1", "ZZ", "é", "000000000000000000"] {
+            assert!(payload(input).is_err());
+        }
+        for input in ["", "2000002", "2000002Z", "0x200000200"] {
+            assert!(words(input).is_err());
+        }
+        assert!(words(&"20000001 ".repeat(65)).is_err());
+        let description = description(EDS);
+        let draft = Draft::load(&description, Kind::Transmit, Number::new(1).unwrap()).unwrap();
+        assert!(draft.decode("00").is_err());
+        assert!(Draft::load(&description, Kind::Transmit, Number::new(2).unwrap()).is_err());
+    }
+
+    #[test]
+    fn imported_object_and_mapping_views_render_without_a_native_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.eds");
+        fs::write(&path, EDS).unwrap();
+        let mut workbench = DescriptionWorkbench {
+            path: path.display().to_string(),
+            node: "3".into(),
+            ..Default::default()
+        };
+        workbench.start();
+        await_load(&mut workbench);
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| workbench.show(ui));
+        output.textures_delta.clear();
+        workbench.show_pdo = true;
+        workbench.pdo.draft = Some(
+            Draft::load(
+                &workbench.loaded.as_ref().unwrap().description,
+                Kind::Transmit,
+                Number::new(1).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| workbench.show(ui));
+        output.textures_delta.clear();
+        assert!(workbench.loaded.is_some());
+    }
+}

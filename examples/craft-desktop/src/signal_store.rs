@@ -33,7 +33,7 @@ use canexus_core::{
         signal::{DbcRawValue, DbcSignalRaw, DbcValueType},
         DbcCatalog,
     },
-    event::{ChannelId, Observed},
+    event::{ChannelId, Observed, RawEventId},
     time::ClockDomainId,
     SourceId,
 };
@@ -113,6 +113,8 @@ impl StoredRaw {
 /// One decoded observation of a signal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
+    /// Exact raw event that produced this sample (no timestamp matching).
+    pub event_id: RawEventId,
     /// Seconds since the first frame of the current session epoch.
     pub t: f64,
     /// Physical value; `NaN` when the sample is invalid.
@@ -346,6 +348,7 @@ pub struct StoreState {
     newest_t: Option<f64>,
     last_frame: Option<Instant>,
     revision: u64,
+    data_generation: u64,
     dbc: Arc<DbcSet>,
 }
 
@@ -362,6 +365,7 @@ impl StoreState {
             newest_t: None,
             last_frame: None,
             revision: 0,
+            data_generation: 0,
             dbc: Arc::new(Vec::new()),
         }
     }
@@ -376,6 +380,27 @@ impl StoreState {
     #[must_use]
     pub fn selection(&self) -> &[SeriesMeta] {
         &self.selection
+    }
+
+    /// Time of an exact retained decoded event, restricted to its message and bus.
+    /// No time-domain inference is used; unavailable events return `None`.
+    #[must_use]
+    pub fn time_for_event(&self, event: &Observed<CanFrame>) -> Option<f64> {
+        self.series
+            .iter()
+            .filter(|series| {
+                series.bus.source == event.id.source.get()
+                    && series.bus.channel == event.channel.get()
+                    && series.meta.key.message == event.value.id()
+            })
+            .find_map(|series| {
+                series
+                    .samples()
+                    .iter()
+                    .rev()
+                    .find(|sample| sample.event_id == event.id)
+                    .map(|sample| sample.t)
+            })
     }
 
     /// Counters excluding the queue drop count (owned by the hub).
@@ -458,8 +483,15 @@ impl StoreState {
         self.revision += 1;
     }
 
+    /// Generation of the retained dataset, changed on session reset or seek.
+    #[must_use]
+    pub fn data_generation(&self) -> u64 {
+        self.data_generation
+    }
+
     /// Clears samples, series, counters and the time origin; keeps selection.
     pub fn reset_data(&mut self) {
+        self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
         self.counters = Counters::default();
         self.origin = None;
@@ -640,6 +672,7 @@ impl Decoder {
                                 })
                                 .map_or(NO_LABEL, |index| index as u32);
                             Sample {
+                                event_id: event.id,
                                 t,
                                 value: value.physical,
                                 raw,
@@ -650,6 +683,7 @@ impl Decoder {
                         Err(_) => {
                             state.counters.decode_errors += 1;
                             Sample {
+                                event_id: event.id,
                                 t,
                                 value: f64::NAN,
                                 raw: StoredRaw::Unsigned(0),

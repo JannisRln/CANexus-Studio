@@ -1,0 +1,44 @@
+name: Real recording volume qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/canexus-core/tests/storage_modes.rs'
+      - 'crates/canexus-core/tests/mdf4_recording.rs'
+      - 'crates/canexus-core/tests/support/full_volume.rs'
+      - '.github/workflows/real-volume-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-ext4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Build opt-in qualification tests
+        run: cargo test --locked -p canexus-core --test storage_modes --test mdf4_recording --no-run
+      - name: Verify genuine ENOSPC on isolated ext4 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/canexus-volume-XXXXXX")"
+          mount_dir="$work/mount"
+          mkdir "$mount_dir"
+          cleanup() {
+            if mountpoint -q "$mount_dir"; then sudo umount "$mount_dir"; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          truncate -s 32M "$work/volume.img"
+          mkfs.ext4 -q -F -m 0 -O ^has_journal "$work/volume.img"
+          sudo mount -o loop,nosuid,nodev,noexec "$work/volume.img" "$mount_dir"
+          sudo chown "$(id -u):$(id -g)" "$mount_dir"
+          mountpoint -q "$mount_dir"
+          printf 'CANEXUS_TEST_FULL_VOLUME_V1\n' > "$mount_dir/canexus-full-volume-qualification"
+          export CANEXUS_TEST_FULL_VOLUME="$mount_dir"
+          cargo test --locked -p canexus-core --test storage_modes real_volume_ -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p canexus-core --test mdf4_recording real_volume_ -- --ignored --test-threads=1 --nocapture

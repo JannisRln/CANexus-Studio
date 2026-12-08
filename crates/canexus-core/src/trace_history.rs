@@ -751,6 +751,17 @@ impl<T> TraceHistory<T> {
         Ok(rows)
     }
 
+    /// Clones the shared handles of every retained batch, oldest first.
+    ///
+    /// Costs O(retained batches) and copies no event. The clones keep their
+    /// batches (and the memory charge behind them) alive after eviction, so
+    /// a consumer must drop them as soon as its scan is finished. Used by
+    /// whole-history queries that run off the history's owning thread.
+    #[must_use]
+    pub fn retained_batches(&self) -> Vec<SharedBatch<T>> {
+        self.batches.iter().cloned().collect()
+    }
+
     /// Counts matching retained events without materializing results.
     ///
     /// This is O(retained events), so it belongs on a query worker for large

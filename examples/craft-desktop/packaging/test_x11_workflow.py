@@ -129,7 +129,7 @@ def verify_workflow():
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
     click("Fixed", "toggle button")
-    find("One row per message · counts within current page", "label")
+    find("One row per message · counts over the whole retained history", "label")
     poll(lambda nodes: True if {i for i, _, _ in fixed_rows(nodes)} == {"123", "1ABCDE", "456", "0"} else None,
          "unexpected fixed identity grouping")
     click("Freeze view")
@@ -306,10 +306,27 @@ def focused_in_panel(nodes, role, name, panel):
 
 
 def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, panel=None):
-    anchor = find(anchor_name, "button")
+    def matching_anchor(nodes):
+        for role, name, node in nodes:
+            if (role, name) != ("button", anchor_name):
+                continue
+            if panel is not None:
+                try:
+                    rect = node.get_extents(Atspi.CoordType.SCREEN)
+                except (AttributeError, GLib.Error):
+                    continue
+                if not trace_panel_contains_y(panel, rect.y):
+                    continue
+            return node
+
+    # Both Trace views have the same Active filters button. Focus the anchor
+    # in the requested pane, not whichever happens to be enumerated first.
+    anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
-    poll(lambda nodes: True if ("button", anchor_name) in focused_accessibles(nodes) else None,
-         f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
+    poll(lambda nodes: True if (
+        focused_in_panel(nodes, "button", anchor_name, panel)
+        if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
+    ) else None, f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
     find(target_name, role)
     last_focus = []
     for step in range(1, max_tabs + 1):
@@ -624,7 +641,7 @@ def trace_entry_value(nodes, name):
 
 
 def trace_panel_is_fixed(nodes, panel):
-    fixed_label = "One row per message · counts within current page"
+    fixed_label = "One row per message · counts over the whole retained history"
     for role, name, node in nodes:
         if role != "label" or name != fixed_label:
             continue
@@ -1355,6 +1372,115 @@ def verify_trace_columns_restart():
     print("Passed Trace column widths and order across process restart")
 
 
+def verify_canopen_virtual_network():
+    """Exercise authorization, independent nodes, real virtual SDO, and fault UI."""
+    find("CANopen", "page tab")
+    click("Virtual network", "toggle button")
+    find("Node 1", "toggle button")
+    find("Node 2", "toggle button")
+    enter("Virtual object filter", "2000:00")
+
+    def enabled(name):
+        return find(name, "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
+
+    assert not enabled("Read SDO"), "disarmed SDO read was enabled"
+    click("Authorize virtual NMT and SDO", "check box")
+    poll(lambda nodes: True if any(
+        name == "Read SDO" and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "button"
+    ) else None, "SDO did not become enabled")
+    click("NMT Start")
+    find("Operational", "label")
+    click("Inject virtual EMCY")
+    poll(lambda nodes: True if any(
+        name.startswith("Last EMCY: 0x2310") for role, name, _ in nodes if role == "label"
+    ) else None, "virtual EMCY was not reported")
+    enter("Virtual SDO value", "42")
+    click("Write SDO and verify readback")
+    find("Node 1 2000:00: before 1, requested 42, verified 42", "label")
+    click("Read SDO")
+    find("SDO upload verified: 42", "label")
+    click("Node 2", "toggle button")
+    click("Read SDO")
+    find("SDO upload verified: 2", "label")
+
+    click("Test unknown-object abort")
+    poll(lambda nodes: True if any(
+        name.startswith("Not verified: Protocol(Abort(")
+        for role, name, _ in nodes if role == "label"
+    ) else None, "server abort not shown")
+    click("Lost ACK", "toggle button")
+    enter("Virtual SDO value", "55")
+    click("Write SDO and verify readback")
+    find("Not verified: Protocol(ResponseTimeout)", "label")
+    click("Read SDO")
+    find("SDO upload verified: 55", "label")
+
+    click("Disconnect", "toggle button")
+    enter("Virtual SDO value", "56")
+    click("Write SDO and verify readback")
+    find("Not verified: Protocol(Cancelled)", "label")
+    find("Virtual device disconnected", "label")
+    poll(lambda nodes: True if any(
+        name == "Read SDO" and not node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "button"
+    ) else None, "disconnect did not revoke SDO authorization")
+    for _ in range(3):
+        click("Advance 100 ms")
+        time.sleep(0.1)
+    poll(lambda nodes: True if any(
+        name.startswith("Timeout (") for role, name, _ in nodes if role == "label"
+    ) else None, "disconnected node heartbeat did not time out")
+    poll(lambda nodes: True if any(
+        "Write 56, Disconnect: not verified" in name
+        for role, name, _ in nodes if role == "label"
+    ) else None, "failed disconnect write missing from audit")
+    click("Node 1", "toggle button")
+    click("Authorize virtual NMT and SDO", "check box")
+    click("Read SDO")
+    find("SDO upload verified: 42", "label")
+    print("Passed CANopen native virtual authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect and independent node values", flush=True)
+
+
+def verify_canopen_descriptions():
+    """Drive the installed CANopen workbench and inspect the real UI output."""
+    find("CANopen", "page tab")
+    click("Device descriptions", "toggle button")
+    path = Path(os.environ["XDG_STATE_HOME"]) / "device.eds"
+    original = path.read_bytes()
+    enter("EDS/DCF file", str(path))
+    enter("Node ID (optional for DCF)", "3")
+    click("Import description")
+    poll(lambda nodes: True if any(
+        name.startswith("Loaded: ") and "node Some(3)" in name and "0 errors" in name
+        for role, name, _ in nodes if role == "label"
+    ) else None, "EDS import did not produce the expected node and diagnostics")
+    enter("Filter object address/name", "position")
+    find("2 matching objects", "label")
+    click("PDO mapping", "toggle button")
+    click("Load configured mapping")
+    find("Original mapping: 32 bits, 4 bytes", "label")
+    enter("Test payload (hex)", "2A000000")
+    click("Decode test payload")
+    find("Decoded 1 values (synthetic payload)", "label")
+    find("1  2000:00 = 42", "label")
+    enter("Test payload (hex)", "00")
+    click("Decode test payload")
+    poll(lambda nodes: True if any(
+        "PDO decode: Length" in name for role, name, _ in nodes if role == "label"
+    ) else None, "short PDO payload was not rejected")
+    poll(lambda nodes: True if not any(
+        name == "1  2000:00 = 42" for _, name, _ in nodes
+    ) else None, "previous decoded sample survived failed decode")
+    assert path.read_bytes() == original, "read-only workbench changed the EDS"
+    print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
+    verify_canopen_virtual_network()
+    click("Live CANopen", "toggle button")
+    find("Passive monitoring — no automatic CANopen transmission.", "label")
+    find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
+    print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
+
+
 def run_on_display(binary, phase):
     global Atspi, GLib, current_app
     import gi
@@ -1399,7 +1525,8 @@ def run_on_display(binary, phase):
                 {"workflow": verify_workflow, "restart": verify_restart,
                  "trace-filters": verify_trace_filters, "corruption": verify_corruption,
                  "trace-columns-restart": verify_trace_columns_restart,
-                 "trace-preferences-restart": verify_trace_preferences_restart}[phase]()
+                 "trace-preferences-restart": verify_trace_preferences_restart,
+                 "canopen-descriptions": verify_canopen_descriptions}[phase]()
         except Exception:
             output.seek(0)
             print(output.read().decode(errors="replace"), file=sys.stderr)
@@ -1508,7 +1635,7 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels", "trace-live", "trace-loss"),
+                                             "floating-panels", "trace-live", "trace-loss", "canopen-descriptions"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1520,10 +1647,26 @@ def main():
                         help="run per-view freeze, scroll-away pause, unseen count and eviction acceptance")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
+    parser.add_argument("--canopen-descriptions", action="store_true",
+                        help="run native CANopen EDS/PDO workbench acceptance")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
+        return
+
+    if args.canopen_descriptions:
+        with TemporaryDirectory(prefix="canexus-x11-canopen-") as directory:
+            state_path = Path(directory)
+            layout = state_path / "canexus-studio" / "workspace-layout.json"
+            layout.parent.mkdir(parents=True)
+            layout.write_text(json.dumps({
+                "version": 1,
+                "root": {"kind": "tabs", "panels": ["canopen"], "active": "canopen"},
+            }), encoding="utf-8")
+            (state_path / "device.eds").write_text(
+                "[FileInfo]\nFileName=native-test.eds\n[DeviceInfo]\nGranularity=8\n[2000]\nParameterName=Position\nDataType=7\nAccessType=rw\nPDOMapping=1\nDefaultValue=$NODEID\nLowLimit=0\nHighLimit=1000\n[2001]\nParameterName=Node identity\nDataType=7\nAccessType=ro\nDefaultValue=$NODEID\n[1800]\nParameterName=TPDO communication\nObjectType=9\nSubNumber=2\n[1800sub0]\nParameterName=Highest subindex\nDataType=5\nAccessType=ro\nDefaultValue=1\n[1800sub1]\nParameterName=COB-ID\nDataType=7\nAccessType=rw\nDefaultValue=$NODEID+0x180\n[1A00]\nParameterName=TPDO mapping\nObjectType=9\nSubNumber=2\n[1A00sub0]\nParameterName=Count\nDataType=5\nAccessType=rw\nDefaultValue=1\n[1A00sub1]\nParameterName=Position mapping\nDataType=7\nAccessType=rw\nDefaultValue=0x20000020\n", encoding="utf-8")
+            run_isolated(binary, "canopen-descriptions", state_path)
         return
 
     if args.trace_filters:

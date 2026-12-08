@@ -691,6 +691,14 @@ impl TxScheduler {
         self.pending.len()
     }
 
+    /// Whether an adapter request is still valid. Unlike the bounded
+    /// cancellation notification queue, this is authoritative after expiry,
+    /// targeted withdrawal, central stop or disposal.
+    #[must_use]
+    pub fn is_request_pending(&self, request: RequestId) -> bool {
+        self.pending.contains_key(&request)
+    }
+
     /// Removes and returns up to `max` queued events, oldest first.
     pub fn drain_events(&mut self, max: usize) -> Vec<TxEvent> {
         let n = max.min(self.events.len());

@@ -1,5 +1,9 @@
 mod bus_stats;
 mod bus_stats_panel;
+mod canopen_description;
+mod canopen_live;
+mod canopen_network;
+mod canopen_panel;
 mod capture;
 mod channel_map_ui;
 mod dbc_library;
@@ -8,6 +12,7 @@ mod diagnostics;
 mod diagnostics_panel;
 mod hardware_source;
 mod import;
+mod inspector_diff;
 mod native_renderer;
 mod offline_source;
 mod plot;
@@ -27,12 +32,16 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
 mod trace_export;
 mod trace_format;
 mod trace_projection;
+mod trace_query;
+mod trace_query_view;
 mod trace_search;
+mod trace_signal_filter;
 mod trace_signals;
 mod trace_tools;
 mod trace_unseen;
@@ -40,11 +49,12 @@ mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
+mod tx_service;
 mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    event::{EventDirection, Observed},
+    event::{EventDirection, Observed, RawEventId},
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
@@ -58,9 +68,10 @@ use craft_ui::{
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use trace_controls::{Column, ModeControls, TraceControls};
 use trace_format::{NumberBase, TimeMode, ViewContext};
@@ -72,6 +83,7 @@ enum Panel {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Canopen,
     Signals,
     Plot,
     Send,
@@ -85,6 +97,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
         Panel::Diagnostics => "Diagnostics",
+        Panel::Canopen => "CANopen",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
         Panel::Send => "Send",
@@ -145,6 +158,8 @@ struct Trace {
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    /// Immutable user-selected comparison frame, scoped to this view/session.
+    diff_reference: Option<Observed<CanFrame>>,
     /// Bus-event display state of this view (REQ-TRACE-019).
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
@@ -166,6 +181,12 @@ struct Trace {
     tools: trace_tools::TraceTools,
     /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
     expansion: trace_signals::Expansion,
+    /// Whole-history query of this view (REQ-TRACE-048/051).
+    query: trace_query_view::ViewQuery,
+    /// Whether the last frame was served by the query.
+    query_active: bool,
+    /// Bookmarks shared by both views (REQ-TRACE-020).
+    bookmarks: trace_bookmarks::Shared,
 }
 
 impl Default for Trace {
@@ -176,6 +197,7 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            diff_reference: None,
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
@@ -187,6 +209,9 @@ impl Default for Trace {
             delta_scratch: Default::default(),
             tools: Default::default(),
             expansion: Default::default(),
+            query: Default::default(),
+            query_active: false,
+            bookmarks: trace_bookmarks::BookmarkStore::shared(),
         }
     }
 }
@@ -247,18 +272,35 @@ impl Trace {
     /// Rows of the current view without DBC names or a measurement start.
     #[cfg(test)]
     fn rows<'a>(&self, snapshot: &'a Snapshot) -> Result<Vec<TraceRow<'a>>, &'static str> {
-        self.rows_in(snapshot, &ViewContext::default())
+        self.rows_in(snapshot, 0, &ViewContext::default())
     }
 
-    /// Projects, filters and sorts the current page. DBC names are looked up
+    /// Rows of view `index`. With a whole-history query the snapshot already
+    /// holds the filtered, sorted and aggregated page; otherwise this
+    /// projects, filters and sorts the current page. DBC names are looked up
     /// only while a Name filter or sort needs them.
     fn rows_in<'a>(
         &self,
         snapshot: &'a Snapshot,
+        index: usize,
         ctx: &ViewContext<'_>,
     ) -> Result<Vec<TraceRow<'a>>, &'static str> {
         let controls = self.controls.get(self.mode);
-        let filters = controls.parse_filters()?;
+        controls.parse_filters()?;
+        if let Some(query) = &snapshot.query[index] {
+            return Ok(snapshot
+                .rows
+                .iter()
+                .zip(query.stats.iter())
+                .map(|(event, stat)| TraceRow {
+                    event,
+                    first_sequence: stat.first_sequence,
+                    count: stat.count,
+                    cycle_ticks: stat.cycle_ticks,
+                    delta_ns: stat.delta_ns,
+                })
+                .collect());
+        }
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
         if self.mode == TraceMode::Chronological
             && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
@@ -268,6 +310,8 @@ impl Trace {
                 &mut self.delta_scratch.borrow_mut(),
             );
         }
+        // Page path only: the signal filter decodes at most one page here.
+        let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -299,6 +343,19 @@ impl Trace {
             rows.reverse();
         }
         Ok(rows)
+    }
+
+    /// Selects an exact raw observation without substituting a Fixed aggregate.
+    fn select_exact_plot_sample(&mut self, snapshot: &Snapshot, id: RawEventId) -> bool {
+        if self.mode != TraceMode::Chronological {
+            return false;
+        }
+        let Some(event) = snapshot.rows.iter().find(|event| event.id == id) else {
+            return false;
+        };
+        self.selected = Some(*event);
+        self.bus_events.selected = None;
+        true
     }
 
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
@@ -371,7 +428,10 @@ fn apply_saved_trace_preferences(
 fn has_active_filters(trace: &Trace) -> bool {
     [TraceMode::Chronological, TraceMode::Fixed]
         .into_iter()
-        .any(|mode| !active_filter_columns(trace.controls.get(mode), mode).is_empty())
+        .any(|mode| {
+            !active_filter_columns(trace.controls.get(mode), mode).is_empty()
+                || trace.controls.get(mode).signal_filter_active()
+        })
 }
 
 fn delete_selected_preset(
@@ -406,6 +466,10 @@ struct Panels<'a> {
     /// Trace panel whose header freeze button was clicked this frame.
     freeze_toggle: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    canopen: &'a mut canopen_panel::CanopenPanel,
+    canopen_live: &'a canopen_live::Snapshot,
+    canopen_capture_active: bool,
+    canopen_read: &'a send_engine::canopen::SdoStatus,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -413,6 +477,7 @@ struct Panels<'a> {
     trigger_link: Option<TriggerLink>,
     trigger_last: Option<TriggerLink>,
     trigger_jump: &'a mut Option<u64>,
+    plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
 }
@@ -480,8 +545,21 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Canopen => self.canopen.show(
+                ui,
+                self.canopen_live,
+                self.canopen_capture_active,
+                self.canopen_read,
+                self.tx.as_ref(),
+            ),
             Panel::Signals => self.signals.show_explorer(ui),
-            Panel::Plot => self.signals.show_plot(ui),
+            Panel::Plot => {
+                self.signals.show_plot(ui);
+                if let Some(request) = self.signals.take_inspection() {
+                    *self.plot_jump = Some(request);
+                    ui.ctx().request_repaint();
+                }
+            }
             Panel::Send => self
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
@@ -517,6 +595,7 @@ impl DockContent<Panel> for Panels<'_> {
                     origins: Some(&snapshot.time_origins),
                     dbc: self.signals.dbc_library().slots(),
                     base: trace.controls.display.base,
+                    zone: trace_format::Zone::for_view(trace.controls.display.utc),
                     ..ViewContext::default()
                 };
                 if let Some(event) = trace.bus_events.selected {
@@ -534,6 +613,20 @@ impl DockContent<Panel> for Panels<'_> {
                     if clear_selection {
                         trace.selected = None;
                     }
+                    if let Some(event) = trace.inspected_frame(snapshot).copied() {
+                        let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
+                        trace.bookmarks.borrow_mut().action_button(
+                            ui,
+                            *self.inspector_source,
+                            &event,
+                            rel,
+                        );
+                        inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                        if ui.button("Show exact frame in Plot").clicked() {
+                            self.signals.focus_frame(&event);
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 }
                 ui.label(format!("Following {}", name));
             }
@@ -546,6 +639,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
             Panel::Diagnostics => "Diagnostics",
+            Panel::Canopen => "CANopen",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
             Panel::Send => "Send",
@@ -562,6 +656,13 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// The Comparison Trace starts with its filter row collapsed so about six frame
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
+
+/// Whether filters and Fixed counts of view `index` cover the whole retained
+/// history: a query serves it, or nothing is retained yet (for example right
+/// after a restart) so page and history are the same empty set.
+fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
+    snapshot.query[index].is_some() || snapshot.retained == 0
+}
 
 /// Accessible name of the Comparison Trace filter toggle; it reports the active count.
 fn comparison_filters_accessible_name(active: usize) -> String {
@@ -590,6 +691,11 @@ impl Panels<'_> {
         index: usize,
         frozen: bool,
     ) {
+        if let Some(query) = snapshot.query[index].clone() {
+            Self::query_page_controls(ui, &query.state, trace, frozen);
+            Self::gap_labels(ui, &snapshot.gaps[index]);
+            return;
+        }
         let pending = snapshot.anchors[index] != trace.page_anchor;
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
@@ -627,7 +733,11 @@ impl Panels<'_> {
         } else if snapshot.retained != 0 {
             ui.label("Requested range unavailable; Jump to Live");
         }
-        let gaps = &snapshot.gaps[index];
+        Self::gap_labels(ui, &snapshot.gaps[index]);
+    }
+
+    /// Labels of unavailable disk ranges, summarised past a few.
+    fn gap_labels(ui: &mut egui::Ui, gaps: &[canexus_core::trace_spill::SpillGap]) {
         for gap in gaps.iter().take(spill_pages::MAX_GAP_LABELS) {
             ui.label(spill_pages::gap_label(gap));
         }
@@ -636,6 +746,48 @@ impl Panels<'_> {
                 "+{} more gaps",
                 gaps.len() - spill_pages::MAX_GAP_LABELS
             ));
+        }
+    }
+
+    /// Paging row of a view backed by a whole-history query: the same two
+    /// buttons step through the pages of the sorted result.
+    fn query_page_controls(
+        ui: &mut egui::Ui,
+        state: &trace_query_view::QueryState,
+        trace: &mut Trace,
+        frozen: bool,
+    ) {
+        let ready = state.searching.is_none() && !state.loading_page;
+        if ui
+            .add_enabled(
+                !frozen && ready && state.page > 0,
+                egui::Button::new("Older page"),
+            )
+            .clicked()
+        {
+            trace.query.go_page(-1);
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        if ui
+            .add_enabled(
+                !frozen && ready && state.page + 1 < state.pages,
+                egui::Button::new("Newer page"),
+            )
+            .clicked()
+        {
+            trace.query.go_page(1);
+            trace.controls.get_mut(trace.mode).follow = false;
+        }
+        ui.label(state.headline());
+        for warning in state.warnings() {
+            ui.label(warning);
+        }
+        if frozen {
+            ui.label("Frozen: filter and sort changes apply after Resume.");
+        }
+        let stale = state.newer_events > 0 || state.released > 0;
+        if !state.auto_refresh && stale && ui.button("Refresh search").clicked() {
+            trace.query.request_refresh();
         }
     }
 
@@ -652,7 +804,11 @@ impl Panels<'_> {
         ui.horizontal_wrapped(|ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
-            Self::page_controls(ui, snapshot, trace, page_index, frozen);
+            // The paging status shows a varying number of labels (query
+            // warnings, gaps, wrapped lines). A scope consumes exactly one
+            // automatic id, so the mode toggles and later controls keep stable
+            // ids, and accessibility actions aimed at them are not lost.
+            ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
             ui.separator();
             let chronological =
                 ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
@@ -688,7 +844,11 @@ impl Panels<'_> {
                 }
             }
             if trace.mode == TraceMode::Fixed {
-                ui.label("One row per message · counts within current page");
+                ui.label(if whole_history_scope(snapshot, page_index) {
+                    "One row per message · counts over the whole retained history"
+                } else {
+                    "One row per message · counts within current page"
+                });
             }
             ui.label(format!("Matching rows: {}", trace.matching_rows));
             if let Some(text) = &trace.unseen_label {
@@ -712,7 +872,8 @@ impl Panels<'_> {
                 }
             }
             let controls = trace.controls.get_mut(mode);
-            let active = active_filter_columns(controls, mode).len();
+            let active = active_filter_columns(controls, mode).len()
+                + usize::from(controls.signal_filter_active());
             let toggle = ui.selectable_label(
                 trace.filters_open,
                 filters_toggle_label(trace.filters_open, active),
@@ -741,6 +902,7 @@ impl Panels<'_> {
             );
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
+            trace.bookmarks.borrow_mut().toolbar(ui, *panel);
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
@@ -770,7 +932,14 @@ impl Panels<'_> {
             let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
-                ui.label("Current page");
+                ui.label(
+                    if whole_history_scope(snapshot, usize::from(*panel == Panel::ComparisonTrace))
+                    {
+                        "Whole history"
+                    } else {
+                        "Current page"
+                    },
+                );
                 for (label, value, hint) in [
                     ("CAN ID", &mut controls.id, "ID/range/mask"),
                     (
@@ -850,6 +1019,35 @@ impl Panels<'_> {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
+                // Last in the row and only with a DBC (or a saved filter), so
+                // the default cell order, Tab counts and accessible names stay
+                // as they were. The scope keeps later auto-ids stable whether
+                // or not the widgets (and the error label) exist.
+                ui.scope(|ui| {
+                    if dbc.is_empty() && !controls.signal_filter_active() {
+                        return;
+                    }
+                    let label = ui.label("Signal filter").on_hover_text(
+                        "[Message.]Signal <op> <value>, op = != < <= > >= or a range, e.g. EngineSpeed > 1000, Gear = \"Drive\", Motor.Temp 20..80. Searches the whole history with the loaded DBC.",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut controls.signal)
+                            .char_limit(trace_signal_filter::SIGNAL_FILTER_MAX)
+                            .hint_text("Signal > value")
+                            .desired_width(180.0),
+                    )
+                    .labelled_by(label.id);
+                    if let Some(error) = controls.signal_filter_error(dbc) {
+                        let color = ui.visuals().error_fg_color;
+                        ui.label(
+                            egui::RichText::new(format!("{error}; the view is not filtered by it"))
+                                .small()
+                                .color(color),
+                        );
+                    } else if let Some(note) = controls.signal_filter_note(dbc) {
+                        ui.label(egui::RichText::new(note).small());
+                    }
+                });
             });
         }
         let columns_open = trace.columns_open;
@@ -942,6 +1140,12 @@ impl Panels<'_> {
                             ui.selectable_value(&mut display.time_mode, mode, mode.label());
                         }
                     });
+                if display.time_mode == TimeMode::Absolute {
+                    ui.checkbox(&mut display.utc, "UTC").on_hover_text(
+                        "Show wall-clock time in UTC instead of the host's local zone. \
+                         ASC dates carry no zone and are shown as written.",
+                    );
+                }
                 ui.label("ID and data");
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
                 ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
@@ -1117,7 +1321,7 @@ impl Panels<'_> {
             ui.separator();
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
-                wall: None,
+                zone: trace_format::Zone::for_view(trace.controls.display.utc),
                 dbc,
                 time_mode: if mode == TraceMode::Fixed && trace.controls.display.time_mode == TimeMode::Delta {
                     // "Previous displayed row" only has a meaning in time order.
@@ -1128,7 +1332,7 @@ impl Panels<'_> {
                 base: trace.controls.display.base,
                 previous: None,
             };
-            let rows = match trace.rows_in(snapshot, &view) {
+            let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
                 Err(error) => {
                     trace.matching_rows = 0;
@@ -1136,8 +1340,14 @@ impl Panels<'_> {
                     return;
                 }
             };
-            if trace.matching_rows != rows.len() {
-                trace.matching_rows = rows.len();
+            // Whole-history results report all matches, not the page's rows.
+            let matching = snapshot.query[usize::from(*panel == Panel::ComparisonTrace)]
+                .as_ref()
+                .map_or(rows.len(), |query| {
+                    usize::try_from(query.state.total_matches).unwrap_or(usize::MAX)
+                });
+            if trace.matching_rows != matching {
+                trace.matching_rows = matching;
                 ui.ctx().request_repaint();
             }
             trace.tools.selection.sync_mode(mode);
@@ -1151,8 +1361,17 @@ impl Panels<'_> {
                     rows: &rows,
                     columns: &row_columns,
                     view: &view,
+                    controls: Some(trace.controls.get(mode)),
                 },
             );
+            {
+                let selected = trace
+                    .selected
+                    .as_ref()
+                    .map(|event| (event, trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp))));
+                let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
+                trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
+            }
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
             let descending = trace.controls.get(mode).descending;
@@ -1314,12 +1533,30 @@ impl Panels<'_> {
                                     trace.bus_events.selected = None;
                                     *inspector_source = *panel;
                                 }
+                                if trace
+                                    .bookmarks
+                                    .borrow()
+                                    .contains(event.id.source.get(), event.id.sequence)
+                                {
+                                    trace_bookmarks::paint_marker(ui, response.rect);
+                                }
                                 response
                             } else {
                                 ui.add_sized(
                                     [width, 25.0],
                                     egui::Label::new(text).sense(egui::Sense::CLICK),
                                 )
+                            };
+                            let response = if column == Column::Time
+                                && view.time_mode == TimeMode::Absolute
+                            {
+                                response.on_hover_ui(|ui| {
+                                    if let Some(tip) = view.time_hover(&event.timestamp) {
+                                        ui.label(tip);
+                                    }
+                                })
+                            } else {
+                                response
                             };
                             if response.clicked() {
                                 let kind = trace_tools::ClickKind::from_modifiers(
@@ -1371,6 +1608,10 @@ impl Panels<'_> {
                                 trace
                                     .tools
                                     .context_items(ui, &rows, &row_columns, &base);
+                                let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
+                                if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
+                                    ui.close();
+                                }
                             });
                         }
                     });
@@ -1411,17 +1652,25 @@ fn active_filter_columns(
 
 fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
     let active = active_filter_columns(controls, mode);
-    ui.menu_button(format!("Active filters: {}", active.len()), |ui| {
-        if active.is_empty() {
-            ui.label("No active view filters");
-        }
-        for &&(column, label, _) in &active {
-            if ui.button(format!("Clear {label} filter")).clicked() {
-                controls.clear_column_filter(column);
+    let signal = controls.signal_filter_active();
+    ui.menu_button(
+        format!("Active filters: {}", active.len() + usize::from(signal)),
+        |ui| {
+            if active.is_empty() && !signal {
+                ui.label("No active view filters");
+            }
+            if signal && ui.button("Clear Signal filter").clicked() {
+                controls.signal.clear();
                 ui.close();
             }
-        }
-    });
+            for &&(column, label, _) in &active {
+                if ui.button(format!("Clear {label} filter")).clicked() {
+                    controls.clear_column_filter(column);
+                    ui.close();
+                }
+            }
+        },
+    );
 }
 
 fn column_filter_menu(
@@ -1481,7 +1730,7 @@ fn column_tooltip(column: Column) -> &'static str {
             "Seconds since the first frame of the capture; \"~\" marks a clock without a known first frame or with a discontinuity. In Delta mode the value is the time since the previous displayed frame row (bus event rows are skipped and show a dash); it follows display order and is negative when a later row is shown first.\n"
         }
         Column::Delta => {
-            "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence in this page; the delta restarts at page boundaries.\n"
+            "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
         }
         _ => "",
     }
@@ -1689,6 +1938,14 @@ fn inspector(
     false
 }
 
+/// One outstanding page request, bound to the decoded dataset and Trace view.
+struct PendingPlotJump {
+    panel: Panel,
+    id: RawEventId,
+    generation: u64,
+    deadline: Instant,
+}
+
 struct App {
     layout: Layout<Panel>,
     layout_path: Option<PathBuf>,
@@ -1700,7 +1957,11 @@ struct App {
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
+    canopen: canopen_panel::CanopenPanel,
+    canopen_live: canopen_live::Snapshot,
+    canopen_read: send_engine::canopen::SdoStatus,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
@@ -1887,6 +2148,7 @@ impl App {
             column_presets,
             trace_preferences,
             comparison_preferences,
+            plot_preferences,
             layout_message,
         ) = match layout_path.as_deref().map(workspace_layout::load) {
             Some(Ok(Some(saved))) => (
@@ -1896,6 +2158,7 @@ impl App {
                 saved.column_presets,
                 saved.trace_preferences,
                 saved.comparison_preferences,
+                saved.plot_preferences,
                 None,
             ),
             Some(Err(error)) => (
@@ -1905,6 +2168,7 @@ impl App {
                 Vec::new(),
                 None,
                 None,
+                None,
                 Some(format!("Unable to load saved layout: {error}")),
             ),
             _ => (
@@ -1912,6 +2176,7 @@ impl App {
                 workspace_layout::TraceColumns::default(),
                 workspace_layout::TraceColumns::default(),
                 Vec::new(),
+                None,
                 None,
                 None,
                 None,
@@ -1935,7 +2200,11 @@ impl App {
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
+            pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            canopen: canopen_panel::CanopenPanel::default(),
+            canopen_live: canopen_live::Snapshot::default(),
+            canopen_read: send_engine::canopen::SdoStatus::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
@@ -1973,6 +2242,22 @@ impl App {
             trace_preferences,
             comparison_preferences,
         );
+        app.signals
+            .restore_plot_preferences(plot_preferences.unwrap_or_default());
+        // Both views share one bookmark list; the file lives next to the
+        // workspace layout (never in an ECU project) and is skipped in smoke
+        // and preview runs, which have no layout path.
+        app.comparison_trace.bookmarks = Rc::clone(&app.trace.bookmarks);
+        if let Some(directory) = app.layout_path.as_deref().and_then(Path::parent) {
+            let problem = app
+                .trace
+                .bookmarks
+                .borrow_mut()
+                .attach_file(directory.join(trace_bookmarks::FILE_NAME));
+            if let Some(problem) = problem {
+                app.trace.bookmarks.borrow_mut().notify(problem);
+            }
+        }
         if smoke || preview_mode.is_some() {
             app.start();
         }
@@ -2012,6 +2297,7 @@ impl App {
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Canopen, "Hide CANopen", "Show CANopen"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
             (Panel::Send, "Hide Send", "Show Send"),
@@ -2045,7 +2331,34 @@ impl App {
         }
     }
 
+    fn hardware_request(&self) -> Result<hardware_source::HardwareRequest, String> {
+        match self.project.hardware_setup()? {
+            Some((project, mappings)) => self.hardware.project_request_with_modes(
+                project,
+                mappings,
+                self.project.hardware_setup_revision(),
+            ),
+            None => self.hardware.request(),
+        }
+    }
+
     fn start(&mut self) {
+        let hardware_request = if self.source_choice == SourceChoice::Vector {
+            Some(self.hardware_request())
+        } else {
+            None
+        };
+        self.hardware.clear_project_modes();
+        let source = match hardware_request {
+            None => capture::CaptureSource::Virtual,
+            Some(result) => match result {
+                Ok(request) => capture::CaptureSource::Hardware(request),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
+        };
         let manager = match &self.resource_manager {
             Ok(manager) => manager.clone(),
             Err(error) => {
@@ -2063,22 +2376,18 @@ impl App {
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
         self.spill_pager.invalidate();
+        self.trace.query.reset();
+        self.comparison_trace.query.reset();
         self.reset_session_view();
         self.signals.reset_session();
+        self.trace.bookmarks.borrow_mut().begin_live_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
+        self.canopen_live = canopen_live::Snapshot::default();
+        self.canopen_read = send_engine::canopen::SdoStatus::default();
+        self.canopen.reset_live_session();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
-        let source = match self.source_choice {
-            SourceChoice::Virtual => capture::CaptureSource::Virtual,
-            SourceChoice::Vector => match self.hardware.request() {
-                Ok(request) => capture::CaptureSource::Hardware(request),
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
-            },
-        };
         match Capture::start_with_source(
             Arc::clone(&self.output),
             manager,
@@ -2100,7 +2409,7 @@ impl App {
         if id == CommandId::StartCapture
             && self.capture.is_none()
             && self.source_choice == SourceChoice::Vector
-            && self.hardware.start_blocker().is_some()
+            && self.hardware_request().is_err()
         {
             return Some("Complete the Vector channel setup below first.");
         }
@@ -2131,14 +2440,17 @@ impl App {
             CommandId::SaveLayout => {
                 let path = self.layout_path.as_deref().expect("availability checked");
                 self.layout_message = Some(
-                    match workspace_layout::save_with_trace_preferences(
+                    match workspace_layout::save_with_preferences(
                         path,
                         &self.layout,
                         &self.trace.columns,
                         &self.comparison_trace.columns,
                         &self.column_presets,
-                        Some(&self.trace.controls.preferences()),
-                        Some(&self.comparison_trace.controls.preferences()),
+                        (
+                            Some(&self.trace.controls.preferences()),
+                            Some(&self.comparison_trace.controls.preferences()),
+                            Some(self.signals.plot_preferences()),
+                        ),
                     ) {
                         Ok(()) => "Layout saved".into(),
                         Err(error) => format!("Unable to save layout: {error}"),
@@ -2159,6 +2471,8 @@ impl App {
                             saved.trace_preferences,
                             saved.comparison_preferences,
                         );
+                        self.signals
+                            .restore_plot_preferences(saved.plot_preferences.unwrap_or_default());
                         self.trace.selected_preset.clear();
                         self.comparison_trace.selected_preset.clear();
                         self.preset_message = None;
@@ -2340,14 +2654,23 @@ impl App {
     /// Freezes or resumes one Trace view (0 primary, 1 comparison) from the
     /// live snapshot. The other view, capture and recording are untouched.
     fn toggle_freeze(&mut self, view: usize, live: &Snapshot) {
-        let slot = &mut self.frozen[view];
-        *slot = if slot.is_some() {
-            None
-        } else if view == 0 {
-            Some(live.clone())
+        if self.frozen[view].is_some() {
+            self.frozen[view] = None;
+            return;
+        }
+        let mut frozen = if view == 0 {
+            live.clone()
         } else {
-            Some(live.comparison_view())
+            live.comparison_view()
         };
+        // A freeze taken while a search runs keeps the last finished page.
+        let trace = if view == 0 {
+            &self.trace
+        } else {
+            &self.comparison_trace
+        };
+        trace.query.patch_frozen(&mut frozen, view);
+        self.frozen[view] = Some(frozen);
     }
 
     fn jump_to_live(&mut self, panel: Panel) {
@@ -2357,6 +2680,7 @@ impl App {
             Panel::ComparisonTrace => &mut self.comparison_trace,
             Panel::Inspector
             | Panel::Diagnostics
+            | Panel::Canopen
             | Panel::Signals
             | Panel::Plot
             | Panel::Send
@@ -2370,9 +2694,191 @@ impl App {
 
     /// Shows the primary Trace page starting at a bookmarked sequence.
     fn show_sequence(&mut self, sequence: u64) {
-        self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
-        self.trace.controls.get_mut(self.trace.mode).follow = false;
-        self.frozen[0] = None;
+        self.show_sequence_in(Panel::Trace, sequence);
+    }
+
+    /// Pages the given Trace view to `sequence`, pausing Follow for that view
+    /// only (shared by trigger jumps and bookmark jumps).
+    fn show_sequence_in(&mut self, panel: Panel, sequence: u64) {
+        let view = usize::from(panel == Panel::ComparisonTrace);
+        let trace = if view == 1 {
+            &mut self.comparison_trace
+        } else {
+            &mut self.trace
+        };
+        trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
+        trace.controls.get_mut(trace.mode).follow = false;
+        self.frozen[view] = None;
+    }
+
+    /// Pages an independent chronological view without changing its filters
+    /// or silently unfreezing it. The exact source/sequence is checked again
+    /// when the asynchronous page is available.
+    fn request_plot_jump(&mut self, snapshot: &Snapshot, request: (u64, RawEventId)) {
+        self.pending_plot_jump = None;
+        let (generation, id) = request;
+        if self.signals.data_generation() != Some(generation) {
+            self.signals
+                .report_link("Raw frame navigation cancelled; dataset changed.");
+            return;
+        }
+        let retained = snapshot
+            .oldest
+            .zip(snapshot.newest)
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&id.sequence));
+        if !retained {
+            self.signals.report_link(
+                "Raw frame is outside retained Trace history. For offline data, seek and replay that interval.",
+            );
+            return;
+        }
+        let target = [Panel::Trace, Panel::ComparisonTrace]
+            .into_iter()
+            .find(|panel| {
+                let view = usize::from(*panel == Panel::ComparisonTrace);
+                let trace = if view == 0 {
+                    &self.trace
+                } else {
+                    &self.comparison_trace
+                };
+                self.layout.contains(panel)
+                    && trace.mode == TraceMode::Chronological
+                    && self.frozen[view].is_none()
+                    && snapshot.query[view].is_none()
+                    && !has_active_filters(trace)
+            });
+        let Some(panel) = target else {
+            // Frozen or filtered views may still inspect an exact frame already
+            // in their displayed page, without changing filters or Follow.
+            let primary = self.frozen[0].as_ref().unwrap_or(snapshot);
+            let comparison = self.frozen[1]
+                .clone()
+                .unwrap_or_else(|| snapshot.comparison_view());
+            if self.layout.contains(&Panel::Trace)
+                && self.trace.select_exact_plot_sample(primary, id)
+            {
+                self.inspector_source = Panel::Trace;
+                self.signals
+                    .report_link("Exact raw frame selected in Trace Inspector.");
+                return;
+            }
+            if self.layout.contains(&Panel::ComparisonTrace)
+                && self
+                    .comparison_trace
+                    .select_exact_plot_sample(&comparison, id)
+            {
+                self.inspector_source = Panel::ComparisonTrace;
+                self.signals
+                    .report_link("Exact raw frame selected in Comparison Trace Inspector.");
+                return;
+            }
+            self.signals.report_link(
+                "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
+            );
+            return;
+        };
+        self.show_sequence_in(panel, id.sequence);
+        self.pending_plot_jump = Some(PendingPlotJump {
+            panel,
+            id,
+            generation,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        self.signals.report_link("Loading exact raw frame…");
+    }
+
+    fn poll_plot_jump(&mut self, snapshot: &Snapshot) {
+        let Some(request) = self.pending_plot_jump.take() else {
+            return;
+        };
+        let view = usize::from(request.panel == Panel::ComparisonTrace);
+        let trace = if view == 0 {
+            &mut self.trace
+        } else {
+            &mut self.comparison_trace
+        };
+        let anchor = SequenceAnchor::AtOrAfter(request.id.sequence);
+        if self.signals.data_generation() != Some(request.generation)
+            || trace.page_anchor != anchor
+            || trace.mode != TraceMode::Chronological
+            || self.frozen[view].is_some()
+            || snapshot.query[view].is_some()
+            || !self.layout.contains(&request.panel)
+            || has_active_filters(trace)
+        {
+            self.signals
+                .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+            return;
+        }
+        if snapshot.anchors[view] != anchor {
+            if Instant::now() < request.deadline {
+                self.pending_plot_jump = Some(request);
+            } else {
+                self.signals
+                    .report_link("Exact raw frame page was not available.");
+            }
+            return;
+        }
+        let page = if view == 0 {
+            snapshot.clone()
+        } else {
+            snapshot.comparison_view()
+        };
+        if trace.select_exact_plot_sample(&page, request.id) {
+            self.inspector_source = request.panel;
+            self.signals
+                .report_link("Exact raw frame selected in Trace Inspector.");
+        } else {
+            self.signals
+                .report_link("Exact raw frame unavailable in the retained page.");
+        }
+    }
+
+    /// Runs a pending bookmark jump and saves changed bookmarks.
+    fn apply_bookmark_requests(&mut self, snapshot: &Snapshot) {
+        let bookmarks = Rc::clone(&self.trace.bookmarks);
+        let request = bookmarks.borrow_mut().take_jump();
+        if let Some(request) = request {
+            let view = usize::from(request.panel == Panel::ComparisonTrace);
+            // A frozen view keeps its freeze, and a whole-history query is
+            // not paged by sequence: say so and leave Follow and freeze alone.
+            if self.frozen[view].is_some() {
+                bookmarks
+                    .borrow_mut()
+                    .notify_in(request.panel, "Resume the view to jump to this bookmark.");
+                bookmarks.borrow_mut().flush();
+                return;
+            }
+            if snapshot.query[view].is_some() {
+                bookmarks.borrow_mut().notify_in(
+                    request.panel,
+                    "Clear filters/sort to jump to this bookmark.",
+                );
+                bookmarks.borrow_mut().flush();
+                return;
+            }
+            let retention = trace_bookmarks::Retention {
+                ram_oldest: snapshot.oldest,
+                ram_newest: snapshot.newest,
+                spill_oldest: snapshot
+                    .spill
+                    .as_ref()
+                    .and_then(|spill| spill.stats().oldest_sequence),
+                replay: self.recording.is_offline_open(),
+            };
+            match trace_bookmarks::resolve(request.sequence, &retention) {
+                trace_bookmarks::JumpTarget::Ram(sequence)
+                | trace_bookmarks::JumpTarget::Spilled(sequence) => {
+                    self.show_sequence_in(request.panel, sequence);
+                }
+                other => {
+                    if let Some(text) = other.failure_text() {
+                        bookmarks.borrow_mut().notify_in(request.panel, text);
+                    }
+                }
+            }
+        }
+        bookmarks.borrow_mut().flush();
     }
 
     fn apply_view_change(&mut self, change: recording_ui::ViewChange) {
@@ -2380,12 +2886,21 @@ impl App {
             recording_ui::ViewChange::SourceSwitched => {
                 self.reset_session_view();
                 self.signals.reset_session();
+                self.trace.bookmarks.borrow_mut().switch_scope(
+                    self.recording.offline_identity().cloned().map_or(
+                        trace_bookmarks::Scope::Live,
+                        trace_bookmarks::Scope::Recording,
+                    ),
+                );
             }
             // A seek clears the replay window: old page anchors would be empty.
             recording_ui::ViewChange::Seeked => {
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
-                // The replay window changed; an old reference would miscount.
+                // The replay window changed; old comparison references are invalid.
+                self.pending_plot_jump = None;
+                self.trace.diff_reference = None;
+                self.comparison_trace.diff_reference = None;
                 self.trace.reset_unseen();
                 self.comparison_trace.reset_unseen();
             }
@@ -2393,8 +2908,11 @@ impl App {
     }
 
     fn reset_session_view(&mut self) {
+        self.pending_plot_jump = None;
         self.trace.selected = None;
         self.comparison_trace.selected = None;
+        self.trace.diff_reference = None;
+        self.comparison_trace.diff_reference = None;
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
         self.trace.tools.reset_session();
@@ -2418,11 +2936,15 @@ impl eframe::App for App {
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
             self.bus_stats = capture.bus_statistics();
+            self.canopen_live = capture.canopen_snapshot();
+            self.canopen_read = capture.tx().canopen_status();
         }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {
                 self.bus_stats = capture.bus_statistics();
+                self.canopen_live = capture.canopen_snapshot();
+                self.canopen_read = capture.tx().canopen_status();
             }
             self.capture = None;
         }
@@ -2459,7 +2981,51 @@ impl eframe::App for App {
             [self.trace.page_anchor, self.comparison_trace.page_anchor],
             Some(ui.ctx()),
         );
-        let preview_frame = self.preview && !self.preview_ready && snapshot.rows.len() >= 16;
+        // Raw retained rows before a query replaces the page (Fixed shows one
+        // row per identity, which can be fewer than the preview threshold).
+        let raw_rows = snapshot.rows.len();
+        let dbc_slots = self.signals.dbc_library().slots();
+        for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .enumerate()
+        {
+            let mode = trace.mode;
+            let controls = trace.controls.get(mode);
+            let input = trace_query_view::SyncInput {
+                controls,
+                mode,
+                delta_visible: trace.columns.visible(Column::Delta),
+                dbc: dbc_slots,
+                follow_tail: mode == TraceMode::Chronological
+                    && controls.follow
+                    && controls.sort == Column::Sequence
+                    && !controls.descending,
+                frozen: self.frozen[index].is_some(),
+            };
+            trace
+                .query
+                .sync(&input, &mut snapshot, index, Some(ui.ctx()));
+            // A query taking over replaces the sequence page and its
+            // unseen-event reference.
+            let active = snapshot.query[index].is_some();
+            if active && !trace.query_active {
+                trace.page_anchor = SequenceAnchor::Latest;
+                trace.reset_unseen();
+            }
+            trace.query_active = active;
+        }
+        self.poll_plot_jump(&snapshot);
+        // The preview is ready once enough frames were captured and, after the
+        // capture stopped, the primary view's query (if any) has settled.
+        let query_settled = snapshot.query[0].as_ref().is_none_or(|query| {
+            query.state.searching.is_none()
+                && !query.state.loading_page
+                && !snapshot.rows.is_empty()
+        });
+        let preview_frame = self.preview
+            && !self.preview_ready
+            && raw_rows >= 16
+            && (self.capture.is_some() || query_settled);
         if preview_frame {
             if let Some(capture) = &mut self.capture {
                 capture.stop();
@@ -2498,6 +3064,9 @@ impl eframe::App for App {
                     .response
                     .on_hover_text("Frame source of the next capture");
             });
+            if before != self.source_choice {
+                self.hardware.clear_project_modes();
+            }
             if before != self.source_choice
                 && self.source_choice == SourceChoice::Vector
                 && self.hardware.is_idle()
@@ -2548,7 +3117,29 @@ impl eframe::App for App {
         });
         ui.horizontal_wrapped(|ui| self.layout_controls(ui));
         if self.source_choice == SourceChoice::Vector {
-            self.hardware.ui(ui, self.capture.is_some());
+            match self.project.hardware_setup() {
+                Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
+                setup => {
+                    self.hardware.discovery_ui(ui, self.capture.is_some());
+                    if self.capture.is_some() {
+                        ui.label("Project measurement setup locked during capture.");
+                    } else {
+                        match setup {
+                            Ok(Some((project, mappings))) => self.hardware.project_setup_ui(
+                                ui,
+                                project,
+                                mappings,
+                                self.project.hardware_setup_revision(),
+                            ),
+                            Err(error) => {
+                                self.hardware.clear_project_modes();
+                                ui.label(error);
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
         }
         // One health line per hardware channel: phase, bus state, overflow
         // and transmit counters.
@@ -2580,12 +3171,18 @@ impl eframe::App for App {
             &recording_base,
         ) {
             self.spill_pager.invalidate();
+            self.trace.query.reset();
+            self.comparison_trace.query.reset();
         }
-        self.project.toolbar(
-            ui,
-            self.signals.project_notes(),
-            self.signals.project_dbc_count(),
-        );
+        let project_locked = self.capture.is_some() && self.source_choice == SourceChoice::Vector;
+        ui.add_enabled_ui(!project_locked, |ui| {
+            self.project.toolbar(
+                ui,
+                self.signals.project_notes(),
+                self.signals.project_dbc_count(),
+                self.hardware.discovered_channels(),
+            );
+        });
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
@@ -2620,6 +3217,27 @@ impl eframe::App for App {
                 Err(error) => {
                     ui.label(error);
                 }
+            }
+            let (held, peak) = snapshot
+                .query
+                .iter()
+                .flatten()
+                .fold((0, 0), |(held, peak), query| {
+                    (
+                        held + query.state.memory_bytes,
+                        peak + query.state.peak_bytes,
+                    )
+                });
+            if held > 0 {
+                const MIB: f64 = 1024.0 * 1024.0;
+                ui.label(format!(
+                    "Search index {:.1} MiB (scan peak {:.1})",
+                    held as f64 / MIB,
+                    peak as f64 / MIB
+                ))
+                .on_hover_text(
+                    "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
+                );
             }
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
@@ -2669,15 +3287,18 @@ impl eframe::App for App {
         if let Some(link) = &trigger_link {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    trigger_host::LoggingKind::Start => self
-                        .recording
-                        .trigger_start(capture_running, recorder_budget.clone()),
+                    trigger_host::LoggingKind::Start => self.recording.trigger_start(
+                        capture_running,
+                        recorder_budget.clone(),
+                        request.origin.at,
+                    ),
                     trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
                 };
                 self.trigger.report_logging(request, outcome);
             }
         }
         let mut trigger_jump = None;
+        let mut plot_jump = None;
         let mut jump_to_live = None;
         let mut freeze_toggle = None;
         let frozen = [self.frozen[0].is_some(), self.frozen[1].is_some()];
@@ -2709,6 +3330,10 @@ impl eframe::App for App {
                     jump_to_live: &mut jump_to_live,
                     freeze_toggle: &mut freeze_toggle,
                     diagnostics: &mut self.diagnostics,
+                    canopen: &mut self.canopen,
+                    canopen_live: &self.canopen_live,
+                    canopen_capture_active: capture_running,
+                    canopen_read: &self.canopen_read,
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,
@@ -2716,6 +3341,7 @@ impl eframe::App for App {
                     trigger_link,
                     trigger_last: self.trigger_last.clone(),
                     trigger_jump: &mut trigger_jump,
+                    plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
                 },
@@ -2729,6 +3355,11 @@ impl eframe::App for App {
         }
         if let Some(sequence) = trigger_jump {
             self.show_sequence(sequence);
+            ui.ctx().request_repaint();
+        }
+        self.apply_bookmark_requests(&snapshot);
+        if let Some(request) = plot_jump {
+            self.request_plot_jump(&snapshot, request);
             ui.ctx().request_repaint();
         }
         if freeze_toggle == Some(Panel::ComparisonTrace) {
@@ -2755,6 +3386,7 @@ impl eframe::App for App {
             || self.recording.is_active()
             || self.signals.is_loading()
             || self.project.is_loading()
+            || self.pending_plot_jump.is_some()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
@@ -3287,6 +3919,77 @@ mod tests {
     }
 
     #[test]
+    fn plot_link_selects_exact_raw_id_and_never_a_fixed_aggregate() {
+        let snapshot = captured_fixture();
+        let event = snapshot.rows[0];
+        let mut trace = Trace::default();
+        assert!(trace.select_exact_plot_sample(&snapshot, event.id));
+        assert_eq!(trace.inspected_frame(&snapshot), Some(&event));
+        let foreign = RawEventId {
+            source: SourceId::new(event.id.source.get() + 1),
+            sequence: event.id.sequence,
+        };
+        assert!(!trace.select_exact_plot_sample(&snapshot, foreign));
+        assert_eq!(trace.selected, Some(event));
+        trace.mode = TraceMode::Fixed;
+        assert!(!trace.select_exact_plot_sample(&snapshot, event.id));
+    }
+
+    #[test]
+    fn plot_jump_waits_for_exact_page_and_preserves_other_view() {
+        let mut app = App::new(false, None);
+        app.layout = default_layout();
+        app.trace = Trace::default();
+        let mut snapshot = captured_fixture();
+        let id = snapshot.rows[0].id;
+        snapshot.oldest = Some(id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        let other_anchor = SequenceAnchor::Before(42);
+        app.comparison_trace.page_anchor = other_anchor;
+        let anchor = SequenceAnchor::AtOrAfter(id.sequence);
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), id));
+        assert_eq!(app.trace.page_anchor, anchor);
+        assert_eq!(app.comparison_trace.page_anchor, other_anchor);
+        assert!(!app.trace.controls.get(app.trace.mode).follow);
+        assert!(app.pending_plot_jump.is_some());
+        // A stale page cannot complete the request, even if it happens to contain the ID.
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_some());
+        assert!(app.trace.selected.is_none());
+        snapshot.anchors[0] = anchor;
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert_eq!(app.trace.selected.map(|event| event.id), Some(id));
+        assert_eq!(app.inspector_source, Panel::Trace);
+    }
+
+    #[test]
+    fn plot_jump_rejects_foreign_source_and_cancels_on_generation_change() {
+        let mut app = App::new(false, None);
+        app.layout = default_layout();
+        app.trace = Trace::default();
+        let mut snapshot = captured_fixture();
+        let id = snapshot.rows[0].id;
+        snapshot.oldest = Some(id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        let foreign = RawEventId {
+            source: SourceId::new(id.source.get() + 1),
+            sequence: id.sequence,
+        };
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), foreign));
+        snapshot.anchors[0] = SequenceAnchor::AtOrAfter(id.sequence);
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert!(app.trace.selected.is_none());
+
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), id));
+        app.signals.reset_session();
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert!(app.trace.selected.is_none());
+    }
+
+    #[test]
     fn trace_marks_transmitted_frames_and_inspector_explains_their_timestamp() {
         let snapshot = captured_fixture();
         let rx = snapshot
@@ -3399,6 +4102,75 @@ mod tests {
         assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
         assert!(app.frozen[0].is_none());
         assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
+    }
+
+    #[test]
+    fn bookmark_jump_pages_one_view_and_reports_evicted_events() {
+        let mut app = App::new(false, None);
+        assert!(Rc::ptr_eq(
+            &app.trace.bookmarks,
+            &app.comparison_trace.bookmarks
+        ));
+        app.frozen = [Some(Snapshot::default()), None];
+        let snapshot = Snapshot {
+            oldest: Some(100),
+            newest: Some(200),
+            ..Snapshot::default()
+        };
+        let bookmarks = Rc::clone(&app.trace.bookmarks);
+        bookmarks
+            .borrow_mut()
+            .request_jump(Panel::ComparisonTrace, 150);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(
+            app.comparison_trace.page_anchor,
+            SequenceAnchor::AtOrAfter(150)
+        );
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen[0].is_some(), "other view keeps its freeze");
+        assert!(
+            !app.comparison_trace
+                .controls
+                .get_mut(app.comparison_trace.mode)
+                .follow
+        );
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+
+        // A frozen view is not jumped: freeze and Follow stay as they were.
+        bookmarks.borrow_mut().request_jump(Panel::Trace, 150);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.frozen[0].is_some());
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+
+        // Evicted: no paging.
+        app.frozen[0] = None;
+        bookmarks.borrow_mut().request_jump(Panel::Trace, 5);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+    }
+
+    #[test]
+    fn bookmark_jump_with_an_active_query_changes_nothing() {
+        let mut app = App::new(false, None);
+        let mut snapshot = Snapshot {
+            oldest: Some(100),
+            newest: Some(200),
+            ..Snapshot::default()
+        };
+        snapshot.query[0] = Some(Arc::new(trace_query_view::QueryView {
+            stats: Arc::from(Vec::new()),
+            state: Default::default(),
+        }));
+        app.trace
+            .bookmarks
+            .borrow_mut()
+            .request_jump(Panel::Trace, 150);
+        app.apply_bookmark_requests(&snapshot);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert!(app.trace.controls.get_mut(app.trace.mode).follow);
+        assert!(app.frozen[0].is_none());
     }
 
     #[test]
@@ -4307,7 +5079,7 @@ mod tests {
             ..ViewContext::default()
         };
         let mut trace = Trace::default();
-        let count = |trace: &Trace| trace.rows_in(&snapshot, &view).unwrap().len();
+        let count = |trace: &Trace| trace.rows_in(&snapshot, 0, &view).unwrap().len();
         let total = count(&trace);
         let controls = trace.controls.get_mut(TraceMode::Chronological);
         controls.dir = Some(EventDirection::Tx);
@@ -4361,7 +5133,7 @@ mod tests {
             let controls = trace.controls.get_mut(TraceMode::Chronological);
             controls.sort = column;
             controls.descending = descending;
-            trace.rows_in(&snapshot, &view).unwrap()
+            trace.rows_in(&snapshot, 0, &view).unwrap()
         };
         let rows = sorted(&mut trace, Column::Dlc, true);
         assert_eq!(rows[0].event.value.dlc(), 15);
@@ -4409,7 +5181,7 @@ mod tests {
         let mut trace = Trace::default();
         trace.columns.delta = true;
         let view = ViewContext::default();
-        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
         let last = rows.last().unwrap();
         assert_eq!(trace_cell(last, Column::Delta, &view), "0.040");
         assert_eq!(trace_cell(&rows[0], Column::Delta, &view), "—");
@@ -4420,7 +5192,7 @@ mod tests {
         // Sorting by Delta puts unknown deltas first, the repeated frame last.
         let controls = trace.controls.get_mut(TraceMode::Chronological);
         controls.sort = Column::Delta;
-        let sorted = trace.rows_in(&snapshot, &view).unwrap();
+        let sorted = trace.rows_in(&snapshot, 0, &view).unwrap();
         assert_eq!(sorted.last().unwrap().event.id.sequence, 100);
     }
 
@@ -4464,7 +5236,7 @@ mod tests {
         };
         let mut trace = Trace::default();
         trace.controls.get_mut(TraceMode::Chronological).time_ms = "15".into();
-        let rows = trace.rows_in(&snapshot, &view).unwrap();
+        let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event.timestamp.ticks, 25);
         assert_eq!(trace_cell(&rows[0], Column::Time, &view), "0.015");

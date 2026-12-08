@@ -230,6 +230,19 @@ impl TxHandle {
         Ok(())
     }
 
+    /// Withdraw requests that are no longer pending in the owning scheduler.
+    /// The predicate must be a nonblocking, non-reentrant lookup. The queue
+    /// lock serializes withdrawal with worker dequeue: removed frames cannot
+    /// be claimed by the worker. Already claimed or driver-accepted frames
+    /// cannot be recalled here. The scheduler has already ended the removed
+    /// requests, so no additional adapter completion is generated.
+    pub fn withdraw_stale(&self, mut pending: impl FnMut(RequestId) -> bool) -> usize {
+        let mut queue = lock(&self.0.queue);
+        let before = queue.len();
+        queue.retain(|job| pending(job.request));
+        before - queue.len()
+    }
+
     /// Takes at most `max` reports, oldest first.
     pub fn take_reports(&self, max: usize) -> Vec<TxReport> {
         let mut reports = lock(&self.0.reports);
@@ -289,12 +302,27 @@ impl From<Error> for Fault {
     }
 }
 
+/// Evidence of an actual empty driver receive poll in this worker's source.
+/// The capture owner must separately establish downstream delivery and loss
+/// accounting. This does not guarantee that the bus remains quiet.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReceiveDrain {
+    /// Number of actual empty driver polls (saturating, never reused).
+    pub empty_polls: u64,
+    /// Last frame sequence observed at the most recent empty poll.
+    pub through_sequence: Option<u64>,
+}
+
 /// Fixed-size health snapshot, independent of bounded subscriber queues.
 /// Driver overflow reports are counts of reports, not estimates of lost frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Health {
     pub phase: Phase,
     pub received_frames: u64,
+    /// Last source-qualified frame sequence returned by the driver.
+    pub last_received_sequence: Option<u64>,
+    /// Actual receive queue drain evidence, never inferred from elapsed time.
+    pub rx_drain: ReceiveDrain,
     pub submitted_frames: u64,
     pub rejected_frames: u64,
     pub driver_overflow_reports: u64,
@@ -325,6 +353,8 @@ impl Default for Health {
         Self {
             phase: Phase::Starting,
             received_frames: 0,
+            last_received_sequence: None,
+            rx_drain: ReceiveDrain::default(),
             submitted_frames: 0,
             rejected_frames: 0,
             driver_overflow_reports: 0,
@@ -342,6 +372,41 @@ impl Default for Health {
             last_tx_status: None,
             bus: crate::BusHealth::default(),
         }
+    }
+}
+
+impl Health {
+    fn record_frame(&mut self, sequence: u64) {
+        self.received_frames = self.received_frames.saturating_add(1);
+        self.last_received_sequence = Some(sequence);
+    }
+
+    fn record_empty(&mut self) {
+        self.rx_drain.empty_polls = self.rx_drain.empty_polls.saturating_add(1);
+        self.rx_drain.through_sequence = self.last_received_sequence;
+    }
+
+    /// Returns a new, loss-free driver-empty boundary containing a received
+    /// frame, strictly after the caller's previous empty-poll counter.
+    /// The caller must additionally prove subscriber delivery through this
+    /// source sequence, current device health/permission, exclusive routing,
+    /// and absence of downstream losses. Relay-assigned sequence numbers
+    /// cannot be substituted for the original worker sequence.
+    #[must_use]
+    pub fn drained_sequence(&self, after_empty_poll: u64) -> Option<u64> {
+        if self.phase != Phase::Running
+            || self.fault.is_some()
+            || self.close_fault.is_some()
+            || self.driver_overflow_reports != 0
+            || self.rejected_frames != 0
+            || self.received_frames != self.submitted_frames
+            || self.tx_reports_dropped != 0
+            || self.rx_drain.empty_polls <= after_empty_poll
+            || self.rx_drain.through_sequence != self.last_received_sequence
+        {
+            return None;
+        }
+        self.rx_drain.through_sequence
     }
 }
 
@@ -604,11 +669,12 @@ fn run(
             }
             match channel.poll() {
                 Ok(Poll::Empty) => {
+                    health.record_empty();
                     idle = true;
                     break;
                 }
                 Ok(Poll::Frame(frame)) => {
-                    health.received_frames = health.received_frames.saturating_add(1);
+                    health.record_frame(frame.id.sequence);
                     match input.submit(generation, frame) {
                         Ok(()) => {
                             health.submitted_frames = health.submitted_frames.saturating_add(1);
@@ -714,6 +780,63 @@ mod tests {
     }
 
     #[test]
+    fn driver_drain_requires_a_new_empty_poll_and_no_new_unobserved_frame() {
+        let mut health = Health {
+            phase: Phase::Running,
+            ..Health::default()
+        };
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_frame(0);
+        health.submitted_frames = 1;
+        assert_eq!(health.drained_sequence(0), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(1), Some(0));
+        assert_eq!(health.drained_sequence(2), None);
+        health.record_frame(1);
+        health.submitted_frames = 2;
+        assert_eq!(health.drained_sequence(1), None);
+        health.record_empty();
+        assert_eq!(health.drained_sequence(2), Some(1));
+        health.driver_overflow_reports = 1;
+        assert_eq!(health.drained_sequence(2), None);
+    }
+
+    #[test]
+    fn driver_drain_refuses_rejected_frames_report_loss_and_stopped_worker() {
+        let mut healthy = Health {
+            phase: Phase::Running,
+            ..Health::default()
+        };
+        healthy.record_frame(5);
+        healthy.record_empty();
+        assert_eq!(healthy.drained_sequence(0), None);
+        healthy.submitted_frames = 1;
+        assert_eq!(healthy.drained_sequence(0), Some(5));
+        for health in [
+            Health {
+                rejected_frames: 1,
+                ..healthy
+            },
+            Health {
+                tx_reports_dropped: 1,
+                ..healthy
+            },
+            Health {
+                phase: Phase::Stopped,
+                ..healthy
+            },
+            Health {
+                fault: Some(Fault::Other),
+                ..healthy
+            },
+        ] {
+            assert_eq!(health.drained_sequence(0), None);
+        }
+    }
+
+    #[test]
     fn periodic_chip_state_replies_are_not_new_bus_status() {
         use crate::{BusHealth, BusState};
         let known = BusHealth {
@@ -773,6 +896,47 @@ mod tests {
         let reports = tx.take_reports(8);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].result, Err(TxFault::Disconnected));
+        assert_eq!(tx.queued(), 0);
+    }
+
+    #[test]
+    fn scheduler_withdrawal_removes_only_unclaimed_frames() {
+        let tx = handle();
+        tx.arm().unwrap();
+        let channel = ChannelId::new(1);
+        let (_, frame) = request();
+        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        scheduler
+            .register_channel(channel, TargetKind::Physical)
+            .unwrap();
+        let auth = TxAuthorization::new([channel]).with_allow_physical(true);
+        for _ in 0..3 {
+            scheduler
+                .start(TxJobSpec::OneShot { channel, frame }, &auth, Duration::ZERO)
+                .unwrap();
+        }
+        let requests = scheduler.poll(Duration::ZERO).unwrap();
+        for request in &requests {
+            tx.submit(request.request, request.frame).unwrap();
+        }
+        // Simulate a worker which has already claimed the first request.
+        let claimed = lock(&tx.0.queue).pop_front().unwrap();
+        assert_eq!(claimed.request, requests[0].request);
+        scheduler.withdraw_job(requests[0].job);
+        scheduler.withdraw_job(requests[1].job);
+        // Notification delivery is not required for safe queue reconciliation.
+        scheduler.drain_cancelled();
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
+        assert_eq!(tx.queued(), 1);
+        assert_eq!(
+            lock(&tx.0.queue).front().unwrap().request,
+            requests[2].request
+        );
+        assert!(tx.take_reports(8).is_empty());
+        assert!(tx.is_armed());
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 0);
+        scheduler.stop_all();
+        assert_eq!(tx.withdraw_stale(|id| scheduler.is_request_pending(id)), 1);
         assert_eq!(tx.queued(), 0);
     }
 }

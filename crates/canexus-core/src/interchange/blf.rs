@@ -159,6 +159,24 @@ impl BlfSystemTime {
         }
     }
 
+    /// Nanoseconds since the Unix epoch, reading the fields as UTC.
+    ///
+    /// Vector tools store the measurement start in UTC. Returns `None` for the
+    /// all-zero value of writers that do not know a wall-clock time and for
+    /// impossible dates.
+    #[must_use]
+    pub fn unix_ns_utc(self) -> Option<i128> {
+        super::civil_to_unix_ns(
+            i32::from(self.year),
+            u32::from(self.month),
+            u32::from(self.day),
+            u32::from(self.hour),
+            u32::from(self.minute),
+            u32::from(self.second),
+            u32::from(self.millisecond),
+        )
+    }
+
     fn decode(bytes: &[u8]) -> Self {
         let field = |index: usize| le_u16(bytes, index * 2).unwrap_or(0);
         Self {
@@ -1350,6 +1368,12 @@ mod tests {
         assert_eq!(header.file_size, bytes.len() as u64);
         assert_eq!(header.object_count as usize, frames.len());
         assert_eq!(header.start, start);
+        // 2026-12-07 is a Monday; fields are read as UTC (day 6 here).
+        assert_eq!(
+            start.unix_ns_utc(),
+            super::super::civil_to_unix_ns(2026, 12, 6, 1, 2, 3, 4)
+        );
+        assert_eq!(BlfSystemTime::default().unix_ns_utc(), None);
         assert_eq!(header.stop, BlfSystemTime::default());
         // Uncompressed size: file header plus every container as if stored.
         let payload: u64 = frames

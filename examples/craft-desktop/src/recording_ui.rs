@@ -3,13 +3,18 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
+mod preferences;
+mod recovery;
+
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
 use canexus_core::{
+    can::CanFormat,
+    event::{ChannelId, EventDirection},
     ingest::BatchBudget,
     recording::replay::{ReplayState, Speed},
 };
@@ -18,7 +23,9 @@ use eframe::egui;
 use crate::{
     capture::{PageRequests, Snapshot},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
-    recording_controller::{RecordingController, RecordingPhaseView, RecordingTap, RecordingView},
+    recording_controller::{
+        RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
+    },
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
 };
@@ -49,10 +56,19 @@ pub enum ViewChange {
 pub struct RecordingUi {
     tap: Arc<RecordingTap>,
     controller: RecordingController,
+    recovery: recovery::RecoveryUi,
+    settings_open: bool,
+    recovery_open: bool,
+    preferences_store: Option<PathBuf>,
+    preferences_job: Option<mpsc::Receiver<std::io::Result<()>>>,
+    preferences_message: Option<String>,
     open_path: String,
     open_job: Option<OpenJob>,
     open_message: Option<String>,
     offline: Option<OfflineSession>,
+    /// File identity of the recording being opened / open (bookmark key).
+    pending_identity: Option<crate::trace_bookmarks::RecordingKey>,
+    identity: Option<crate::trace_bookmarks::RecordingKey>,
     seek_drag: Option<f32>,
     range_start_text: String,
     range_end_text: String,
@@ -65,14 +81,43 @@ impl RecordingUi {
     /// Creates the UI state with a fresh tap.
     #[must_use]
     pub fn new() -> Self {
+        let store = if cfg!(test) {
+            None
+        } else {
+            crate::workspace_layout::state_dir().map(|directory| directory.join("recording.json"))
+        };
+        Self::with_store(store)
+    }
+
+    fn with_store(store: Option<PathBuf>) -> Self {
         let tap = RecordingTap::new();
+        let mut controller = RecordingController::new(Arc::clone(&tap));
+        let mut preferences_message = None;
+        if let Some(path) = &store {
+            match preferences::Preferences::load(path) {
+                Ok(Some(saved)) => saved.apply(&mut controller),
+                Ok(None) => {}
+                Err(error) => {
+                    preferences_message =
+                        Some(format!("Recording settings could not be loaded: {error}"));
+                }
+            }
+        }
         Self {
-            controller: RecordingController::new(Arc::clone(&tap)),
+            controller,
+            recovery: recovery::RecoveryUi::default(),
+            settings_open: preferences_message.is_some(),
+            recovery_open: false,
+            preferences_store: store,
+            preferences_job: None,
+            preferences_message,
             tap,
             open_path: String::new(),
             open_job: None,
             open_message: None,
             offline: None,
+            pending_identity: None,
+            identity: None,
             seek_drag: None,
             range_start_text: String::new(),
             range_end_text: String::new(),
@@ -99,6 +144,13 @@ impl RecordingUi {
         self.offline.is_some()
     }
 
+    /// File identity of the open recording; `None` if it cannot be determined
+    /// (for example a directory set), in which case bookmarks stay session-only.
+    #[must_use]
+    pub(crate) fn offline_identity(&self) -> Option<&crate::trace_bookmarks::RecordingKey> {
+        self.identity.as_ref().filter(|_| self.offline.is_some())
+    }
+
     /// Snapshot of the open offline recording; `None` selects the live Trace.
     #[must_use]
     pub fn offline_snapshot(&self) -> Option<Snapshot> {
@@ -114,7 +166,11 @@ impl RecordingUi {
     /// True while an offline source is open or being indexed (repaint hint).
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.offline.is_some() || self.open_job.is_some() || self.controller.is_busy()
+        self.offline.is_some()
+            || self.open_job.is_some()
+            || self.controller.is_busy()
+            || self.recovery.is_active()
+            || self.preferences_job.is_some()
     }
 
     /// Polls background work. Call once per UI frame.
@@ -123,10 +179,12 @@ impl RecordingUi {
     /// its final drain; the recorder is finalized only after that, so the last
     /// delivered batches are never lost.
     pub fn tick(&mut self, capture_alive: bool) -> Option<ViewChange> {
-        if !capture_alive && self.controller.is_recording() {
+        if !capture_alive && (self.controller.is_recording() || self.controller.is_starting()) {
             self.controller.stop();
         }
         self.controller.poll();
+        self.recovery.poll();
+        self.poll_preferences();
         let mut change = None;
         let finished = self.open_job.as_ref().and_then(OpenJob::take_result);
         match finished {
@@ -135,6 +193,7 @@ impl RecordingUi {
                 match OfflineSession::start_with_signals(opened, self.signals.clone()) {
                     Ok(session) => {
                         self.offline = Some(session);
+                        self.identity = self.pending_identity.take();
                         self.open_message = None;
                         self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
@@ -158,11 +217,12 @@ impl RecordingUi {
     /// Applies a trigger-forwarded StartLogging on this UI frame. Never
     /// blocks (the recorder starts on its own thread). Ignored with a reason
     /// when a recording is active or finalizing, or no directory is set.
-    /// Frames before the call are not recorded retroactively.
+    /// The trigger's source-clock time selects the configured bounded history.
     pub fn trigger_start(
         &mut self,
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
+        fired_at: Duration,
     ) -> LoggingOutcome {
         if self.controller.is_busy() {
             return LoggingOutcome::AlreadyRecording;
@@ -170,9 +230,12 @@ impl RecordingUi {
         if self.controller.directory_text.trim().is_empty() {
             return LoggingOutcome::NoDirectory;
         }
+        if self.controller.selected_filter().is_err() {
+            return LoggingOutcome::Unavailable;
+        }
         match recorder_budget {
             Some(budget) if capture_running => {
-                self.controller.start(budget);
+                self.controller.start_triggered(budget, fired_at);
                 LoggingOutcome::StartRequested
             }
             _ => LoggingOutcome::Unavailable,
@@ -227,7 +290,7 @@ impl RecordingUi {
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
-            if self.controller.is_recording() {
+            if self.controller.is_recording() || self.controller.is_starting() {
                 if ui.button("Stop recording").clicked() {
                     self.controller.stop();
                 }
@@ -236,6 +299,8 @@ impl RecordingUi {
                     Some("Recording is finalizing.")
                 } else if !capture_running {
                     Some("Start a capture to record it.")
+                } else if self.controller.selected_filter().is_err() {
+                    Some("Correct the recording filter before starting.")
                 } else if recorder_budget.is_none() {
                     Some("Managed RAM profile unavailable.")
                 } else {
@@ -251,7 +316,24 @@ impl RecordingUi {
                 }
             }
             ui.separator();
-            ui.label("Recording");
+            ui.menu_button(
+                match self.controller.format {
+                    RecordingFormat::Pcapng => "PCAPNG ▾",
+                    RecordingFormat::Mdf4 => "MDF4 ▾",
+                },
+                |ui| {
+                    if ui.button("Recording settings").clicked() {
+                        self.settings_open = true;
+                        ui.close();
+                    }
+                    if ui.button("Recover recording").clicked() {
+                        self.recovery_open = true;
+                        ui.close();
+                    }
+                },
+            )
+            .response
+            .on_hover_text("Recording format, filters, rollover and recovery");
             ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
@@ -292,6 +374,174 @@ impl RecordingUi {
         if let Some(message) = &self.open_message {
             ui.label(message);
         }
+        let mut settings_open = self.settings_open;
+        egui::Window::new("Recording settings")
+            .open(&mut settings_open)
+            .default_width(620.0)
+            .show(ui.ctx(), |ui| self.recording_settings(ui));
+        self.settings_open = settings_open;
+        let mut recovery_open = self.recovery_open;
+        egui::Window::new("Recover recording")
+            .open(&mut recovery_open)
+            .default_width(460.0)
+            .show(ui.ctx(), |ui| {
+                self.recovery.show(ui, self.controller.is_busy());
+            });
+        self.recovery_open = recovery_open;
+    }
+
+    fn recording_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Recording format");
+                ui.selectable_value(
+                    &mut self.controller.format,
+                    RecordingFormat::Pcapng,
+                    "PCAPNG",
+                );
+                ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
+                    .on_hover_text(
+                        "Relative replay time; original source and clock metadata are preserved in a companion.",
+                    );
+                let mut policy = self.controller.rollover();
+                let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
+                let mut age = policy.max_duration.unwrap_or_default().as_secs();
+                ui.label("Split MiB (0 = off)");
+                let size_changed = ui
+                    .add(egui::DragValue::new(&mut size).range(0..=1_048_576))
+                    .changed();
+                ui.label("Split seconds (0 = off)");
+                let age_changed = ui
+                    .add(egui::DragValue::new(&mut age).range(0..=604_800))
+                    .changed();
+                if size_changed {
+                    policy.max_bytes = (size != 0).then_some(size * 1_048_576);
+                }
+                if age_changed {
+                    policy.max_duration = (age != 0).then_some(Duration::from_secs(age));
+                }
+                if size_changed || age_changed {
+                    self.controller.set_rollover(policy);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pre-trigger seconds (0 = off)");
+                let mut seconds = self.controller.pretrigger_seconds();
+                if ui
+                    .add(egui::DragValue::new(&mut seconds).range(0..=60))
+                    .changed()
+                {
+                    self.controller.set_pretrigger_seconds(seconds);
+                }
+                ui.label("Bounded RAM history: up to 512 capture batches; truncation is reported.");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Recording filter (independent of Trace)");
+                let channels = self.controller.channels();
+                let filter = &mut self.controller.filter;
+                egui::ComboBox::from_id_salt("recording-filter-channel")
+                    .selected_text(filter.channel.map_or_else(
+                        || "All channels".to_owned(),
+                        |channel| format!("Channel {}", channel.get() + 1),
+                    ))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.channel, None, "All channels");
+                        for channel in channels {
+                            ui.selectable_value(
+                                &mut filter.channel,
+                                Some(ChannelId::new(channel)),
+                                format!("Channel {}", channel + 1),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_id_salt("recording-filter-format")
+                    .selected_text(match filter.format {
+                        None => "All CAN",
+                        Some(CanFormat::Classic) => "Classic",
+                        Some(CanFormat::Fd) => "FD",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.format, None, "All CAN");
+                        ui.selectable_value(
+                            &mut filter.format,
+                            Some(CanFormat::Classic),
+                            "Classic",
+                        );
+                        ui.selectable_value(&mut filter.format, Some(CanFormat::Fd), "FD");
+                    });
+                egui::ComboBox::from_id_salt("recording-filter-direction")
+                    .selected_text(match filter.direction {
+                        None => "RX + TX",
+                        Some(EventDirection::Rx) => "RX",
+                        Some(EventDirection::Tx) => "TX",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut filter.direction, None, "RX + TX");
+                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Rx), "RX");
+                        ui.selectable_value(&mut filter.direction, Some(EventDirection::Tx), "TX");
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.controller.filter_id)
+                        .desired_width(90.0)
+                        .hint_text("Any ID (hex)"),
+                );
+                ui.checkbox(&mut self.controller.extended_id, "Extended ID");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Output directory");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.controller.directory_text)
+                        .desired_width(300.0),
+                );
+            });
+            let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
+            if ui
+                .add_enabled(enabled, egui::Button::new("Save recording settings"))
+                .clicked()
+            {
+                self.save_preferences();
+            }
+        });
+        if let Err(error) = self.controller.selected_filter() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(message) = &self.preferences_message {
+            ui.label(message);
+        }
+    }
+
+    fn save_preferences(&mut self) {
+        let Some(path) = self.preferences_store.clone() else {
+            return;
+        };
+        let settings = preferences::Preferences::from_controller(&self.controller);
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("recording-preferences".into())
+            .spawn(move || {
+                let _ = sender.send(settings.save(&path));
+            }) {
+            Ok(_) => {
+                self.preferences_job = Some(receiver);
+                self.preferences_message = Some("Saving recording settings…".into());
+            }
+            Err(error) => {
+                self.preferences_message = Some(format!("Cannot save recording settings: {error}"));
+            }
+        }
+    }
+
+    fn poll_preferences(&mut self) {
+        let Some(job) = &self.preferences_job else {
+            return;
+        };
+        self.preferences_message = Some(match job.try_recv() {
+            Ok(Ok(())) => "Recording settings saved locally".into(),
+            Ok(Err(error)) => format!("Cannot save recording settings: {error}"),
+            Err(mpsc::TryRecvError::Disconnected) => "Recording settings worker stopped".into(),
+            Err(mpsc::TryRecvError::Empty) => return,
+        });
+        self.preferences_job = None;
     }
 
     /// Drops per-recording replay inputs so they cannot leak into another recording.
@@ -308,7 +558,13 @@ impl RecordingUi {
     fn begin_open(&mut self) {
         self.open_message = None;
         self.open_job = None;
-        match OpenJob::start(PathBuf::from(self.open_path.trim())) {
+        let path = PathBuf::from(self.open_path.trim());
+        // Imported logs replay from a temporary conversion whose sequence
+        // determinism is unverified: their bookmarks stay session-only.
+        self.pending_identity = crate::trace_bookmarks::RecordingKey::of(&path)
+            .ok()
+            .filter(|_| path.is_file() && crate::import::format_of(&path).is_none());
+        match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
         }
@@ -322,6 +578,9 @@ impl RecordingUi {
         }
         if let Some(error) = &view.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Recording: {error}"));
+        }
+        if let Some(notice) = &self.controller.pretrigger_notice {
+            ui.label(notice);
         }
     }
 
@@ -495,6 +754,7 @@ impl RecordingUi {
         }
         if close {
             self.offline = None;
+            self.identity = None;
             self.reset_replay_inputs();
             return Some(ViewChange::SourceSwitched);
         }
@@ -656,11 +916,13 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         .as_ref()
         .map_or(String::new(), |path| format!("   → {}", path.display()));
     format!(
-        "{state}: {} frames, {:.1} KiB, {} segment(s), {} lost{place}",
+        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost, {} unacknowledged{place}",
         counters.frames,
+        counters.filtered,
         counters.bytes as f64 / 1024.0,
         counters.segments,
         counters.lost,
+        counters.pending,
     )
 }
 
@@ -674,6 +936,18 @@ mod tests {
     fn recorder_is_finalized_only_after_the_capture_thread_exits() {
         let dir = tempfile::tempdir().unwrap();
         let mut ui = RecordingUi::new();
+        let session = canexus_core::session::CaptureSession::start(
+            canexus_core::session::SessionConfig {
+                ingest: canexus_core::ingest::IngestConfig::new(4, 4, 1).unwrap(),
+                flush_after: Duration::from_millis(15),
+                stop_grace: Duration::from_millis(300),
+                clock: canexus_core::session::FlushClock::RealTime,
+            },
+            BatchBudget::new(1024 * 1024),
+            &[canexus_core::SourceId::new(1)],
+        )
+        .unwrap();
+        ui.tap.set_generation(session.input().generation());
         ui.tap.set_epoch(1_700_000_000_000_000_000);
         ui.controller.directory_text = dir.path().display().to_string();
         let budget = ResourceManager::new(manual_profile(16).unwrap()).recorder_budget();

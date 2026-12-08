@@ -17,12 +17,14 @@
 //! virtual channels exist, so physical targets cannot be reached from here.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::Duration,
 };
 
 use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
+
+pub(crate) mod canopen;
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
@@ -342,6 +344,8 @@ pub enum TxCommand {
     },
     /// Cancels one running sequence.
     SeqStop(SeqId),
+    /// Starts an explicitly confirmed physical CANopen SDO operation.
+    CanopenSdo(canopen::SdoRequest),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -468,6 +472,8 @@ pub struct TxStatus {
     pub sequences: SeqStatusMap,
     /// Most recent sequence events, oldest first.
     pub sequence_log: Vec<SeqLogEntry>,
+    /// Physical CANopen operation owned by this transmit session.
+    pub(crate) canopen: canopen::SdoStatus,
 }
 
 /// Active DBC job data needed for in-place updates and restarts.
@@ -499,6 +505,7 @@ pub struct TxEngine {
     dirty: bool,
     now: Duration,
     sequences: SequenceHost,
+    canopen: canopen::Controller,
     /// Whether the registered channels are physical.
     physical: bool,
     /// The target of this engine, for per-row channel refusals.
@@ -572,6 +579,7 @@ impl TxEngine {
             dirty: true,
             now: Duration::ZERO,
             sequences,
+            canopen: canopen::Controller::default(),
             physical,
             target: target.clone(),
             forced_disarms: 0,
@@ -586,6 +594,20 @@ impl TxEngine {
         self.refused_arms = self.refused_arms.wrapping_add(1);
         self.notice = Some(reason.to_owned());
         self.dirty = true;
+    }
+
+    /// Refuses the start of one row without touching the scheduler (the
+    /// application service no longer approves transmission on its channel).
+    pub fn refuse_row(&mut self, row: RowId, reason: &str) {
+        self.dirty = true;
+        self.reject(row, reason);
+    }
+
+    /// Refuses the start of one sequence with `reason` (see
+    /// [`Self::refuse_row`]).
+    pub fn refuse_sequence(&mut self, id: SeqId, reason: &str) {
+        self.dirty = true;
+        self.sequences.refuse_start(id, reason, self.now);
     }
 
     /// Shows a command-level message next to the arm control.
@@ -603,11 +625,38 @@ impl TxEngine {
         self.dirty = true;
     }
 
+    /// Refresh the actual single-channel capture context, never a UI snapshot.
+    pub(crate) fn update_canopen_context(&mut self, context: canopen::Context) {
+        self.canopen.update_context(context);
+    }
+
+    /// Whether a pending/active read needs fresh hardware and loss counters.
+    pub(crate) fn canopen_busy(&self) -> bool {
+        self.canopen.busy()
+    }
+
+    pub(crate) fn canopen_status(&self) -> canopen::SdoStatus {
+        self.canopen.snapshot()
+    }
+
+    pub(crate) fn refuse_canopen(&mut self, reason: &str) {
+        self.canopen.reject(reason, &mut self.scheduler);
+        self.purge_cancelled();
+        self.collect_events();
+    }
+
     /// Whether transmission is currently armed (the check a manual Start and
     /// a trigger-initiated start both rely on).
     #[must_use]
     pub fn is_armed(&self) -> bool {
         self.armed && !self.disposed
+    }
+
+    /// Authoritative request validity for the adapter queue. Arm state is
+    /// checked independently of the scheduler's bounded notification log.
+    #[must_use]
+    pub fn may_dispatch(&self, request: RequestId) -> bool {
+        self.is_armed() && self.scheduler.is_request_pending(request)
     }
 
     /// Whether the row currently has a running job.
@@ -626,7 +675,8 @@ impl TxEngine {
     pub fn take_dirty(&mut self) -> bool {
         let engine = std::mem::take(&mut self.dirty);
         let sequences = self.sequences.take_dirty();
-        engine || sequences
+        let canopen = self.canopen.take_dirty();
+        engine || sequences || canopen
     }
 
     /// Whether the sequence currently executes.
@@ -643,6 +693,9 @@ impl TxEngine {
             return;
         }
         self.now = self.now.max(now);
+        let armed = self.is_armed();
+        self.canopen
+            .observe(frames, &mut self.scheduler, armed, self.now);
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
         self.collect_events();
@@ -670,6 +723,11 @@ impl TxEngine {
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
             TxCommand::SeqStart { id, def } => {
+                if self.canopen.busy() {
+                    self.sequences
+                        .refuse_start(id, "CANopen SDO owns TX", self.now);
+                    return;
+                }
                 let armed = self.is_armed();
                 // A step on a listen-only or unassigned hardware channel
                 // refuses the whole sequence before it sends anything.
@@ -691,6 +749,18 @@ impl TxEngine {
                 }
             }
             TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
+            TxCommand::CanopenSdo(request) => {
+                let armed = self.is_armed() && self.physical;
+                if let Err(reason) = self.canopen.begin(
+                    request,
+                    armed,
+                    self.sequences.has_active(),
+                    &self.scheduler,
+                    self.now,
+                ) {
+                    self.note(&reason);
+                }
+            }
         }
         self.collect_events();
     }
@@ -705,6 +775,8 @@ impl TxEngine {
         }
         self.now = self.now.max(now);
         self.sequences.on_time(self.now, &mut self.scheduler);
+        let armed = self.is_armed();
+        self.canopen.tick(&mut self.scheduler, armed, self.now);
         match self.scheduler.poll(now) {
             Ok(requests) => self.outbox.extend(requests),
             Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
@@ -714,16 +786,20 @@ impl TxEngine {
         }
         self.purge_cancelled();
         let count = budget.min(self.outbox.len());
-        let emissions: Vec<TxEmission> = self
-            .outbox
-            .drain(..count)
-            .map(|request| TxEmission {
-                request: request.request,
-                channel: request.channel,
-                frame: request.frame,
-                requested_at: request.requested_at,
-            })
-            .collect();
+        let mut emissions = Vec::with_capacity(count);
+        for request in self.outbox.drain(..count) {
+            if self
+                .canopen
+                .dispatch(&request, &mut self.scheduler, armed, self.now)
+            {
+                emissions.push(TxEmission {
+                    request: request.request,
+                    channel: request.channel,
+                    frame: request.frame,
+                    requested_at: request.requested_at,
+                });
+            }
+        }
         self.collect_events();
         emissions
     }
@@ -737,7 +813,15 @@ impl TxEngine {
     /// bus-level result is the Tx-direction echo delivered by the capture
     /// path with a hardware timestamp; no second Tx event is synthesized.
     pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
-        self.confirm_with(request, at, TimestampOrigin::Host);
+        let armed = self.is_armed();
+        if self
+            .canopen
+            .report(request, Ok(()), &mut self.scheduler, armed, at)
+        {
+            self.collect_events();
+        } else {
+            self.confirm_with(request, at, TimestampOrigin::Host);
+        }
     }
 
     fn confirm_with(&mut self, request: RequestId, at: Duration, origin: TimestampOrigin) {
@@ -749,6 +833,14 @@ impl TxEngine {
 
     /// Reports that the adapter could not emit the frame.
     pub fn fail(&mut self, request: RequestId, error: TxFailure) {
+        let armed = self.is_armed();
+        if self
+            .canopen
+            .report(request, Err(error), &mut self.scheduler, armed, self.now)
+        {
+            self.collect_events();
+            return;
+        }
         if let Err(error) = self.scheduler.fail(request, error) {
             self.notice = Some(format!("Failure report refused: {error:?}"));
         }
@@ -777,6 +869,7 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
+        self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.dispose(reason);
         self.armed = false;
@@ -831,10 +924,15 @@ impl TxEngine {
             refused_arms: self.refused_arms,
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
+            canopen: self.canopen.snapshot(),
         }
     }
 
     fn start(&mut self, row: RowId, job: RowJob, now: Duration) {
+        if self.canopen.busy() {
+            self.reject(row, "CANopen SDO owns TX");
+            return;
+        }
         if self.disposed {
             self.reject(row, "Capture stopped; start a new capture to transmit");
             return;
@@ -881,7 +979,9 @@ impl TxEngine {
         // Forget the oldest mappings of jobs that are no longer running.
         while self.job_rows.len() > JOB_MAP_LIMIT {
             let stale = self.job_rows.iter().find_map(|(job, row)| {
-                (self.running.get(row).map(|r| r.job) != Some(*job)).then_some(*job)
+                (self.running.get(row).map(|r| r.job) != Some(*job)
+                    && !self.scheduler.has_job_work(*job))
+                .then_some(*job)
             });
             match stale {
                 Some(job) => {
@@ -905,55 +1005,46 @@ impl TxEngine {
     }
 
     fn stop_row(&mut self, row: RowId) {
-        let Some(running) = self.running.remove(&row) else {
-            self.cancel_finished_requests(row);
-            return;
-        };
-        if let Err(error) = self.scheduler.stop(running.job) {
-            self.notice = Some(format!("Stop failed: {error:?}"));
+        let active = self.running.remove(&row).is_some();
+        // Completed one-shots may still have outstanding adapter requests.
+        // Withdraw every job belonging to the row, not just its outbox.
+        let mut withdrawn = false;
+        for (job, owner) in &self.job_rows {
+            if *owner == row {
+                withdrawn |= self.scheduler.withdraw_job(*job);
+            }
         }
-        self.status_mut(row).state = RowState::Stopped;
-        self.purge_cancelled();
-    }
-
-    /// A completed job can still have its final request queued in the outbox;
-    /// a Stop withdraws it. The core has no cancel for finished jobs, so the
-    /// request is failed and the resulting failure is not charged to the row.
-    fn cancel_finished_requests(&mut self, row: RowId) {
-        let jobs: Vec<JobId> = self
-            .job_rows
-            .iter()
-            .filter(|(_, owner)| **owner == row)
-            .map(|(job, _)| *job)
-            .collect();
-        let (withdrawn, kept): (Vec<_>, Vec<_>) = self
-            .outbox
-            .drain(..)
-            .partition(|request| jobs.contains(&request.job));
-        self.outbox = kept.into();
-        if withdrawn.is_empty() {
-            return;
+        if active || withdrawn {
+            self.status_mut(row).state = RowState::Stopped;
+            self.purge_cancelled();
         }
-        for request in &withdrawn {
-            let _ = self.scheduler.fail(request.request, TxFailure::Rejected);
-        }
-        self.collect_events();
-        let count = withdrawn.len() as u64;
-        let status = self.status_mut(row);
-        status.failed = status.failed.saturating_sub(count);
-        status.error = None;
-        status.state = RowState::Stopped;
     }
 
     fn stop_every_job(&mut self) {
+        self.canopen.cancel(&mut self.scheduler);
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
+        let affected: Vec<RowId> = self
+            .job_rows
+            .iter()
+            .filter(|(job, _)| self.scheduler.has_job_work(**job))
+            .map(|(_, row)| *row)
+            .collect();
         self.scheduler.stop_all();
-        for row in self.running.keys().copied().collect::<Vec<_>>() {
+        for row in affected {
             self.status_mut(row).state = RowState::Stopped;
         }
         self.running.clear();
         self.purge_cancelled();
+    }
+
+    /// Desktop channel of a running DBC row, if the row is DBC driven.
+    #[must_use]
+    pub fn dbc_row_channel(&self, row: RowId) -> Option<u32> {
+        self.running
+            .get(&row)
+            .and_then(|running| running.dbc.as_ref())
+            .map(|dbc| dbc.channel.get())
     }
 
     fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
@@ -1051,11 +1142,11 @@ impl TxEngine {
     }
 
     fn purge_cancelled(&mut self) {
-        let cancelled: HashSet<RequestId> = self.scheduler.drain_cancelled().into_iter().collect();
-        if !cancelled.is_empty() {
-            self.outbox
-                .retain(|request| !cancelled.contains(&request.request));
-        }
+        // A bounded notification queue may have dropped cancellation IDs.
+        // Consult the authoritative pending set even in that case.
+        self.scheduler.drain_cancelled();
+        self.outbox
+            .retain(|request| self.scheduler.is_request_pending(request.request));
     }
 
     fn status_mut(&mut self, row: RowId) -> &mut RowStatus {
@@ -1222,7 +1313,7 @@ impl TxEngine {
     }
 }
 
-fn job_channel(job: &RowJob) -> ChannelId {
+pub(crate) fn job_channel(job: &RowJob) -> ChannelId {
     match job {
         RowJob::Frame { channel, .. } | RowJob::Dbc { channel, .. } => *channel,
     }
@@ -1302,6 +1393,27 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
             }),
         )),
     }
+}
+
+/// Desktop channels a start command would transmit on, without duplicates.
+/// Commands that cannot start transmission have none.
+#[must_use]
+pub fn start_channels(command: &TxCommand) -> Vec<u32> {
+    let mut channels = Vec::new();
+    match command {
+        TxCommand::Start { job, .. } => channels.push(job_channel(job).get()),
+        TxCommand::SeqStart { def, .. } => {
+            for step in def.steps() {
+                if let SequenceStep::Send { channel, .. } = step {
+                    if !channels.contains(&channel.get()) {
+                        channels.push(channel.get());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    channels
 }
 
 #[cfg(test)]
