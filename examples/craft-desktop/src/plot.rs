@@ -10,7 +10,11 @@
 
 use std::collections::VecDeque;
 
-use canexus_core::statistics::{summarize, SampleStatistics};
+use canexus_core::{
+    can::CanFrame,
+    event::{Observed, RawEventId},
+    statistics::{summarize, SampleStatistics},
+};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::signal_store::{
@@ -189,6 +193,9 @@ pub struct PlotState {
     cursor_t: Option<f64>,
     measurement: Option<(f64, f64)>,
     data_generation: Option<u64>,
+    pinned_t: Option<f64>,
+    inspection: Option<(u64, RawEventId)>,
+    link_status: Option<String>,
 }
 
 impl Default for PlotState {
@@ -201,6 +208,9 @@ impl Default for PlotState {
             cursor_t: None,
             measurement: None,
             data_generation: None,
+            pinned_t: None,
+            inspection: None,
+            link_status: None,
         }
     }
 }
@@ -213,14 +223,53 @@ impl PlotState {
         self.view = None;
         self.cursor_t = None;
         self.measurement = None;
+        self.pinned_t = None;
+        self.inspection = None;
+        self.link_status = None;
     }
 
     fn sync_generation(&mut self, generation: u64) {
         if self.data_generation.is_some_and(|old| old != generation) {
             self.cursor_t = None;
             self.measurement = None;
+            self.pinned_t = None;
+            self.inspection = None;
+            self.link_status = None;
         }
         self.data_generation = Some(generation);
+    }
+
+    /// Moves a pinned cursor only when the exact raw event is retained.
+    /// No nearest-time or foreign-clock approximation is allowed.
+    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) {
+        hub.with_state(|state| {
+            self.sync_generation(state.data_generation());
+            if let Some(time) = state.time_for_event(event) {
+                let view = self.resolve_view(data_extent(state));
+                let span = view.1 - view.0;
+                self.follow = false;
+                self.view = Some((time - span / 2.0, time + span / 2.0));
+                self.pinned_t = Some(time);
+                self.link_status = Some(format!(
+                    "Linked raw source {} / sequence {}",
+                    event.id.source.get(),
+                    event.id.sequence
+                ));
+            } else {
+                self.link_status = Some("Exact decoded sample is not retained.".to_owned());
+            }
+        });
+    }
+
+    /// Takes an explicit Inspector request if its dataset is still current.
+    pub fn take_inspection(&mut self, hub: &SignalHub) -> Option<RawEventId> {
+        let (generation, id) = self.inspection.take()?;
+        hub.with_state(|state| (state.data_generation() == generation).then_some(id))
+    }
+
+    /// Reports whether the raw frame was available to the Inspector.
+    pub fn report_link(&mut self, message: &str) {
+        self.link_status = Some(message.to_owned());
     }
 
     /// Fits all retained data and stops following.
@@ -267,6 +316,7 @@ pub struct LegendEntry {
     pub title: String,
     /// Value (and label) at the cursor, or the latest value.
     pub readout: String,
+    sample: Option<(RawEventId, f64)>,
     /// Samples currently retained.
     pub samples: usize,
     /// Invalid samples retained.
@@ -441,6 +491,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 series.meta.message_name, series.meta.key.signal, unit, bus
             ),
             readout: readout(series, shown),
+            sample: shown.map(|sample| (sample.event_id, sample.t)),
             samples: series.len(),
             invalid: series.invalid,
             evicted: series.evicted,
@@ -571,7 +622,11 @@ impl PlotState {
             if self.measurement.is_some() && ui.button("Clear measurement").clicked() {
                 self.measurement = None;
             }
-            ui.weak("Wheel: zoom   Drag: pan   Double-click: reset");
+            if self.pinned_t.is_some() && ui.button("Clear pinned cursor").clicked() {
+                self.pinned_t = None;
+                self.link_status = None;
+            }
+            ui.weak("Wheel: zoom   Drag: pan   Click: pin cursor   Double-click: reset");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
@@ -595,9 +650,15 @@ impl PlotState {
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state)));
             }
-            capture(state, self, self.cursor_t)
+            capture(state, self, self.pinned_t.or(self.cursor_t))
         });
         let frame = captured.into_frame(width as usize);
+        if let Some(message) = &self.link_status {
+            ui.label(message);
+        }
+        if let Some(time) = self.pinned_t {
+            ui.label(format!("Pinned cursor: {} s", format_value(time)));
+        }
         if frame.legend.is_empty() {
             ui.add_space(8.0);
             ui.label("No signals selected. Tick signals in the Signals panel to plot them.");
@@ -610,6 +671,14 @@ impl PlotState {
                 ui.label(&entry.title);
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));
+                if let Some((id, time)) = entry.sample {
+                    ui.weak(format!("sample {} s", format_value(time)));
+                    if ui.small_button("Inspect sample").clicked() {
+                        if let Some(generation) = self.data_generation {
+                            self.inspection = Some((generation, id));
+                        }
+                    }
+                }
                 if entry.freshness == Freshness::Stale {
                     ui.weak("stale");
                 }
@@ -697,7 +766,14 @@ impl PlotState {
             Pos2::new(outer.right() - 4.0, outer.bottom() - BOTTOM_MARGIN),
         );
         self.interact(ui, &response, plot, frame.view);
-        paint(ui, plot, outer, &frame, self.lanes, self.cursor_t);
+        paint(
+            ui,
+            plot,
+            outer,
+            &frame,
+            self.lanes,
+            self.pinned_t.or(self.cursor_t),
+        );
         if let Some((a, b)) = self.measurement {
             let painter = ui.painter_at(plot);
             let span = frame.view.1 - frame.view.0;
@@ -730,6 +806,10 @@ impl PlotState {
         let hover = response.hover_pos().filter(|pos| plot.contains(*pos));
         self.cursor_t = hover
             .map(|pos| view.0 + span * f64::from((pos.x - plot.left()) / plot.width().max(1.0)));
+        if response.clicked() && self.cursor_t.is_some() {
+            self.pinned_t = self.cursor_t;
+            self.link_status = None;
+        }
         if let Some(pos) = hover {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -896,6 +976,10 @@ mod tests {
 
     fn sample(t: f64, value: f64) -> Sample {
         Sample {
+            event_id: RawEventId {
+                source: canexus_core::SourceId::new(1),
+                sequence: 0,
+            },
             t,
             value,
             raw: StoredRaw::Unsigned(0),
