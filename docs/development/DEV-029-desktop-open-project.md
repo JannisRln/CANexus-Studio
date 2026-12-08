@@ -4,7 +4,7 @@ Status: implemented on branch `feat/DEV-029-desktop-open-project`; not yet integ
 
 ## Scope
 
-The egui/Craft desktop (`canexus-studio`, `examples/craft-desktop`) gets a "Project" row in the top bar (after the recording toolbar): text field "Project file", button "Open project", and a status line with project name, project directory, diagnostic count and number of loaded project DBCs. A collapsible "Project details" lists diagnostics (severity, code, key path, message), per-file DBC import failures, and resolved resources with status.
+The egui/Craft desktop (`canexus-studio`, `crates/canexus-studio`) gets a "Project" row in the top bar (after the recording toolbar): text field "Project file", button "Open project", and a status line with project name, project directory, diagnostic count and number of loaded project DBCs. A collapsible "Project details" lists diagnostics (severity, code, key path, message), per-file DBC import failures, and resolved resources with status.
 
 ## Design
 
