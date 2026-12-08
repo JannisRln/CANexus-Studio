@@ -398,6 +398,9 @@ impl PluginUi {
                 egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
             });
         self.open = open;
+        if self.job.is_some() || self.session.as_ref().is_some_and(Session::busy) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
     }
 
     fn render(&mut self, ui: &mut egui::Ui) {
@@ -620,7 +623,10 @@ mod tests {
                 if manager.job.is_none() && !manager.session.as_ref().is_some_and(Session::busy) {
                     break;
                 }
-                assert!(Instant::now() < deadline, "plugin controller did not respond");
+                assert!(
+                    Instant::now() < deadline,
+                    "plugin controller did not respond"
+                );
                 thread::sleep(Duration::from_millis(2));
             }
         }
@@ -653,7 +659,9 @@ mod tests {
         };
         let package = root.join("example.echo");
         fs::create_dir(&package).unwrap();
-        let library = package.join(target.filename());
+        let build = base.path().join("build");
+        fs::create_dir(&build).unwrap();
+        let library = build.join(target.filename());
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../crates/canexus-plugin-native/tests/fixtures/panel.rs");
         let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
@@ -668,6 +676,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::copy(&library, package.join(target.filename())).unwrap();
         let bytes = fs::read(&library).unwrap();
         let manifest = serde_json::json!({
             "schema_version": 2,
@@ -696,8 +705,8 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
-        let pin = Pin::candidate(&plugin_package::inspect_package(&package).unwrap(), target)
-            .unwrap();
+        let pin =
+            Pin::candidate(&plugin_package::inspect_package(&package).unwrap(), target).unwrap();
         let mut store = Store::default();
         store.approve(pin.clone()).unwrap();
         let trust = base.path().join("trust.json");
@@ -714,7 +723,10 @@ mod tests {
         wait(&mut manager, &ctx);
         assert!(manager.rows[0].activatable);
         manager.activate(pin.clone());
-        assert!(manager.session.is_none(), "activation needs explicit consent");
+        assert!(
+            manager.session.is_none(),
+            "activation needs explicit consent"
+        );
         manager.consent = true;
         manager.activate(pin);
         wait(&mut manager, &ctx);
@@ -738,13 +750,13 @@ mod tests {
             Some(("view-1".into(), "increment".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(
-            manager.last_reply.as_ref().unwrap().2,
-            "[03]"
-        );
+        assert_eq!(manager.last_reply.as_ref().unwrap().2, "[03]");
         manager.submit(Operation::Save, None);
         wait(&mut manager, &ctx);
-        let path = workspace_file(&paths(&Project::from(&loaded), &manager.config).unwrap(), "example.echo");
+        let path = workspace_file(
+            &paths(&Project::from(&loaded), &manager.config).unwrap(),
+            "example.echo",
+        );
         assert!(path.is_file());
         manager.submit(Operation::Shutdown, None);
         wait(&mut manager, &ctx);
