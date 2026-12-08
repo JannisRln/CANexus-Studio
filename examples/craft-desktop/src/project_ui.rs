@@ -593,7 +593,10 @@ mod tests {
         assert!(ui.hardware_setup().is_err());
         open(&mut ui, &mut signals, &fb);
         let (_, mappings) = ui.hardware_setup().unwrap().unwrap();
-        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Unmapped);
+        assert_eq!(
+            mappings[0].label,
+            crate::channel_map_ui::StateLabel::Unmapped
+        );
 
         fs::write(&store, "not valid toml").unwrap();
         open(&mut ui, &mut signals, &fa);
