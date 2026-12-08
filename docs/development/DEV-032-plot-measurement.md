@@ -12,26 +12,27 @@ Status: implementation increment; not full DEV-032 acceptance. Branch `feat/DEV-
 
 ## Linked inspection and differences
 
-- Plot samples retain the exact raw event identity. Explicit Plot-to-Inspector navigation selects only an exact observation in a loaded chronological Trace page. Inspector-to-Plot navigation pins the exact retained sample timestamp. No nearest-time guess or Fixed aggregate substitution is allowed.
+- Plot samples retain the exact raw event identity. Explicit Plot-to-Inspector navigation pages an available, unfiltered chronological Trace to the exact source/sequence in retained RAM, spill or replay-window history. The pending request is cancelled on dataset or view changes and never selects a different source with the same sequence. Already loaded exact frames can also be inspected without changing a frozen or filtered view. Inspector-to-Plot navigation pins the exact retained sample identity as well as its timestamp, including coincident timestamps. No nearest-time guess or Fixed aggregate substitution is allowed.
 - Each Trace view has its own optional immutable comparison reference, cleared on session change or replay seek. Byte comparisons distinguish replacement, addition and removal. Decoded differences use the same current DBC interpretation of both compatible frames; unavailable or inactive signals are reported explicitly.
-- Plot lane mode, follow mode and follow window are saved in the existing machine-local workspace JSON, with backwards-compatible defaults and range validation. Cursor, measurement, event identity and comparison reference are session-specific and are not serialized. Stable resource-based signal selection restoration is not implemented.
+- Plot lane mode, follow mode and follow window are saved in the existing machine-local workspace JSON, with backwards-compatible defaults and range validation. Cursor, measurement, event identity and comparison reference are session-specific and are not serialized. Signal bindings use absolute machine-local DBC resource paths (or bundled demo), channel scope, typed CAN identifier and signal name rather than ephemeral import IDs. Missing/ambiguous bindings remain pending, are visible and survive saving; they resolve when the matching DBC is imported or the project is opened. No files are automatically opened from the layout. Relocated resources require explicit re-selection.
 
 ## Traceability
 
 | Requirement | Implementation | Evidence | Status |
 | --- | --- | --- | --- |
 | REQ-PLOT-001 | Explicit time cursor controls and time/value difference | Plot unit tests and pending native validation | Partial |
-| REQ-PLOT-004 | Same plot for existing live/replay feed | Existing shared path; new end-to-end fixture not yet run | Partial |
+| REQ-PLOT-004 | Same plot for existing live/replay feed | `live_and_recorded_replay_have_identical_measurements_and_raw_identity` uses the real PCAPNG writer/reader and shared decoder; execution pending | Partial |
 | REQ-PLOT-005 | Retained finite samples and existing Core statistics | `measurement_uses_inclusive_original_range_and_excludes_invalid_samples` | Tests added; execution pending |
 | REQ-PLOT-007/008 (Proposed) | Explicit quality and arithmetic semantics, bounded original sample selection | Range test; performance not qualified | Partial |
 | REQ-TIME-001 | No new clock correlation; dataset generation invalidation | `new_dataset_invalidates_measurement_and_hover_cursor` | Partial |
-
-| Trace / Signal Inspector linkage | Exact source/sequence identity and explicit navigation | `plot_link_selects_exact_raw_id_and_never_a_fixed_aggregate`; execution pending | Partial (loaded pages only) |
+| `REQ-TRACE-020` / `REQ-CAN-012` | Exact source/sequence identity and explicit navigation | `plot_link_selects_exact_raw_id_and_never_a_fixed_aggregate`, `plot_jump_waits_for_exact_page_and_preserves_other_view`, `plot_jump_rejects_foreign_source_and_cancels_on_generation_change`; execution pending | Partial (retained history only) |
 | Byte and decoded-signal differences | Per-view reference with compatible frame check | `compares_changed_added_removed_and_equal_payload_bytes`, `physical_difference_preserves_sign_and_rejects_nonfinite_results`; execution pending | Partial |
-| Analysis configuration persistence | Validated optional plot preferences in existing workspace layout | `plot_preferences_round_trip_and_reject_invalid_windows`, `plot_session_reset_preserves_preferences_but_not_cursors`; execution pending | Partial |
+| Analysis configuration persistence | Validated optional plot preferences in existing workspace layout | `plot_preferences_round_trip_and_reject_invalid_windows`, `plot_session_reset_preserves_preferences_but_not_cursors`, `saved_binding_restores_after_import_id_changes_and_missing_resources`, `binding_never_guesses_between_duplicate_dbc_resources_or_channel_scopes`; execution pending | Partial |
 
 ## Verification and remaining work
 
 Local checkout, Rustfmt, Clippy, build and test execution are unavailable in this chat. The exact PR-head workspace and native desktop workflows are required before merge. Do not mark requirements Verified or DEV-032 Done from these changes alone.
 
-Remaining: navigation to raw frames outside loaded chronological pages, stable resource-based signal binding restoration and restart/missing-resource tests, full recording-to-offline workflow with known fixtures and physical adapters on Windows/Linux, reference-load qualification and outstanding DEV-010/011/031 prerequisites. No cross-clock correlation is claimed.
+The intermediate workspace run [47993844722](https://github.com/JannisRln/CANexus-Studio/actions/runs/47993844722) passed both project-state jobs but failed Rustfmt on Linux and Windows before Clippy/build/tests. The reported formatting differences have been applied; the final head must pass fresh CI.
+
+Remaining: verify native GUI interaction and restart on Windows/Linux, full live-to-offline workflow with physical adapters and independent reference recordings, reference-load qualification, and DEV-010/011/031 prerequisite gates. Navigation outside retained replay-window history requires seek and replay; no arbitrary full-file sample index or cross-clock correlation is claimed. No task is marked Done.
