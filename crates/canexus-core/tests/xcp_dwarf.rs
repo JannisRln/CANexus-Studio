@@ -2488,6 +2488,178 @@ mod calibration_tests {
         }
 
         #[test]
+        fn predefined_daq_uses_scheduler_confirmation_and_original_dto_notice() {
+            use canexus_core::xcp::{
+                daq::{self, Control, Decoder, Entry, ListLayout, ListSpec, Odt, Reply},
+                metadata::Conversion,
+                scalar::{Codec, ScalarType, Width},
+                ByteOrder, UnsolicitedKind,
+            };
+
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = route(1, 2, 0x700);
+            let (mut scheduler, auth) = setup(&[ep]);
+            let mut host = CanHost::new();
+            register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
+            let spec = ListSpec {
+                list: 0,
+                event: 3,
+                prescaler: 1,
+                timestamp: true,
+            };
+
+            // All CTOs go through the original job, dispatch and report
+            // correlation; no separate DAQ send path is used.
+            let mut connection = None;
+            let mut processor = None;
+            let mut resolution = None;
+            for (index, (operation, request_bytes, response_bytes)) in [
+                (
+                    Operation::Connect,
+                    &[0xff, 0][..],
+                    &[0xff, 5, 0, 8, 8, 0, 1, 1][..],
+                ),
+                (
+                    Operation::Daq(Control::ProcessorInfo),
+                    &[0xda][..],
+                    &[0xff, 0x10, 2, 0, 4, 0, 1, 0][..],
+                ),
+                (
+                    Operation::Daq(Control::ResolutionInfo),
+                    &[0xd9][..],
+                    &[0xff, 1, 4, 0, 0, 0x32, 1, 0][..],
+                ),
+                (
+                    Operation::Daq(Control::ListMode(0)),
+                    &[0xdf, 0, 0, 0][..],
+                    &[0xff, 0x10, 0, 0, 3, 0, 1, 0][..],
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let request = dispatch(&mut host, &mut scheduler, &auth, operation, TX);
+                assert_eq!(request.frame.data(), request_bytes);
+                assert_eq!(
+                    host.confirm(
+                        request.request,
+                        &mut scheduler,
+                        NOW,
+                        NOW,
+                        TimestampOrigin::Host
+                    ),
+                    Ok(Report::Confirmed {
+                        endpoint: TX.endpoint,
+                        response: None
+                    })
+                );
+                let Receive::Event(notice) = host
+                    .receive(observed(ep, response_bytes, index as u64), &mut scheduler, NOW)
+                    .unwrap()
+                else {
+                    panic!("expected DAQ discovery reply");
+                };
+                match notice.outcome {
+                    Outcome::Connected(info) => connection = Some(info),
+                    Outcome::Daq(Reply::Processor(info)) => processor = Some(info),
+                    Outcome::Daq(Reply::Resolution(info)) => resolution = Some(info),
+                    Outcome::Daq(Reply::Mode(mode)) => assert!(mode.matches(spec)),
+                    _ => panic!("unexpected discovery outcome"),
+                }
+            }
+
+            let entries = [Entry {
+                signal: 17,
+                codec: Codec::new(ScalarType::Unsigned(Width::Two), ByteOrder::LittleEndian),
+                conversion: Conversion::Linear {
+                    scale: 0.5,
+                    offset: 0.0,
+                },
+            }];
+            let odts = [Odt { entries: &entries }];
+            let lists = [ListLayout { spec, odts: &odts }];
+            let mut decoder = Decoder::new(daq::Config {
+                endpoint: TX.endpoint,
+                route: ep,
+                connection: connection.unwrap(),
+                processor: processor.unwrap(),
+                resolution: resolution.unwrap(),
+                lists: &lists,
+            })
+            .unwrap();
+            let request = dispatch(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Daq(Control::StartList(spec)),
+                TX,
+            );
+            assert_eq!(request.frame.data(), &[0xde, 1, 0, 0]);
+            let early_dto = observed(ep, &[0x21, 0, 0, 10, 0], 10);
+            let Receive::Event(early) = host.receive(early_dto, &mut scheduler, NOW).unwrap()
+            else {
+                panic!("expected unsolicited DTO");
+            };
+            assert_eq!(early.outcome, Outcome::Unsolicited(UnsolicitedKind::Data));
+            assert!(decoder.receive(&early).unwrap().is_none());
+
+            let ack = observed(ep, &[0xff, 0x21], 11);
+            assert_eq!(
+                host.receive(ack, &mut scheduler, NOW),
+                Ok(Receive::Buffered { endpoint: TX.endpoint })
+            );
+            let Report::Confirmed {
+                response: Some(start),
+                ..
+            } = host
+                .confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host)
+                .unwrap()
+            else {
+                panic!("expected confirmed DAQ start");
+            };
+            decoder.receive(&start).unwrap();
+            let frame = observed(ep, &[0x21, 0x34, 0x12, 100, 0], 12);
+            let Receive::Event(notice) = host.receive(frame, &mut scheduler, NOW).unwrap()
+            else {
+                panic!("expected DAQ notice");
+            };
+            let dto = decoder.receive(&notice).unwrap().unwrap();
+            assert_eq!(dto.frame, &frame);
+            assert_eq!(dto.ecu_timestamp.unwrap().counter, 0x1234);
+            let sample = dto.samples().next().unwrap();
+            assert_eq!(sample.signal, 17);
+            assert_eq!(sample.raw, Ok(RawValue::Unsigned(100)));
+            assert_eq!(sample.physical, Ok(50.0));
+
+            let request = dispatch(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Daq(Control::StopList(0)),
+                TX,
+            );
+            assert_eq!(request.frame.data(), &[0xde, 0, 0, 0]);
+            host.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host)
+                .unwrap();
+            let Receive::Event(stop) = host
+                .receive(observed(ep, &[0xff, 0x21], 13), &mut scheduler, NOW)
+                .unwrap()
+            else {
+                panic!("expected DAQ stop");
+            };
+            decoder.receive(&stop).unwrap();
+            let Receive::Event(late) = host
+                .receive(observed(ep, &[0x21, 0, 0, 20, 0], 14), &mut scheduler, NOW)
+                .unwrap()
+            else {
+                panic!("expected late DTO observation");
+            };
+            assert!(decoder.receive(&late).unwrap().is_none());
+            assert_eq!(scheduler.pending_requests(), 0);
+        }
+
+        #[test]
         fn tick_reports_each_expired_owner_once_and_missing_live_context_withdraws_job() {
             let bytes = firmware([1, 2, 3, 4], false);
             let maps = [mapping(true)];
