@@ -386,9 +386,11 @@ impl PhysicalRead {
         }
         self.last_echo = Some(echo);
         self.flight.as_mut().expect("matching flight").confirmed = true;
+        // The scheduler's timestamp is monotonic host time at processing;
+        // the actual hardware clock and source sequence are retained in echo.
         match self.host.report(
             flight.request.request,
-            Ok(TimestampOrigin::Hardware),
+            Ok(TimestampOrigin::Host),
             |_| Some(live),
             scheduler,
             now,

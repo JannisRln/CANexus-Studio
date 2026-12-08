@@ -265,7 +265,7 @@ fn driver_acceptance_is_not_confirmation_and_early_delivery_keeps_original_clock
     assert_eq!(confirmations.len(), 1);
     assert_eq!(
         confirmations[0].timestamp,
-        TxTimestampKind::Confirmation(TimestampOrigin::Hardware)
+        TxTimestampKind::Confirmation(TimestampOrigin::Host)
     );
 }
 

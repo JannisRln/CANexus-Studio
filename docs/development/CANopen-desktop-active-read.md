@@ -29,7 +29,10 @@ and the integrated #244, #247, #249 and #265. No independent adapter or schedule
    traffic. A final drain is bounded to 1 s; per-frame confirmation and response
    timeouts are 750 ms, whole transfer timeout 30 s, payload cap 4096 bytes.
 6. View raw bytes, typed interpretation when available, original final
-   response and TX echo sequence, clock domain and ticks. A stopped capture
+   response and TX echo sequence, clock domain and ticks. The scheduler records
+   host-monotonic confirmation processing time, not the hardware clock; raw
+   hardware evidence is preserved separately. The verified payload is shared
+   immutably across snapshots. A stopped capture
    retains its final result until a new capture starts. No permission persists.
 
 Stop All, disarm, faults and capture stop cancel outstanding work. Adapter
@@ -46,7 +49,7 @@ writes, or unrestricted hardware support.
 | Requirement | Implementation | Evidence |
 |---|---|---|
 | REQ-OPEN-002/008 | Shared read-only SDO host; explicit consent, heartbeat and healthy channel, immutable route and EDS selection | Desktop bridge integration fixtures; #275 core evidence tests |
-| REQ-OPEN-006/007 | Live Explorer controls and raw/typed response presentation | X11 existing CANopen regression and disabled control check; real physical interaction outstanding |
+| REQ-OPEN-006/007 | Live Explorer controls and raw/typed response presentation | X11 existing passive/virtual CANopen regression; dedicated active control interaction outstanding |
 | REQ-TX-001/007/008/009/010 | Existing TxEngine, TxBridge, capture owner, central stop/disarm, hardware provenance | Mock bridge verifies driver report is not confirmation, preflight/final drain, queue withdrawal, reserved route, loss and shutdown |
 | ADR-012 | Worker-owned operation; nonblocking UI command and bounded snapshots | Windows/Linux workspace and native desktop checks required |
 

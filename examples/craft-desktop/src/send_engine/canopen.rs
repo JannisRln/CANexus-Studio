@@ -27,7 +27,7 @@ use canexus_hardware::{
     worker::{Health, Phase},
     BusState,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(3);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
@@ -49,13 +49,17 @@ pub(crate) enum ReadPhase {
     Preparing,
     Active(String),
     AwaitingDrain,
-    Verified {
-        bytes: Vec<u8>,
-        interpretation: Interpretation,
-        completion: Completion,
-        echo: Observed<CanFrame>,
-    },
+    Verified(Arc<VerifiedRead>),
     Failed(String),
+}
+
+/// Immutable upload evidence allocated once, shared by worker/UI snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VerifiedRead {
+    pub bytes: Vec<u8>,
+    pub interpretation: Interpretation,
+    pub completion: Completion,
+    pub echo: Observed<CanFrame>,
 }
 
 /// Immutable, bounded UI snapshot, also retained after capture stops.
@@ -130,6 +134,7 @@ pub(crate) struct Controller {
     pending: Option<Pending>,
     read: Option<PhysicalRead>,
     final_drain: Option<(Duration, u64)>,
+    verified: Option<Arc<VerifiedRead>>,
     refusal: Option<String>,
     dirty: bool,
 }
@@ -146,6 +151,7 @@ impl Default for Controller {
             pending: None,
             read: None,
             final_drain: None,
+            verified: None,
             refusal: None,
             dirty: false,
         }
@@ -183,15 +189,10 @@ impl Controller {
                 State::InProgress(status) => ReadPhase::Active(format!("{status:?}")),
                 State::AwaitingDrain(_) => ReadPhase::AwaitingDrain,
                 State::Failed(error) => ReadPhase::Failed(format!("{error:?}")),
-                State::Verified(result) => match read.final_echo() {
-                    Some(echo) => ReadPhase::Verified {
-                        bytes: result.bytes.to_vec(),
-                        interpretation: result.interpretation,
-                        completion: result.completion,
-                        echo,
-                    },
-                    None => ReadPhase::Failed("Missing hardware echo".into()),
-                },
+                State::Verified(_) => self.verified.as_ref().map_or_else(
+                    || ReadPhase::Failed("Missing immutable hardware evidence".into()),
+                    |result| ReadPhase::Verified(Arc::clone(result)),
+                ),
             }
         } else {
             ReadPhase::Idle
@@ -394,7 +395,16 @@ impl Controller {
                 return;
             }
             if let Some(sequence) = context.drained(poll, self.last_sequence) {
-                let _ = read.verify_drained(sequence, live, scheduler, now);
+                if read.verify_drained(sequence, live, scheduler, now).is_ok() {
+                    if let (State::Verified(result), Some(echo)) = (read.state(), read.final_echo()) {
+                        self.verified = Some(Arc::new(VerifiedRead {
+                            bytes: result.bytes.to_vec(),
+                            interpretation: result.interpretation,
+                            completion: result.completion,
+                            echo,
+                        }));
+                    }
+                }
             }
         }
     }
@@ -442,7 +452,7 @@ impl Controller {
         armed: bool,
         now: Duration,
     ) -> bool {
-        if !self.read.as_ref().is_some_and(|read| read.owns_request(id)) {
+        if self.read.as_ref().is_none_or(|read| !read.owns_request(id)) {
             return false;
         }
         let selection = self.request.expect("registered read selection");
@@ -826,18 +836,12 @@ mod tests {
         fixture.observe(EventDirection::Rx, frame(0x123, &[1]), 258);
         fixture.tick(259);
         let status = fixture.engine.snapshot();
-        let ReadPhase::Verified {
-            bytes,
-            completion,
-            echo,
-            ..
-        } = status.canopen.phase
-        else {
+        let ReadPhase::Verified(result) = status.canopen.phase else {
             panic!("expected verified physical read");
         };
-        assert_eq!(bytes, [42]);
-        assert_eq!(completion.response.event.sequence, 2);
-        assert_eq!(echo.id.sequence, 1);
+        assert_eq!(result.bytes, [42]);
+        assert_eq!(result.completion.response.event.sequence, 2);
+        assert_eq!(result.echo.id.sequence, 1);
         assert_eq!(
             status.canopen.plan.unwrap().endpoint().generation,
             GENERATION
@@ -856,7 +860,7 @@ mod tests {
             .apply(TxCommand::CanopenRead(request()), ms(260));
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Verified { .. }
+            ReadPhase::Verified(_)
         ));
         assert!(fixture.engine.step(ms(261), 16).is_empty());
     }
@@ -959,7 +963,7 @@ mod tests {
         fixture.tick(255);
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Verified { .. }
+            ReadPhase::Verified(_)
         ));
         fixture
             .engine

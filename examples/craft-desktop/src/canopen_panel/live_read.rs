@@ -221,12 +221,11 @@ impl Form {
             ReadPhase::Failed(reason) => {
                 ui.colored_label(ui.visuals().error_fg_color, reason);
             }
-            ReadPhase::Verified {
-                bytes,
-                interpretation,
-                completion,
-                echo,
-            } => {
+            ReadPhase::Verified(result) => {
+                let bytes = &result.bytes;
+                let interpretation = result.interpretation;
+                let completion = result.completion;
+                let echo = result.echo;
                 ui.label("Verified physical SDO upload");
                 ui.label(format!(
                     "Meaningful length: {:?}; interpretation: {interpretation:?}",
