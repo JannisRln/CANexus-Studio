@@ -228,9 +228,9 @@ impl ProjectUi {
     }
 
     fn channel_draft_dirty(&self) -> bool {
-        self.open.as_ref().is_some_and(|project| {
-            self.channel_draft != project.definition.channels
-        })
+        self.open
+            .as_ref()
+            .is_some_and(|project| self.channel_draft != project.definition.channels)
     }
 
     fn request_channel_save(&mut self) -> Result<(), String> {
@@ -274,7 +274,9 @@ impl ProjectUi {
                 self.publish_facts();
                 match outcome {
                     WorkspaceSaveOutcome::Unchanged => "Measurement channels unchanged".into(),
-                    WorkspaceSaveOutcome::Updated => "Measurement channels saved in canexus.toml".into(),
+                    WorkspaceSaveOutcome::Updated => {
+                        "Measurement channels saved in canexus.toml".into()
+                    }
                 }
             }
             Some((_, _, Err(error))) => format!("Unable to save measurement channels: {error}"),
@@ -631,8 +633,14 @@ impl ProjectUi {
                             } else {
                                 ui.label("Data bitrate not configured");
                             }
-                            if channel.data_bitrate.is_some_and(|rate| rate < channel.bitrate) {
-                                ui.colored_label(ui.visuals().error_fg_color, "Data bitrate below nominal");
+                            if channel
+                                .data_bitrate
+                                .is_some_and(|rate| rate < channel.bitrate)
+                            {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    "Data bitrate below nominal",
+                                );
                             }
                         }
                         if ui.button("Remove channel").clicked() {
@@ -661,7 +669,9 @@ impl ProjectUi {
                     && self.channel_draft.len() < MAX_CHANNELS;
                 if ui
                     .add_enabled(valid, egui::Button::new("Add channel"))
-                    .on_disabled_hover_text("Use a unique name (ASCII letters, digits, _ or -; maximum 32 channels)")
+                    .on_disabled_hover_text(
+                        "Use a unique name (ASCII letters, digits, _ or -; maximum 32 channels)",
+                    )
                     .clicked()
                 {
                     self.channel_draft.insert(
@@ -1032,11 +1042,7 @@ mod tests {
     fn channel_draft_blocks_physical_setup_and_save_refreshes_mappings() {
         let dir = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();
-        let file = write_project(
-            dir.path(),
-            &toml("ecu", &[]),
-            &[],
-        );
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
         let mut ui = ProjectUi::with_store_path(Some(local.path().join("map.toml")));
         let mut signals = SignalWorkspace::new();
         open(&mut ui, &mut signals, &file);
@@ -1064,7 +1070,10 @@ mod tests {
         let (project, mappings) = ui.hardware_setup().unwrap().unwrap();
         assert_eq!(project.definition.channels["Drive"].bitrate, 250_000);
         assert_eq!(mappings[0].name, "Drive");
-        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Unmapped);
+        assert_eq!(
+            mappings[0].label,
+            crate::channel_map_ui::StateLabel::Unmapped
+        );
         assert!(!ui.channel_draft_dirty());
         assert_eq!(load(&file).unwrap().definition.channels, ui.channel_draft);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

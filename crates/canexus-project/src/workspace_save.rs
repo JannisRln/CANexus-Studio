@@ -163,12 +163,8 @@ impl WorkspaceEdit {
             return Ok(WorkspaceSaveOutcome::Unchanged);
         }
 
-        let replacement = ProjectDefinition::new(
-            current.name,
-            BTreeMap::new(),
-            channels.clone(),
-        )
-        .to_toml_string();
+        let replacement = ProjectDefinition::new(current.name, BTreeMap::new(), channels.clone())
+            .to_toml_string();
         let edited = replace_section(&self.original, &replacement, "channels")?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
@@ -183,8 +179,7 @@ impl WorkspaceEdit {
             return Err(WorkspaceSaveError::Edit(diagnostic.to_string()));
         }
         if &definition.channels != channels
-            || without_section(&self.original, "channels")?
-                != without_section(&edited, "channels")?
+            || without_section(&self.original, "channels")? != without_section(&edited, "channels")?
         {
             return Err(WorkspaceSaveError::Edit(
                 "channel round-trip failed or unrelated project data would change".into(),
