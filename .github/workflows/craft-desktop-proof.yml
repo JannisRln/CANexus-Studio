@@ -12,7 +12,7 @@ on:
       - 'rust-toolchain'
       - '.cargo/**'
       - 'LICENSE'
-      - 'examples/craft-desktop/**'
+      - 'crates/canexus-studio/**'
       - 'crates/canexus-core/Cargo.toml'
       - 'crates/canexus-hardware/**'
       - 'crates/canexus-core/build.rs'
@@ -28,7 +28,7 @@ on:
       - 'rust-toolchain'
       - '.cargo/**'
       - 'LICENSE'
-      - 'examples/craft-desktop/**'
+      - 'crates/canexus-studio/**'
       - 'crates/canexus-core/**'
       - 'crates/canexus-hardware/**'
       - '.github/workflows/ci.yml'
@@ -48,10 +48,10 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/examples/craft-desktop/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/crates/canexus-studio/target
     defaults:
       run:
-        working-directory: examples/craft-desktop
+        working-directory: crates/canexus-studio
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -69,7 +69,7 @@ jobs:
       - name: Cache desktop Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: . -> examples/craft-desktop/target
+          workspaces: . -> crates/canexus-studio/target
           # Separate from workspace debug artifacts and the Windows static CRT build.
           key: desktop-release-static-crt-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -210,7 +210,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-desktop-screenshot
-          path: examples/craft-desktop/dist/screenshots/*.png
+          path: crates/canexus-studio/dist/screenshots/*.png
           if-no-files-found: error
       - name: Smoke-test native Windows Trace, Plot, and component showcase
         if: runner.os == 'Windows'
@@ -331,20 +331,20 @@ jobs:
         if: runner.os == 'Windows'
         with:
           name: CANexus-Studio-font-evidence-windows
-          path: examples/craft-desktop/dist/embedded-fonts.txt
+          path: crates/canexus-studio/dist/embedded-fonts.txt
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: CANexus-Studio-payload-${{ matrix.os }}
           path: |
-            examples/craft-desktop/dist/installed-payload.json
-            examples/craft-desktop/dist/installed-imports.txt
+            crates/canexus-studio/dist/installed-payload.json
+            crates/canexus-studio/dist/installed-imports.txt
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && (success() || (runner.os == 'Linux' && hashFiles('examples/craft-desktop/dist/*.deb') != '')) }}
+        if: ${{ !cancelled() && (success() || (runner.os == 'Linux' && hashFiles('crates/canexus-studio/dist/*.deb') != '')) }}
         with:
           name: CANexus-Studio-${{ matrix.os }}
           path: |
-            examples/craft-desktop/dist/*.deb
-            examples/craft-desktop/dist/*-setup.exe
+            crates/canexus-studio/dist/*.deb
+            crates/canexus-studio/dist/*-setup.exe
           if-no-files-found: error

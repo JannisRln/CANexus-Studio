@@ -3,14 +3,14 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'examples/craft-desktop/packaging/test_windows_layout_recovery.ps1'
+      - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
       - '.github/workflows/windows-layout-recovery.yml'
   push:
     branches: [main]
     paths:
-      - 'examples/craft-desktop/packaging/test_windows_layout_recovery.ps1'
+      - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
       - '.github/workflows/windows-layout-recovery.yml'
-      - 'examples/craft-desktop/src/workspace_layout.rs'
+      - 'crates/canexus-studio/src/workspace_layout.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/examples/craft-desktop/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/crates/canexus-studio/target
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
           toolchain: '1.100.0'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: . -> examples/craft-desktop/target
+          workspaces: . -> crates/canexus-studio/target
           key: desktop-release-static-crt-v1
           save-if: false
       - name: Build locked Windows release
@@ -40,5 +40,5 @@ jobs:
         shell: powershell
         timeout-minutes: 8
         run: |
-          & ./examples/craft-desktop/packaging/test_windows_layout_recovery.ps1 `
+          & ./crates/canexus-studio/packaging/test_windows_layout_recovery.ps1 `
             (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/canexus-studio.exe')

@@ -4,7 +4,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-DESKTOP = ROOT / "examples/craft-desktop"
+DESKTOP = ROOT / "crates/canexus-studio"
 
 
 def read_toml(path):
@@ -15,13 +15,19 @@ def read_toml(path):
 class WorkspaceGuiTests(unittest.TestCase):
     def test_single_desktop_member_and_lockfile(self):
         manifest = read_toml(ROOT / "Cargo.toml")
-        self.assertIn("examples/craft-desktop", manifest["workspace"]["members"])
+        self.assertIn("crates/canexus-studio", manifest["workspace"]["members"])
+        self.assertNotIn("examples/craft-desktop", manifest["workspace"]["members"])
+        self.assertFalse((ROOT / "examples/craft-desktop").exists())
         self.assertNotIn("crates/canexus-gui", manifest["workspace"]["members"])
         desktop = read_toml(DESKTOP / "Cargo.toml")
         self.assertNotIn("workspace", desktop)
         self.assertNotIn("patch", desktop)
         self.assertEqual(desktop["package"]["name"], "canexus-studio")
         self.assertIn("craft-ui", desktop["dependencies"])
+        for name, dependency in desktop["dependencies"].items():
+            if isinstance(dependency, dict) and "path" in dependency:
+                self.assertEqual((DESKTOP / dependency["path"]).resolve(), ROOT / "crates" / name)
+                self.assertTrue((DESKTOP / dependency["path"] / "Cargo.toml").is_file())
         self.assertFalse((DESKTOP / "Cargo.lock").exists())
         self.assertFalse((ROOT / "crates/canexus-gui").exists())
 

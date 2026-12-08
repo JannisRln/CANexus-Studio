@@ -8,7 +8,7 @@ This repository uses Markdown specifications under `docs/requirements/` as the s
 - Keep requirement IDs stable; document changed/superseded behavior.
 - Separate **confirmed decisions** from **proposals**. Do not silently mark Proposed requirements as Accepted.
 - All code-generated Doxygen comments must be **in English**.
-- Application: headless Rust Core and Windows/Linux desktop. egui and eframe are the target with Craft UI as the preferred component and docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. The owner directed removal of Slint/pbSlintDock from the active repository; preserve its comparison baseline in Git history only. The egui/Craft desktop package is `canexus-studio` in `examples/craft-desktop`, a member of the root workspace.
+- Application: headless Rust Core and Windows/Linux desktop. egui and eframe are the target with Craft UI as the preferred component and docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. The owner directed removal of Slint/pbSlintDock from the active repository; preserve its comparison baseline in Git history only. The egui/Craft production desktop package is `canexus-studio` in `crates/canexus-studio`, a member of the root workspace. Its independent docking/showcase examples are Cargo example targets inside that crate.
 - ECU projects must not be reorganized or populated with CANexus runtime files. They require only a single CANexus project configuration file, provisionally `canexus.toml`.
 - Resolve project resources relative to that project's configuration file; do not require simultaneous worktree management.
 - Keep UI responsive and data acquisition independent of display refresh.
