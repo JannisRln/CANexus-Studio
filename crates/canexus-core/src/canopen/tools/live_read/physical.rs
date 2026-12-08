@@ -6,6 +6,7 @@
 //! owns no adapter, driver, worker thread, or additional TX scheduler.
 
 use super::{ReadOperation, ReadPlan, ReadResult, ReadState, StartError};
+use crate::canopen::tools::live_write::WritePlan;
 use crate::{
     can::CanFrame,
     canopen::{
@@ -73,15 +74,84 @@ pub enum State<'a> {
     InProgress(Status),
     AwaitingDrain(Completion),
     Verified(ReadResult<'a>),
+    /// A download acknowledgement after the final drain, not a readback.
+    Acknowledged { plan: WritePlan, completion: Completion },
     Failed(Error),
 }
 
-/// One read and its exclusive reservation. The owner must retain this
+/// A validated immutable SDO selection. Downloads cannot be constructed
+/// from unchecked raw bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Plan {
+    Read(ReadPlan),
+    Write(WritePlan),
+}
+
+impl From<ReadPlan> for Plan {
+    fn from(plan: ReadPlan) -> Self {
+        Self::Read(plan)
+    }
+}
+
+impl Plan {
+    #[must_use]
+    pub const fn endpoint(&self) -> crate::canopen::sdo::client::Endpoint {
+        match self {
+            Self::Read(plan) => plan.endpoint(),
+            Self::Write(plan) => plan.endpoint(),
+        }
+    }
+
+    #[must_use]
+    pub const fn address(&self) -> crate::canopen::dictionary::Address {
+        match self {
+            Self::Read(plan) => plan.address(),
+            Self::Write(plan) => plan.address(),
+        }
+    }
+
+    #[must_use]
+    pub const fn data_type(&self) -> Option<crate::canopen::dictionary::DataType> {
+        match self {
+            Self::Read(plan) => plan.data_type(),
+            Self::Write(plan) => Some(plan.data_type()),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_generation(self, generation: u64) -> Self {
+        match self {
+            Self::Read(plan) => Self::Read(plan.with_generation(generation)),
+            Self::Write(plan) => Self::Write(plan.with_generation(generation)),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_write(&self) -> bool {
+        matches!(self, Self::Write(_))
+    }
+
+    fn allows(&self, live: Live<'_>) -> bool {
+        if self.is_write() {
+            live.device.permission == Permission::ReadWrite
+                && live.device.state == Some(Heartbeat::PreOperational)
+        } else {
+            live.device.permission != Permission::Denied
+                && matches!(
+                    live.device.state,
+                    Some(Heartbeat::Operational | Heartbeat::PreOperational)
+                )
+        }
+    }
+}
+
+/// One operation and its exclusive reservation. The owner must retain this
 /// object for the connection lifetime or explicitly establish a new route
 /// fence. There is deliberately no in-place route reuse or automatic retry.
 pub struct PhysicalRead {
     host: Host<'static>,
-    operation: ReadOperation,
+    plan: Plan,
+    operation: Option<ReadOperation>,
     revision: u64,
     stop_generation: u64,
     now: Duration,
@@ -102,20 +172,21 @@ impl PhysicalRead {
     /// master, and an actual transport drain through `baseline_sequence`.
     /// An idle scheduler alone is not a physical drain fence.
     pub fn start(
-        plan: ReadPlan,
+        plan: impl Into<Plan>,
         config: Config,
         live: Live<'_>,
         scheduler: &TxScheduler,
         now: Duration,
         baseline_sequence: u64,
     ) -> Result<Self, Error> {
+        let plan = plan.into();
         if config.max_payload == 0 || config.max_payload > MAX_READ_BYTES {
             return Err(Error::Capacity);
         }
         if scheduler.pending_requests() != 0 || !scheduler.active_jobs().is_empty() {
             return Err(Error::BusyScheduler);
         }
-        if !live.transmit.allow_physical() {
+        if !live.transmit.allow_physical() || !plan.allows(live) {
             return Err(Error::PhysicalPermission);
         }
         let deadline = now
@@ -129,11 +200,21 @@ impl PhysicalRead {
             .try_reserve_exact(max_requests)
             .map_err(|_| Error::Capacity)?;
         let mut host = Host::new(1, config.max_payload).map_err(Error::HostInit)?;
-        let operation = plan
-            .start(config, live, &mut host, scheduler, now)
-            .map_err(Error::Start)?;
+        let operation = match plan {
+            Plan::Read(read) => Some(
+                read.start(config, live, &mut host, scheduler, now)
+                    .map_err(Error::Start)?,
+            ),
+            Plan::Write(write) => {
+                write
+                    .start(config, live, &mut host, scheduler, now)
+                    .map_err(Error::Start)?;
+                None
+            }
+        };
         Ok(Self {
             host,
+            plan,
             operation,
             revision: live.revision,
             stop_generation: scheduler.stop_generation(),
@@ -150,8 +231,8 @@ impl PhysicalRead {
     }
 
     #[must_use]
-    pub const fn plan(&self) -> &ReadPlan {
-        self.operation.plan()
+    pub const fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     #[must_use]
@@ -159,7 +240,22 @@ impl PhysicalRead {
         if let Some(error) = &self.failure {
             return State::Failed(error.clone());
         }
-        match self.operation.state(&self.host) {
+        if let Plan::Write(plan) = self.plan {
+            return match self.host.status(plan.endpoint()) {
+                Some(Status::Complete(_)) => match plan.acknowledged(&self.host) {
+                    Some(completion) if self.verified => State::Acknowledged { plan, completion },
+                    Some(completion) => State::AwaitingDrain(completion),
+                    None => State::Failed(Error::UnexpectedResponse),
+                },
+                Some(Status::Failed(error)) => State::Failed(Error::Owner(error)),
+                Some(status) => State::InProgress(status),
+                None => State::Failed(Error::UnexpectedResponse),
+            };
+        }
+        let Some(operation) = &self.operation else {
+            return State::Failed(Error::UnexpectedResponse);
+        };
+        match operation.state(&self.host) {
             ReadState::InProgress(status) => State::InProgress(status),
             ReadState::Complete(result) if self.verified => State::Verified(result),
             ReadState::Complete(result) => State::AwaitingDrain(result.completion),
@@ -232,11 +328,7 @@ impl PhysicalRead {
             || scheduler.is_disposed()
             || scheduler.stop_generation() != self.stop_generation
             || live.device.endpoint != endpoint
-            || live.device.permission == Permission::Denied
-            || !matches!(
-                live.device.state,
-                Some(Heartbeat::Operational | Heartbeat::PreOperational)
-            )
+            || !self.plan.allows(live)
             || !live.transmit.allow_physical()
             || !live.transmit.covers(endpoint.channel)
         {
@@ -535,7 +627,7 @@ impl PhysicalRead {
         if self.verified {
             return Ok(());
         }
-        if !matches!(self.operation.state(&self.host), ReadState::Complete(_)) {
+        if !matches!(self.state(), State::AwaitingDrain(_)) {
             return Err(Error::NotComplete);
         }
         if self.flight.is_some() || self.last_echo.is_none() {

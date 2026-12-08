@@ -36,6 +36,7 @@ pub enum PlanError {
 pub enum StartError {
     EndpointMismatch,
     InsufficientPayloadCapacity,
+    WritePermission,
     Host(Failure),
 }
 
