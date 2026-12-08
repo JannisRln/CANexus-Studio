@@ -860,7 +860,10 @@ fn real_volume_pcapng_failure_preserves_sealed_segments_and_healthy_trace() {
     let (rows, gaps) = trace.spilled_rows();
     assert!(gaps.is_empty());
     assert_contiguous(&rows, 0);
-    assert_eq!(trace.ram_rows().last().unwrap().id.sequence, total_events() - 1);
+    assert_eq!(
+        trace.ram_rows().last().unwrap().id.sequence,
+        total_events() - 1
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -922,5 +925,8 @@ fn real_volume_cache_failure_recovers_without_interrupting_recording() {
     assert!(stats.storage_full_errors >= failed.storage_full_errors);
     let (_, gaps) = trace.spilled_rows();
     assert!(gaps.iter().any(|gap| gap.reason == GapReason::WriteFailed));
-    assert_eq!(trace.ram_rows().last().unwrap().id.sequence, total_events() - 1);
+    assert_eq!(
+        trace.ram_rows().last().unwrap().id.sequence,
+        total_events() - 1
+    );
 }
