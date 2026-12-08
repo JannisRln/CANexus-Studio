@@ -463,3 +463,107 @@ fn results_are_cached_per_text_and_dbc_generation() {
     assert!(cached("Nope > 1", &[]).is_err());
     CACHE.with(|cache| assert!(cache.borrow().len() <= CACHE_ENTRIES));
 }
+
+fn collision_slots() -> Vec<DbcSlot> {
+    let mut slots = Vec::new();
+    for (id, label, factor, scope) in [
+        (1, "primary.dbc", 1, ChannelScope::Channel(0)),
+        (2, "alternative file.dbc", 2, ChannelScope::Channel(0)),
+        (3, "other.dbc", 3, ChannelScope::Channel(1)),
+    ] {
+        let text = format!(
+            "BO_ 291 Collision: 2 ECU\n SG_ Value : 0|8@1+ ({factor},0) [0|765] \"\" ECU\n"
+        );
+        let entry = import_text(DbcSourceId::new(id), label.into(), None, &text, false).unwrap();
+        slots.push(DbcSlot {
+            entry: Arc::new(entry),
+            scope,
+            enabled: true,
+        });
+    }
+    slots
+}
+
+#[test]
+fn explicit_dbc_filter_is_independent_of_priority_and_channel() {
+    let mut slots = collision_slots();
+    let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10, 0]);
+    let original = raw;
+    let default = parse("Collision.Value = 10", &slots).unwrap().unwrap();
+    let alternate = parse("@alternative file.dbc::Collision.Value = 20", &slots)
+        .unwrap()
+        .unwrap();
+    let other = parse("@other.dbc::Collision.Value = 30", &slots)
+        .unwrap()
+        .unwrap();
+
+    assert!(default.matches(&slots, &raw));
+    assert!(alternate.matches(&slots, &raw));
+    assert!(!other.matches(&slots, &raw));
+    let mut channel_one = raw;
+    channel_one.channel = ChannelId::new(1);
+    assert!(other.matches(&slots, &channel_one));
+    assert!(!alternate.matches(&slots, &channel_one));
+
+    slots.swap(0, 1);
+    assert!(!default.matches(&slots, &raw));
+    assert!(alternate.matches(&slots, &raw));
+    slots[0].enabled = false;
+    assert!(!alternate.matches(&slots, &raw));
+    assert!(default.matches(&slots, &raw));
+    assert!(parse("@alternative file.dbc::Value = 20", &slots)
+        .unwrap_err()
+        .contains("disabled"));
+    assert_eq!(raw, original);
+}
+
+#[test]
+fn explicit_dbc_filter_rejects_missing_ambiguous_and_stale_sources() {
+    let mut slots = collision_slots();
+    assert!(parse("@missing.dbc::Value = 1", &slots)
+        .unwrap_err()
+        .contains("Unknown DBC"));
+    assert!(parse_syntax("@::Value = 1").is_err());
+    assert!(parse_syntax("@primary.dbc Value = 1").is_err());
+    let filter = parse("@primary.dbc::Value = 10", &slots)
+        .unwrap()
+        .unwrap();
+    let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10, 0]);
+    assert!(filter.matches(&slots, &raw));
+
+    let replacement = collision_slots().remove(0);
+    slots[0] = replacement.clone();
+    assert!(!filter.matches(&slots, &raw));
+    assert!(parse("@primary.dbc::Value = 10", &slots)
+        .unwrap()
+        .unwrap()
+        .matches(&slots, &raw));
+    slots.push(replacement);
+    assert!(parse("@primary.dbc::Value = 10", &slots)
+        .unwrap_err()
+        .contains("ambiguous"));
+    // Disabling a duplicate does not silently rebind the saved expression.
+    slots.last_mut().unwrap().enabled = false;
+    assert!(parse("@primary.dbc::Value = 10", &slots)
+        .unwrap_err()
+        .contains("ambiguous"));
+}
+
+#[test]
+fn explicit_dbc_filter_rejects_multiple_typed_message_ids() {
+    let mut slots = collision_slots();
+    slots[0].entry = Arc::new(
+        import_text(
+            DbcSourceId::new(1),
+            "primary.dbc".into(),
+            None,
+            "BO_ 291 Collision: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n\
+             BO_ 2147483939 Collision: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+            false,
+        )
+        .unwrap(),
+    );
+    assert!(parse("@primary.dbc::Collision.Value = 10", &slots)
+        .unwrap_err()
+        .contains("multiple CAN IDs"));
+}
