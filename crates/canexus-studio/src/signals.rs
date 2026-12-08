@@ -976,7 +976,7 @@ impl SignalWorkspace {
             );
             self.rows = rows;
             self.rows_truncated = truncated;
-            self.rows_key = Some(key);
+            self.rows_key = Some(key.clone());
         }
         if self.library.slots().is_empty() {
             ui.label("No DBC loaded. Enter a path and press Load DBC, or load the demo DBC.");
