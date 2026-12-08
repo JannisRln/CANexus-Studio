@@ -1264,7 +1264,10 @@ mod tests {
     #[test]
     fn triggered_start_records_five_seconds_and_buffers_while_opening() {
         use canexus_core::{
-            can::{bus_event::{CanBusEvent, CanBusState}, CanFrame, CanFrameFlags},
+            can::{
+                bus_event::{CanBusEvent, CanBusState},
+                CanFrame, CanFrameFlags,
+            },
             event::{EventDirection, Observed, RawEventId},
             ingest::{BoundedIngest, IngestConfig},
             recording::{reader::PcapNgReader, recovery::inspect_run},
@@ -1325,13 +1328,29 @@ mod tests {
             };
             input.submit(generation, frame).unwrap();
             tap.submit(&receiver.recv_timeout(LIMIT).unwrap());
-            tap.submit_bus(generation, Observed {
-                id: RawEventId { source: SOURCE, sequence: n },
-                channel: ChannelId::new(0),
-                timestamp: EventTimestamp::new(n * 1_000_000_000, CLOCK_DOMAIN, resolution, TimestampOrigin::Synthetic, TimestampQuality::Uncorrelated),
-                direction: EventDirection::Rx,
-                value: CanBusEvent::StateChange { state: CanBusState::ErrorPassive, tec: 128, rec: 0 },
-            });
+            tap.submit_bus(
+                generation,
+                Observed {
+                    id: RawEventId {
+                        source: SOURCE,
+                        sequence: n,
+                    },
+                    channel: ChannelId::new(0),
+                    timestamp: EventTimestamp::new(
+                        n * 1_000_000_000,
+                        CLOCK_DOMAIN,
+                        resolution,
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanBusEvent::StateChange {
+                        state: CanBusState::ErrorPassive,
+                        tec: 128,
+                        rec: 0,
+                    },
+                },
+            );
         };
         for n in 0..=6 {
             deliver(n);
@@ -1367,7 +1386,10 @@ mod tests {
         let report = inspect_run(&directory, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(report.sealed_packets, 8);
         assert_eq!(report.marker.unwrap().bus_events, Some(8));
-        let mut bus = canexus_core::recording::bus_events::BusEventReader::open(&directory.join(canexus_core::recording::bus_events::NAME)).unwrap();
+        let mut bus = canexus_core::recording::bus_events::BusEventReader::open(
+            &directory.join(canexus_core::recording::bus_events::NAME),
+        )
+        .unwrap();
         let mut bus_sequences = Vec::new();
         while let Some(event) = bus.next_event().unwrap() {
             bus_sequences.push(event.id.sequence);
