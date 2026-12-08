@@ -70,7 +70,10 @@ struct SharedState {
 impl SharedState {
     fn drain_disconnects(&self, service: &mut AppService) {
         let pending = {
-            let mut queue = self.disconnects.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = self
+                .disconnects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *queue)
         };
         for client in pending {
@@ -92,7 +95,11 @@ impl SharedService {
     /// Locks for the worker. Poisoning is ignored: the service keeps its own
     /// invariants and the worker must still be able to stop everything.
     pub fn lock(&self) -> MutexGuard<'_, AppService> {
-        let mut service = self.0.service.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut service = self
+            .0
+            .service
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.0.drain_disconnects(&mut service);
         service
     }
@@ -176,7 +183,10 @@ impl LiveService {
     /// No new approval can overtake this cleanup at a later lock acquisition.
     pub(crate) fn defer_disconnect(&self, client: ClientHandle) {
         if let Some(service) = self.service.upgrade() {
-            let mut queue = service.disconnects.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = service
+                .disconnects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !queue.contains(&client) {
                 queue.push(client);
             }

@@ -853,9 +853,13 @@ impl SdoGate {
             if inner.live.same_session(live) && inner.live.is_alive() {
                 let approved = live
                     .with(|service| {
-                        SDO_PERMISSIONS(inner.endpoint).into_iter().all(|permission| {
-                            service.verify_approval(inner.client, live.session, permission).is_ok()
-                        })
+                        SDO_PERMISSIONS(inner.endpoint)
+                            .into_iter()
+                            .all(|permission| {
+                                service
+                                    .verify_approval(inner.client, live.session, permission)
+                                    .is_ok()
+                            })
                     })
                     .map_err(|kind| format!("The capture service is not available ({kind:?})"))?;
                 if approved {
@@ -951,9 +955,11 @@ impl SdoGate {
 
     /// Drop any old capture approval as soon as the explorer changes session.
     pub(crate) fn retain_session(&mut self, live: Option<&LiveService>) {
-        if self.inner.as_ref().is_some_and(|inner| {
-            live.is_none_or(|current| !inner.live.same_session(current))
-        }) {
+        if self
+            .inner
+            .as_ref()
+            .is_some_and(|inner| live.is_none_or(|current| !inner.live.same_session(current)))
+        {
             self.revoke();
         }
     }
@@ -962,11 +968,13 @@ impl SdoGate {
     pub(crate) fn verify_transmit(&self) -> bool {
         self.inner.as_ref().is_some_and(|inner| {
             inner.live.with(|service| {
-                service.verify_approval(
-                    inner.client,
-                    inner.live.session,
-                    Permission::Transmit(inner.endpoint),
-                ).is_ok()
+                service
+                    .verify_approval(
+                        inner.client,
+                        inner.live.session,
+                        Permission::Transmit(inner.endpoint),
+                    )
+                    .is_ok()
             }) == Ok(true)
         })
     }
