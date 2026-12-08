@@ -8,6 +8,9 @@
 //! of the retained history; the scan that finds those extrema is bounded by
 //! the ring capacity of each signal.
 
+use std::collections::VecDeque;
+
+use canexus_core::statistics::{summarize, SampleStatistics};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
 use crate::signal_store::{
@@ -184,6 +187,8 @@ pub struct PlotState {
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
+    measurement: Option<(f64, f64)>,
+    data_generation: Option<u64>,
 }
 
 impl Default for PlotState {
@@ -194,6 +199,8 @@ impl Default for PlotState {
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             view: None,
             cursor_t: None,
+            measurement: None,
+            data_generation: None,
         }
     }
 }
@@ -204,6 +211,15 @@ impl PlotState {
         self.follow = true;
         self.follow_window = DEFAULT_FOLLOW_WINDOW_S;
         self.view = None;
+        self.cursor_t = None;
+        self.measurement = None;
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.data_generation.is_some_and(|old| old != generation) {
+            self.reset_view();
+        }
+        self.data_generation = Some(generation);
     }
 
     /// Fits all retained data and stops following.
@@ -269,6 +285,7 @@ pub struct Frame {
     pub legend: Vec<LegendEntry>,
     /// Visible time range.
     pub view: (f64, f64),
+    measurements: Vec<RangeSummary>,
 }
 
 /// Formats a physical value compactly.
@@ -306,34 +323,91 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     text
 }
 
+/// Original finite samples in an inclusive measurement interval.
+#[derive(Debug)]
+struct RangeSamples {
+    values: Vec<f64>,
+    invalid: usize,
+    outside_extent: bool,
+}
+
+#[derive(Debug)]
+struct RangeSummary {
+    statistics: Option<SampleStatistics>,
+    invalid: usize,
+    outside_extent: bool,
+}
+
+impl RangeSamples {
+    fn summarize(self) -> RangeSummary {
+        RangeSummary {
+            statistics: summarize(&self.values).ok(),
+            invalid: self.invalid,
+            outside_extent: self.outside_extent,
+        }
+    }
+}
+
+/// Copies only samples inside the interval, never drawing neighbours or
+/// interpolated values. Invalid samples are excluded and counted explicitly.
+fn range_samples(samples: &VecDeque<Sample>, range: (f64, f64)) -> RangeSamples {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let first = samples.partition_point(|sample| sample.t < lo);
+    let last = samples.partition_point(|sample| sample.t <= hi);
+    let mut values = Vec::with_capacity(last - first);
+    let mut invalid = 0;
+    for sample in samples.range(first..last) {
+        if plottable(sample) {
+            values.push(sample.value);
+        } else {
+            invalid += 1;
+        }
+    }
+    let outside_extent = samples.front().is_none_or(|sample| lo < sample.t)
+        || samples.back().is_none_or(|sample| hi > sample.t);
+    RangeSamples {
+        values,
+        invalid,
+        outside_extent,
+    }
+}
+
 /// Store data copied out under the lock, before decimation.
 #[derive(Debug)]
 pub struct Capture {
     view: (f64, f64),
     legend: Vec<LegendEntry>,
     windows: Vec<(usize, Vec<Sample>)>,
+    measurements: Vec<RangeSamples>,
 }
 
-/// Copies the visible window (plus one neighbour per side) of every series
-/// and builds the legend. Cheap: bounded by the ring capacity, no decimation.
-#[must_use]
-pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
+fn data_extent(state: &StoreState) -> Option<(f64, f64)> {
     let extent = state.series().iter().filter_map(Series::time_range).fold(
         None,
         |acc: Option<(f64, f64)>, (lo, hi)| {
             Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
         },
     );
-    let extent = match (extent, state.newest_time()) {
+    match (extent, state.newest_time()) {
         (Some((lo, hi)), Some(newest)) => Some((lo, hi.max(newest))),
         (None, Some(newest)) => Some((0.0, newest)),
         (extent, None) => extent,
-    };
-    let view = plot.resolve_view(extent);
+    }
+}
+
+/// Copies visible windows and optional measurement samples under the store lock.
+/// Both are bounded by the retained ring capacity; reductions run afterwards.
+#[must_use]
+pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
+    let view = plot.resolve_view(data_extent(state));
     let mut windows = Vec::new();
     let mut legend = Vec::new();
+    let mut measurements = Vec::new();
     for series in state.series() {
         let samples = series.samples();
+        if let Some(range) = plot.measurement {
+            measurements.push(range_samples(samples, range));
+        }
         let first = samples.partition_point(|sample| sample.t < view.0);
         let last = samples.partition_point(|sample| sample.t <= view.1);
         let range = first.saturating_sub(1)..(last + 1).min(samples.len());
@@ -376,6 +450,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         view,
         legend,
         windows,
+        measurements,
     }
 }
 
@@ -404,6 +479,11 @@ impl Capture {
             traces,
             legend: self.legend,
             view,
+            measurements: self
+                .measurements
+                .into_iter()
+                .map(RangeSamples::summarize)
+                .collect(),
         }
     }
 }
@@ -469,6 +549,7 @@ impl PlotState {
     /// Draws the plot and returns signals the user removed via the legend.
     pub fn show(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
         let mut removed = Vec::new();
+        let mut measure_visible = false;
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
@@ -483,11 +564,38 @@ impl PlotState {
             if ui.button("Reset view").clicked() {
                 self.reset_view();
             }
+            if ui.button("Measure visible range").clicked() {
+                measure_visible = true;
+            }
+            if self.measurement.is_some() && ui.button("Clear measurement").clicked() {
+                self.measurement = None;
+            }
             ui.weak("Wheel: zoom   Drag: pan   Double-click: reset");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
-        let cursor = self.cursor_t;
-        let captured = hub.with_state(|state| capture(state, self, cursor));
+        if let Some((a, b)) = &mut self.measurement {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Cursor A");
+                let previous = *a;
+                ui.add(egui::DragValue::new(a).speed(0.01).suffix(" s"));
+                if !a.is_finite() {
+                    *a = previous;
+                }
+                ui.label("Cursor B");
+                let previous = *b;
+                ui.add(egui::DragValue::new(b).speed(0.01).suffix(" s"));
+                if !b.is_finite() {
+                    *b = previous;
+                }
+            });
+        }
+        let captured = hub.with_state(|state| {
+            self.sync_generation(state.data_generation());
+            if measure_visible {
+                self.measurement = Some(self.resolve_view(data_extent(state)));
+            }
+            capture(state, self, self.cursor_t)
+        });
         let frame = captured.into_frame(width as usize);
         if frame.legend.is_empty() {
             ui.add_space(8.0);
@@ -522,6 +630,61 @@ impl PlotState {
                 }
             });
         }
+        if let Some((a, b)) = self.measurement {
+            ui.label(format!(
+                "A: {} s · B: {} s · Δt (B − A): {} s",
+                format_value(a),
+                format_value(b),
+                format_value(b - a)
+            ));
+            ui.weak("Retained samples only; arithmetic sample mean; delta = last − first.");
+            egui::CollapsingHeader::new("Measurement results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for (entry, result) in frame.legend.iter().zip(&frame.measurements) {
+                                ui.label(&entry.title);
+                                if let Some(stats) = result.statistics {
+                                    let delta = stats
+                                        .endpoint_difference
+                                        .map_or_else(|| "overflow".to_owned(), format_value);
+                                    ui.monospace(format!(
+                                        "n={} · min={} · max={} · mean={} · Δ={}",
+                                        stats.count,
+                                        format_value(stats.minimum),
+                                        format_value(stats.maximum),
+                                        format_value(stats.mean),
+                                        delta
+                                    ));
+                                } else {
+                                    ui.label("No valid samples in range");
+                                }
+                                if result.invalid > 0 {
+                                    ui.weak(format!(
+                                        "{} invalid samples excluded",
+                                        result.invalid
+                                    ));
+                                }
+                                if result.outside_extent {
+                                    ui.weak("Range extends beyond retained sample extent");
+                                }
+                            }
+                        });
+                });
+            let counters = hub.counters();
+            if counters.queue_dropped_frames > 0
+                || counters.clock_mismatch > 0
+                || counters.out_of_order > 0
+                || counters.untimed > 0
+            {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Signal data is incomplete; see Signals counters.",
+                );
+            }
+        }
         let size = egui::vec2(
             ui.available_width().max(1.0),
             ui.available_height().max(MIN_PLOT_HEIGHT),
@@ -533,6 +696,26 @@ impl PlotState {
         );
         self.interact(ui, &response, plot, frame.view);
         paint(ui, plot, outer, &frame, self.lanes, self.cursor_t);
+        if let Some((a, b)) = self.measurement {
+            let painter = ui.painter_at(plot);
+            let span = frame.view.1 - frame.view.0;
+            for (label, time) in [("A", a), ("B", b)] {
+                if (frame.view.0..=frame.view.1).contains(&time) {
+                    let x = plot.left() + ((time - frame.view.0) / span) as f32 * plot.width();
+                    painter.line_segment(
+                        [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                        Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                    );
+                    painter.text(
+                        Pos2::new(x, plot.bottom() - 3.0),
+                        Align2::CENTER_BOTTOM,
+                        label,
+                        FontId::monospace(12.0),
+                        ui.visuals().text_color(),
+                    );
+                }
+            }
+        }
         removed
     }
 
@@ -819,6 +1002,7 @@ mod tests {
             view: (0.0, 10.0),
             legend: Vec::new(),
             windows: vec![(0, many)],
+            measurements: Vec::new(),
         }
         .into_frame(20)
         .traces
@@ -910,6 +1094,53 @@ mod tests {
         assert_eq!(frame.legend[0].readout, "9 %");
         assert_eq!(frame.legend[0].freshness, Freshness::Fresh);
         assert_eq!(frame.view.0, 0.0);
+    }
+
+    #[test]
+    fn measurement_uses_inclusive_original_range_and_excludes_invalid_samples() {
+        let mut invalid = sample(3.0, 1000.0);
+        invalid.valid = false;
+        let samples = VecDeque::from([
+            sample(0.0, 999.0),
+            sample(1.0, 4.0),
+            sample(2.0, -2.0),
+            invalid,
+            sample(4.0, 8.0),
+            sample(5.0, 2.0),
+            sample(6.0, f64::NAN),
+            sample(7.0, -999.0),
+        ]);
+        let result = range_samples(&samples, (6.0, 1.0)).summarize();
+        let stats = result.statistics.unwrap();
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.minimum, -2.0);
+        assert_eq!(stats.maximum, 8.0);
+        assert_eq!(stats.mean, 3.0);
+        assert_eq!(stats.endpoint_difference, Some(-2.0));
+        assert_eq!(result.invalid, 2);
+        assert!(!result.outside_extent);
+
+        let empty = range_samples(&samples, (8.0, 9.0)).summarize();
+        assert!(empty.statistics.is_none());
+        assert!(empty.outside_extent);
+        let invalid = range_samples(&samples, (3.0, 3.0)).summarize();
+        assert!(invalid.statistics.is_none());
+        assert_eq!(invalid.invalid, 1);
+    }
+
+    #[test]
+    fn new_dataset_invalidates_measurement_and_hover_cursor() {
+        let mut store = StoreState::new(8);
+        let mut plot = PlotState::default();
+        plot.sync_generation(store.data_generation());
+        plot.measurement = Some((1.0, 2.0));
+        plot.cursor_t = Some(1.5);
+        plot.sync_generation(store.data_generation());
+        assert_eq!(plot.measurement, Some((1.0, 2.0)));
+        store.reset_data();
+        plot.sync_generation(store.data_generation());
+        assert!(plot.measurement.is_none());
+        assert!(plot.cursor_t.is_none());
     }
 
     #[test]
