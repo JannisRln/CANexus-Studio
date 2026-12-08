@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 use crate::{
-    parse_definition, read_project_text, LoadError, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    load_str, parse_definition, read_project_text, LoadError, LoadedProject, WorkspaceDefinition,
+    MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -61,7 +62,7 @@ impl From<io::Error> for WorkspaceSaveError {
 /// coordinate externally; this is not a filesystem sandbox or cross-process lock.
 ///
 /// Call on a worker, not a GUI thread.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkspaceEdit {
     path: PathBuf,
     original: String,
@@ -78,6 +79,19 @@ impl WorkspaceEdit {
             original,
             workspace: definition.workspace,
         })
+    }
+
+    /// Opens the project and its edit session from the same exact manifest bytes.
+    /// Resource resolution and manifest parsing both occur on the caller's worker.
+    pub fn open_project(path: &Path) -> Result<(LoadedProject, Self), LoadError> {
+        let original = read_project_text(path)?;
+        let project = load_str(path, &original)?;
+        let editor = Self {
+            path: path.to_path_buf(),
+            original,
+            workspace: project.definition.workspace.clone(),
+        };
+        Ok((project, editor))
     }
 
     /// The currently loaded workspace, if present.

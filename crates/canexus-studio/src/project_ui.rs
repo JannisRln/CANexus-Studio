@@ -17,10 +17,14 @@ use std::{
 };
 
 use canexus_project::{
-    load, Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind,
-    ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    Diagnostic, LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
+    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
+    WorkspaceSaveOutcome,
 };
 use eframe::egui;
+
+#[cfg(test)]
+use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 
@@ -30,8 +34,10 @@ const MAX_PATH_BYTES: usize = 4096;
 const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// A project load running on its own thread.
+type OpenedProject = (LoadedProject, WorkspaceEdit);
+
 struct ProjectJob {
-    receiver: mpsc::Receiver<Result<LoadedProject, String>>,
+    receiver: mpsc::Receiver<Result<OpenedProject, String>>,
     label: String,
 }
 
@@ -54,7 +60,7 @@ impl ProjectJob {
             .spawn(move || {
                 let result = absolute_argument(&typed)
                     .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
-                    .and_then(|file| load(&file).map_err(|error| error.to_string()));
+                    .and_then(|file| WorkspaceEdit::open_project(&file).map_err(|error| error.to_string()));
                 let _ = sender.send(result);
             });
         if let Err(error) = spawned {
@@ -63,7 +69,7 @@ impl ProjectJob {
         Self { receiver, label }
     }
 
-    fn poll(&self) -> Option<Result<LoadedProject, String>> {
+    fn poll(&self) -> Option<Result<OpenedProject, String>> {
         match self.receiver.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -95,11 +101,16 @@ impl ResourceScanJob {
     }
 }
 
+type WorkspaceSaveResult = (WorkspaceEdit, Result<WorkspaceSaveOutcome, String>);
+
 /// State of the project control.
 pub struct ProjectUi {
     path_text: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
+    workspace_edit: Option<WorkspaceEdit>,
+    workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
+    workspace_message: Option<String>,
     close_pending: bool,
     error: Option<String>,
     channels: ChannelMapUi,
@@ -125,6 +136,9 @@ impl ProjectUi {
             path_text: String::new(),
             job: None,
             open: None,
+            workspace_edit: None,
+            workspace_save: None,
+            workspace_message: None,
             close_pending: false,
             error: None,
             channels: ChannelMapUi::new(store_path),
@@ -143,6 +157,7 @@ impl ProjectUi {
     pub fn is_loading(&self) -> bool {
         self.close_pending
             || self.job.is_some()
+            || self.workspace_save.is_some()
             || self.channels.is_busy()
             || self.scan_job.is_some()
     }
@@ -184,6 +199,57 @@ impl ProjectUi {
         self.open.as_ref()
     }
 
+    pub(crate) fn workspace_busy(&self) -> bool {
+        self.workspace_save.is_some() || self.job.is_some() || self.close_pending
+    }
+
+    /// Saves the current project's workspace on a worker using the original bytes.
+    pub(crate) fn request_workspace_save(&mut self, model: WorkspaceDefinition) -> Result<(), String> {
+        if self.workspace_busy() {
+            return Err("A project operation is already in progress".into());
+        }
+        let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("project-workspace-save".into())
+            .spawn(move || {
+                let result = editor.save(Some(&model)).map_err(|error| error.to_string());
+                let _ = sender.send((editor, result));
+            })
+            .map_err(|error| error.to_string())?;
+        self.workspace_save = Some(receiver);
+        self.workspace_message = Some("Saving project layout…".into());
+        Ok(())
+    }
+
+    pub(crate) fn workspace_message(&self) -> Option<&str> {
+        self.workspace_message.as_deref()
+    }
+
+    fn poll_workspace_save(&mut self) {
+        let Some(receiver) = &self.workspace_save else { return; };
+        let result = match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.workspace_save = None;
+        self.workspace_message = Some(match result {
+            Some((editor, Ok(outcome))) => {
+                if let Some(project) = &mut self.open {
+                    project.definition.workspace = editor.workspace().cloned();
+                }
+                self.workspace_edit = Some(editor);
+                match outcome {
+                    WorkspaceSaveOutcome::Unchanged => "Project layout unchanged".into(),
+                    WorkspaceSaveOutcome::Updated => "Project layout saved in canexus.toml".into(),
+                }
+            }
+            Some((_, Err(error))) => format!("Unable to save project layout: {error}"),
+            None => "Project layout save worker stopped unexpectedly".into(),
+        });
+    }
+
     /// Last open error. A failed open leaves the previous project in place.
     #[cfg(test)]
     #[must_use]
@@ -194,7 +260,7 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.close_pending || self.job.is_some() || path.is_empty() {
+        if self.workspace_busy() || path.is_empty() {
             return;
         }
         self.error = None;
@@ -207,7 +273,7 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.close_pending || self.job.is_some() {
+        if self.workspace_busy() {
             return;
         }
         if let Some(project) = &self.open {
@@ -220,7 +286,7 @@ impl ProjectUi {
 
     /// Schedules an explicit close; submitted store edits are not discarded.
     fn request_close(&mut self) {
-        if self.job.is_none() && !self.channels.is_busy() {
+        if !self.workspace_busy() && !self.channels.is_busy() {
             self.close_pending = true;
         }
     }
@@ -228,9 +294,12 @@ impl ProjectUi {
     /// Polls project loading and metadata scans. Only an explicit open,
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
+        self.poll_workspace_save();
         if self.close_pending {
             self.close_pending = false;
             self.open = None;
+            self.workspace_edit = None;
+            self.workspace_message = None;
             self.error = None;
             self.path_text.clear();
             self.channels.close_project();
@@ -246,7 +315,9 @@ impl ProjectUi {
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
             match result {
-                Ok(project) => {
+                Ok((project, editor)) => {
+                    self.workspace_edit = Some(editor);
+                    self.workspace_message = None;
                     let dbcs = present_dbcs(&project);
                     self.watch_generation += 1;
                     self.watch = Some(Arc::new(ResourceWatch::new(&project)));
@@ -319,25 +390,30 @@ impl ProjectUi {
         ui: &mut egui::Ui,
         dbc_notes: &[String],
         devices: &[crate::hardware_source::ChannelRow],
+        workspace_dirty: bool,
     ) {
+        let can_change_project = !workspace_dirty && !self.workspace_busy();
+        if workspace_dirty {
+            ui.label("Save or discard the project layout before opening, reloading or closing a project.");
+        }
         let mut open = false;
         let mut reload = false;
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Project file");
             let edit = ui.add_enabled(
-                self.job.is_none(),
+                can_change_project,
                 egui::TextEdit::singleline(&mut self.path_text)
                     .desired_width(300.0)
                     .hint_text("path/to/canexus.toml"),
             );
             let edit = edit.labelled_by(label.id).on_hover_text(
-                "Project configuration file. It is only read; nothing is written next to it.",
+                "Project configuration file. Workspace changes are written only by an explicit Save layout.",
             );
-            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            if can_change_project && edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 open = true;
             }
-            let can_open = self.job.is_none() && !self.path_text.trim().is_empty();
+            let can_open = can_change_project && !self.path_text.trim().is_empty();
             if ui
                 .add_enabled(can_open, egui::Button::new("Open project"))
                 .on_disabled_hover_text("Enter the path of a canexus.toml first")
@@ -347,7 +423,7 @@ impl ProjectUi {
             }
             if ui
                 .add_enabled(
-                    self.job.is_none() && self.open.is_some(),
+                    can_change_project && self.open.is_some(),
                     egui::Button::new("Reload project"),
                 )
                 .on_hover_text("Reload project resources; replaces the project DBC imports")
@@ -357,8 +433,7 @@ impl ProjectUi {
             }
             if ui
                 .add_enabled(
-                    !self.close_pending
-                        && self.job.is_none()
+                    can_change_project
                         && !self.channels.is_busy()
                         && (self.open.is_some() || self.error.is_some()),
                     egui::Button::new("Close project"),
@@ -371,12 +446,12 @@ impl ProjectUi {
                 close = true;
             }
         });
-        if close && ui.is_enabled() {
+        if close && can_change_project && ui.is_enabled() {
             self.request_close();
-        } else if open && ui.is_enabled() {
+        } else if open && can_change_project && ui.is_enabled() {
             let path = self.path_text.clone();
             self.request_open(&path);
-        } else if reload && ui.is_enabled() {
+        } else if reload && can_change_project && ui.is_enabled() {
             self.request_reload();
         }
         if self.close_pending {
