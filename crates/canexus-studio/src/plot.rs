@@ -8,7 +8,10 @@
 //! of the retained history; the scan that finds those extrema is bounded by
 //! the ring capacity of each signal.
 
-use std::{collections::{HashSet, VecDeque}, path::PathBuf};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::PathBuf,
+};
 
 use canexus_core::{
     can::{CanFrame, CanId},
@@ -303,7 +306,9 @@ impl PlotState {
     }
 
     fn includes(&self, key: &SignalKey) -> bool {
-        self.selection.as_ref().is_none_or(|keys| keys.contains(key))
+        self.selection
+            .as_ref()
+            .is_none_or(|keys| keys.contains(key))
     }
 
     /// Restores follow mode with the default window.
@@ -554,12 +559,14 @@ pub struct Capture {
 }
 
 fn data_extent(state: &StoreState, plot: &PlotState) -> Option<(f64, f64)> {
-    let extent = state.series().iter().filter(|series| plot.includes(&series.meta.key)).filter_map(Series::time_range).fold(
-        None,
-        |acc: Option<(f64, f64)>, (lo, hi)| {
+    let extent = state
+        .series()
+        .iter()
+        .filter(|series| plot.includes(&series.meta.key))
+        .filter_map(Series::time_range)
+        .fold(None, |acc: Option<(f64, f64)>, (lo, hi)| {
             Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
-        },
-    );
+        });
     match (extent, state.newest_time()) {
         (Some((lo, hi)), Some(newest)) => Some((lo, hi.max(newest))),
         (None, Some(newest)) => Some((0.0, newest)),
@@ -575,7 +582,11 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
     let mut windows = Vec::new();
     let mut legend = Vec::new();
     let mut measurements = Vec::new();
-    for series in state.series().iter().filter(|series| plot.includes(&series.meta.key)) {
+    for series in state
+        .series()
+        .iter()
+        .filter(|series| plot.includes(&series.meta.key))
+    {
         let samples = series.samples();
         if let Some(range) = plot.measurement {
             measurements.push(range_samples(samples, range));

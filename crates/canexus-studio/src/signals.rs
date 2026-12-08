@@ -28,11 +28,11 @@ use eframe::egui;
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
     plot::{format_value, PlotPreferences, PlotState, SignalBinding},
-    Panel,
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
     },
+    Panel,
 };
 
 /// Rows built for the tree; more are summarised as truncated.
@@ -327,10 +327,16 @@ impl ProjectGraphics {
     fn update_active(&mut self, active: Vec<(Panel, String)>, keep: impl Fn(Panel) -> bool) {
         self.instances.retain(|view| keep(view.panel));
         self.active = active;
-        if !self.target.is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target)) {
+        if !self
+            .target
+            .is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target))
+        {
             self.target = self.active.first().map(|(panel, _)| *panel);
         }
-        if !self.navigation_target.is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target)) {
+        if !self
+            .navigation_target
+            .is_some_and(|target| self.active.iter().any(|(panel, _)| *panel == target))
+        {
             self.navigation_target = None;
         }
     }
@@ -359,7 +365,9 @@ impl ProjectGraphics {
         }
         if let Some(hub) = hub {
             hub.with_state(|state| {
-                let unused: Vec<_> = state.selection().iter()
+                let unused: Vec<_> = state
+                    .selection()
+                    .iter()
                     .filter(|meta| !keys.contains(&meta.key))
                     .map(|meta| meta.key.clone())
                     .collect();
@@ -500,7 +508,11 @@ impl SignalWorkspace {
         let old = std::mem::take(&mut self.project_ids);
         // Project widgets already own their portable bindings, including unresolved ones.
         // Standalone selections must not be polluted with project subscriptions.
-        if let Some(hub) = self.hub.as_ref().filter(|_| self.project_graphics.is_none()) {
+        if let Some(hub) = self
+            .hub
+            .as_ref()
+            .filter(|_| self.project_graphics.is_none())
+        {
             let bindings = hub.with_state(|state| {
                 state
                     .selection()
@@ -704,8 +716,17 @@ impl SignalWorkspace {
                 Action::Select(slot, message, signal) => self.select(slot, message, signal),
                 Action::Deselect(key) => {
                     if let Some(graphics) = &mut self.project_graphics {
-                        if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) {
-                            if let Some(slot) = self.library.slots().iter().find(|slot| slot.entry.id.get() == key.dbc) {
+                        if let Some(view) = graphics
+                            .instances
+                            .iter_mut()
+                            .find(|view| Some(view.panel) == graphics.target)
+                        {
+                            if let Some(slot) = self
+                                .library
+                                .slots()
+                                .iter()
+                                .find(|slot| slot.entry.id.get() == key.dbc)
+                            {
                                 if let Some(binding) = binding_for(slot, &key) {
                                     view.bindings.retain(|candidate| candidate != &binding);
                                 }
@@ -777,7 +798,11 @@ impl SignalWorkspace {
         );
         let binding = binding_for(slot, &meta.key);
         if let Some(graphics) = &mut self.project_graphics {
-            let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) else {
+            let Some(view) = graphics
+                .instances
+                .iter_mut()
+                .find(|view| Some(view.panel) == graphics.target)
+            else {
                 self.message = Some("Add a Graphics widget to this page first.".into());
                 return;
             };
@@ -787,7 +812,9 @@ impl SignalWorkspace {
             };
             if !view.bindings.contains(&binding) {
                 if view.bindings.len() >= MAX_SELECTED {
-                    self.message = Some(format!("At most {MAX_SELECTED} bindings per Graphics widget."));
+                    self.message = Some(format!(
+                        "At most {MAX_SELECTED} bindings per Graphics widget."
+                    ));
                     return;
                 }
                 view.bindings.push(binding);
@@ -829,7 +856,10 @@ impl SignalWorkspace {
         hub.with_state(|state| {
             let mut live = Live {
                 selected: if let Some(graphics) = &self.project_graphics {
-                    graphics.instances.iter().find(|view| Some(view.panel) == graphics.target)
+                    graphics
+                        .instances
+                        .iter()
+                        .find(|view| Some(view.panel) == graphics.target)
                         .map_or_else(HashSet::new, |view| view.resolved.clone())
                 } else {
                     state.selection().iter().map(|m| m.key.clone()).collect()
@@ -885,7 +915,10 @@ impl SignalWorkspace {
         }
         self.load_controls(ui);
         if let Some(graphics) = &mut self.project_graphics {
-            let title = graphics.active.iter().find(|(panel, _)| Some(*panel) == graphics.target)
+            let title = graphics
+                .active
+                .iter()
+                .find(|(panel, _)| Some(*panel) == graphics.target)
                 .map_or("No Graphics on this page", |(_, title)| title.as_str());
             egui::ComboBox::from_id_salt("graphics-target")
                 .selected_text(title)
@@ -1015,7 +1048,11 @@ impl SignalWorkspace {
     pub fn focus_frame(&mut self, event: &Observed<CanFrame>) {
         if let Some(hub) = &self.hub {
             if let Some(graphics) = &mut self.project_graphics {
-                if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.target) {
+                if let Some(view) = graphics
+                    .instances
+                    .iter_mut()
+                    .find(|view| Some(view.panel) == graphics.target)
+                {
                     view.plot.focus_frame(hub, event);
                 }
             } else {
@@ -1039,7 +1076,11 @@ impl SignalWorkspace {
     /// Reports the result of raw frame navigation in the plot panel.
     pub fn report_link(&mut self, message: &str) {
         if let Some(graphics) = &mut self.project_graphics {
-            if let Some(view) = graphics.instances.iter_mut().find(|view| Some(view.panel) == graphics.navigation_target) {
+            if let Some(view) = graphics
+                .instances
+                .iter_mut()
+                .find(|view| Some(view.panel) == graphics.navigation_target)
+            {
                 view.plot.report_link(message);
             }
         } else {
@@ -1048,9 +1089,15 @@ impl SignalWorkspace {
     }
 
     pub(crate) fn project_graphics_preferences(&self) -> Vec<(Panel, PlotPreferences)> {
-        self.project_graphics.as_ref().map_or_else(Vec::new, |graphics| {
-            graphics.instances.iter().map(|view| (view.panel, view.preferences())).collect()
-        })
+        self.project_graphics
+            .as_ref()
+            .map_or_else(Vec::new, |graphics| {
+                graphics
+                    .instances
+                    .iter()
+                    .map(|view| (view.panel, view.preferences()))
+                    .collect()
+            })
     }
 
     pub(crate) fn install_project_graphics(
@@ -1063,11 +1110,16 @@ impl SignalWorkspace {
         if !preserve || self.project_graphics.is_none() {
             self.project_graphics = Some(ProjectGraphics::default());
         }
-        let graphics = self.project_graphics.as_mut().expect("project Graphics initialized");
+        let graphics = self
+            .project_graphics
+            .as_mut()
+            .expect("project Graphics initialized");
         graphics.update_active(active, keep);
         for (panel, preferences) in views {
             if !graphics.instances.iter().any(|view| view.panel == panel) {
-                graphics.instances.push(GraphicsInstance::new(panel, preferences));
+                graphics
+                    .instances
+                    .push(GraphicsInstance::new(panel, preferences));
             }
         }
         graphics.reconcile(self.library.slots(), self.hub.as_ref());
@@ -1092,12 +1144,21 @@ impl SignalWorkspace {
     }
 
     pub(crate) fn has_project_graphics(&self, panel: Panel) -> bool {
-        self.project_graphics.as_ref().is_some_and(|graphics| graphics.instances.iter().any(|view| view.panel == panel))
+        self.project_graphics
+            .as_ref()
+            .is_some_and(|graphics| graphics.instances.iter().any(|view| view.panel == panel))
     }
 
-    pub(crate) fn show_project_graphics(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
+    pub(crate) fn show_project_graphics(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: Panel,
+    ) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
-        let view = graphics.instances.iter_mut().find(|view| view.panel == panel)?;
+        let view = graphics
+            .instances
+            .iter_mut()
+            .find(|view| view.panel == panel)?;
         if !view.unresolved.is_empty() {
             egui::CollapsingHeader::new("Unresolved Graphics bindings").default_open(true).show(ui, |ui| {
                 ui.label("Resource missing or ambiguous, or the shared decoder budget is exhausted. Bindings are retained until explicitly removed.");
@@ -1114,9 +1175,17 @@ impl SignalWorkspace {
             return None;
         };
         let removed = view.plot.show(ui, hub);
-        let mut changed = view.unresolved.iter().any(|binding| !view.bindings.contains(binding));
+        let mut changed = view
+            .unresolved
+            .iter()
+            .any(|binding| !view.bindings.contains(binding));
         for key in removed {
-            if let Some(slot) = self.library.slots().iter().find(|slot| slot.entry.id.get() == key.dbc) {
+            if let Some(slot) = self
+                .library
+                .slots()
+                .iter()
+                .find(|slot| slot.entry.id.get() == key.dbc)
+            {
                 if let Some(binding) = binding_for(slot, &key) {
                     view.bindings.retain(|candidate| candidate != &binding);
                     changed = true;
@@ -1136,7 +1205,11 @@ impl SignalWorkspace {
     /// Returns machine-local preferences including unresolved bindings.
     pub(crate) fn plot_preferences(&self) -> PlotPreferences {
         let mut preferences = self.plot.preferences();
-        if let Some(hub) = self.hub.as_ref().filter(|_| self.project_graphics.is_none()) {
+        if let Some(hub) = self
+            .hub
+            .as_ref()
+            .filter(|_| self.project_graphics.is_none())
+        {
             preferences.bindings = hub.with_state(|state| {
                 state
                     .selection()
@@ -1710,7 +1783,10 @@ mod tests {
             false,
         );
         assert_eq!(workspace.selected_count(), 1);
-        assert_eq!(workspace.project_graphics_preferences(), vec![(a, saved), (b, other)]);
+        assert_eq!(
+            workspace.project_graphics_preferences(),
+            vec![(a, saved), (b, other)]
+        );
         workspace.inject_virtual_frames(5);
         let hub = workspace.hub.as_ref().unwrap();
         let retained = hub.with_state(|state| state.series()[0].len());
@@ -1723,7 +1799,14 @@ mod tests {
         assert_eq!(preferences[1].1.bindings.len(), 2);
         workspace.update_project_graphics(vec![(b, "B".into())], |panel| panel == b);
         assert_eq!(workspace.selected_count(), 2);
-        assert_eq!(workspace.hub.as_ref().unwrap().with_state(|state| state.series()[0].len()), retained);
+        assert_eq!(
+            workspace
+                .hub
+                .as_ref()
+                .unwrap()
+                .with_state(|state| state.series()[0].len()),
+            retained
+        );
         workspace.update_project_graphics(Vec::new(), |_| false);
         assert_eq!(workspace.selected_count(), 0);
     }

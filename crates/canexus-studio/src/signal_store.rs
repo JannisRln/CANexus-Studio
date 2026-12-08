@@ -398,7 +398,8 @@ impl StoreState {
         self.series
             .iter()
             .filter(|series| {
-                includes(&series.meta.key) && series.bus.source == event.id.source.get()
+                includes(&series.meta.key)
+                    && series.bus.source == event.id.source.get()
                     && series.bus.channel == event.channel.get()
                     && series.meta.key.message == event.value.id()
             })

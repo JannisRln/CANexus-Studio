@@ -940,7 +940,11 @@ impl ProjectPages {
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
                 Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_)) => {
-                    if let Some((_, settings)) = views.graphics.iter().find(|(panel, _)| *panel == binding.panel) {
+                    if let Some((_, settings)) = views
+                        .graphics
+                        .iter()
+                        .find(|(panel, _)| *panel == binding.panel)
+                    {
                         binding.view = View::Plot(settings.clone());
                     }
                 }
@@ -1068,7 +1072,9 @@ impl ProjectPages {
                         .count();
                     let available = match kind {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
+                            true
+                        }
                         _ => count == 0,
                     };
                     if ui
@@ -1229,7 +1235,9 @@ impl ProjectPages {
                         .count();
                     let room = match widget.kind.as_str() {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
+                            true
+                        }
                         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
                     };
                     if ui
@@ -1388,10 +1396,14 @@ mod tests {
     #[test]
     fn multiple_graphics_round_trip_independent_preferences() {
         let directory = tempfile::tempdir().unwrap();
-        let page = tab_page("test", "Test", vec![
-            widget("a", "builtin.graphics", "A"),
-            widget("b", "builtin.graphics", "B"),
-        ]);
+        let page = tab_page(
+            "test",
+            "Test",
+            vec![
+                widget("a", "builtin.graphics", "A"),
+                widget("b", "builtin.graphics", "B"),
+            ],
+        );
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
         let (mut pages, layout, mut views) =
             ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();

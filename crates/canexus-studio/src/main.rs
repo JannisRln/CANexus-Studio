@@ -2931,7 +2931,10 @@ impl App {
             });
         }
         if let Some(pages) = pages {
-            let active = pages.graphics_panels().filter(|(panel, _)| self.layout.contains(panel)).collect();
+            let active = pages
+                .graphics_panels()
+                .filter(|(panel, _)| self.layout.contains(panel))
+                .collect();
             self.signals.install_project_graphics(
                 views.graphics,
                 active,
@@ -3019,7 +3022,12 @@ impl App {
             let index = match panel {
                 Panel::Trace => 0,
                 Panel::ComparisonTrace => 1,
-                Panel::Plot => return pages.graphics_panels().find(|(panel, _)| self.layout.contains(panel)).map_or(panel, |(panel, _)| panel),
+                Panel::Plot => {
+                    return pages
+                        .graphics_panels()
+                        .find(|(panel, _)| self.layout.contains(panel))
+                        .map_or(panel, |(panel, _)| panel)
+                }
                 _ => return panel,
             };
             return self
@@ -3053,8 +3061,12 @@ impl App {
         let views = self.current_workspace_views();
         let pages = self.project_pages.as_mut().expect("checked above");
         pages.capture(&self.layout, &views)?;
-        let active = pages.graphics_panels().filter(|(panel, _)| self.layout.contains(panel)).collect();
-        self.signals.update_project_graphics(active, |panel| pages.contains_dynamic_panel(panel));
+        let active = pages
+            .graphics_panels()
+            .filter(|(panel, _)| self.layout.contains(panel))
+            .collect();
+        self.signals
+            .update_project_graphics(active, |panel| pages.contains_dynamic_panel(panel));
         Ok(())
     }
 
