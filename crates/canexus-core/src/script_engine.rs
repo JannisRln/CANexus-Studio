@@ -446,10 +446,22 @@ mod tests {
         let mut engine = ScriptEngine::default();
         let project = fixture.project();
         let first = engine
-            .start(1, &project, "fail.py", &python, LaunchApproval::TrustedScript)
+            .start(
+                1,
+                &project,
+                "fail.py",
+                &python,
+                LaunchApproval::TrustedScript,
+            )
             .unwrap();
         let second = engine
-            .start(2, &project, "wait.py", &python, LaunchApproval::TrustedScript)
+            .start(
+                2,
+                &project,
+                "wait.py",
+                &python,
+                LaunchApproval::TrustedScript,
+            )
             .unwrap();
         assert_ne!(first, second);
         finished(&mut engine, 1);
