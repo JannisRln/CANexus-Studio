@@ -402,7 +402,10 @@ impl ScriptEngine {
         if worker.poll()? == ScriptState::Running
             || !worker.stdout.thread.is_finished()
             || !worker.stderr.thread.is_finished()
-            || worker.bridge.as_ref().is_some_and(|bridge| !bridge.finished())
+            || worker
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| !bridge.finished())
         {
             return Err(ScriptError::StillActive);
         }
@@ -757,5 +760,4 @@ print("denial success")
         host.stop_capture(session).unwrap();
         host.disconnect(owner);
     }
-
 }
