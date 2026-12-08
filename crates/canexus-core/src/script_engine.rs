@@ -841,8 +841,17 @@ import pathlib
 import time
 while not pathlib.Path("published").exists():
     time.sleep(0.01)
+speed = canexus.signal_key(0x123, "Speed")
+cache = canexus.SignalCache([speed])
+assert cache.get(speed) is None
+try:
+    canexus.poll_signals(signals=[canexus.signal_key(0x123, "Unknown")])
+except canexus.ScriptApiError as error:
+    assert error.code == "unknown_signal", error.code
+else:
+    raise AssertionError("unknown signal was accepted")
 frames, losses, timers, signals = [], [], [], []
-canexus.run(on_frame=frames.append, on_loss=losses.append,
+canexus.run(on_frame=frames.append, on_loss=losses.append, cache=cache,
             on_signal=lambda signal, frame: signals.append((signal, frame)),
             on_timer=lambda: timers.append(1), interval_ms=10,
             stop=lambda: bool(frames and timers and signals))
@@ -862,17 +871,43 @@ assert signal["unit"] == "km/h"
 assert signal["label"] == "Running"
 assert signal["dbc_source"] == 7
 assert frame["signals_omitted"] == 0
+sample = cache.get(speed)
+assert sample["signal"]["physical"] == 22
+assert sample["frame"]["sequence"] == frames[0]["sequence"]
+assert sample["incomplete"] is True
+assert sample["overflow_events"] == 2
+assert sample["age_ms"] >= 0
+sample["signal"]["physical"] = -1
+assert cache.get(speed)["signal"]["physical"] == 22
 pathlib.Path("received").touch()
+while not pathlib.Path("updated").exists():
+    time.sleep(0.01)
+while True:
+    try:
+        page = cache.refresh()
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+    else:
+        if page["frames"]:
+            break
+    time.sleep(0.02)
+sample = cache.get(speed)
+assert sample["frame"]["sequence"] == 3
+assert "error" in sample["signal"] and "physical" not in sample["signal"]
+assert sample["incomplete"] is True
+pathlib.Path("checked").touch()
 while not pathlib.Path("revoked").exists():
     time.sleep(0.01)
 while True:
     try:
-        canexus.poll_signals()
+        cache.refresh()
     except canexus.ScriptApiError as error:
         if error.code == "unavailable":
             time.sleep(0.02)
             continue
         assert error.code == "permission_denied", error.code
+        assert cache.get(speed) is None
         break
     else:
         raise AssertionError("subscription still authorized")
@@ -929,6 +964,37 @@ print("event success")
         }
         fixture.write("published", "");
         wait_until(|| fixture.0.join("received").exists());
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source,
+                        sequence: 3,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        3,
+                        ClockDomainId::new(1),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        0,
+                        &[],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(received.batch.events()[0].id.sequence, 3);
+        fixture.write("updated", "");
+        wait_until(|| fixture.0.join("checked").exists());
         {
             let mut host = service.lock().unwrap();
             let client = host
