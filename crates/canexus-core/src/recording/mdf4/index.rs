@@ -187,6 +187,9 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
     if marker.segments > config.max_segments as u64 {
         return Err(IndexError::Limit);
     }
+    if crate::recording::bus_events::companion_count(&directory)? != marker.bus_events {
+        return Err(IndexError::InvalidRun);
+    }
     let mut found = 0_u64;
     let mut provenance = None;
     for entry in fs::read_dir(&directory)? {
@@ -200,6 +203,9 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         if name == super::provenance::NAME && marker.provenance {
             super::provenance::ProvenanceReader::open(&directory, marker.recorded)?;
             provenance = Some(FileIdentity::capture(&entry.path(), 0)?);
+            continue;
+        }
+        if name == crate::recording::bus_events::NAME && marker.bus_events.is_some() {
             continue;
         }
         if name == MARKER {

@@ -32,8 +32,8 @@ use canexus_core::{
     recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
-        CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
-        TypedCaptureInput,
+        CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
+        Subscription, TypedCaptureInput,
     },
     statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
@@ -499,6 +499,36 @@ impl TxLink {
         &self.target
     }
 
+    /// Current central TX arm state (not an independent SDO permission).
+    pub(crate) fn canopen_armed(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .armed
+    }
+
+    /// Snapshot of the physical SDO operation, without cloning Send rows.
+    pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::SdoStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .canopen
+            .clone()
+    }
+
+    /// Unbound route selection. The capture worker assigns the generation.
+    pub(crate) fn canopen_endpoint(
+        channel: ChannelId,
+        node: canexus_core::canopen::NodeId,
+    ) -> canexus_core::canopen::sdo::client::Endpoint {
+        canexus_core::canopen::sdo::client::Endpoint {
+            source: SOURCE,
+            channel,
+            node,
+            generation: 0,
+        }
+    }
+
     /// Latest published transmit status.
     #[must_use]
     pub fn status(&self) -> TxStatus {
@@ -803,6 +833,7 @@ impl Capture {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
+            self.tx.request_disarm();
             let _ = stop.try_send(());
         }
     }
@@ -1882,6 +1913,20 @@ impl CaptureRuntime {
         now: Duration,
     ) {
         match command {
+            TxCommand::CanopenSdo(request) => {
+                if engine.canopen_busy() || engine.canopen_status().used {
+                    engine.note("One admitted CANopen operation per capture");
+                    return;
+                }
+                match self.gate.begin_canopen(&mut self.service, request) {
+                    Ok(()) => engine.apply(TxCommand::CanopenSdo(request), now),
+                    Err(reason) => engine.refuse_canopen(&reason),
+                }
+                self.gate.finish_canopen(&mut self.service, engine);
+            }
+            TxCommand::Arm(true) if engine.canopen_busy() => {
+                engine.note("CANopen operation active; cancel before re-arming");
+            }
             TxCommand::Arm(true) => match self.gate.arm_fresh(&mut self.service, engine, now) {
                 Ok(()) => engine.apply(TxCommand::Arm(true), now),
                 Err(reason) => engine.refuse_arm(&reason),
@@ -1947,6 +1992,7 @@ impl CaptureRuntime {
     /// Keeps the engine and the service in step once per worker pass.
     fn reconcile(&mut self, engine: &mut TxEngine, now: Duration) {
         self.gate.reconcile(&mut self.service, engine, now);
+        self.gate.reconcile_canopen(&mut self.service, engine, now);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
@@ -2146,6 +2192,20 @@ fn run(
         status: tx.status,
         last_status: Duration::ZERO,
     };
+    if let Some(hw) = hw.as_deref() {
+        if let [channel] = hw.channels.as_slice() {
+            runtime
+                .engine
+                .update_canopen_context(crate::send_engine::canopen::Context {
+                    source: SOURCE,
+                    channel: ChannelId::new(channel.request.desktop_channel),
+                    generation: epoch,
+                    health: channel.worker.health(),
+                    queue_empty: channel.worker.tx().queued() == 0,
+                    capture_loss: 0,
+                });
+        }
+    }
     runtime.publish(Duration::ZERO, true);
     let mut trigger_runtime = TriggerRuntime {
         host: TriggerHost::new(),
@@ -2186,7 +2246,7 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
-    loop {
+    while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
         if probe.has_request() {
             probe.serve(&history);
@@ -2249,6 +2309,22 @@ fn run(
             );
         }
         trigger_runtime.publish(now, false);
+        if runtime.engine.canopen_busy() {
+            if let Some(hw) = hw.as_deref() {
+                if let [channel] = hw.channels.as_slice() {
+                    runtime
+                        .engine
+                        .update_canopen_context(crate::send_engine::canopen::Context {
+                            source: SOURCE,
+                            channel: ChannelId::new(channel.request.desktop_channel),
+                            generation: epoch,
+                            health: channel.worker.health(),
+                            queue_empty: channel.worker.tx().queued() == 0,
+                            capture_loss: capture_runtime.upstream_loss(&receiver),
+                        });
+                }
+            }
+        }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
@@ -2285,7 +2361,7 @@ fn run(
         if let Some(hw) = hw.as_deref_mut() {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
-            if bus_store.drain(hw) {
+            if bus_store.drain(hw, tap, input.generation()) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
             if hw.relays() {
@@ -2330,6 +2406,9 @@ fn run(
                 }
             }
         }
+        capture_runtime
+            .gate
+            .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2432,6 +2511,14 @@ fn run(
     // drains the relays into the still-live main session) when it stops the
     // session below.
     drop(hw_guard);
+    if runtime.engine.canopen_busy() {
+        runtime
+            .engine
+            .refuse_canopen("Capture stopped before final SDO verification");
+    }
+    capture_runtime
+        .gate
+        .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
     drop(runtime);
     capture_runtime.close_gate();
     let final_status = thread::scope(|scope| {
@@ -2471,7 +2558,7 @@ fn run(
                     );
                 }
                 // Events queued between the last pass and the join.
-                bus_store.drain(hw);
+                bus_store.drain(hw, tap, input.generation());
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -2558,7 +2645,10 @@ fn apply_safety_flags(
     while let Ok(request) = tx.commands.try_recv() {
         if !matches!(
             request,
-            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+            TxCommand::Start { .. }
+                | TxCommand::SeqStart { .. }
+                | TxCommand::CanopenSdo(_)
+                | TxCommand::Arm(true)
         ) {
             match bridge {
                 Some(bridge) => bridge.apply(engine, request, now),
@@ -2721,13 +2811,19 @@ impl BusEventStore {
 
     /// Moves pending events of every hardware channel into the ring; returns
     /// whether anything arrived.
-    fn drain(&mut self, hw: &HardwareRuntime) -> bool {
+    fn drain(&mut self, hw: &HardwareRuntime, tap: &RecordingTap, generation: Generation) -> bool {
         let before = self.ring.version();
         let mut upstream = 0_u64;
         for channel in &hw.channels {
-            self.absorb(|max, sink| channel.worker.drain_bus_events(max, sink));
+            self.absorb(|max, sink| {
+                channel.worker.drain_bus_events(max, |event| {
+                    tap.submit_bus(generation, event);
+                    sink(event);
+                });
+            });
             upstream = upstream.saturating_add(channel.worker.bus_events_dropped());
         }
+        tap.note_bus_loss(generation, upstream);
         self.ring.set_upstream_dropped(upstream);
         self.ring.version() != before
     }

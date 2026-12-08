@@ -332,6 +332,7 @@ fn committed_inventory_requires_exact_marker_counts_and_contiguous_segment_names
     assert_eq!(
         committed.marker,
         Some(CompletionCounts {
+            bus_events: None,
             segments: 2,
             recorded: 8,
             filtered: 3,
@@ -637,6 +638,7 @@ fn actual_rolling_recording_and_completion_marker_reconcile_after_stop() {
     assert_eq!(
         committed.marker,
         Some(CompletionCounts {
+            bus_events: None,
             segments: stats.sealed_segments,
             recorded: 3,
             filtered: 1,
