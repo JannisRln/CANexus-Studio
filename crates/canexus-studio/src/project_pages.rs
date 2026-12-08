@@ -1,8 +1,8 @@
 //! Project-owned page tabs and the adapter to the existing Craft renderers.
-//! The portable model is authoritative; renderer slots are local to the active page.
+//! The portable model is authoritative. Dynamic renderer keys remain stable for the open project.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
 };
 
@@ -333,11 +333,6 @@ fn static_kind(panel: Panel) -> Option<&'static str> {
 }
 
 fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
-    if kind == "builtin.trace" {
-        return [Panel::Trace, Panel::ComparisonTrace]
-            .into_iter()
-            .find(|panel| !used.contains(panel));
-    }
     [
         Panel::Inspector,
         Panel::Diagnostics,
@@ -404,9 +399,42 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
     }
 }
 
+/// Runtime-only keys are not persisted; the portable widget ID is authoritative.
+/// Do not recycle keys during an open project, including after a page move.
+#[derive(Clone, Default)]
+struct WidgetSlots {
+    ids: HashMap<String, u16>,
+    next: u32,
+}
+
+impl WidgetSlots {
+    fn panel(&mut self, id: &str) -> Result<Panel, String> {
+        if let Some(&slot) = self.ids.get(id) {
+            return Ok(Panel::ProjectWidget(slot));
+        }
+        let slot = u16::try_from(self.next).map_err(|_| "Widget key space exhausted; reopen the project")?;
+        self.next += 1;
+        self.ids.insert(id.to_owned(), slot);
+        Ok(Panel::ProjectWidget(slot))
+    }
+
+    fn retain(&mut self, model: &WorkspaceDefinition) {
+        let ids: HashSet<_> = model
+            .pages()
+            .iter()
+            .flat_map(|page| page.widgets.iter().map(|widget| widget.id.as_str()))
+            .collect();
+        self.ids.retain(|id, _| ids.contains(id.as_str()));
+    }
+
+    fn contains(&self, panel: Panel) -> bool {
+        matches!(panel, Panel::ProjectWidget(slot) if self.ids.values().any(|&value| value == slot))
+    }
+}
+
 fn projected_binding(
     instance: WidgetInstance,
-    index: usize,
+    slots: &mut WidgetSlots,
     used: &mut HashSet<Panel>,
     directory: &Path,
     allow_trace: bool,
@@ -418,11 +446,8 @@ fn projected_binding(
         read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
     };
     let panel = match &view {
-        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) => {
-            Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
-        }
-        View::Trace(_) if slot.is_none() => {
-            Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
+        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) => {
+            slots.panel(&instance.id)?
         }
         _ => slot.ok_or("Widget has no renderer slot")?,
     };
@@ -582,21 +607,24 @@ struct Projection {
     graph: Graph,
 }
 
-fn project(page: &WorkspacePage, directory: &Path) -> Result<Projection, String> {
+fn project(
+    page: &WorkspacePage,
+    directory: &Path,
+    slots: &mut WidgetSlots,
+) -> Result<Projection, String> {
     let mut used = HashSet::new();
     let mut trace_count = 0;
     let bindings = page
         .widgets
         .iter()
         .cloned()
-        .enumerate()
-        .map(|(index, instance)| {
+        .map(|instance| {
             if instance.kind == "builtin.trace" {
                 trace_count += 1;
             }
             projected_binding(
                 instance,
-                index,
+                slots,
                 &mut used,
                 directory,
                 trace_count <= MAX_TRACES_PER_PAGE,
@@ -606,10 +634,6 @@ fn project(page: &WorkspacePage, directory: &Path) -> Result<Projection, String>
     let mut views = Views::default();
     for binding in &bindings {
         match (&binding.view, binding.panel) {
-            (View::Trace(value), Panel::Trace) => views.primary = value.as_ref().clone(),
-            (View::Trace(value), Panel::ComparisonTrace) => {
-                views.comparison = value.as_ref().clone()
-            }
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
             (View::Plot(value), Panel::Plot) => views.plot = value.clone(),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
@@ -805,6 +829,7 @@ pub(crate) struct ProjectPages {
     initial: WorkspaceDefinition,
     directory: PathBuf,
     pub(crate) bindings: Vec<Binding>,
+    slots: WidgetSlots,
     graph: Graph,
     name_input: String,
     selected_widget: String,
@@ -822,7 +847,8 @@ impl ProjectPages {
             Some(model) => model,
             None => default_project_workspace()?,
         };
-        let projection = project(active_page(&model), &directory)?;
+        let mut slots = WidgetSlots::default();
+        let projection = project(active_page(&model), &directory, &mut slots)?;
         let name_input = active_page(&model).name.clone();
         let initial = model.clone();
         Ok((
@@ -831,6 +857,7 @@ impl ProjectPages {
                 initial,
                 directory,
                 bindings: projection.bindings,
+                slots,
                 graph: projection.graph,
                 name_input,
                 selected_widget: String::new(),
@@ -852,6 +879,17 @@ impl ProjectPages {
     }
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
+    }
+
+    /// The page order, not HashMap iteration order, determines default Trace targets.
+    pub(crate) fn trace_panels(&self) -> impl Iterator<Item = Panel> + '_ {
+        self.bindings.iter().filter_map(|binding| {
+            matches!(binding.view, View::Trace(_)).then_some(binding.panel)
+        })
+    }
+
+    pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
+        self.slots.contains(panel)
     }
     pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
         &self.model != saved.unwrap_or(&self.initial)
@@ -927,6 +965,7 @@ impl ProjectPages {
             .expect("validated active page");
         pages[index] = page;
         let model = WorkspaceDefinition::new(active, pages).map_err(|e| e.to_string())?;
+        self.slots.retain(&model);
         self.model = model;
         self.bindings = bindings;
         self.graph = graph;
@@ -939,7 +978,10 @@ impl ProjectPages {
     ) -> Result<(Layout<Panel>, Views), String> {
         let mut model = self.model.clone();
         model.apply(command).map_err(|error| error.to_string())?;
-        let projection = project(active_page(&model), &self.directory)?;
+        let mut slots = self.slots.clone();
+        let projection = project(active_page(&model), &self.directory, &mut slots)?;
+        slots.retain(&model);
+        self.slots = slots;
         self.model = model;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
@@ -954,7 +996,10 @@ impl ProjectPages {
         saved: Option<WorkspaceDefinition>,
     ) -> Result<(Layout<Panel>, Views), String> {
         let model = saved.unwrap_or_else(|| self.initial.clone());
-        let projection = project(active_page(&model), &self.directory)?;
+        let mut slots = self.slots.clone();
+        let projection = project(active_page(&model), &self.directory, &mut slots)?;
+        slots.retain(&model);
+        self.slots = slots;
         self.model = model;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
@@ -1222,8 +1267,10 @@ mod tests {
         let (mut pages, layout, views) =
             ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
         assert_eq!(pages.model().pages().len(), 5);
-        assert!(layout.contains(&Panel::Trace));
-        assert!(layout.contains(&Panel::ComparisonTrace));
+        assert_eq!(views.extras.len(), 2);
+        assert!(views.extras.iter().all(|(panel, _)| layout.contains(panel)));
+        assert!(!layout.contains(&Panel::Trace));
+        assert!(!layout.contains(&Panel::ComparisonTrace));
         let original = pages.model().clone();
         pages.capture(&layout, &views).unwrap();
         assert_eq!(pages.model(), &original);
@@ -1235,9 +1282,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut pages, layout, mut views) =
             ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
-        views.primary.fixed = true;
-        views.primary.preferences.chronological.id = "123".into();
-        views.comparison.preferences.chronological.id = "456".into();
+        let first = views.extras[0].0;
+        let second = views.extras[1].0;
+        views.extras[0].1.fixed = true;
+        views.extras[0].1.preferences.chronological.id = "123".into();
+        views.extras[1].1.preferences.chronological.id = "456".into();
         pages.capture(&layout, &views).unwrap();
 
         let (empty, blank_views) = pages
@@ -1247,7 +1296,7 @@ mod tests {
             })
             .unwrap();
         assert!(empty.root.is_none());
-        assert!(!blank_views.primary.fixed);
+        assert!(blank_views.extras.is_empty());
         let (layout, mut views) = pages
             .apply(WorkspaceCommand::AddWidget {
                 page: "custom".into(),
@@ -1255,7 +1304,8 @@ mod tests {
                 widget: widget("custom-trace", "builtin.trace", "Independent Trace"),
             })
             .unwrap();
-        views.primary.preferences.chronological.id = "789".into();
+        let custom_panel = views.extras[0].0;
+        views.extras[0].1.preferences.chronological.id = "789".into();
         pages.capture(&layout, &views).unwrap();
 
         let (_, analysis) = pages
@@ -1263,17 +1313,62 @@ mod tests {
                 page: "analysis".into(),
             })
             .unwrap();
-        assert!(analysis.primary.fixed);
-        assert_eq!(analysis.primary.preferences.chronological.id, "123");
-        assert_eq!(analysis.comparison.preferences.chronological.id, "456");
+        assert_eq!(analysis.extras[0].0, first);
+        assert_eq!(analysis.extras[1].0, second);
+        assert!(analysis.extras[0].1.fixed);
+        assert_eq!(analysis.extras[0].1.preferences.chronological.id, "123");
+        assert_eq!(analysis.extras[1].1.preferences.chronological.id, "456");
 
         let (_, custom) = pages
             .apply(WorkspaceCommand::SelectPage {
                 page: "custom".into(),
             })
             .unwrap();
-        assert_eq!(custom.primary.preferences.chronological.id, "789");
+        assert_eq!(custom.extras[0].0, custom_panel);
+        assert_ne!(custom_panel, first);
+        assert_eq!(custom.extras[0].1.preferences.chronological.id, "789");
         assert_eq!(pages.bindings[0].title(), "Independent Trace");
+    }
+
+    #[test]
+    fn moving_and_duplicating_trace_uses_distinct_stable_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, views) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let original = views.extras[0].0;
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "target".into(),
+                name: "Target".into(),
+            })
+            .unwrap();
+        let (_, moved) = pages
+            .apply(WorkspaceCommand::MoveWidget {
+                widget: "trace-1".into(),
+                page: "target".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert_eq!(moved.extras[0].0, original);
+        let (_, duplicate) = pages
+            .apply(WorkspaceCommand::DuplicateWidget {
+                widget: "trace-1".into(),
+                new_id: "trace-copy".into(),
+                title: "Copy".into(),
+                page: "target".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert_eq!(duplicate.extras[0].0, original);
+        assert_ne!(duplicate.extras[1].0, original);
+        let copy = duplicate.extras[1].0;
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: "trace-1".into(),
+            })
+            .unwrap();
+        assert!(!pages.contains_dynamic_panel(original));
+        assert!(pages.contains_dynamic_panel(copy));
     }
 
     #[test]
@@ -1291,16 +1386,21 @@ mod tests {
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
         let (mut pages, layout, mut views) =
             ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
-        assert_eq!(views.extras.len(), 1);
-        assert!(layout.contains(&views.extras[0].0));
-        views.extras[0].1.preferences.chronological.id = "789".into();
+        assert_eq!(views.extras.len(), 3);
+        assert!(layout.contains(&views.extras[2].0));
+        views.extras[2].1.preferences.chronological.id = "789".into();
         pages.capture(&layout, &views).unwrap();
-        let restored = project(&pages.model().pages()[0], directory.path()).unwrap();
+        let restored = project(
+            &pages.model().pages()[0],
+            directory.path(),
+            &mut WidgetSlots::default(),
+        )
+        .unwrap();
         assert_eq!(
-            restored.views.extras[0].1.preferences.chronological.id,
+            restored.views.extras[2].1.preferences.chronological.id,
             "789"
         );
-        assert_ne!(restored.views.primary.preferences.chronological.id, "789");
+        assert_ne!(restored.views.extras[0].1.preferences.chronological.id, "789");
     }
 
     #[test]
@@ -1364,7 +1464,7 @@ mod tests {
             }
         ));
         assert_eq!(page.floating_groups[0].width, 640);
-        let restored = project(page, directory.path()).unwrap();
+        let restored = project(page, directory.path(), &mut WidgetSlots::default()).unwrap();
         assert!(restored.layout.floating[0].contains(&Panel::Inspector));
         assert!(restored.layout.floating[0].native.is_none());
     }

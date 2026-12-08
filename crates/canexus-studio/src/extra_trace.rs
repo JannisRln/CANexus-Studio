@@ -12,7 +12,7 @@ use crate::{
 };
 use canexus_core::{
     can::CanFrame,
-    event::Observed,
+    event::{Observed, RawEventId},
     trace_history::SequenceAnchor,
     trace_query::{SequencePageError, SequencePageTicket},
 };
@@ -234,6 +234,18 @@ impl ExtraTrace {
     pub(crate) fn is_frozen(&self) -> bool {
         self.frozen.is_some()
     }
+    pub(crate) fn can_page_for_plot(&self) -> bool {
+        self.trace.mode == TraceMode::Chronological
+            && !self.is_frozen()
+            && !self.has_query()
+            && !crate::has_active_filters(&self.trace)
+    }
+
+    pub(crate) fn select_exact_plot_sample(&mut self, id: RawEventId) -> bool {
+        let (trace, snapshot, _) = self.parts();
+        trace.select_exact_plot_sample(snapshot, id)
+    }
+
     pub(crate) fn has_query(&self) -> bool {
         self.frozen.as_ref().unwrap_or(&self.snapshot).query[0].is_some()
     }
