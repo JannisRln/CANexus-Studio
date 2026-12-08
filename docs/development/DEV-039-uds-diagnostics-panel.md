@@ -5,7 +5,7 @@ Statuses are unchanged.
 
 ## Design
 
-- `examples/craft-desktop/src/diagnostics.rs` is a toolkit-independent controller. It owns the
+- `crates/canexus-studio/src/diagnostics.rs` is a toolkit-independent controller. It owns the
   DEV-037 UDS `Client` and `VirtualServer` and joins them through the real ISO-TP `Sender` and
   `ActiveReceiver` state machines on a virtual bus (request 0x7E0, response 0x7E8, 1 ms per frame).
 - Virtual time is explicit and monotonic. A request is pure, bounded computation (transfer step
