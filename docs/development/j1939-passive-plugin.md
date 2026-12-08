@@ -10,8 +10,8 @@ time and loss watermark. Do not select this decoder implicitly on all CAN
 channels. Destroy instances at capture-generation boundaries.
 
 The monitor decodes canonical PGNs and preserves single-frame payloads by
-borrowing input. For BAM, it allocates at most 1785 payload bytes per
-admitted sender (1–254 configured concurrent transfers, plus map overhead),
+borrowing input. For BAM and directed transport, it allocates at most 1785 payload bytes per
+admitted address pair (1–254 configured concurrent transfers, plus map overhead),
 rejects over-limit transfers, invalidates malformed/incomplete transfers,
 and moves the completed buffer to the caller. The caller must bound retention
 of completed messages separately. Expiration uses 750 ms of inactivity; this
@@ -42,7 +42,7 @@ Technical references: Linux kernel J1939 documentation
 SAE J1939-73 diagnostic structure as reproduced in UNECE WP.29-140-06e
 (https://unece.org/fileadmin/DAM/trans/doc/2006/wp29/WP29-140-06e.pdf).
 No licensed SAE Digital Annex tables are bundled. Legacy DTC conversion,
-J1939-22, ETP, directed TP, address arbitration, full diagnostics and
+J1939-22, ETP, active TP, address arbitration, full diagnostics and
 SPN signal definitions are out of scope.
 
 ## Verification
@@ -53,3 +53,14 @@ and project-state CI. Local Rust and GitHub network access are unavailable
 in this session. CI must verify the exact PR head before integration.
 No completed/Done claim. Reconcile shared BACKLOG/STATUS on main integration
 to avoid collisions with existing parallel PRs.
+
+## Directed transport increment
+
+Passive RTS/CTS follows the forward source/destination pair, validates CTS
+blocks and waits for matching EOM ACK before publishing the payload. Abort,
+loss and invalid sequence discard partial state. CTS hold is supported;
+retransmission requests are rejected (strict sequential monitor profile).
+The 750/1250 ms deadlines are passive inactivity bounds, not a complete
+SAE timing conformance claim. No automatic CTS, ACK or abort is sent.
+The directed success/hold and rejection/abort fixtures extend REQ-J1939-006
+partially. See Linux J1939 transport documentation for the transport model.

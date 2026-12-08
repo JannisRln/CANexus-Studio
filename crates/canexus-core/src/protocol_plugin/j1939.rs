@@ -16,6 +16,8 @@ use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 pub const MAX_PAYLOAD: usize = 1785;
 /// Maximum supported inter-packet silence for passive BAM reassembly.
 pub const BAM_TIMEOUT: Duration = Duration::from_millis(750);
+/// Passive deadline while waiting for CTS or end-of-message acknowledgement.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_millis(1250);
 const TP_CM: u32 = 0xec00;
 const TP_DT: u32 = 0xeb00;
 const ADDRESS_CLAIM: u32 = 0xee00;
@@ -98,7 +100,7 @@ impl Header {
 pub struct Config {
     pub source: SourceId,
     pub channel: ChannelId,
-    /// Maximum simultaneous BAM transfers; one per transmitting address.
+    /// Maximum simultaneous transfers, shared by BAM and directed sessions.
     pub max_transfers: usize,
 }
 
@@ -137,6 +139,8 @@ pub enum Error {
     InvalidSequence,
     InvalidPayload,
     UnsupportedConversion,
+    InvalidControl,
+    Aborted(u8),
 }
 
 /// Original observation identity and timestamp; no clock conversion is implied.
@@ -164,7 +168,7 @@ pub struct Message<'a> {
     pub pgn: Pgn,
     pub source: u8,
     pub destination: Option<u8>,
-    /// Unknown for BAM: the original PG priority is not carried by TP.CM.
+    /// Unknown for transport messages: the original PG priority is not carried by TP.CM.
     pub priority: Option<u8>,
     pub channel: ChannelId,
     pub first: Provenance,
@@ -223,7 +227,7 @@ impl Message<'_> {
         if records == [0, 0, 0, 0] {
             records = &[];
         }
-        for record in records.chunks_exact(4) {
+        for record in records.as_chunks::<4>().0 {
             if record[3] & 0x80 != 0 {
                 return Err(Error::UnsupportedConversion);
             }
@@ -276,8 +280,18 @@ pub enum Outcome<'a> {
     Message(Message<'a>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Bam,
+    AwaitCts,
+    Receiving { remaining: u8 },
+    AwaitAck,
+}
+
 struct Transfer {
     pgn: Pgn,
+    phase: Phase,
+    max_block: u8,
     first: Provenance,
     last_time: Duration,
     length: usize,
@@ -288,7 +302,7 @@ struct Transfer {
 /// Bounded passive monitor; ordinary messages never enter the transfer map.
 pub struct Monitor {
     config: Config,
-    transfers: BTreeMap<u8, Transfer>,
+    transfers: BTreeMap<(u8, u8), Transfer>,
     last_time: Duration,
     last_sequence: Option<u64>,
     expired_total: u64,
@@ -300,7 +314,7 @@ fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
 }
 
 impl Monitor {
-    /// Limits active BAM state to at most 254 legal transmitting addresses.
+    /// Limits combined active transport state to 254 concurrent sessions.
     pub fn new(config: Config) -> Result<Self, Error> {
         if !(1..=254).contains(&config.max_transfers) {
             return Err(Error::InvalidLimit);
@@ -332,7 +346,13 @@ impl Monitor {
         self.last_time = now;
         let before = self.transfers.len();
         self.transfers
-            .retain(|_, transfer| now - transfer.last_time < BAM_TIMEOUT);
+            .retain(|_, transfer| {
+                let timeout = match transfer.phase {
+                    Phase::Bam | Phase::Receiving { .. } => BAM_TIMEOUT,
+                    Phase::AwaitCts | Phase::AwaitAck => CONTROL_TIMEOUT,
+                };
+                now - transfer.last_time < timeout
+            });
         let expired = before - self.transfers.len();
         self.expired_total = self.expired_total.saturating_add(expired as u64);
         Ok(expired)
@@ -404,36 +424,123 @@ impl Monitor {
         now: Duration,
     ) -> Result<Outcome<'a>, Error> {
         let data = event.value.data();
-        if header.destination != Some(255) {
-            return Err(Error::UnsupportedTransport);
-        }
-        if data.len() != 8 || data[0] != 0x20 || data[4] != 0xff {
-            self.transfers.remove(&header.source);
+        let destination = header.destination.ok_or(Error::InvalidTransport)?;
+        let forward = (header.source, destination);
+        let reverse = (destination, header.source);
+        if data.len() != 8 {
+            self.transfers.remove(&forward);
+            self.transfers.remove(&reverse);
             return Err(Error::InvalidTransport);
         }
-        let length = usize::from(u16::from_le_bytes([data[1], data[2]]));
+        let command = data[0];
+        let key = match command {
+            0x11 | 0x13 => reverse,
+            _ => forward,
+        };
         let pgn = read_pgn(&data[5..]).inspect_err(|_| {
-            self.transfers.remove(&header.source);
+            self.transfers.remove(&key);
         })?;
+        match command {
+            0x10 | 0x20 => self.begin(event, key, pgn, now),
+            0x11 => {
+                let transfer = self
+                    .transfers
+                    .get_mut(&key)
+                    .ok_or(Error::UnexpectedPacket)?;
+                let count = data[1];
+                let packets = transfer.length.div_ceil(7) as u16;
+                if transfer.pgn != pgn
+                    || transfer.phase != Phase::AwaitCts
+                    || data[3..5] != [0xff, 0xff]
+                    || u16::from(data[2]) != transfer.next
+                    || count > transfer.max_block
+                    || u16::from(count) > packets + 1 - transfer.next
+                {
+                    self.transfers.remove(&key);
+                    return Err(Error::InvalidControl);
+                }
+                if count != 0 {
+                    transfer.phase = Phase::Receiving { remaining: count };
+                }
+                transfer.last_time = now;
+                Ok(Outcome::Pending)
+            }
+            0x13 => {
+                let transfer = self
+                    .transfers
+                    .remove(&key)
+                    .ok_or(Error::UnexpectedPacket)?;
+                if transfer.pgn != pgn
+                    || transfer.phase != Phase::AwaitAck
+                    || usize::from(u16::from_le_bytes([data[1], data[2]])) != transfer.length
+                    || usize::from(data[3]) != transfer.length.div_ceil(7)
+                    || data[4] != 0xff
+                {
+                    return Err(Error::InvalidControl);
+                }
+                Ok(Self::complete(event, key, transfer))
+            }
+            0xff => {
+                // An abort may originate at either endpoint. In the ambiguous
+                // bidirectional case discard both matching sessions.
+                let mut found = false;
+                for pair in [forward, reverse] {
+                    if self
+                        .transfers
+                        .get(&pair)
+                        .is_some_and(|transfer| transfer.pgn == pgn && pair.1 != 255)
+                    {
+                        self.transfers.remove(&pair);
+                        found = true;
+                    }
+                }
+                if found {
+                    Err(Error::Aborted(data[1]))
+                } else {
+                    Err(Error::UnexpectedPacket)
+                }
+            }
+            _ => Err(Error::UnsupportedTransport),
+        }
+    }
+
+    fn begin<'a>(
+        &mut self,
+        event: &'a Observed<CanFrame>,
+        key: (u8, u8),
+        pgn: Pgn,
+        now: Duration,
+    ) -> Result<Outcome<'a>, Error> {
+        let data = event.value.data();
+        let length = usize::from(u16::from_le_bytes([data[1], data[2]]));
+        let phase = match data[0] {
+            0x20 if key.1 == 255 && data[4] == 0xff => Phase::Bam,
+            0x10 if key.1 < 254 && key.0 != key.1 && data[4] != 0 => Phase::AwaitCts,
+            _ => {
+                self.transfers.remove(&key);
+                return Err(Error::InvalidTransport);
+            }
+        };
         if !(9..=MAX_PAYLOAD).contains(&length)
             || usize::from(data[3]) != length.div_ceil(7)
             || matches!(pgn.raw(), TP_CM | TP_DT | ADDRESS_CLAIM | REQUEST)
             || pgn.raw() & 0x20000 != 0
         {
-            self.transfers.remove(&header.source);
+            self.transfers.remove(&key);
             return Err(Error::InvalidTransport);
         }
-        if self.transfers.remove(&header.source).is_some() {
-            // Fail closed on overlapping announcements from one address.
+        if self.transfers.remove(&key).is_some() {
             return Err(Error::ReplacedTransfer);
         }
         if self.transfers.len() >= self.config.max_transfers {
             return Err(Error::TransferLimit);
         }
         self.transfers.insert(
-            header.source,
+            key,
             Transfer {
                 pgn,
+                phase,
+                max_block: data[4],
                 first: event.into(),
                 last_time: now,
                 length,
@@ -450,43 +557,66 @@ impl Monitor {
         header: Header,
         now: Duration,
     ) -> Result<Outcome<'a>, Error> {
-        if header.destination != Some(255) {
-            return Err(Error::UnsupportedTransport);
-        }
+        let key = (
+            header.source,
+            header.destination.ok_or(Error::InvalidTransport)?,
+        );
         let data = event.value.data();
         let transfer = self
             .transfers
-            .get_mut(&header.source)
+            .get_mut(&key)
             .ok_or(Error::UnexpectedPacket)?;
-        if data.len() != 8 || u16::from(data[0]) != transfer.next {
-            self.transfers.remove(&header.source);
+        if data.len() != 8
+            || u16::from(data[0]) != transfer.next
+            || !matches!(transfer.phase, Phase::Bam | Phase::Receiving { .. })
+        {
+            self.transfers.remove(&key);
             return Err(Error::InvalidSequence);
         }
         let remaining = transfer.length - transfer.payload.len();
         let count = remaining.min(7);
         if data[1 + count..].iter().any(|&byte| byte != 0xff) {
-            self.transfers.remove(&header.source);
+            self.transfers.remove(&key);
             return Err(Error::InvalidPayload);
         }
         transfer.payload.extend_from_slice(&data[1..1 + count]);
-        if transfer.payload.len() == transfer.length {
-            let transfer = self
-                .transfers
-                .remove(&header.source)
-                .expect("active transfer");
-            return Ok(Outcome::Message(Message {
-                pgn: transfer.pgn,
-                source: header.source,
-                destination: transfer.pgn.is_pdu1().then_some(255),
-                priority: None,
-                channel: event.channel,
-                first: transfer.first,
-                last: event.into(),
-                payload: Cow::Owned(transfer.payload),
-            }));
-        }
         transfer.next += 1;
         transfer.last_time = now;
+        let done = transfer.payload.len() == transfer.length;
+        match transfer.phase {
+            Phase::Bam if done => {
+                let transfer = self
+                    .transfers
+                    .remove(&key)
+                    .expect("active transfer");
+                return Ok(Self::complete(event, key, transfer));
+            }
+            Phase::Receiving { .. } if done => transfer.phase = Phase::AwaitAck,
+            Phase::Receiving { remaining: 1 } => transfer.phase = Phase::AwaitCts,
+            Phase::Receiving { remaining } => {
+                transfer.phase = Phase::Receiving {
+                    remaining: remaining - 1,
+                };
+            }
+            _ => {}
+        }
         Ok(Outcome::Pending)
+    }
+
+    fn complete(
+        event: &Observed<CanFrame>,
+        key: (u8, u8),
+        transfer: Transfer,
+    ) -> Outcome<'static> {
+        Outcome::Message(Message {
+            pgn: transfer.pgn,
+            source: key.0,
+            destination: (key.1 != 255 || transfer.pgn.is_pdu1()).then_some(key.1),
+            priority: None,
+            channel: event.channel,
+            first: transfer.first,
+            last: event.into(),
+            payload: Cow::Owned(transfer.payload),
+        })
     }
 }

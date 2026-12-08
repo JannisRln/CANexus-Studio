@@ -228,7 +228,7 @@ fn maximum_bam_length_and_sequence_255() {
                 panic!("expected maximum length message");
             };
             assert_eq!(message.payload.len(), 1785);
-            for (i, chunk) in message.payload.chunks_exact(7).enumerate() {
+            for (i, chunk) in message.payload.as_chunks::<7>().0.iter().enumerate() {
                 assert_eq!(chunk, &[(i + 1) as u8; 7]);
             }
         } else {
@@ -365,4 +365,76 @@ fn registry_lifecycle_is_passive_and_instances_are_independent() {
         registry.open::<J1939>(CONTRACT_VERSION, config()),
         Err(OpenError::Host(HostError::Disabled))
     );
+}
+
+
+fn directed(sequence: u64, source: u8, destination: u8, control: [u8; 5]) -> Observed<CanFrame> {
+    frame(
+        sequence,
+        0x18ec0000 | (u32::from(destination) << 8) | u32::from(source),
+        &[control[0], control[1], control[2], control[3], control[4], 0xca, 0xfe, 0],
+    )
+}
+
+fn directed_packet(sequence: u64, index: u8, data: &[u8]) -> Observed<CanFrame> {
+    let mut event = packet(sequence, 1, index, data);
+    event.value = CanFrame::new(
+        CanId::extended(0x18eb0201).unwrap(),
+        CanFrameFlags::CLASSIC,
+        8,
+        event.value.data(),
+    )
+    .unwrap();
+    event
+}
+
+#[test]
+fn directed_transport_waits_for_matching_ack() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let rts = directed(1, 1, 2, [0x10, 10, 0, 2, 1]);
+    let cts1 = directed(2, 2, 1, [0x11, 1, 1, 0xff, 0xff]);
+    let dt1 = directed_packet(3, 1, &[1, 2, 3, 4, 5, 6, 7]);
+    let hold = directed(4, 2, 1, [0x11, 0, 2, 0xff, 0xff]);
+    let cts2 = directed(5, 2, 1, [0x11, 1, 2, 0xff, 0xff]);
+    let dt2 = directed_packet(6, 2, &[8, 9, 10]);
+    for event in [&rts, &cts1, &dt1, &hold, &cts2, &dt2] {
+        assert_eq!(
+            monitor.observe(event, ms(event.id.sequence * 50)),
+            Ok(Outcome::Pending)
+        );
+    }
+    assert_eq!(monitor.pending(), 1);
+    let ack = directed(7, 2, 1, [0x13, 10, 0, 2, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&ack, ms(350)).unwrap() else {
+        panic!("expected acknowledged message");
+    };
+    assert_eq!(message.first.id, rts.id);
+    assert_eq!(message.last.id, ack.id);
+    assert_eq!(message.source, 1);
+    assert_eq!(message.destination, Some(2));
+    assert_eq!(message.payload.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn directed_transport_rejects_ungranted_packets_and_abort() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    assert_eq!(
+        monitor.observe(&directed(1, 1, 2, [0x10, 10, 0, 2, 1]), ms(0)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&directed_packet(2, 1, &[1; 7]), ms(50)),
+        Err(Error::InvalidSequence)
+    );
+    assert_eq!(monitor.pending(), 0);
+    assert_eq!(
+        monitor.observe(&directed(3, 1, 2, [0x10, 10, 0, 2, 1]), ms(100)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&directed(4, 2, 1, [0xff, 3, 0xff, 0xff, 0xff]), ms(150)),
+        Err(Error::Aborted(3))
+    );
+    assert_eq!(monitor.pending(), 0);
 }

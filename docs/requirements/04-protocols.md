@@ -89,7 +89,7 @@ stabilization remain subject to DEV-DEC-021 and REQ-NET-014.
 | REQ-J1939-003 | P1 | Proposed | Decode global Address Claimed NAME, requested PGN and DM1 modern DTCs, retaining original capture provenance and reporting unsupported encodings. |
 | REQ-J1939-004 | P1 | Proposed | Expose route-scoped J1939 via the protocol host, with independent lifecycle and no transmit authority; verify discovery, disabled and stale handles and foreign-route exclusion. |
 | REQ-J1939-005 | P1 | Proposed | Integrate explicit logical-channel configuration, passive live/replay/Trace inspection, PGN-aware DBC/SPN definitions and diagnostic views; verify independent sessions and Windows/Linux workflows. |
-| REQ-J1939-006 | P2 | Proposed | Add destination-specific RTS/CTS, address-management and active requests only through authorized service and scheduler contracts; qualify protocol timing and hardware interoperability separately. |
+| REQ-J1939-006 | P2 | Proposed | Provide passive destination-specific RTS/CTS analysis, address-management and active requests; active operations only through authorized service and scheduler contracts. Qualify protocol timing and hardware interoperability separately. |
 
 J1939-22/CAN FD, ETP, the full J1939-73 diagnostic catalogue and licensed
 SAE Digital Annex data are outside this first increment.
