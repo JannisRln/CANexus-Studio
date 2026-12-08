@@ -154,6 +154,32 @@ behavioural change is that `connect` refuses the external kinds `Mcp` and
   fixed-window command cap; stricter defaults for external kinds, hard
   ceilings 64 operations and 10000 commands per 10 ms to 60 s window), set only
   by the owner.
+- **Hardening after review.**
+  - Hook ordering: the service clears `armed`, approvals and affected
+    operations before calling the `TxAuthority` hook. Hook calls are wrapped in
+    `catch_unwind`; a panic is contained, audited as `HostFault` and reported
+    as a host error, never unwinding through the service. A failed `arm` is
+    compensated with a `disarm` call, so the host cannot stay half armed.
+  - A physical approval must name an endpoint the exact session was opened with,
+    including `transmit_capable`; otherwise `InvalidScope`.
+  - Audit routing: no-op disarm/stop-all and per-operation lifecycle events
+    (begin, dispatch, complete, fail, cancel) go to the routine ring; failures
+    and refused or failed cancels go to the rejected ring; repeated identical
+    no-op safety commands are counted (`audit_deduped`) instead of recorded.
+    Floods therefore cannot evict grant or arm records. Successful connects are
+    routine records; explicit disarm and stop-all emit one `ApprovalRevoked`
+    per approval dropped.
+  - `operation_status` and `cancel_operation` need a live client. Results are
+    dropped on revoke, expiry and disconnect.
+  - Each client holds at most 16 operation records (it evicts its own finished
+    results first, then refuses with `LimitReached`), so a few clients cannot
+    exhaust the 256-record registry; 16 clients can still fill it.
+  - Authentication runs before project and expiry checks and is limited to 10
+    attempts per second service wide (excess attempts are `Unauthenticated`).
+  - The command rate cap is a fixed window: a client can burst up to twice its
+    cap across a window boundary. The bound is still finite and per client.
+  - `HostError` text is for the owner and the log. Adapters must map
+    `ServiceError::kind()` and never forward it to an external client.
 - **Acceptance fixtures** (`crates/canexus-core/tests/app_service.rs`, virtual
   fixture): equivalent arm from Gui and Cli with equal audit trails, stale
   async results, revocation at dispatch and delivery, disarm and stop-all

@@ -4012,7 +4012,7 @@ mod tests {
                     assert_eq!(entry.session, Some(handle));
                     started = true;
                 }
-                AuditAction::Disconnect => {}
+                AuditAction::Disconnect | AuditAction::Connect(_) => {}
                 other => panic!("unexpected audit action {other:?}"),
             }
         }

@@ -11,6 +11,9 @@ use super::{next_id, ClientHandle, ErrorKind, Permission, Scope, ServiceError};
 
 /// Maximum retained operation records (in flight and finished).
 pub const MAX_OPERATIONS: usize = 256;
+/// Most records (in flight and finished) one client may hold, so a few
+/// clients cannot exhaust the registry.
+pub const MAX_RECORDS_PER_CLIENT: usize = 16;
 /// Largest result payload one operation may deliver.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024;
 
@@ -92,6 +95,18 @@ impl OperationRegistry {
         if self.in_flight(client) >= max_in_flight {
             return Err(ErrorKind::LimitReached.into());
         }
+        let own = self.records.iter().filter(|op| op.client == client).count();
+        if own >= MAX_RECORDS_PER_CLIENT {
+            // Prefer evicting this client's own finished results.
+            let Some(index) = self
+                .records
+                .iter()
+                .position(|op| op.client == client && op.state.is_terminal())
+            else {
+                return Err(ErrorKind::LimitReached.into());
+            };
+            self.records.remove(index);
+        }
         if self.records.len() >= MAX_OPERATIONS {
             // Evict the oldest finished record; never an in-flight one.
             let Some(index) = self.records.iter().position(|op| op.state.is_terminal()) else {
@@ -130,6 +145,15 @@ impl OperationRegistry {
             }
         }
         count
+    }
+
+    /// Drops stored results of finished operations matching the predicate.
+    pub(super) fn clear_results(&mut self, matches: impl Fn(&OperationStatus) -> bool) {
+        for op in &mut self.records {
+            if matches(op) {
+                op.result = None;
+            }
+        }
     }
 
     pub(super) fn forget_matching(&mut self, matches: impl Fn(&OperationStatus) -> bool) {
