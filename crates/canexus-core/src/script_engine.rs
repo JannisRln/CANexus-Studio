@@ -160,9 +160,11 @@ impl ScriptWorker {
             if let Some(status) = self.child.try_wait()? {
                 self.state = exited(status);
                 self.test_exit(status.success());
-            } else if self.tests.as_ref().is_some_and(|tests| {
-                tests.lock().is_ok_and(|tests| tests.expired())
-            }) {
+            } else if self
+                .tests
+                .as_ref()
+                .is_some_and(|tests| tests.lock().is_ok_and(|tests| tests.expired()))
+            {
                 return self.terminate(ScriptState::TimedOut);
             }
         }
@@ -239,6 +241,12 @@ enum LaunchMode {
     Tests(ScriptAccess, TestLimits),
 }
 
+/// Owner-selected permissions and deadlines for a function-test worker.
+pub struct TestLaunch {
+    pub access: ScriptAccess,
+    pub limits: TestLimits,
+}
+
 /// Bounded collection of independently owned Python processes.
 ///
 /// Construction is inert. Start requires explicit trusted-owner approval for
@@ -263,7 +271,14 @@ impl ScriptEngine {
         interpreter: &Path,
         approval: LaunchApproval,
     ) -> Result<u32, ScriptError> {
-        self.start_inner(id, project, script, interpreter, approval, LaunchMode::Plain)
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Plain,
+        )
     }
 
     /// Starts a trusted script with a host-owned, read-only Python API.
@@ -298,8 +313,7 @@ impl ScriptEngine {
         script: &str,
         interpreter: &Path,
         approval: LaunchApproval,
-        access: ScriptAccess,
-        limits: TestLimits,
+        launch: TestLaunch,
     ) -> Result<u32, ScriptError> {
         self.start_inner(
             id,
@@ -307,7 +321,7 @@ impl ScriptEngine {
             script,
             interpreter,
             approval,
-            LaunchMode::Tests(access, limits),
+            LaunchMode::Tests(launch.access, launch.limits),
         )
     }
 
@@ -1301,7 +1315,11 @@ if __name__ == "__main__":
 "#,
         );
         let service = service();
-        let project = service.lock().unwrap().open_project(&[SourceId::new(1)]).unwrap();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
         let mut engine = ScriptEngine::default();
         engine
             .start_tests(
@@ -1310,8 +1328,10 @@ if __name__ == "__main__":
                 "tests.py",
                 &python(),
                 LaunchApproval::TrustedScript,
-                test_access(&service, project),
-                TestLimits::default(),
+                TestLaunch {
+                    access: test_access(&service, project),
+                    limits: TestLimits::default(),
+                },
             )
             .unwrap();
         finished(&mut engine, 1);
@@ -1320,7 +1340,11 @@ if __name__ == "__main__":
         assert_eq!(report.file, "tests.py");
         assert_eq!(report.exit_code(), Some(2));
         assert_eq!(
-            report.cases.iter().map(|case| case.outcome).collect::<Vec<_>>(),
+            report
+                .cases
+                .iter()
+                .map(|case| case.outcome)
+                .collect::<Vec<_>>(),
             [
                 TestOutcome::Passed,
                 TestOutcome::Failed,
@@ -1359,9 +1383,16 @@ if __name__ == "__main__":
             "import time\ndef test_wait():\n    while True: time.sleep(0.1)\ndef test_later(): pass\n",
         );
         fixture.write("crash.py", "import os\ndef test_crash(): os._exit(0)\n");
-        fixture.write("import_error.py", "raise RuntimeError('import failed')\ndef test_later(): pass\n");
+        fixture.write(
+            "import_error.py",
+            "raise RuntimeError('import failed')\ndef test_later(): pass\n",
+        );
         let service = service();
-        let project = service.lock().unwrap().open_project(&[SourceId::new(1)]).unwrap();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
         let mut engine = ScriptEngine::default();
         let interpreter = python();
         for (id, name, limits) in [
@@ -1384,13 +1415,20 @@ if __name__ == "__main__":
                     name,
                     &interpreter,
                     LaunchApproval::TrustedScript,
-                    test_access(&service, project),
-                    limits,
+                    TestLaunch {
+                        access: test_access(&service, project),
+                        limits,
+                    },
                 )
                 .unwrap();
         }
         wait_until(|| {
-            engine.test_report(2).unwrap().unwrap().cases.first()
+            engine
+                .test_report(2)
+                .unwrap()
+                .unwrap()
+                .cases
+                .first()
                 .is_some_and(|case| case.outcome == TestOutcome::Running)
         });
         assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);

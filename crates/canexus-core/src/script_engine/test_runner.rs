@@ -89,9 +89,17 @@ impl TestReport {
     pub fn exit_code(&self) -> Option<i32> {
         match self.phase {
             TestPhase::Finished => {
-                if self.cases.iter().any(|case| case.outcome == TestOutcome::Error) {
+                if self
+                    .cases
+                    .iter()
+                    .any(|case| case.outcome == TestOutcome::Error)
+                {
                     Some(2)
-                } else if self.cases.iter().any(|case| case.outcome == TestOutcome::Failed) {
+                } else if self
+                    .cases
+                    .iter()
+                    .any(|case| case.outcome == TestOutcome::Failed)
+                {
                     Some(1)
                 } else {
                     Some(0)
@@ -104,19 +112,39 @@ impl TestReport {
         }
     }
 
+    /// Machine-readable JSON for the current snapshot.
+    pub fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
     /// JUnit XML for a terminal report. Logs remain in the bounded worker streams.
     #[must_use]
     pub fn junit_xml(&self) -> Option<String> {
         self.exit_code()?;
-        let failures = self.cases.iter().filter(|case| case.outcome == TestOutcome::Failed).count();
+        let failures = self
+            .cases
+            .iter()
+            .filter(|case| case.outcome == TestOutcome::Failed)
+            .count();
         let suite_error = matches!(self.phase, TestPhase::WorkerError | TestPhase::TimedOut);
         let suite_cancelled = self.phase == TestPhase::Cancelled;
-        let errors = self.cases.iter().filter(|case| {
-            matches!(case.outcome, TestOutcome::Error | TestOutcome::TimedOut)
-        }).count() + usize::from(suite_error);
-        let skipped = self.cases.iter().filter(|case| {
-            matches!(case.outcome, TestOutcome::Skipped | TestOutcome::Cancelled | TestOutcome::NotRun)
-        }).count() + usize::from(suite_cancelled);
+        let errors = self
+            .cases
+            .iter()
+            .filter(|case| matches!(case.outcome, TestOutcome::Error | TestOutcome::TimedOut))
+            .count()
+            + usize::from(suite_error);
+        let skipped = self
+            .cases
+            .iter()
+            .filter(|case| {
+                matches!(
+                    case.outcome,
+                    TestOutcome::Skipped | TestOutcome::Cancelled | TestOutcome::NotRun
+                )
+            })
+            .count()
+            + usize::from(suite_cancelled);
         let mut xml = String::new();
         let file = xml_escape(&self.file);
         let tests = self.cases.len() + usize::from(suite_error || suite_cancelled);
@@ -134,8 +162,12 @@ impl TestReport {
                 "  <testcase classname=\"{file}\" name=\"{name}\" time=\"{seconds}.{millis:03}\">"
             );
             match case.outcome {
-                TestOutcome::Failed => { let _ = write!(xml, "<failure>{detail}</failure>"); }
-                TestOutcome::Error | TestOutcome::TimedOut => { let _ = write!(xml, "<error>{detail}</error>"); }
+                TestOutcome::Failed => {
+                    let _ = write!(xml, "<failure>{detail}</failure>");
+                }
+                TestOutcome::Error | TestOutcome::TimedOut => {
+                    let _ = write!(xml, "<error>{detail}</error>");
+                }
                 TestOutcome::Skipped | TestOutcome::Cancelled | TestOutcome::NotRun => {
                     let _ = write!(xml, "<skipped>{detail}</skipped>");
                 }
@@ -255,7 +287,10 @@ impl TestRun {
                 if self.report.cases.len() >= MAX_TEST_CASES
                     || !p.name.starts_with("test_")
                     || p.name.len() > 128
-                    || !p.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || !p
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     || p.line == 0
                     || self.report.cases.iter().any(|case| case.name == p.name)
                 {
@@ -278,7 +313,11 @@ impl TestRun {
             }
             "test_begin" if self.report.phase == TestPhase::Running && self.active.is_none() => {
                 let p: Named = params(value)?;
-                let case = self.report.cases.get_mut(self.next).ok_or("invalid_test_state")?;
+                let case = self
+                    .report
+                    .cases
+                    .get_mut(self.next)
+                    .ok_or("invalid_test_state")?;
                 if case.name != p.name {
                     return Err("invalid_test_case");
                 }
@@ -291,7 +330,13 @@ impl TestRun {
                 let case = &mut self.report.cases[index];
                 if case.name != p.name
                     || p.detail.len() > MAX_DETAIL_BYTES
-                    || !matches!(p.outcome, TestOutcome::Passed | TestOutcome::Failed | TestOutcome::Skipped | TestOutcome::Error)
+                    || !matches!(
+                        p.outcome,
+                        TestOutcome::Passed
+                            | TestOutcome::Failed
+                            | TestOutcome::Skipped
+                            | TestOutcome::Error
+                    )
                 {
                     return Err("invalid_test_case");
                 }
@@ -308,7 +353,12 @@ impl TestRun {
                 }
                 self.report.phase = TestPhase::AwaitingExit;
             }
-            "test_abort" if matches!(self.report.phase, TestPhase::Discovering | TestPhase::Running) => {
+            "test_abort"
+                if matches!(
+                    self.report.phase,
+                    TestPhase::Discovering | TestPhase::Running
+                ) =>
+            {
                 let p: Diagnostic = params(value)?;
                 if p.detail.len() > MAX_DETAIL_BYTES {
                     return Err("invalid_params");
@@ -327,7 +377,10 @@ impl TestRun {
         } else if self.report.phase == TestPhase::AwaitingExit && success {
             self.report.phase = TestPhase::Finished;
         } else if self.report.exit_code().is_none() {
-            self.interrupt(TestPhase::WorkerError, "worker exited without completing the test protocol");
+            self.interrupt(
+                TestPhase::WorkerError,
+                "worker exited without completing the test protocol",
+            );
         }
     }
 
@@ -366,15 +419,24 @@ mod tests {
     #[test]
     fn report_state_machine_and_junit() {
         let mut run = TestRun::new("tests/a&b.py".into(), TestLimits::default());
-        assert_eq!(run.request("test_finish", json!({})), Err("invalid_test_state"));
-        run.request("test_register", json!({"name":"test_one","line":2})).unwrap();
+        assert_eq!(
+            run.request("test_finish", json!({})),
+            Err("invalid_test_state")
+        );
+        run.request("test_register", json!({"name":"test_one","line":2}))
+            .unwrap();
         assert_eq!(
             run.request("test_register", json!({"name":"test_one","line":3})),
             Err("invalid_test_case")
         );
         run.request("test_ready", json!({})).unwrap();
-        run.request("test_begin", json!({"name":"test_one"})).unwrap();
-        run.request("test_result", json!({"name":"test_one","outcome":"failed","detail":"<bad>&\u{0}"})).unwrap();
+        run.request("test_begin", json!({"name":"test_one"}))
+            .unwrap();
+        run.request(
+            "test_result",
+            json!({"name":"test_one","outcome":"failed","detail":"<bad>&\u{0}"}),
+        )
+        .unwrap();
         run.request("test_finish", json!({})).unwrap();
         assert_eq!(run.snapshot().exit_code(), None);
         run.process_exit(true);
@@ -389,8 +451,10 @@ mod tests {
     #[test]
     fn incomplete_worker_never_reports_success() {
         let mut run = TestRun::new("case.py".into(), TestLimits::default());
-        run.request("test_register", json!({"name":"test_a","line":1})).unwrap();
-        run.request("test_register", json!({"name":"test_b","line":2})).unwrap();
+        run.request("test_register", json!({"name":"test_a","line":1}))
+            .unwrap();
+        run.request("test_register", json!({"name":"test_b","line":2}))
+            .unwrap();
         run.request("test_ready", json!({})).unwrap();
         run.request("test_begin", json!({"name":"test_a"})).unwrap();
         run.process_exit(true);
