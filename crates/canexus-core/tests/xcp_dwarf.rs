@@ -1802,7 +1802,8 @@ mod calibration_tests {
             xcp::{
                 calibration::TxContext,
                 can_host::{
-                    CanHost, Dispatch, Error, Failure, Outcome, Receive, Report, MAX_SESSIONS,
+                    ArtifactValidity, CanHost, Dispatch, Error, Failure, GuardedArtifact, Outcome,
+                    Receive, Report, MAX_SESSIONS,
                 },
                 can_lifecycle::{self, Operation, Phase, Timeouts},
                 can_transport::{CanEndpoint, Config, TxPadding},
@@ -2281,6 +2282,209 @@ mod calibration_tests {
             );
             assert_eq!(scheduler.pending_requests(), 0);
             assert_eq!(memory, [0; 16]);
+        }
+
+        #[test]
+        fn revoked_artifact_rejects_queued_dispatch_and_keeps_other_owner() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep1 = route(1, 2, 0x700);
+            let ep2 = route(2, 3, 0x700);
+            let (mut scheduler, auth) = setup(&[ep1, ep2]);
+            let mut host = CanHost::new();
+            let first = ArtifactValidity::new();
+            let second = ArtifactValidity::new();
+            for (ep, endpoint, validity) in
+                [(ep1, TX.endpoint, first.clone()), (ep2, 22, second.clone())]
+            {
+                host.register_guarded(
+                    ep,
+                    GuardedArtifact::new(&bytes, validity),
+                    definitions(),
+                    config(&maps, endpoint),
+                    LIMITS,
+                )
+                .unwrap();
+            }
+            let tx2 = TxContext { endpoint: 22, ..TX };
+            let job1 = host
+                .submit(Operation::Connect, TX, &mut scheduler, &auth, NOW)
+                .unwrap();
+            let job2 = host
+                .submit(Operation::Connect, tx2, &mut scheduler, &auth, NOW)
+                .unwrap();
+            let requests = scheduler.poll(NOW).unwrap();
+            let request1 = requests.iter().find(|r| r.job == job1).unwrap();
+            let request2 = requests.iter().find(|r| r.job == job2).unwrap();
+            first.invalidate();
+            assert!(!host.view(TX.endpoint).unwrap().artifact_current);
+            assert_eq!(
+                host.dispatch(request1, |_| Some(TX), &mut scheduler, &auth, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+            assert_eq!(scheduler.drain_cancelled(), vec![request1.request]);
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
+            assert!(second.is_current());
+            assert_eq!(
+                host.dispatch(request2, |_| Some(tx2), &mut scheduler, &auth, NOW),
+                Ok(Dispatch::Xcp { endpoint: 22 })
+            );
+            assert!(host.tick(&mut scheduler, NOW).is_empty());
+            assert_eq!(
+                host.submit(Operation::Connect, TX, &mut scheduler, &auth, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+            // Revocation cannot be bypassed by registering a new route with
+            // the old token.
+            let mut replacement = CanHost::new();
+            assert_eq!(
+                replacement.register_guarded(
+                    ep1,
+                    GuardedArtifact::new(&bytes, first),
+                    definitions(),
+                    config(&maps, TX.endpoint),
+                    LIMITS,
+                ),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+        }
+
+        #[test]
+        fn artifact_revocation_discards_early_reply_before_adapter_confirmation() {
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(true)];
+            let ep = route(1, 2, 0x700);
+            let (mut scheduler, auth) = setup(&[ep]);
+            let mut host = CanHost::new();
+            let validity = ArtifactValidity::new();
+            host.register_guarded(
+                ep,
+                GuardedArtifact::new(&bytes, validity.clone()),
+                definitions(),
+                config(&maps, TX.endpoint),
+                LIMITS,
+            )
+            .unwrap();
+            let request = dispatch(&mut host, &mut scheduler, &auth, Operation::Connect, TX);
+            let response = observed(ep, &[0xff, 1, 0, 8, 8, 0, 1, 1], 42);
+            assert!(matches!(
+                host.receive(response, &mut scheduler, NOW),
+                Ok(Receive::Buffered { .. })
+            ));
+            validity.invalidate();
+            assert_eq!(
+                host.confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic,
+                ),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+            assert_eq!(scheduler.drain_cancelled(), vec![request.request]);
+            assert_eq!(
+                host.receive(response, &mut scheduler, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
+        }
+
+        #[test]
+        fn revoked_artifact_cannot_commit_prepared_calibration_write() {
+            let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
+            let maps = [mapping(true)];
+            let ep = route(1, 2, 0x700);
+            let (mut scheduler, auth) = setup(&[ep]);
+            let mut host = CanHost::new();
+            let validity = ArtifactValidity::new();
+            host.register_guarded(
+                ep,
+                GuardedArtifact::new(&bytes, validity.clone()),
+                definitions(),
+                config(&maps, TX.endpoint),
+                LIMITS,
+            )
+            .unwrap();
+            let memory = [0; 16];
+            let regions = [MemoryRegion {
+                extension: 2,
+                base: 0x100,
+                data: &memory,
+                access: ReadAccess::Allowed,
+            }];
+            let mut ecu = ecu(&regions, b"abcdef01");
+            let alias = symbol();
+            for (index, operation) in [
+                Operation::Connect,
+                Operation::Identify,
+                Operation::ContinueIdentity,
+                Operation::ContinueIdentity,
+                Operation::PreparePhysicalWrite {
+                    symbol: &alias,
+                    value: 125.0,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let request = dispatch(&mut host, &mut scheduler, &auth, operation, TX);
+                let reply = ecu.process(request.frame.data()).unwrap();
+                host.confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Synthetic,
+                )
+                .unwrap();
+                assert!(matches!(
+                    host.receive(
+                        observed(ep, reply.as_bytes(), index as u64),
+                        &mut scheduler,
+                        NOW,
+                    ),
+                    Ok(Receive::Event(_))
+                ));
+            }
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().compatibility,
+                Compatibility::Match
+            );
+            validity.invalidate();
+            assert_eq!(
+                host.submit(Operation::CommitWrite, TX, &mut scheduler, &auth, NOW),
+                Err(Failure {
+                    endpoint: Some(TX.endpoint),
+                    error: Error::ArtifactChanged,
+                })
+            );
+            assert!(scheduler.poll(NOW).unwrap().is_empty());
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
         }
 
         #[test]

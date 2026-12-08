@@ -111,6 +111,39 @@ pub fn configured_manager() -> Result<ResourceManager, String> {
     Ok(ResourceManager::new(profile))
 }
 
+/// Test-only environment variable that caps Trace retention to this many
+/// ingest batches (acceptance tests of visible eviction, REQ-TRACE-024/050).
+/// Not a product setting: it is undocumented in the UI, only ever lowers the
+/// budget, and an invalid or zero value is ignored.
+pub(crate) const RETENTION_TEST_ENV: &str = "CANEXUS_TEST_RETENTION_BATCHES";
+
+/// Status text while the test-only retention cap is set, so a stray
+/// environment variable is visible in the UI. Read once per process.
+pub(crate) fn retention_test_cap_label() -> Option<&'static str> {
+    static LABEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            let value = std::env::var(RETENTION_TEST_ENV).ok()?;
+            (apply_retention_test_cap(usize::MAX, 1, Some(&value)) != usize::MAX)
+                .then(|| format!("Test retention cap active: {value} batches"))
+        })
+        .as_deref()
+}
+
+/// Lowers `retention_bytes` to `batches` ingest batches when `value` parses
+/// to a positive count; otherwise returns it unchanged.
+pub(crate) fn apply_retention_test_cap(
+    retention_bytes: usize,
+    batch_bytes: usize,
+    value: Option<&str>,
+) -> usize {
+    value
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|batches| *batches > 0)
+        .and_then(|batches| batches.checked_mul(batch_bytes))
+        .map_or(retention_bytes, |cap| cap.min(retention_bytes))
+}
+
 fn automatic_profile(headroom: Option<usize>) -> Result<MemoryProfile, String> {
     let Some(bytes) = headroom else {
         return manual_profile(DEFAULT_RAM_MIB);
@@ -246,6 +279,13 @@ pub struct Snapshot {
     pub(crate) spill: Option<Arc<TraceSpill>>,
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
+    /// Hand-off for whole-history Trace queries of a running capture; the
+    /// worker answers it between loop passes. `None` for stopped, imported
+    /// and replayed snapshots.
+    pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
+    /// Whole-history query state of each Trace view, set per frame by
+    /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
+    pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
     /// Bus error frames and controller state transitions of this session,
@@ -285,8 +325,18 @@ pub(crate) struct StoppedHistory {
 }
 
 impl StoppedHistory {
-    fn history(&self) -> &TraceHistory<CanFrame> {
+    pub(crate) fn history(&self) -> &TraceHistory<CanFrame> {
         self.history.as_ref().expect("live archive")
+    }
+}
+
+#[cfg(test)]
+impl StoppedHistory {
+    /// Wraps a history built by a test fixture.
+    pub(crate) fn for_test(history: TraceHistory<CanFrame>) -> Self {
+        Self {
+            history: Some(history),
+        }
     }
 }
 
@@ -1680,6 +1730,11 @@ fn run(
         .target_bytes()
         .checked_sub(headroom)
         .ok_or("Managed RAM profile cannot cover capture headroom")?;
+    let retention_bytes = apply_retention_test_cap(
+        retention_bytes,
+        batch_bytes,
+        std::env::var(RETENTION_TEST_ENV).ok().as_deref(),
+    );
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let mut capture_runtime = CaptureRuntime::start(source, config, budget.clone())?;
     let session = capture_runtime.session();
@@ -1794,8 +1849,15 @@ fn run(
         history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
         history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
     }
+    // Whole-history Trace queries ask for the retained batches through this
+    // probe; answering is a batch-handle clone, never a wait for the reader.
+    let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
+    let _probe_guard = CloseProbeOnDrop(probe.clone());
     loop {
         let now = clock.elapsed();
+        if probe.has_request() {
+            probe.serve(&history);
+        }
         if hw.is_none() && now >= next_rx {
             let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
             let scheduled = rx_index
@@ -1970,6 +2032,7 @@ fn run(
                 spill.as_ref(),
                 &time_origins,
                 bus_store.current(),
+                &probe,
             )?;
         }
         let canopen_now = clock.elapsed();
@@ -2088,6 +2151,7 @@ fn run(
         spill.as_ref(),
         &time_origins,
         bus_store.current(),
+        &probe,
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -2099,6 +2163,15 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Releases waiting queries when the worker ends, also on an early error.
+struct CloseProbeOnDrop(canexus_core::trace_query::HistoryProbe<CanFrame>);
+
+impl Drop for CloseProbeOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// Applies the UI's never-lost safety requests (Stop all, disarm) to the TX
@@ -2134,7 +2207,10 @@ fn apply_safety_flags(
         }
     }
     if flags & SAFETY_STOP_ALL != 0 {
-        engine.apply(TxCommand::StopAll, now);
+        match bridge {
+            Some(bridge) => bridge.apply(engine, TxCommand::StopAll, now),
+            None => engine.apply(TxCommand::StopAll, now),
+        }
     }
     true
 }
@@ -2197,7 +2273,12 @@ fn append(
     origins: &mut crate::trace_format::TimeOrigins,
     batch: canexus_core::ingest::SharedBatch<CanFrame>,
 ) -> Result<(), String> {
-    origins.record_first(batch.events());
+    // The host clock is read once per newly seen clock domain, right as the
+    // worker takes the batch: the closest point the Trace path has to the
+    // frame's arrival. Frames of known clocks never call it.
+    origins.record_first_with(batch.events(), &mut |ts| {
+        crate::trace_format::WallClock::host_receive(ts, std::time::SystemTime::now())
+    });
     history
         .append(batch)
         .map_err(|error| format!("Trace history: {error:?}"))?;
@@ -2216,6 +2297,7 @@ fn publish(
     spill: Option<&Arc<TraceSpill>>,
     time_origins: &crate::trace_format::TimeOrigins,
     bus_events: BusEventSet,
+    probe: &canexus_core::trace_query::HistoryProbe<CanFrame>,
 ) -> Result<(), String> {
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
@@ -2244,6 +2326,8 @@ fn publish(
         waiting_for_release: false,
         spill: spill.cloned(),
         gaps: Default::default(),
+        probe: Some(probe.clone()),
+        query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,
     };
@@ -2478,6 +2562,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retention_test_cap_only_lowers_and_ignores_invalid_values() {
+        assert_eq!(apply_retention_test_cap(1000, 100, None), 1000);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some("4")), 400);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some(" 4 ")), 400);
+        assert_eq!(apply_retention_test_cap(1000, 100, Some("50")), 1000);
+        for bad in ["0", "-1", "x", "", "99999999999999999999999"] {
+            assert_eq!(
+                apply_retention_test_cap(1000, 100, Some(bad)),
+                1000,
+                "{bad}"
+            );
+        }
+        assert_eq!(apply_retention_test_cap(1000, usize::MAX, Some("2")), 1000);
+    }
+
     fn run_to_stop(spill: Option<SpillRequest>) -> Snapshot {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let manager = ResourceManager::new(manual_profile(16).unwrap());
@@ -2515,6 +2615,41 @@ mod tests {
         };
         // The first retained frame is at or after the origin and is exact.
         assert!(ctx.relative_ms(&first).is_some());
+    }
+
+    #[test]
+    fn live_capture_records_one_host_wall_reading_per_clock_domain() {
+        use crate::trace_format::{TimeMode, WallSource, Zone};
+        let before = std::time::SystemTime::now();
+        let result = run_to_stop(None);
+        let after = std::time::SystemTime::now();
+        let rows = &result.rows;
+        let first = rows.first().expect("rows").timestamp;
+        let wall = result
+            .time_origins
+            .wall_clock(&first)
+            .expect("wall reading of the capture clock");
+        assert_eq!(wall.source, WallSource::HostReceive);
+        let unix = |t| crate::trace_format::system_time_unix_ns(t).unwrap();
+        assert!((unix(before)..=unix(after)).contains(&wall.anchor_unix_ns));
+        // Every later frame of the same clock maps through that one reading.
+        let ctx = crate::trace_format::ViewContext {
+            origins: Some(&result.time_origins),
+            time_mode: TimeMode::Absolute,
+            zone: Zone::Utc,
+            ..Default::default()
+        };
+        let last = rows.last().unwrap().timestamp;
+        assert_ne!(ctx.time_cell(&first), "n/a");
+        let (a, _) = result.time_origins.wall_unix_ns(&first).unwrap();
+        let (b, _) = result.time_origins.wall_unix_ns(&last).unwrap();
+        assert_eq!(
+            b - a,
+            crate::trace_format::ticks_to_ns(
+                i128::from(last.ticks) - i128::from(first.ticks),
+                last.resolution,
+            )
+        );
     }
 
     #[test]

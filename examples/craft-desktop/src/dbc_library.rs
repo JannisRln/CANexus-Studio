@@ -32,6 +32,8 @@ use canexus_core::{
     SourceId,
 };
 
+use canexus_project::RevisionedInput;
+
 /// Upper bound for the number of DBC files loaded at once.
 pub const MAX_DBC_FILES: usize = 16;
 
@@ -109,6 +111,9 @@ pub struct DbcEntry {
     pub diagnostics_truncated: bool,
     /// The file was not valid UTF-8 and was decoded lossily.
     pub lossy_text: bool,
+    /// Process-unique number of this import; a reload or re-import never
+    /// reuses it, unlike an `Arc` address. Keys derived caches.
+    pub generation: u64,
 }
 
 impl DbcEntry {
@@ -320,7 +325,20 @@ pub fn import_text(
         diagnostics,
         diagnostics_truncated,
         lossy_text,
+        generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     })
+}
+
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Identity of a DBC set for caches: import generation, enabled flag and
+/// scope of every slot in priority order.
+#[must_use]
+pub fn set_key(slots: &[DbcSlot]) -> Vec<(u64, bool, ChannelScope)> {
+    slots
+        .iter()
+        .map(|slot| (slot.entry.generation, slot.enabled, slot.scope))
+        .collect()
 }
 
 /// Collects the identifiers declared by `BO_` lines (bounded, deduplicated).
@@ -364,6 +382,10 @@ fn describe_import_error(error: DbcImportError) -> String {
 /// Reads at most [`MAX_DBC_TEXT_BYTES`] bytes of `path` as text.
 pub fn read_text(path: &Path) -> Result<(String, bool), String> {
     let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    read_open_file(file, path)
+}
+
+fn read_open_file(file: impl Read, path: &Path) -> Result<(String, bool), String> {
     let mut bytes = Vec::new();
     file.take(MAX_DBC_TEXT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -405,6 +427,31 @@ impl DbcLoadJob {
                 |n| n.to_string_lossy().into(),
             );
             import_text(id, name, Some(path), &text, lossy)
+        })
+    }
+
+    /// Opens a scoped project input on the worker, rechecking links at use time.
+    pub fn start_project_file(
+        id: DbcSourceId,
+        input: RevisionedInput,
+        scope: ChannelScope,
+    ) -> Self {
+        let label = input.path().display().to_string();
+        Self::spawn(label, scope, move || {
+            let path = input.path();
+            let mut file = input
+                .open()
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let (text, lossy) = read_open_file(&mut file, path)?;
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            );
+            let entry = import_text(id, name, Some(path.to_path_buf()), &text, lossy)?;
+            input
+                .verify(&file)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(entry)
         })
     }
 

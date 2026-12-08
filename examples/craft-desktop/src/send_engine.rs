@@ -17,7 +17,7 @@
 //! virtual channels exist, so physical targets cannot be reached from here.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -610,6 +610,13 @@ impl TxEngine {
         self.armed && !self.disposed
     }
 
+    /// Authoritative request validity for the adapter queue. Arm state is
+    /// checked independently of the scheduler's bounded notification log.
+    #[must_use]
+    pub fn may_dispatch(&self, request: RequestId) -> bool {
+        self.is_armed() && self.scheduler.is_request_pending(request)
+    }
+
     /// Whether the row currently has a running job.
     #[must_use]
     pub fn is_running(&self, row: RowId) -> bool {
@@ -881,7 +888,9 @@ impl TxEngine {
         // Forget the oldest mappings of jobs that are no longer running.
         while self.job_rows.len() > JOB_MAP_LIMIT {
             let stale = self.job_rows.iter().find_map(|(job, row)| {
-                (self.running.get(row).map(|r| r.job) != Some(*job)).then_some(*job)
+                (self.running.get(row).map(|r| r.job) != Some(*job)
+                    && !self.scheduler.has_job_work(*job))
+                .then_some(*job)
             });
             match stale {
                 Some(job) => {
@@ -905,51 +914,32 @@ impl TxEngine {
     }
 
     fn stop_row(&mut self, row: RowId) {
-        let Some(running) = self.running.remove(&row) else {
-            self.cancel_finished_requests(row);
-            return;
-        };
-        if let Err(error) = self.scheduler.stop(running.job) {
-            self.notice = Some(format!("Stop failed: {error:?}"));
+        let active = self.running.remove(&row).is_some();
+        // Completed one-shots may still have outstanding adapter requests.
+        // Withdraw every job belonging to the row, not just its outbox.
+        let mut withdrawn = false;
+        for (job, owner) in &self.job_rows {
+            if *owner == row {
+                withdrawn |= self.scheduler.withdraw_job(*job);
+            }
         }
-        self.status_mut(row).state = RowState::Stopped;
-        self.purge_cancelled();
-    }
-
-    /// A completed job can still have its final request queued in the outbox;
-    /// a Stop withdraws it. The core has no cancel for finished jobs, so the
-    /// request is failed and the resulting failure is not charged to the row.
-    fn cancel_finished_requests(&mut self, row: RowId) {
-        let jobs: Vec<JobId> = self
-            .job_rows
-            .iter()
-            .filter(|(_, owner)| **owner == row)
-            .map(|(job, _)| *job)
-            .collect();
-        let (withdrawn, kept): (Vec<_>, Vec<_>) = self
-            .outbox
-            .drain(..)
-            .partition(|request| jobs.contains(&request.job));
-        self.outbox = kept.into();
-        if withdrawn.is_empty() {
-            return;
+        if active || withdrawn {
+            self.status_mut(row).state = RowState::Stopped;
+            self.purge_cancelled();
         }
-        for request in &withdrawn {
-            let _ = self.scheduler.fail(request.request, TxFailure::Rejected);
-        }
-        self.collect_events();
-        let count = withdrawn.len() as u64;
-        let status = self.status_mut(row);
-        status.failed = status.failed.saturating_sub(count);
-        status.error = None;
-        status.state = RowState::Stopped;
     }
 
     fn stop_every_job(&mut self) {
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
+        let affected: Vec<RowId> = self
+            .job_rows
+            .iter()
+            .filter(|(job, _)| self.scheduler.has_job_work(**job))
+            .map(|(_, row)| *row)
+            .collect();
         self.scheduler.stop_all();
-        for row in self.running.keys().copied().collect::<Vec<_>>() {
+        for row in affected {
             self.status_mut(row).state = RowState::Stopped;
         }
         self.running.clear();
@@ -1051,11 +1041,11 @@ impl TxEngine {
     }
 
     fn purge_cancelled(&mut self) {
-        let cancelled: HashSet<RequestId> = self.scheduler.drain_cancelled().into_iter().collect();
-        if !cancelled.is_empty() {
-            self.outbox
-                .retain(|request| !cancelled.contains(&request.request));
-        }
+        // A bounded notification queue may have dropped cancellation IDs.
+        // Consult the authoritative pending set even in that case.
+        self.scheduler.drain_cancelled();
+        self.outbox
+            .retain(|request| self.scheduler.is_request_pending(request.request));
     }
 
     fn status_mut(&mut self, row: RowId) -> &mut RowStatus {

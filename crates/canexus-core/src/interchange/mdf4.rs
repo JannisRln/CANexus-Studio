@@ -43,7 +43,7 @@
 //! patch the DT length and both cycle counters and finally clears the
 //! "unfinalized" flags in `##ID`. A file that was never finished keeps those
 //! flags and is rejected by [`Mdf4Reader`] with [`Mdf4ErrorKind::Unfinalized`]
-//! (recovery is not implemented).
+//! (see [`recovery`] for explicit salvage of native unfinalized files).
 //!
 //! # Time
 //!
@@ -78,6 +78,8 @@
 //! 64 KiB plus one record. Corrupt input produces a typed [`Mdf4Error`] with
 //! the file offset of the structure concerned (record-level problems report
 //! the offset of the channel group block); nothing panics.
+
+pub mod recovery;
 
 use std::{
     collections::VecDeque,
@@ -328,6 +330,77 @@ impl<W: Write + Seek> Mdf4Writer<W> {
     #[must_use]
     pub const fn frames_written(&self) -> u64 {
         self.data_frames + self.remote_frames
+    }
+
+    /// Flushes a live recorder batch and reports bytes passed to the destination.
+    /// This is not a storage durability guarantee.
+    pub(crate) fn flush_recording_batch(&mut self) -> io::Result<u64> {
+        self.flush_pending()?;
+        self.out.flush()?;
+        Ok(self.dt_offset + BLOCK_HEADER as u64 + self.data_bytes)
+    }
+
+    pub(crate) fn recording_header_bytes() -> u64 {
+        build_head(Mdf4TimeEncoding::Uint64Nanoseconds).bytes.len() as u64
+    }
+
+    pub(crate) fn recording_record_bytes(frame: &CanFrame) -> u64 {
+        (1 + if frame.flags().remote {
+            REMOTE_RECORD_BYTES
+        } else {
+            DATA_RECORD_BYTES
+        }) as u64
+    }
+
+    /// Checks the exact finalized native integer-master header and file length.
+    /// No pointers or allocation sizes are derived from the supplied header.
+    /// Returns declared data/remote counts and total file bytes.
+    pub(crate) fn validate_recording_file(
+        input: &mut (impl Read + Seek),
+    ) -> io::Result<(u64, u64, u64)> {
+        let mut head = build_head(Mdf4TimeEncoding::Uint64Nanoseconds);
+        let mut actual = vec![0; head.bytes.len()];
+        input.seek(SeekFrom::Start(0))?;
+        input.read_exact(&mut actual)?;
+        let data = le_u64(&actual, (head.cg_data + CG_CYCLES_FIELD) as usize)
+            .expect("canonical data counter");
+        let remote = le_u64(&actual, (head.cg_remote + CG_CYCLES_FIELD) as usize)
+            .expect("canonical remote counter");
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid native MDF4 segment");
+        let payload = data
+            .checked_mul((DATA_RECORD_BYTES + 1) as u64)
+            .and_then(|bytes| {
+                remote
+                    .checked_mul((REMOTE_RECORD_BYTES + 1) as u64)
+                    .and_then(|other| bytes.checked_add(other))
+            })
+            .ok_or_else(bad)?;
+        let length = (head.bytes.len() as u64)
+            .checked_add(payload)
+            .ok_or_else(bad)?;
+        for (at, value) in [
+            (head.dt_offset + 8, length - head.dt_offset),
+            (head.cg_data + CG_CYCLES_FIELD, data),
+            (head.cg_remote + CG_CYCLES_FIELD, remote),
+            (
+                head.cg_data + CG_NEXT_FIELD,
+                if remote == 0 { 0 } else { head.cg_remote },
+            ),
+        ] {
+            let at = at as usize;
+            head.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let at = UNFIN_FLAGS_OFFSET as usize;
+        head.bytes[at..at + 2].copy_from_slice(&0_u16.to_le_bytes());
+        if actual != head.bytes || input.seek(SeekFrom::End(0))? != length {
+            return Err(bad());
+        }
+        input.seek(SeekFrom::Start(0))?;
+        Ok((data, remote, length))
+    }
+
+    pub(crate) fn recording_buffer_capacity(&self) -> usize {
+        self.pending.capacity()
     }
 
     fn flush_pending(&mut self) -> io::Result<()> {
@@ -608,6 +681,52 @@ pub struct Mdf4Header {
     /// Declared absolute start time (ns since 1970); not added to frame
     /// times.
     pub start_time_ns: u64,
+    /// `hd_tz_offset_min`: time zone offset in minutes (HD data byte 8). Only
+    /// meaningful with [`MDF4_TIME_OFFSETS_VALID`].
+    pub tz_offset_min: i16,
+    /// `hd_dst_offset_min`: daylight saving offset in minutes (byte 10).
+    pub dst_offset_min: i16,
+    /// `hd_time_flags` (byte 12): bit 0 local time, bit 1 offsets valid.
+    pub time_flags: u8,
+}
+
+/// `hd_time_flags` bit 0: the start time is local time, not UTC.
+pub const MDF4_TIME_LOCAL: u8 = 1;
+/// `hd_time_flags` bit 1: the time zone and DST offsets are valid.
+pub const MDF4_TIME_OFFSETS_VALID: u8 = 2;
+
+/// Start time of an MDF4 file as a Unix-epoch value, with its zone knowledge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mdf4StartTime {
+    /// Nanoseconds since the Unix epoch in UTC (converted from local time
+    /// with the file's valid offsets where necessary).
+    Utc(i128),
+    /// Local time of the recorder with no usable zone: the clock fields read
+    /// as if UTC. Must not be presented as true UTC.
+    LocalUnknownZone(i128),
+}
+
+impl Mdf4Header {
+    /// Declared start time, or `None` when the producer wrote zero (unknown).
+    ///
+    /// Without the local-time flag the value is UTC. With it and valid
+    /// offsets, UTC is `value - (tz + dst) minutes`. With it and no valid
+    /// offsets the zone is unknown.
+    #[must_use]
+    pub fn start_time(&self) -> Option<Mdf4StartTime> {
+        if self.start_time_ns == 0 {
+            return None;
+        }
+        let ns = i128::from(self.start_time_ns);
+        if self.time_flags & MDF4_TIME_LOCAL == 0 {
+            Some(Mdf4StartTime::Utc(ns))
+        } else if self.time_flags & MDF4_TIME_OFFSETS_VALID != 0 {
+            let minutes = i128::from(self.tz_offset_min) + i128::from(self.dst_offset_min);
+            Some(Mdf4StartTime::Utc(ns - minutes * 60 * 1_000_000_000))
+        } else {
+            Some(Mdf4StartTime::LocalUnknownZone(ns))
+        }
+    }
 }
 
 /// A channel group that was not read.
@@ -1413,6 +1532,9 @@ impl<R: Read + Seek> Mdf4Reader<R> {
                 version,
                 program_id,
                 start_time_ns: le_u64(&hd.data, 0).unwrap_or(0),
+                tz_offset_min: le_u16(&hd.data, 8).unwrap_or(0) as i16,
+                dst_offset_min: le_u16(&hd.data, 10).unwrap_or(0) as i16,
+                time_flags: hd.data.get(12).copied().unwrap_or(0),
             },
             next_group: hd.links[0],
             current: None,
@@ -2051,6 +2173,56 @@ mod tests {
         let (read, stats) = read_all(&empty);
         assert!(read.is_empty());
         assert_eq!(stats.channel_groups, 1);
+    }
+
+    fn with_hd(start: u64, tz: i16, dst: i16, flags: u8) -> Mdf4Header {
+        let mut bytes = write(&sample(), &Mdf4WriterOptions::default());
+        // ##HD data follows the 24-byte block header and its six links.
+        let at = HD_OFFSET as usize + 24 + 6 * 8;
+        bytes[at..at + 8].copy_from_slice(&start.to_le_bytes());
+        bytes[at + 8..at + 10].copy_from_slice(&tz.to_le_bytes());
+        bytes[at + 10..at + 12].copy_from_slice(&dst.to_le_bytes());
+        bytes[at + 12] = flags;
+        *Mdf4Reader::new(Cursor::new(&bytes[..])).unwrap().header()
+    }
+
+    #[test]
+    fn declared_start_time_is_exposed_and_zero_means_unknown() {
+        let bytes = write(&sample(), &Mdf4WriterOptions::default());
+        let reader = Mdf4Reader::new(Cursor::new(&bytes[..])).unwrap();
+        assert_eq!(reader.header().start_time(), None);
+        let start = 1_796_652_201_123_456_789_u64;
+        assert_eq!(
+            with_hd(start, 0, 0, 0).start_time(),
+            Some(Mdf4StartTime::Utc(i128::from(start)))
+        );
+        // Offsets without the local flag do not change a UTC value.
+        assert_eq!(
+            with_hd(start, 60, 60, MDF4_TIME_OFFSETS_VALID).start_time(),
+            Some(Mdf4StartTime::Utc(i128::from(start)))
+        );
+    }
+
+    #[test]
+    fn local_start_times_use_valid_offsets_or_report_an_unknown_zone() {
+        let hour = 3_600_000_000_000_i128;
+        let start = 1_796_652_201_000_000_000_u64;
+        let local = MDF4_TIME_LOCAL | MDF4_TIME_OFFSETS_VALID;
+        // CEST: +60 zone, +60 DST: UTC is two hours earlier.
+        assert_eq!(
+            with_hd(start, 60, 60, local).start_time(),
+            Some(Mdf4StartTime::Utc(i128::from(start) - 2 * hour))
+        );
+        // Negative zone (UTC-05:30).
+        assert_eq!(
+            with_hd(start, -330, 0, local).start_time(),
+            Some(Mdf4StartTime::Utc(i128::from(start) + hour * 11 / 2))
+        );
+        assert_eq!(
+            with_hd(start, 60, 60, MDF4_TIME_LOCAL).start_time(),
+            Some(Mdf4StartTime::LocalUnknownZone(i128::from(start)))
+        );
+        assert_eq!(with_hd(0, 60, 60, local).start_time(), None);
     }
 
     #[test]

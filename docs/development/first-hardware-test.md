@@ -43,9 +43,22 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    time filter takes whole milliseconds since the first frame (time filters
    saved by older versions are dropped on load). The
    **Columns** panel selects the time mode (relative, absolute wall clock,
-   delta to the previous row) and Hex/Dec for ID and data. Absolute shows `n/a`
-   because no source provides a wall-clock mapping yet; hardware time is the
-   driver clock (arbitrary epoch). Optional columns (hidden by default; enable
+   delta to the previous row) and Hex/Dec for ID and data. Absolute shows the
+   date and time (`2026-12-07 14:03:21.123456`, precision of the source clock)
+   in the host's local zone; the **UTC** checkbox next to the mode switches that
+   view to UTC. For a live capture the mapping is the host clock read when the
+   first frame of each clock was received, so the absolute value can be off by
+   driver and queue latency (typically milliseconds, not bounded); differences between frames
+   keep the source precision. Hardware time itself stays the driver clock
+   (arbitrary epoch); Vector `timeStampSync` only flags hardware-synchronised
+   timestamps and is not a wall-clock source, so it is not used. The cell
+   tooltip and the Inspector name the mapping and its uncertainty. Check on
+   hardware: Absolute of the first row is within a few hundred ms of the PC
+   clock at start, later rows advance with the Relative column. Replays and
+   imports use the file's own start time (BLF header, MDF4 start, ASC `date`
+   line which has no zone and is shown as written, PCAPNG packet time); a file
+   without one shows `n/a` with an explanation. The Time filter and copy/export
+   are unchanged (relative time filter; copy uses what the view shows). Optional columns (hidden by default; enable
    them under **Columns**): Delta (to the previous
    frame with the same ID on the same channel, chronological only), Dir, Name
    (DBC message), DLC, Length (only where it differs from DLC), Flags
@@ -197,6 +210,43 @@ time. Vector only; PCAN and the mock shim report none.
 6. Bus events are **not recorded**: a BLF/PCAPNG recording of the same session
    contains the frames only.
 
+## 2e. Trace export, copy and search (REQ-TRACE-012/013/017)
+
+Try these on a stopped capture and again while capturing. None of them changes
+capture or recording.
+
+1. **Export...** (last item of the Trace toolbar) opens a dialog: format ASC, BLF
+   or CSV; scope **Displayed rows** (the filtered rows of the loaded page),
+   **All retained history** (RAM plus any disk history; enabled only after Stop,
+   because while capturing the capture worker owns the RAM history) or
+   **Selected rows**; an absolute output path. The export runs on a worker with a
+   progress bar and **Cancel export**. Frames are written in capture order with
+   their original timestamps and channels; bus-error and state events are not
+   part of these formats. The file is written as a hidden `.<name>.canexus-part`
+   file and renamed on success; cancel or failure removes it, so no partial file
+   appears under the chosen name. Evicted history and disk gaps are named in the
+   result message and, for ASC, as `//` comment lines at the end of the file.
+   A destination inside an ECU project (a `canexus.toml` in the folder or an
+   ancestor) is refused until you tick the explicit override; an existing file
+   is replaced only with **Replace existing file**. Re-open the files in
+   CANalyzer/BusMaster or the CANexus import to compare ids, payloads, times.
+2. **Selection**: click a row, Ctrl+click toggles, Shift+click selects a range
+   (kept per view; cleared when the mode changes). **Ctrl+C** copies the
+   selected rows as tab-separated text of the visible columns (no header).
+   Right-click adds **Copy displayed rows (TSV)** (the filtered page, at most
+   1000 rows; a notice says when the limit cut it), **Copy selected rows (TSV)**,
+   **Clear selection**, **Find in loaded rows** and **Export...** after the
+   existing items.
+3. **Search**: Ctrl+F opens the bar (Text: case-insensitive over the visible
+   columns; Hex: contiguous payload bytes, `??` wildcard). F3 / Shift+F3 or
+   the Next/Previous buttons step with wrap-around; the label shows `k of n
+   matches in loaded rows`, the match is highlighted and scrolled into view.
+   It searches the rows of the loaded page only, not the disk history.
+   Stepping to a match pauses Follow of that view.
+
+Keyboard order: the search bar exists only after Ctrl+F and sits between the
+column headers and the rows; **Export...** is the last toolbar item, so Tab
+reaches the filter fields one stop later than before.
 ## 2d. Decoded DBC signals in the Trace (REQ-TRACE-014/056)
 
 Load a DBC in the Signals panel (enabled slot, channel scope and priority
