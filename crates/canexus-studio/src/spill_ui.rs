@@ -227,6 +227,7 @@ pub(crate) struct SpillUi {
     check: Option<DirCheck>,
     save_job: Option<mpsc::Receiver<io::Result<()>>>,
     save_queued: Option<SpillSettings>,
+    edits_pending: bool,
 }
 
 /// Directory check result for one (directory, recording base) pair.
@@ -270,6 +271,7 @@ impl SpillUi {
             check: None,
             save_job: None,
             save_queued: None,
+            edits_pending: false,
         }
     }
 
@@ -304,9 +306,7 @@ impl SpillUi {
     pub(crate) fn start_blocker(&self, recording_base: &str) -> Option<&'static str> {
         match self.capture_request(recording_base) {
             Ok(_) => None,
-            Err(_)
-                if self.settings.validate(self.default_dir.as_deref()).is_ok()
-                    && self.check_pending() =>
+            Err(error) if error.starts_with("Checking disk history directory") =>
             {
                 Some("Checking disk history directory.")
             }
@@ -326,7 +326,9 @@ impl SpillUi {
             if let CheckState::Pending(receiver) = &check.state {
                 match receiver.try_recv() {
                     Ok(result) => check.state = CheckState::Done(result),
-                    Err(mpsc::TryRecvError::Empty) => {}
+                    // Do not spawn another filesystem check while this one
+                    // is still in flight, even if the user edits its path.
+                    Err(mpsc::TryRecvError::Empty) => return,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         check.state = CheckState::Done(Err("Directory check failed".into()));
                     }
@@ -436,18 +438,49 @@ impl SpillUi {
         }
     }
 
-    /// Draws the setup row. Returns true when a cache clear just finished,
-    /// so cached spilled pages must be dropped.
-    pub(crate) fn toolbar(
+    /// Finish an editor change even when its setup tab is hidden.
+    pub(crate) fn finish_edit(&mut self) {
+        if self.edits_pending && self.settings.validate(self.default_dir.as_deref()).is_ok() {
+            self.persist();
+            self.edits_pending = false;
+        }
+    }
+
+    /// Poll all disk-history workers irrespective of editor visibility.
+    /// Returns true when the spilled-page cache must be invalidated.
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, recording_base: &str) -> bool {
+        let cleared = self.poll_clear();
+        self.pump_check(recording_base);
+        self.pump_save();
+        if self.clear_job.is_some()
+            || self.save_job.is_some()
+            || (self.settings.enabled && self.check_pending())
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        cleared
+    }
+
+    /// Persistent history state and errors.
+    pub(crate) fn status(&self, ui: &mut egui::Ui, recording_base: &str) {
+        if self.settings.enabled {
+            ui.label("Disk history on");
+            if let Err(error) = self.capture_request(recording_base) {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+    }
+
+    /// Render only the selected editor; worker polling stays in tick.
+    pub(crate) fn setup(
         &mut self,
         ui: &mut egui::Ui,
         capturing: bool,
         spill: Option<&Arc<TraceSpill>>,
-        recording_base: &str,
-    ) -> bool {
-        let cleared = self.poll_clear();
-        self.pump_check(recording_base);
-        self.pump_save();
+    ) {
         ui.horizontal_wrapped(|ui| {
             let mut commit = false;
             let toggle = ui
@@ -459,6 +492,7 @@ impl SpillUi {
                     "Keeps events older than the RAM window in a disposable cache so the \
                      Trace can page back. Independent of file logging; deleted on exit.",
                 );
+            self.edits_pending |= toggle.changed();
             commit |= toggle.changed();
             let hint = self
                 .default_dir
@@ -470,6 +504,7 @@ impl SpillUi {
                     .desired_width(220.0)
                     .hint_text(hint),
             );
+            self.edits_pending |= directory.changed();
             commit |= directory.lost_focus();
             ui.label("Quota MiB");
             let quota = ui.add_enabled(
@@ -477,29 +512,15 @@ impl SpillUi {
                 egui::TextEdit::singleline(&mut self.quota_text).desired_width(70.0),
             );
             if quota.changed() {
+                self.edits_pending = true;
                 self.settings.quota_mib = self.quota_text.trim().parse().unwrap_or(0);
             }
             commit |= quota.lost_focus();
             if commit {
-                self.persist();
-            }
-            if self.settings.enabled {
-                if let Err(error) = self.capture_request(recording_base) {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+                self.finish_edit();
             }
             self.clear_controls(ui, capturing, spill);
-            if let Some(message) = &self.message {
-                ui.label(message);
-            }
         });
-        if self.clear_job.is_some()
-            || self.save_job.is_some()
-            || (self.settings.enabled && self.check_pending())
-        {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        cleared
     }
 
     fn clear_controls(
