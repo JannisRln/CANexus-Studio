@@ -1,9 +1,9 @@
 //! "Open project" control and status for `canexus.toml` (DEV-029).
 //!
 //! The project file is parsed by `canexus-project` on a background thread;
-//! the UI thread only polls the result. Loading is read-only: nothing is
-//! written into the project directory and the project path is not persisted
-//! (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
+//! the UI thread only polls the result. Loading is read-only; explicit workspace
+//! saves update only the project manifest on a worker (REQ-PROJ-011).
+//! The project path is not persisted (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
 
@@ -716,6 +716,55 @@ mod tests {
             assert!(Instant::now() < deadline, "project load timed out");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn workspace_save_worker_updates_only_the_open_project_and_detects_conflicts() {
+        use canexus_project::{WorkspaceDefinition, WorkspacePage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("canexus.toml");
+        let other = directory.path().join("other.toml");
+        let original = "schema_version = 1\n[project]\nname = 'ECU' # keep this\n";
+        fs::write(&file, original).unwrap();
+        fs::write(&other, original).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let model = WorkspaceDefinition::new("analysis".into(), vec![WorkspacePage {
+            id: "analysis".into(),
+            name: "Analysis".into(),
+            floating: false,
+            root: None,
+            widgets: Vec::new(),
+            nodes: Vec::new(),
+            floating_groups: Vec::new(),
+        }]).unwrap();
+        ui.request_workspace_save(model.clone()).unwrap();
+        ui.request_open(other.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let current = ui.open_project().unwrap();
+        assert_eq!(current.instance.project_file(), file.as_path());
+        assert_eq!(current.definition.workspace.as_ref(), Some(&model));
+        assert!(fs::read_to_string(&file).unwrap().contains("# keep this"));
+        assert_eq!(fs::read_to_string(&other).unwrap(), original);
+
+        let external = format!("{}# external edit\n", fs::read_to_string(&file).unwrap());
+        fs::write(&file, &external).unwrap();
+        ui.request_workspace_save(model).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), external);
     }
 
     #[test]

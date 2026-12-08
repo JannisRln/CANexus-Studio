@@ -2905,7 +2905,7 @@ impl App {
             self.project.request_workspace_save(model)
         });
         self.layout_message = Some(match result {
-            Ok(()) => "Saving project layout…".into(),
+            Ok(()) => "Project layout save requested".into(),
             Err(error) => format!("Unable to save project layout: {error}"),
         });
     }
@@ -4369,7 +4369,7 @@ impl eframe::App for App {
         let rendered_layout = docked_only.as_ref().unwrap_or(&self.layout);
         let dock_id = self.project_pages.as_ref().map_or_else(
             || egui::Id::unique("analysis-workspace"),
-            |pages| egui::Id::new(("project-workspace", pages.active_id())),
+            project_pages::ProjectPages::dock_id,
         );
         let actions = DockArea::new(dock_id)
             .monitors(monitor_update.monitors)
