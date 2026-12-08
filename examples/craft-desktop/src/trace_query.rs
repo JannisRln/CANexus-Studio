@@ -111,7 +111,10 @@ pub(crate) enum RamSource {
 }
 
 impl HistorySource {
-    fn ram_view(&self, cancel: &CancelToken) -> Result<RetainedView<CanFrame>, QueryError> {
+    pub(crate) fn ram_view(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<RetainedView<CanFrame>, QueryError> {
         match &self.ram {
             RamSource::Archive(archive) => Ok(RetainedView::from_history(archive.history())),
             RamSource::Live(probe) => probe

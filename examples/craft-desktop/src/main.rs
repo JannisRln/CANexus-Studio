@@ -1298,6 +1298,7 @@ impl Panels<'_> {
                     rows: &rows,
                     columns: &row_columns,
                     view: &view,
+                    controls: Some(trace.controls.get(mode)),
                 },
             );
             // Bus events are merged into the visible slice by timestamp; an
