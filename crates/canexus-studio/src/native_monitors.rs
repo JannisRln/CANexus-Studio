@@ -37,6 +37,7 @@ struct PhysicalMonitor {
 #[derive(Default)]
 pub(crate) struct MonitorTracker {
     pending: Option<Receiver<Vec<PhysicalMonitor>>>,
+    discard_pending: bool,
     started: Option<Instant>,
     sample: Option<Vec<PhysicalMonitor>>,
     previous: Vec<Monitor>,
@@ -49,6 +50,51 @@ pub(crate) struct MonitorUpdate {
 }
 
 impl MonitorTracker {
+    /// Retire the sample when native floating windows are no longer in use.
+    /// An outstanding OS call cannot be cancelled; discard its eventual
+    /// result rather than treating it as the next workspace's topology.
+    fn reset(&mut self) {
+        self.sample = None;
+        self.previous.clear();
+        self.started = None;
+        self.discard_pending = self.pending.is_some();
+        self.collect_pending();
+    }
+
+    fn collect_pending(&mut self) {
+        let Some(receiver) = &self.pending else {
+            return;
+        };
+        let sample = match receiver.try_recv() {
+            Ok(sample) => sample,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+            Err(TryRecvError::Empty) => return,
+        };
+        self.pending = None;
+        if self.discard_pending {
+            self.discard_pending = false;
+            self.started = None;
+        } else {
+            self.sample = Some(sample);
+        }
+    }
+
+    fn remember_topology(&mut self, monitors: &[Monitor], effective_scale: Option<f32>) {
+        // A transient empty enumeration is not evidence that every monitor
+        // disappeared. Keep the last comparable topology for the next valid
+        // sample, but never reuse it for drawing. Invalid/mixed-scale data or
+        // a changed root scale invalidate the previous coordinate space.
+        if self.sample.as_ref().is_some_and(Vec::is_empty)
+            && self.previous.first().is_some_and(|old| {
+                effective_scale.is_some_and(|scale| (old.scale - scale).abs() <= SCALE_TOLERANCE)
+            })
+        {
+            return;
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(monitors);
+    }
+
     /// At most one OS monitor query is outstanding. No monitor enumeration or
     /// worker join runs on the GUI thread, and docked-only layouts do not poll.
     pub(crate) fn poll(
@@ -58,11 +104,7 @@ impl MonitorTracker {
         layout: &mut Layout<Panel>,
     ) -> MonitorUpdate {
         if layout.floating.is_empty() || ctx.embed_viewports() {
-            self.sample = None;
-            self.previous.clear();
-            if self.pending.is_none() {
-                self.started = None;
-            }
+            self.reset();
             return MonitorUpdate {
                 monitors: Vec::new(),
                 waiting: false,
@@ -70,18 +112,11 @@ impl MonitorTracker {
             };
         }
         let now = Instant::now();
-        if let Some(receiver) = &self.pending {
-            match receiver.try_recv() {
-                Ok(sample) => {
-                    self.sample = Some(sample);
-                    self.pending = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.sample = Some(Vec::new());
-                    self.pending = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+        self.collect_pending();
+        // A retired worker still counts toward the single-query bound, but
+        // a new floating session gets its own bounded initial grace period.
+        if self.pending.is_some() && self.started.is_none() {
+            self.started = Some(now);
         }
         if self.pending.is_none()
             && self
@@ -146,7 +181,10 @@ impl MonitorTracker {
         } else {
             0
         };
-        self.previous.clone_from(&monitors);
+        self.remember_topology(
+            &monitors,
+            native_scale.map(|scale| scale * ctx.zoom_factor()),
+        );
         MonitorUpdate {
             monitors,
             waiting,
@@ -284,6 +322,73 @@ mod tests {
             size: [width, 1080],
             scale,
         }
+    }
+
+    #[test]
+    fn retired_probe_cannot_seed_a_new_floating_session() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut tracker = MonitorTracker {
+            pending: Some(receive),
+            started: Some(Instant::now()),
+            sample: Some(vec![physical(0, 1920, 1.0)]),
+            previous: logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0),
+            ..MonitorTracker::default()
+        };
+        tracker.reset();
+        assert!(tracker.sample.is_none());
+        assert!(tracker.previous.is_empty());
+        assert!(tracker.pending.is_some());
+        // The worker finishes after the last floating window was docked.
+        send.send(vec![physical(1920, 1920, 1.0)]).unwrap();
+        tracker.collect_pending();
+        assert!(tracker.pending.is_none());
+        assert!(tracker.sample.is_none());
+        assert!(tracker.started.is_none());
+        assert!(!tracker.discard_pending);
+
+        let (send, receive) = mpsc::sync_channel(1);
+        tracker.pending = Some(receive);
+        tracker.started = Some(Instant::now());
+        send.send(vec![physical(0, 1920, 1.0)]).unwrap();
+        tracker.collect_pending();
+        assert_eq!(tracker.sample.as_ref().unwrap()[0].position, [0, 0]);
+        assert!(tracker.started.is_some());
+    }
+
+    #[test]
+    fn disconnected_probe_is_retired_without_reusing_an_old_snapshot() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut tracker = MonitorTracker {
+            pending: Some(receive),
+            started: Some(Instant::now()),
+            ..MonitorTracker::default()
+        };
+        tracker.reset();
+        drop(send);
+        tracker.collect_pending();
+        assert!(tracker.pending.is_none());
+        assert!(tracker.sample.is_none());
+        assert!(tracker.started.is_none());
+    }
+
+    #[test]
+    fn empty_probe_retains_only_a_comparable_previous_topology() {
+        let old = logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0);
+        let mut tracker = MonitorTracker {
+            sample: Some(Vec::new()),
+            previous: old.clone(),
+            ..MonitorTracker::default()
+        };
+        tracker.remember_topology(&[], Some(1.0));
+        assert_eq!(tracker.previous, old);
+
+        tracker.remember_topology(&[], Some(1.5));
+        assert!(tracker.previous.is_empty());
+
+        tracker.previous = old;
+        tracker.sample = Some(vec![physical(0, 1920, 1.0), physical(1920, 1920, 1.5)]);
+        tracker.remember_topology(&[], Some(1.0));
+        assert!(tracker.previous.is_empty());
     }
 
     #[test]

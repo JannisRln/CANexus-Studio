@@ -3,7 +3,8 @@
     Native Windows UIA acceptance for recoverable workspace layout failures.
 .DESCRIPTION
     Runs the release executable in isolated machine-local state. Tests invalid
-    JSON, an unsupported schema version and an unavailable panel identity.
+    JSON, an unsupported schema version, an unavailable panel identity and
+    a native floating window saved on a now-absent monitor.
     Capture uses only the default virtual source. No installed user state is used.
 #>
 param(
@@ -26,6 +27,107 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
 
+# Enumerate process-owned HWNDs by exact title instead of MainWindowHandle,
+# which may change when a native floating viewport receives focus.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CanexusRecoveryWindows {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr state);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct MONITORINFO {
+        public uint Size;
+        public RECT Monitor, Work;
+        public uint Flags;
+    }
+    public static IntPtr[] Named(uint expectedPid, string title) {
+        var handles = new List<IntPtr>();
+        EnumProc callback = delegate(IntPtr hwnd, IntPtr state) {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == expectedPid && IsWindowVisible(hwnd)) {
+                var text = new StringBuilder(256);
+                GetWindowText(hwnd, text, text.Capacity);
+                if (String.Equals(text.ToString(), title, StringComparison.Ordinal)) handles.Add(hwnd);
+            }
+            return true;
+        };
+        EnumWindows(callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        return handles.ToArray();
+    }
+    // Use physical coordinates on the calling thread, including negative
+    // monitor origins. Require a reachable title strip, not a fully visible
+    // outer frame (Windows adds invisible resize borders).
+    public static bool HasReachableTitle(IntPtr hwnd) {
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previous == IntPtr.Zero) throw new InvalidOperationException("Cannot enter per-monitor DPI context.");
+        try {
+            RECT rect;
+            if (!GetClientRect(hwnd, out rect)) return false;
+            var origin = new POINT();
+            if (!ClientToScreen(hwnd, ref origin)) return false;
+            uint dpi = GetDpiForWindow(hwnd);
+            if (dpi == 0) return false;
+            int barHeight = (int)Math.Ceiling(18.0 * dpi / 96.0);
+            int minWidth = (int)Math.Ceiling(40.0 * dpi / 96.0);
+            IntPtr monitor = MonitorFromWindow(hwnd, 0);
+            if (monitor == IntPtr.Zero) return false;
+            var info = new MONITORINFO();
+            info.Size = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(monitor, ref info)) return false;
+            int width = Math.Min(origin.X + rect.Right, info.Work.Right) - Math.Max(origin.X, info.Work.Left);
+            int height = Math.Min(origin.Y + barHeight, info.Work.Bottom) - Math.Max(origin.Y, info.Work.Top);
+            return rect.Right > 0 && rect.Bottom >= barHeight && width >= minWidth && height >= barHeight / 2;
+        } finally {
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+}
+'@
+
+function Wait-NativeWindow {
+    param([Diagnostics.Process] $App, [string] $Title, [switch] $Reachable)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $App.Refresh()
+        if ($App.HasExited) { throw "PID $($App.Id) exited while waiting for '$Title'." }
+        $handles = @([CanexusRecoveryWindows]::Named([uint32] $App.Id, $Title))
+        if ($handles.Count -eq 1 -and
+            (-not $Reachable -or [CanexusRecoveryWindows]::HasReachableTitle($handles[0]))) {
+            return $handles[0]
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "No unique reachable native '$Title' window for PID $($App.Id)."
+}
+
+function Wait-NativeWindowClosed {
+    param([Diagnostics.Process] $App, [IntPtr] $Handle)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $App.Refresh()
+        if ($App.HasExited) { throw 'Application exited during redock.' }
+        if (-not [CanexusRecoveryWindows]::IsWindow($Handle)) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Native window $Handle did not close during redock."
+}
+
 function Get-OwnedElements {
     param([Diagnostics.Process] $App)
 
@@ -33,11 +135,10 @@ function Get-OwnedElements {
     if ($App.HasExited) {
         throw "Application PID $($App.Id) exited unexpectedly: $($App.ExitCode)"
     }
-    if ($App.MainWindowHandle -eq [IntPtr]::Zero) {
-        return
-    }
+    $roots = @([CanexusRecoveryWindows]::Named([uint32] $App.Id, 'CANexus Studio'))
+    if ($roots.Count -ne 1) { return }
 
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle($App.MainWindowHandle)
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($roots[0])
     if ($window.Current.ProcessId -ne $App.Id) {
         throw 'Main HWND does not belong to the launched application.'
     }
@@ -256,6 +357,78 @@ try {
             Stop-TestApp $app
         }
     }
+
+    # A missing saved display is simulated with a valid v2 layout. This is
+    # native HWND acceptance, not a physical hotplug or mixed-DPI test.
+    $localState = Join-Path $root 'missing_monitor'
+    $state = Join-Path $localState 'CANexus Studio'
+    [void] (New-Item -ItemType Directory -Path $state -Force)
+    $layout = Join-Path $state 'workspace-layout.json'
+    $fixture = @'
+{"version":2,"root":{"kind":"tabs","panels":["trace"],"active":"trace"},"floating":[{"id":72831,"root":{"kind":"tabs","panels":["inspector"],"active":"inspector"},"rect":[80,80,480,360],"native":[90080,100,480,360],"monitor":{"name":"removed-display","rect":[90000,0,1920,1080],"scale":1.0}}]}
+'@
+    [IO.File]::WriteAllText($layout, $fixture, $utf8)
+    $original = [Convert]::ToBase64String([IO.File]::ReadAllBytes($layout))
+    $app = $null
+    try {
+        $app = Start-IsolatedApp $localState
+        [void] (Wait-NativeWindow $app 'CANexus Studio')
+        $child = Wait-NativeWindow $app 'Inspector' -Reachable
+        [void] (Wait-Ui $app '^Trace$')
+        Wait-Text $app '^Stopped$'
+
+        Assert-FileBytes $layout $original 'Missing monitor startup'
+
+        Invoke-Button $app 'Start'
+        Wait-Text $app '^Capturing$'
+
+        $counterPattern = '^Accepted (\d+)\s+RAM rejected'
+        $counter = Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted 8
+        $before = [long] ([regex]::Match($counter.Current.Name, $counterPattern).Groups[1].Value)
+        Invoke-Button $app 'Save layout'
+        Wait-Text $app '^Layout saved$'
+
+        $saved = [IO.File]::ReadAllText($layout) | ConvertFrom-Json
+        if ($saved.version -ne 2 -or @($saved.floating).Count -ne 1) {
+            throw 'Expected a single persisted native floating window.'
+        }
+        $floating = $saved.floating[0]
+        if ($floating.id -ne 72831 -or @($floating.root.panels).Count -ne 1 -or
+            $floating.root.panels[0] -cne 'inspector' -or
+            $floating.monitor.name -ceq 'removed-display' -or
+            $floating.native[0] -ge 90000) {
+            throw 'Recovery did not persist the connected monitor and original panel identity.'
+        }
+        Invoke-Button $app 'Dock floating panels'
+        Wait-NativeWindowClosed $app $child
+        Assert-DefaultWorkspace $app
+        Wait-Text $app '^Capturing$'
+
+        [void] (Wait-Ui $app $counterPattern ([System.Windows.Automation.ControlType]::Text) -MinimumAccepted ($before + 2))
+        Invoke-Button $app 'Stop'
+        Wait-Text $app '^Stopped$'
+
+        # The saved native window must also be reachable after a fresh process.
+        $savedBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($layout))
+        $closing = $app
+        $app = $null
+        Close-TestApp $closing
+        Assert-FileBytes $layout $savedBytes 'Exit after redock'
+        $app = Start-IsolatedApp $localState
+        $child = Wait-NativeWindow $app 'Inspector' -Reachable
+        Invoke-Button $app 'Dock floating panels'
+        Wait-NativeWindowClosed $app $child
+        Assert-DefaultWorkspace $app
+        $closing = $app
+        $app = $null
+        Close-TestApp $closing
+        Assert-FileBytes $layout $savedBytes 'Restart after monitor recovery'
+        Write-Output 'PASS missing_monitor: reachable HWND, saved identity, capture continuity, redock, restart.'
+    }
+    finally {
+        Stop-TestApp $app
+    }
+
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force
