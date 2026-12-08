@@ -38,10 +38,7 @@ pub enum Event<'a> {
         at: Duration,
     },
     /// A valid first frame started a segmented message.
-    FirstFrame {
-        data: &'a [u8],
-        at: Duration,
-    },
+    FirstFrame { data: &'a [u8], at: Duration },
 }
 
 /// Explicit virtual transport limits and endpoint configuration.
@@ -166,8 +163,8 @@ impl Link {
             let sender = registry.get_mut::<Isotp>(tx).map_err(Error::Registry)?;
             if let Action::Frame { index, frame } = sender.poll(now).map_err(Error::Protocol)? {
                 sequence += 1;
-                let event = observation(data_route, sequence, now, frame)
-                    .ok_or(Error::ClockOverflow)?;
+                let event =
+                    observation(data_route, sequence, now, frame).ok_or(Error::ClockOverflow)?;
                 observe(Event::Frame {
                     kind: FrameKind::Data,
                     frame: &frame,
@@ -182,8 +179,7 @@ impl Link {
                         return Ok((data.to_vec(), now));
                     }
                     Observation::Receive(RxEvent::InProgress(_)) => {
-                        if let Ok(Pci::First { data, .. }) =
-                            decode(&frame, self.rx.data_addressing)
+                        if let Ok(Pci::First { data, .. }) = decode(&frame, self.rx.data_addressing)
                         {
                             observe(Event::FirstFrame { data, at: now })
                                 .map_err(Error::Observer)?;
@@ -197,8 +193,8 @@ impl Link {
             let receiver = registry.get_mut::<Isotp>(rx).map_err(Error::Registry)?;
             if let Action::Frame { index, frame } = receiver.poll(now).map_err(Error::Protocol)? {
                 sequence += 1;
-                let event = observation(flow_route, sequence, now, frame)
-                    .ok_or(Error::ClockOverflow)?;
+                let event =
+                    observation(flow_route, sequence, now, frame).ok_or(Error::ClockOverflow)?;
                 observe(Event::Frame {
                     kind: FrameKind::FlowControl,
                     frame: &frame,
