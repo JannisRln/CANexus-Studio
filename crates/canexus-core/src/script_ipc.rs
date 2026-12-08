@@ -5,7 +5,7 @@ use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
 };
-use crate::can::{CanFormat, CanFrame};
+use crate::can::{CanFormat, CanFrame, CanId};
 use crate::dbc::{
     import::DbcMessage,
     signal::{DbcRawValue, DbcSignalRaw},
@@ -174,7 +174,12 @@ impl Binding {
             .map_err(|error| error.kind())
     }
 
-    fn poll_can(&self, limit: u32, decode: bool) -> Result<Value, &'static str> {
+    fn poll_can(
+        &self,
+        limit: u32,
+        decode: bool,
+        selected: Option<&[SignalSelector]>,
+    ) -> Result<Value, &'static str> {
         let dbc = if decode {
             Some(self.dbc.as_ref().ok_or("missing_dbc")?)
         } else {
@@ -198,6 +203,9 @@ impl Binding {
             *events = None;
             return Err(error_name(error.kind()));
         }
+        if let (Some(dbc), Some(selected)) = (dbc, selected) {
+            validate_signal_selection(dbc, selected)?;
+        }
         let now = Instant::now();
         if state
             .last_poll
@@ -216,7 +224,7 @@ impl Binding {
             "frames": frames.iter().map(|frame| {
                 let mut value = can_json(frame);
                 if let Some(dbc) = dbc {
-                    let (signals, omitted) = decode_signals(dbc, frame);
+                    let (signals, omitted) = decode_signals(dbc, frame, selected);
                     value["signals"] = json!(signals);
                     value["signals_omitted"] = json!(omitted);
                 }
@@ -298,15 +306,15 @@ impl Binding {
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, false)
+                self.poll_can(params.limit, false, None)
             }
             "poll_signals" => {
-                let params: PollParams =
+                let params: SignalPollParams =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 if !(1..=4).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, true)
+                self.poll_can(params.limit, true, params.signals.as_deref())
             }
             _ => Err("unsupported_method"),
         }
@@ -400,7 +408,11 @@ const MAX_SIGNAL_BYTES: usize = 768;
 fn decode_signals(
     catalog: &DbcCatalog<DbcMessage>,
     frame: &Observed<CanFrame>,
+    selected: Option<&[SignalSelector]>,
 ) -> (Vec<Value>, usize) {
+    if selected.is_some_and(|keys| !keys.iter().any(|key| key.id() == Some(frame.value.id()))) {
+        return (Vec::new(), 0);
+    }
     let Some(interpretation) = catalog.default_interpretation(frame) else {
         return (Vec::new(), 0);
     };
@@ -411,6 +423,13 @@ fn decode_signals(
     let mut signals = Vec::new();
     let mut omitted = 0;
     for outcome in outcomes {
+        if selected.is_some_and(|keys| {
+            !keys.iter().any(|key| {
+                key.id() == Some(frame.value.id()) && key.name == outcome.signal.name
+            })
+        }) {
+            continue;
+        }
         if signals.len() == MAX_SIGNALS_PER_FRAME
             || message.name.len() > 128
             || outcome.signal.name.len() > 128
@@ -454,6 +473,33 @@ fn decode_signals(
     (signals, omitted)
 }
 
+// Validate against the same first enabled definition used by decoding.
+// Invalid selections never consume a pending capture page.
+fn validate_signal_selection(
+    catalog: &DbcCatalog<DbcMessage>,
+    selected: &[SignalSelector],
+) -> Result<(), &'static str> {
+    if selected.is_empty() || selected.len() > MAX_SIGNALS_PER_FRAME {
+        return Err("invalid_params");
+    }
+    for (index, key) in selected.iter().enumerate() {
+        let id = key.id().ok_or("invalid_params")?;
+        if key.name.is_empty() || key.name.len() > 128 || selected[..index].contains(key) {
+            return Err("invalid_params");
+        }
+        let message = catalog
+            .sources()
+            .iter()
+            .filter(|source| source.is_enabled())
+            .find_map(|source| source.message(id))
+            .ok_or("unknown_signal")?;
+        if !message.signals.iter().any(|signal| signal.name == key.name) {
+            return Err("unknown_signal");
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Binding {
     fn drop(&mut self) {
         self.close();
@@ -494,6 +540,31 @@ struct EmptyParams {}
 #[serde(deny_unknown_fields)]
 struct PollParams {
     limit: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalPollParams {
+    limit: u32,
+    signals: Option<Vec<SignalSelector>>,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SignalSelector {
+    can_id: u32,
+    extended: bool,
+    name: String,
+}
+
+impl SignalSelector {
+    fn id(&self) -> Option<CanId> {
+        if self.extended {
+            CanId::extended(self.can_id)
+        } else {
+            CanId::standard(u16::try_from(self.can_id).ok()?)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -675,13 +746,32 @@ mod tests {
             )
             .unwrap(),
         };
-        let (signals, omitted) = decode_signals(&catalog, &event);
+        let (signals, omitted) = decode_signals(&catalog, &event, None);
         assert_eq!(signals.len(), 16);
         assert_eq!(omitted, 1);
         assert!(signals.iter().all(|signal| signal["dbc_source"] == 7));
         assert_eq!(signals[0]["raw"], 1);
+        let selected = [SignalSelector {
+            can_id: 291,
+            extended: false,
+            name: "S16".into(),
+        }];
+        assert_eq!(validate_signal_selection(&catalog, &selected), Ok(()));
+        let (signals, omitted) = decode_signals(&catalog, &event, Some(&selected));
+        assert_eq!(omitted, 0);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0]["name"], "S16");
+        let unknown = [SignalSelector {
+            can_id: 291,
+            extended: true,
+            name: "S16".into(),
+        }];
+        assert_eq!(
+            validate_signal_selection(&catalog, &unknown),
+            Err("unknown_signal")
+        );
         event.channel = ChannelId::new(3);
-        assert_eq!(decode_signals(&catalog, &event), (Vec::new(), 0));
+        assert_eq!(decode_signals(&catalog, &event, None), (Vec::new(), 0));
         event.channel = channel;
         event.value = CanFrame::new(
             CanId::extended(291).unwrap(),
@@ -690,6 +780,6 @@ mod tests {
             &[255; 8],
         )
         .unwrap();
-        assert_eq!(decode_signals(&catalog, &event), (Vec::new(), 0));
+        assert_eq!(decode_signals(&catalog, &event, None), (Vec::new(), 0));
     }
 }
