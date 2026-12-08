@@ -48,7 +48,7 @@ use std::{
 };
 
 use crate::{
-    ingest::BatchBudget,
+    ingest::{BatchBudget, ResourceManager},
     session::{
         provider::{
             CaptureProviders, ProviderDescriptor, ProviderError, ProviderId, StartedProvider,
@@ -650,6 +650,7 @@ pub struct AppService {
     providers: CaptureProviders,
     config: SessionConfig,
     budget: BatchBudget,
+    synthetic_ethernet_budget: BatchBudget,
     projects: HashMap<ProjectHandle, Vec<SourceId>>,
     clients: HashMap<ClientHandle, Client>,
     sessions: HashMap<SessionHandle, StartedProvider>,
@@ -688,6 +689,7 @@ impl AppService {
         Self {
             providers,
             config,
+            synthetic_ethernet_budget: budget.clone(),
             budget,
             projects: HashMap::new(),
             clients: HashMap::new(),
@@ -713,6 +715,20 @@ impl AppService {
             audit_dropped_rejected: 0,
             audit_seq: 0,
         }
+    }
+
+    /// Creates a service in one managed admission domain. Synthetic Ethernet
+    /// fixtures use only shared capacity; CAN capture retains its reserved
+    /// headroom even when an Ethernet consumer holds every admitted batch.
+    #[must_use]
+    pub fn with_resource_manager(
+        providers: CaptureProviders,
+        config: SessionConfig,
+        resources: &ResourceManager,
+    ) -> Self {
+        let mut service = Self::new(providers, config, resources.capture_budget());
+        service.synthetic_ethernet_budget = resources.flexible_budget();
+        service
     }
 
     /// Owner-only: registers a new project instance and its configured sources.
@@ -995,6 +1011,14 @@ impl AppService {
                 .is_some_and(|sources| sources.contains(&source))
             {
                 return Err(ErrorKind::InvalidSources.into());
+            }
+        }
+        if let (Some(TxEndpoint::Virtual(_)), Scope::Session(session)) =
+            (permission.active_endpoint(), scope)
+        {
+            // Synthetic Ethernet is a capture-only fixture, not a TX backend.
+            if !matches!(self.sessions.get(&session), Some(StartedProvider::Can(_))) {
+                return Err(ErrorKind::InvalidScope.into());
             }
         }
         if let (Some(TxEndpoint::Physical(physical)), Scope::Session(session)) =
@@ -1486,7 +1510,10 @@ impl AppService {
                         provider,
                         CONTRACT_VERSION,
                         self.config,
-                        self.budget.clone(),
+                        match provider {
+                            ProviderId::VirtualCan => self.budget.clone(),
+                            ProviderId::SyntheticEthernet => self.synthetic_ethernet_budget.clone(),
+                        },
                         sources,
                     )
                     .map_err(ServiceError::Provider)?;
