@@ -3,8 +3,9 @@
 //!
 //! The parser consumes caller-owned UTF-8 text and performs no filesystem access.
 //! It accepts `BO_`, `SG_`, `SIG_VALTYPE_`, `VAL_`, `VAL_TABLE_` and
-//! `SG_MUL_VAL_` declarations. Other directives are ignored because they do not
-//! change the supported signal layout.
+//! `SG_MUL_VAL_` declarations and retains message/signal descriptions from
+//! `CM_`. Other directives are ignored because they do not change the supported
+//! signal layout.
 //!
 //! Syntax errors, duplicate message IDs, duplicate signal names within a
 //! message and exceeded resource limits abort the import with a typed
@@ -163,6 +164,12 @@ pub enum DbcDiagnosticKind {
     StatementLimitExceeded,
     /// A `VAL_` or `SG_MUL_VAL_` statement carries an invalid packed message ID.
     InvalidMessageId,
+    /// A message or signal comment cannot be parsed; its description is omitted.
+    InvalidComment,
+    /// A comment references an undeclared message or signal.
+    UnknownCommentTarget,
+    /// More than one comment describes the same declaration; the first wins.
+    DuplicateComment,
 }
 
 /// A non-fatal finding bound to one message (REQ-DBC-004).
@@ -182,11 +189,36 @@ pub struct DbcDiagnostic {
     pub kind: DbcDiagnosticKind,
 }
 
+/// Source location and optional description of a declared signal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcSignalMetadata {
+    /// One-based line of the signal declaration.
+    pub line: usize,
+    /// Description from the first valid `CM_ SG_` declaration.
+    pub description: Option<String>,
+}
+
+/// Source location and optional descriptions of a declared message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbcMessageMetadata {
+    /// One-based line of the message declaration.
+    pub line: usize,
+    /// Description from the first valid `CM_ BO_` declaration.
+    pub description: Option<String>,
+    /// Signal metadata indexed by its exact declared name, including signals
+    /// rejected by semantic diagnostics.
+    pub signals: HashMap<String, DbcSignalMetadata>,
+}
+
 /// Result of [`import_dbc`].
 #[derive(Debug)]
 pub struct DbcImport {
     /// Indexed messages for the priority catalog.
     pub source: DbcSource<DbcMessage>,
+    /// Source locations and descriptions keyed by typed message identifier.
+    pub metadata: HashMap<CanId, DbcMessageMetadata>,
+    /// Earliest error-severity finding, even when diagnostics were truncated.
+    pub first_error: Option<DbcImportError>,
     /// Named `VAL_TABLE_` tables in declaration order.
     pub value_tables: Vec<DbcNamedValueTable>,
     /// Findings in discovery order, at most [`MAX_DIAGNOSTICS`].
@@ -269,6 +301,7 @@ struct PendingSignal {
 struct PendingMessage {
     id: CanId,
     name: String,
+    line: usize,
     length: u8,
     signals: Vec<PendingSignal>,
     names: HashMap<String, usize>,
@@ -278,6 +311,7 @@ struct PendingMessage {
 struct Diagnostics {
     items: Vec<DbcDiagnostic>,
     truncated: bool,
+    first_error: Option<DbcImportError>,
 }
 
 impl Diagnostics {
@@ -290,6 +324,19 @@ impl Diagnostics {
         severity: DbcSeverity,
         kind: DbcDiagnosticKind,
     ) {
+        if severity == DbcSeverity::Error && self.first_error.is_none_or(|error| line < error.line)
+        {
+            self.first_error = Some(DbcImportError {
+                line,
+                kind: match kind {
+                    DbcDiagnosticKind::SignalOutOfMessage => DbcImportErrorKind::SignalOutOfMessage,
+                    DbcDiagnosticKind::UnknownValueTypeSignal => {
+                        DbcImportErrorKind::UnknownValueTypeSignal
+                    }
+                    _ => DbcImportErrorKind::InconsistentDefinition,
+                },
+            });
+        }
         if self.items.len() >= MAX_DIAGNOSTICS {
             self.truncated = true;
             return;
@@ -323,22 +370,8 @@ pub fn parse_dbc_source(
     text: &str,
 ) -> Result<DbcSource<DbcMessage>, DbcImportError> {
     let import = import_dbc(id, enabled, text)?;
-    if let Some(found) = import
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == DbcSeverity::Error)
-        .min_by_key(|d| d.line)
-    {
-        return Err(DbcImportError {
-            line: found.line,
-            kind: match found.kind {
-                DbcDiagnosticKind::SignalOutOfMessage => DbcImportErrorKind::SignalOutOfMessage,
-                DbcDiagnosticKind::UnknownValueTypeSignal => {
-                    DbcImportErrorKind::UnknownValueTypeSignal
-                }
-                _ => DbcImportErrorKind::InconsistentDefinition,
-            },
-        });
+    if let Some(error) = import.first_error {
+        return Err(error);
     }
     Ok(import.source)
 }
@@ -364,7 +397,8 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     let mut value_lists = Vec::new();
     let mut multiplex_lists = Vec::new();
     let mut tables: Vec<(usize, DbcNamedValueTable)> = Vec::new();
-    let mut comment_state = None;
+    let mut comment_state: Option<OpenStatement> = None;
+    let mut comments = Vec::new();
     let mut open: Option<OpenStatement> = None;
     let mut diagnostics = Diagnostics::default();
     let mut in_namespace_symbols = false;
@@ -372,10 +406,13 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = line_index + 1;
         let trimmed = raw_line.trim();
-        if let Some((_, state)) = comment_state.as_mut() {
-            let ended = comment_ends(raw_line, state);
-            if ended {
-                comment_state = None;
+        if let Some(statement) = comment_state.as_mut() {
+            statement.text.push('\n');
+            statement.text.push_str(raw_line);
+            if comment_ends(raw_line, &mut statement.state) {
+                if let Some(done) = comment_state.take() {
+                    comments.push((done.line, done.text));
+                }
             }
             continue;
         }
@@ -429,8 +466,14 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
         }
         if is_comment_declaration(trimmed) {
             let mut state = CommentState::default();
-            if !comment_ends(raw_line, &mut state) {
-                comment_state = Some((line, state));
+            if comment_ends(raw_line, &mut state) {
+                comments.push((line, raw_line.to_owned()));
+            } else {
+                comment_state = Some(OpenStatement {
+                    line,
+                    text: raw_line.to_owned(),
+                    state,
+                });
             }
             continue;
         }
@@ -478,6 +521,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
             messages.push(PendingMessage {
                 id: can_id,
                 name: name.to_owned(),
+                line,
                 length,
                 signals: Vec::new(),
                 names: HashMap::new(),
@@ -532,9 +576,9 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
         }
     }
 
-    if let Some((line, _)) = comment_state {
+    if let Some(statement) = comment_state {
         return Err(DbcImportError {
-            line,
+            line: statement.line,
             kind: DbcImportErrorKind::UnterminatedComment,
         });
     }
@@ -673,6 +717,36 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
         });
     }
 
+    let mut metadata: HashMap<CanId, DbcMessageMetadata> = messages
+        .iter()
+        .map(|message| {
+            let signals = message
+                .signals
+                .iter()
+                .map(|signal| {
+                    (
+                        signal.signal.name.clone(),
+                        DbcSignalMetadata {
+                            line: signal.line,
+                            description: None,
+                        },
+                    )
+                })
+                .collect();
+            (
+                message.id,
+                DbcMessageMetadata {
+                    line: message.line,
+                    description: None,
+                    signals,
+                },
+            )
+        })
+        .collect();
+    for (line, text) in comments {
+        apply_comment(line, &text, &mut metadata, &mut diagnostics);
+    }
+
     let mut definitions = Vec::with_capacity(messages.len());
     for pending in messages {
         let id = pending.id;
@@ -685,6 +759,8 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     })?;
     Ok(DbcImport {
         source,
+        metadata,
+        first_error: diagnostics.first_error,
         value_tables,
         diagnostics: diagnostics.items,
         diagnostics_truncated: diagnostics.truncated,
@@ -857,6 +933,58 @@ fn handle_statement(
         _ => return Err(error(DbcImportErrorKind::InvalidValueTable)),
     }
     Ok(())
+}
+
+/// Retains message and signal comments without changing their interpretation.
+fn apply_comment(
+    line: usize,
+    text: &str,
+    metadata: &mut HashMap<CanId, DbcMessageMetadata>,
+    diagnostics: &mut Diagnostics,
+) {
+    // Global, node and environment-variable descriptions are not signal metadata.
+    let target = text.split_whitespace().nth(1);
+    if !matches!(target, Some("BO_" | "SG_")) {
+        return;
+    }
+    let warn = |diagnostics: &mut Diagnostics, id, signal, kind| {
+        diagnostics.push(line, id, signal, None, DbcSeverity::Warning, kind);
+    };
+    let Some(end) = statement_end_index(text) else {
+        return;
+    };
+    let Ok(tokens) = tokenize(&text[..end]) else {
+        warn(diagnostics, None, None, DbcDiagnosticKind::InvalidComment);
+        return;
+    };
+    let (packed, signal, description) = match tokens.as_slice() {
+        [_, target, packed, description] if target == "BO_" => (packed, None, description),
+        [_, target, packed, signal, description] if target == "SG_" => {
+            (packed, Some(signal.as_str()), description)
+        }
+        _ => {
+            warn(diagnostics, None, None, DbcDiagnosticKind::InvalidComment);
+            return;
+        }
+    };
+    let id = packed.parse::<u32>().ok().and_then(decode_dbc_id);
+    let Some(description) = unquote(description) else {
+        warn(diagnostics, id, signal, DbcDiagnosticKind::InvalidComment);
+        return;
+    };
+    let location = id
+        .and_then(|id| metadata.get_mut(&id))
+        .and_then(|message| match signal {
+            Some(name) => message.signals.get_mut(name).map(|signal| &mut signal.description),
+            None => Some(&mut message.description),
+        });
+    match location {
+        None => warn(diagnostics, id, signal, DbcDiagnosticKind::UnknownCommentTarget),
+        Some(existing) if existing.is_some() => {
+            warn(diagnostics, id, signal, DbcDiagnosticKind::DuplicateComment);
+        }
+        Some(existing) => *existing = Some(description),
+    }
 }
 
 fn parse_value_entries(tokens: &[String]) -> Result<Vec<(i64, String)>, Soft> {
