@@ -556,6 +556,54 @@ mod tests {
     }
 
     #[test]
+    fn hardware_setup_uses_only_saved_current_project_mappings() {
+        use canexus_project::{DeviceSelector, LocalChannelMap, ProjectKey};
+
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let store = local.path().join("channel-map.toml");
+        let text = concat!(
+            "schema_version = 1\n[project]\nname = \"ecu\"\n",
+            "[channels.Bus]\ntype = \"can\"\nbitrate = 500000\n"
+        );
+        let fa = write_project(a.path(), text, &[]);
+        let fb = write_project(b.path(), text, &[]);
+        let mut map = LocalChannelMap::load(&store).unwrap();
+        let key = ProjectKey::from_project_file(&fa).unwrap();
+        map.set_mapping(
+            &key,
+            None,
+            "Bus",
+            DeviceSelector::new("vector", "4711", Some("0")).unwrap(),
+        )
+        .unwrap();
+        map.save(&store).unwrap();
+
+        let mut ui = ProjectUi::with_store_path(Some(store.clone()));
+        let mut signals = SignalWorkspace::new();
+        assert!(ui.hardware_setup().unwrap().is_none());
+        ui.request_open(&fa.display().to_string());
+        assert!(ui.hardware_setup().is_err());
+        open(&mut ui, &mut signals, &fa);
+        let (_, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Mapped);
+
+        ui.request_open(&fb.display().to_string());
+        assert!(ui.hardware_setup().is_err());
+        open(&mut ui, &mut signals, &fb);
+        let (_, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert_eq!(mappings[0].label, crate::channel_map_ui::StateLabel::Unmapped);
+
+        fs::write(&store, "not valid toml").unwrap();
+        open(&mut ui, &mut signals, &fa);
+        assert!(ui.hardware_setup().is_err());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "not valid toml");
+        assert_eq!(fs::read_dir(a.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(b.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn missing_dbc_is_diagnosed_and_the_other_loads() {
         let dir = tempfile::tempdir().unwrap();
         let file = write_project(dir.path(), &toml("ecu", &["a.dbc", "gone.dbc"]), &["a.dbc"]);
