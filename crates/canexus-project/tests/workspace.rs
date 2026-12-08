@@ -143,8 +143,7 @@ fn duplicate_instances_across_pages_and_unknown_active_page_are_rejected() {
 fn newer_schema_and_unknown_fields_are_refused() {
     let newer = format!("{PROJECT}\n[workspace]\nschema_version = 2\n");
     assert!(parse_definition(&newer).is_err());
-    let unknown =
-        format!("{PROJECT}\n[workspace]\nschema_version = 1\nunknown = true\n");
+    let unknown = format!("{PROJECT}\n[workspace]\nschema_version = 1\nunknown = true\n");
     assert!(parse_definition(&unknown).is_err());
 }
 
@@ -165,8 +164,16 @@ fn independent_project_files_load_their_own_layouts() {
         Some(WorkspaceDefinition::new("calibration".into(), vec![calibration()]).unwrap());
     let second = definition.to_toml_string();
     std::fs::write(&b, &second).unwrap();
-    let one = canexus_project::load(&a).unwrap().definition.workspace.unwrap();
-    let two = canexus_project::load(&b).unwrap().definition.workspace.unwrap();
+    let one = canexus_project::load(&a)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
+    let two = canexus_project::load(&b)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
     assert_eq!(one.active_page(), "analysis");
     assert_eq!(two.active_page(), "calibration");
     assert_eq!(std::fs::read_to_string(a).unwrap(), first);

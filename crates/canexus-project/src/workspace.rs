@@ -105,9 +105,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn valid_label(label: &str) -> bool {
-    !label.trim().is_empty()
-        && label.len() <= 256
-        && !label.chars().any(char::is_control)
+    !label.trim().is_empty() && label.len() <= 256 && !label.chars().any(char::is_control)
 }
 
 impl WorkspaceDefinition {
@@ -141,8 +139,7 @@ impl WorkspaceDefinition {
                     return Err(invalid("invalid or duplicate widget instance"));
                 }
                 total_config += widget.configuration.len();
-                if widget_ids.len() > MAX_WORKSPACE_WIDGETS
-                    || total_config > MAX_TOTAL_CONFIG_BYTES
+                if widget_ids.len() > MAX_WORKSPACE_WIDGETS || total_config > MAX_TOTAL_CONFIG_BYTES
                 {
                     return Err(invalid("workspace exceeds aggregate widget limits"));
                 }
@@ -267,16 +264,11 @@ fn validate_page(page: &WorkspacePage) -> Result<(), LoadError> {
     }
     for group in &page.floating_groups {
         if !(64..=16_384).contains(&group.width) || !(64..=16_384).contains(&group.height) {
-            return Err(invalid("floating dimensions outside supported logical range"));
+            return Err(invalid(
+                "floating dimensions outside supported logical range",
+            ));
         }
-        visit(
-            &group.root,
-            &nodes,
-            &widgets,
-            &mut visited,
-            &mut placed,
-            1,
-        )?;
+        visit(&group.root, &nodes, &widgets, &mut visited, &mut placed, 1)?;
     }
     if visited.len() != nodes.len() || placed.len() != widgets.len() {
         return Err(invalid("orphaned dock nodes or unplaced widgets"));
@@ -370,7 +362,13 @@ fn array<'a>(table: &'a Table, key: &str, max: usize) -> Result<&'a [Value], Loa
 fn parse_widget(value: &Value) -> Result<WidgetInstance, LoadError> {
     let t = table(
         value,
-        &["id", "type", "title", "configuration_version", "configuration"],
+        &[
+            "id",
+            "type",
+            "title",
+            "configuration_version",
+            "configuration",
+        ],
     )?;
     Ok(WidgetInstance {
         id: string(t, "id")?,
@@ -437,7 +435,15 @@ fn parse_group(value: &Value) -> Result<FloatingGroup, LoadError> {
 fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
     let t = table(
         value,
-        &["id", "name", "floating", "root", "widgets", "nodes", "floating_groups"],
+        &[
+            "id",
+            "name",
+            "floating",
+            "root",
+            "widgets",
+            "nodes",
+            "floating_groups",
+        ],
     )?;
     let floating = match t.get("floating") {
         None => false,
