@@ -631,6 +631,10 @@ pub(crate) struct TraceFilters {
 }
 
 impl TraceFilters {
+    pub(crate) fn group_error(&self) -> Option<&str> {
+        self.groups.as_ref().err().map(String::as_str)
+    }
+
     /// Rows the signal filter could not decode so far.
     pub(crate) fn signal_undecodable(&self) -> u64 {
         self.signal.as_ref().map_or(0, SignalFilter::undecodable).saturating_add(
