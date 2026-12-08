@@ -591,15 +591,25 @@ fn project(page: &WorkspacePage, directory: &Path) -> Result<Projection, String>
         .cloned()
         .enumerate()
         .map(|(index, instance)| {
-            if instance.kind == "builtin.trace" { trace_count += 1; }
-            projected_binding(instance, index, &mut used, directory, trace_count <= MAX_TRACES_PER_PAGE)
+            if instance.kind == "builtin.trace" {
+                trace_count += 1;
+            }
+            projected_binding(
+                instance,
+                index,
+                &mut used,
+                directory,
+                trace_count <= MAX_TRACES_PER_PAGE,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut views = Views::default();
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), Panel::Trace) => views.primary = value.as_ref().clone(),
-            (View::Trace(value), Panel::ComparisonTrace) => views.comparison = value.as_ref().clone(),
+            (View::Trace(value), Panel::ComparisonTrace) => {
+                views.comparison = value.as_ref().clone()
+            }
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
             (View::Plot(value), Panel::Plot) => views.plot = value.clone(),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
@@ -673,7 +683,10 @@ fn tabs(id: &str, widgets: &[&str]) -> DockNode {
 }
 
 fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage {
-    let ids = widgets.iter().map(|widget| widget.id.as_str()).collect::<Vec<_>>();
+    let ids = widgets
+        .iter()
+        .map(|widget| widget.id.as_str())
+        .collect::<Vec<_>>();
     let root = tabs("root", &ids);
     WorkspacePage {
         root: Some("root".into()),
@@ -721,22 +734,39 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
         "analysis".into(),
         vec![
             analysis,
-            tab_page("measurement", "Measurement", vec![
-                widget("graphics-1", "builtin.graphics", "Graphics"),
-                widget("signals-2", "builtin.signals", "Signal Explorer"),
-            ]),
-            tab_page("xcp", "XCP", vec![
-                widget("xcp-1", "builtin.xcp.monitor", "XCP CTO Monitor"),
-            ]),
-            tab_page("canopen", "CANopen", vec![
-                widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
-                widget("canopen-2", "builtin.canopen", "CANopen Network Explorer"),
-            ]),
-            tab_page("diagnostics", "Diagnostics", vec![
-                widget("diagnostics-1", "builtin.diagnostics", "Diagnostics"),
-            ]),
+            tab_page(
+                "measurement",
+                "Measurement",
+                vec![
+                    widget("graphics-1", "builtin.graphics", "Graphics"),
+                    widget("signals-2", "builtin.signals", "Signal Explorer"),
+                ],
+            ),
+            tab_page(
+                "xcp",
+                "XCP",
+                vec![widget("xcp-1", "builtin.xcp.monitor", "XCP CTO Monitor")],
+            ),
+            tab_page(
+                "canopen",
+                "CANopen",
+                vec![
+                    widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
+                    widget("canopen-2", "builtin.canopen", "CANopen Network Explorer"),
+                ],
+            ),
+            tab_page(
+                "diagnostics",
+                "Diagnostics",
+                vec![widget(
+                    "diagnostics-1",
+                    "builtin.diagnostics",
+                    "Diagnostics",
+                )],
+            ),
         ],
-    ).map_err(|error| error.to_string())
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn active_page(model: &WorkspaceDefinition) -> &WorkspacePage {
@@ -790,7 +820,7 @@ impl ProjectPages {
     ) -> Result<(Self, Layout<Panel>, Views), String> {
         let model = match model {
             Some(model) => model,
-            None => default_project_workspace()?, 
+            None => default_project_workspace()?,
         };
         let projection = project(active_page(&model), &directory)?;
         let name_input = active_page(&model).name.clone();
@@ -814,7 +844,11 @@ impl ProjectPages {
     }
 
     pub(crate) fn dock_id(&self) -> egui::Id {
-        egui::Id::unique(("project-workspace", &self.directory, self.model.active_page()))
+        egui::Id::unique((
+            "project-workspace",
+            &self.directory,
+            self.model.active_page(),
+        ))
     }
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
@@ -853,11 +887,17 @@ impl ProjectPages {
         for binding in &mut bindings {
             match binding.panel {
                 Panel::Trace => binding.view = View::Trace(Box::new(views.primary.clone())),
-                Panel::ComparisonTrace => binding.view = View::Trace(Box::new(views.comparison.clone())),
+                Panel::ComparisonTrace => {
+                    binding.view = View::Trace(Box::new(views.comparison.clone()))
+                }
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
                 Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
-                    if let Some((_, settings)) = views.extras.iter().find(|(panel, _)| *panel == binding.panel) {
+                    if let Some((_, settings)) = views
+                        .extras
+                        .iter()
+                        .find(|(panel, _)| *panel == binding.panel)
+                    {
                         binding.view = View::Trace(Box::new(settings.clone()));
                     }
                 }
@@ -1085,12 +1125,28 @@ impl ProjectPages {
                         }
                     });
                 if self.widget_title.is_empty() || selected_before != self.selected_widget {
-                    self.widget_title = page.widgets.iter().find(|widget| widget.id == self.selected_widget)
+                    self.widget_title = page
+                        .widgets
+                        .iter()
+                        .find(|widget| widget.id == self.selected_widget)
                         .map_or_else(String::new, |widget| widget.title.clone());
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.widget_title).char_limit(128).hint_text("Widget title"));
-                if ui.add_enabled(!self.selected_widget.is_empty(), egui::Button::new("Rename widget")).clicked() {
-                    command = Some(WorkspaceCommand::RenameWidget { widget: self.selected_widget.clone(), title: self.widget_title.clone() });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.widget_title)
+                        .char_limit(128)
+                        .hint_text("Widget title"),
+                );
+                if ui
+                    .add_enabled(
+                        !self.selected_widget.is_empty(),
+                        egui::Button::new("Rename widget"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::RenameWidget {
+                        widget: self.selected_widget.clone(),
+                        title: self.widget_title.clone(),
+                    });
                     ui.close();
                 }
                 let target = self.model.pages().iter().find(|p| p.id == self.target_page);
@@ -1184,28 +1240,38 @@ mod tests {
         views.comparison.preferences.chronological.id = "456".into();
         pages.capture(&layout, &views).unwrap();
 
-        let (empty, blank_views) = pages.apply(WorkspaceCommand::AddPage {
-            id: "custom".into(), name: "Custom".into(),
-        }).unwrap();
+        let (empty, blank_views) = pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "custom".into(),
+                name: "Custom".into(),
+            })
+            .unwrap();
         assert!(empty.root.is_none());
         assert!(!blank_views.primary.fixed);
-        let (layout, mut views) = pages.apply(WorkspaceCommand::AddWidget {
-            page: "custom".into(), tabs: "root".into(),
-            widget: widget("custom-trace", "builtin.trace", "Independent Trace"),
-        }).unwrap();
+        let (layout, mut views) = pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "custom".into(),
+                tabs: "root".into(),
+                widget: widget("custom-trace", "builtin.trace", "Independent Trace"),
+            })
+            .unwrap();
         views.primary.preferences.chronological.id = "789".into();
         pages.capture(&layout, &views).unwrap();
 
-        let (_, analysis) = pages.apply(WorkspaceCommand::SelectPage {
-            page: "analysis".into(),
-        }).unwrap();
+        let (_, analysis) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "analysis".into(),
+            })
+            .unwrap();
         assert!(analysis.primary.fixed);
         assert_eq!(analysis.primary.preferences.chronological.id, "123");
         assert_eq!(analysis.comparison.preferences.chronological.id, "456");
 
-        let (_, custom) = pages.apply(WorkspaceCommand::SelectPage {
-            page: "custom".into(),
-        }).unwrap();
+        let (_, custom) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "custom".into(),
+            })
+            .unwrap();
         assert_eq!(custom.primary.preferences.chronological.id, "789");
         assert_eq!(pages.bindings[0].title(), "Independent Trace");
     }
@@ -1213,15 +1279,27 @@ mod tests {
     #[test]
     fn third_trace_has_independent_settings() {
         let directory = tempfile::tempdir().unwrap();
-        let page = tab_page("test", "Test", vec![widget("a", "builtin.trace", "A"), widget("b", "builtin.trace", "B"), widget("c", "builtin.trace", "C")]);
+        let page = tab_page(
+            "test",
+            "Test",
+            vec![
+                widget("a", "builtin.trace", "A"),
+                widget("b", "builtin.trace", "B"),
+                widget("c", "builtin.trace", "C"),
+            ],
+        );
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
-        let (mut pages, layout, mut views) = ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        let (mut pages, layout, mut views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
         assert_eq!(views.extras.len(), 1);
         assert!(layout.contains(&views.extras[0].0));
         views.extras[0].1.preferences.chronological.id = "789".into();
         pages.capture(&layout, &views).unwrap();
         let restored = project(&pages.model().pages()[0], directory.path()).unwrap();
-        assert_eq!(restored.views.extras[0].1.preferences.chronological.id, "789");
+        assert_eq!(
+            restored.views.extras[0].1.preferences.chronological.id,
+            "789"
+        );
         assert_ne!(restored.views.primary.preferences.chronological.id, "789");
     }
 
@@ -1231,13 +1309,18 @@ mod tests {
         let mut unknown = widget("external", "vendor.widget", "External");
         unknown.configuration_version = 7;
         unknown.configuration = "opaque provider state".into();
-        let page = tab_page("test", "Test", vec![
-            widget("monitor-a", "builtin.canopen.monitor", "Monitor A"),
-            widget("monitor-b", "builtin.canopen.monitor", "Monitor B"),
-            unknown.clone(),
-        ]);
+        let page = tab_page(
+            "test",
+            "Test",
+            vec![
+                widget("monitor-a", "builtin.canopen.monitor", "Monitor A"),
+                widget("monitor-b", "builtin.canopen.monitor", "Monitor B"),
+                unknown.clone(),
+            ],
+        );
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
-        let (mut pages, layout, views) = ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        let (mut pages, layout, views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
         assert_ne!(pages.bindings[0].panel, pages.bindings[1].panel);
         if let View::Monitor(view) = &mut pages.bindings[0].view {
             view.timeout_ms = 2500;
@@ -1257,16 +1340,29 @@ mod tests {
         let (mut pages, mut layout, views) =
             ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
         let before = pages.model().pages()[0].widgets.clone();
-        let Node::Split { size, .. } = layout.root.as_mut().unwrap() else { panic!("split expected") };
+        let Node::Split { size, .. } = layout.root.as_mut().unwrap() else {
+            panic!("split expected")
+        };
         *size = SplitSize::Ratio(0.65);
-        layout.apply_with_permissions(
-            craft_ui::docking::Action::Float { panel: Panel::Inspector, rect: [48.0, 64.0, 640.0, 420.0] },
-            crate::panel_permissions,
-        ).unwrap();
+        layout
+            .apply_with_permissions(
+                craft_ui::docking::Action::Float {
+                    panel: Panel::Inspector,
+                    rect: [48.0, 64.0, 640.0, 420.0],
+                },
+                crate::panel_permissions,
+            )
+            .unwrap();
         pages.capture(&layout, &views).unwrap();
         let page = &pages.model().pages()[0];
         assert_eq!(page.widgets, before);
-        assert!(matches!(page.nodes[0], DockNode::Split { ratio_per_mille: 650, .. }));
+        assert!(matches!(
+            page.nodes[0],
+            DockNode::Split {
+                ratio_per_mille: 650,
+                ..
+            }
+        ));
         assert_eq!(page.floating_groups[0].width, 640);
         let restored = project(page, directory.path()).unwrap();
         assert!(restored.layout.floating[0].contains(&Panel::Inspector));

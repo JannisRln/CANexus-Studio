@@ -22,7 +22,9 @@ use std::{
 };
 
 use crate::{
-    event::Observed, ingest::SharedBatch, recording::reader::CancelToken,
+    event::Observed,
+    ingest::SharedBatch,
+    recording::reader::CancelToken,
     trace_history::{PageError, SequenceAnchor, TraceHistory},
 };
 
@@ -254,29 +256,57 @@ impl<T> HistoryProbe<T> {
 
     /// Requests an indexed chronological page without pinning a full history.
     /// A busy queue is reported to the caller, which may retry on a later frame.
-    pub fn request_page(&self, anchor: SequenceAnchor, limit: usize) -> Result<SequencePageTicket<T>, SequencePageError> {
+    pub fn request_page(
+        &self,
+        anchor: SequenceAnchor,
+        limit: usize,
+    ) -> Result<SequencePageTicket<T>, SequencePageError> {
         let (reply, receiver) = mpsc::channel();
-        let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed { return Err(SequencePageError::Closed); }
-        if state.pages.len() >= MAX_PENDING_SEQUENCE_PAGES { return Err(SequencePageError::Busy); }
-        state.pages.push_back(SequencePageRequest { anchor, limit, reply });
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(SequencePageError::Closed);
+        }
+        if state.pages.len() >= MAX_PENDING_SEQUENCE_PAGES {
+            return Err(SequencePageError::Busy);
+        }
+        state.pages.push_back(SequencePageRequest {
+            anchor,
+            limit,
+            reply,
+        });
         self.shared.page_pending.store(true, Ordering::Relaxed);
         Ok(SequencePageTicket { receiver })
     }
 
     /// Worker-side bounded service for additional independent page consumers.
     /// Only requested rows are copied, and at most four requests are served per pass.
-    pub fn serve_pages(&self, history: &TraceHistory<T>) where T: Clone {
-        if !self.shared.page_pending.load(Ordering::Relaxed) { return; }
+    pub fn serve_pages(&self, history: &TraceHistory<T>)
+    where
+        T: Clone,
+    {
+        if !self.shared.page_pending.load(Ordering::Relaxed) {
+            return;
+        }
         let requests = {
-            let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let count = state.pages.len().min(PAGES_PER_PASS);
             let requests: Vec<_> = state.pages.drain(..count).collect();
-            self.shared.page_pending.store(!state.pages.is_empty(), Ordering::Relaxed);
+            self.shared
+                .page_pending
+                .store(!state.pages.is_empty(), Ordering::Relaxed);
             requests
         };
         for request in requests {
-            let result = history.sequence_page(request.anchor, request.limit)
+            let result = history
+                .sequence_page(request.anchor, request.limit)
                 .map(|rows| rows.into_iter().cloned().collect::<Arc<[_]>>())
                 .map_err(SequencePageError::InvalidPage);
             let _ = request.reply.send(result);

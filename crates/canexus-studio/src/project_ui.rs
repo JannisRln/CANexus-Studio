@@ -731,15 +731,19 @@ mod tests {
         let mut ui = ProjectUi::with_store_path(None);
         let mut signals = SignalWorkspace::new();
         open(&mut ui, &mut signals, &file);
-        let model = WorkspaceDefinition::new("analysis".into(), vec![WorkspacePage {
-            id: "analysis".into(),
-            name: "Analysis".into(),
-            floating: false,
-            root: None,
-            widgets: Vec::new(),
-            nodes: Vec::new(),
-            floating_groups: Vec::new(),
-        }]).unwrap();
+        let model = WorkspaceDefinition::new(
+            "analysis".into(),
+            vec![WorkspacePage {
+                id: "analysis".into(),
+                name: "Analysis".into(),
+                floating: false,
+                root: None,
+                widgets: Vec::new(),
+                nodes: Vec::new(),
+                floating_groups: Vec::new(),
+            }],
+        )
+        .unwrap();
         ui.request_workspace_save(model.clone()).unwrap();
         ui.request_open(other.to_str().unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);

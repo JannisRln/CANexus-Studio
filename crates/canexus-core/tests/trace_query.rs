@@ -140,20 +140,49 @@ fn probe_wait_honours_cancel_and_timeout() {
 
 #[test]
 fn independent_sequence_page_tickets_are_bounded_and_served_separately() {
-    use canexus_core::{trace_history::SequenceAnchor, trace_query::{SequencePageError, MAX_PENDING_SEQUENCE_PAGES}};
+    use canexus_core::{
+        trace_history::SequenceAnchor,
+        trace_query::{SequencePageError, MAX_PENDING_SEQUENCE_PAGES},
+    };
     let history = history(5);
     let probe = HistoryProbe::new();
     let a = probe.request_page(SequenceAnchor::Latest, 3).unwrap();
-    let b = probe.request_page(SequenceAnchor::AtOrAfter(11), 4).unwrap();
+    let b = probe
+        .request_page(SequenceAnchor::AtOrAfter(11), 4)
+        .unwrap();
     assert!(a.poll().unwrap().is_none());
     probe.serve_pages(&history);
-    assert_eq!(a.poll().unwrap().unwrap().iter().map(|row| row.id.sequence).collect::<Vec<_>>(), vec![27, 28, 29]);
-    assert_eq!(b.poll().unwrap().unwrap().iter().map(|row| row.id.sequence).collect::<Vec<_>>(), vec![11, 12, 13, 14]);
+    assert_eq!(
+        a.poll()
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|row| row.id.sequence)
+            .collect::<Vec<_>>(),
+        vec![27, 28, 29]
+    );
+    assert_eq!(
+        b.poll()
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|row| row.id.sequence)
+            .collect::<Vec<_>>(),
+        vec![11, 12, 13, 14]
+    );
     let invalid = probe.request_page(SequenceAnchor::Latest, 17).unwrap();
     probe.serve_pages(&history);
-    assert!(matches!(invalid.poll(), Err(SequencePageError::InvalidPage(_))));
-    let tickets: Vec<_> = (0..MAX_PENDING_SEQUENCE_PAGES).map(|_| probe.request_page(SequenceAnchor::Latest, 1).unwrap()).collect();
-    assert!(matches!(probe.request_page(SequenceAnchor::Latest, 1), Err(SequencePageError::Busy)));
+    assert!(matches!(
+        invalid.poll(),
+        Err(SequencePageError::InvalidPage(_))
+    ));
+    let tickets: Vec<_> = (0..MAX_PENDING_SEQUENCE_PAGES)
+        .map(|_| probe.request_page(SequenceAnchor::Latest, 1).unwrap())
+        .collect();
+    assert!(matches!(
+        probe.request_page(SequenceAnchor::Latest, 1),
+        Err(SequencePageError::Busy)
+    ));
     probe.close();
     assert!(matches!(tickets[0].poll(), Err(SequencePageError::Closed)));
 }

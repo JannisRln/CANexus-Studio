@@ -1,8 +1,26 @@
 //! Independent project Trace state and indexed paging outside the two legacy slots.
-use std::{sync::Arc, time::{Duration, Instant}};
-use canexus_core::{can::CanFrame, event::Observed, trace_history::SequenceAnchor, trace_query::{SequencePageError, SequencePageTicket}};
+use crate::{
+    capture::{Snapshot, ROW_LIMIT},
+    dbc_library::DbcSlot,
+    project_pages::TraceView,
+    spill_pages::SpillPager,
+    trace_bookmarks,
+    trace_controls::Column,
+    trace_projection::TraceMode,
+    trace_query_view::SyncInput,
+    Trace,
+};
+use canexus_core::{
+    can::CanFrame,
+    event::Observed,
+    trace_history::SequenceAnchor,
+    trace_query::{SequencePageError, SequencePageTicket},
+};
 use eframe::egui;
-use crate::{capture::{Snapshot, ROW_LIMIT}, dbc_library::DbcSlot, project_pages::TraceView, spill_pages::SpillPager, trace_bookmarks, trace_controls::Column, trace_projection::TraceMode, trace_query_view::SyncInput, Trace};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 type Rows = Arc<[Observed<CanFrame>]>;
 struct Pending {
@@ -23,11 +41,17 @@ impl Pager {
         self.cached = None;
         self.spill.invalidate();
     }
-    fn fill(&mut self, snapshot: &mut Snapshot, anchor: SequenceAnchor, ctx: &egui::Context) -> Option<String> {
+    fn fill(
+        &mut self,
+        snapshot: &mut Snapshot,
+        anchor: SequenceAnchor,
+        ctx: &egui::Context,
+    ) -> Option<String> {
         if snapshot.spill.is_some() && crate::spill_pages::needs_spill(anchor, snapshot.oldest) {
             self.pending = None;
             self.cached = None;
-            self.spill.sync(snapshot, [anchor, SequenceAnchor::Latest], Some(ctx));
+            self.spill
+                .sync(snapshot, [anchor, SequenceAnchor::Latest], Some(ctx));
             return self.spill.error().map(str::to_owned);
         }
         self.spill.invalidate();
@@ -61,7 +85,11 @@ impl Pager {
             return Some("Independent paging is not available for this replay source. Use Jump to Live or the primary replay Trace.".into());
         };
         let newest = snapshot.newest;
-        if self.pending.as_ref().is_some_and(|p| p.anchor != anchor || p.started.elapsed() > Duration::from_secs(2)) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.anchor != anchor || p.started.elapsed() > Duration::from_secs(2))
+        {
             self.pending = None;
         }
         if let Some(pending) = &self.pending {
@@ -82,12 +110,23 @@ impl Pager {
                 snapshot.rows = Arc::clone(rows);
                 snapshot.anchors[0] = anchor;
                 *cached_newest == newest
-            } else { false }
-        } else { false };
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if !fresh && self.pending.is_none() {
             match probe.request_page(anchor, ROW_LIMIT) {
-                Ok(ticket) => self.pending = Some(Pending { anchor, newest, ticket, started: Instant::now() }),
-                Err(SequencePageError::Busy) => {},
+                Ok(ticket) => {
+                    self.pending = Some(Pending {
+                        anchor,
+                        newest,
+                        ticket,
+                        started: Instant::now(),
+                    })
+                }
+                Err(SequencePageError::Busy) => {}
                 Err(error) => return Some(format!("Trace page: {error:?}")),
             }
         }
@@ -108,11 +147,24 @@ pub(crate) struct ExtraTrace {
 }
 impl ExtraTrace {
     pub(crate) fn new(view: TraceView, bookmarks: trace_bookmarks::Shared) -> Self {
-        let mut trace = Trace { bookmarks, ..Trace::default() };
+        let mut trace = Trace {
+            bookmarks,
+            ..Trace::default()
+        };
         view.restore(&mut trace, false);
-        Self { trace, snapshot: Snapshot::default(), frozen: None, pager: Pager::default(), epoch: None, active: false, notice: None }
+        Self {
+            trace,
+            snapshot: Snapshot::default(),
+            frozen: None,
+            pager: Pager::default(),
+            epoch: None,
+            active: false,
+            notice: None,
+        }
     }
-    pub(crate) fn settings(&self) -> TraceView { TraceView::from_trace(&self.trace) }
+    pub(crate) fn settings(&self) -> TraceView {
+        TraceView::from_trace(&self.trace)
+    }
     pub(crate) fn reset(&mut self) {
         self.settings().restore(&mut self.trace, false);
         self.snapshot = Snapshot::default();
@@ -138,7 +190,9 @@ impl ExtraTrace {
         }
         self.active = true;
         self.trace.refresh_unseen(self.frozen.is_some(), raw);
-        if self.frozen.is_some() { return; }
+        if self.frozen.is_some() {
+            return;
+        }
         let mut snapshot = raw.clone();
         snapshot.query = [None, None];
         snapshot.gaps = Default::default();
@@ -146,8 +200,14 @@ impl ExtraTrace {
         let controls = self.trace.controls.get(mode);
         self.notice = self.pager.fill(&mut snapshot, self.trace.page_anchor, ctx);
         let input = SyncInput {
-            controls, mode, delta_visible: self.trace.columns.visible(Column::Delta), dbc,
-            follow_tail: mode == TraceMode::Chronological && controls.follow && controls.sort == Column::Sequence && !controls.descending,
+            controls,
+            mode,
+            delta_visible: self.trace.columns.visible(Column::Delta),
+            dbc,
+            follow_tail: mode == TraceMode::Chronological
+                && controls.follow
+                && controls.sort == Column::Sequence
+                && !controls.descending,
             frozen: false,
         };
         self.trace.query.sync(&input, &mut snapshot, 0, Some(ctx));
@@ -160,10 +220,18 @@ impl ExtraTrace {
         self.snapshot = snapshot;
     }
     pub(crate) fn parts(&mut self) -> (&mut Trace, &Snapshot, bool) {
-        (&mut self.trace, self.frozen.as_ref().unwrap_or(&self.snapshot), self.frozen.is_some())
+        (
+            &mut self.trace,
+            self.frozen.as_ref().unwrap_or(&self.snapshot),
+            self.frozen.is_some(),
+        )
     }
-    pub(crate) fn is_frozen(&self) -> bool { self.frozen.is_some() }
-    pub(crate) fn has_query(&self) -> bool { self.frozen.as_ref().unwrap_or(&self.snapshot).query[0].is_some() }
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+    pub(crate) fn has_query(&self) -> bool {
+        self.frozen.as_ref().unwrap_or(&self.snapshot).query[0].is_some()
+    }
     pub(crate) fn toggle_freeze(&mut self) {
         if self.frozen.take().is_none() {
             let mut frozen = self.snapshot.clone();
@@ -185,7 +253,10 @@ impl ExtraTrace {
     }
 }
 impl Drop for ExtraTrace {
-    fn drop(&mut self) { self.trace.query.reset(); self.pager.reset(); }
+    fn drop(&mut self) {
+        self.trace.query.reset();
+        self.pager.reset();
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -195,7 +266,10 @@ mod tests {
     fn separate_archive_anchors_and_freeze_are_independent() {
         let raw = Snapshot {
             archive: Some(Arc::new(StoppedHistory::for_test(history_of(5000, 100)))),
-            retained: 5000, oldest: Some(0), newest: Some(4999), epoch: 1,
+            retained: 5000,
+            oldest: Some(0),
+            newest: Some(4999),
+            epoch: 1,
             ..Snapshot::default()
         };
         let ctx = egui::Context::default();
