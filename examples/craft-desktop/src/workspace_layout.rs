@@ -14,6 +14,7 @@ use craft_ui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::plot::PlotPreferences;
 use crate::trace_controls::{Column, TracePreferences};
 use crate::Panel;
 
@@ -313,6 +314,7 @@ pub(crate) struct SavedWorkspace {
     pub(crate) column_presets: Vec<ColumnPreset>,
     pub(crate) trace_preferences: Option<TracePreferences>,
     pub(crate) comparison_preferences: Option<TracePreferences>,
+    pub(crate) plot_preferences: Option<PlotPreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -336,6 +338,8 @@ struct SavedLayout {
     trace_preferences: Option<TracePreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comparison_preferences: Option<TracePreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plot_preferences: Option<PlotPreferences>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -639,6 +643,9 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
     if let Some(preferences) = &saved.comparison_preferences {
         validate_preferences(preferences)?;
     }
+    if saved.plot_preferences.is_some_and(|preferences| !preferences.valid()) {
+        return Err(invalid("Invalid plot follow window"));
+    }
     let floating = match (saved.version, saved.floating) {
         (VERSION_DOCKED, None) => Vec::new(),
         (VERSION_DOCKED, Some(_)) => {
@@ -673,6 +680,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWorkspace>> {
         column_presets: saved.column_presets,
         trace_preferences: saved.trace_preferences,
         comparison_preferences: saved.comparison_preferences,
+        plot_preferences: saved.plot_preferences,
     }))
 }
 
@@ -695,6 +703,7 @@ fn save(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_with_trace_preferences(
     path: &Path,
     layout: &Layout<Panel>,
@@ -704,6 +713,28 @@ pub(crate) fn save_with_trace_preferences(
     trace_preferences: Option<&TracePreferences>,
     comparison_preferences: Option<&TracePreferences>,
 ) -> io::Result<()> {
+    save_with_preferences(
+        path,
+        layout,
+        trace_columns,
+        comparison_columns,
+        column_presets,
+        (trace_preferences, comparison_preferences, None),
+    )
+}
+
+pub(crate) fn save_with_preferences(
+    path: &Path,
+    layout: &Layout<Panel>,
+    trace_columns: &TraceColumns,
+    comparison_columns: &TraceColumns,
+    column_presets: &[ColumnPreset],
+    preferences: (Option<&TracePreferences>, Option<&TracePreferences>, Option<PlotPreferences>),
+) -> io::Result<()> {
+    let (trace_preferences, comparison_preferences, plot_preferences) = preferences;
+    if plot_preferences.is_some_and(|preferences| !preferences.valid()) {
+        return Err(invalid("Invalid plot follow window"));
+    }
     validate(layout)?;
     trace_columns.validate()?;
     comparison_columns.validate()?;
@@ -743,6 +774,7 @@ pub(crate) fn save_with_trace_preferences(
         column_presets: column_presets.to_vec(),
         trace_preferences: trace_preferences.cloned(),
         comparison_preferences: comparison_preferences.cloned(),
+        plot_preferences,
     };
     let directory = path
         .parent()
