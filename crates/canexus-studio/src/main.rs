@@ -2894,7 +2894,7 @@ impl App {
             extras: self
                 .extra_traces
                 .iter()
-                .filter(|(panel, _, _)| self.layout.contains(panel))
+                .filter(|(panel, _)| self.layout.contains(panel))
                 .map(|(panel, trace)| (*panel, trace.settings()))
                 .collect(),
             plot: self.signals.plot_preferences(),
