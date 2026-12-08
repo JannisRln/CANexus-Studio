@@ -2,7 +2,7 @@
 //! No capture, recording, or transport configuration is modified here.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -269,7 +269,11 @@ impl FilterGroups {
         }
         let mut next = self.clone();
         copy.key = next.key()?;
-        copy.name = format!("{} (copy)", copy.name.chars().take(MAX_NAME - 7).collect::<String>());
+        let suffix = format!(" (copy {})", copy.key);
+        copy.name = format!(
+            "{}{suffix}",
+            copy.name.chars().take(MAX_NAME - suffix.len()).collect::<String>()
+        );
         copy.enabled = false;
         for rule in &mut copy.rules {
             rule.key = next.key()?;
@@ -356,6 +360,19 @@ impl FilterGroups {
         }
     }
 
+    /// Only predicate-affecting state participates in query generations.
+    pub(crate) fn query_key(&self) -> Vec<(FilterKind, Target, String)> {
+        if self.bypass {
+            return Vec::new();
+        }
+        self.groups.iter()
+            .filter(|group| group.enabled)
+            .flat_map(|group| group.rules.iter().map(|rule| {
+                (group.kind, rule.target.clone(), rule.condition.clone())
+            }))
+            .collect()
+    }
+
     pub(crate) fn group_error(group: &Group, slots: &[DbcSlot]) -> Option<String> {
         group.rules.iter().find_map(|rule| CompiledRule::new(rule, slots).err())
     }
@@ -371,8 +388,8 @@ impl FilterGroups {
                 let resolved = CompiledRule::new(rule, slots)
                     .map_err(|error| format!("{}: {error}", group.name))?;
                 match group.kind {
-                    FilterKind::Pass => compiled.pass.push(resolved),
-                    FilterKind::Stop => compiled.stop.push(resolved),
+                    FilterKind::Pass => compiled.pass.entry(resolved.id).or_default().push(resolved),
+                    FilterKind::Stop => compiled.stop.entry(resolved.id).or_default().push(resolved),
                 }
             }
         }
@@ -426,19 +443,22 @@ impl CompiledRule {
 
 #[derive(Default)]
 pub(crate) struct Compiled {
-    pass: Vec<CompiledRule>,
-    stop: Vec<CompiledRule>,
+    pass: HashMap<CanId, Vec<CompiledRule>>,
+    stop: HashMap<CanId, Vec<CompiledRule>>,
 }
 
 impl Compiled {
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
-        !self.stop.iter().any(|rule| rule.matches(slots, event))
-            && (self.pass.is_empty() || self.pass.iter().any(|rule| rule.matches(slots, event)))
+        let id = event.value.id();
+        let any = |rules: &HashMap<CanId, Vec<CompiledRule>>| {
+            rules.get(&id).is_some_and(|rules| rules.iter().any(|rule| rule.matches(slots, event)))
+        };
+        !any(&self.stop) && (self.pass.is_empty() || any(&self.pass))
     }
 
     pub(crate) fn undecodable(&self) -> u64 {
-        self.pass.iter().chain(&self.stop).map(CompiledRule::undecodable)
-            .fold(0, u64::saturating_add)
+        self.pass.values().chain(self.stop.values()).flatten()
+            .map(CompiledRule::undecodable).fold(0, u64::saturating_add)
     }
 }
 
