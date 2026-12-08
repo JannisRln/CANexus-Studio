@@ -17,6 +17,7 @@ pub mod plugin_package;
 pub mod project_path;
 pub mod protocol_plugin;
 pub mod script_engine;
+pub mod script_ipc;
 pub mod session;
 pub mod statistics;
 pub mod time;
