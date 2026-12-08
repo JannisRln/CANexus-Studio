@@ -253,14 +253,12 @@ impl ChannelMapUi {
         self.worker.is_some() || self.queued.is_some()
     }
 
-    /// Current display rows.
-    #[cfg(test)]
+    /// Current saved mapping rows.
     pub(crate) fn rows(&self) -> &[DisplayRow] {
         &self.rows
     }
 
     /// Last error text.
-    #[cfg(test)]
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
