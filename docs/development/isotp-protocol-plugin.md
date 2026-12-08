@@ -1,0 +1,50 @@
+# Standalone ISO-TP protocol plugin
+
+Branch: `feat/isotp-protocol-plugin`. In progress; no requirement status is promoted.
+
+## Design
+
+`org.canexus.isotp` uses the existing internal `ProtocolPlugin` contract
+(version 1), with CAN observation input and request-planning capability.
+It is a trusted built-in factory, not a dynamically loaded native plugin.
+The application explicitly registers it and opens a separate handle per
+source, logical channel, observation direction, capture epoch and transfer.
+Passive monitoring is reusable; active RX/TX instances are single-transfer.
+
+The existing passive reassembler, confirmed sender and active receiver
+now support owned or borrowed storage through the same implementations.
+The original borrowed API names remain available as type aliases.
+The plugin owns a bounded buffer (up to 1 MiB per instance), allocated at
+creation; TX takes ownership of an already allocated boxed payload.
+The owner also bounds concurrent instances through Registry. No per-frame
+heap allocation or additional complete-message copy is introduced.
+Completed data borrows the instance until the next mutable operation.
+
+The host provides monotonic scheduler time, capture loss and epoch
+notifications. A capture gap discards partial passive state and cancels
+active transfers. The host must withdraw outstanding queued frames,
+fence confirmations by handle and epoch, and close old instances.
+Passive timeouts are owner-driven via reset/cancel. Active deadlines
+are evaluated by observation and poll. The plugin cannot open a device,
+authorize TX or send a frame; proposals are submitted only by the owner
+through the existing service and scheduler authorization gates.
+DEV-DEC-021 remains unchanged.
+
+## Requirement traceability
+
+| Requirement | Implementation | Evidence planned | Status |
+| --- | --- | --- | --- |
+| REQ-DIAG-001 | Standalone passive/active factory; explicit CAN IDs, addressing and FC settings | Registry round trip, FD/prefix and capacity tests; existing ISO-TP codec/transfer regression tests | Partial, pending CI |
+| REQ-DIAG-004 | Borrowed complete payload and typed PCI/transfer outcomes | Passive and active registry fixtures | Partial; no Trace/Inspector binding |
+| REQ-DIAG-006 | Proposal/confirmation boundary, cancellation and no hardware handles | Duplicate proposal, wrong confirmation, gap and timeout tests | Partial; central live authorization binding not added |
+| REQ-PLG-001/002/010 | Existing internal versioned registry and immutable manifest | Discovery, disable and stale-handle tests | Partial; no public SDK or external ABI |
+
+The new test suite is `crates/canexus-core/tests/isotp_plugin.rs`.
+Local Rust tooling and repository clone access were unavailable in this
+session. Exact-head Windows/Linux workspace formatting, Clippy, build
+and tests must be confirmed before merge. Existing ISO-TP/UDS consumers
+retain their original APIs; desktop/CLI integration, persisted plugin
+configuration, multi-channel orchestration, real adapter qualification
+and a public SDK are separate follow-ups. No new dependencies or GUI
+changes are included. Shared STATUS/BACKLOG updates are deferred until
+integration to avoid overwriting concurrent development.
