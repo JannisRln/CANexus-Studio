@@ -126,5 +126,14 @@ dbus-run-session -- bash -euo pipefail -c '
   timeout --signal=TERM --kill-after=5 60 python3 "$checker" "${checker_args[@]}"
   stop_process "$app_pid"
   app_pid=
+  if [[ "$5" == true ]]; then
+    # Keep the private compositor and saved layout, but require a new process.
+    "$app" >>"$app_log" 2>&1 &
+    app_pid=$!
+    timeout --signal=TERM --kill-after=5 60 python3 "$checker" \
+      --app-pid "$app_pid" --app-path "$app" --floating-docking-restart
+    stop_process "$app_pid"
+    app_pid=
+  fi
   echo "Wayland AT-SPI workflow passed"
 ' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$floating_docking"
