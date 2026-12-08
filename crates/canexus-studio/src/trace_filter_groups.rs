@@ -21,6 +21,8 @@ pub(crate) const MAX_GROUPS: usize = 32;
 pub(crate) const MAX_RULES: usize = 128;
 pub(crate) const MAX_NAME: usize = 64;
 
+pub(crate) type QueryKey = Vec<(FilterKind, Target, String)>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FilterKind {
@@ -361,13 +363,13 @@ impl FilterGroups {
     }
 
     /// Only predicate-affecting state participates in query generations.
-    pub(crate) fn query_key(&self) -> Vec<(FilterKind, Target, String)> {
+    pub(crate) fn query_key(&self) -> QueryKey {
         if self.bypass {
             return Vec::new();
         }
         self.groups.iter()
             .filter(|group| group.enabled)
-            .flat_map(|group| group.rules.iter().map(|rule| {
+            .flat_map(|group| group.rules.iter().map(move |rule| {
                 (group.kind, rule.target.clone(), rule.condition.clone())
             }))
             .collect()
