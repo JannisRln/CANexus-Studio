@@ -16,6 +16,7 @@ use canexus_core::{
     statistics::{summarize, SampleStatistics},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
+use serde::{Deserialize, Serialize};
 
 use crate::signal_store::{
     classify, Freshness, Sample, Series, SignalHub, SignalKey, StoreState, STALE_AFTER_S,
@@ -171,12 +172,38 @@ pub fn pan(view: (f64, f64), fraction: f64) -> (f64, f64) {
 }
 
 /// How several signals share the plot area.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LaneMode {
     /// One frame; every signal is scaled to its own min/max.
     Overlay,
     /// One lane per signal, each normalised to its own min/max.
     Lanes,
+}
+
+/// Machine-local plot preferences, independent of the current data epoch.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlotPreferences {
+    pub(crate) lanes: LaneMode,
+    pub(crate) follow: bool,
+    pub(crate) follow_window: f64,
+}
+
+impl Default for PlotPreferences {
+    fn default() -> Self {
+        Self {
+            lanes: LaneMode::Overlay,
+            follow: true,
+            follow_window: DEFAULT_FOLLOW_WINDOW_S,
+        }
+    }
+}
+
+impl PlotPreferences {
+    pub(crate) fn valid(self) -> bool {
+        (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
+    }
 }
 
 /// User-controlled plot view state.
@@ -220,12 +247,32 @@ impl PlotState {
     pub fn reset_view(&mut self) {
         self.follow = true;
         self.follow_window = DEFAULT_FOLLOW_WINDOW_S;
+        self.reset_session();
+    }
+
+    /// Drops data-specific state without changing saved display preferences.
+    pub(crate) fn reset_session(&mut self) {
         self.view = None;
         self.cursor_t = None;
         self.measurement = None;
         self.pinned_t = None;
         self.inspection = None;
         self.link_status = None;
+    }
+
+    pub(crate) fn preferences(&self) -> PlotPreferences {
+        PlotPreferences {
+            lanes: self.lanes,
+            follow: self.follow,
+            follow_window: self.follow_window,
+        }
+    }
+
+    pub(crate) fn restore_preferences(&mut self, preferences: PlotPreferences) {
+        self.reset_session();
+        self.lanes = preferences.lanes;
+        self.follow = preferences.follow;
+        self.follow_window = preferences.follow_window;
     }
 
     fn sync_generation(&mut self, generation: u64) {
@@ -674,9 +721,7 @@ impl PlotState {
                 if let Some((id, time)) = entry.sample {
                     ui.weak(format!("sample {} s", format_value(time)));
                     if ui.small_button("Inspect sample").clicked() {
-                        if let Some(generation) = self.data_generation {
-                            self.inspection = Some((generation, id));
-                        }
+                        self.inspection = self.data_generation.map(|generation| (generation, id));
                     }
                 }
                 if entry.freshness == Freshness::Stale {
