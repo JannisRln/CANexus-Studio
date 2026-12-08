@@ -466,7 +466,7 @@ struct Panels<'a> {
     trigger_link: Option<TriggerLink>,
     trigger_last: Option<TriggerLink>,
     trigger_jump: &'a mut Option<u64>,
-    plot_jump: &'a mut Option<RawEventId>,
+    plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
 }
@@ -537,20 +537,8 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => {
                 self.signals.show_plot(ui);
-                if let Some(id) = self.signals.take_inspection() {
-                    if self.primary.select_exact_plot_sample(self.snapshot, id) {
-                        *self.inspector_source = Panel::Trace;
-                        self.signals.report_link("Exact frame selected in Trace Inspector.");
-                    } else if self
-                        .comparison
-                        .select_exact_plot_sample(self.comparison_snapshot, id)
-                    {
-                        *self.inspector_source = Panel::ComparisonTrace;
-                        self.signals
-                            .report_link("Exact frame selected in Comparison Trace Inspector.");
-                    } else {
-                        *self.plot_jump = Some(id);
-                    }
+                if let Some(request) = self.signals.take_inspection() {
+                    *self.plot_jump = Some(request);
                     ui.ctx().request_repaint();
                 }
             }
@@ -2679,8 +2667,13 @@ impl App {
     /// Pages an independent chronological view without changing its filters
     /// or silently unfreezing it. The exact source/sequence is checked again
     /// when the asynchronous page is available.
-    fn request_plot_jump(&mut self, snapshot: &Snapshot, id: RawEventId) {
+    fn request_plot_jump(&mut self, snapshot: &Snapshot, request: (u64, RawEventId)) {
         self.pending_plot_jump = None;
+        let (generation, id) = request;
+        if self.signals.data_generation() != Some(generation) {
+            self.signals.report_link("Raw frame navigation cancelled; dataset changed.");
+            return;
+        }
         let retained = snapshot
             .oldest
             .zip(snapshot.newest)
@@ -2707,12 +2700,29 @@ impl App {
                     && !has_active_filters(trace)
             });
         let Some(panel) = target else {
+            // Frozen or filtered views may still inspect an exact frame already
+            // in their displayed page, without changing filters or Follow.
+            let primary = self.frozen[0].as_ref().unwrap_or(snapshot);
+            let comparison = self.frozen[1]
+                .clone()
+                .unwrap_or_else(|| snapshot.comparison_view());
+            if self.layout.contains(&Panel::Trace)
+                && self.trace.select_exact_plot_sample(primary, id)
+            {
+                self.inspector_source = Panel::Trace;
+                self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+                return;
+            }
+            if self.layout.contains(&Panel::ComparisonTrace)
+                && self.comparison_trace.select_exact_plot_sample(&comparison, id)
+            {
+                self.inspector_source = Panel::ComparisonTrace;
+                self.signals.report_link("Exact raw frame selected in Comparison Trace Inspector.");
+                return;
+            }
             self.signals.report_link(
                 "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
             );
-            return;
-        };
-        let Some(generation) = self.signals.data_generation() else {
             return;
         };
         self.show_sequence_in(panel, id.sequence);
@@ -3253,8 +3263,8 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.apply_bookmark_requests(&snapshot);
-        if let Some(id) = plot_jump {
-            self.request_plot_jump(&snapshot, id);
+        if let Some(request) = plot_jump {
+            self.request_plot_jump(&snapshot, request);
             ui.ctx().request_repaint();
         }
         if freeze_toggle == Some(Panel::ComparisonTrace) {
@@ -3842,7 +3852,7 @@ mod tests {
         let other_anchor = SequenceAnchor::Before(42);
         app.comparison_trace.page_anchor = other_anchor;
         let anchor = SequenceAnchor::AtOrAfter(id.sequence);
-        app.request_plot_jump(&snapshot, id);
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), id));
         assert_eq!(app.trace.page_anchor, anchor);
         assert_eq!(app.comparison_trace.page_anchor, other_anchor);
         assert!(!app.trace.controls.get(app.trace.mode).follow);
@@ -3871,13 +3881,13 @@ mod tests {
             source: SourceId::new(id.source.get() + 1),
             sequence: id.sequence,
         };
-        app.request_plot_jump(&snapshot, foreign);
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), foreign));
         snapshot.anchors[0] = SequenceAnchor::AtOrAfter(id.sequence);
         app.poll_plot_jump(&snapshot);
         assert!(app.pending_plot_jump.is_none());
         assert!(app.trace.selected.is_none());
 
-        app.request_plot_jump(&snapshot, id);
+        app.request_plot_jump(&snapshot, (app.signals.data_generation().unwrap(), id));
         app.signals.reset_session();
         app.poll_plot_jump(&snapshot);
         assert!(app.pending_plot_jump.is_none());
