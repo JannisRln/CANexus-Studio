@@ -20,8 +20,8 @@ mod native_renderer;
 mod offline_source;
 mod plot;
 mod plugin_ui;
-mod project_ui;
 mod project_pages;
+mod project_ui;
 mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
@@ -604,9 +604,18 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
             Panel::ProjectWidget(_) => {
                 if let Some(binding) = self.project_bindings.as_deref_mut().and_then(|bindings| {
-                    bindings.iter_mut().find(|binding| binding.panel() == *panel)
+                    bindings
+                        .iter_mut()
+                        .find(|binding| binding.panel() == *panel)
                 }) {
-                    ui.push_id(*panel, |ui| binding.render_extra(ui, self.raw_snapshot, self.canopen_live, self.canopen_capture_active));
+                    ui.push_id(*panel, |ui| {
+                        binding.render_extra(
+                            ui,
+                            self.raw_snapshot,
+                            self.canopen_live,
+                            self.canopen_capture_active,
+                        )
+                    });
                 } else {
                     ui.label("Widget instance unavailable");
                 }
@@ -664,7 +673,11 @@ impl DockContent<Panel> for Panels<'_> {
     }
 
     fn logical_label(&self, panel: &Panel) -> String {
-        if let Some(binding) = self.project_bindings.as_deref().and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel)) {
+        if let Some(binding) = self
+            .project_bindings
+            .as_deref()
+            .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel))
+        {
             return binding.title().to_owned();
         }
         match panel {
@@ -2718,7 +2731,9 @@ impl App {
                 self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
                 self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
-                if self.project.open_project().is_none() && ui.button("Manage workspace panels").clicked() {
+                if self.project.open_project().is_none()
+                    && ui.button("Manage workspace panels").clicked()
+                {
                     self.workspace_panels_open = !self.workspace_panels_open;
                     ui.close();
                 }
@@ -2817,11 +2832,15 @@ impl App {
 
     fn install_open_project_workspace(&mut self) {
         let project = self.project.open_project().map(|project| {
-            (project.definition.workspace.clone(), project.instance.context().project_dir().to_path_buf())
+            (
+                project.definition.workspace.clone(),
+                project.instance.context().project_dir().to_path_buf(),
+            )
         });
         if let Some((model, directory)) = project {
             if self.standalone_workspace.is_none() {
-                self.standalone_workspace = Some((self.layout.clone(), self.current_workspace_views()));
+                self.standalone_workspace =
+                    Some((self.layout.clone(), self.current_workspace_views()));
             }
             self.project_pages = None;
             match project_pages::ProjectPages::open(model, directory) {
@@ -2831,7 +2850,13 @@ impl App {
                     self.layout_message = Some("Project workspace loaded".into());
                 }
                 Err(error) => {
-                    self.install_workspace_page(Layout { root: None, floating: Vec::new() }, project_pages::Views::default());
+                    self.install_workspace_page(
+                        Layout {
+                            root: None,
+                            floating: Vec::new(),
+                        },
+                        project_pages::Views::default(),
+                    );
                     self.layout_message = Some(format!("Unable to display project workspace: {error}. The project layout will not be overwritten."));
                 }
             }
@@ -2849,7 +2874,10 @@ impl App {
             return Ok(());
         }
         let views = self.current_workspace_views();
-        self.project_pages.as_mut().expect("checked above").capture(&self.layout, &views)
+        self.project_pages
+            .as_mut()
+            .expect("checked above")
+            .capture(&self.layout, &views)
     }
 
     fn project_workspace_dirty(&mut self) -> bool {
@@ -2857,13 +2885,23 @@ impl App {
             self.layout_message = Some(format!("Unable to validate project layout: {error}"));
             return true;
         }
-        let saved = self.project.open_project().and_then(|project| project.definition.workspace.as_ref());
-        self.project_pages.as_ref().is_some_and(|pages| pages.dirty(saved))
+        let saved = self
+            .project
+            .open_project()
+            .and_then(|project| project.definition.workspace.as_ref());
+        self.project_pages
+            .as_ref()
+            .is_some_and(|pages| pages.dirty(saved))
     }
 
     fn save_project_workspace(&mut self) {
         let result = self.sync_project_page().and_then(|()| {
-            let model = self.project_pages.as_ref().ok_or("Project workspace unavailable")?.model().clone();
+            let model = self
+                .project_pages
+                .as_ref()
+                .ok_or("Project workspace unavailable")?
+                .model()
+                .clone();
             self.project.request_workspace_save(model)
         });
         self.layout_message = Some(match result {
@@ -2873,8 +2911,13 @@ impl App {
     }
 
     fn restore_project_workspace(&mut self) {
-        let saved = self.project.open_project().and_then(|project| project.definition.workspace.clone());
-        let Some(pages) = &mut self.project_pages else { return; };
+        let saved = self
+            .project
+            .open_project()
+            .and_then(|project| project.definition.workspace.clone());
+        let Some(pages) = &mut self.project_pages else {
+            return;
+        };
         self.layout_message = Some(match pages.restore_saved(saved) {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views);
@@ -2886,14 +2929,19 @@ impl App {
 
     fn apply_page_command(&mut self, command: canexus_project::WorkspaceCommand) {
         let result = self.sync_project_page().and_then(|()| {
-            self.project_pages.as_mut().ok_or("Project workspace unavailable")?.apply(command)
+            self.project_pages
+                .as_mut()
+                .ok_or("Project workspace unavailable")?
+                .apply(command)
         });
         match result {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views);
                 self.layout_message = None;
             }
-            Err(error) => self.layout_message = Some(format!("Unable to change project workspace: {error}")),
+            Err(error) => {
+                self.layout_message = Some(format!("Unable to change project workspace: {error}"))
+            }
         }
     }
 
@@ -2965,10 +3013,11 @@ impl App {
             self.execute_command(CommandId::DockFloatingPanels);
             ui.ctx().request_repaint();
         }
-        if self.project.open_project().is_none() && ui
-            .button("Workspace panels")
-            .on_hover_text("Show or hide the panel-management controls.")
-            .clicked()
+        if self.project.open_project().is_none()
+            && ui
+                .button("Workspace panels")
+                .on_hover_text("Show or hide the panel-management controls.")
+                .clicked()
         {
             self.workspace_panels_open = !self.workspace_panels_open;
         }
@@ -3214,11 +3263,17 @@ impl App {
         if self.project.open_project().is_some() {
             match id {
                 CommandId::SaveLayout | CommandId::RestoreLayout => {
-                    if self.project_pages.is_none() { return Some("The project workspace cannot be displayed safely."); }
-                    if self.project.workspace_busy() { return Some("A project operation is already in progress."); }
+                    if self.project_pages.is_none() {
+                        return Some("The project workspace cannot be displayed safely.");
+                    }
+                    if self.project.workspace_busy() {
+                        return Some("A project operation is already in progress.");
+                    }
                     return None;
                 }
-                CommandId::ResetPanels => return Some("Edit the project page using the widget catalog."),
+                CommandId::ResetPanels => {
+                    return Some("Edit the project page using the widget catalog.")
+                }
                 _ => {}
             }
         }
@@ -3950,7 +4005,11 @@ impl eframe::App for App {
             .into_iter()
             .enumerate()
         {
-            let panel = if index == 0 { Panel::Trace } else { Panel::ComparisonTrace };
+            let panel = if index == 0 {
+                Panel::Trace
+            } else {
+                Panel::ComparisonTrace
+            };
             if self.project_pages.is_some() && !self.layout.contains(&panel) {
                 trace.query.reset();
                 trace.query_active = false;
@@ -4114,7 +4173,8 @@ impl eframe::App for App {
             }
         });
         let page_command = self.project_pages.as_mut().and_then(|pages| {
-            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui)).inner
+            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui))
+                .inner
         });
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -4320,7 +4380,10 @@ impl eframe::App for App {
                 &mut Panels {
                     snapshot: shown,
                     raw_snapshot: &raw_snapshot,
-                    project_bindings: self.project_pages.as_mut().map(|pages| pages.bindings.as_mut_slice()),
+                    project_bindings: self
+                        .project_pages
+                        .as_mut()
+                        .map(|pages| pages.bindings.as_mut_slice()),
                     comparison_snapshot: &comparison_snapshot,
                     frozen,
                     primary: &mut self.trace,

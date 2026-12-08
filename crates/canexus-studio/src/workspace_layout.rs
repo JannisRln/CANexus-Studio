@@ -587,8 +587,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn validate(layout: &Layout<Panel>) -> io::Result<()> {
-    if layout.panels().iter().any(|panel| matches!(**panel, Panel::ProjectWidget(_))) {
-        return Err(invalid("Project widgets must be saved in the project manifest"));
+    if layout
+        .panels()
+        .iter()
+        .any(|panel| matches!(**panel, Panel::ProjectWidget(_)))
+    {
+        return Err(invalid(
+            "Project widgets must be saved in the project manifest",
+        ));
     }
     let mut floating_ids = HashSet::new();
     if layout

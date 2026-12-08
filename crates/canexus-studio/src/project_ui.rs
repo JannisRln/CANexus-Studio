@@ -60,7 +60,9 @@ impl ProjectJob {
             .spawn(move || {
                 let result = absolute_argument(&typed)
                     .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
-                    .and_then(|file| WorkspaceEdit::open_project(&file).map_err(|error| error.to_string()));
+                    .and_then(|file| {
+                        WorkspaceEdit::open_project(&file).map_err(|error| error.to_string())
+                    });
                 let _ = sender.send(result);
             });
         if let Err(error) = spawned {
@@ -204,7 +206,10 @@ impl ProjectUi {
     }
 
     /// Saves the current project's workspace on a worker using the original bytes.
-    pub(crate) fn request_workspace_save(&mut self, model: WorkspaceDefinition) -> Result<(), String> {
+    pub(crate) fn request_workspace_save(
+        &mut self,
+        model: WorkspaceDefinition,
+    ) -> Result<(), String> {
         if self.workspace_busy() {
             return Err("A project operation is already in progress".into());
         }
@@ -227,7 +232,9 @@ impl ProjectUi {
     }
 
     fn poll_workspace_save(&mut self) {
-        let Some(receiver) = &self.workspace_save else { return; };
+        let Some(receiver) = &self.workspace_save else {
+            return;
+        };
         let result = match receiver.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => return,
