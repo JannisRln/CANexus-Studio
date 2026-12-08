@@ -292,7 +292,9 @@ impl SegmentSet {
         }
         if let Some(marker) = marker {
             if super::bus_events::companion_count(directory).ok() != Some(marker.bus_events) {
-                issues.push(SegmentIssue::UnsupportedEntry { name: super::bus_events::NAME.into() });
+                issues.push(SegmentIssue::UnsupportedEntry {
+                    name: super::bus_events::NAME.into(),
+                });
             }
             let found = sealed.len() as u64;
             if marker.segments >= expected {

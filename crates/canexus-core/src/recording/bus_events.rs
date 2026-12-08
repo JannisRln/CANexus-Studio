@@ -33,7 +33,10 @@ pub const QUEUE: usize = 1024;
 pub type BusObservation = Observed<CanBusEvent>;
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid CAN bus event companion")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid CAN bus event companion",
+    )
 }
 
 fn encode(event: BusObservation) -> [u8; RECORD] {
@@ -104,9 +107,8 @@ fn decode(data: [u8; RECORD]) -> io::Result<BusObservation> {
     if data[59..] != [0; 5] {
         return Err(invalid());
     }
-    let u64_at = |offset| {
-        u64::from_le_bytes(data[offset..offset + 8].try_into().expect("fixed field"))
-    };
+    let u64_at =
+        |offset| u64::from_le_bytes(data[offset..offset + 8].try_into().expect("fixed field"));
     let value = match data[55] {
         0 if data[58] == 0 && (data[56] == 10 || data[57] == 0) => {
             let kind = match data[56] {
@@ -188,7 +190,10 @@ impl BusEventReader {
         if !meta.file_type().is_file() {
             return Err(invalid());
         }
-        let bytes = meta.len().checked_sub(MAGIC.len() as u64).ok_or_else(invalid)?;
+        let bytes = meta
+            .len()
+            .checked_sub(MAGIC.len() as u64)
+            .ok_or_else(invalid)?;
         if bytes % RECORD as u64 != 0 {
             return Err(invalid());
         }
@@ -256,7 +261,10 @@ impl BusEventRecorder {
         let sealed = directory.join(NAME);
         let mut output = BufWriter::with_capacity(
             BUFFER,
-            OpenOptions::new().write(true).create_new(true).open(&pending)?,
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pending)?,
         );
         output.write_all(MAGIC)?;
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
@@ -309,16 +317,26 @@ mod tests {
 
     #[test]
     fn typed_events_roundtrip_without_losing_metadata() {
-        let directory = std::env::temp_dir().join(format!("canexus-bus-events-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("canexus-bus-events-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let budget = BatchBudget::new(1_048_576);
         let recorder = BusEventRecorder::start(&directory, &budget).unwrap();
         let values = [
-            CanBusEvent::ErrorFrame { kind: CanErrorKind::Unknown(255) },
-            CanBusEvent::StateChange { state: CanBusState::BusOff, tec: 255, rec: 128 },
+            CanBusEvent::ErrorFrame {
+                kind: CanErrorKind::Unknown(255),
+            },
+            CanBusEvent::StateChange {
+                state: CanBusState::BusOff,
+                tec: 255,
+                rec: 128,
+            },
         ];
         let events = values.map(|value| Observed {
-            id: RawEventId { source: SourceId::new(u64::MAX), sequence: 42 },
+            id: RawEventId {
+                source: SourceId::new(u64::MAX),
+                sequence: 42,
+            },
             channel: ChannelId::new(70_000),
             timestamp: EventTimestamp::new(
                 123,
@@ -341,7 +359,13 @@ mod tests {
             assert_eq!(reader.next_event().unwrap(), Some(event));
         }
         assert_eq!(reader.next_event().unwrap(), None);
-        OpenOptions::new().append(true).open(directory.join(NAME)).unwrap().write_all(&[0]).unwrap();
+        drop(reader);
+        OpenOptions::new()
+            .append(true)
+            .open(directory.join(NAME))
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
         assert!(companion_count(&directory).is_err());
         fs::remove_dir_all(&directory).unwrap();
     }

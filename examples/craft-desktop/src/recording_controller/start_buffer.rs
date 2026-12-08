@@ -180,7 +180,10 @@ impl StartBuffer {
             batches.extend(self.history.drain(..).filter(|batch| {
                 batch.generation == generation && last_ns(batch).is_some_and(|last| last >= cutoff)
             }));
-            let clock = batches.front().and_then(|batch| batch.batch.events().first()).map(|event| event.timestamp.domain);
+            let clock = batches
+                .front()
+                .and_then(|batch| batch.batch.events().first())
+                .map(|event| event.timestamp.domain);
             bus_lost = self.bus_history_lost;
             for event in self.bus_history.drain(..) {
                 match event.timestamp.elapsed_ns() {

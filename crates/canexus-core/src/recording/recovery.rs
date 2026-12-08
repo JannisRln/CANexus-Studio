@@ -604,7 +604,11 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
         recorded: read("recorded=")?,
         filtered: read("filtered=")?,
         bytes: read("bytes=")?,
-        bus_events: if has_bus_events { Some(read("bus_events=")?) } else { None },
+        bus_events: if has_bus_events {
+            Some(read("bus_events=")?)
+        } else {
+            None
+        },
     };
     lines.next().is_none().then_some(counts)
 }

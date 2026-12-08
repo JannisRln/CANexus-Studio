@@ -142,7 +142,11 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
         filtered: field("filtered=")?,
         bytes: field("bytes=")?,
         provenance,
-        bus_events: if has_bus_events { Some(field("bus_events=")?) } else { None },
+        bus_events: if has_bus_events {
+            Some(field("bus_events=")?)
+        } else {
+            None
+        },
     };
     lines.next().is_none().then_some(counts)
 }
@@ -283,7 +287,11 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
             report.unexpected_entries = add(report.unexpected_entries, 1)?;
             continue;
         };
-        if matches!(name, crate::recording::bus_events::NAME | crate::recording::bus_events::PENDING) && kind.is_file() {
+        if matches!(
+            name,
+            crate::recording::bus_events::NAME | crate::recording::bus_events::PENDING
+        ) && kind.is_file()
+        {
             continue;
         }
         if name == super::provenance::NAME && kind.is_file() {
@@ -369,7 +377,8 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
                 && report.damaged_segments == 0
                 && report.pending_segments == 0
                 && report.unexpected_entries == 0
-                && crate::recording::bus_events::companion_count(directory).ok() == Some(marker.bus_events)
+                && crate::recording::bus_events::companion_count(directory).ok()
+                    == Some(marker.bus_events)
                 && !provenance_pending
                 && marker.provenance == provenance_present
                 && (!marker.provenance

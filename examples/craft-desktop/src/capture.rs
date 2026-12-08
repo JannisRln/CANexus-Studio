@@ -32,8 +32,8 @@ use canexus_core::{
     recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
-        CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
-        TypedCaptureInput,
+        CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
+        Subscription, TypedCaptureInput,
     },
     statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
