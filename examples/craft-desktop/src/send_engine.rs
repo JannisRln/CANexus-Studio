@@ -596,6 +596,20 @@ impl TxEngine {
         self.dirty = true;
     }
 
+    /// Refuses the start of one row without touching the scheduler (the
+    /// application service no longer approves transmission on its channel).
+    pub fn refuse_row(&mut self, row: RowId, reason: &str) {
+        self.dirty = true;
+        self.reject(row, reason);
+    }
+
+    /// Refuses the start of one sequence with `reason` (see
+    /// [`Self::refuse_row`]).
+    pub fn refuse_sequence(&mut self, id: SeqId, reason: &str) {
+        self.dirty = true;
+        self.sequences.refuse_start(id, reason, self.now);
+    }
+
     /// Shows a command-level message next to the arm control.
     pub fn note(&mut self, message: &str) {
         self.notice = Some(message.to_owned());
@@ -1014,6 +1028,15 @@ impl TxEngine {
         self.purge_cancelled();
     }
 
+    /// Desktop channel of a running DBC row, if the row is DBC driven.
+    #[must_use]
+    pub fn dbc_row_channel(&self, row: RowId) -> Option<u32> {
+        self.running
+            .get(&row)
+            .and_then(|running| running.dbc.as_ref())
+            .map(|dbc| dbc.channel.get())
+    }
+
     fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
         let Some(running) = self.running.get_mut(&row) else {
             return;
@@ -1280,7 +1303,7 @@ impl TxEngine {
     }
 }
 
-fn job_channel(job: &RowJob) -> ChannelId {
+pub(crate) fn job_channel(job: &RowJob) -> ChannelId {
     match job {
         RowJob::Frame { channel, .. } | RowJob::Dbc { channel, .. } => *channel,
     }
@@ -1360,6 +1383,27 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
             }),
         )),
     }
+}
+
+/// Desktop channels a start command would transmit on, without duplicates.
+/// Commands that cannot start transmission have none.
+#[must_use]
+pub fn start_channels(command: &TxCommand) -> Vec<u32> {
+    let mut channels = Vec::new();
+    match command {
+        TxCommand::Start { job, .. } => channels.push(job_channel(job).get()),
+        TxCommand::SeqStart { def, .. } => {
+            for step in def.steps() {
+                if let SequenceStep::Send { channel, .. } = step {
+                    if !channels.contains(&channel.get()) {
+                        channels.push(channel.get());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    channels
 }
 
 #[cfg(test)]

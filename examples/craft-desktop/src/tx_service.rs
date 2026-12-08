@@ -1,0 +1,1767 @@
+//! Desktop side of the application service's active-operation contract
+//! (DEV-017, DEV-DEC-016, DEV-DEC-021).
+//!
+//! The capture worker owns the [`AppService`]. This module holds everything
+//! the desktop adds around it:
+//!
+//! - [`DesktopTxAuthority`] is the [`TxAuthority`] hook: it applies arm,
+//!   disarm and stop-all to the adapters' transmit handles and tells the
+//!   worker (through [`GateShared`]) when the engine has to follow.
+//! - [`TxGate`] is the GUI client of that service. The Send panel's arm, the
+//!   Vector "Arm TX (real bus)" toggle, Disarm and Stop all go through it, and
+//!   it re-checks the service approval before every start and every worker
+//!   pass. The scheduler and adapter checks stay a second gate.
+//! - [`DesktopTraceProvider`] and [`DesktopProjectInfo`] serve the bounded
+//!   read-only queries of the service.
+//! - [`SdoGate`] gives the virtual CANopen explorer its own approval and the
+//!   operation registry for SDO request/response.
+//!
+//! Nothing here persists an approval and nothing arms by itself (DEV-DEC-016).
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+    },
+    time::{Duration, Instant},
+};
+
+use canexus_core::{
+    app_service::{
+        AppService, ClientHandle, Command, ErrorKind, HostError, OperationId, Origin, Permission,
+        ProjectDetails, ProjectHandle, ProjectInfoProvider, Reply, ResourceInfo, ResourceStatus,
+        Scope, ServiceError, SessionHandle, TraceProvider, TraceQuery, TraceRow, TraceSelector,
+        TxArmRequest, TxAuthority, TxEndpoint, SERVICE_VERSION,
+    },
+    can::CanFrame,
+    event::{EventDirection, Observed},
+    ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    session::{
+        provider::{CaptureProviders, ProviderId},
+        FlushClock, SessionConfig,
+    },
+    trace_query::RetainedView,
+};
+use canexus_hardware::worker::TxHandle;
+use canexus_project::{LoadedProject, ResourceChange, ResourceStatus as FileStatus};
+
+use crate::{
+    hardware_source::{describe_tx_fault, HardwareRequest},
+    send_engine::{TxEngine, TxTarget, VIRTUAL_CHANNELS},
+};
+
+/// How long the GUI client of one capture stays connected. An approval ends
+/// with its client, so a longer arm is dropped and reflected in the engine.
+const GUI_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
+/// A lease that ends within this margin is renewed by the next arm.
+const LEASE_MARGIN: Duration = Duration::from_secs(60);
+
+/// The adapter side of arming for one hardware channel, abstracted so tests
+/// need no driver. [`TxHandle`] implements it.
+pub trait AdapterPort: Send + Sync {
+    /// Arms the adapter queue; the text names the refusal.
+    fn arm(&self) -> Result<(), String>;
+    /// Disarms immediately; always possible.
+    fn disarm(&self);
+}
+
+impl AdapterPort for TxHandle {
+    fn arm(&self) -> Result<(), String> {
+        TxHandle::arm(self).map_err(describe_tx_fault)
+    }
+
+    fn disarm(&self) {
+        TxHandle::disarm(self);
+    }
+}
+
+struct Port {
+    endpoint: TxEndpoint,
+    handle: Arc<dyn AdapterPort>,
+}
+
+/// State shared between the service's [`TxAuthority`] hook and the worker.
+#[derive(Default)]
+pub struct GateShared {
+    ports: Mutex<Vec<Port>>,
+    /// The service disarmed something; the engine must follow.
+    disarmed: AtomicBool,
+}
+
+impl GateShared {
+    /// Registers the transmit handle of one hardware channel for `endpoint`.
+    pub fn add_port(&self, endpoint: TxEndpoint, handle: Arc<dyn AdapterPort>) {
+        self.ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Port { endpoint, handle });
+    }
+
+    /// Forgets every adapter handle (the device was closed).
+    pub fn clear_ports(&self) {
+        self.ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn take_disarmed(&self) -> bool {
+        self.disarmed.swap(false, Ordering::SeqCst)
+    }
+
+    fn disarm_endpoint(&self, endpoint: Option<TxEndpoint>) {
+        for port in self
+            .ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|port| endpoint.is_none_or(|e| e == port.endpoint))
+        {
+            port.handle.disarm();
+        }
+        self.disarmed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// [`TxAuthority`] of the desktop: applies the service's decisions to the
+/// adapters. Disarm and stop-all are idempotent and tolerate an endpoint that
+/// was never armed or only partly armed.
+pub struct DesktopTxAuthority {
+    shared: Arc<GateShared>,
+}
+
+impl DesktopTxAuthority {
+    /// An authority over the handles registered in `shared`.
+    #[must_use]
+    pub const fn new(shared: Arc<GateShared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl TxAuthority for DesktopTxAuthority {
+    fn arm(&mut self, request: TxArmRequest) -> Result<(), HostError> {
+        // A virtual endpoint has no adapter queue: the engine is its only
+        // transmit path and follows the service state through the gate.
+        let ports = self
+            .shared
+            .ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut armed: Vec<&Port> = Vec::new();
+        for port in ports
+            .iter()
+            .filter(|port| port.endpoint == request.endpoint)
+        {
+            if let Err(reason) = port.handle.arm() {
+                for done in armed {
+                    done.handle.disarm();
+                }
+                port.handle.disarm();
+                return Err(HostError(reason));
+            }
+            armed.push(port);
+        }
+        if armed.is_empty() && matches!(request.endpoint, TxEndpoint::Physical(_)) {
+            return Err(HostError("The hardware channel is not open".into()));
+        }
+        Ok(())
+    }
+
+    fn disarm(&mut self, _session: SessionHandle, endpoint: TxEndpoint) {
+        self.shared.disarm_endpoint(Some(endpoint));
+    }
+
+    fn stop_all(&mut self, _project: ProjectHandle) {
+        self.shared.disarm_endpoint(None);
+    }
+}
+
+/// Text of a refused service call for the panel.
+fn describe(error: &ServiceError) -> String {
+    match error {
+        ServiceError::Host(HostError(text)) => text.clone(),
+        other => format!("refused by the application service ({:?})", other.kind()),
+    }
+}
+
+/// The GUI client of one capture session's service. All methods take the
+/// service explicitly: the worker owns both.
+pub struct TxGate {
+    project: ProjectHandle,
+    session: SessionHandle,
+    /// Distinct transmit-capable endpoints, armed all-or-nothing.
+    endpoints: Vec<TxEndpoint>,
+    /// Desktop channel to its endpoint.
+    channels: Vec<(u32, TxEndpoint)>,
+    client: Option<(ClientHandle, Instant)>,
+    shared: Arc<GateShared>,
+    /// Whether the service believes every endpoint is armed.
+    armed: bool,
+}
+
+impl TxGate {
+    /// A gate for the endpoints of `target`. `request` is the hardware
+    /// request of a physical capture (its transmit-capable channels).
+    #[must_use]
+    pub fn new(
+        project: ProjectHandle,
+        session: SessionHandle,
+        target: &TxTarget,
+        request: Option<&HardwareRequest>,
+        shared: Arc<GateShared>,
+    ) -> Self {
+        let mut channels: Vec<(u32, TxEndpoint)> = Vec::new();
+        match (target, request) {
+            (TxTarget::Physical { .. }, Some(request)) => {
+                for channel in request.channels.iter().filter(|c| c.transmit()) {
+                    channels.push((
+                        channel.desktop_channel,
+                        TxEndpoint::Physical(channel.endpoint()),
+                    ));
+                }
+            }
+            (TxTarget::Virtual, _) => {
+                for channel in VIRTUAL_CHANNELS {
+                    channels.push((channel, TxEndpoint::Virtual(channel)));
+                }
+            }
+            (TxTarget::Physical { .. }, None) => {}
+        }
+        let mut endpoints: Vec<TxEndpoint> = Vec::new();
+        for (_, endpoint) in &channels {
+            if !endpoints.contains(endpoint) {
+                endpoints.push(*endpoint);
+            }
+        }
+        Self {
+            project,
+            session,
+            endpoints,
+            channels,
+            client: None,
+            shared,
+            armed: false,
+        }
+    }
+
+    /// The GUI client, once it connected (an arm connects it).
+    #[must_use]
+    pub fn client(&self) -> Option<ClientHandle> {
+        self.client.map(|(client, _)| client)
+    }
+
+    /// Whether the service holds every endpoint armed for this gate.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn ensure_client(&mut self, service: &mut AppService) -> Result<ClientHandle, String> {
+        let now = Instant::now();
+        if let Some((client, end)) = self.client {
+            if end > now + LEASE_MARGIN {
+                return Ok(client);
+            }
+            service.disconnect(client);
+            self.client = None;
+        }
+        let end = now + GUI_LEASE;
+        let client = service
+            .connect(self.project, Origin::Gui, end)
+            .map_err(|error| describe(&error))?;
+        self.client = Some((client, end));
+        Ok(client)
+    }
+
+    /// The user's explicit arm: grants the exact approvals to the GUI client
+    /// and arms every endpoint through the service, all or none. Returns the
+    /// refusal text when the service or an adapter refuses; nothing stays
+    /// armed then.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal.
+    pub fn arm(&mut self, service: &mut AppService) -> Result<(), String> {
+        if self.endpoints.is_empty() {
+            return Err(
+                "Every hardware channel is listen-only; restart the capture as Receive + Transmit"
+                    .into(),
+            );
+        }
+        let client = self.ensure_client(service)?;
+        let scope = Scope::Session(self.session);
+        let result = self.arm_endpoints(service, client, scope);
+        if result.is_err() {
+            self.disarm(service);
+        } else {
+            self.armed = true;
+            self.shared.take_disarmed();
+        }
+        result
+    }
+
+    /// The worker's handling of an explicit `Arm(true)`: first reconcile
+    /// with the engine, then drop any arm the service still holds, so a
+    /// stale armed state (for example after a bridge self-disarm that the
+    /// worker has not seen yet) can never hide that the adapters need to be
+    /// armed again. The arm that follows always reaches the adapters.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; nothing stays armed then.
+    pub fn arm_fresh(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) -> Result<(), String> {
+        self.reconcile(service, engine, now);
+        if self.armed {
+            self.disarm(service);
+        }
+        self.arm(service)
+    }
+
+    fn arm_endpoints(
+        &self,
+        service: &mut AppService,
+        client: ClientHandle,
+        scope: Scope,
+    ) -> Result<(), String> {
+        for &endpoint in &self.endpoints {
+            for permission in [
+                Permission::ArmTransmit(endpoint),
+                Permission::Transmit(endpoint),
+            ] {
+                service
+                    .grant(client, scope, permission)
+                    .map_err(|error| describe(&error))?;
+            }
+        }
+        for &endpoint in &self.endpoints {
+            service
+                .dispatch(
+                    client,
+                    SERVICE_VERSION,
+                    Command::ArmTransmit {
+                        session: self.session,
+                        endpoint,
+                    },
+                )
+                .map_err(|error| describe(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Disarms every endpoint through the service. If the GUI client cannot
+    /// do it (expired, gone) the owner stop-all runs instead, so this always
+    /// ends disarmed.
+    pub fn disarm(&mut self, service: &mut AppService) {
+        let by_client = self.client().is_some_and(|client| {
+            self.endpoints.iter().all(|&endpoint| {
+                service
+                    .dispatch(
+                        client,
+                        SERVICE_VERSION,
+                        Command::DisarmTransmit {
+                            session: self.session,
+                            endpoint,
+                        },
+                    )
+                    .is_ok()
+            })
+        });
+        if !by_client {
+            service.stop_all_tx(self.project);
+        }
+        self.armed = false;
+        self.shared.take_disarmed();
+    }
+
+    /// Central stop through the service, with the owner stop as fallback. It
+    /// always ends disarmed (the service defines stop-all that way).
+    pub fn stop_all(&mut self, service: &mut AppService) {
+        let by_client = self.client().is_some_and(|client| {
+            service
+                .dispatch(client, SERVICE_VERSION, Command::StopAllTx(self.project))
+                .is_ok()
+        });
+        if !by_client {
+            service.stop_all_tx(self.project);
+        }
+        self.armed = false;
+        self.shared.take_disarmed();
+    }
+
+    fn endpoint_of(&self, channel: u32) -> Option<TxEndpoint> {
+        self.channels
+            .iter()
+            .find(|(c, _)| *c == channel)
+            .map(|(_, endpoint)| *endpoint)
+    }
+
+    /// Dispatch-time check before a row, sequence or trigger start: the
+    /// service must still approve `Transmit` on the endpoint of every channel.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; nothing was started.
+    pub fn check_start(&self, service: &AppService, channels: &[u32]) -> Result<(), String> {
+        let Some(client) = self.client() else {
+            return Err("Transmission is not authorized by the application service".into());
+        };
+        for &channel in channels {
+            let Some(endpoint) = self.endpoint_of(channel) else {
+                return Err(format!("CAN {} has no transmit endpoint", channel + 1));
+            };
+            service
+                .verify_approval(client, self.session, Permission::Transmit(endpoint))
+                .map_err(|error| {
+                    format!(
+                        "Transmit on CAN {} is not approved by the application service ({:?})",
+                        channel + 1,
+                        error.kind()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Keeps engine and service in step; call once per worker pass, before
+    /// the engine emits.
+    ///
+    /// - Expired clients are swept (their approvals end).
+    /// - A disarm made inside the service (expiry, revoke, session end)
+    ///   disarms the engine.
+    /// - An engine that disarmed itself (fault, bus-off, disconnect) revokes
+    ///   the approvals, so `active_approvals()` matches reality.
+    /// - A revoked `Transmit` approval stops all further emission.
+    ///
+    /// Returns whether anything changed.
+    pub fn reconcile(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) -> bool {
+        service.sweep_expired();
+        let mut changed = false;
+        if self.shared.take_disarmed() && self.armed {
+            // One endpoint was disarmed inside the service: the transmit
+            // state is all-or-nothing, so disarm the others, their approvals
+            // and their adapters too (idempotent).
+            self.disarm(service);
+            if engine.is_armed() {
+                engine.force_disarm("Transmission was disarmed by the application service", now);
+            }
+            changed = true;
+        }
+        if self.armed {
+            if !engine.is_armed() {
+                self.disarm(service);
+                changed = true;
+            } else if let Err(reason) = self.check_start(service, &self.all_channels()) {
+                self.disarm(service);
+                engine.force_disarm(&format!("{reason}. Transmission was disarmed."), now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn all_channels(&self) -> Vec<u32> {
+        self.channels.iter().map(|(channel, _)| *channel).collect()
+    }
+
+    /// Ends the gate's client (capture end). Approvals are revoked by the
+    /// service when the session stops; this also drops the client.
+    pub fn close(&mut self, service: &mut AppService) {
+        if self.armed {
+            self.disarm(service);
+        }
+        if let Some((client, _)) = self.client.take() {
+            service.disconnect(client);
+        }
+    }
+}
+
+/// Dispatch-time start check, abstracted so the trigger dispatcher needs no
+/// service type.
+pub trait StartGate {
+    /// Whether a start on `channels` may go ahead.
+    ///
+    /// # Errors
+    ///
+    /// The refusal shown to the user.
+    fn allow(&mut self, channels: &[u32]) -> Result<(), String>;
+}
+
+/// A [`StartGate`] backed by the live service.
+pub struct ServiceStartGate<'a> {
+    /// The worker's gate.
+    pub gate: &'a TxGate,
+    /// The worker's service.
+    pub service: &'a AppService,
+}
+
+impl StartGate for ServiceStartGate<'_> {
+    fn allow(&mut self, channels: &[u32]) -> Result<(), String> {
+        self.gate.check_start(self.service, channels)
+    }
+}
+
+/// Retained Trace history published for one query at a time.
+#[derive(Clone, Default)]
+pub struct TraceView(Arc<Mutex<Option<RetainedView<CanFrame>>>>);
+
+impl TraceView {
+    /// Publishes a view of the retained history (cheap: batch handles).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set(&self, view: Option<RetainedView<CanFrame>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = view;
+    }
+}
+
+/// [`TraceProvider`] over the worker's retained history. The worker publishes
+/// a [`RetainedView`] right before it dispatches a query and drops it after,
+/// so no batch stays pinned and the history is never locked.
+pub struct DesktopTraceProvider {
+    view: TraceView,
+}
+
+impl DesktopTraceProvider {
+    /// A provider reading the view published in `view`.
+    #[must_use]
+    pub const fn new(view: TraceView) -> Self {
+        Self { view }
+    }
+}
+
+fn row_of(event: &Observed<CanFrame>) -> TraceRow {
+    let resolution = event.timestamp.resolution;
+    let nanoseconds = u128::from(event.timestamp.ticks) * u128::from(resolution.numerator_ns())
+        / u128::from(resolution.denominator());
+    TraceRow {
+        sequence: event.id.sequence,
+        source: event.id.source,
+        timestamp_ns: u64::try_from(nanoseconds).unwrap_or(u64::MAX),
+        kind: u32::from(event.direction == EventDirection::Tx),
+        data: event.value.data().to_vec(),
+        truncated: false,
+    }
+}
+
+impl TraceProvider for DesktopTraceProvider {
+    fn query(
+        &self,
+        _session: SessionHandle,
+        query: TraceQuery,
+        max_rows: usize,
+    ) -> Result<Vec<TraceRow>, HostError> {
+        let guard = self.view.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(view) = guard.as_ref() else {
+            return Err(HostError("No retained Trace history is available".into()));
+        };
+        let mut events = view
+            .batches()
+            .iter()
+            .flat_map(|batch| batch.events().iter());
+        let mut rows: Vec<TraceRow> = Vec::new();
+        match query.selector {
+            TraceSelector::Range { first, last } => {
+                for event in events {
+                    if event.id.sequence > last || rows.len() >= max_rows {
+                        break;
+                    }
+                    if event.id.sequence >= first {
+                        rows.push(row_of(event));
+                    }
+                }
+            }
+            TraceSelector::After { anchor } => {
+                for event in events.filter(|e| e.id.sequence > anchor).take(max_rows) {
+                    rows.push(row_of(event));
+                }
+            }
+            TraceSelector::Before { anchor } => {
+                let mut tail: std::collections::VecDeque<TraceRow> =
+                    std::collections::VecDeque::with_capacity(max_rows.min(1024));
+                for event in events.take_while(|e| e.id.sequence < anchor) {
+                    if tail.len() == max_rows {
+                        tail.pop_front();
+                    }
+                    tail.push_back(row_of(event));
+                }
+                rows.extend(tail);
+            }
+            TraceSelector::Newest => {
+                let mut tail: std::collections::VecDeque<TraceRow> =
+                    std::collections::VecDeque::with_capacity(max_rows.min(1024));
+                for event in &mut events {
+                    if tail.len() == max_rows {
+                        tail.pop_front();
+                    }
+                    tail.push_back(row_of(event));
+                }
+                rows.extend(tail);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+/// Facts about the open project, published by the UI thread when a project
+/// loads or its resources change. One desktop process has one open project.
+#[derive(Clone, Default)]
+pub struct ProjectFacts(Arc<Mutex<Option<ProjectDetails>>>);
+
+impl ProjectFacts {
+    /// Replaces the published facts (`None`: no project open).
+    pub fn publish(&self, details: Option<ProjectDetails>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = details;
+    }
+
+    /// Publishes the resources and status of a loaded project; resources
+    /// whose file changed since load are `Stale`.
+    pub fn publish_project(&self, project: &LoadedProject, changes: &[ResourceChange]) {
+        let resources = project
+            .resources
+            .iter()
+            .map(|resource| ResourceInfo {
+                kind: format!("{:?}", resource.kind).to_lowercase(),
+                path: resource.expression.clone(),
+                status: if changes
+                    .iter()
+                    .any(|c| c.kind == resource.kind && c.index == resource.index)
+                {
+                    ResourceStatus::Stale
+                } else if resource.status == FileStatus::Present {
+                    ResourceStatus::Present
+                } else if resource.status == FileStatus::Missing {
+                    ResourceStatus::Missing
+                } else {
+                    ResourceStatus::Invalid
+                },
+            })
+            .collect();
+        self.publish(Some(ProjectDetails {
+            name: project.definition.name.clone(),
+            resources,
+        }));
+    }
+
+    fn current(&self) -> Option<ProjectDetails> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The process-wide project facts the capture workers report.
+#[must_use]
+pub fn project_facts() -> ProjectFacts {
+    static FACTS: OnceLock<ProjectFacts> = OnceLock::new();
+    FACTS.get_or_init(ProjectFacts::default).clone()
+}
+
+/// [`ProjectInfoProvider`] over [`ProjectFacts`].
+pub struct DesktopProjectInfo {
+    facts: ProjectFacts,
+}
+
+impl DesktopProjectInfo {
+    /// A provider reporting `facts`.
+    #[must_use]
+    pub const fn new(facts: ProjectFacts) -> Self {
+        Self { facts }
+    }
+}
+
+impl ProjectInfoProvider for DesktopProjectInfo {
+    fn project_info(&self, _project: ProjectHandle) -> Result<ProjectDetails, HostError> {
+        Ok(self.facts.current().unwrap_or_else(|| ProjectDetails {
+            name: "(no project open)".to_owned(),
+            resources: Vec::new(),
+        }))
+    }
+}
+
+/// Authority of the explorer's local session: it has no adapter, so arming
+/// only records the service state.
+struct LocalAuthority;
+
+impl TxAuthority for LocalAuthority {
+    fn arm(&mut self, _request: TxArmRequest) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn disarm(&mut self, _session: SessionHandle, _endpoint: TxEndpoint) {}
+
+    fn stop_all(&mut self, _project: ProjectHandle) {}
+}
+
+/// A dispatched SDO request. The scope pins the session generation, so a
+/// response after revocation or a session change is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SdoTicket {
+    operation: OperationId,
+    scope: Scope,
+}
+
+struct SdoSession {
+    service: AppService,
+    client: ClientHandle,
+    project: ProjectHandle,
+    session: SessionHandle,
+    endpoint: TxEndpoint,
+}
+
+/// Approval and operation registry of the virtual CANopen explorer.
+///
+/// The explorer works without a capture, so its approval lives in a small
+/// service of its own with an internal virtual session. The user's
+/// "Authorize virtual NMT and SDO" is the explicit owner action: it grants
+/// `ArmTransmit`, `Transmit` (NMT) and `DiagnosticRequest` (SDO) for one
+/// virtual endpoint and arms it. Each SDO request is an operation; its
+/// response is delivered under the scope it started in.
+#[derive(Default)]
+pub struct SdoGate {
+    inner: Option<SdoSession>,
+}
+
+impl SdoGate {
+    /// A gate without approval.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    /// The user authorizes virtual NMT and SDO.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; nothing is approved then.
+    pub fn approve(&mut self) -> Result<(), String> {
+        if self.inner.is_some() {
+            return Ok(());
+        }
+        let ingest = IngestConfig::new(1, 1, 1).map_err(|error| format!("{error:?}"))?;
+        let bytes =
+            BoundedIngest::<CanFrame>::batch_bytes(ingest).map_err(|error| format!("{error:?}"))?;
+        let config = SessionConfig {
+            ingest,
+            flush_after: Duration::from_millis(1),
+            stop_grace: Duration::from_millis(1),
+            clock: FlushClock::Manual,
+        };
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            config,
+            BatchBudget::new(bytes),
+        );
+        service.set_tx_authority(Box::new(LocalAuthority));
+        let source = canexus_core::SourceId::new(1);
+        let project = service
+            .open_project(&[source])
+            .map_err(|error| describe(&error))?;
+        let client = service
+            .connect(project, Origin::Gui, Instant::now() + GUI_LEASE)
+            .map_err(|error| describe(&error))?;
+        service
+            .grant(
+                client,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .map_err(|error| describe(&error))?;
+        let Reply::Started(session) = service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .map_err(|error| describe(&error))?
+        else {
+            return Err("unexpected service reply".into());
+        };
+        let endpoint = TxEndpoint::Virtual(0);
+        let scope = Scope::Session(session);
+        let armed = [
+            Permission::ArmTransmit(endpoint),
+            Permission::Transmit(endpoint),
+            Permission::DiagnosticRequest(endpoint),
+        ]
+        .into_iter()
+        .try_for_each(|permission| service.grant(client, scope, permission))
+        .and_then(|()| {
+            service.dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::ArmTransmit { session, endpoint },
+            )
+        });
+        if let Err(error) = armed {
+            let _ = service.stop_capture(session);
+            return Err(describe(&error));
+        }
+        self.inner = Some(SdoSession {
+            service,
+            client,
+            project,
+            session,
+            endpoint,
+        });
+        Ok(())
+    }
+
+    /// Revokes the approval and ends the internal session (the service
+    /// disarms and drops every approval and operation).
+    pub fn revoke(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            let _ = inner.service.dispatch(
+                inner.client,
+                SERVICE_VERSION,
+                Command::StopAllTx(inner.project),
+            );
+            let _ = inner.service.stop_capture(inner.session);
+            inner.service.close_project(inner.project);
+        }
+    }
+
+    /// Whether `permission` is still approved right now.
+    #[must_use]
+    pub fn is_approved(&self, diagnostic: bool) -> bool {
+        self.inner.as_ref().is_some_and(|inner| {
+            let permission = if diagnostic {
+                Permission::DiagnosticRequest(inner.endpoint)
+            } else {
+                Permission::Transmit(inner.endpoint)
+            };
+            inner
+                .service
+                .verify_approval(inner.client, inner.session, permission)
+                .is_ok()
+        })
+    }
+
+    /// Starts one SDO request as an operation.
+    ///
+    /// # Errors
+    ///
+    /// The approval was revoked or a service limit was reached.
+    pub fn begin(&mut self) -> Result<SdoTicket, ErrorKind> {
+        let inner = self.inner.as_mut().ok_or(ErrorKind::PermissionDenied)?;
+        let scope = Scope::Session(inner.session);
+        let permission = Permission::DiagnosticRequest(inner.endpoint);
+        let operation = inner
+            .service
+            .begin_operation(inner.client, SERVICE_VERSION, scope, permission)
+            .map_err(|error| error.kind())?;
+        inner
+            .service
+            .start_operation(inner.client, operation)
+            .map_err(|error| error.kind())?;
+        Ok(SdoTicket { operation, scope })
+    }
+
+    /// Delivers the response. A stale ticket (approval revoked, session
+    /// replaced) is refused and the response is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The response was stale.
+    pub fn complete(&mut self, ticket: SdoTicket, response: Vec<u8>) -> Result<(), ErrorKind> {
+        let inner = self.inner.as_mut().ok_or(ErrorKind::StaleHandle)?;
+        inner
+            .service
+            .complete_operation(ticket.operation, ticket.scope, response)
+            .map_err(|error| error.kind())
+    }
+
+    /// Reports a failed request. Stale tickets are ignored.
+    pub fn fail(&mut self, ticket: SdoTicket, kind: ErrorKind) {
+        if let Some(inner) = self.inner.as_mut() {
+            let _ = inner
+                .service
+                .fail_operation(ticket.operation, ticket.scope, kind);
+        }
+    }
+
+    /// The service, for tests that revoke as the owner.
+    #[cfg(test)]
+    pub fn service_mut(&mut self) -> Option<(&mut AppService, ClientHandle, SessionHandle)> {
+        self.inner
+            .as_mut()
+            .map(|inner| (&mut inner.service, inner.client, inner.session))
+    }
+}
+
+impl Drop for SdoGate {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    use canexus_core::{
+        app_service::{PhysicalStartError, PhysicalStartRequest, PhysicalStarter},
+        can::{CanFrameFlags, CanId},
+        event::ChannelId,
+        session::{
+            provider::{StartedProvider, Transport},
+            CaptureSession,
+        },
+        transmit::sequence::{SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout},
+        trigger::{Condition, FrameCondition, IdMatch},
+        SourceId,
+    };
+    use canexus_hardware::{Device, OpenMode, Timing};
+
+    use super::*;
+    use crate::{
+        hardware_source::{ChannelRequest, DriverSource, VECTOR_BACKEND},
+        send_engine::{RowJob, Schedule, TxCommand},
+    };
+
+    const SOURCE: SourceId = SourceId::new(1);
+
+    struct FakePort {
+        armed: AtomicBool,
+        refuse: AtomicBool,
+        arms: AtomicUsize,
+    }
+
+    impl FakePort {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                armed: AtomicBool::new(false),
+                refuse: AtomicBool::new(false),
+                arms: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl AdapterPort for FakePort {
+        fn arm(&self) -> Result<(), String> {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err("The channel was opened listen-only".into());
+            }
+            self.arms.fetch_add(1, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn disarm(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeStarter;
+
+    impl PhysicalStarter for FakeStarter {
+        fn backend(&self) -> &'static str {
+            VECTOR_BACKEND
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Can
+        }
+
+        fn start(
+            &self,
+            request: PhysicalStartRequest<'_>,
+        ) -> Result<StartedProvider, PhysicalStartError> {
+            CaptureSession::start(request.config, request.budget, request.sources)
+                .map(StartedProvider::Can)
+                .map_err(|error| PhysicalStartError(format!("{error:?}")))
+        }
+    }
+
+    fn config() -> SessionConfig {
+        SessionConfig {
+            ingest: IngestConfig::new(4, 4, 1).unwrap(),
+            flush_after: Duration::from_millis(15),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::RealTime,
+        }
+    }
+
+    fn physical_request(modes: &[OpenMode]) -> HardwareRequest {
+        HardwareRequest {
+            driver: DriverSource::Shim(PathBuf::from("unused")),
+            channels: modes
+                .iter()
+                .zip(0_u32..)
+                .map(|(&mode, desktop_channel)| ChannelRequest {
+                    device: Device {
+                        channel: 42 + desktop_channel,
+                        device_id: 123,
+                        controller: 1,
+                        capabilities: 1,
+                    },
+                    timing: Timing {
+                        nominal_bitrate: 500_000,
+                        ..Timing::default()
+                    },
+                    mode,
+                    desktop_channel,
+                })
+                .collect(),
+        }
+    }
+
+    struct Rig {
+        service: AppService,
+        gate: TxGate,
+        engine: TxEngine,
+        project: ProjectHandle,
+        session: SessionHandle,
+        ports: Vec<Arc<FakePort>>,
+    }
+
+    fn open_service() -> (AppService, ProjectHandle, ClientHandle, Arc<GateShared>) {
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            config(),
+            BatchBudget::new(1 << 20),
+        );
+        let shared = Arc::new(GateShared::default());
+        service.set_tx_authority(Box::new(DesktopTxAuthority::new(Arc::clone(&shared))));
+        let project = service.open_project(&[SOURCE]).unwrap();
+        let starter = service
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        (service, project, starter, shared)
+    }
+
+    fn virtual_rig() -> Rig {
+        let (mut service, project, starter, shared) = open_service();
+        service
+            .grant(
+                starter,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                starter,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("start")
+        };
+        let gate = TxGate::new(
+            project,
+            session,
+            &TxTarget::Virtual,
+            None,
+            Arc::clone(&shared),
+        );
+        Rig {
+            service,
+            gate,
+            engine: TxEngine::new(),
+            project,
+            session,
+            ports: Vec::new(),
+        }
+    }
+
+    fn physical_rig(modes: &[OpenMode]) -> Rig {
+        let request = physical_request(modes);
+        let (mut service, project, starter, shared) = open_service();
+        service.register_physical(Box::new(FakeStarter)).unwrap();
+        let selection = request.selection().unwrap();
+        for endpoint in selection.endpoints() {
+            service
+                .grant(
+                    starter,
+                    Scope::Project(project),
+                    Permission::StartPhysical(*endpoint),
+                )
+                .unwrap();
+        }
+        let Reply::Started(session) = service
+            .dispatch(
+                starter,
+                SERVICE_VERSION,
+                Command::StartPhysical { project, selection },
+            )
+            .unwrap()
+        else {
+            panic!("start")
+        };
+        let mut ports = Vec::new();
+        for channel in request.channels.iter().filter(|c| c.transmit()) {
+            let port = FakePort::new();
+            shared.add_port(TxEndpoint::Physical(channel.endpoint()), port.clone());
+            ports.push(port);
+        }
+        let target = request.target();
+        let gate = TxGate::new(
+            project,
+            session,
+            &target,
+            Some(&request),
+            Arc::clone(&shared),
+        );
+        Rig {
+            service,
+            gate,
+            engine: TxEngine::new(),
+            project,
+            session,
+            ports,
+        }
+    }
+
+    impl Rig {
+        /// The worker's arm: service first, then the engine.
+        fn arm(&mut self) -> Result<(), String> {
+            match self.gate.arm(&mut self.service) {
+                Ok(()) => {
+                    self.engine.apply(TxCommand::Arm(true), Duration::ZERO);
+                    Ok(())
+                }
+                Err(reason) => {
+                    self.engine.refuse_arm(&reason);
+                    Err(reason)
+                }
+            }
+        }
+
+        fn frame_job(channel: u32) -> RowJob {
+            RowJob::Frame {
+                channel: ChannelId::new(channel),
+                frame: CanFrame::new(
+                    CanId::standard(0x321).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[1],
+                )
+                .unwrap(),
+                schedule: Schedule::OneShot,
+            }
+        }
+    }
+
+    #[test]
+    fn arm_through_the_service_allows_transmit_and_lists_the_approvals() {
+        let mut rig = virtual_rig();
+        assert!(
+            rig.gate.check_start(&rig.service, &[0]).is_err(),
+            "not armed yet"
+        );
+        rig.arm().unwrap();
+        assert!(rig.gate.is_armed() && rig.engine.is_armed());
+        rig.gate.check_start(&rig.service, &[0, 1]).unwrap();
+        let approvals = rig.service.active_approvals();
+        // ArmTransmit and Transmit for both virtual endpoints, all armed.
+        assert_eq!(approvals.len(), 4);
+        assert!(approvals.iter().all(|a| a.armed && a.origin == Origin::Gui));
+        assert_eq!(rig.service.armed_endpoints(rig.session).len(), 2);
+        rig.engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: Rig::frame_job(0),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(rig.engine.step(Duration::from_millis(1), 8).len(), 1);
+    }
+
+    #[test]
+    fn transmit_without_arm_is_refused_by_the_service() {
+        let mut rig = virtual_rig();
+        assert!(rig.gate.check_start(&rig.service, &[0]).is_err());
+        assert!(rig.service.active_approvals().is_empty());
+        // A client that holds only a Transmit grant still cannot transmit
+        // while the endpoint is not armed.
+        let client = rig
+            .service
+            .connect(
+                rig.project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        let endpoint = TxEndpoint::Virtual(0);
+        rig.service
+            .grant(
+                client,
+                Scope::Session(rig.session),
+                Permission::Transmit(endpoint),
+            )
+            .unwrap();
+        assert!(rig
+            .service
+            .verify_approval(client, rig.session, Permission::Transmit(endpoint))
+            .is_err());
+        // A channel that is not a transmit endpoint has no approval either.
+        rig.arm().unwrap();
+        assert!(rig.gate.check_start(&rig.service, &[7]).is_err());
+    }
+
+    #[test]
+    fn a_refusing_adapter_arms_nothing_all_or_nothing() {
+        let mut rig = physical_rig(&[OpenMode::Transmit, OpenMode::Transmit]);
+        rig.ports[1].refuse.store(true, Ordering::SeqCst);
+        let reason = rig.arm().unwrap_err();
+        assert!(reason.contains("listen-only"), "{reason}");
+        assert!(rig.ports.iter().all(|p| !p.armed.load(Ordering::SeqCst)));
+        assert!(!rig.engine.is_armed());
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(rig.service.active_approvals().is_empty());
+        // The user can try again once the adapter accepts.
+        rig.ports[1].refuse.store(false, Ordering::SeqCst);
+        rig.arm().unwrap();
+        assert!(rig.ports.iter().all(|p| p.armed.load(Ordering::SeqCst)));
+        assert_eq!(rig.service.armed_endpoints(rig.session).len(), 2);
+    }
+
+    #[test]
+    fn a_listen_only_capture_cannot_be_armed() {
+        let mut rig = physical_rig(&[OpenMode::ListenOnly]);
+        let reason = rig.arm().unwrap_err();
+        assert!(reason.contains("listen-only"), "{reason}");
+        assert!(rig.service.active_approvals().is_empty());
+    }
+
+    #[test]
+    fn bus_off_disarm_revokes_the_service_approvals() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        assert_eq!(rig.service.active_approvals().len(), 2);
+        // The bridge disarms the engine on bus-off, fault or disconnect.
+        rig.engine.force_disarm(
+            "Hardware TX: bus-off. Transmission was disarmed.",
+            Duration::ZERO,
+        );
+        assert!(rig
+            .gate
+            .reconcile(&mut rig.service, &mut rig.engine, Duration::ZERO));
+        assert!(
+            rig.service.active_approvals().is_empty(),
+            "approvals match reality"
+        );
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+        assert!(rig.gate.check_start(&rig.service, &[0]).is_err());
+        // Re-arming needs a new explicit arm, which grants again.
+        rig.arm().unwrap();
+        assert_eq!(rig.service.active_approvals().len(), 2);
+    }
+
+    #[test]
+    fn disarming_one_of_two_endpoints_disarms_the_others_too() {
+        let mut rig = physical_rig(&[OpenMode::Transmit, OpenMode::Transmit]);
+        rig.arm().unwrap();
+        assert_eq!(rig.service.active_approvals().len(), 4);
+        let client = rig.gate.client().expect("armed gate has a client");
+        let endpoint = rig.gate.endpoints[0];
+        rig.service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::DisarmTransmit {
+                    session: rig.session,
+                    endpoint,
+                },
+            )
+            .unwrap();
+        assert!(rig
+            .gate
+            .reconcile(&mut rig.service, &mut rig.engine, Duration::ZERO));
+        assert!(!rig.engine.is_armed());
+        assert!(!rig.gate.is_armed());
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(rig.service.active_approvals().is_empty());
+        assert!(rig.ports.iter().all(|p| !p.armed.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn arm_after_a_stale_self_disarm_rearms_the_adapters() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        // The bridge self-disarmed the adapters (bus-off) at the end of a
+        // pass; the service and the gate still say armed.
+        rig.ports[0].armed.store(false, Ordering::SeqCst);
+        assert!(rig.gate.is_armed());
+        rig.gate
+            .arm_fresh(&mut rig.service, &mut rig.engine, Duration::ZERO)
+            .unwrap();
+        assert!(
+            rig.ports[0].armed.load(Ordering::SeqCst),
+            "adapters re-armed"
+        );
+        assert!(rig.gate.is_armed());
+        rig.gate.check_start(&rig.service, &[0]).unwrap();
+    }
+
+    #[test]
+    fn a_disarm_inside_the_service_disarms_the_engine() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        // The owner stops all transmission (for example at project close).
+        rig.service.stop_all_tx(rig.project);
+        assert!(rig
+            .gate
+            .reconcile(&mut rig.service, &mut rig.engine, Duration::ZERO));
+        assert!(!rig.engine.is_armed());
+        assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+        assert!(rig.engine.snapshot().forced_disarms >= 1);
+    }
+
+    #[test]
+    fn stop_all_and_disarm_work_when_the_service_rejects_everything_else() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        let client = rig.gate.client().unwrap();
+        // Exhaust the client's command window: every other command is refused.
+        rig.service
+            .set_client_limits(
+                client,
+                canexus_core::app_service::ClientLimits {
+                    max_in_flight: 1,
+                    max_commands: 1,
+                    window: Duration::from_secs(60),
+                },
+            )
+            .unwrap();
+        rig.service
+            .grant(client, Scope::Session(rig.session), Permission::ReadHealth)
+            .unwrap();
+        for _ in 0..2 {
+            let refused =
+                rig.service
+                    .dispatch(client, SERVICE_VERSION, Command::ReadHealth(rig.session));
+            assert!(refused.is_err(), "the rate window is exhausted");
+        }
+        rig.gate.stop_all(&mut rig.service);
+        assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(rig.service.active_approvals().is_empty());
+        // Arming itself is refused while the window is exhausted.
+        assert!(rig.arm().is_err());
+        // Even without a client the owner fallback ends disarmed.
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        let client = rig.gate.client().unwrap();
+        rig.service.disconnect(client);
+        rig.gate.disarm(&mut rig.service);
+        assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(rig.service.active_approvals().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_transmit_approval_stops_a_running_sequence() {
+        let mut rig = virtual_rig();
+        rig.arm().unwrap();
+        let wait_forever = Condition::frame(
+            FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x555).unwrap())),
+        );
+        let steps = vec![
+            SequenceStep::Send {
+                channel: ChannelId::new(0),
+                frame: CanFrame::new(
+                    CanId::standard(0x7a5).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[7],
+                )
+                .unwrap(),
+            },
+            SequenceStep::WaitFor {
+                condition: wait_forever,
+                timeout: Duration::from_secs(60),
+                on_timeout: SequenceTimeout::Fail,
+            },
+            SequenceStep::Send {
+                channel: ChannelId::new(0),
+                frame: CanFrame::new(
+                    CanId::standard(0x7a6).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[8],
+                )
+                .unwrap(),
+            },
+        ];
+        let start = TxCommand::SeqStart {
+            id: 1,
+            def: Box::new(SequenceDefinition::new(steps, &SequenceLimits::default()).unwrap()),
+        };
+        rig.gate
+            .check_start(&rig.service, &crate::send_engine::start_channels(&start))
+            .unwrap();
+        rig.engine.apply(start, Duration::ZERO);
+        assert!(rig.engine.is_sequence_running(1));
+        assert_eq!(rig.engine.step(Duration::from_millis(1), 8).len(), 1);
+        // The owner withdraws the Transmit approval of endpoint 0.
+        let client = rig.gate.client().unwrap();
+        rig.service.revoke(
+            client,
+            Scope::Session(rig.session),
+            Permission::Transmit(TxEndpoint::Virtual(0)),
+        );
+        // The next worker pass reconciles before the engine emits.
+        assert!(rig
+            .gate
+            .reconcile(&mut rig.service, &mut rig.engine, Duration::from_millis(2)));
+        assert!(!rig.engine.is_armed());
+        assert!(!rig.engine.is_sequence_running(1), "the sequence stopped");
+        assert!(
+            rig.engine.step(Duration::from_secs(1), 8).is_empty(),
+            "no further emission"
+        );
+        assert!(rig.service.active_approvals().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_approval_refuses_trigger_style_starts() {
+        let mut rig = virtual_rig();
+        rig.arm().unwrap();
+        {
+            let mut gate = ServiceStartGate {
+                gate: &rig.gate,
+                service: &rig.service,
+            };
+            gate.allow(&[0]).unwrap();
+        }
+        let client = rig.gate.client().unwrap();
+        rig.service.revoke(
+            client,
+            Scope::Session(rig.session),
+            Permission::Transmit(TxEndpoint::Virtual(0)),
+        );
+        let mut gate = ServiceStartGate {
+            gate: &rig.gate,
+            service: &rig.service,
+        };
+        assert!(gate.allow(&[0]).is_err());
+        // The other endpoint keeps its approval.
+        gate.allow(&[1]).unwrap();
+    }
+
+    #[test]
+    fn the_session_end_revokes_everything() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        rig.service.stop_capture(rig.session).unwrap();
+        assert!(rig.service.active_approvals().is_empty());
+        assert!(
+            !rig.ports[0].armed.load(Ordering::SeqCst),
+            "the service disarmed the adapter"
+        );
+        rig.gate.close(&mut rig.service);
+    }
+
+    #[test]
+    fn the_authority_tolerates_a_disarm_of_an_endpoint_it_never_armed() {
+        let shared = Arc::new(GateShared::default());
+        let mut authority = DesktopTxAuthority::new(Arc::clone(&shared));
+        let rig = virtual_rig();
+        authority.disarm(rig.session, TxEndpoint::Virtual(9));
+        authority.stop_all(rig.project);
+        assert!(shared.take_disarmed());
+    }
+
+    /// Normalized audit shape: actions with identities erased and the client
+    /// kind dropped, so two origins can be compared.
+    fn shape(service: &AppService) -> Vec<(String, bool)> {
+        service
+            .audit()
+            .map(|entry| {
+                let text: String = format!("{:?}", entry.action)
+                    .replace("(Gui)", "")
+                    .replace("(Cli)", "")
+                    .chars()
+                    .filter(|c| !c.is_ascii_digit())
+                    .collect();
+                (text, entry.outcome.is_ok())
+            })
+            .collect()
+    }
+
+    /// The same user-visible actions for any client kind: capture, arm,
+    /// transmit check, disarm, transmit refused.
+    fn script(origin: Origin) -> (Vec<(String, bool)>, Vec<bool>) {
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            config(),
+            BatchBudget::new(1 << 20),
+        );
+        let shared = Arc::new(GateShared::default());
+        service.set_tx_authority(Box::new(DesktopTxAuthority::new(shared)));
+        let project = service.open_project(&[SOURCE]).unwrap();
+        let client = service
+            .connect(project, origin, Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        service
+            .grant(
+                client,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("start")
+        };
+        let endpoint = TxEndpoint::Virtual(0);
+        let scope = Scope::Session(session);
+        let mut results = Vec::new();
+        results.push(
+            service
+                .verify_approval(client, session, Permission::Transmit(endpoint))
+                .is_ok(),
+        );
+        for permission in [
+            Permission::ArmTransmit(endpoint),
+            Permission::Transmit(endpoint),
+        ] {
+            service.grant(client, scope, permission).unwrap();
+        }
+        service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::ArmTransmit { session, endpoint },
+            )
+            .unwrap();
+        results.push(
+            service
+                .verify_approval(client, session, Permission::Transmit(endpoint))
+                .is_ok(),
+        );
+        service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::DisarmTransmit { session, endpoint },
+            )
+            .unwrap();
+        results.push(
+            service
+                .verify_approval(client, session, Permission::Transmit(endpoint))
+                .is_ok(),
+        );
+        (shape(&service), results)
+    }
+
+    #[test]
+    fn gui_and_cli_clients_get_equivalent_results_and_audit() {
+        let gui = script(Origin::Gui);
+        let cli = script(Origin::Cli);
+        assert_eq!(gui, cli);
+        assert_eq!(gui.1, vec![false, true, false]);
+        // Plugins never hold the approval at all.
+        let (mut service, project, _starter, _shared) = open_service();
+        let plugin = service
+            .connect(
+                project,
+                Origin::Plugin,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(service
+            .grant(
+                plugin,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan)
+            )
+            .is_ok());
+    }
+
+    // ---- Providers ----
+
+    #[test]
+    fn project_facts_report_the_resources_and_status() {
+        let rig = virtual_rig();
+        let facts = ProjectFacts::default();
+        let provider = DesktopProjectInfo::new(facts.clone());
+        assert!(provider
+            .project_info(rig.project)
+            .unwrap()
+            .resources
+            .is_empty());
+        facts.publish(Some(ProjectDetails {
+            name: "ecu".into(),
+            resources: vec![ResourceInfo {
+                kind: "dbc".into(),
+                path: "a.dbc".into(),
+                status: ResourceStatus::Stale,
+            }],
+        }));
+        let details = provider.project_info(rig.project).unwrap();
+        assert_eq!(details.name, "ecu");
+        assert_eq!(details.resources[0].status, ResourceStatus::Stale);
+    }
+
+    #[test]
+    fn project_info_through_the_service_is_bounded_and_tagged_with_the_session() {
+        let mut rig = virtual_rig();
+        let facts = ProjectFacts::default();
+        facts.publish(Some(ProjectDetails {
+            name: "ecu".into(),
+            resources: (0..600)
+                .map(|n| ResourceInfo {
+                    kind: "dbc".into(),
+                    path: format!("{n}.dbc"),
+                    status: ResourceStatus::Present,
+                })
+                .collect(),
+        }));
+        rig.service
+            .set_project_info_provider(Box::new(DesktopProjectInfo::new(facts)));
+        let client = rig
+            .service
+            .connect(
+                rig.project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        rig.service
+            .grant(client, Scope::Project(rig.project), Permission::ProjectInfo)
+            .unwrap();
+        let Reply::Project(report) = rig
+            .service
+            .dispatch(client, SERVICE_VERSION, Command::ProjectInfo(rig.project))
+            .unwrap()
+        else {
+            panic!("project report")
+        };
+        assert!(report.truncated);
+        assert_eq!(
+            report.resources.len(),
+            canexus_core::app_service::MAX_PROJECT_RESOURCES
+        );
+        assert_eq!(report.sessions, vec![rig.session]);
+    }
+
+    #[test]
+    fn the_unused_trace_view_reports_an_error_not_a_panic() {
+        let mut rig = virtual_rig();
+        let view = TraceView::default();
+        rig.service
+            .set_trace_provider(Box::new(DesktopTraceProvider::new(view)));
+        let client = rig
+            .service
+            .connect(
+                rig.project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        rig.service
+            .grant(client, Scope::Session(rig.session), Permission::QueryTrace)
+            .unwrap();
+        let reply = rig.service.dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::QueryTrace {
+                session: rig.session,
+                query: TraceQuery {
+                    selector: TraceSelector::Newest,
+                    limit: 8,
+                },
+            },
+        );
+        assert!(matches!(reply, Err(ServiceError::Host(_))));
+    }
+
+    // ---- SDO operation registry ----
+
+    #[test]
+    fn sdo_requests_need_the_explicit_approval() {
+        let mut gate = SdoGate::new();
+        assert!(!gate.is_approved(true) && !gate.is_approved(false));
+        assert_eq!(gate.begin().unwrap_err(), ErrorKind::PermissionDenied);
+        gate.approve().unwrap();
+        assert!(gate.is_approved(true) && gate.is_approved(false));
+        let ticket = gate.begin().unwrap();
+        gate.complete(ticket, vec![1, 2, 3, 4]).unwrap();
+        gate.revoke();
+        assert!(!gate.is_approved(true));
+        assert!(gate.begin().is_err());
+    }
+
+    #[test]
+    fn a_stale_sdo_response_after_revocation_is_rejected() {
+        let mut gate = SdoGate::new();
+        gate.approve().unwrap();
+        let ticket = gate.begin().unwrap();
+        // The owner withdraws the SDO approval while the request is in flight.
+        let (service, client, session) = gate.service_mut().unwrap();
+        service.revoke(
+            client,
+            Scope::Session(session),
+            Permission::DiagnosticRequest(TxEndpoint::Virtual(0)),
+        );
+        assert_eq!(
+            gate.complete(ticket, vec![9]).unwrap_err(),
+            ErrorKind::StaleHandle,
+            "the revocation cancelled the operation"
+        );
+        // The same ticket cannot be delivered twice, either.
+        assert!(gate.complete(ticket, vec![9]).is_err());
+        assert!(!gate.is_approved(true));
+        assert!(gate.begin().is_err());
+    }
+
+    #[test]
+    fn an_sdo_response_from_another_session_is_rejected() {
+        let mut gate = SdoGate::new();
+        gate.approve().unwrap();
+        let old = gate.begin().unwrap();
+        gate.revoke();
+        gate.approve().unwrap();
+        // The explorer authorized again: a new session generation.
+        let fresh = gate.begin().unwrap();
+        assert!(gate.complete(old, vec![1]).is_err(), "stale generation");
+        gate.complete(fresh, vec![2]).unwrap();
+    }
+
+    #[test]
+    fn many_sdo_requests_stay_within_the_operation_limits() {
+        let mut gate = SdoGate::new();
+        gate.approve().unwrap();
+        for _ in 0..40 {
+            let ticket = gate.begin().unwrap();
+            gate.complete(ticket, vec![0]).unwrap();
+        }
+        // A failed request frees its slot as well.
+        let ticket = gate.begin().unwrap();
+        gate.fail(ticket, ErrorKind::ProviderFailure);
+        gate.begin().unwrap();
+    }
+}

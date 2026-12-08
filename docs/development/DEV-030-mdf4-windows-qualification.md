@@ -16,3 +16,7 @@ qualification. A runner lacking space is an explicit failed gate, not
 an inferred success. No production code, acceptance status or shared
 backlog changes in this PR. Apply the existing qualification label to
 request the large profile and record actual results before merge.
+
+## Integrated evidence — 2026-12-08
+
+Merged [#276](https://github.com/JannisRln/CANexus-Studio/pull/276) as `4e51d92`. Exact head `08e56bd` passed workspace, smoke and [large-volume qualification](https://github.com/JannisRln/CANexus-Studio/actions/runs/47993953080). Both platforms: 8,592,483,472 recorded bytes, 124,059,648 records, 257 segments, 1,894 live growth samples; capture peak 2,360,320 of 2,950,400 bytes; writer peak 65,664 of 65,664 bytes. Windows write 49,591 ms, index build/save 6,323 ms, reopen 58 ms, full read 14,351 ms, ordinal/time p99 seek 548,100/517,400 ns. Linux write 39,443 ms and asammdf 8.8.35 independent full verification 64,382 ms. Windows RSS unavailable. Physical SSD/hardware and independent Windows reader remain unverified.

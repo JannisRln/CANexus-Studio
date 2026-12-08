@@ -48,6 +48,7 @@ mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
+mod tx_service;
 mod workspace_layout;
 
 use canexus_core::{

@@ -529,6 +529,7 @@ impl HardwareStatus {
 /// The adapter side of the transmit queue, abstracted for tests.
 pub trait TxBackend {
     /// Arms the adapter for this session.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn arm(&self) -> Result<(), TxFault>;
     /// Disarms; always possible.
     fn disarm(&self);
@@ -625,6 +626,7 @@ impl<B: TxBackend> TxBridge<B> {
     /// Arms every transmit-capable channel, or none: when one refuses, the
     /// ones already armed are disarmed again and the refusal names the
     /// channel.
+    #[cfg(test)]
     fn arm_all(&self) -> Result<(), String> {
         let capable: Vec<&BridgeChannel<B>> = self.channels.iter().filter(|c| c.transmit).collect();
         if capable.is_empty() {
@@ -647,13 +649,20 @@ impl<B: TxBackend> TxBridge<B> {
         Ok(())
     }
 
-    /// Applies a UI command, mapping arm/disarm to the adapters.
+    /// Applies a UI command, mapping disarm to the adapters. Arming never
+    /// reaches the adapters from here outside tests: the worker arms through
+    /// the application service (DEV-017).
     pub fn apply(&self, engine: &mut TxEngine, command: TxCommand, now: Duration) {
         match command {
+            #[cfg(test)]
             TxCommand::Arm(true) => match self.arm_all() {
                 Ok(()) => engine.apply(TxCommand::Arm(true), now),
                 Err(reason) => engine.refuse_arm(&reason),
             },
+            #[cfg(not(test))]
+            TxCommand::Arm(true) => {
+                engine.refuse_arm("Transmission is armed through the application service");
+            }
             TxCommand::Arm(false) => {
                 self.disarm();
                 engine.apply(TxCommand::Arm(false), now);

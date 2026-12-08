@@ -3,7 +3,9 @@
 //! All protocol transactions reuse the headless CANopen state machines. No
 //! physical adapter, capture scheduler or project file is opened here.
 
+use crate::tx_service::SdoGate;
 use canexus_core::{
+    app_service::ErrorKind,
     can::{CanFrame, CanFrameFlags, CanId},
     canopen::{
         dictionary::{Address, Value},
@@ -128,7 +130,9 @@ pub(crate) struct Network {
     now: Duration,
     sequence: u64,
     generation: u64,
-    authorized: bool,
+    /// Explicit user approval and SDO operation registry (application
+    /// service); nothing is authorized until the user approves.
+    gate: SdoGate,
     history: VecDeque<Audit>,
 }
 
@@ -227,7 +231,7 @@ impl Network {
             now: Duration::ZERO,
             sequence: 0,
             generation: 0,
-            authorized: false,
+            gate: SdoGate::new(),
             history: VecDeque::with_capacity(HISTORY_LIMIT),
         };
         network.heartbeats()?;
@@ -242,12 +246,19 @@ impl Network {
             .ok_or(OperationError::UnknownNode)
     }
 
+    /// Whether the service still approves NMT (`Transmit`) now.
     pub(crate) fn authorized(&self) -> bool {
-        self.authorized
+        self.gate.is_approved(false)
     }
 
+    /// The user's explicit authorization or its withdrawal. A refused
+    /// approval leaves the network unauthorized.
     pub(crate) fn authorize(&mut self, value: bool) {
-        self.authorized = value;
+        if value {
+            let _ = self.gate.approve();
+        } else {
+            self.gate.revoke();
+        }
     }
 
     pub(crate) fn history(&self) -> impl DoubleEndedIterator<Item = &Audit> {
@@ -269,7 +280,7 @@ impl Network {
     /// The observed heartbeat must be fresh and match the actual local
     /// simulator state. A previous report or an NMT request is insufficient.
     pub(crate) fn ready_for_sdo(&self, node: NodeId) -> bool {
-        if !self.authorized {
+        if !self.gate.is_approved(true) {
             return false;
         }
         let Ok(index) = self.index(node) else {
@@ -408,7 +419,7 @@ impl Network {
 
     pub(crate) fn nmt(&mut self, node: NodeId, command: NmtCommand) -> Result<(), OperationError> {
         let index = self.index(node)?;
-        if !self.authorized {
+        if !self.authorized() {
             return Err(OperationError::Unauthorized);
         }
         if self.devices[index].node.state().is_none() {
@@ -424,7 +435,7 @@ impl Network {
                 source: SOURCE,
                 channel: CHANNEL,
                 target,
-                allowed: self.authorized,
+                allowed: self.authorized(),
             },
         )
         .map_err(|_| OperationError::Unauthorized)?;
@@ -456,18 +467,21 @@ impl Network {
         let index = self.index(node)?;
         self.devices[index].node.disconnect();
         self.devices[index].last_pdo = None;
-        self.authorized = false;
+        self.gate.revoke();
         Ok(())
     }
 
     pub(crate) fn reconnect(&mut self, node: NodeId) -> Result<(), OperationError> {
         let index = self.index(node)?;
         self.devices[index].node.reconnect(self.now)?;
-        self.authorized = false;
+        self.gate.revoke();
         self.heartbeats()?;
         self.advance()
     }
 
+    /// One SDO request as an operation of the application service. The
+    /// response is delivered under the scope the request started in: an
+    /// approval that was revoked meanwhile, or a replaced session, rejects it.
     fn exchange(
         &mut self,
         node: NodeId,
@@ -475,8 +489,33 @@ impl Network {
         request: Request<'_>,
         fault: Fault,
     ) -> Result<Option<u32>, OperationError> {
+        self.index(node)?;
+        let ticket = self
+            .gate
+            .begin()
+            .map_err(|_| OperationError::Unauthorized)?;
+        let result = self.exchange_inner(node, address, request, fault);
+        match &result {
+            Ok(value) => {
+                let bytes = value.map_or_else(Vec::new, |v| v.to_le_bytes().to_vec());
+                if self.gate.complete(ticket, bytes).is_err() {
+                    return Err(OperationError::Unauthorized);
+                }
+            }
+            Err(_) => self.gate.fail(ticket, ErrorKind::ProviderFailure),
+        }
+        result
+    }
+
+    fn exchange_inner(
+        &mut self,
+        node: NodeId,
+        address: Address,
+        request: Request<'_>,
+        fault: Fault,
+    ) -> Result<Option<u32>, OperationError> {
         let index = self.index(node)?;
-        if !self.authorized {
+        if !self.gate.is_approved(true) {
             return Err(OperationError::Unauthorized);
         }
         if self.devices[index].node.state().is_none() {
@@ -601,7 +640,7 @@ impl Network {
         value: u32,
         fault: Fault,
     ) -> Result<Verified, OperationError> {
-        if !self.authorized {
+        if !self.gate.is_approved(true) {
             return Err(OperationError::Unauthorized);
         }
         let index = self.index(node)?;
