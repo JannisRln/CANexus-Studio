@@ -351,7 +351,10 @@ pub(crate) fn draw_row(
         let response = match column {
             Column::Sequence => ui.add_sized(
                 [width, 25.0],
-                egui::Button::selectable(selected, text("Bus".into())),
+                egui::Button::selectable(selected, text("Bus".into()))
+                    .truncate()
+                    .corner_radius(0)
+                    .frame_when_inactive(false),
             ),
             Column::Time => ui.add_sized(
                 [width, 25.0],
@@ -363,29 +366,30 @@ pub(crate) fn draw_row(
                     })
                     .monospace(),
                 )
-                .sense(egui::Sense::CLICK),
+                .truncate().sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
                 [width, 25.0],
-                egui::Label::new(text(channel_text(event))).sense(egui::Sense::CLICK),
+                egui::Label::new(text(channel_text(event))).truncate().sense(egui::Sense::CLICK),
             ),
             Column::Dir => ui.add_sized(
                 [width, 25.0],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
-                    .sense(egui::Sense::CLICK),
+                    .truncate().sense(egui::Sense::CLICK),
             ),
             Column::Data => {
                 described = true;
                 ui.add_sized(
                     [width, 25.0],
-                    egui::Label::new(text(description.clone())).sense(egui::Sense::CLICK),
+                    egui::Label::new(text(description.clone())).truncate().sense(egui::Sense::CLICK),
                 )
             }
             _ => ui.add_sized(
                 [width, 25.0],
-                egui::Label::new(text("—".into())).sense(egui::Sense::CLICK),
+                egui::Label::new(text("—".into())).truncate().sense(egui::Sense::CLICK),
             ),
         };
+        super::paint_trace_cell_divider(ui, response.rect);
         clicked |= response.clicked();
     }
     if !described {

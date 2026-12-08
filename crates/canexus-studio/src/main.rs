@@ -1283,6 +1283,9 @@ impl Panels<'_> {
     ) {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            // Table cells share exact boundaries, with no gaps between headers
+            // and rows. Long payloads are single-line, not variable-height rows.
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal(|ui| {
                 if trace.expansion.enabled {
                     // Aligns the headers with the disclosure cell of each row.
@@ -1313,6 +1316,7 @@ impl Panels<'_> {
                         .add_sized(
                             [width, 24.0],
                             egui::Button::new(label.clone())
+                                .truncate()
                                 .corner_radius(0)
                                 .frame_when_inactive(false)
                                 .sense(egui::Sense::click_and_drag()),
@@ -1626,6 +1630,7 @@ impl Panels<'_> {
                                 let response = ui.add_sized(
                                     [width, 25.0],
                                     egui::Button::selectable(selected, text)
+                                        .truncate()
                                         .corner_radius(0)
                                         .frame_when_inactive(false),
                                 );
@@ -1645,10 +1650,14 @@ impl Panels<'_> {
                             } else {
                                 ui.add_sized(
                                     [width, 25.0],
-                                    egui::Label::new(text).sense(egui::Sense::CLICK),
+                                    egui::Label::new(text)
+                                        .truncate()
+                                        .sense(egui::Sense::CLICK),
                                 )
                             };
-                            let response = if column == Column::Time
+                            let response = if column == Column::Data || column == Column::Name {
+                                response.on_hover_text(&cell)
+                            } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
                             {
                                 response.on_hover_ui(|ui| {
