@@ -493,6 +493,29 @@ impl TxLink {
         &self.target
     }
 
+    /// Snapshot of the physical SDO operation, without cloning Send rows.
+    pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::ReadStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .canopen
+            .clone()
+    }
+
+    /// Unbound route selection. The capture worker assigns the generation.
+    pub(crate) fn canopen_endpoint(
+        &self,
+        channel: ChannelId,
+        node: canexus_core::canopen::NodeId,
+    ) -> canexus_core::canopen::sdo::client::Endpoint {
+        canexus_core::canopen::sdo::client::Endpoint {
+            source: SOURCE,
+            channel,
+            node,
+            generation: 0,
+        }
+    }
+
     /// Latest published transmit status.
     #[must_use]
     pub fn status(&self) -> TxStatus {
@@ -1813,6 +1836,18 @@ fn run(
         status: tx.status,
         last_status: Duration::ZERO,
     };
+    if let Some(hw) = &hw {
+        if let [channel] = hw.channels.as_slice() {
+            runtime.engine.update_canopen_context(crate::send_engine::canopen::Context {
+                source: SOURCE,
+                channel: ChannelId::new(channel.request.desktop_channel),
+                generation: epoch,
+                health: channel.worker.health(),
+                queue_empty: channel.worker.tx().queued() == 0,
+                capture_loss: 0,
+            });
+        }
+    }
     runtime.publish(Duration::ZERO, true);
     let mut trigger_runtime = TriggerRuntime {
         host: TriggerHost::new(),
@@ -1907,6 +1942,20 @@ fn run(
             );
         }
         trigger_runtime.publish(now, false);
+        if runtime.engine.canopen_busy() {
+            if let Some(hw) = &hw {
+                if let [channel] = hw.channels.as_slice() {
+                    runtime.engine.update_canopen_context(crate::send_engine::canopen::Context {
+                        source: SOURCE,
+                        channel: ChannelId::new(channel.request.desktop_channel),
+                        generation: epoch,
+                        health: channel.worker.health(),
+                        queue_empty: channel.worker.tx().queued() == 0,
+                        capture_loss: upstream_loss(session, &receiver),
+                    });
+                }
+            }
+        }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
@@ -2192,7 +2241,7 @@ fn apply_safety_flags(
     while let Ok(request) = tx.commands.try_recv() {
         if !matches!(
             request,
-            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::CanopenRead(_) | TxCommand::Arm(true)
         ) {
             match bridge {
                 Some(bridge) => bridge.apply(engine, request, now),

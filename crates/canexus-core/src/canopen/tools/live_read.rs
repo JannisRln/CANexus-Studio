@@ -83,6 +83,14 @@ impl ReadPlan {
         Ok(plan)
     }
 
+    /// Bind an immutable selection to the transport owner's generation.
+    /// This does not establish a drain fence or grant transmission permission.
+    #[must_use]
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.endpoint.generation = generation;
+        self
+    }
+
     #[must_use]
     pub const fn endpoint(&self) -> Endpoint {
         self.endpoint
