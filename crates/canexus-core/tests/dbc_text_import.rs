@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use canexus_core::{
-    can::CanFrame,
+    can::{CanFrame, CanId},
     dbc::{
-        import::{parse_dbc_source, DbcImportErrorKind},
+        import::{import_dbc, parse_dbc_source, DbcDiagnosticKind, DbcImportErrorKind, MAX_DIAGNOSTICS},
         DbcCatalog, DbcChannel, DbcSourceId,
     },
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
@@ -270,4 +270,79 @@ fn namespace_symbols_are_not_value_type_declarations() {
     let error = parse(malformed).unwrap_err();
     assert_eq!(error.line, 4);
     assert_eq!(error.kind, DbcImportErrorKind::InvalidSignal);
+}
+
+#[test]
+fn message_and_signal_metadata_preserves_declared_locations_and_comments() {
+    let text = concat!(
+        "CM_ SG_ 291 Value \"Before declaration\";\n",
+        "BO_ 291 Primary: 1 ECU\n",
+        " SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+        "BO_ 2147483939 Extended: 1 ECU\n",
+        " SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+        "CM_ BO_ 291 \"First line; with \\\"quote\\\"\n",
+        "BO_ 999 Still inside comment\n",
+        "last line\";\n",
+        "CM_ BO_ 2147483939 \"Extended only\";\n",
+        "CM_ SG_ 2147483939 Value \"Extended value\";\n",
+        "CM_ SG_ 291 Value \"Duplicate\";\n",
+        "CM_ SG_ 291 Missing \"No definition\";\n",
+        "CM_ BO_ 291;\n"
+    );
+    let report = import_dbc(DbcSourceId::new(1), true, text).unwrap();
+    assert_eq!(report.source.len(), 2);
+    let primary = &report.metadata[&CanId::standard(291).unwrap()];
+    assert_eq!(primary.line, 2);
+    assert_eq!(
+        primary.description.as_deref(),
+        Some("First line; with \"quote\"\nBO_ 999 Still inside comment\nlast line")
+    );
+    let signal = &primary.signals["Value"];
+    assert_eq!(signal.line, 3);
+    assert_eq!(signal.description.as_deref(), Some("Before declaration"));
+    let extended = &report.metadata[&CanId::extended(291).unwrap()];
+    assert_eq!(extended.line, 4);
+    assert_eq!(extended.description.as_deref(), Some("Extended only"));
+    assert_eq!(
+        extended.signals["Value"].description.as_deref(),
+        Some("Extended value")
+    );
+    assert_eq!(extended.signals["Value"].line, 5);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.kind)
+            .collect::<Vec<_>>(),
+        [
+            DbcDiagnosticKind::DuplicateComment,
+            DbcDiagnosticKind::UnknownCommentTarget,
+            DbcDiagnosticKind::InvalidComment,
+        ]
+    );
+    assert!(report.first_error.is_none());
+}
+
+#[test]
+fn strict_import_rejects_errors_even_after_diagnostic_storage_is_full() {
+    use std::fmt::Write as _;
+
+    let mut text = String::from(
+        "BO_ 291 M: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+    );
+    // Duplicate value table declarations are warnings, filling the report
+    // before finish_message discovers the out-of-payload signal below.
+    for _ in 0..=MAX_DIAGNOSTICS {
+        writeln!(text, "VAL_ 291 Value 1 \"One\";").unwrap();
+    }
+    text.push_str("BO_ 292 Bad: 1 ECU\n SG_ Bad : 8|8@1+ (1,0) [0|255] \"\" ECU\n");
+    let report = import_dbc(DbcSourceId::new(1), true, &text).unwrap();
+    assert!(report.diagnostics_truncated);
+    assert_eq!(report.diagnostics.len(), MAX_DIAGNOSTICS);
+    let error = report.first_error.unwrap();
+    assert_eq!(error.kind, DbcImportErrorKind::SignalOutOfMessage);
+    assert_eq!(error.line, text.lines().count());
+    assert_eq!(parse(&text).unwrap_err(), error);
+    let bad = &report.metadata[&CanId::standard(292).unwrap()];
+    assert_eq!(bad.signals["Bad"].line, error.line);
 }
