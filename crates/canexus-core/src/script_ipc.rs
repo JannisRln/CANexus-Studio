@@ -6,6 +6,11 @@ use crate::app_service::{
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
 };
 use crate::can::{CanFormat, CanFrame};
+use crate::dbc::{
+    import::DbcMessage,
+    signal::{DbcRawValue, DbcSignalRaw},
+    DbcCatalog,
+};
 use crate::event::{EventDirection, Observed};
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
@@ -39,6 +44,8 @@ pub struct ScriptAccess {
     pub trace: bool,
     /// Optional exact CAN source approved by the owner for live delivery.
     pub can_source: Option<SourceId>,
+    /// Immutable host-selected DBC catalog for the approved source.
+    pub dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
 }
 
 pub(super) struct Binding {
@@ -48,6 +55,7 @@ pub(super) struct Binding {
     session: Option<SessionHandle>,
     closed: AtomicBool,
     events: Mutex<Option<CanEvents>>,
+    dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
 }
 
 impl Binding {
@@ -56,6 +64,13 @@ impl Binding {
             .session
             .is_some_and(|s| s.project() != access.project)
             || ((access.trace || access.can_source.is_some()) && access.session.is_none())
+        {
+            return Err(ErrorKind::InvalidScope);
+        }
+        if access
+            .dbc
+            .as_ref()
+            .is_some_and(|dbc| Some(dbc.channel().source) != access.can_source)
         {
             return Err(ErrorKind::InvalidScope);
         }
@@ -123,6 +138,7 @@ impl Binding {
             session: access.session,
             closed: AtomicBool::new(false),
             events: Mutex::new(events),
+            dbc: access.dbc,
         })
     }
 
@@ -158,7 +174,12 @@ impl Binding {
             .map_err(|error| error.kind())
     }
 
-    fn poll_can(&self, limit: u32) -> Result<Value, &'static str> {
+    fn poll_can(&self, limit: u32, decode: bool) -> Result<Value, &'static str> {
+        let dbc = if decode {
+            Some(self.dbc.as_ref().ok_or("missing_dbc")?)
+        } else {
+            None
+        };
         let session = self.session.ok_or("invalid_scope")?;
         let service = self.service.upgrade().ok_or("unavailable")?;
         let service = service.try_lock().map_err(|_| "unavailable")?;
@@ -192,7 +213,15 @@ impl Binding {
         drop(service);
         Ok(json!({
             "generation": session.generation().get(),
-            "frames": frames.iter().map(can_json).collect::<Vec<_>>(),
+            "frames": frames.iter().map(|frame| {
+                let mut value = can_json(frame);
+                if let Some(dbc) = dbc {
+                    let (signals, omitted) = decode_signals(dbc, frame);
+                    value["signals"] = json!(signals);
+                    value["signals_omitted"] = json!(omitted);
+                }
+                value
+            }).collect::<Vec<_>>(),
             "overflow_events": overflow,
             "pending_events": pending,
         }))
@@ -269,7 +298,15 @@ impl Binding {
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit)
+                self.poll_can(params.limit, false)
+            }
+            "poll_signals" => {
+                let params: PollParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                if !(1..=4).contains(&params.limit) {
+                    return Err("invalid_params");
+                }
+                self.poll_can(params.limit, true)
             }
             _ => Err("unsupported_method"),
         }
@@ -353,6 +390,68 @@ fn can_json(frame: &Observed<CanFrame>) -> Value {
         "timestamp_origin": time.origin.as_str(),
         "timestamp_quality": format!("{:?}", time.quality),
     })
+}
+
+// Four frames * sixteen signal entries * 768 encoded bytes leaves room
+// for frame metadata and the envelope under MAX_RESPONSE_BYTES.
+const MAX_SIGNALS_PER_FRAME: usize = 16;
+const MAX_SIGNAL_BYTES: usize = 768;
+
+fn decode_signals(
+    catalog: &DbcCatalog<DbcMessage>,
+    frame: &Observed<CanFrame>,
+) -> (Vec<Value>, usize) {
+    let Some(interpretation) = catalog.default_interpretation(frame) else {
+        return (Vec::new(), 0);
+    };
+    let message = interpretation.definition;
+    let Ok(outcomes) = message.decode_signals(&frame.value) else {
+        return (Vec::new(), 0);
+    };
+    let mut signals = Vec::new();
+    let mut omitted = 0;
+    for outcome in outcomes {
+        if signals.len() == MAX_SIGNALS_PER_FRAME
+            || message.name.len() > 128
+            || outcome.signal.name.len() > 128
+            || outcome.signal.unit.len() > 128
+        {
+            omitted += 1;
+            continue;
+        }
+        let mut entry = json!({
+            "dbc_source": interpretation.dbc_source.get(),
+            "message": message.name,
+            "name": outcome.signal.name,
+            "unit": outcome.signal.unit,
+        });
+        match outcome.result {
+            Ok(value) => {
+                if value.label.is_some_and(|label| label.len() > 256) {
+                    omitted += 1;
+                    continue;
+                }
+                let (kind, raw) = match value.raw {
+                    DbcSignalRaw::Integer(DbcRawValue::Unsigned(raw)) => ("unsigned", json!(raw)),
+                    DbcSignalRaw::Integer(DbcRawValue::Signed(raw)) => ("signed", json!(raw)),
+                    DbcSignalRaw::Float(raw) => ("float", json!(raw)),
+                };
+                entry["raw_kind"] = json!(kind);
+                entry["raw"] = raw;
+                entry["physical"] = json!(value.physical);
+                entry["label"] = json!(value.label);
+            }
+            Err(error) => {
+                entry["error"] = json!(format!("{error:?}"));
+            }
+        }
+        if serde_json::to_vec(&entry).is_ok_and(|bytes| bytes.len() <= MAX_SIGNAL_BYTES) {
+            signals.push(entry);
+        } else {
+            omitted += 1;
+        }
+    }
+    (signals, omitted)
 }
 
 impl Drop for Binding {
