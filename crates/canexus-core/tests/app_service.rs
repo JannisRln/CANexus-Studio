@@ -3,16 +3,20 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 use canexus_core::{
     app_service::{
-        AppService, AuditAction, ClientHandle, Command, ErrorKind, Origin, Permission,
-        PhysicalEndpoint, PhysicalSelection, PhysicalStartError, PhysicalStartRequest,
-        PhysicalStarter, ProjectHandle, Reply, Scope, ServiceError, SessionHandle, SERVICE_VERSION,
+        AppService, ApprovalInfo, AuditAction, AuthDenied, Authenticator, ClientHandle,
+        ClientLimits, Command, ErrorKind, HostError, OperationEvent, OperationState, Origin,
+        Permission, PhysicalEndpoint, PhysicalSelection, PhysicalStartError, PhysicalStartRequest,
+        PhysicalStarter, ProjectDetails, ProjectHandle, ProjectInfoProvider, Reply, ResourceInfo,
+        ResourceStatus, RevokeReason, Scope, ServiceError, SessionHandle, TraceProvider,
+        TraceQuery, TraceRow, TraceSelector, TxArmRequest, TxAuthority, TxEndpoint,
+        MAX_RESULT_BYTES, MAX_TRACE_PAGE, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     session::{
@@ -26,7 +30,20 @@ use canexus_core::{
 
 const SOURCE: SourceId = SourceId::new(1);
 
-fn service(ethernet: bool) -> AppService {
+/// Accepts exactly one bearer token for external adapters.
+struct TokenAuth;
+
+impl Authenticator for TokenAuth {
+    fn authenticate(&mut self, _origin: Origin, credentials: &[u8]) -> Result<(), AuthDenied> {
+        if credentials == b"test-token" {
+            Ok(())
+        } else {
+            Err(AuthDenied)
+        }
+    }
+}
+
+fn bare_service(ethernet: bool) -> AppService {
     AppService::new(
         CaptureProviders::new(ethernet),
         SessionConfig {
@@ -39,9 +56,32 @@ fn service(ethernet: bool) -> AppService {
     )
 }
 
+fn service(ethernet: bool) -> AppService {
+    let mut host = bare_service(ethernet);
+    host.set_authenticator(Box::new(TokenAuth));
+    host
+}
+
 fn connect(host: &mut AppService, project: ProjectHandle, origin: Origin) -> ClientHandle {
-    host.connect(project, origin, Instant::now() + Duration::from_secs(60))
-        .unwrap()
+    let expiry = Instant::now() + Duration::from_secs(60);
+    if origin.is_external() {
+        host.connect_authenticated(project, origin, expiry, b"test-token")
+            .unwrap()
+    } else {
+        host.connect(project, origin, expiry).unwrap()
+    }
+}
+
+fn unthrottle(host: &mut AppService, client: ClientHandle) {
+    host.set_client_limits(
+        client,
+        ClientLimits {
+            max_in_flight: 8,
+            max_commands: 10_000,
+            window: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
 }
 
 fn run(
@@ -346,7 +386,16 @@ fn version_disabled_provider_and_invalid_scope_fail_closed() {
 fn registry_and_audit_are_bounded_and_report_overwrite() {
     let mut host = service(false);
     let project = host.open_project(&[SOURCE]).unwrap();
-    let client = connect(&mut host, project, Origin::Assistant);
+    let client = connect(&mut host, project, Origin::Script);
+    host.set_client_limits(
+        client,
+        ClientLimits {
+            max_in_flight: 1,
+            max_commands: 10_000,
+            window: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
     for _ in 0..1100 {
         error(
             run(&mut host, client, Command::Discover(project)),
@@ -668,6 +717,7 @@ fn routine_health_polling_cannot_evict_owner_and_start_records() {
     let handle = start(&mut host, client, project, ProviderId::VirtualCan);
     host.grant(client, Scope::Session(handle), Permission::ReadHealth)
         .unwrap();
+    unthrottle(&mut host, client);
     for _ in 0..3000 {
         run(&mut host, client, Command::ReadHealth(handle)).unwrap();
     }
@@ -685,4 +735,1117 @@ fn routine_health_polling_cannot_evict_owner_and_start_records() {
     assert!(actions.contains(&AuditAction::OwnerStop(handle)));
     let seqs: Vec<_> = host.audit().map(|e| e.seq).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+}
+
+// ---- DEV-017 contract v2: TX authority, operations, queries, adapters ----
+
+type TxLog = Arc<Mutex<Vec<String>>>;
+
+/// Virtual-fixture arming hook that records every call it receives.
+struct FakeTx {
+    log: TxLog,
+    fail: bool,
+}
+
+impl TxAuthority for FakeTx {
+    fn arm(&mut self, request: TxArmRequest) -> Result<(), HostError> {
+        if self.fail {
+            return Err(HostError("bridge refused".into()));
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("arm {:?}", request.endpoint));
+        Ok(())
+    }
+
+    fn disarm(&mut self, _session: SessionHandle, endpoint: TxEndpoint) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("disarm {endpoint:?}"));
+    }
+
+    fn stop_all(&mut self, _project: ProjectHandle) {
+        self.log.lock().unwrap().push("stop_all".into());
+    }
+}
+
+const VCH: TxEndpoint = TxEndpoint::Virtual(1);
+const VCH2: TxEndpoint = TxEndpoint::Virtual(2);
+
+struct Fixture {
+    host: AppService,
+    project: ProjectHandle,
+    session: SessionHandle,
+    log: TxLog,
+}
+
+/// A running virtual capture with the arming hook installed. The session is
+/// started by an owner-side client that is then disconnected.
+fn fixture() -> Fixture {
+    let mut host = service(false);
+    let log: TxLog = Arc::default();
+    host.set_tx_authority(Box::new(FakeTx {
+        log: Arc::clone(&log),
+        fail: false,
+    }));
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let starter = connect(&mut host, project, Origin::Gui);
+    host.grant(
+        starter,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let session = start(&mut host, starter, project, ProviderId::VirtualCan);
+    host.disconnect(starter);
+    Fixture {
+        host,
+        project,
+        session,
+        log,
+    }
+}
+
+fn arm(session: SessionHandle, endpoint: TxEndpoint) -> Command {
+    Command::ArmTransmit { session, endpoint }
+}
+
+fn approve_arm(f: &mut Fixture, client: ClientHandle, endpoint: TxEndpoint) {
+    f.host
+        .grant(
+            client,
+            Scope::Session(f.session),
+            Permission::ArmTransmit(endpoint),
+        )
+        .unwrap();
+}
+
+/// The (command id, outcome) trail of one client, independent of handles.
+fn trail(host: &AppService, client: ClientHandle) -> Vec<(String, Result<(), ErrorKind>)> {
+    host.audit()
+        .filter(|e| e.client == Some(client))
+        .map(|e| {
+            let label = match e.action {
+                AuditAction::Command(c) => c.descriptor().id.to_string(),
+                AuditAction::Grant(_, p) => format!("grant {:?}", std::mem::discriminant(&p)),
+                other => format!("{:?}", std::mem::discriminant(&other)),
+            };
+            (label, e.outcome)
+        })
+        .collect()
+}
+
+#[test]
+fn same_arm_from_gui_and_cli_entry_points_is_equivalent() {
+    let mut trails = Vec::new();
+    let mut approvals: Vec<Vec<ApprovalInfo>> = Vec::new();
+    for origin in [Origin::Gui, Origin::Cli] {
+        let mut f = fixture();
+        let client = connect(&mut f.host, f.project, origin);
+        // Not armable before an exact approval.
+        error(
+            run(&mut f.host, client, arm(f.session, VCH)),
+            ErrorKind::PermissionDenied,
+        );
+        approve_arm(&mut f, client, VCH);
+        assert!(matches!(
+            run(&mut f.host, client, arm(f.session, VCH)).unwrap(),
+            Reply::TxArmed { changed: true }
+        ));
+        assert_eq!(f.host.armed_endpoints(f.session), vec![VCH]);
+        assert_eq!(*f.log.lock().unwrap(), vec![format!("arm {VCH:?}")]);
+        assert!(matches!(
+            run(&mut f.host, client, arm(f.session, VCH)).unwrap(),
+            Reply::TxArmed { changed: false }
+        ));
+        assert!(matches!(
+            run(
+                &mut f.host,
+                client,
+                Command::DisarmTransmit {
+                    session: f.session,
+                    endpoint: VCH
+                }
+            )
+            .unwrap(),
+            Reply::TxDisarmed { count: 1 }
+        ));
+        trails.push(trail(&f.host, client));
+        approvals.push(f.host.active_approvals());
+    }
+    assert_eq!(trails[0], trails[1]);
+    assert!(trails[0].iter().any(|(id, r)| id == "tx.arm" && r.is_err()));
+    assert!(trails[0].iter().any(|(id, r)| id == "tx.arm" && r.is_ok()));
+    assert!(trails[0].iter().any(|(id, _)| id == "tx.disarm"));
+    // Disarm consumed the approval: re-arming needs a fresh owner approval.
+    assert!(approvals.iter().all(Vec::is_empty));
+}
+
+#[test]
+fn approvals_listing_is_exact_inspectable_and_per_endpoint() {
+    let mut f = fixture();
+    let gui = connect(&mut f.host, f.project, Origin::Gui);
+    let script = connect(&mut f.host, f.project, Origin::Script);
+    assert!(f.host.active_approvals().is_empty());
+    approve_arm(&mut f, gui, VCH);
+    approve_arm(&mut f, script, VCH2);
+    let list = f.host.active_approvals();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].client, gui);
+    assert_eq!(list[0].origin, Origin::Gui);
+    assert_eq!(list[0].session, f.session);
+    assert_eq!(list[0].generation, f.session.generation());
+    assert_eq!(list[0].endpoint, VCH);
+    assert_eq!(list[0].permission, Permission::ArmTransmit(VCH));
+    assert!(!list[0].armed);
+    assert!(list[0].since <= list[1].since);
+    // The approval is per endpoint: it does not arm another endpoint.
+    error(
+        run(&mut f.host, gui, arm(f.session, VCH2)),
+        ErrorKind::PermissionDenied,
+    );
+    run(&mut f.host, gui, arm(f.session, VCH)).unwrap();
+    assert!(f.host.active_approvals().iter().any(|a| a.armed));
+    // Explicit revoke removes the listing entry and disarms.
+    f.host
+        .revoke(gui, Scope::Session(f.session), Permission::ArmTransmit(VCH));
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert_eq!(f.host.active_approvals().len(), 1);
+    assert!(f.log.lock().unwrap().contains(&format!("disarm {VCH:?}")));
+}
+
+#[test]
+fn plugin_and_external_clients_never_get_active_operation_permission() {
+    let mut f = fixture();
+    for origin in [Origin::Plugin, Origin::Mcp, Origin::Assistant] {
+        let client = connect(&mut f.host, f.project, origin);
+        for permission in [
+            Permission::ArmTransmit(VCH),
+            Permission::Transmit(VCH),
+            Permission::DiagnosticRequest(VCH),
+            Permission::CalibrationWrite(VCH),
+        ] {
+            let denied = f
+                .host
+                .grant(client, Scope::Session(f.session), permission)
+                .unwrap_err();
+            assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        }
+        error(
+            run(&mut f.host, client, arm(f.session, VCH)),
+            ErrorKind::PermissionDenied,
+        );
+        // Read permissions stay grantable.
+        f.host
+            .grant(client, Scope::Session(f.session), Permission::ReadHealth)
+            .unwrap();
+    }
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.log.lock().unwrap().is_empty());
+    // A listen-only physical endpoint can never be approved for anyone.
+    let (mut host, _) = physical_host(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(endpoint(1, 0, false)),
+    )
+    .unwrap();
+    let handle = start_physical_session(&mut host, client, project, endpoint(1, 0, false));
+    let listen_only = TxEndpoint::Physical(endpoint(1, 0, false));
+    assert_eq!(
+        host.grant(
+            client,
+            Scope::Session(handle),
+            Permission::ArmTransmit(listen_only)
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidScope
+    );
+}
+
+fn start_physical_session(
+    host: &mut AppService,
+    client: ClientHandle,
+    project: ProjectHandle,
+    ep: PhysicalEndpoint,
+) -> SessionHandle {
+    let Reply::Started(handle) = run(host, client, start_physical(project, &[ep])).unwrap() else {
+        panic!("expected session");
+    };
+    handle
+}
+
+#[test]
+fn physical_arm_approval_is_exact_per_endpoint_and_session() {
+    let (mut host, _) = physical_host(false);
+    let log: TxLog = Arc::default();
+    host.set_tx_authority(Box::new(FakeTx {
+        log: Arc::clone(&log),
+        fail: false,
+    }));
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let (a, b) = (endpoint(1, 0, true), endpoint(1, 1, true));
+    for e in [a, b] {
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartPhysical(e),
+        )
+        .unwrap();
+    }
+    let handle = start_physical_session(&mut host, client, project, a);
+    host.grant(
+        client,
+        Scope::Session(handle),
+        Permission::ArmTransmit(TxEndpoint::Physical(a)),
+    )
+    .unwrap();
+    run(&mut host, client, arm(handle, TxEndpoint::Physical(a))).unwrap();
+    error(
+        run(&mut host, client, arm(handle, TxEndpoint::Physical(b))),
+        ErrorKind::PermissionDenied,
+    );
+    // A new session generation needs a new approval.
+    host.stop_capture(handle).unwrap();
+    let again = start_physical_session(&mut host, client, project, a);
+    assert_ne!(again, handle);
+    error(
+        run(&mut host, client, arm(again, TxEndpoint::Physical(a))),
+        ErrorKind::PermissionDenied,
+    );
+}
+
+#[test]
+fn arm_without_authority_or_with_failing_authority_stays_disarmed() {
+    let mut f = fixture();
+    let client = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, client, VCH);
+    // Service without installed authority: unavailable.
+    let mut bare = service(false);
+    let project = bare.open_project(&[SOURCE]).unwrap();
+    let c = connect(&mut bare, project, Origin::Gui);
+    bare.grant(
+        c,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let handle = start(&mut bare, c, project, ProviderId::VirtualCan);
+    bare.grant(c, Scope::Session(handle), Permission::ArmTransmit(VCH))
+        .unwrap();
+    error(run(&mut bare, c, arm(handle, VCH)), ErrorKind::Unavailable);
+    assert!(bare.armed_endpoints(handle).is_empty());
+    // Failing hook: provider failure, not armed, refusal audited.
+    let mut failing = service(false);
+    failing.set_tx_authority(Box::new(FakeTx {
+        log: Arc::default(),
+        fail: true,
+    }));
+    let project = failing.open_project(&[SOURCE]).unwrap();
+    let c = connect(&mut failing, project, Origin::Cli);
+    failing
+        .grant(
+            c,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let handle = start(&mut failing, c, project, ProviderId::VirtualCan);
+    failing
+        .grant(c, Scope::Session(handle), Permission::ArmTransmit(VCH))
+        .unwrap();
+    error(
+        run(&mut failing, c, arm(handle, VCH)),
+        ErrorKind::ProviderFailure,
+    );
+    assert!(failing.armed_endpoints(handle).is_empty());
+    assert!(failing.audit().any(|e| matches!(
+        e.action,
+        AuditAction::Command(Command::ArmTransmit { .. })
+    ) && e.outcome == Err(ErrorKind::ProviderFailure)));
+}
+
+#[test]
+fn disarm_and_stop_all_are_always_permitted_and_never_throttled() {
+    let mut f = fixture();
+    let armer = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, armer, VCH);
+    approve_arm(&mut f, armer, VCH2);
+    run(&mut f.host, armer, arm(f.session, VCH)).unwrap();
+    run(&mut f.host, armer, arm(f.session, VCH2)).unwrap();
+    // Even a plugin or MCP client without any grant can disarm and stop all.
+    let plugin = connect(&mut f.host, f.project, Origin::Plugin);
+    let mcp = connect(&mut f.host, f.project, Origin::Mcp);
+    f.host
+        .set_client_limits(
+            plugin,
+            ClientLimits {
+                max_in_flight: 1,
+                max_commands: 1,
+                window: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+    // Exhaust the plugin's budget; the safety commands still pass.
+    run(&mut f.host, plugin, Command::ProjectInfo(f.project)).ok();
+    error(
+        run(&mut f.host, plugin, Command::ProjectInfo(f.project)),
+        ErrorKind::RateLimited,
+    );
+    assert!(matches!(
+        run(
+            &mut f.host,
+            plugin,
+            Command::DisarmTransmit {
+                session: f.session,
+                endpoint: VCH
+            }
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 1 }
+    ));
+    assert_eq!(f.host.armed_endpoints(f.session), vec![VCH2]);
+    assert!(matches!(
+        run(&mut f.host, mcp, Command::StopAllTx(f.project)).unwrap(),
+        Reply::TxStopped { count: 1 }
+    ));
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.log.lock().unwrap().contains(&"stop_all".to_string()));
+    // The safety grant does not exist and cannot be granted.
+    assert_eq!(
+        f.host
+            .grant(mcp, Scope::Project(f.project), Permission::SafetyStop)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidScope
+    );
+    // Disarm of a stopped (stale) session is idempotent, not an error.
+    let stale = f.session;
+    f.host.stop_capture(stale).unwrap();
+    assert!(matches!(
+        run(
+            &mut f.host,
+            mcp,
+            Command::DisarmTransmit {
+                session: stale,
+                endpoint: VCH
+            }
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 0 }
+    ));
+    // The owner path needs no client at all and is audited.
+    f.host.stop_all_tx(f.project);
+    assert!(f
+        .host
+        .audit()
+        .any(|e| e.action == AuditAction::OwnerStopAllTx(f.project)));
+    // A client of another project cannot use them (isolation, not a grant).
+    let other = f.host.open_project(&[SOURCE]).unwrap();
+    let outsider = connect(&mut f.host, other, Origin::Gui);
+    error(
+        run(&mut f.host, outsider, Command::StopAllTx(f.project)),
+        ErrorKind::PermissionDenied,
+    );
+}
+
+#[test]
+fn approvals_are_revoked_on_stop_close_expiry_and_stale_generation() {
+    // Session stop.
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, c, VCH);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    f.host.stop_capture(f.session).unwrap();
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.log.lock().unwrap().contains(&format!("disarm {VCH:?}")));
+    assert!(f.host.audit().any(|e| matches!(
+        e.action,
+        AuditAction::ApprovalRevoked {
+            reason: RevokeReason::SessionStopped,
+            ..
+        }
+    )));
+    // Stale generation: the old handle never matches a restarted session.
+    error(
+        run(&mut f.host, c, arm(f.session, VCH)),
+        ErrorKind::StaleHandle,
+    );
+
+    // Project close.
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Cli);
+    approve_arm(&mut f, c, VCH);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    f.host.close_project(f.project);
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.log.lock().unwrap().contains(&"stop_all".to_string()));
+
+    // Client expiry: a short-lived client is swept without any dispatch.
+    let mut f = fixture();
+    let short = f
+        .host
+        .connect(
+            f.project,
+            Origin::Script,
+            Instant::now() + Duration::from_millis(40),
+        )
+        .unwrap();
+    approve_arm(&mut f, short, VCH);
+    run(&mut f.host, short, arm(f.session, VCH)).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    f.host.sweep_expired();
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+    assert!(f.host.audit().any(|e| matches!(
+        e.action,
+        AuditAction::ApprovalRevoked {
+            reason: RevokeReason::ClientExpired,
+            ..
+        }
+    )));
+    error(
+        run(&mut f.host, short, arm(f.session, VCH)),
+        ErrorKind::ExpiredClient,
+    );
+
+    // Disconnect.
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Macro);
+    approve_arm(&mut f, c, VCH);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    f.host.disconnect(c);
+    assert!(f.host.active_approvals().is_empty());
+    assert!(f.host.armed_endpoints(f.session).is_empty());
+}
+
+fn transmit_op_fixture() -> (Fixture, ClientHandle) {
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, c, VCH);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::Transmit(VCH))
+        .unwrap();
+    (f, c)
+}
+
+#[test]
+fn operations_need_approval_and_armed_endpoint_and_carry_the_generation() {
+    let (mut f, c) = transmit_op_fixture();
+    let scope = Scope::Session(f.session);
+    // Approved but not armed: refused (DEV-DEC-016 second condition).
+    assert_eq!(
+        f.host
+            .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Pending
+    );
+    f.host.start_operation(c, id).unwrap();
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Running
+    );
+    f.host.complete_operation(id, scope, vec![1, 2, 3]).unwrap();
+    let status = f.host.operation_status(c, id).unwrap();
+    assert_eq!(status.state, OperationState::Done);
+    let result = status.result.unwrap();
+    assert_eq!(result.scope, scope);
+    assert_eq!(result.bytes, vec![1, 2, 3]);
+    // A finished operation cannot be delivered twice.
+    assert!(f.host.complete_operation(id, scope, vec![9]).is_err());
+    // Another client cannot see or cancel it.
+    let other = connect(&mut f.host, f.project, Origin::Cli);
+    assert!(f.host.operation_status(other, id).is_err());
+    assert!(f.host.cancel_operation(other, id).is_err());
+    // Audit trail: begin, dispatch, complete.
+    let events: Vec<_> = f
+        .host
+        .audit()
+        .filter_map(|e| match e.action {
+            AuditAction::Operation(i, ev) if i == id => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            OperationEvent::Begin,
+            OperationEvent::Dispatch,
+            OperationEvent::Complete,
+            // The repeated delivery above was refused and audited.
+            OperationEvent::RejectResult
+        ]
+    );
+}
+
+#[test]
+fn stale_async_results_are_rejected_at_delivery() {
+    let (mut f, c) = transmit_op_fixture();
+    let scope = Scope::Session(f.session);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+
+    // Result tagged with another generation is refused and dropped.
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    f.host.start_operation(c, id).unwrap();
+    let other_scope = Scope::Project(f.project);
+    assert_eq!(
+        f.host
+            .complete_operation(id, other_scope, vec![1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleHandle
+    );
+    let status = f.host.operation_status(c, id).unwrap();
+    assert_eq!(status.state, OperationState::Cancelled);
+    assert!(status.result.is_none());
+
+    // Session stop while running: the late result is rejected.
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    f.host.start_operation(c, id).unwrap();
+    f.host.stop_capture(f.session).unwrap();
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Cancelled
+    );
+    assert_eq!(
+        f.host
+            .complete_operation(id, scope, vec![1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleHandle
+    );
+    assert!(f.host.operation_status(c, id).unwrap().result.is_none());
+    assert!(f.host.audit().any(|e| e.action
+        == AuditAction::Operation(id, OperationEvent::RejectResult)
+        && e.outcome.is_err()));
+}
+
+#[test]
+fn revoked_approval_rejects_dispatch_and_delivery() {
+    let (mut f, c) = transmit_op_fixture();
+    let scope = Scope::Session(f.session);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+
+    // Revoked between begin and dispatch.
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    f.host.revoke(c, scope, Permission::Transmit(VCH));
+    assert_eq!(
+        f.host.start_operation(c, id).unwrap_err().kind(),
+        ErrorKind::StaleHandle
+    );
+
+    // Revoked while running: delivery is rejected.
+    f.host.grant(c, scope, Permission::Transmit(VCH)).unwrap();
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    f.host.start_operation(c, id).unwrap();
+    f.host.revoke(c, scope, Permission::Transmit(VCH));
+    assert!(f.host.complete_operation(id, scope, vec![7]).is_err());
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Cancelled
+    );
+
+    // Disarm cancels in-flight active operations of that endpoint.
+    f.host.grant(c, scope, Permission::Transmit(VCH)).unwrap();
+    let id = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::Transmit(VCH))
+        .unwrap();
+    run(
+        &mut f.host,
+        c,
+        Command::DisarmTransmit {
+            session: f.session,
+            endpoint: VCH,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f.host.operation_status(c, id).unwrap().state,
+        OperationState::Cancelled
+    );
+    assert!(f.host.start_operation(c, id).is_err());
+}
+
+#[test]
+fn operation_limits_cancel_and_result_bounds_are_enforced() {
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    let scope = Scope::Session(f.session);
+    f.host.grant(c, scope, Permission::ReadHealth).unwrap();
+    f.host
+        .set_client_limits(
+            c,
+            ClientLimits {
+                max_in_flight: 2,
+                max_commands: 1000,
+                window: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+    let a = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+        .unwrap();
+    let b = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+        .unwrap();
+    assert_eq!(
+        f.host
+            .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitReached
+    );
+    // Another client has its own budget.
+    let d = connect(&mut f.host, f.project, Origin::Cli);
+    f.host.grant(d, scope, Permission::ReadHealth).unwrap();
+    f.host
+        .begin_operation(d, SERVICE_VERSION, scope, Permission::ReadHealth)
+        .unwrap();
+    // Cancelling frees a slot; a cancelled operation cannot start or deliver.
+    f.host.cancel_operation(c, a).unwrap();
+    assert_eq!(
+        f.host.operation_status(c, a).unwrap().state,
+        OperationState::Cancelled
+    );
+    assert!(f.host.start_operation(c, a).is_err());
+    assert!(f.host.complete_operation(a, scope, vec![]).is_err());
+    let e = f
+        .host
+        .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+        .unwrap();
+    // Oversized results fail the operation instead of being stored.
+    f.host.start_operation(c, b).unwrap();
+    assert_eq!(
+        f.host
+            .complete_operation(b, scope, vec![0; MAX_RESULT_BYTES + 1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitReached
+    );
+    assert_eq!(
+        f.host.operation_status(c, b).unwrap().state,
+        OperationState::Failed(ErrorKind::LimitReached)
+    );
+    // Worker-reported failure is a normal terminal state.
+    f.host.start_operation(c, e).unwrap();
+    f.host
+        .fail_operation(e, scope, ErrorKind::ProviderFailure)
+        .unwrap();
+    assert_eq!(
+        f.host.operation_status(c, e).unwrap().state,
+        OperationState::Failed(ErrorKind::ProviderFailure)
+    );
+    // The registry stays bounded under churn.
+    unthrottle(&mut f.host, c);
+    for _ in 0..1000 {
+        let id = f
+            .host
+            .begin_operation(c, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap();
+        f.host.cancel_operation(c, id).unwrap();
+    }
+    assert!(f.host.operation_count() <= canexus_core::app_service::MAX_OPERATIONS);
+}
+
+#[test]
+fn command_rate_cap_uses_a_bounded_window() {
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Script);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::ReadHealth)
+        .unwrap();
+    for bad in [
+        ClientLimits {
+            max_in_flight: 0,
+            max_commands: 1,
+            window: Duration::from_secs(1),
+        },
+        ClientLimits {
+            max_in_flight: 1,
+            max_commands: 0,
+            window: Duration::from_secs(1),
+        },
+        ClientLimits {
+            max_in_flight: 1,
+            max_commands: 1,
+            window: Duration::ZERO,
+        },
+        ClientLimits {
+            max_in_flight: 1,
+            max_commands: 1,
+            window: Duration::from_secs(3600),
+        },
+        ClientLimits {
+            max_in_flight: 10_000,
+            max_commands: 1,
+            window: Duration::from_secs(1),
+        },
+    ] {
+        assert_eq!(
+            f.host.set_client_limits(c, bad).unwrap_err().kind(),
+            ErrorKind::LimitReached
+        );
+    }
+    f.host
+        .set_client_limits(
+            c,
+            ClientLimits {
+                max_in_flight: 1,
+                max_commands: 3,
+                window: Duration::from_millis(60),
+            },
+        )
+        .unwrap();
+    let health = Command::ReadHealth(f.session);
+    for _ in 0..3 {
+        run(&mut f.host, c, health).unwrap();
+    }
+    error(run(&mut f.host, c, health), ErrorKind::RateLimited);
+    assert!(f
+        .host
+        .audit()
+        .any(|e| e.outcome == Err(ErrorKind::RateLimited)));
+    std::thread::sleep(Duration::from_millis(120));
+    run(&mut f.host, c, health).unwrap();
+    // External adapters start with stricter defaults than internal clients.
+    assert!(
+        ClientLimits::for_origin(Origin::Mcp).max_commands
+            < ClientLimits::for_origin(Origin::Gui).max_commands
+    );
+}
+
+#[test]
+fn external_clients_are_denied_without_a_host_authenticator() {
+    let mut host = bare_service(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let expiry = Instant::now() + Duration::from_secs(60);
+    for origin in [Origin::Mcp, Origin::Assistant] {
+        assert_eq!(
+            host.connect(project, origin, expiry).unwrap_err().kind(),
+            ErrorKind::Unauthenticated
+        );
+        assert_eq!(
+            host.connect_authenticated(project, origin, expiry, b"test-token")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unauthenticated
+        );
+    }
+    // Internal kinds are owner-bound and need no authenticator.
+    host.connect(project, Origin::Gui, expiry).unwrap();
+    // With an authenticator: a wrong, missing or oversized credential fails.
+    host.set_authenticator(Box::new(TokenAuth));
+    for credentials in [&b"wrong"[..], &b""[..], &vec![b'x'; 5000][..]] {
+        assert_eq!(
+            host.connect_authenticated(project, Origin::Mcp, expiry, credentials)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unauthenticated
+        );
+    }
+    assert_eq!(
+        host.connect(project, Origin::Assistant, expiry)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unauthenticated
+    );
+    let denied = host
+        .audit()
+        .filter(|e| matches!(e.action, AuditAction::ConnectDenied(_)))
+        .count();
+    assert_eq!(denied, 8);
+    let ok = host
+        .connect_authenticated(project, Origin::Mcp, expiry, b"test-token")
+        .unwrap();
+    // No implicit grants after authentication.
+    error(
+        run(&mut host, ok, Command::Discover(project)),
+        ErrorKind::PermissionDenied,
+    );
+}
+
+struct FakeTrace {
+    oversize: bool,
+}
+
+impl TraceProvider for FakeTrace {
+    fn query(
+        &self,
+        _session: SessionHandle,
+        query: TraceQuery,
+        max_rows: usize,
+    ) -> Result<Vec<TraceRow>, HostError> {
+        let row = |sequence: u64| TraceRow {
+            sequence,
+            source: SOURCE,
+            timestamp_ns: sequence * 1000,
+            kind: 0,
+            data: vec![0xAA; if self.oversize { 200 } else { 8 }],
+            truncated: false,
+        };
+        let seqs: Vec<u64> = match query.selector {
+            TraceSelector::Range { first, last } => (first..=last.min(1000)).collect(),
+            TraceSelector::After { anchor } => (anchor + 1..=1000).collect(),
+            TraceSelector::Before { anchor } => (1..anchor).collect(),
+            TraceSelector::Newest => (1..=1000).collect(),
+        };
+        let take = if self.oversize { seqs.len() } else { max_rows };
+        let slice: Vec<u64> = match query.selector {
+            TraceSelector::Before { .. } | TraceSelector::Newest => {
+                seqs[seqs.len().saturating_sub(take)..].to_vec()
+            }
+            _ => seqs.into_iter().take(take).collect(),
+        };
+        Ok(slice.into_iter().map(row).collect())
+    }
+}
+
+struct FakeInfo;
+
+impl ProjectInfoProvider for FakeInfo {
+    fn project_info(&self, _project: ProjectHandle) -> Result<ProjectDetails, HostError> {
+        Ok(ProjectDetails {
+            name: "n".repeat(2000),
+            resources: (0..400)
+                .map(|i| ResourceInfo {
+                    kind: "dbc".into(),
+                    path: format!("dbc/{i}.dbc"),
+                    status: if i == 0 {
+                        ResourceStatus::Missing
+                    } else {
+                        ResourceStatus::Present
+                    },
+                })
+                .collect(),
+        })
+    }
+}
+
+fn query_cmd(session: SessionHandle, selector: TraceSelector, limit: u32) -> Command {
+    Command::QueryTrace {
+        session,
+        query: TraceQuery { selector, limit },
+    }
+}
+
+#[test]
+fn trace_query_is_read_only_paged_bounded_and_generation_tagged() {
+    let mut f = fixture();
+    f.host
+        .set_trace_provider(Box::new(FakeTrace { oversize: false }));
+    let c = connect(&mut f.host, f.project, Origin::Mcp);
+    let after = query_cmd(f.session, TraceSelector::After { anchor: 0 }, 10);
+    error(run(&mut f.host, c, after), ErrorKind::PermissionDenied);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::QueryTrace)
+        .unwrap();
+    unthrottle(&mut f.host, c);
+    let Reply::Trace(page) = run(&mut f.host, c, after).unwrap() else {
+        panic!("expected page");
+    };
+    assert_eq!(page.generation, f.session.generation());
+    assert_eq!(page.session, f.session);
+    assert_eq!(page.rows.len(), 10);
+    assert_eq!(page.next_after, Some(10));
+    let Reply::Trace(next) = run(
+        &mut f.host,
+        c,
+        query_cmd(f.session, TraceSelector::After { anchor: 10 }, 10),
+    )
+    .unwrap() else {
+        panic!("expected page");
+    };
+    assert_eq!(next.rows[0].sequence, 11);
+    // Page size is capped whatever the client asks.
+    let Reply::Trace(big) = run(
+        &mut f.host,
+        c,
+        query_cmd(f.session, TraceSelector::Newest, u32::MAX),
+    )
+    .unwrap() else {
+        panic!("expected page");
+    };
+    assert_eq!(big.rows.len(), MAX_TRACE_PAGE);
+    assert_eq!(big.rows.last().unwrap().sequence, 1000);
+    // Anchor and range forms; invalid requests fail closed.
+    let Reply::Trace(range) = run(
+        &mut f.host,
+        c,
+        query_cmd(f.session, TraceSelector::Range { first: 5, last: 9 }, 100),
+    )
+    .unwrap() else {
+        panic!("expected page");
+    };
+    assert_eq!(range.rows.len(), 5);
+    assert_eq!(range.next_after, None);
+    error(
+        run(
+            &mut f.host,
+            c,
+            query_cmd(f.session, TraceSelector::Range { first: 9, last: 5 }, 10),
+        ),
+        ErrorKind::InvalidScope,
+    );
+    error(
+        run(
+            &mut f.host,
+            c,
+            query_cmd(f.session, TraceSelector::Newest, 0),
+        ),
+        ErrorKind::InvalidScope,
+    );
+    // A misbehaving provider cannot exceed the bounds.
+    f.host
+        .set_trace_provider(Box::new(FakeTrace { oversize: true }));
+    let Reply::Trace(capped) = run(&mut f.host, c, after).unwrap() else {
+        panic!("expected page");
+    };
+    assert_eq!(capped.rows.len(), 10);
+    assert!(capped.truncated);
+    assert!(capped
+        .rows
+        .iter()
+        .all(|r| r.data.len() <= 64 && r.truncated));
+    // Stale session: the grant died with the generation.
+    f.host.stop_capture(f.session).unwrap();
+    error(run(&mut f.host, c, after), ErrorKind::StaleHandle);
+    // Query commands are not mutating: routine ring, no control-ring entry.
+    assert!(f.host.audit().any(|e| matches!(
+        e.action,
+        AuditAction::Command(Command::QueryTrace { .. })
+    ) && e.outcome.is_ok()));
+}
+
+#[test]
+fn trace_query_and_project_info_need_a_provider() {
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Cli);
+    f.host
+        .grant(c, Scope::Session(f.session), Permission::QueryTrace)
+        .unwrap();
+    f.host
+        .grant(c, Scope::Project(f.project), Permission::ProjectInfo)
+        .unwrap();
+    error(
+        run(
+            &mut f.host,
+            c,
+            query_cmd(f.session, TraceSelector::Newest, 4),
+        ),
+        ErrorKind::Unavailable,
+    );
+    error(
+        run(&mut f.host, c, Command::ProjectInfo(f.project)),
+        ErrorKind::Unavailable,
+    );
+    // ProjectInfo is project scope; it cannot be granted per session.
+    assert_eq!(
+        f.host
+            .grant(c, Scope::Session(f.session), Permission::ProjectInfo)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidScope
+    );
+}
+
+#[test]
+fn project_info_is_bounded_read_only_and_reports_live_generations() {
+    let mut f = fixture();
+    f.host.set_project_info_provider(Box::new(FakeInfo));
+    let c = connect(&mut f.host, f.project, Origin::Assistant);
+    error(
+        run(&mut f.host, c, Command::ProjectInfo(f.project)),
+        ErrorKind::PermissionDenied,
+    );
+    f.host
+        .grant(c, Scope::Project(f.project), Permission::ProjectInfo)
+        .unwrap();
+    let Reply::Project(report) = run(&mut f.host, c, Command::ProjectInfo(f.project)).unwrap()
+    else {
+        panic!("expected report");
+    };
+    assert_eq!(report.project, f.project);
+    assert!(report.name.len() <= 512);
+    assert_eq!(report.resources.len(), 256);
+    assert_eq!(report.resources[0].status, ResourceStatus::Missing);
+    assert!(report.truncated);
+    assert_eq!(report.sources, vec![SOURCE]);
+    assert_eq!(report.sessions, vec![f.session]);
+    // A client of another project cannot read it.
+    let other = f.host.open_project(&[SOURCE]).unwrap();
+    let outsider = connect(&mut f.host, other, Origin::Assistant);
+    error(
+        run(&mut f.host, outsider, Command::ProjectInfo(f.project)),
+        ErrorKind::PermissionDenied,
+    );
+}
+
+#[test]
+fn approvals_and_arming_are_never_persisted() {
+    let mut f = fixture();
+    let c = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, c, VCH);
+    run(&mut f.host, c, arm(f.session, VCH)).unwrap();
+    assert_eq!(f.host.active_approvals().len(), 1);
+    drop(f.host);
+    // A fresh service (a restart) starts disarmed, with no approvals, and the
+    // old session handle does not exist in it.
+    let mut host = service(false);
+    host.set_tx_authority(Box::new(FakeTx {
+        log: Arc::default(),
+        fail: false,
+    }));
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    assert!(host.active_approvals().is_empty());
+    assert!(host.armed_endpoints(f.session).is_empty());
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let fresh = start(&mut host, client, project, ProviderId::VirtualCan);
+    assert_ne!(fresh, f.session);
+    // Every session starts disarmed; arming needs a new explicit approval.
+    assert!(host.armed_endpoints(fresh).is_empty());
+    error(
+        run(&mut host, client, arm(fresh, VCH)),
+        ErrorKind::PermissionDenied,
+    );
 }
