@@ -692,7 +692,7 @@ assert canexus.ping() == {"ipc_version": 1}
 try:
     canexus.poll_signals()
 except canexus.ScriptApiError as error:
-    assert error.code == "missing_dbc"
+    assert error.code == "permission_denied"
 else:
     raise AssertionError("unexpected DBC catalog")
 assert canexus.project_info()["name"] == "fixture"
@@ -731,8 +731,7 @@ print("denial success")
                         expires_at: expiry,
                         project_info: approved,
                         trace: approved,
-                        can_source: None,
-                        dbc: None,
+                        can_channels: Vec::new(),
                     },
                 )
                 .unwrap();
@@ -776,6 +775,7 @@ print("denial success")
         use crate::can::{CanFrame, CanFrameFlags, CanId};
         use crate::dbc::{import::parse_dbc_source, DbcCatalog, DbcChannel, DbcSourceId};
         use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::script_ipc::ScriptCanChannel;
         use crate::session::provider::{ProviderId, StartedProvider};
         use crate::time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
@@ -785,9 +785,10 @@ print("denial success")
         let service = service();
         let expiry = Instant::now() + Duration::from_secs(60);
         let source = SourceId::new(1);
+        let secondary = SourceId::new(2);
         let (project, session, input, independent) = {
             let mut host = service.lock().unwrap();
-            let project = host.open_project(&[source]).unwrap();
+            let project = host.open_project(&[source, secondary]).unwrap();
             let owner = host.connect(project, Origin::Gui, expiry).unwrap();
             host.grant(
                 owner,
@@ -841,11 +842,29 @@ import pathlib
 import time
 while not pathlib.Path("published").exists():
     time.sleep(0.01)
+assert [c["name"] for c in canexus.channels()] == ["powertrain", "body"]
+for call, code in (
+    (canexus.poll_can, "channel_required"),
+    (lambda: canexus.poll_can(channel="missing"), "unknown_channel"),
+    (lambda: canexus.poll_signals(channel="body"), "missing_dbc"),
+):
+    try:
+        call()
+    except canexus.ScriptApiError as error:
+        assert error.code == code, error.code
+    else:
+        raise AssertionError(code)
+body = canexus.poll_can(channel="body")
+assert body["logical_channel"] == "body"
+assert body["frames"][0]["source"] == 2
+assert body["frames"][0]["logical_channel"] == "body"
+assert body["frames"][0]["data"] == [99]
 speed = canexus.signal_key(0x123, "Speed")
-cache = canexus.SignalCache([speed])
+cache = canexus.SignalCache([speed], channel="powertrain")
 assert cache.get(speed) is None
 try:
-    canexus.poll_signals(signals=[canexus.signal_key(0x123, "Unknown")])
+    canexus.poll_signals(channel="powertrain",
+                         signals=[canexus.signal_key(0x123, "Unknown")])
 except canexus.ScriptApiError as error:
     assert error.code == "unknown_signal", error.code
 else:
@@ -859,6 +878,7 @@ assert frames[0]["can_id"] == 0x123
 assert frames[0]["data"] == [42]
 assert frames[0]["source"] == 1
 assert frames[0]["direction"] == "rx"
+assert frames[0]["logical_channel"] == "powertrain"
 assert frames[0]["timestamp_origin"] == "Synthetic"
 assert losses == [2], losses
 signal, frame = signals[0]
@@ -908,6 +928,13 @@ while True:
             continue
         assert error.code == "permission_denied", error.code
         assert cache.get(speed) is None
+        assert [c["name"] for c in canexus.channels()] == ["body"]
+        try:
+            canexus.poll_can()
+        except canexus.ScriptApiError as missing_channel:
+            assert missing_channel.code == "channel_required"
+        else:
+            raise AssertionError("implicit channel switched after revocation")
         break
     else:
         raise AssertionError("subscription still authorized")
@@ -929,8 +956,20 @@ print("event success")
                     expires_at: expiry,
                     project_info: false,
                     trace: false,
-                    can_source: Some(source),
-                    dbc: Some(dbc),
+                    can_channels: vec![
+                        ScriptCanChannel {
+                            name: "powertrain".into(),
+                            source,
+                            channel: ChannelId::new(1),
+                            dbc: Some(dbc),
+                        },
+                        ScriptCanChannel {
+                            name: "body".into(),
+                            source: secondary,
+                            channel: ChannelId::new(2),
+                            dbc: None,
+                        },
+                    ],
                 },
             )
             .unwrap();
@@ -962,6 +1001,33 @@ print("event success")
             let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(received.batch.events()[0].id.sequence, sequence);
         }
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source: secondary,
+                        sequence: 0,
+                    },
+                    channel: ChannelId::new(2),
+                    timestamp: EventTimestamp::new(
+                        0,
+                        ClockDomainId::new(2),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[99],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
         fixture.write("published", "");
         wait_until(|| fixture.0.join("received").exists());
         input
