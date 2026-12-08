@@ -235,7 +235,7 @@ impl RecordingUi {
         capture_running: bool,
         recorder_budget: Option<BatchBudget>,
     ) {
-        self.recording_settings(ui);
+        ui.collapsing("Recording settings", |ui| self.recording_settings(ui));
         ui.horizontal_wrapped(|ui| {
             ui.label("Record to");
             ui.add_enabled(
@@ -248,6 +248,10 @@ impl RecordingUi {
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
+            ui.label(match self.controller.format {
+                RecordingFormat::Pcapng => "PCAPNG",
+                RecordingFormat::Mdf4 => "MDF4",
+            });
             if self.controller.is_recording() || self.controller.is_starting() {
                 if ui.button("Stop recording").clicked() {
                     self.controller.stop();
@@ -378,7 +382,11 @@ impl RecordingUi {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut filter.format, None, "All CAN");
-                        ui.selectable_value(&mut filter.format, Some(CanFormat::Classic), "Classic");
+                        ui.selectable_value(
+                            &mut filter.format,
+                            Some(CanFormat::Classic),
+                            "Classic",
+                        );
                         ui.selectable_value(&mut filter.format, Some(CanFormat::Fd), "FD");
                     });
                 egui::ComboBox::from_id_salt("recording-filter-direction")
@@ -774,12 +782,13 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         .as_ref()
         .map_or(String::new(), |path| format!("   → {}", path.display()));
     format!(
-        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost{place}",
+        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost, {} unacknowledged{place}",
         counters.frames,
         counters.filtered,
         counters.bytes as f64 / 1024.0,
         counters.segments,
         counters.lost,
+        counters.pending,
     )
 }
 
@@ -793,6 +802,18 @@ mod tests {
     fn recorder_is_finalized_only_after_the_capture_thread_exits() {
         let dir = tempfile::tempdir().unwrap();
         let mut ui = RecordingUi::new();
+        let session = canexus_core::session::CaptureSession::start(
+            canexus_core::session::SessionConfig {
+                ingest: canexus_core::ingest::IngestConfig::new(4, 4, 1).unwrap(),
+                flush_after: Duration::from_millis(15),
+                stop_grace: Duration::from_millis(300),
+                clock: canexus_core::session::FlushClock::RealTime,
+            },
+            BatchBudget::new(1024 * 1024),
+            &[canexus_core::SourceId::new(1)],
+        )
+        .unwrap();
+        ui.tap.set_generation(session.input().generation());
         ui.tap.set_epoch(1_700_000_000_000_000_000);
         ui.controller.directory_text = dir.path().display().to_string();
         let budget = ResourceManager::new(manual_profile(16).unwrap()).recorder_budget();

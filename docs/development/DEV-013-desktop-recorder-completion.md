@@ -17,3 +17,5 @@ Base `143d662`; #243, #238 and #258 already integrated. PCAPNG remains the defau
 | REQ-TX-016 | Native MDF4 index-backed replay | Existing index tests and desktop record/reopen test |
 
 No local Rust toolchain or checkout/network access. Hosted exact-head workspace fmt, Clippy, build, tests and native Windows/Linux gates are required. No test result or Done status claimed in advance. Remaining: real hardware/Windows large-volume and near-full filesystem, native recovery GUI, persistent recording settings and original MDF4 source/clock provenance, bus-state event recording, full cross-device clock policy and pre-trigger recording. No shared backlog edits to avoid concurrent-agent conflicts.
+
+Follow-up: exact hosted Rustfmt diagnostics applied; existing UI lifecycle test now binds a real session generation. Capture error and final main/relay loss prevent misleading healthy completion; counters distinguish unacknowledged observations from known loss. The new capture-failure regression test verifies that no completion marker is published.

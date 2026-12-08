@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -195,6 +195,8 @@ pub enum Permission {
     /// It never implies transmission, arming or any other active operation.
     StartPhysical(PhysicalEndpoint),
     ReadHealth,
+    /// Receive observations from exactly one source in an authorized session.
+    ReceiveCapture(SourceId),
     StopCapture,
 }
 
@@ -221,7 +223,7 @@ impl Scope {
                 Permission::Discover | Permission::StartCapture(_) | Permission::StartPhysical(_)
             ) | (
                 Self::Session(_),
-                Permission::ReadHealth | Permission::StopCapture
+                Permission::ReadHealth | Permission::ReceiveCapture(_) | Permission::StopCapture
             )
         )
     }
@@ -388,6 +390,24 @@ struct Client {
     origin: Origin,
     expires_at: Instant,
     grants: HashSet<(Scope, Permission)>,
+    /// Only the plugin host owns the matching strong lease.
+    plugin_lease: Option<Weak<()>>,
+}
+
+impl Client {
+    fn check_live(&self, now: Instant) -> Result<(), ErrorKind> {
+        if self
+            .plugin_lease
+            .as_ref()
+            .is_some_and(|lease| lease.upgrade().is_none())
+        {
+            return Err(ErrorKind::UnknownClient);
+        }
+        if self.expires_at <= now {
+            return Err(ErrorKind::ExpiredClient);
+        }
+        Ok(())
+    }
 }
 
 /// Single-owner control plane; call from a service worker, not a capture hot path.
@@ -467,7 +487,8 @@ impl AppService {
         if expires_at <= now {
             return Err(ErrorKind::ExpiredClient.into());
         }
-        self.clients.retain(|_, client| client.expires_at > now);
+        self.clients
+            .retain(|_, client| client.check_live(now).is_ok());
         if self.clients.len() == MAX_CLIENTS {
             return Err(ErrorKind::LimitReached.into());
         }
@@ -479,9 +500,69 @@ impl AppService {
                 origin,
                 expires_at,
                 grants: HashSet::new(),
+                plugin_lease: None,
             },
         );
         Ok(handle)
+    }
+
+    /// Connects a plugin with a non-persistent, owner-held revocation lease.
+    ///
+    /// Dropping the lease immediately fences subsequent dispatch and grants.
+    /// The next connection also purges revoked clients from the bounded table.
+    pub(crate) fn connect_plugin(
+        &mut self,
+        project: ProjectHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ServiceError> {
+        let handle = self.connect(project, Origin::Plugin, expires_at)?;
+        let lease = Arc::new(());
+        self.clients
+            .get_mut(&handle)
+            .ok_or(ErrorKind::UnknownClient)?
+            .plugin_lease = Some(Arc::downgrade(&lease));
+        Ok((handle, lease))
+    }
+
+    /// Internal plugin host preflight, without granting or dispatching anything.
+    ///
+    /// A locally executed plugin action must also be fenced after project
+    /// close or client expiry, even if it never invokes a service command.
+    pub(crate) fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        handle: ClientHandle,
+    ) -> Result<(), ErrorKind> {
+        let client = self.clients.get(&handle).ok_or(ErrorKind::UnknownClient)?;
+        if client.project != project || client.origin != Origin::Plugin {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        client.check_live(Instant::now())?;
+        if !self.projects.contains_key(&project) {
+            return Err(ErrorKind::StaleHandle);
+        }
+        Ok(())
+    }
+
+    /// Internal plugin data-plane authorization, checked before each delivery.
+    /// No producer or subscription handle crosses the plugin boundary.
+    pub(crate) fn authorize_plugin_receive(
+        &self,
+        client: ClientHandle,
+        session: SessionHandle,
+        source: SourceId,
+    ) -> Result<(), ErrorKind> {
+        self.validate_plugin_client(session.project, client)?;
+        self.validate_scope(Scope::Session(session))
+            .map_err(|error| error.kind())?;
+        let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
+        if !client
+            .grants
+            .contains(&(Scope::Session(session), Permission::ReceiveCapture(source)))
+        {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        Ok(())
     }
 
     /// Owner-only: registers the start hook of one physical backend.
@@ -511,7 +592,10 @@ impl AppService {
                 .physical
                 .get(endpoint.backend)
                 .is_some_and(|starter| starter.transport() == endpoint.transport),
-            Permission::Discover | Permission::ReadHealth | Permission::StopCapture => true,
+            Permission::Discover
+            | Permission::ReadHealth
+            | Permission::ReceiveCapture(_)
+            | Permission::StopCapture => true,
         }
     }
 
@@ -547,13 +631,20 @@ impl AppService {
         if !self.target_enabled(permission) {
             return Err(ErrorKind::Unavailable.into());
         }
+        if let Permission::ReceiveCapture(source) = permission {
+            if !self
+                .projects
+                .get(&scope.project())
+                .is_some_and(|sources| sources.contains(&source))
+            {
+                return Err(ErrorKind::InvalidSources.into());
+            }
+        }
         let client = self
             .clients
             .get_mut(&client)
             .ok_or(ErrorKind::UnknownClient)?;
-        if client.expires_at <= Instant::now() {
-            return Err(ErrorKind::ExpiredClient.into());
-        }
+        client.check_live(Instant::now())?;
         if client.project != scope.project() {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -796,9 +887,7 @@ impl AppService {
         }
         let scope = command.scope();
         let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
-        if client.expires_at <= Instant::now() {
-            return Err(ErrorKind::ExpiredClient.into());
-        }
+        client.check_live(Instant::now())?;
         // Do not leak whether a handle belonging to another project is live.
         if client.project != scope.project() {
             return Err(ErrorKind::PermissionDenied.into());
@@ -917,6 +1006,55 @@ mod tests {
     use super::*;
     use crate::{ingest::IngestConfig, session::FlushClock};
     use std::time::Duration;
+
+    #[test]
+    fn dropped_plugin_lease_revokes_grants_and_pure_action_preflight() {
+        let mut host = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 2, 1).unwrap(),
+                flush_after: Duration::from_millis(1),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(4096),
+        );
+        let project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (client, lease) = host.connect_plugin(project, expiry).unwrap();
+        host.grant(client, Scope::Project(project), Permission::Discover)
+            .unwrap();
+        assert!(host.validate_plugin_client(project, client).is_ok());
+        assert!(host
+            .dispatch(client, SERVICE_VERSION, Command::Discover(project))
+            .is_ok());
+        drop(lease);
+        assert_eq!(
+            host.validate_plugin_client(project, client),
+            Err(ErrorKind::UnknownClient)
+        );
+        assert_eq!(
+            host.dispatch(client, SERVICE_VERSION, Command::Discover(project))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnknownClient
+        );
+        assert_eq!(
+            host.grant(client, Scope::Project(project), Permission::Discover)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnknownClient
+        );
+        let (replacement, lease) = host.connect_plugin(project, expiry).unwrap();
+        assert_ne!(replacement, client);
+        assert!(!host.clients.contains_key(&client));
+        host.clients.get_mut(&replacement).unwrap().expires_at = Instant::now();
+        assert_eq!(
+            host.validate_plugin_client(project, replacement),
+            Err(ErrorKind::ExpiredClient)
+        );
+        drop(lease);
+    }
 
     #[test]
     fn expired_client_cannot_reuse_grants_but_owner_can_stop() {

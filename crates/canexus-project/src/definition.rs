@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::PluginRequirements;
+
 /// Newest (and only) schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -106,6 +108,8 @@ pub struct ProjectDefinition {
     pub resources: BTreeMap<ResourceKind, Vec<String>>,
     /// Logical channels keyed by name.
     pub channels: BTreeMap<String, ChannelDefinition>,
+    /// Portable external plugin dependencies, without paths or permissions.
+    pub plugins: PluginRequirements,
 }
 
 fn quote(out: &mut String, text: &str) {
@@ -138,6 +142,7 @@ impl ProjectDefinition {
             name,
             resources,
             channels,
+            plugins: PluginRequirements::default(),
         }
     }
 
@@ -193,6 +198,7 @@ impl ProjectDefinition {
                 let _ = writeln!(out, "data_bitrate = {data}");
             }
         }
+        self.plugins.write_toml(&mut out);
         out
     }
 }

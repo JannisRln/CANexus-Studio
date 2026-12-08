@@ -195,22 +195,35 @@ impl RecordingTap {
     /// Reports the monotonic total of events lost upstream of the recorder.
     ///
     /// Only increases observed while a recorder is installed are charged to it.
-    pub fn note_loss(&self, total: u64) {
+    pub fn note_loss(&self, generation: Generation, total: u64) {
+        let mut active = lock(&self.recorder);
         let previous = self.observed_loss.swap(total, Ordering::SeqCst);
         if total > previous {
-            if let Some(recorder) = lock(&self.recorder).as_mut() {
-                recorder.writer.report_upstream_loss(total - previous);
+            if let Some(recorder) = active.as_mut() {
+                if recorder.generation == generation {
+                    recorder.writer.report_upstream_loss(total - previous);
+                }
             }
         }
     }
 
-    fn install(&self, recorder: ActiveRecorder) -> Result<(), ActiveRecorder> {
+    /// A failed capture cannot publish a healthy run marker.
+    pub fn note_capture_failure(&self, error: &str) {
+        let generation = lock(&self.generation);
+        if let Some(recorder) = lock(&self.recorder).as_mut() {
+            if *generation == Some(recorder.generation) && recorder.capture_error.is_none() {
+                recorder.capture_error = Some(format!("Capture failed: {error}"));
+            }
+        }
+    }
+
+    fn install(&self, recorder: ActiveRecorder) -> Option<ActiveRecorder> {
         let generation = lock(&self.generation);
         if *generation != Some(recorder.generation) {
-            return Err(recorder);
+            return Some(recorder);
         }
         *lock(&self.recorder) = Some(recorder);
-        Ok(())
+        None
     }
 
     fn take(&self) -> Option<ActiveRecorder> {
@@ -220,9 +233,7 @@ impl RecordingTap {
     fn sample(&self) -> Option<(RecordingStatus, Counters)> {
         lock(&self.recorder)
             .as_ref()
-            .map(|recorder| {
-                (recorder.writer.status(), Counters::sample(&recorder.writer))
-            })
+            .map(|recorder| (recorder.writer.status(), Counters::sample(&recorder.writer)))
     }
 }
 
@@ -239,6 +250,7 @@ pub enum RecordingFormat {
 struct ActiveRecorder {
     generation: Generation,
     writer: Writer,
+    capture_error: Option<String>,
 }
 
 enum Writer {
@@ -349,6 +361,8 @@ pub struct Counters {
     pub segments: u64,
     /// Events known to be lost before or at the recorder queue.
     pub lost: u64,
+    /// Accepted observations not acknowledged by a completed batch write.
+    pub pending: u64,
 }
 
 impl Counters {
@@ -384,6 +398,7 @@ impl Counters {
             lost: status
                 .rejected_events
                 .saturating_add(status.upstream_lost_events),
+            pending: status.accepted_events.saturating_sub(status.written_events),
         }
     }
 }
@@ -692,7 +707,11 @@ impl RecordingController {
                             }
                         }
                         .map_err(|error| format!("Cannot start recording in {place}: {error}"))?;
-                        Ok(ActiveRecorder { generation, writer })
+                        Ok(ActiveRecorder {
+                            generation,
+                            writer,
+                            capture_error: None,
+                        })
                     });
                 *lock(&slot) = Some(outcome);
             });
@@ -730,7 +749,7 @@ impl RecordingController {
             .name("recording-finalize".into())
             .spawn(move || {
                 let status = recorder.writer.finish(FINISH_TIMEOUT);
-                let mut error = status_error(status);
+                let mut error = status_error(status).or(recorder.capture_error.take());
                 if error.is_none() && status.phase == RecordingPhase::Complete {
                     if let Err(failure) = recorder.writer.publish_completion() {
                         error = Some(format!("completion marker not written: {failure}"));
@@ -763,7 +782,7 @@ impl RecordingController {
                 match finished {
                     Some(Ok(recorder)) => {
                         let directory = directory.clone();
-                        if let Err(recorder) = self.tap.install(recorder) {
+                        if let Some(recorder) = self.tap.install(recorder) {
                             let _ = thread::Builder::new()
                                 .name("recording-release".into())
                                 .spawn(move || drop(recorder));
@@ -1172,6 +1191,27 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, view.counters.frames);
+    }
+
+    #[test]
+    fn capture_failure_does_not_publish_a_complete_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 4096);
+        start_recording(&mut controller, &rig);
+        assert_eq!(controller.view().phase, RecordingPhaseView::Recording);
+        wait_until("some frames", || controller.view().counters.frames >= 4);
+        rig.tap.note_capture_failure("fixture disconnected");
+        controller.stop();
+        rig.finish();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Failed);
+        assert!(view.error.unwrap().contains("fixture disconnected"));
+        assert!(!view.directory.unwrap().join("recording.complete").exists());
     }
 
     #[test]

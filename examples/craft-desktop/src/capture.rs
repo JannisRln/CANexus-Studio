@@ -706,10 +706,11 @@ impl Capture {
                     &triggers,
                     spill.as_ref(),
                 );
-                tap.reset_epoch();
                 if let Err(error) = result {
+                    tap.note_capture_failure(&error);
                     output.lock().expect("trace snapshot").error = Some(error);
                 }
+                tap.reset_epoch();
             })?;
         Ok(Self {
             stop: Some(stop),
@@ -1983,6 +1984,7 @@ fn run(
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
             tap.note_loss(
+                input.generation(),
                 upstream_loss(session, &receiver)
                     .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
             );
@@ -2084,7 +2086,15 @@ fn run(
     let dropped = receiver
         .status()
         .map_or(0, |status| status.delivery.dropped_events);
-    tap.note_loss(rejected.saturating_add(dropped));
+    tap.note_loss(
+        input.generation(),
+        rejected
+            .saturating_add(dropped)
+            .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+    );
+    if let Some(error) = &hw_error {
+        tap.note_capture_failure(error);
+    }
     // Final (not live) snapshot; an early error return publishes it on drop.
     drop(bus_stats);
     if let Some(spill) = &spill {

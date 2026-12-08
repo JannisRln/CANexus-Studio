@@ -1,0 +1,21 @@
+[package]
+name = "canexus-plugin-native"
+version = "0.1.0"
+description = "Experimental trusted native plugin C ABI proof"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+canexus-core = { path = "../canexus-core" }
+libloading = "=0.8.9"
+
+[dev-dependencies]
+serde_json = "=1.0.154"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
