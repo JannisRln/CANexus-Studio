@@ -4,8 +4,15 @@ set -euo pipefail
 app=$1
 output=$2
 preview_mode=${3:---preview}
+theme=${4:-dark}
+args=("$preview_mode")
+case "$theme" in
+    light) args+=(--preview-light) ;;
+    dark) ;;
+    *) echo "Unsupported preview theme: $theme" >&2; exit 1 ;;
+esac
 app_log=$(mktemp)
-"$app" "$preview_mode" > "$app_log" 2>&1 &
+"$app" "${args[@]}" > "$app_log" 2>&1 &
 app_pid=$!
 
 cleanup() {
@@ -40,4 +47,16 @@ if [[ "$format" != PNG ]] || (( width < 740 || height < 420 || colors < 32 )); t
     echo "Unexpected screenshot: $format ${width}x${height}, $colors colors" >&2
     exit 1
 fi
-echo "Captured ${width}x${height} PNG at $output"
+# Check the actual shell pixels, not merely the egui style object. The
+# upper strip is dominated by the host clear color; text and controls occupy
+# a small fraction. The old translucent-black Light background fails this.
+shell_height=$(( height / 7 ))
+bright_fraction=$(convert "$output" -crop "${width}x${shell_height}+0+0" +repage \
+    -colorspace Gray -threshold 60% -format '%[fx:mean]' info:)
+if ! awk -v theme="$theme" -v bright="$bright_fraction" 'BEGIN {
+    exit !((theme == "light" && bright > 0.65) || (theme == "dark" && bright < 0.35))
+}'; then
+    echo "Unexpected $theme shell brightness: $bright_fraction" >&2
+    exit 1
+fi
+echo "Captured ${width}x${height} $theme PNG at $output (shell bright fraction $bright_fraction)"

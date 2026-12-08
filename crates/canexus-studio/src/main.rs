@@ -4080,6 +4080,7 @@ fn configure_theme(ctx: &egui::Context) {
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let smoke = args.iter().any(|arg| arg == "--smoke");
+    let preview_light = args.iter().any(|arg| arg == "--preview-light");
     let preview_mode = if smoke {
         None
     } else {
@@ -4108,7 +4109,11 @@ fn main() -> eframe::Result {
         Box::new(move |creation| {
             configure_theme(&creation.egui_ctx);
             if preview_mode.is_some() {
-                creation.egui_ctx.set_theme(egui::Theme::Dark);
+                creation.egui_ctx.set_theme(if preview_light {
+                    egui::Theme::Light
+                } else {
+                    egui::Theme::Dark
+                });
             }
             Ok(Box::new(App::new(smoke, preview_mode)))
         }),
@@ -4410,8 +4415,8 @@ mod tests {
     fn escape_dismisses_palette_even_after_focus_leaves_it() {
         let context = egui::Context::default();
         let mut app = App::new(false, None);
-        let previous = egui::Id::new("palette-return-focus");
-        let outside = egui::Id::new("outside-palette");
+        let previous = egui::Id::unique("palette-return-focus");
+        let outside = egui::Id::unique("outside-palette");
         for focus in [None, Some(outside)] {
             app.palette_open = true;
             app.palette_focus_pending = false;
