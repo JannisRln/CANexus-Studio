@@ -2,7 +2,10 @@
 
 use canexus_core::xcp::{
     dwarf::{
-        compare::{compare, LayoutError, Limits, Outcome, MAX_NODES},
+        compare::{
+            catalog::{Change, Diff, DiffError, DiffLimits, Unkeyed},
+            compare, LayoutError, Limits, Outcome, MAX_NODES,
+        },
         Catalog, Limits as ParseLimits,
     },
     metadata::{ResolutionError, Step, SymbolKey},
@@ -21,6 +24,8 @@ struct Build {
     extra_type: bool,
     duplicate: bool,
     include_motor: bool,
+    extra_variable: Option<&'static [u8]>,
+    extra_scope: Option<&'static [u8]>,
     bitfield: bool,
     bit_offset: u8,
     bit_width: u8,
@@ -49,6 +54,8 @@ impl Default for Build {
             extra_type: false,
             duplicate: false,
             include_motor: true,
+            extra_variable: None,
+            extra_scope: None,
             bitfield: false,
             bit_offset: 64,
             bit_width: 3,
@@ -118,6 +125,7 @@ fn firmware(config: Build) -> Vec<u8> {
         15, 0x0d, 0, 3, 8, 0x49, 0x13, 0x0d, 0x0b, 0x0c, 0x0b, 0, 0, // legacy bit offset
         16, 0x0f, 0, 0, 0, // missing pointee
         17, 0x35, 0, 0x49, 0x13, 0, 0, // volatile
+        18, 0x39, 1, 3, 8, 0, 0, // namespace
         0,
     ];
     let mut info = vec![0; 11];
@@ -254,7 +262,18 @@ fn firmware(config: Build) -> Vec<u8> {
     info.push(5);
     string(&mut info, b"dynamic");
     push(&mut info, base, 4, big);
-    info.extend_from_slice(&[1, 0x50, 0]); // DW_OP_reg0, CU end
+    info.extend_from_slice(&[1, 0x50]); // DW_OP_reg0
+    if let Some(name) = config.extra_variable {
+        if let Some(scope) = config.extra_scope {
+            info.push(18);
+            string(&mut info, scope);
+        }
+        variable(&mut info, name, alias, config.address + 96, big);
+        if config.extra_scope.is_some() {
+            info.push(0);
+        }
+    }
+    info.push(0); // CU end
     let length = info.len() as u64 - 4;
     put(&mut info, 0, length, 4, big);
 
@@ -672,4 +691,125 @@ fn selected_type_qualifiers_are_not_discarded_by_comparison() {
         compare_builds(b, b, &key("value"), Limits::default()).outcome,
         Outcome::Unchanged
     );
+}
+
+#[test]
+fn catalog_diff_streams_added_removed_changed_ambiguous_and_unresolved_keys() {
+    let a = firmware(Build {
+        extra_variable: Some(b"old"),
+        ..Build::default()
+    });
+    let b = firmware(Build {
+        address: 0x4000,
+        extra_variable: Some(b"new"),
+        duplicate: true,
+        enum_value: 3,
+        ..Build::default()
+    });
+    let a = Catalog::parse(&a, ParseLimits::default()).unwrap();
+    let b = Catalog::parse(&b, ParseLimits::default()).unwrap();
+    let diff = Diff::new(&a, &b, DiffLimits::default()).unwrap();
+    assert_eq!(diff.unkeyed(), Unkeyed::default());
+    let rows: Vec<_> = diff.collect();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.windows(2).all(|pair| pair[0].key < pair[1].key));
+    for (name, change, counts) in [
+        (b"active".as_slice(), Change::Compared(Outcome::AddressOnly), (1, 1)),
+        (b"dynamic".as_slice(), Change::Compared(Outcome::Unresolved), (1, 1)),
+        (b"mode".as_slice(), Change::Compared(Outcome::TypeOrLayoutChanged), (1, 1)),
+        (b"motor".as_slice(), Change::Ambiguous, (1, 2)),
+        (b"new".as_slice(), Change::Added, (0, 1)),
+        (b"old".as_slice(), Change::Removed, (1, 0)),
+    ] {
+        let row = rows.iter().find(|row| row.key.root == name).unwrap();
+        assert_eq!(row.change, change, "{row:?}");
+        assert_eq!((row.before_count, row.after_count), counts);
+        assert_eq!(row.comparison.is_some(), matches!(change, Change::Compared(_)));
+    }
+    let dynamic = rows.iter().find(|row| row.key.root == b"dynamic").unwrap();
+    assert_eq!(
+        dynamic.comparison.unwrap().before,
+        Err(ResolutionError::UnavailableLocation)
+    );
+}
+
+#[test]
+fn catalog_diff_preserves_raw_names_and_exact_named_scope() {
+    let a = firmware(Build {
+        extra_variable: Some(b"\xffraw"),
+        extra_scope: Some(b"control"),
+        ..Build::default()
+    });
+    let b = firmware(Build {
+        extra_variable: Some(b"\xffraw"),
+        extra_scope: Some(b"other"),
+        ..Build::default()
+    });
+    let a = Catalog::parse(&a, ParseLimits::default()).unwrap();
+    let b = Catalog::parse(&b, ParseLimits::default()).unwrap();
+    let rows: Vec<_> = Diff::new(&a, &b, DiffLimits::default()).unwrap().collect();
+    let raw: Vec<_> = rows.iter().filter(|row| row.key.root == b"\xffraw").collect();
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0].key.scope, vec![b"control".as_slice()]);
+    assert_eq!(raw[0].change, Change::Removed);
+    assert_eq!(raw[1].key.scope, vec![b"other".as_slice()]);
+    assert_eq!(raw[1].change, Change::Added);
+    let same: Vec<_> = Diff::new(&a, &a, DiffLimits::default()).unwrap().collect();
+    assert_eq!(
+        same.iter().find(|row| row.key.root == b"\xffraw").unwrap().change,
+        Change::Compared(Outcome::Unchanged)
+    );
+}
+
+#[test]
+fn catalog_diff_reports_unkeyed_and_never_treats_stripped_dwarf_as_removed() {
+    let a = firmware(Build {
+        extra_variable: Some(b"hidden"),
+        extra_scope: Some(b""),
+        ..Build::default()
+    });
+    let b = firmware(Build::default());
+    let a = Catalog::parse(&a, ParseLimits::default()).unwrap();
+    let b_catalog = Catalog::parse(&b, ParseLimits::default()).unwrap();
+    let diff = Diff::new(&a, &b_catalog, DiffLimits::default()).unwrap();
+    assert_eq!(diff.unkeyed(), Unkeyed { before: 1, after: 0 });
+    assert!(diff.into_iter().all(|row| row.key.root != b"hidden"));
+    // Rename .debug_info without disturbing the ELF section table.
+    let mut stripped = b;
+    let at = stripped.windows(b".debug_info".len()).position(|w| w == b".debug_info").unwrap();
+    stripped[at + 1] = b'x';
+    let stripped = Catalog::parse(&stripped, ParseLimits::default()).unwrap();
+    assert!(matches!(
+        Diff::new(&a, &stripped, DiffLimits::default()),
+        Err(DiffError::MissingDwarf { before: false, after: true })
+    ));
+}
+
+#[test]
+fn catalog_diff_bounds_index_and_aggregate_walk_without_silent_truncation() {
+    let bytes = firmware(Build {
+        extra_variable: Some(b"scoped"),
+        extra_scope: Some(b"control"),
+        ..Build::default()
+    });
+    let a = Catalog::parse(&bytes, ParseLimits::default()).unwrap();
+    for limits in [
+        DiffLimits { max_variables: 1, ..DiffLimits::default() },
+        DiffLimits { max_scope_parts: 1, ..DiffLimits::default() },
+    ] {
+        assert!(matches!(Diff::new(&a, &a, limits), Err(DiffError::LimitExceeded)));
+    }
+    let mut diff = Diff::new(&a, &a, DiffLimits {
+        max_layout_work: 1,
+        ..DiffLimits::default()
+    }).unwrap();
+    let first = diff.next().unwrap();
+    assert!(matches!(first.change, Change::Compared(Outcome::Indeterminate { .. })));
+    assert_eq!(diff.remaining_layout_work(), 0);
+    let rest: Vec<_> = diff.collect();
+    assert_eq!(rest.len(), 7);
+    for row in rest {
+        assert!(matches!(row.change, Change::Compared(Outcome::Indeterminate { .. })));
+        assert!(row.comparison.is_none());
+    }
 }
