@@ -240,3 +240,6 @@ impl ReadOperation {
         }
     }
 }
+
+/// Physical read evidence from driver reports and hardware TX echoes.
+pub mod physical;
