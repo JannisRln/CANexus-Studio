@@ -1,14 +1,13 @@
 //! egui adapter for named Trace filters. Drag payloads carry typed targets or
 //! stable rule IDs; filter state is modified only after a successful drop.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::atomic::{AtomicU64, Ordering}};
 
 use eframe::egui;
 
 use crate::{
     dbc_library::DbcSlot,
     trace_filter_groups::{FilterGroups, FilterKind, Target, MAX_NAME, MAX_RULES},
-    Panel,
 };
 
 #[derive(Clone)]
@@ -159,12 +158,32 @@ impl SourceSelection {
     }
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, panel: &Panel, groups: &mut FilterGroups, dbc: &[DbcSlot]) {
-    let owner = egui::Id::new(("trace-filter-groups", panel));
-    let state_id = owner.with("selection");
-    let mut selection = ui.ctx().data(|data| data.get_temp::<RuleSelection>(state_id))
-        .unwrap_or_default();
-    let ordered: Vec<_> = groups.groups.iter().flat_map(|group| &group.rules)
+pub(crate) struct FilterUiState {
+    instance: u64,
+    selection: RuleSelection,
+}
+
+impl Default for FilterUiState {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
+            selection: RuleSelection::default(),
+        }
+    }
+}
+
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    state: &mut FilterUiState,
+    groups: &mut FilterGroups,
+    dbc: &[DbcSlot],
+) {
+    let owner = egui::Id::new(("trace-filter-groups", state.instance));
+    let selection = &mut state.selection;
+    let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop].into_iter()
+        .flat_map(|kind| groups.groups.iter().filter(move |group| group.kind == kind))
+        .flat_map(|group| &group.rules)
         .map(|rule| rule.key).collect();
     selection.selected.retain(|key| ordered.contains(key));
     let staged = ui.ctx().data(|data| data.get_temp::<Vec<Target>>(stage_id()))
@@ -312,5 +331,4 @@ pub(crate) fn show(ui: &mut egui::Ui, panel: &Panel, groups: &mut FilterGroups, 
         };
         selection.notice = result.err().map(str::to_owned);
     }
-    ui.ctx().data_mut(|data| data.insert_temp(state_id, selection));
 }
