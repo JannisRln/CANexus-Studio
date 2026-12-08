@@ -1,9 +1,10 @@
 //! The sans-IO scheduler itself.
 
-use std::{collections::BTreeMap, collections::VecDeque, time::Duration};
+use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Duration};
 
 use super::{
     event::{StopReason, TxEvent, TxEventKind, TxFailure, TxTimestampKind},
+    generator::{CompiledGenerator, GeneratorError, GeneratorRun},
     job::{Runtime, TxJobKind, TxJobSpec},
     ns, DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxDenial, TxError,
 };
@@ -155,8 +156,40 @@ impl TxScheduler {
         auth: &TxAuthorization,
         now: Duration,
     ) -> Result<JobId, TxError> {
+        self.start_with_pattern(spec, auth, now, None)
+    }
+
+    /// Starts a compiled signal pattern through ordinary cyclic TX admission.
+    /// No encoding, allocation of samples or waveform evaluation occurs in poll.
+    /// Authorization, pending requests, catch-up and central stop are shared.
+    pub fn start_generator(
+        &mut self,
+        program: CompiledGenerator,
+        run: GeneratorRun,
+        auth: &TxAuthorization,
+        now: Duration,
+    ) -> Result<JobId, GeneratorError> {
+        let repetitions = program.validate_run(run, now)?;
+        let spec = TxJobSpec::Cyclic {
+            channel: program.channel,
+            frame: program.frames[0],
+            initial_delay: run.initial_delay,
+            period: program.period,
+            repetitions,
+        };
+        self.start_with_pattern(spec, auth, now, Some(program.frames))
+            .map_err(GeneratorError::Scheduler)
+    }
+
+    fn start_with_pattern(
+        &mut self,
+        spec: TxJobSpec,
+        auth: &TxAuthorization,
+        now: Duration,
+        pattern: Option<Arc<[CanFrame]>>,
+    ) -> Result<JobId, TxError> {
         self.advance(now)?;
-        let result = self.start_inner(spec, auth);
+        let result = self.start_inner(spec, auth, pattern);
         if let Err(error) = &result {
             self.emit(
                 TxTimestampKind::Report,
@@ -170,7 +203,12 @@ impl TxScheduler {
         result
     }
 
-    fn start_inner(&mut self, spec: TxJobSpec, auth: &TxAuthorization) -> Result<JobId, TxError> {
+    fn start_inner(
+        &mut self,
+        spec: TxJobSpec,
+        auth: &TxAuthorization,
+        pattern: Option<Arc<[CanFrame]>>,
+    ) -> Result<JobId, TxError> {
         if self.disposed {
             return Err(TxError::Disposed);
         }
@@ -193,7 +231,10 @@ impl TxScheduler {
         if self.jobs.len() >= self.config.max_jobs {
             return Err(TxError::TooManyJobs);
         }
-        let (runtime, kind) = Runtime::new(spec, self.now)?;
+        let (mut runtime, kind) = Runtime::new(spec, self.now)?;
+        if let Some(frames) = pattern {
+            runtime.set_pattern(frames);
+        }
         let id = JobId(self.next_job);
         self.next_job = self.next_job.checked_add(1).ok_or(TxError::IdExhausted)?;
         self.jobs.insert(
@@ -675,6 +716,14 @@ impl TxScheduler {
             .map(|e| e.runtime.next_due())
             .min()
             .map(Duration::from_nanos)
+    }
+
+    /// Whether an active cyclic job owns a compiled generator pattern.
+    #[must_use]
+    pub fn is_generator(&self, job: JobId) -> bool {
+        self.jobs
+            .get(&job)
+            .is_some_and(|entry| entry.runtime.is_generator())
     }
 
     /// Whether the job is a currently active signal-driven job.

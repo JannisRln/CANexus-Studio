@@ -4,13 +4,26 @@ on:
     branches: [main]
     paths:
       - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
+      - 'crates/canexus-studio/src/native_monitors.rs'
+      - 'crates/canexus-studio/src/main.rs'
+      - 'crates/canexus-studio/src/workspace_layout.rs'
+      - 'crates/canexus-studio/src/project_pages.rs'
+      - 'crates/canexus-studio/Cargo.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - '.github/workflows/windows-layout-recovery.yml'
   push:
     branches: [main]
     paths:
       - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
-      - '.github/workflows/windows-layout-recovery.yml'
+      - 'crates/canexus-studio/src/native_monitors.rs'
+      - 'crates/canexus-studio/src/main.rs'
       - 'crates/canexus-studio/src/workspace_layout.rs'
+      - 'crates/canexus-studio/src/project_pages.rs'
+      - 'crates/canexus-studio/Cargo.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - '.github/workflows/windows-layout-recovery.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +47,17 @@ jobs:
           workspaces: . -> crates/canexus-studio/target
           key: desktop-release-static-crt-v1
           save-if: false
+      - name: Parse Windows recovery script before compiling
+        shell: powershell
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          $script = (Resolve-Path './crates/canexus-studio/packaging/test_windows_layout_recovery.ps1').Path
+          [void] [System.Management.Automation.Language.Parser]::ParseFile($script, [ref] $tokens, [ref] $parseErrors)
+          if (@($parseErrors).Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Host $_.ToString() }
+            throw 'Windows layout recovery script failed syntax validation.'
+          }
       - name: Build locked Windows release
         run: cargo build --locked -p canexus-studio --release --bin canexus-studio --target x86_64-pc-windows-msvc
       - name: Verify native layout recovery

@@ -32,6 +32,7 @@ use canexus_core::{
     event::{ChannelId, Observed},
     time::TimestampOrigin,
     transmit::{
+        generator::{CompiledGenerator, GeneratorRun},
         sequence::{SequenceDefinition, SequenceStep},
         DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
         TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
@@ -211,6 +212,13 @@ pub enum RowJob {
         values: Vec<(String, f64)>,
         /// Timing.
         schedule: Schedule,
+    },
+    /// A prevalidated signal generator; samples are shared without copying.
+    Generator {
+        /// Immutable DBC-encoded pattern and preview.
+        program: CompiledGenerator,
+        /// Run timing and cycle count.
+        run: GeneratorRun,
     },
 }
 
@@ -405,6 +413,8 @@ pub struct ActiveRow {
     pub row: RowId,
     /// Job category.
     pub kind: TxJobKind,
+    /// Whether this cyclic job is a compiled signal generator.
+    pub generator: bool,
     /// Frames requested so far.
     pub frames_requested: u64,
     /// Time remaining until the next slot (zero when due).
@@ -899,6 +909,7 @@ impl TxEngine {
                 Some(ActiveRow {
                     row,
                     kind: job.kind,
+                    generator: self.scheduler.is_generator(job.id),
                     frames_requested: job.frames_requested,
                     next_due: job.next_due.saturating_sub(self.now),
                 })
@@ -952,16 +963,28 @@ impl TxEngine {
                 return;
             }
         }
-        let (spec, dbc) = match build_spec(job) {
-            Ok(built) => built,
-            Err(message) => {
-                self.reject(row, &message);
-                return;
-            }
-        };
+        // The desktop generator is virtual-only until native hardware
+        // acceptance. This worker check cannot be bypassed by a UI command.
+        if self.physical && matches!(&job, RowJob::Generator { .. }) {
+            self.reject(row, "Signal generators require Virtual CAN");
+            return;
+        }
         let auth = TxAuthorization::new([channel]).with_allow_physical(self.physical);
-        match self.scheduler.start(spec, &auth, now) {
-            Ok(job) => {
+        let admitted = match job {
+            RowJob::Generator { program, run } => self
+                .scheduler
+                .start_generator(program, run, &auth, now)
+                .map(|job| (job, None))
+                .map_err(|error| format!("Generator start refused: {error:?}")),
+            job => build_spec(job).and_then(|(spec, dbc)| {
+                self.scheduler
+                    .start(spec, &auth, now)
+                    .map(|job| (job, dbc))
+                    .map_err(|error| format!("Start refused: {error:?}"))
+            }),
+        };
+        match admitted {
+            Ok((job, dbc)) => {
                 self.bind(row, job, dbc);
                 let status = self.status_mut(row);
                 *status = RowStatus {
@@ -969,7 +992,7 @@ impl TxEngine {
                     ..RowStatus::default()
                 };
             }
-            Err(error) => self.reject(row, &format!("Start refused: {error:?}")),
+            Err(error) => self.reject(row, &error),
         }
     }
 
@@ -1316,12 +1339,14 @@ impl TxEngine {
 pub(crate) fn job_channel(job: &RowJob) -> ChannelId {
     match job {
         RowJob::Frame { channel, .. } | RowJob::Dbc { channel, .. } => *channel,
+        RowJob::Generator { program, .. } => program.channel(),
     }
 }
 
 /// Translates a row job into a scheduler specification.
 fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
     match job {
+        RowJob::Generator { .. } => Err("Generator requires pattern admission".into()),
         RowJob::Frame {
             channel,
             frame,
@@ -1487,6 +1512,74 @@ mod tests {
             .find(|m| m.message.name == name)
             .unwrap();
         (message.can_id, Arc::clone(&message.message))
+    }
+
+    #[test]
+    fn generator_uses_the_same_arm_status_and_cancellation_path() {
+        use canexus_core::{
+            dbc::{import::parse_dbc_source, DbcSourceId},
+            transmit::generator::{GeneratorTarget, SignalWaveform, Waveform},
+        };
+        let id = CanId::standard(0x321).unwrap();
+        let dbc = parse_dbc_source(
+            DbcSourceId::new(1),
+            true,
+            "BO_ 801 Wave: 1 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+        )
+        .unwrap();
+        let program = CompiledGenerator::compile(
+            GeneratorTarget {
+                channel: ChannelId::new(0),
+                id,
+                flags: CanFrameFlags::CLASSIC,
+                message: dbc.message(id).unwrap(),
+            },
+            at(10),
+            3,
+            &[SignalWaveform {
+                name: "A".into(),
+                waveform: Waveform::Ramp {
+                    start: 1.0,
+                    end: 3.0,
+                },
+                phase_slots: 0,
+            }],
+        )
+        .unwrap();
+        let command = TxCommand::Start {
+            row: 1,
+            job: RowJob::Generator {
+                program,
+                run: GeneratorRun::default(),
+            },
+        };
+        let mut engine = TxEngine::new();
+        engine.apply(command.clone(), at(0));
+        assert!(engine.step(at(0), 16).is_empty());
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Rejected);
+        engine.apply(TxCommand::Arm(true), at(0));
+        engine.apply(command.clone(), at(0));
+        assert!(engine.snapshot().active[0].generator);
+        let emitted = run(&mut engine, 0, 25);
+        assert_eq!(emitted.len(), 3);
+        for (index, emission) in emitted.iter().enumerate() {
+            assert_eq!(emission.frame.data(), &[(index + 1) as u8]);
+        }
+        engine.apply(TxCommand::Arm(false), at(26));
+        assert!(engine.step(at(50), 16).is_empty());
+        assert_eq!(engine.snapshot().rows[&1].state, RowState::Stopped);
+
+        let mut physical = TxEngine::with_target(&TxTarget::Physical {
+            channels: vec![PhysicalChannel {
+                channel: 0,
+                label: "fixture".into(),
+                transmit: true,
+            }],
+        });
+        physical.apply(TxCommand::Arm(true), at(0));
+        physical.apply(command, at(0));
+        assert_eq!(physical.snapshot().rows[&1].state, RowState::Rejected);
+        assert!(physical.step(at(0), 16).is_empty());
     }
 
     #[test]

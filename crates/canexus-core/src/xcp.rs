@@ -16,6 +16,9 @@ pub mod can_lifecycle;
 /// Shared CAN host routing for independent XCP owners.
 pub mod can_host;
 
+/// Bounded XCP-on-Ethernet transport framing for TCP and UDP.
+pub mod ethernet_transport;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 
