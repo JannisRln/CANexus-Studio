@@ -1,4 +1,4 @@
-"""Guard the active Cargo workspace against reintroducing the retired GUI stack."""
+"""Guard workspace crate boundaries and prevent reintroducing the retired GUI stack."""
 from pathlib import Path
 import tomllib
 import unittest
@@ -50,6 +50,34 @@ class WorkspaceGuiTests(unittest.TestCase):
                          "packaging/test_windows_accessibility.ps1",
                          "packaging/test_windows_layout_recovery.ps1"):
             self.assertTrue((DESKTOP / relative).is_file(), relative)
+
+    def test_isotp_plugin_dependency_direction(self):
+        manifest = read_toml(ROOT / "Cargo.toml")
+        core = ROOT / "crates/canexus-core"
+        plugin = ROOT / "crates/canexus-plugin-isotp"
+        self.assertIn("crates/canexus-plugin-isotp", manifest["workspace"]["members"])
+        self.assertNotIn("canexus-plugin-isotp", read_toml(core / "Cargo.toml")["dependencies"])
+        self.assertEqual(read_toml(plugin / "Cargo.toml")["dependencies"],
+                         {"canexus-core": {"path": "../canexus-core"}})
+        self.assertIn("canexus-plugin-isotp", read_toml(DESKTOP / "Cargo.toml")["dependencies"])
+        packages = {p["name"]: p for p in read_toml(ROOT / "Cargo.lock")["package"]
+                    if p["name"].startswith("canexus-")}
+        self.assertNotIn("canexus-plugin-isotp", packages["canexus-core"]["dependencies"])
+        self.assertEqual(packages["canexus-plugin-isotp"]["dependencies"], ["canexus-core"])
+        self.assertIn("canexus-plugin-isotp", packages["canexus-studio"]["dependencies"])
+        for relative in ("src/can/isotp.rs", "src/can/isotp",
+                         "src/protocol_plugin/builtin/isotp.rs"):
+            self.assertFalse((core / relative).exists(), relative)
+        for path in (core / "src").rglob("*.rs"):
+            content = path.read_text(encoding="utf-8-sig")
+            self.assertNotIn("canexus_plugin_isotp", content, str(path.relative_to(ROOT)))
+            self.assertNotIn("pub mod isotp;", content, str(path.relative_to(ROOT)))
+        for relative in ("src/codec.rs", "src/reassembly.rs", "src/receive.rs",
+                         "src/transmit.rs", "src/plugin.rs", "src/virtual_link.rs",
+                         "tests/isotp.rs", "tests/isotp_receive.rs", "tests/isotp_transmit.rs",
+                         "tests/isotp_plugin.rs", "tests/uds_isotp_loop.rs",
+                         "tests/virtual_link.rs"):
+            self.assertTrue((plugin / relative).is_file(), relative)
 
     def test_locked_graph_excludes_retired_toolkit(self):
         lock = read_toml(ROOT / "Cargo.lock")
