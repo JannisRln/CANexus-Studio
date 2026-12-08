@@ -1,0 +1,511 @@
+//! Headless, explicitly started Python worker sessions.
+//!
+//! Call this supervisor only from a control worker, never from capture or GUI
+//! threads. Process isolation is not a security sandbox: only trusted scripts
+//! and locally selected interpreters may be launched. No device API is exposed.
+
+use crate::project_path::{ProjectPathContext, ProjectPathError};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, TrySendError},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+
+/// Maximum number of retained sessions, including finished sessions.
+pub const MAX_SCRIPT_SESSIONS: usize = 16;
+/// Maximum number of queued chunks per output stream.
+pub const OUTPUT_CHUNKS: usize = 64;
+/// Maximum bytes in an output chunk.
+pub const OUTPUT_CHUNK_BYTES: usize = 1024;
+
+/// Explicit approval from the trusted entry point, never from project data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchApproval {
+    Denied,
+    TrustedScript,
+}
+
+/// Process state observed by the supervisor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptState {
+    Running,
+    Exited { success: bool, code: Option<i32> },
+    Cancelled,
+}
+
+/// Independent, bounded output streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Stream counters; bytes dropped on queue saturation are never hidden.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputStatus {
+    pub dropped_bytes: u64,
+    pub read_failed: bool,
+    pub finished: bool,
+}
+
+/// Errors returned by the worker supervisor.
+#[derive(Debug)]
+pub enum ScriptError {
+    NotApproved,
+    Capacity,
+    DuplicateSession,
+    UnknownSession,
+    StillActive,
+    InvalidInterpreter,
+    InvalidScript,
+    ProjectPath(ProjectPathError),
+    Io(io::Error),
+}
+
+impl From<io::Error> for ScriptError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Default)]
+struct StreamCounters {
+    dropped: AtomicU64,
+    failed: AtomicBool,
+}
+
+struct OutputReader {
+    receiver: Receiver<Vec<u8>>,
+    counters: Arc<StreamCounters>,
+    thread: JoinHandle<()>,
+}
+
+impl OutputReader {
+    fn spawn(mut pipe: impl Read + Send + 'static) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(OUTPUT_CHUNKS);
+        let counters = Arc::new(StreamCounters::default());
+        let writer_counters = Arc::clone(&counters);
+        let thread = thread::Builder::new()
+            .name("canexus-script-output".into())
+            .spawn(move || {
+                let mut buffer = [0; OUTPUT_CHUNK_BYTES];
+                loop {
+                    match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => match sender.try_send(buffer[..count].to_vec()) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(bytes)) => {
+                                writer_counters
+                                    .dropped
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
+                        },
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            writer_counters.failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            receiver,
+            counters,
+            thread,
+        })
+    }
+
+    fn status(&self) -> OutputStatus {
+        OutputStatus {
+            dropped_bytes: self.counters.dropped.load(Ordering::Relaxed),
+            read_failed: self.counters.failed.load(Ordering::Relaxed),
+            finished: self.thread.is_finished(),
+        }
+    }
+}
+
+struct ScriptWorker {
+    child: Child,
+    state: ScriptState,
+    stdout: OutputReader,
+    stderr: OutputReader,
+}
+
+fn exited(status: ExitStatus) -> ScriptState {
+    ScriptState::Exited {
+        success: status.success(),
+        code: status.code(),
+    }
+}
+
+impl ScriptWorker {
+    fn poll(&mut self) -> io::Result<ScriptState> {
+        if self.state == ScriptState::Running {
+            if let Some(status) = self.child.try_wait()? {
+                self.state = exited(status);
+            }
+        }
+        Ok(self.state)
+    }
+
+    fn stop(&mut self) -> io::Result<ScriptState> {
+        if self.poll()? == ScriptState::Running {
+            if let Err(error) = self.child.kill() {
+                if let Some(status) = self.child.try_wait()? {
+                    self.state = exited(status);
+                    return Ok(self.state);
+                }
+                return Err(error);
+            }
+            self.child.wait()?;
+            self.state = ScriptState::Cancelled;
+        }
+        Ok(self.state)
+    }
+
+    fn output(&self, stream: OutputStream) -> &OutputReader {
+        match stream {
+            OutputStream::Stdout => &self.stdout,
+            OutputStream::Stderr => &self.stderr,
+        }
+    }
+}
+
+impl Drop for ScriptWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        // Do not join a pipe reader here: a descendant may still hold the pipe.
+        // Dropping its receiver makes the reader exit on its next successful read.
+    }
+}
+
+/// Bounded collection of independently owned Python processes.
+///
+/// Construction is inert. Start requires explicit trusted-owner approval for
+/// every session. Dropping the supervisor terminates its direct children.
+/// This is an internal API, not a public plugin ABI.
+#[derive(Default)]
+pub struct ScriptEngine {
+    sessions: BTreeMap<u64, ScriptWorker>,
+}
+
+impl ScriptEngine {
+    /// Launches a project-relative script using an absolute local interpreter.
+    ///
+    /// The caller must select the interpreter independently of project data.
+    /// No shell, package installation, implicit auto-run or device access is
+    /// provided. A symlinked script outside the project root is rejected.
+    pub fn start(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+    ) -> Result<u32, ScriptError> {
+        if approval != LaunchApproval::TrustedScript {
+            return Err(ScriptError::NotApproved);
+        }
+        if self.sessions.contains_key(&id) {
+            return Err(ScriptError::DuplicateSession);
+        }
+        if self.sessions.len() >= MAX_SCRIPT_SESSIONS {
+            return Err(ScriptError::Capacity);
+        }
+        if !interpreter.is_absolute() || !interpreter.is_file() {
+            return Err(ScriptError::InvalidInterpreter);
+        }
+        let root = project.project_dir().canonicalize()?;
+        let path = project
+            .resolve_literal(script)
+            .map_err(ScriptError::ProjectPath)?
+            .canonicalize()?;
+        if !path.starts_with(&root) || !path.is_file() {
+            return Err(ScriptError::InvalidScript);
+        }
+
+        // Preserve the supplied interpreter path, including venv symlinks.
+        let mut child = Command::new(interpreter)
+            .args(["-E", "-B", "-u"])
+            .arg(path)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let readers = (|| {
+            let stdout = child.stdout.take().ok_or_else(|| {
+                io::Error::other("missing script stdout pipe")
+            })?;
+            let stderr = child.stderr.take().ok_or_else(|| {
+                io::Error::other("missing script stderr pipe")
+            })?;
+            Ok::<_, io::Error>((OutputReader::spawn(stdout)?, OutputReader::spawn(stderr)?))
+        })();
+        let (stdout, stderr) = match readers {
+            Ok(readers) => readers,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
+        let pid = child.id();
+        self.sessions.insert(
+            id,
+            ScriptWorker {
+                child,
+                state: ScriptState::Running,
+                stdout,
+                stderr,
+            },
+        );
+        Ok(pid)
+    }
+
+    /// Polls process completion without waiting for the script or its output.
+    pub fn poll(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        Ok(self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .poll()?)
+    }
+
+    /// Cancels and reaps a direct child; safe to repeat on a finished session.
+    ///
+    /// This operation may wait for the OS and belongs on a control worker.
+    pub fn stop(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        Ok(self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .stop()?)
+    }
+
+    /// Takes one bounded chunk without waiting. Output is raw bytes because
+    /// UTF-8 code points and lines may cross chunk boundaries.
+    pub fn read_output(
+        &self,
+        id: u64,
+        stream: OutputStream,
+    ) -> Result<Option<Vec<u8>>, ScriptError> {
+        let reader = self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .output(stream);
+        Ok(reader.receiver.try_recv().ok())
+    }
+
+    /// Returns the current stream loss, read failure and completion state.
+    pub fn output_status(
+        &self,
+        id: u64,
+        stream: OutputStream,
+    ) -> Result<OutputStatus, ScriptError> {
+        Ok(self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .output(stream)
+            .status())
+    }
+
+    /// Releases a finished session, discarding any unread output.
+    ///
+    /// A slot cannot be reused until both readers have finished, bounding
+    /// the number of readers even if a script's descendants keep pipes open.
+    pub fn remove(&mut self, id: u64) -> Result<(), ScriptError> {
+        let worker = self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?;
+        if worker.poll()? == ScriptState::Running
+            || !worker.stdout.thread.is_finished()
+            || !worker.stderr.thread.is_finished()
+        {
+            return Err(ScriptError::StillActive);
+        }
+        self.sessions.remove(&id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "canexus-script-test-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn project(&self) -> ProjectPathContext {
+            ProjectPathContext::new(&self.0.join("canexus.toml")).unwrap()
+        }
+
+        fn write(&self, name: &str, content: &str) {
+            fs::write(self.0.join(name), content).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python() -> PathBuf {
+        let result = Command::new("python")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("script-engine integration tests require Python on PATH");
+        assert!(result.status.success());
+        PathBuf::from(String::from_utf8(result.stdout).unwrap().trim())
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < deadline, "script fixture timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn finished(engine: &mut ScriptEngine, id: u64) {
+        wait_until(|| {
+            engine.poll(id).unwrap() != ScriptState::Running
+                && engine
+                    .output_status(id, OutputStream::Stdout)
+                    .unwrap()
+                    .finished
+                && engine
+                    .output_status(id, OutputStream::Stderr)
+                    .unwrap()
+                    .finished
+        });
+    }
+
+    #[test]
+    fn denied_start_is_inert() {
+        let fixture = Fixture::new();
+        let mut engine = ScriptEngine::default();
+        assert!(matches!(
+            engine.start(
+                1,
+                &fixture.project(),
+                "missing.py",
+                Path::new("missing"),
+                LaunchApproval::Denied,
+            ),
+            Err(ScriptError::NotApproved)
+        ));
+        assert!(matches!(engine.poll(1), Err(ScriptError::UnknownSession)));
+    }
+
+    #[test]
+    fn bounded_reader_reports_every_discarded_byte() {
+        let bytes = OUTPUT_CHUNK_BYTES * (OUTPUT_CHUNKS + 5);
+        let reader = OutputReader::spawn(io::Cursor::new(vec![b'x'; bytes])).unwrap();
+        wait_until(|| reader.thread.is_finished());
+        let retained: usize = reader.receiver.try_iter().map(|chunk| chunk.len()).sum();
+        assert_eq!(retained, OUTPUT_CHUNK_BYTES * OUTPUT_CHUNKS);
+        assert_eq!(reader.status().dropped_bytes as usize + retained, bytes);
+        assert!(!reader.status().read_failed);
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn independent_sessions_survive_failure_and_cancel() {
+        let fixture = Fixture::new();
+        fixture.write("fail.py", "raise RuntimeError('fixture failure')\n");
+        fixture.write("wait.py", "import time\nwhile True: time.sleep(1)\n");
+        let python = python();
+        let mut engine = ScriptEngine::default();
+        let project = fixture.project();
+        let first = engine
+            .start(1, &project, "fail.py", &python, LaunchApproval::TrustedScript)
+            .unwrap();
+        let second = engine
+            .start(2, &project, "wait.py", &python, LaunchApproval::TrustedScript)
+            .unwrap();
+        assert_ne!(first, second);
+        finished(&mut engine, 1);
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: false,
+                code: Some(1),
+            }
+        );
+        let mut stderr = Vec::new();
+        while let Some(chunk) = engine.read_output(1, OutputStream::Stderr).unwrap() {
+            stderr.extend(chunk);
+        }
+        assert!(String::from_utf8_lossy(&stderr).contains("fixture failure"));
+        assert_eq!(engine.poll(2).unwrap(), ScriptState::Running);
+        assert!(matches!(engine.remove(2), Err(ScriptError::StillActive)));
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        finished(&mut engine, 2);
+        engine.remove(1).unwrap();
+        engine.remove(2).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn script_output_is_bounded_and_project_relative() {
+        let fixture = Fixture::new();
+        fixture.write("local.txt", "local");
+        fixture.write(
+            "run.py",
+            "assert open('local.txt').read() == 'local'\nimport sys\nsys.stdout.write('x' * 262144)\n",
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start(
+                3,
+                &fixture.project(),
+                "run.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+            )
+            .unwrap();
+        finished(&mut engine, 3);
+        assert_eq!(
+            engine.poll(3).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0),
+            }
+        );
+        let mut retained = 0;
+        while let Some(chunk) = engine.read_output(3, OutputStream::Stdout).unwrap() {
+            retained += chunk.len() as u64;
+        }
+        let status = engine.output_status(3, OutputStream::Stdout).unwrap();
+        assert!(status.dropped_bytes > 0);
+        assert_eq!(retained + status.dropped_bytes, 262144);
+        assert!(!status.read_failed);
+    }
+}
