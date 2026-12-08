@@ -216,7 +216,7 @@ impl Message<'_> {
         } else {
             bytes
         };
-        if bytes.len() < 6 || (bytes.len() - 2) % 4 != 0 {
+        if bytes.len() < 6 || !(bytes.len() - 2).is_multiple_of(4) {
             return Err(Error::InvalidPayload);
         }
         let mut records = &bytes[2..];
@@ -291,6 +291,7 @@ pub struct Monitor {
     transfers: BTreeMap<u8, Transfer>,
     last_time: Duration,
     last_sequence: Option<u64>,
+    expired_total: u64,
 }
 
 fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
@@ -309,12 +310,18 @@ impl Monitor {
             transfers: BTreeMap::new(),
             last_time: Duration::ZERO,
             last_sequence: None,
+            expired_total: 0,
         })
     }
 
     /// Number of currently buffered transfers.
     pub fn pending(&self) -> usize {
         self.transfers.len()
+    }
+
+    /// Cumulative expired transfers, including expiration during observation.
+    pub fn expired_total(&self) -> u64 {
+        self.expired_total
     }
 
     /// Advances elapsed time and returns the number of expired transfers.
@@ -326,7 +333,9 @@ impl Monitor {
         let before = self.transfers.len();
         self.transfers
             .retain(|_, transfer| now - transfer.last_time < BAM_TIMEOUT);
-        Ok(before - self.transfers.len())
+        let expired = before - self.transfers.len();
+        self.expired_total = self.expired_total.saturating_add(expired as u64);
+        Ok(expired)
     }
 
     /// Discards all partial data after reported capture loss.
@@ -400,9 +409,8 @@ impl Monitor {
             return Err(Error::InvalidTransport);
         }
         let length = usize::from(u16::from_le_bytes([data[1], data[2]]));
-        let pgn = read_pgn(&data[5..]).map_err(|error| {
+        let pgn = read_pgn(&data[5..]).inspect_err(|_| {
             self.transfers.remove(&header.source);
-            error
         })?;
         if !(9..=MAX_PAYLOAD).contains(&length)
             || usize::from(data[3]) != length.div_ceil(7)
@@ -443,20 +451,26 @@ impl Monitor {
             return Err(Error::UnsupportedTransport);
         }
         let data = event.value.data();
-        let mut transfer = self
+        let transfer = self
             .transfers
-            .remove(&header.source)
+            .get_mut(&header.source)
             .ok_or(Error::UnexpectedPacket)?;
         if data.len() != 8 || u16::from(data[0]) != transfer.next {
+            self.transfers.remove(&header.source);
             return Err(Error::InvalidSequence);
         }
         let remaining = transfer.length - transfer.payload.len();
         let count = remaining.min(7);
         if data[1 + count..].iter().any(|&byte| byte != 0xff) {
+            self.transfers.remove(&header.source);
             return Err(Error::InvalidPayload);
         }
         transfer.payload.extend_from_slice(&data[1..1 + count]);
         if transfer.payload.len() == transfer.length {
+            let transfer = self
+                .transfers
+                .remove(&header.source)
+                .expect("active transfer");
             return Ok(Outcome::Message(Message {
                 pgn: transfer.pgn,
                 source: header.source,
@@ -470,7 +484,6 @@ impl Monitor {
         }
         transfer.next += 1;
         transfer.last_time = now;
-        self.transfers.insert(header.source, transfer);
         Ok(Outcome::Pending)
     }
 }

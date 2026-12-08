@@ -1,0 +1,55 @@
+# J1939 passive protocol plugin — first increment
+
+Branch: feat/j1939-passive-plugin. Status: implemented on branch, verification
+pending. Not integrated into the desktop or public native ABI.
+
+The explicit internal factory org.canexus.j1939 is registered by the owner
+using Registry::register::<J1939>(). It consumes typed Observed<CanFrame>
+on a single capture source/channel, with caller-supplied monotonic elapsed
+time and loss watermark. Do not select this decoder implicitly on all CAN
+channels. Destroy instances at capture-generation boundaries.
+
+The monitor decodes canonical PGNs and preserves single-frame payloads by
+borrowing input. For BAM, it allocates at most 1785 payload bytes per
+admitted sender (1–254 configured concurrent transfers, plus map overhead),
+rejects over-limit transfers, invalidates malformed/incomplete transfers,
+and moves the completed buffer to the caller. The caller must bound retention
+of completed messages separately. Expiration uses 750 ms of inactivity; this
+is a passive receiver deadline, not proof of strict sender timing compliance.
+The first and last observations retain original timestamps and event IDs;
+the transported message's priority is unknown. A capture-loss notification
+invalidates all partial transfers; raw sequence gaps alone cannot imply loss
+because other channels may share a source. No hardware handles, TX grants,
+workers, new dependencies or external ABI changes.
+
+## Traceability
+
+| Proposed requirement | Branch evidence | Remaining |
+|---|---|---|
+| REQ-J1939-001 | Header/Pgn validation and round-trip fixtures | Windows/Linux CI |
+| REQ-J1939-002 | Interleaved and 1785-byte BAM, malformed sequence, resource cap, timeout/loss fixtures | CI, throughput and wire interoperability |
+| REQ-J1939-003 | Address Claimed NAME, Request PGN, DM1 DTC/lamp fixtures | CI, NAME inventory, additional DM messages |
+| REQ-J1939-004 | Typed factory, explicit registration, lifecycle and isolated instances | CI, actual project/session subscription |
+| REQ-J1939-005 | Not implemented | Project config, Trace/live/replay, DBC/SPN definitions, UI |
+| REQ-J1939-006 | Not implemented | Authorized active operations, RTS/CTS, hardware qualification |
+
+Related partial architecture evidence: REQ-CORE-001/004, REQ-PLG-001/002/005,
+REQ-NET-005/009/010. No existing requirement status is promoted. The public
+SDK gate REQ-NET-014 and permission decision DEV-DEC-021 are unchanged.
+
+Technical references: Linux kernel J1939 documentation
+(https://docs.kernel.org/networking/j1939.html) for PGN and TP concepts;
+SAE J1939-73 diagnostic structure as reproduced in UNECE WP.29-140-06e
+(https://unece.org/fileadmin/DAM/trans/doc/2006/wp29/WP29-140-06e.pdf).
+No licensed SAE Digital Annex tables are bundled. Legacy DTC conversion,
+J1939-22, ETP, directed TP, address arbitration, full diagnostics and
+SPN signal definitions are out of scope.
+
+## Verification
+
+Focused: cargo test --locked -p canexus-core --test j1939_plugin.
+Required: locked workspace rustfmt, Clippy, build, tests on Windows/Linux
+and project-state CI. Local Rust and GitHub network access are unavailable
+in this session. CI must verify the exact PR head before integration.
+No completed/Done claim. Reconcile shared BACKLOG/STATUS on main integration
+to avoid collisions with existing parallel PRs.

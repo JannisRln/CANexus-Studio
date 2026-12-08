@@ -1,0 +1,328 @@
+//! J1939 identifier, passive transport, diagnostic and plugin lifecycle fixtures.
+
+use canexus_core::{
+    can::{CanFrame, CanFrameFlags, CanId},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    protocol_plugin::{
+        j1939::{Config, Dtc, Error, Header, J1939, Monitor, Outcome, Pgn, BAM_TIMEOUT},
+        Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
+    },
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    SourceId,
+};
+use std::{borrow::Cow, time::Duration};
+
+fn config() -> Config {
+    Config {
+        source: SourceId::new(1),
+        channel: ChannelId::new(2),
+        max_transfers: 2,
+    }
+}
+
+fn frame(sequence: u64, id: u32, data: &[u8]) -> Observed<CanFrame> {
+    Observed {
+        id: RawEventId {
+            source: config().source,
+            sequence,
+        },
+        channel: config().channel,
+        direction: EventDirection::Rx,
+        timestamp: EventTimestamp::new(
+            sequence,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        value: CanFrame::new(
+            CanId::extended(id).unwrap(),
+            CanFrameFlags::CLASSIC,
+            data.len() as u8,
+            data,
+        )
+        .unwrap(),
+    }
+}
+
+fn bam(sequence: u64, source: u8, len: u16, pgn: u32) -> Observed<CanFrame> {
+    let len_bytes = len.to_le_bytes();
+    let pgn_bytes = pgn.to_le_bytes();
+    frame(
+        sequence,
+        0x18ecff00 | u32::from(source),
+        &[
+            0x20,
+            len_bytes[0],
+            len_bytes[1],
+            len.div_ceil(7) as u8,
+            0xff,
+            pgn_bytes[0],
+            pgn_bytes[1],
+            pgn_bytes[2],
+        ],
+    )
+}
+
+fn packet(sequence: u64, source: u8, index: u8, data: &[u8]) -> Observed<CanFrame> {
+    let mut bytes = [0xff; 8];
+    bytes[0] = index;
+    bytes[1..1 + data.len()].copy_from_slice(data);
+    frame(sequence, 0x18ebff00 | u32::from(source), &bytes)
+}
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+#[test]
+fn identifier_round_trips_and_canonical_pgns() {
+    for (raw, pgn, destination) in [
+        (0x18ea802a, 0xea00, Some(0x80)),
+        (0x0cf00401, 0xf004, None),
+        (0x19ef0277, 0x1ef00, Some(2)),
+        (0x1dfffffd, 0x1ffff, None),
+    ] {
+        let id = CanId::extended(raw).unwrap();
+        let header = Header::decode(id).unwrap();
+        assert_eq!(header.pgn.raw(), pgn);
+        assert_eq!(header.destination, destination);
+        assert_eq!(header.source, raw as u8);
+        assert_eq!(header.priority, (raw >> 26) as u8);
+        assert_eq!(header.encode(), Some(id));
+    }
+    assert!(Header::decode(CanId::standard(0x123).unwrap()).is_none());
+    assert!(Pgn::new(0xea01).is_none());
+    assert!(Pgn::new(0x40000).is_none());
+    let header = Header::decode(CanId::extended(0x18ea802a).unwrap()).unwrap();
+    assert!(Header { priority: 8, ..header }.encode().is_none());
+    assert!(Header { destination: None, ..header }.encode().is_none());
+}
+
+#[test]
+fn single_frames_are_borrowed_and_keep_provenance() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let event = frame(1, 0x18eeff80, &0x1122334455667788_u64.to_le_bytes());
+    let Outcome::Message(message) = monitor.observe(&event, ms(1)).unwrap() else {
+        panic!("expected address claim");
+    };
+    assert_eq!(message.address_claim(), Ok(Some(0x1122334455667788)));
+    assert_eq!(message.first.id, event.id);
+    assert_eq!(message.last.timestamp, event.timestamp);
+    assert_eq!(message.last.direction, event.direction);
+    assert!(matches!(message.payload, Cow::Borrowed(_)));
+    let request = frame(2, 0x18ea802a, &[0xca, 0xfe, 0]);
+    let Outcome::Message(message) = monitor.observe(&request, ms(2)).unwrap() else {
+        panic!("expected request");
+    };
+    assert_eq!(message.requested_pgn(), Ok(Pgn::new(0xfeca)));
+    assert_eq!(message.destination, Some(0x80));
+}
+
+#[test]
+fn dm1_modern_dtc_and_no_faults() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let event = frame(1, 0x18feca80, &[0x40, 0xff, 0xb8, 4, 3, 10, 0xff, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&event, ms(1)).unwrap() else {
+        panic!("expected DM1");
+    };
+    let dm = message.dm1().unwrap().unwrap();
+    assert_eq!(dm.lamps, 0x40);
+    assert_eq!(dm.flash, 0xff);
+    assert_eq!(
+        dm.dtcs().collect::<Vec<_>>(),
+        [Dtc {
+            spn: 1208,
+            fmi: 3,
+            occurrence_count: Some(10),
+        }]
+    );
+    let event = frame(2, 0x18feca80, &[0, 0xff, 0, 0, 0, 0, 0xff, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&event, ms(2)).unwrap() else {
+        panic!("expected DM1");
+    };
+    assert_eq!(message.dm1().unwrap().unwrap().dtcs().count(), 0);
+    let event = frame(3, 0x18feca80, &[0, 0xff, 1, 0, 0, 0x80, 0xff, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&event, ms(3)).unwrap() else {
+        panic!("expected DM1");
+    };
+    assert_eq!(message.dm1(), Err(Error::UnsupportedConversion));
+}
+
+#[test]
+fn interleaved_bam_and_multiframe_dm1() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let first = bam(1, 0x80, 10, 0xfeca);
+    assert_eq!(monitor.observe(&first, ms(0)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(2, 0x81, 9, 0xef00), ms(0)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&packet(3, 0x80, 1, &[0, 0xff, 1, 2, 0xe3, 4, 5]), ms(50)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&packet(4, 0x81, 1, &[1, 2, 3, 4, 5, 6, 7]), ms(50)),
+        Ok(Outcome::Pending)
+    );
+    let last = packet(5, 0x80, 2, &[6, 7, 127]);
+    let Outcome::Message(message) = monitor.observe(&last, ms(100)).unwrap() else {
+        panic!("expected complete DM1");
+    };
+    assert_eq!(message.first.id, first.id);
+    assert_eq!(message.last.id, last.id);
+    assert_eq!(message.priority, None);
+    assert_eq!(message.source, 0x80);
+    assert_eq!(message.payload.as_ref(), &[0, 0xff, 1, 2, 0xe3, 4, 5, 6, 7, 127]);
+    let dm = message.dm1().unwrap().unwrap();
+    assert_eq!(
+        dm.dtcs().collect::<Vec<_>>(),
+        [
+            Dtc {
+                spn: 0x70201,
+                fmi: 3,
+                occurrence_count: Some(4),
+            },
+            Dtc {
+                spn: 0x605,
+                fmi: 7,
+                occurrence_count: None,
+            }
+        ]
+    );
+    let last = packet(6, 0x81, 2, &[8, 9]);
+    let Outcome::Message(message) = monitor.observe(&last, ms(100)).unwrap() else {
+        panic!("expected complete PDU1");
+    };
+    assert_eq!(message.destination, Some(255));
+    assert_eq!(message.payload.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn maximum_bam_length_and_sequence_255() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    assert_eq!(
+        monitor.observe(&bam(1, 1, 1785, 0xf004), ms(0)),
+        Ok(Outcome::Pending)
+    );
+    for index in 1..=255_u8 {
+        let event = packet(u64::from(index) + 1, 1, index, &[index; 7]);
+        let result = monitor.observe(&event, ms(u64::from(index) * 50)).unwrap();
+        if index == 255 {
+            let Outcome::Message(message) = result else {
+                panic!("expected maximum length message");
+            };
+            assert_eq!(message.payload.len(), 1785);
+            for (i, chunk) in message.payload.chunks_exact(7).enumerate() {
+                assert_eq!(chunk, &[(i + 1) as u8; 7]);
+            }
+        } else {
+            assert_eq!(result, Outcome::Pending);
+        }
+    }
+    assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn transport_faults_discard_state_without_partial_output() {
+    let mut monitor = Monitor::new(Config {
+        max_transfers: 1,
+        ..config()
+    })
+    .unwrap();
+    assert_eq!(
+        monitor.observe(&bam(1, 1, 1786, 0xf004), ms(0)),
+        Err(Error::InvalidTransport)
+    );
+    assert_eq!(monitor.observe(&bam(2, 1, 10, 0xf004), ms(1)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(3, 2, 10, 0xf004), ms(1)),
+        Err(Error::TransferLimit)
+    );
+    assert_eq!(
+        monitor.observe(&packet(4, 1, 2, &[1; 7]), ms(50)),
+        Err(Error::InvalidSequence)
+    );
+    assert_eq!(monitor.pending(), 0);
+    assert_eq!(
+        monitor.observe(&packet(5, 1, 1, &[1; 7]), ms(60)),
+        Err(Error::UnexpectedPacket)
+    );
+    assert_eq!(monitor.observe(&bam(6, 1, 10, 0xf004), ms(70)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&bam(7, 1, 10, 0xf004), ms(80)),
+        Err(Error::ReplacedTransfer)
+    );
+    assert_eq!(monitor.pending(), 0);
+    assert_eq!(monitor.observe(&bam(8, 1, 10, 0xf004), ms(90)), Ok(Outcome::Pending));
+    assert_eq!(
+        monitor.observe(&packet(9, 1, 1, &[0; 7]), ms(140)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&packet(10, 1, 2, &[0; 7]), ms(190)),
+        Err(Error::InvalidPayload)
+    );
+    assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn timeout_loss_foreign_routes_and_stale_sequences() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    assert_eq!(monitor.observe(&bam(1, 1, 10, 0xf004), ms(0)), Ok(Outcome::Pending));
+    let mut foreign = packet(2, 1, 1, &[0; 7]);
+    foreign.channel = ChannelId::new(9);
+    assert_eq!(monitor.observe(&foreign, ms(1000)), Ok(Outcome::Ignored));
+    assert_eq!(monitor.expire(BAM_TIMEOUT), Ok(1));
+    assert_eq!(monitor.expired_total(), 1);
+    assert_eq!(
+        monitor.observe(&packet(2, 1, 1, &[0; 7]), BAM_TIMEOUT),
+        Err(Error::UnexpectedPacket)
+    );
+    assert_eq!(
+        monitor.observe(&bam(3, 1, 10, 0xf004), ms(751)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(monitor.note_loss_through(5), 1);
+    assert_eq!(
+        monitor.observe(&packet(4, 1, 1, &[0; 7]), ms(800)),
+        Err(Error::StaleObservation)
+    );
+    assert_eq!(
+        monitor.observe(&packet(6, 1, 1, &[0; 7]), ms(800)),
+        Err(Error::UnexpectedPacket)
+    );
+    assert_eq!(monitor.expire(ms(799)), Err(Error::NonMonotonicTime));
+}
+
+#[test]
+fn registry_lifecycle_is_passive_and_instances_are_independent() {
+    let mut registry = Registry::new(1, 2);
+    registry.register::<J1939>().unwrap();
+    assert_eq!(registry.discover().collect::<Vec<_>>(), [J1939::MANIFEST]);
+    assert!(!J1939::MANIFEST.request_planning);
+    assert_eq!(
+        registry.open::<J1939>(CONTRACT_VERSION, Config { max_transfers: 0, ..config() }),
+        Err(OpenError::Factory(Error::InvalidLimit))
+    );
+    let first = registry.open::<J1939>(CONTRACT_VERSION, config()).unwrap();
+    let second = registry.open::<J1939>(CONTRACT_VERSION, config()).unwrap();
+    let event = bam(1, 1, 10, 0xf004);
+    assert_eq!(
+        registry.get_mut::<J1939>(first).unwrap().observe(&event, ms(0)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(registry.get::<J1939>(second).unwrap().pending(), 0);
+    assert_eq!(registry.set_enabled(J1939::MANIFEST.id, false), Err(HostError::Busy));
+    registry.close(first).unwrap();
+    assert!(matches!(registry.get::<J1939>(first), Err(HostError::StaleHandle)));
+    registry.close(second).unwrap();
+    registry.set_enabled(J1939::MANIFEST.id, false).unwrap();
+    assert_eq!(registry.discover().count(), 0);
+    assert_eq!(
+        registry.open::<J1939>(CONTRACT_VERSION, config()),
+        Err(OpenError::Host(HostError::Disabled))
+    );
+}
