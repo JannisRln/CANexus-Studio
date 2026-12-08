@@ -29,8 +29,9 @@ use std::{
 use canexus_core::trigger::TxJobRef;
 
 use crate::{
-    send_engine::{JobRegistry, RowId, TxCommand, TxEngine},
+    send_engine::{job_channel, JobRegistry, RowId, TxCommand, TxEngine},
     trigger_host::{Effect, EffectKind, LoggingKind, LoggingRequest, TriggerHost, TxOutcome},
+    tx_service::StartGate,
 };
 
 /// Logging requests the UI may leave unconsumed; further ones are dropped.
@@ -55,7 +56,10 @@ pub fn job_ref_of(row: RowId) -> Option<TxJobRef> {
 ///
 /// With `starts_blocked` (a Stop all or disarm was requested in this worker
 /// pass) StartTx effects are rejected, so nothing transmits after a central
-/// stop request.
+/// stop request. `gate` is the dispatch-time check of the application
+/// service approval; a refused start is reported as rejected and never
+/// reaches the engine.
+#[allow(clippy::too_many_arguments)] // Flat worker context, one call site.
 pub fn dispatch(
     host: &mut TriggerHost,
     effects: Vec<Effect>,
@@ -63,13 +67,21 @@ pub fn dispatch(
     registry: &JobRegistry,
     logging: &LoggingQueue,
     starts_blocked: bool,
+    gate: &mut dyn StartGate,
     now: Duration,
 ) {
     for effect in effects {
         match effect.kind {
-            EffectKind::StartTx(job) => {
-                start_tx(host, effect, job, engine, registry, starts_blocked, now)
-            }
+            EffectKind::StartTx(job) => start_tx(
+                host,
+                effect,
+                job,
+                engine,
+                registry,
+                starts_blocked,
+                gate,
+                now,
+            ),
             EffectKind::StopTx(job) => stop_tx(host, effect, job, engine, registry, now),
             EffectKind::StartLogging => forward(host, effect, LoggingKind::Start, logging),
             EffectKind::StopLogging => forward(host, effect, LoggingKind::Stop, logging),
@@ -115,6 +127,7 @@ fn fresh_definition(
     Some(definition)
 }
 
+#[allow(clippy::too_many_arguments)] // Flat worker context.
 fn start_tx(
     host: &mut TriggerHost,
     effect: Effect,
@@ -122,6 +135,7 @@ fn start_tx(
     engine: &mut TxEngine,
     registry: &JobRegistry,
     starts_blocked: bool,
+    gate: &mut dyn StartGate,
     now: Duration,
 ) {
     let row = row_of(job);
@@ -158,6 +172,11 @@ fn start_tx(
     if engine.is_running(row) {
         let outcome = TxOutcome::Rejected("already running".to_owned());
         host.report_tx(effect.origin, &label, &outcome);
+        return;
+    }
+    // Dispatch-time check of the service approval for the row's endpoint.
+    if let Err(reason) = gate.allow(&[job_channel(&job).get()]) {
+        host.report_tx(effect.origin, &label, &TxOutcome::Rejected(reason));
         return;
     }
     engine.apply(TxCommand::Start { row, job }, now);
@@ -239,6 +258,22 @@ mod tests {
         Arc::new(table)
     }
 
+    struct AllowAll;
+
+    impl StartGate for AllowAll {
+        fn allow(&mut self, _channels: &[u32]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct DenyAll;
+
+    impl StartGate for DenyAll {
+        fn allow(&mut self, _channels: &[u32]) -> Result<(), String> {
+            Err("not approved by the application service".to_owned())
+        }
+    }
+
     fn logging() -> LoggingQueue {
         Arc::new(Mutex::new(VecDeque::new()))
     }
@@ -256,11 +291,34 @@ mod tests {
             &registry,
             &logging(),
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert!(!engine.is_armed() && !engine.is_running(1));
         assert_eq!(host.status().actions.tx_refused_disarmed, 1);
         assert!(engine.step(Duration::from_secs(1), 16).is_empty());
+    }
+
+    #[test]
+    fn start_is_rejected_when_the_service_gate_denies_it() {
+        let mut host = TriggerHost::new();
+        let mut engine = TxEngine::new();
+        let registry = registry_with_row(1);
+        engine.apply(TxCommand::Arm(true), Duration::ZERO);
+        let effects = vec![effect(EffectKind::StartTx(TxJobRef(1)))];
+        dispatch(
+            &mut host,
+            effects,
+            &mut engine,
+            &registry,
+            &logging(),
+            false,
+            &mut DenyAll,
+            Duration::ZERO,
+        );
+        assert!(!engine.is_running(1));
+        assert_eq!(host.status().actions.tx_rejected, 1);
+        assert_eq!(host.status().actions.tx_started, 0);
     }
 
     #[test]
@@ -277,6 +335,7 @@ mod tests {
             &registry,
             &logging(),
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert!(engine.is_running(1));
@@ -291,6 +350,7 @@ mod tests {
             &registry,
             &logging(),
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert!(!engine.is_running(1));
@@ -313,6 +373,7 @@ mod tests {
             &registry,
             &logging(),
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert_eq!(host.status().actions.tx_refused_missing_row, 1);
@@ -335,6 +396,7 @@ mod tests {
             &registry,
             &queue,
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert_eq!(queue.lock().unwrap().len(), LOGGING_QUEUE_LIMIT);
@@ -366,6 +428,7 @@ mod tests {
             &registry,
             &logging(),
             false,
+            &mut AllowAll,
             Duration::ZERO,
         );
         assert!(!engine.is_running(1));

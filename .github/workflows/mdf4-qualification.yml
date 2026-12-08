@@ -62,9 +62,9 @@ jobs:
           path: mdf4-qualification.json
           if-no-files-found: ignore
   native-windows-smoke:
-    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    if: github.event.action != 'labeled' || github.event.label.name == 'mdf4-8gib-qualification'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -75,16 +75,37 @@ jobs:
         run: cargo build --release --locked -p canexus-core --example mdf4_long_recording
       - name: Qualify native recording and indexed replay on Windows
         shell: pwsh
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target_bytes || (github.event.action == 'labeled' && '8589934592' || '8388608') }}
+          SEGMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.segment_bytes || (github.event.action == 'labeled' && '33554432' || '1048576') }}
+          SEEKS: ${{ github.event_name == 'workflow_dispatch' && inputs.seeks || (github.event.action == 'labeled' && '1024' || '128') }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $target = [UInt64]::Parse($env:TARGET)
+          $segment = [UInt64]::Parse($env:SEGMENT)
+          $seeks = [UInt32]::Parse($env:SEEKS)
+          if ($target -lt 1 -or $target -gt 16GB -or
+              $segment -lt 1MB -or $segment -gt 64MB -or
+              $seeks -lt 2 -or $seeks -gt 100000) {
+            throw "Invalid native qualification limits"
+          }
           $root = Join-Path $env:RUNNER_TEMP ("mdf4-native-" + [guid]::NewGuid().ToString())
+          $drive = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root))
+          $required = $target + 3GB
+          $free = $drive.AvailableFreeSpace
+          Write-Host "Available bytes: $free; required: $required; target: $target"
+          if ($free -lt $required) { throw "Insufficient disk space for native MDF4 qualification" }
           try {
-            $output = & ./target/release/examples/mdf4_long_recording.exe $root 8388608 1048576 128
+            $output = & ./target/release/examples/mdf4_long_recording.exe $root $target $segment $seeks
             $code = $LASTEXITCODE
             $output | Set-Content -Encoding utf8 mdf4-windows-summary.json
             $output
             if ($code -ne 0) { throw "Native qualification failed: $code" }
             $summary = $output | ConvertFrom-Json
-            if (!$summary.ok -or $summary.recorded_bytes -lt 8388608) { throw "Native qualification incomplete" }
+            if (!$summary.ok -or $summary.recorded_bytes -lt $target -or
+                $summary.target_bytes -ne $target -or $summary.segment_limit_bytes -ne $segment) {
+              throw "Native qualification incomplete or profile mismatch"
+            }
           } finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
           }
