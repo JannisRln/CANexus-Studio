@@ -2130,6 +2130,7 @@ impl App {
             column_presets,
             trace_preferences,
             comparison_preferences,
+            plot_preferences,
             layout_message,
         ) = match layout_path.as_deref().map(workspace_layout::load) {
             Some(Ok(Some(saved))) => (
@@ -2139,6 +2140,7 @@ impl App {
                 saved.column_presets,
                 saved.trace_preferences,
                 saved.comparison_preferences,
+                saved.plot_preferences,
                 None,
             ),
             Some(Err(error)) => (
@@ -2148,6 +2150,7 @@ impl App {
                 Vec::new(),
                 None,
                 None,
+                None,
                 Some(format!("Unable to load saved layout: {error}")),
             ),
             _ => (
@@ -2155,6 +2158,7 @@ impl App {
                 workspace_layout::TraceColumns::default(),
                 workspace_layout::TraceColumns::default(),
                 Vec::new(),
+                None,
                 None,
                 None,
                 None,
@@ -2216,6 +2220,8 @@ impl App {
             trace_preferences,
             comparison_preferences,
         );
+        app.signals
+            .restore_plot_preferences(plot_preferences.unwrap_or_default());
         // Both views share one bookmark list; the file lives next to the
         // workspace layout (never in an ECU project) and is skipped in smoke
         // and preview runs, which have no layout path.
@@ -2391,14 +2397,17 @@ impl App {
             CommandId::SaveLayout => {
                 let path = self.layout_path.as_deref().expect("availability checked");
                 self.layout_message = Some(
-                    match workspace_layout::save_with_trace_preferences(
+                    match workspace_layout::save_with_preferences(
                         path,
                         &self.layout,
                         &self.trace.columns,
                         &self.comparison_trace.columns,
                         &self.column_presets,
-                        Some(&self.trace.controls.preferences()),
-                        Some(&self.comparison_trace.controls.preferences()),
+                        (
+                            Some(&self.trace.controls.preferences()),
+                            Some(&self.comparison_trace.controls.preferences()),
+                            Some(self.signals.plot_preferences()),
+                        ),
                     ) {
                         Ok(()) => "Layout saved".into(),
                         Err(error) => format!("Unable to save layout: {error}"),
@@ -2419,6 +2428,8 @@ impl App {
                             saved.trace_preferences,
                             saved.comparison_preferences,
                         );
+                        self.signals
+                            .restore_plot_preferences(saved.plot_preferences.unwrap_or_default());
                         self.trace.selected_preset.clear();
                         self.comparison_trace.selected_preset.clear();
                         self.preset_message = None;
