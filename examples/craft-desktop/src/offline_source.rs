@@ -1645,8 +1645,10 @@ mod tests {
         let rows = session.snapshot().rows;
         assert_eq!(rows[0], frame(0));
         assert_eq!(rows[199].timestamp.ticks, 199);
-        session.seek(100 * STEP_NS);
+        // Finished playback retains play intent. Pause before seeking so the
+        // worker cannot replay frames between two independently queued commands.
         session.pause();
+        session.seek(100 * STEP_NS);
         wait_until("seek clears", &|| session.snapshot().rows.is_empty());
         wait_until("position", &|| {
             session.status().position_ns == 100 * STEP_NS

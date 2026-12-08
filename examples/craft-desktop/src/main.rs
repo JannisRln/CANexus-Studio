@@ -14,6 +14,7 @@ mod diagnostics_panel;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+mod native_monitors;
 mod native_renderer;
 mod offline_source;
 mod plot;
@@ -1959,6 +1960,7 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
     column_presets: Vec<workspace_layout::ColumnPreset>,
@@ -2341,6 +2343,7 @@ impl App {
         };
         let mut app = Self {
             layout,
+            native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
             column_presets,
@@ -3207,7 +3210,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
         self.plugins.poll(ui.ctx());
         if let Some(capture) = &self.capture {
@@ -3616,10 +3619,25 @@ impl eframe::App for App {
         let comparison_snapshot = self.frozen[1]
             .clone()
             .unwrap_or_else(|| snapshot.comparison_view());
+        let monitor_update = self.native_monitors.poll(frame, ui.ctx(), &mut self.layout);
+        if monitor_update.recovered > 0 {
+            self.layout_message = Some(format!(
+                "Recovered {} floating window(s) onto a connected display.",
+                monitor_update.recovered
+            ));
+        }
+        // Do not open saved native windows against a stale or missing monitor
+        // list while the first asynchronous topology probe is outstanding.
+        let docked_only = monitor_update.waiting.then(|| Layout {
+            root: self.layout.root.clone(),
+            floating: Vec::new(),
+        });
+        let rendered_layout = docked_only.as_ref().unwrap_or(&self.layout);
         let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
+            .monitors(monitor_update.monitors)
             .show_content(
                 ui,
-                &self.layout,
+                rendered_layout,
                 &style,
                 &mut Panels {
                     snapshot: shown,
