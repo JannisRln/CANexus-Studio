@@ -627,4 +627,69 @@ mod tests {
         );
         assert!(read_request(&mut extra).is_err());
     }
+
+    #[test]
+    fn signal_pages_preserve_priority_scope_and_report_omissions() {
+        use crate::can::{CanFrameFlags, CanId};
+        use crate::dbc::{import::parse_dbc_source, DbcChannel, DbcSourceId};
+        use crate::event::{ChannelId, RawEventId};
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        let mut text = String::from("BO_ 291 Engine: 8 ECU\n");
+        for bit in 0..17 {
+            use std::fmt::Write as _;
+            writeln!(text, " SG_ S{bit} : {bit}|1@1+ (1,0) [0|1] \"\" ECU").unwrap();
+        }
+        let source = SourceId::new(1);
+        let channel = ChannelId::new(2);
+        let catalog = DbcCatalog::new(
+            DbcChannel { source, channel },
+            vec![
+                parse_dbc_source(DbcSourceId::new(9), false, &text).unwrap(),
+                parse_dbc_source(DbcSourceId::new(7), true, &text).unwrap(),
+                parse_dbc_source(DbcSourceId::new(8), true, &text).unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut event = Observed {
+            id: RawEventId {
+                source,
+                sequence: 1,
+            },
+            channel,
+            timestamp: EventTimestamp::new(
+                0,
+                ClockDomainId::new(1),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(291).unwrap(),
+                CanFrameFlags::CLASSIC,
+                8,
+                &[255; 8],
+            )
+            .unwrap(),
+        };
+        let (signals, omitted) = decode_signals(&catalog, &event);
+        assert_eq!(signals.len(), 16);
+        assert_eq!(omitted, 1);
+        assert!(signals.iter().all(|signal| signal["dbc_source"] == 7));
+        assert_eq!(signals[0]["raw"], 1);
+        event.channel = ChannelId::new(3);
+        assert_eq!(decode_signals(&catalog, &event), (Vec::new(), 0));
+        event.channel = channel;
+        event.value = CanFrame::new(
+            CanId::extended(291).unwrap(),
+            CanFrameFlags::CLASSIC,
+            8,
+            &[255; 8],
+        )
+        .unwrap();
+        assert_eq!(decode_signals(&catalog, &event), (Vec::new(), 0));
+    }
 }
