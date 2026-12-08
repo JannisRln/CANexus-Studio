@@ -217,7 +217,8 @@ impl PlotState {
 
     fn sync_generation(&mut self, generation: u64) {
         if self.data_generation.is_some_and(|old| old != generation) {
-            self.reset_view();
+            self.cursor_t = None;
+            self.measurement = None;
         }
         self.data_generation = Some(generation);
     }
@@ -678,6 +679,7 @@ impl PlotState {
                 || counters.clock_mismatch > 0
                 || counters.out_of_order > 0
                 || counters.untimed > 0
+                || counters.series_limit > 0
             {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
