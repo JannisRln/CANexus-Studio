@@ -1,6 +1,6 @@
 //! Job specifications and their sans-IO runtime state machines.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::{ns, InvalidJob, TxConfig, TxError};
 use crate::{
@@ -265,7 +265,7 @@ pub(crate) struct Periodic {
     slot: u64,
     slots: Option<u64>,
     signal: Option<SignalState>,
-    pattern: Option<Vec<CanFrame>>,
+    pattern: Option<Arc<[CanFrame]>>,
 }
 
 pub(crate) struct Sequence {
@@ -361,7 +361,7 @@ impl Runtime {
     }
 
     /// Installs the prevalidated, nonempty pattern of a cyclic job.
-    pub(crate) fn set_pattern(&mut self, frames: Vec<CanFrame>) {
+    pub(crate) fn set_pattern(&mut self, frames: Arc<[CanFrame]>) {
         if let Self::Periodic(p) = self {
             debug_assert!(!frames.is_empty());
             p.pattern = Some(frames);

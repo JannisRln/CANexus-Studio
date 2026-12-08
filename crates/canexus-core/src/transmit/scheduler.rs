@@ -1,6 +1,6 @@
 //! The sans-IO scheduler itself.
 
-use std::{collections::BTreeMap, collections::VecDeque, time::Duration};
+use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Duration};
 
 use super::{
     event::{StopReason, TxEvent, TxEventKind, TxFailure, TxTimestampKind},
@@ -186,7 +186,7 @@ impl TxScheduler {
         spec: TxJobSpec,
         auth: &TxAuthorization,
         now: Duration,
-        pattern: Option<Vec<CanFrame>>,
+        pattern: Option<Arc<[CanFrame]>>,
     ) -> Result<JobId, TxError> {
         self.advance(now)?;
         let result = self.start_inner(spec, auth, pattern);
@@ -207,7 +207,7 @@ impl TxScheduler {
         &mut self,
         spec: TxJobSpec,
         auth: &TxAuthorization,
-        pattern: Option<Vec<CanFrame>>,
+        pattern: Option<Arc<[CanFrame]>>,
     ) -> Result<JobId, TxError> {
         if self.disposed {
             return Err(TxError::Disposed);

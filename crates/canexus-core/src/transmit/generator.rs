@@ -5,7 +5,7 @@
 //! Runtime slots use the pre-encoded frame for their scheduled phase, even
 //! after skipped slots. There is no independent clock, timer or adapter.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use super::TxError;
 use crate::{
@@ -222,13 +222,13 @@ pub struct GeneratorSample<'a> {
 }
 
 /// Fully validated and bounded program. Construction never transmits.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CompiledGenerator {
     pub(super) channel: ChannelId,
     pub(super) period: Duration,
-    pub(super) frames: Vec<CanFrame>,
-    signals: Vec<GeneratorSignal>,
-    values: Vec<f64>,
+    pub(super) frames: Arc<[CanFrame]>,
+    signals: Arc<[GeneratorSignal]>,
+    values: Arc<[f64]>,
 }
 
 impl CompiledGenerator {
@@ -310,10 +310,16 @@ impl CompiledGenerator {
         Ok(Self {
             channel: target.channel,
             period,
-            frames,
-            signals,
-            values,
+            frames: frames.into(),
+            signals: signals.into(),
+            values: values.into(),
         })
+    }
+
+    /// Logical channel bound during compilation.
+    #[must_use]
+    pub const fn channel(&self) -> ChannelId {
+        self.channel
     }
 
     /// Number of samples in the compiled cycle.

@@ -27,6 +27,8 @@ use canexus_core::{
 };
 use eframe::egui;
 
+mod generator;
+
 use crate::{
     capture::{TxLink, TxSendError},
     dbc_library::DbcLibrary,
@@ -87,6 +89,7 @@ pub struct SendPanel {
     /// Path typed for the send list file buttons.
     list_path: String,
     sequences: SequencePanel,
+    generator: generator::GeneratorPanel,
     status: TxStatus,
     /// The rows as last published to the worker; any difference from the
     /// live rows is an unpublished edit.
@@ -127,6 +130,7 @@ impl SendPanel {
             picker_filter: String::new(),
             list_path: String::new(),
             sequences: SequencePanel::new(),
+            generator: generator::GeneratorPanel::default(),
             status: TxStatus::default(),
             published_rows: Vec::new(),
             bumped_generation: None,
@@ -455,7 +459,9 @@ impl SendPanel {
             .rows
             .get(&row.id)
             .is_some_and(|status| status.state == RowState::Running);
-        if !running || row.mode != SendMode::Cyclic {
+        if !running || row.mode != SendMode::Cyclic
+            || self.status.active.iter().any(|job| job.row == row.id && job.generator)
+        {
             return;
         }
         let values = active_values(&binding.message, &binding.values);
@@ -543,6 +549,11 @@ impl SendPanel {
                             self.mark_rows_edited(link);
                         }
                     }
+                }
+                ui.separator();
+                let command = self.generator.show(ui, link, library, &self.rows, self.armed, &self.status);
+                if let (Some(link), Some(command)) = (link, command) {
+                    self.send(link, command);
                 }
                 ui.separator();
                 self.sequences
@@ -909,6 +920,7 @@ impl SendPanel {
             let row = self.status.rows.get(&job.row);
             let kind = match job.kind {
                 TxJobKind::OneShot => "one-shot",
+                TxJobKind::Cyclic if job.generator => "generator",
                 TxJobKind::Cyclic => "cyclic",
                 TxJobKind::Sequence => "sequence",
                 TxJobKind::SignalDriven => "signal-driven",
@@ -1468,6 +1480,7 @@ mod tests {
         panel.status.active.push(crate::send_engine::ActiveRow {
             row: panel.rows[0].id,
             kind: TxJobKind::Cyclic,
+            generator: false,
             frames_requested: 1,
             next_due: std::time::Duration::ZERO,
         });
