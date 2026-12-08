@@ -76,3 +76,7 @@ The DEV-024 example renders synthetic Trace and Plot panels in a split dock usin
 same locked renderer configuration as the preview. Pass `-- --smoke` to check that
 both panel bodies become visible and close automatically. Windows CI runs this
 check with Direct3D 12. The fixture does not start a capture session.
+
+## Software version
+
+Open **About** in the top menu bar or search **About CANexus Studio** in the command palette. The dialog displays `MAJOR.MINOR.PATCH.BUILD`, build channel, Git commit, platform and license, with a copy action. Use `canexus-studio --version` or `canexus-studio --build-info` (JSON) without launching the GUI. Main CI builds use the increasing desktop workflow run number, shared by Windows and Linux; local and PR builds have BUILD 0. See [CI policy](../../docs/development/CI.md#desktop-build-identity). Installers use the exact embedded binary version, not a separately incremented package number.
