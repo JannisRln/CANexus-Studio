@@ -440,6 +440,7 @@ enum PanelId {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Canopen,
     Signals,
     Plot,
     Send,
@@ -454,6 +455,7 @@ impl From<Panel> for PanelId {
             Panel::ComparisonTrace => Self::ComparisonTrace,
             Panel::Inspector => Self::Inspector,
             Panel::Diagnostics => Self::Diagnostics,
+            Panel::Canopen => Self::Canopen,
             Panel::Signals => Self::Signals,
             Panel::Plot => Self::Plot,
             Panel::Send => Self::Send,
@@ -470,6 +472,7 @@ impl From<PanelId> for Panel {
             PanelId::ComparisonTrace => Self::ComparisonTrace,
             PanelId::Inspector => Self::Inspector,
             PanelId::Diagnostics => Self::Diagnostics,
+            PanelId::Canopen => Self::Canopen,
             PanelId::Signals => Self::Signals,
             PanelId::Plot => Self::Plot,
             PanelId::Send => Self::Send,
@@ -1199,6 +1202,36 @@ mod tests {
             panic!("default layout stacks the Trace panels");
         };
         assert!(matches!(size, SplitSize::Ratio(ratio) if ratio > 0.5));
+    }
+
+    #[test]
+    fn canopen_panel_round_trips_docked_and_floating_without_changing_old_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.json");
+        let old = crate::default_layout();
+        assert!(!old.contains(&Panel::Canopen));
+        save_layout(&path, &old).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(old));
+
+        let docked = Layout {
+            root: Some(Node::Tabs {
+                panels: vec![Panel::Trace, Panel::Canopen],
+                active: 1,
+            }),
+            floating: Vec::new(),
+        };
+        save_layout(&path, &docked).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\"canopen\""));
+        assert_eq!(loaded_layout(&path).unwrap(), Some(docked));
+
+        let floating = Layout {
+            root: None,
+            floating: vec![
+                Floating::single(vec![Panel::Canopen], 0, [60.0, 70.0, 480.0, 320.0]).with_id(51),
+            ],
+        };
+        save_layout(&path, &floating).unwrap();
+        assert_eq!(loaded_layout(&path).unwrap(), Some(floating));
     }
 
     #[test]

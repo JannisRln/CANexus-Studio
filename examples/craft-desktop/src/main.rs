@@ -1,5 +1,9 @@
 mod bus_stats;
 mod bus_stats_panel;
+mod canopen_description;
+mod canopen_live;
+mod canopen_network;
+mod canopen_panel;
 mod capture;
 mod channel_map_ui;
 mod dbc_library;
@@ -45,6 +49,7 @@ mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
+mod tx_service;
 mod workspace_layout;
 
 use canexus_core::{
@@ -78,6 +83,7 @@ enum Panel {
     ComparisonTrace,
     Inspector,
     Diagnostics,
+    Canopen,
     Signals,
     Plot,
     Send,
@@ -91,6 +97,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::ComparisonTrace => "Comparison Trace",
         Panel::Inspector => "Inspector",
         Panel::Diagnostics => "Diagnostics",
+        Panel::Canopen => "CANopen",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
         Panel::Send => "Send",
@@ -459,6 +466,9 @@ struct Panels<'a> {
     /// Trace panel whose header freeze button was clicked this frame.
     freeze_toggle: &'a mut Option<Panel>,
     diagnostics: &'a mut diagnostics_panel::DiagnosticsPanel,
+    canopen: &'a mut canopen_panel::CanopenPanel,
+    canopen_live: &'a canopen_live::Snapshot,
+    canopen_capture_active: bool,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -534,6 +544,9 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
+            Panel::Canopen => self
+                .canopen
+                .show(ui, self.canopen_live, self.canopen_capture_active),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => {
                 self.signals.show_plot(ui);
@@ -621,6 +634,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::ComparisonTrace => "Comparison Trace",
             Panel::Inspector => "Inspector",
             Panel::Diagnostics => "Diagnostics",
+            Panel::Canopen => "CANopen",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
             Panel::Send => "Send",
@@ -1940,6 +1954,8 @@ struct App {
     inspector_source: Panel,
     pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
+    canopen: canopen_panel::CanopenPanel,
+    canopen_live: canopen_live::Snapshot,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
@@ -2180,6 +2196,8 @@ impl App {
             inspector_source: Panel::Trace,
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
+            canopen: canopen_panel::CanopenPanel::default(),
+            canopen_live: canopen_live::Snapshot::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
@@ -2272,6 +2290,7 @@ impl App {
             ),
             (Panel::Inspector, "Hide Inspector", "Show Inspector"),
             (Panel::Diagnostics, "Hide Diagnostics", "Show Diagnostics"),
+            (Panel::Canopen, "Hide CANopen", "Show CANopen"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
             (Panel::Send, "Hide Send", "Show Send"),
@@ -2329,6 +2348,7 @@ impl App {
         self.signals.reset_session();
         self.trace.bookmarks.borrow_mut().begin_live_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
+        self.canopen_live = canopen_live::Snapshot::default();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
@@ -2634,6 +2654,7 @@ impl App {
             Panel::ComparisonTrace => &mut self.comparison_trace,
             Panel::Inspector
             | Panel::Diagnostics
+            | Panel::Canopen
             | Panel::Signals
             | Panel::Plot
             | Panel::Send
@@ -2889,11 +2910,13 @@ impl eframe::App for App {
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
             self.bus_stats = capture.bus_statistics();
+            self.canopen_live = capture.canopen_snapshot();
         }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {
                 self.bus_stats = capture.bus_statistics();
+                self.canopen_live = capture.canopen_snapshot();
             }
             self.capture = None;
         }
@@ -3207,9 +3230,11 @@ impl eframe::App for App {
         if let Some(link) = &trigger_link {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    trigger_host::LoggingKind::Start => self
-                        .recording
-                        .trigger_start(capture_running, recorder_budget.clone()),
+                    trigger_host::LoggingKind::Start => self.recording.trigger_start(
+                        capture_running,
+                        recorder_budget.clone(),
+                        request.origin.at,
+                    ),
                     trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
                 };
                 self.trigger.report_logging(request, outcome);
@@ -3248,6 +3273,9 @@ impl eframe::App for App {
                     jump_to_live: &mut jump_to_live,
                     freeze_toggle: &mut freeze_toggle,
                     diagnostics: &mut self.diagnostics,
+                    canopen: &mut self.canopen,
+                    canopen_live: &self.canopen_live,
+                    canopen_capture_active: capture_running,
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,

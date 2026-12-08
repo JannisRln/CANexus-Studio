@@ -33,6 +33,10 @@ pub struct CompletionCounts {
     pub filtered: u64,
     /// Total sealed file lengths.
     pub bytes: u64,
+    /// A v2 marker requires the original-provenance companion.
+    pub provenance: bool,
+    /// Number of typed bus events in the companion, if present.
+    pub bus_events: Option<u64>,
 }
 
 /// Structural completeness of an inactive directory.
@@ -118,9 +122,13 @@ pub(super) fn segment_path(directory: &Path, index: u64) -> PathBuf {
 
 fn parse_marker(text: &str) -> Option<CompletionCounts> {
     let mut lines = text.lines();
-    if lines.next()? != VERSION {
-        return None;
-    }
+    let (provenance, has_bus_events) = match lines.next()? {
+        VERSION => (false, false),
+        "canexus-mdf4-recording-v2" => (true, false),
+        "canexus-mdf4-recording-v3" => (true, true),
+        "canexus-mdf4-recording-v4" => (false, true),
+        _ => return None,
+    };
     let mut field = |key: &str| -> Option<u64> {
         let value = lines.next()?.strip_prefix(key)?;
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -133,6 +141,12 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
         recorded: field("recorded=")?,
         filtered: field("filtered=")?,
         bytes: field("bytes=")?,
+        provenance,
+        bus_events: if has_bus_events {
+            Some(field("bus_events=")?)
+        } else {
+            None
+        },
     };
     lines.next().is_none().then_some(counts)
 }
@@ -260,6 +274,8 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
         pending_marker: false,
     };
     let mut marker_present = false;
+    let mut provenance_present = false;
+    let mut provenance_pending = false;
     let mut pending_counts = None;
     let mut first_damaged = None::<u64>;
     for entry in fs::read_dir(directory)? {
@@ -271,6 +287,21 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
             report.unexpected_entries = add(report.unexpected_entries, 1)?;
             continue;
         };
+        if matches!(
+            name,
+            crate::recording::bus_events::NAME | crate::recording::bus_events::PENDING
+        ) && kind.is_file()
+        {
+            continue;
+        }
+        if name == super::provenance::NAME && kind.is_file() {
+            provenance_present = true;
+            continue;
+        }
+        if name == super::provenance::PENDING && kind.is_file() {
+            provenance_pending = true;
+            continue;
+        }
         if name == MARKER {
             marker_present = true;
             if kind.is_file() {
@@ -346,6 +377,13 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
                 && report.damaged_segments == 0
                 && report.pending_segments == 0
                 && report.unexpected_entries == 0
+                && crate::recording::bus_events::companion_count(directory).ok()
+                    == Some(marker.bus_events)
+                && !provenance_pending
+                && marker.provenance == provenance_present
+                && (!marker.provenance
+                    || super::provenance::ProvenanceReader::open(directory, marker.recorded)
+                        .is_ok())
                 && (!report.pending_marker || pending_counts == Some(marker))
         }) {
             RunState::Committed

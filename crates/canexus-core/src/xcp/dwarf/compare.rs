@@ -4,6 +4,9 @@
 //! facts, not source-level ABI equivalence, ECU identity or TX permission.
 //! No address, DIE offset or host ABI is used as a type identity.
 
+/// Ordered, streaming comparison of discovered variable identities.
+pub mod catalog;
+
 use super::{
     dimension_length, is_declaration, size, wide_number, Catalog, DieId, Fact, Kind, Location, Node,
 };
@@ -127,10 +130,29 @@ pub fn compare(
 ) -> Comparison {
     let a = metadata::resolve(before, selector);
     let b = metadata::resolve(after, selector);
+    let mut budget = WalkBudget {
+        limits,
+        remaining: limits.max_nodes.saturating_mul(2),
+    };
+    compare_results(before, after, a, b, &mut budget)
+}
+
+struct WalkBudget {
+    limits: Limits,
+    remaining: usize,
+}
+
+fn compare_results(
+    before: &Catalog<'_>,
+    after: &Catalog<'_>,
+    a: Result<Resolved<'_, '_>, ResolutionError>,
+    b: Result<Resolved<'_, '_>, ResolutionError>,
+    budget: &mut WalkBudget,
+) -> Comparison {
     let a_facts = a.as_ref().map(BindingFacts::from_resolved).map_err(|e| *e);
     let b_facts = b.as_ref().map(BindingFacts::from_resolved).map_err(|e| *e);
     let outcome = match (&a, &b, a_facts, b_facts) {
-        (Ok(a), Ok(b), Ok(af), Ok(bf)) => compare_resolved(before, after, a, b, af, bf, limits),
+        (Ok(a), Ok(b), Ok(af), Ok(bf)) => compare_resolved(before, after, a, b, af, bf, budget),
         _ => Outcome::Unresolved,
     };
     Comparison {
@@ -147,8 +169,9 @@ fn compare_resolved(
     b: &Resolved<'_, '_>,
     af: BindingFacts,
     bf: BindingFacts,
-    limits: Limits,
+    budget: &mut WalkBudget,
 ) -> Outcome {
+    let limits = budget.limits;
     if limits.max_nodes == 0 || limits.max_nodes > MAX_NODES || limits.max_depth > MAX_DEPTH {
         return Outcome::Indeterminate {
             before: Some(LayoutError::InvalidBudget),
@@ -175,8 +198,8 @@ fn compare_resolved(
             };
         }
     }
-    let left = signature(before, a.selected_type(), limits, af.byte_size);
-    let right = signature(after, b.selected_type(), limits, bf.byte_size);
+    let left = signature(before, a.selected_type(), budget, af.byte_size);
+    let right = signature(after, b.selected_type(), budget, bf.byte_size);
     match (left, right) {
         (Ok(a), Ok(b)) if a != b => Outcome::TypeOrLayoutChanged,
         (Ok(_), Ok(_)) if af.address_candidate != bf.address_candidate => Outcome::AddressOnly,
@@ -261,18 +284,24 @@ struct Builder<'catalog, 'elf> {
 fn signature<'a>(
     catalog: &Catalog<'a>,
     id: DieId,
-    limits: Limits,
+    budget: &mut WalkBudget,
     expected_size: u64,
 ) -> Result<Vec<Token<'a>>, LayoutError> {
+    let allowed = budget.limits.max_nodes.min(budget.remaining);
+    if allowed == 0 {
+        return Err(LayoutError::LimitExceeded);
+    }
     let mut builder = Builder {
         catalog,
-        remaining: limits.max_nodes,
-        max_depth: limits.max_depth,
+        remaining: allowed,
+        max_depth: budget.limits.max_depth,
         tokens: Vec::new(),
         active: Vec::new(),
         indirections: 0,
     };
-    if builder.visit(id, 0)? != expected_size {
+    let result = builder.visit(id, 0);
+    budget.remaining -= allowed - builder.remaining;
+    if result? != expected_size {
         return Err(LayoutError::InvalidLayout);
     }
     Ok(builder.tokens)
