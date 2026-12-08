@@ -584,7 +584,7 @@ impl SendPanel {
             }
             let stop = ui
                 .add_enabled(link.is_some(), egui::Button::new("Stop all"))
-                .on_hover_text("Stops every transmit job at once");
+                .on_hover_text("Stops every transmit job at once and disarms transmission");
             if stop.clicked() {
                 self.stop_all(link);
             }

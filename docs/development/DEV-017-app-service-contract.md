@@ -100,28 +100,163 @@ must be verified separately.
   identity includes `transmit_capable`, so a listen-only and a transmit-capable
   open of one device channel need separate grants.
 
+## Contract v2 (core, DEV-DEC-021)
+
+Additive over v1; `SERVICE_VERSION` stays 1 because every v1 command, grant and
+reply is unchanged and plugin-host code compiles unchanged. The one
+behavioural change is that `connect` refuses the external kinds `Mcp` and
+`Assistant` (see adapters below).
+
+- **Permission classes.** Read (discover, health, receive, `QueryTrace`,
+  `ProjectInfo`), capture control (start, stop) and active operations
+  (`ArmTransmit`, `Transmit`, `DiagnosticRequest`, `CalibrationWrite`, each
+  per `TxEndpoint` and session). `Permission::SafetyStop` only labels the
+  descriptor of disarm and stop-all; it can never be granted.
+- **TX authority.** `Command::ArmTransmit`, `DisarmTransmit` and `StopAllTx`
+  (plus owner `stop_all_tx`). Arming needs an exact, session-generation-bound
+  `ArmTransmit(endpoint)` approval granted by the owner; the host applies it
+  through the `TxAuthority` hook (like `PhysicalStarter`), so the service is
+  the only arming path for entry points that adopt it. Existing scheduler and
+  hardware-bridge checks remain a second gate. Disarm and stop-all need no
+  grant, work for every live client of the project, are never rate limited and
+  disarm idempotently, even for a stopped session. A disarm also drops the
+  endpoint's approvals, so re-arming needs a new owner approval. Active
+  operations (`begin_operation` with an active permission) additionally need the
+  endpoint to be armed. Listen-only physical endpoints cannot be approved.
+- **Approvals.** `active_approvals()` lists client, origin, session,
+  generation, endpoint, permission, `since` and whether it is armed. They live
+  in memory only and are never persisted or inherited. They are revoked on
+  session stop, project close, client expiry/disconnect/lease loss
+  (`sweep_expired`, also run by dispatch and connect), stale generation, explicit
+  revoke and disarm; automatic revocations are audited as `ApprovalRevoked`.
+  Arm, disarm, stop-all and every refusal use the existing three audit rings.
+- **Client kinds.** Gui, Cli, Script and Macro may hold active approvals when
+  the owner grants them; Plugin, Mcp and Assistant are refused at grant time and
+  at dispatch.
+- **Async operations.** `begin_operation`, `start_operation`,
+  `complete_operation`/`fail_operation`, `cancel_operation`,
+  `operation_status`. States are pending, running, done, failed, cancelled.
+  Authorization (live client, exact scope generation, exact grant, armed
+  endpoint) is re-checked at begin, at dispatch and at delivery; a revoked
+  approval rejects dispatch, and a result tagged with another scope, delivered
+  after session stop, revocation or cancellation is rejected and dropped.
+  The registry keeps at most 256 records and 16 KiB per result.
+- **Queries.** `QueryTrace` (range, after/before anchor, newest; page capped at
+  256 rows, row data capped at 64 bytes, `next_after` cursor) and `ProjectInfo`
+  (at most 256 resources, bounded strings, live session handles). Both are
+  served by host `TraceProvider` and `ProjectInfoProvider`, without desktop
+  dependencies, and are tagged with the session generation.
+- **Adapters and limits.** `Authenticator` is called by
+  `connect_authenticated` for `Mcp`/`Assistant`; without an installed
+  authenticator, with bad or oversize (over 4 KiB) credentials, or via plain
+  `connect`, the client is denied with `Unauthenticated` and a `ConnectDenied`
+  audit entry. Each client has `ClientLimits` (in-flight operations and a
+  fixed-window command cap; stricter defaults for external kinds, hard
+  ceilings 64 operations and 10000 commands per 10 ms to 60 s window), set only
+  by the owner.
+- **Hardening after review.**
+  - Hook ordering: the service clears `armed`, approvals and affected
+    operations before calling the `TxAuthority` hook. Hook calls are wrapped in
+    `catch_unwind`; a panic is contained, audited as `HostFault` and reported
+    as a host error, never unwinding through the service. A failed `arm` is
+    compensated with a `disarm` call, so the host cannot stay half armed.
+  - A physical approval must name an endpoint the exact session was opened with,
+    including `transmit_capable`; otherwise `InvalidScope`.
+  - Audit routing: no-op disarm/stop-all and per-operation lifecycle events
+    (begin, dispatch, complete, fail, cancel) go to the routine ring; failures
+    and refused or failed cancels go to the rejected ring; repeated identical
+    no-op safety commands are counted (`audit_deduped`) instead of recorded.
+    Floods therefore cannot evict grant or arm records. Successful connects are
+    routine records; explicit disarm and stop-all emit one `ApprovalRevoked`
+    per approval dropped.
+  - `operation_status` and `cancel_operation` need a live client. Results are
+    dropped on revoke, expiry and disconnect.
+  - Each client holds at most 16 operation records (it evicts its own finished
+    results first, then refuses with `LimitReached`), so a few clients cannot
+    exhaust the 256-record registry; 16 clients can still fill it.
+  - Authentication runs before project and expiry checks and is limited to 10
+    attempts per second service wide (excess attempts are `Unauthenticated`).
+  - The command rate cap is a fixed window: a client can burst up to twice its
+    cap across a window boundary. The bound is still finite and per client.
+  - `HostError` text is for the owner and the log. Adapters must map
+    `ServiceError::kind()` and never forward it to an external client.
+- **Acceptance fixtures** (`crates/canexus-core/tests/app_service.rs`, virtual
+  fixture): equivalent arm from Gui and Cli with equal audit trails, stale
+  async results, revocation at dispatch and delivery, disarm and stop-all
+  always allowed, plugin/MCP denied, unauthenticated MCP denied, limits,
+  approvals listing and no persistence across a restart.
+
+## Desktop and CLI migration (DEV-017 migration increment)
+
+Additive core APIs: `PhysicalStarter::release(session)` (default no-op; called
+once per started session after the service removed it and before the typed
+session stops, on authorized stop, owner stop and project close) and
+`AppService::verify_approval(client, session, permission)` (read-only,
+unaudited check used at dispatch time by hosts).
+
+Desktop (`examples/craft-desktop/src/tx_service.rs`, `capture.rs`):
+
+- A desktop `TxAuthority` and `TxGate` live in the service on the capture
+  worker thread. Send panel Arm, Vector "Arm TX (real bus)" (all channels,
+  all-or-nothing), Disarm and Stop all are translated by the worker into
+  `ArmTransmit`, `DisarmTransmit` and `StopAllTx` dispatches of a GUI client.
+  The scheduler/`TxHandle` checks remain a second gate. DEV-DEC-016 holds:
+  never auto-armed, never persisted; engine fault, bus-off and disconnect
+  disarm the engine and revoke the service approvals, and a service disarm or
+  revocation disarms the engine and stops sequences. The 24 h GUI lease is
+  renewed by the worker; it is a host session lease, not a persisted grant.
+- Stop all now also disarms (service semantics). The pre-existing safety flag
+  path stays as the fallback and still works when the service rejects every
+  other command; the authority tolerates a disarm for an endpoint it never or
+  only partly armed.
+- Sequences, trigger TX starts and CANopen SDO check the service approval at
+  dispatch (`StartGate`, `SdoGate`). SDO uses the operation registry with a
+  scope-pinned ticket, so a response after revoke, session change or disarm is
+  rejected.
+- The Vector driver handle is owned by the service session: the
+  `PhysicalStarter` creates it (fail-closed `HardwareRequest::bind` kept),
+  `release` closes it on stop. The worker only borrows it and must not hold it
+  across a service stop.
+- `DesktopTraceProvider` serves bounded pages from the retained Trace history;
+  `DesktopProjectInfoProvider` reports project facts published by the project
+  UI.
+- Test `gui_and_cli_clients_get_equivalent_results_and_audit` shows GUI-kind
+  and CLI-kind clients obtain equivalent results and audit (after normalizing
+  the connect origin).
+
+CLI: `canexus-cli service demo` connects as `Origin::Cli`, starts a virtual
+capture, arms a virtual endpoint through a demo `TxAuthority`, transmits via
+the operation registry, queries the trace through a `TraceProvider`, disarms
+and shows the refused transmit (`crates/canexus-cli/tests/service_demo.rs`).
+
+Script and macro TX: no script or macro transmit entry points exist in the
+repository yet, so nothing was routed; they must use `Origin::Script` /
+`Origin::Macro` clients when they appear.
+
 ## Known gaps (independent review)
 
-- The device open still runs in the desktop worker after the service start,
-  not inside the service, but it is now bound to the authorization: the start
-  hook (`VectorStarter`) binds the hardware request 1:1 to the authorized
-  endpoints (`HardwareRequest::bind`, fail closed before any session exists)
-  and `start_hardware` accepts only the resulting `AuthorizedHardware`, so a
-  different channel or a transmit-capable open under a listen-only grant is
-  refused before any driver load or worker spawn. The service itself still
-  does not own the driver handle. Hardware discovery and TX arming are not
-  service commands.
+- `QueryTrace` has a provider and a CLI demo but no GUI surface; the
+  ProjectInfo facts are a process-global published by the project UI.
+- The SDO gate keeps its own internal service and session; it is not the
+  capture worker's service, so its approvals are not listed with the worker's
+  and the capture worker's Stop all does not revoke the CANopen explorer's
+  virtual SDO approval (its own disarm/revoke does).
+- Per-start checks use the read-only `verify_approval` and are not audited.
+- Scripts and macros have no transmit entry points yet; plugins receive no
+  active permissions. The plugin manager and host were not touched.
+- Hardware discovery is not a service command.
+- No MCP transport exists; `Authenticator` is only the contract hook. The
+  async registry has no worker pool: the host runs workers and delivers
+  results. Rate limiting is per client, not global.
 - Audit is volatile and in-process; the rejected ring can still lose old
   rejected entries under a flood (counted, not hidden).
 - Expired clients are purged lazily on `connect`; dispatch already denies them.
 
 ## Remaining DEV-017 acceptance
 
-Agree the broader command-permission decision (including inspectable, exact
-active-operation approvals), implement bounded Trace/project query services
-and async operation handles, and migrate remaining GUI/script/plugin/macro
-commands and active TX/diagnostic/calibration entry points to the shared
-boundary without replacing existing scheduler checks. Demonstrate equivalent
-actions from actual independent entry points, stale async results and revocation
-at dispatch; add external adapter authentication and resource limits before
-MCP. DEV-018..021 remain separate and no full requirement is marked Verified.
+Done in this increment: desktop Arm/Disarm/Stop all, sequences, trigger TX and
+SDO through the service, service-owned driver handle, desktop providers and a
+CLI entry point. Still open: script, macro and plugin entry points; a GUI
+surface for trace and project queries; unifying the SDO gate with the worker's
+service; DEV-018..021 remain separate and no full requirement is marked
+Verified. Real-bus behavior is not verified here (mock driver only).
