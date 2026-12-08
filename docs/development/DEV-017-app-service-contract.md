@@ -194,7 +194,7 @@ session stops, on authorized stop, owner stop and project close) and
 `AppService::verify_approval(client, session, permission)` (read-only,
 unaudited check used at dispatch time by hosts).
 
-Desktop (`examples/craft-desktop/src/tx_service.rs`, `capture.rs`):
+Desktop (`crates/canexus-studio/src/tx_service.rs`, `capture.rs`):
 
 - A desktop `TxAuthority` and `TxGate` live in the service on the capture
   worker thread. Send panel Arm, Vector "Arm TX (real bus)" (all channels,

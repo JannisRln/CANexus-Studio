@@ -4,7 +4,7 @@ This is a small headless sample of the published Linux preview package from [CI 
 
 ## Method
 
-Run the opt-in [`measure_startup.py`](../../examples/craft-desktop/packaging/measure_startup.py) with the packaged executable path. It creates private temporary XDG config/cache/state directories and invokes three sequential fresh app processes inside a private Xvfb display and D-Bus session. The default screen is 1440×900×24, `LIBGL_ALWAYS_SOFTWARE=1`, scale factor 1, three runs and a 2.5-second virtual capture. It requires the existing Linux X11 test tools (`xvfb-run`, `dbus-run-session`, `gdbus`, `xdotool`) and Python AT-SPI/GI support. No physical adapter or bus is used.
+Run the opt-in [`measure_startup.py`](../../crates/canexus-studio/packaging/measure_startup.py) with the packaged executable path. It creates private temporary XDG config/cache/state directories and invokes three sequential fresh app processes inside a private Xvfb display and D-Bus session. The default screen is 1440×900×24, `LIBGL_ALWAYS_SOFTWARE=1`, scale factor 1, three runs and a 2.5-second virtual capture. It requires the existing Linux X11 test tools (`xvfb-run`, `dbus-run-session`, `gdbus`, `xdotool`) and Python AT-SPI/GI support. No physical adapter or bus is used.
 
 Startup time begins immediately before process launch. “Visible” ends when the app process has a visible X11 window titled `CANexus Studio`. “Native-ready” ends when AT-SPI exposes the `Start` button, `Stopped` status and `CAN ID` entry. Polling is 25 ms for the window and 50 ms for native readiness; this measures visible-window/accessibility readiness, not first-pixel presentation or hardware readiness. Idle main-process RSS is read after a 2-second settle from native-ready. Capture RSS is sampled every 100 ms during the virtual capture. The script starts and stops capture through AT-SPI, requires a positive accepted count, verifies zero RAM rejections, queue loss and Trace evictions, and confirms `Stopped` afterward.
 
@@ -25,7 +25,7 @@ Medians and ranges: visible **91.420 ms** (91.137–319.756); native-ready **233
 On Linux with the X11 and AT-SPI test dependencies installed:
 
 ```sh
-python3 examples/craft-desktop/packaging/measure_startup.py /path/to/canexus-studio
+python3 crates/canexus-studio/packaging/measure_startup.py /path/to/canexus-studio
 ```
 
-Optional bounded settings are `--runs 3`, `--capture-seconds 2.5`, and `--timeout 15`. The script prints per-run JSON and median/range summaries. A useful separate check is the repository's existing [`test_x11_workflow.py`](../../examples/craft-desktop/packaging/test_x11_workflow.py); this startup sample does not replace broader GUI acceptance.
+Optional bounded settings are `--runs 3`, `--capture-seconds 2.5`, and `--timeout 15`. The script prints per-run JSON and median/range summaries. A useful separate check is the repository's existing [`test_x11_workflow.py`](../../crates/canexus-studio/packaging/test_x11_workflow.py); this startup sample does not replace broader GUI acceptance.

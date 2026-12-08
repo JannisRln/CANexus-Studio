@@ -3,7 +3,7 @@
 Run the standalone native showcase from the repository root:
 
 ```sh
-cargo run --release --manifest-path examples/craft-desktop/Cargo.toml --example component_showcase
+cargo run --release --manifest-path crates/canexus-studio/Cargo.toml --example component_showcase
 ```
 
 Use `-- --smoke` after the Cargo target to close after the theme/state controls,

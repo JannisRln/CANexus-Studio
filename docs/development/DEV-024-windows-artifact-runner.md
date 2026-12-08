@@ -10,7 +10,7 @@ Record the Actions run URL and run ID when obtaining both artifacts. The report 
 Run from the repository root in 64-bit Windows PowerShell:
 
 ```powershell
-powershell.exe -NoProfile -File examples/craft-desktop/packaging/test_windows_installer_lifecycle.ps1 `
+powershell.exe -NoProfile -File crates/canexus-studio/packaging/test_windows_installer_lifecycle.ps1 `
   -InstallerPath C:\artifacts\CANexus-Studio-0.1.0-windows-x64-setup.exe `
   -PayloadReportPath C:\artifacts\installed-payload.json `
   -TimeoutSeconds 60
