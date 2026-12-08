@@ -34,7 +34,8 @@ use canexus_core::{
 pub(super) const HELP: &str = "\
   canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> --trust-script
     [--virtual-can] [--format json|junit] [--suite-timeout-ms N] [--case-timeout-ms N]
-    Explicitly execute trusted Python test_ functions; no implicit install or physical hardware access.
+    Explicitly execute trusted Python test_ functions; no implicit package install.
+    CANexus opens only virtual fixtures. Python retains OS user privileges.
     --virtual-can supplies the fixed mixed Classic/FD fixture on virtual0 and virtual1.
     Default deadlines: 300000 ms suite, 30000 ms case (case <= suite).
     Reports go to stdout; bounded worker logs go to stderr.
@@ -64,7 +65,10 @@ impl Options {
         let [project, script, flags @ ..] = args else {
             return Err("project file and relative test script are required".into());
         };
-        let script = script.to_str().ok_or("script path must be Unicode")?.to_owned();
+        let script = script
+            .to_str()
+            .ok_or("script path must be Unicode")?
+            .to_owned();
         let mut interpreter = None;
         let mut limits = TestLimits::default();
         let mut format = Format::Json;
@@ -147,7 +151,11 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
 fn execute(options: Options) -> Result<u8, String> {
     let path = super::absolute_argument(&options.project).map_err(|error| error.to_string())?;
     let loaded = canexus_project::load(&path).map_err(|error| error.to_string())?;
-    if loaded.diagnostics.iter().any(|diagnostic| diagnostic.severity == canexus_project::Severity::Error) {
+    if loaded
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == canexus_project::Severity::Error)
+    {
         return Err("project has validation errors; run project check first".into());
     }
     let context = ProjectPathContext::new(&path).map_err(debug)?;
@@ -169,15 +177,19 @@ fn execute(options: Options) -> Result<u8, String> {
             owner,
             Scope::Project(project),
             Permission::StartCapture(ProviderId::VirtualCan),
-        ).map_err(debug)?;
-        let Reply::Started(session) = host.dispatch(
-            owner,
-            SERVICE_VERSION,
-            Command::StartCapture {
-                project,
-                provider: ProviderId::VirtualCan,
-            },
-        ).map_err(debug)? else {
+        )
+        .map_err(debug)?;
+        let Reply::Started(session) = host
+            .dispatch(
+                owner,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .map_err(debug)?
+        else {
             return Err("unexpected virtual capture reply".into());
         };
         Some(session)
@@ -185,36 +197,40 @@ fn execute(options: Options) -> Result<u8, String> {
         None
     };
     let channels = if session.is_some() {
-        (0..2).map(|channel| ScriptCanChannel {
-            name: format!("virtual{channel}"),
-            source: SOURCE,
-            channel: ChannelId::new(channel),
-            dbc: None,
-        }).collect()
+        (0..2)
+            .map(|channel| ScriptCanChannel {
+                name: format!("virtual{channel}"),
+                source: SOURCE,
+                channel: ChannelId::new(channel),
+                dbc: None,
+            })
+            .collect()
     } else {
         Vec::new()
     };
     let service = Arc::new(Mutex::new(host));
     let mut engine = ScriptEngine::default();
-    engine.start_tests(
-        WORKER,
-        &context,
-        &options.script,
-        &options.interpreter,
-        LaunchApproval::TrustedScript,
-        TestLaunch {
-            access: ScriptAccess {
-                service: Arc::clone(&service),
-                project,
-                session,
-                expires_at: expiry,
-                project_info: false,
-                trace: false,
-                can_channels: channels,
+    engine
+        .start_tests(
+            WORKER,
+            &context,
+            &options.script,
+            &options.interpreter,
+            LaunchApproval::TrustedScript,
+            TestLaunch {
+                access: ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session,
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: channels,
+                },
+                limits: options.limits,
             },
-            limits: options.limits,
-        },
-    ).map_err(debug)?;
+        )
+        .map_err(debug)?;
 
     // The worker is subscribed before the deterministic fixture is admitted.
     // No script operation can select physical hardware or arm transmission.
@@ -232,9 +248,13 @@ fn execute(options: Options) -> Result<u8, String> {
             ClockDomainId::new(1),
             TimestampResolution::new(1, 1).ok_or("invalid fixture clock")?,
             &frames,
-        ).map_err(debug)?;
+        )
+        .map_err(debug)?;
         adapter.start().map_err(debug)?;
-        while input.poll_virtual(session.generation(), &mut adapter, 25).map_err(debug)? {}
+        while input
+            .poll_virtual(session.generation(), &mut adapter, 25)
+            .map_err(debug)?
+        {}
     }
 
     let mut logs = Vec::new();
@@ -251,7 +271,10 @@ fn execute(options: Options) -> Result<u8, String> {
     let grace = Instant::now();
     loop {
         drain_logs(&engine, &mut logs, &mut discarded)?;
-        if engine.output_status(WORKER, OutputStream::Stderr).map_err(debug)?.finished
+        if engine
+            .output_status(WORKER, OutputStream::Stderr)
+            .map_err(debug)?
+            .finished
             || grace.elapsed() >= Duration::from_millis(250)
         {
             break;
@@ -259,29 +282,51 @@ fn execute(options: Options) -> Result<u8, String> {
         thread::sleep(Duration::from_millis(5));
     }
     drain_logs(&engine, &mut logs, &mut discarded)?;
-    let output = engine.output_status(WORKER, OutputStream::Stderr).map_err(debug)?;
+    let output = engine
+        .output_status(WORKER, OutputStream::Stderr)
+        .map_err(debug)?;
     discarded = discarded.saturating_add(output.dropped_bytes);
-    io::stderr().lock().write_all(&logs).map_err(|error| error.to_string())?;
+    io::stderr()
+        .lock()
+        .write_all(&logs)
+        .map_err(|error| error.to_string())?;
     if discarded != 0 || !output.finished || output.read_failed {
         eprintln!("\ncanexus-cli: incomplete worker output: {discarded} bytes discarded; finished={}; read_failed={}", output.finished, output.read_failed);
     }
-    let report = engine.test_report(WORKER).map_err(debug)?.ok_or("test report missing")?;
+    let report = engine
+        .test_report(WORKER)
+        .map_err(debug)?
+        .ok_or("test report missing")?;
     let code = report.exit_code().ok_or("test report not terminal")?;
     let document = match options.format {
         Format::Json => report.json().map_err(debug)? + "\n",
         Format::Junit => report.junit_xml().ok_or("JUnit report not terminal")?,
     };
     if let Some(session) = session {
-        service.lock().map_err(debug)?.stop_capture(session).map_err(debug)?;
+        service
+            .lock()
+            .map_err(debug)?
+            .stop_capture(session)
+            .map_err(debug)?;
     }
-    io::stdout().lock().write_all(document.as_bytes()).map_err(|error| error.to_string())?;
+    io::stdout()
+        .lock()
+        .write_all(document.as_bytes())
+        .map_err(|error| error.to_string())?;
     u8::try_from(code).map_err(debug)
 }
 
-fn drain_logs(engine: &ScriptEngine, logs: &mut Vec<u8>, discarded: &mut u64) -> Result<(), String> {
+fn drain_logs(
+    engine: &ScriptEngine,
+    logs: &mut Vec<u8>,
+    discarded: &mut u64,
+) -> Result<(), String> {
     // Limit work per control tick even when a worker prints continuously.
     for _ in 0..64 {
-        let Some(chunk) = engine.read_output(WORKER, OutputStream::Stderr).map_err(debug)? else {
+        let Some(chunk) = engine
+            .read_output(WORKER, OutputStream::Stderr)
+            .map_err(debug)?
+        else {
             break;
         };
         let retain = chunk.len().min(MAX_LOG_BYTES.saturating_sub(logs.len()));

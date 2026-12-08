@@ -20,7 +20,8 @@ impl Fixture {
         fs::write(
             dir.join("canexus.toml"),
             "schema_version = 1\n[project]\nname = \"tests\"\n",
-        ).unwrap();
+        )
+        .unwrap();
         Self(dir)
     }
 
@@ -53,7 +54,8 @@ fn project_test_requires_explicit_trust_before_execution() {
     fs::write(
         fixture.0.join("tests.py"),
         "from pathlib import Path\nPath('executed').touch()\ndef test_one(): pass\n",
-    ).unwrap();
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
         .args(["project", "test"])
         .arg(fixture.0.join("canexus.toml"))
@@ -105,17 +107,31 @@ def test_failure():
 def test_skip(canexus):
     canexus.skip("fixture skip")
 "#,
-    ).unwrap();
+    )
+    .unwrap();
     let output = fixture.run("tests.py", &["--trust-script", "--virtual-can"]);
-    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let json = String::from_utf8(output.stdout).unwrap();
     assert!(json.contains("\"file\":\"tests.py\""), "{json}");
     assert!(json.contains("\"outcome\":\"passed\""), "{json}");
     assert!(json.contains("\"outcome\":\"failed\""), "{json}");
     assert!(json.contains("\"outcome\":\"skipped\""), "{json}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("virtual fixture complete"));
-    let output = fixture.run("tests.py", &["--trust-script", "--virtual-can", "--format", "junit"]);
-    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = fixture.run(
+        "tests.py",
+        &["--trust-script", "--virtual-can", "--format", "junit"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let xml = String::from_utf8(output.stdout).unwrap();
     assert!(xml.contains("failures=\"1\""), "{xml}");
     assert!(xml.contains("errors=\"0\""), "{xml}");

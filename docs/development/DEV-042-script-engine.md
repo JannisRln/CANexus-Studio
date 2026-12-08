@@ -31,7 +31,7 @@ The local ChatGPT environment has no Rust toolchain or Git checkout connectivity
 
 ## Next increment
 
-Add the deterministic test runner and structured reports, integrate the lifecycle with measurement stop/project close, extend module-specific events, and wire GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
+Integrate the script and test lifecycle with measurement stop/project close, add GUI test management, extend module-specific events, and qualify GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
 
 ## Managed worker IPC — second increment
 
@@ -139,3 +139,31 @@ canexus.run(cache=cache, on_timer=on_timer, interval_ms=100)
 Tests extend the real Python virtual-CAN fixture for unknown signal rejection without dequeuing, cache provenance, loss and copy isolation, a subsequent truncated frame replacing a valid value, permission revocation clearing the cache, named channel discovery, independent same-ID sources, mismatched runtime channel filtering, missing DBC and no implicit channel switch after revocation. The Rust fixture selects signal S16 from a seventeen-signal message with no omission and rejects an unknown extended ID. Dedicated CI passed the cache/selection increment `1b22da1` on Windows/Linux ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/48159274275)). The subsequent named-channel code `119cf01` passed the Linux dedicated job; exact final-head qualification remains required.
 
 Integration: merged main `9307ebd` into the feature branch as `25d59d2`, preserving concurrent BACKLOG and STATUS updates. A compare against that exact main confirmed only the eight owned PR files were changed, with no deletions. The prior DBC increment `835cc6b` passed both dedicated worker jobs and the full Linux workspace job; Windows workspace was superseded/cancelled by the branch integration. No merge to main, release claim, or Verified requirement status. Local Rust toolchain remains unavailable.
+
+## Function-based Python testing and headless CLI — sixth increment
+
+Partial REQ-TEST-001/002/003/004/005 and REQ-SCR-015/020/021/024. No requirement acceptance status changes.
+
+- `ScriptEngine::start_tests(..., TestLaunch { access, limits })` uses the existing managed worker, project path containment, trusted-launch approval and exact service grants. Each file runs in a separate worker; ordinary script sessions cannot emit test-protocol messages. The project is never auto-executed on open. No pytest dependency or package installation.
+- The worker reads at most 1 MiB of the chosen project-relative Python file, identifies 1–128 top-level ASCII `test_` functions (source order; unique names, at most 128 bytes), registers names and one-based source lines over IPC, and executes the same parsed source once in a named module after explicit approval. Imported functions are not collected. Synchronous undecorated functions accepting zero arguments or the single named `canexus` fixture are supported. Async/decorated/unsupported signatures and non-None return values yield case errors. All functions in the file share module state; individual case selection, discovery without execution, fixture reset and richer protocol fixtures remain open. The `canexus` fixture is the existing SDK with only host-selected grants.
+- Results are structured by project-relative canonical file, function name and line, with host-observed duration, bounded 512-byte diagnostic tail and explicit outcome. AssertionError means failed; `canexus.skip(reason)` or unittest.SkipTest means skipped; other exceptions mean error. Normal failures do not prevent subsequent tests. Import errors, protocol interruptions and unexpected exits, including exit code zero without the completed protocol, cannot pass. Results remain provisional until process completion; timeout/cancellation marks the current case and unexecuted cases. The trusted worker is not an adversarial test-attestation mechanism.
+- Host-side suite/case deadlines default to 300/30 seconds (nonzero, case <= suite <= 24 h); callers poll regularly on a control worker. Expiration kills/reaps the direct child and closes its binding. No deterministic replay-clock scheduling or OS process-tree containment is claimed. Normal output remains in the bounded worker log streams, separate from structured IPC. Per-case log correlation and explicit trace-reference reporting remain open.
+- `TestReport::json()` exports a machine-readable snapshot. `junit_xml()` is available only for terminal reports, with escaped XML text/attributes and explicit suite diagnostics on abnormal termination. Exit codes: 0 pass/skip; 1 assertion failure; 2 test/worker error; 3 timeout; 4 owner cancellation. Test errors take precedence over assertion failures. The OS child exit is not itself the test verdict.
+- Headless entry point: `canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> --trust-script [--virtual-can] [--format json|junit] [--suite-timeout-ms N] [--case-timeout-ms N]`. The project must load without validation errors. The CLI uses the same Core worker, not a second test implementation, and drains bounded logs to stderr with explicit truncation reporting; reports go to stdout. Usage/setup errors exit 2. `--virtual-can` starts only the built-in virtual provider and publishes the fixed mixed Classic/FD fixture after subscriptions are installed, under logical names virtual0/virtual1. The fixture is shared across the suite, not reset per case. No hardware provider, TX grant, automatic device mapping or project DBC binding is enabled. Trusted Python still has OS user privileges.
+- CLI dispatch is in the existing project subcommand, avoiding the CLI main file under parallel J1939 work. The dedicated workflow now includes Python-dependent CLI tests on Windows and Linux.
+
+Example:
+
+```python
+def test_sdk(canexus):
+    assert canexus.ping()["ipc_version"] == 1
+
+def test_optional(canexus):
+    canexus.skip("device fixture not selected")
+```
+
+```sh
+canexus-cli project test canexus.toml tests/check.py --python /absolute/path/to/python --trust-script --format junit
+```
+
+Verification: previous exact head `90f33c5` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48160053099) and [dedicated CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48160053133) on both platforms. Integrated main `6828bbe` as `64d9d63`; compare showed only the eight owned files and preserved all main project-state changes. Core function-runner tests at `87a9ff6` passed [dedicated CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48162692244) on Windows/Linux: pass/fail/skip/error, invalid fixtures, XML escaping, timeout, cancellation, import failure and unexpected worker exit. Core rustfmt diagnostics corrected in `2097faf`. CLI fixture/report and explicit trust tests added; prior CLI formatting diagnostics corrected in this increment. Full exact-head workspace, dedicated and affected format checks still required. GUI wiring and final acceptance remain open. No merge to main or requirement verification claimed.
