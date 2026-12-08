@@ -245,9 +245,9 @@ enum Phase {
 /// Borrows the payload until completion. The caller must serialize operations
 /// and route received flow control by source, channel, direction and generation
 /// before calling this object. No hardware writes or implicit retries occur.
-pub struct Sender<'a> {
+pub struct SendTransfer<B> {
     config: TxConfig,
-    data: &'a [u8],
+    data: B,
     total: u32,
     sent: usize,
     index: u32,
@@ -259,20 +259,23 @@ pub struct Sender<'a> {
     block_left: Option<u8>,
 }
 
-impl<'a> Sender<'a> {
+/// Compatibility alias for a sender borrowing the caller's message.
+pub type Sender<'a> = SendTransfer<&'a [u8]>;
+
+impl<B: AsRef<[u8]>> SendTransfer<B> {
     /// Creates a transfer without emitting a frame.
-    pub fn new(config: TxConfig, data: &'a [u8], now: Duration) -> Result<Self, TxError> {
+    pub fn new(config: TxConfig, data: B, now: Duration) -> Result<Self, TxError> {
         if config.max_payload == 0
             || config.flow_timeout.is_zero()
             || config.confirmation_timeout.is_zero()
         {
             return Err(TxError::InvalidConfig);
         }
-        if data.is_empty() {
+        if data.as_ref().is_empty() {
             return Err(TxError::EmptyPayload);
         }
-        let total = u32::try_from(data.len()).map_err(|_| TxError::PayloadTooLarge)?;
-        if data.len() > config.max_payload {
+        let total = u32::try_from(data.as_ref().len()).map_err(|_| TxError::PayloadTooLarge)?;
+        if data.as_ref().len() > config.max_payload {
             return Err(TxError::PayloadTooLarge);
         }
         Ok(Self {
@@ -359,11 +362,11 @@ impl<'a> Sender<'a> {
             return Ok(Poll::Pending);
         }
         let encoded = if self.sent == 0 {
-            self.config.link.initial(self.data, self.total)
+            self.config.link.initial(self.data.as_ref(), self.total)
         } else {
             self.config
                 .link
-                .consecutive(self.sequence, &self.data[self.sent..])
+                .consecutive(self.sequence, &self.data.as_ref()[self.sent..])
         };
         let (frame, count) = match encoded {
             Ok(encoded) => encoded,
@@ -391,7 +394,7 @@ impl<'a> Sender<'a> {
         let initial = self.sent == 0;
         self.sent += count;
         self.index += 1;
-        if self.sent == self.data.len() {
+        if self.sent == self.data.as_ref().len() {
             self.phase = Phase::Complete;
         } else if initial {
             self.phase = Phase::Flow {
