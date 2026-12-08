@@ -288,6 +288,20 @@ impl<T> HistoryProbe<T> {
     where
         T: Clone,
     {
+        self.serve_pages_with(|anchor, limit| {
+            history
+                .sequence_page(anchor, limit)
+                .map(|rows| rows.into_iter().cloned().collect::<Arc<[_]>>())
+        });
+    }
+
+    /// Serves at most four requests using a worker-owned bounded page source.
+    /// The provider validates the limit and returns rows in its source order.
+    /// This does not serve whole-history requests.
+    pub fn serve_pages_with(
+        &self,
+        mut page: impl FnMut(SequenceAnchor, usize) -> Result<Arc<[Observed<T>]>, PageError>,
+    ) {
         if !self.shared.page_pending.load(Ordering::Relaxed) {
             return;
         }
@@ -305,10 +319,8 @@ impl<T> HistoryProbe<T> {
             requests
         };
         for request in requests {
-            let result = history
-                .sequence_page(request.anchor, request.limit)
-                .map(|rows| rows.into_iter().cloned().collect::<Arc<[_]>>())
-                .map_err(SequencePageError::InvalidPage);
+            let result =
+                page(request.anchor, request.limit).map_err(SequencePageError::InvalidPage);
             let _ = request.reply.send(result);
         }
     }
