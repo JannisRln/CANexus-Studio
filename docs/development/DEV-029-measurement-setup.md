@@ -28,7 +28,8 @@ A missing mapping, ambiguous or stale selector for a declared channel,
 unsupported backend, invalid channel definition, missing FD data bitrate,
 unsupported FD device, timing failure, duplicate endpoint or multiple adapter
 clocks blocks start. No partial plan or manual fallback is used. Mapping
-resolution uses the loaded/saved local state, not unsaved editor drafts;
+resolution and project key canonicalization run on the mapping worker.
+The UI uses the loaded/saved local state, not unsaved editor drafts;
 reload the project to read an external change to the mapping store.
 
 Project-bound channels default to listen-only. For the next capture only,

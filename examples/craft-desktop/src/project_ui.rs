@@ -242,7 +242,7 @@ impl ProjectUi {
             crate::tx_service::project_facts().publish(None);
             return Some(Vec::new());
         }
-        self.channels.poll(self.open.as_ref());
+        self.channels.poll();
         let now = Instant::now();
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
