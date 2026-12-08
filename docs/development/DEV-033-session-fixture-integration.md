@@ -80,3 +80,37 @@ Linux formatting, Clippy and capture tests with and without the publication
 feature. The deterministic stop-after-allocation test verifies cursor
 restoration and refund. Exact workspace and native CI on both platforms are
 required before integration.
+
+## Shared application-service and plugin gate (follow-up)
+
+Branch `feat/DEV-033-shared-service-admission`, based on main `2abaaedf`.
+
+- Both fixture providers now start concurrently inside one project through
+  the versioned AppService dispatcher, with explicit provider grants and
+  independent generation handles. The existing typed Trace and Recorder
+  evidence uses those sessions instead of bypassing service authorization.
+- `AppService::with_resource_manager` keeps the existing capture and flexible
+  pools in one admission domain. Synthetic Ethernet cannot consume protected
+  CAN capture headroom. The legacy single-budget constructor retains its
+  existing behavior for callers without a ResourceManager.
+- Active virtual TX, diagnostic and calibration grants are rejected for
+  Ethernet capture sessions. The synthetic source is capture-only.
+- A protocol-plugin fixture uses one Host and the same AppService to receive
+  borrowed CAN and Ethernet batches, rejects ungranted subscriptions, drops a
+  queued Ethernet observation on revoke, continues CAN independently, and
+  refuses reuse of a stopped generation's grant after restart.
+- REQ-NET-014: common lifecycle, bounded admission and shared typed consumer
+  evidence is exercised by `network_fixture_integration.rs`. This is not a
+  stable public SDK, real NIC support or durable Ethernet format. The accepted
+  requirement explicitly calls for a recording-contract test sink; durable
+  Ethernet interoperability is a separate scope.
+- DEV-017: these fixtures cover the shared host boundary, not the native
+  desktop plugin manager's integration with the live capture owner. The
+  remaining desktop, runner and external adapter gaps in the service contract
+  must not be reported as verified by these tests.
+
+Verification: local Rust tooling and a direct Git checkout are unavailable in
+the connector environment. The changes require exact-head Windows/Linux
+formatting, Clippy, build, tests and comparison evidence through CI. No
+requirement status or task completion is asserted until integrated evidence
+exists.
