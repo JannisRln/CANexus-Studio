@@ -433,8 +433,7 @@ impl Monitor {
         }
         let slot = &mut self.claims[usize::from(source)];
         if let Some(previous) = slot {
-            claim.contested =
-                !previous.uncertain && (previous.contested || previous.name != name);
+            claim.contested = !previous.uncertain && (previous.contested || previous.name != name);
         }
         *slot = Some(claim);
     }
@@ -598,10 +597,7 @@ impl Monitor {
                 Ok(Outcome::Pending)
             }
             0x13 => {
-                let transfer = self
-                    .transfers
-                    .remove(&key)
-                    .ok_or(Error::UnexpectedPacket)?;
+                let transfer = self.transfers.remove(&key).ok_or(Error::UnexpectedPacket)?;
                 if transfer.pgn != pgn
                     || transfer.phase != Phase::AwaitAck
                     || usize::from(u16::from_le_bytes([data[1], data[2]])) != transfer.length
@@ -732,11 +728,7 @@ impl Monitor {
         Ok(Outcome::Pending)
     }
 
-    fn complete(
-        event: &Observed<CanFrame>,
-        key: (u8, u8),
-        transfer: Transfer,
-    ) -> Outcome<'static> {
+    fn complete(event: &Observed<CanFrame>, key: (u8, u8), transfer: Transfer) -> Outcome<'static> {
         Outcome::Message(Message {
             pgn: transfer.pgn,
             source: key.0,

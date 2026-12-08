@@ -367,12 +367,13 @@ fn registry_lifecycle_is_passive_and_instances_are_independent() {
     );
 }
 
-
 fn directed(sequence: u64, source: u8, destination: u8, control: [u8; 5]) -> Observed<CanFrame> {
     frame(
         sequence,
         0x18ec0000 | (u32::from(destination) << 8) | u32::from(source),
-        &[control[0], control[1], control[2], control[3], control[4], 0xca, 0xfe, 0],
+        &[
+            control[0], control[1], control[2], control[3], control[4], 0xca, 0xfe, 0,
+        ],
     )
 }
 
@@ -438,7 +439,6 @@ fn directed_transport_rejects_ungranted_packets_and_abort() {
     );
     assert_eq!(monitor.pending(), 0);
 }
-
 
 #[test]
 fn name_fields_and_claim_inventory_track_conflicts_and_loss() {
