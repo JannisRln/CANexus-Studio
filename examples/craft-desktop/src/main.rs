@@ -2010,6 +2010,7 @@ struct App {
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
     palette_had_focus: bool,
+    dock_focus_pending: bool,
 }
 
 /// Frame source selectable in the capture setup.
@@ -2242,10 +2243,16 @@ fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bo
     current_focus || (had_focus && !pointer_clicked)
 }
 
-fn commands_toolbar_button(ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Id>) {
+fn commands_toolbar_button(
+    ui: &mut egui::Ui,
+    restore_focus: bool,
+) -> (egui::Rect, Option<egui::Id>) {
     let response = ui
         .button("Commands (Ctrl+K)")
         .on_hover_text("Open the command palette");
+    if restore_focus {
+        response.request_focus();
+    }
     let rect = response.rect;
     let clicked = response.clicked().then(|| {
         response.request_focus();
@@ -2384,6 +2391,7 @@ impl App {
             palette_return_focus: None,
             palette_focus_ids: Vec::new(),
             palette_had_focus: false,
+            dock_focus_pending: false,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2438,6 +2446,7 @@ impl App {
                 .clicked()
         {
             self.execute_command(CommandId::DockFloatingPanels);
+            ui.ctx().request_repaint();
         }
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
@@ -2750,13 +2759,17 @@ impl App {
             }
             CommandId::DockPanel(panel) => {
                 self.layout_message = Some(match dock_one_panel(&mut self.layout, panel) {
-                    Ok(()) => format!("{} docked.", panel_label(&panel)),
+                    Ok(()) => {
+                        self.dock_focus_pending = true;
+                        format!("{} docked.", panel_label(&panel))
+                    }
                     Err(error) => format!("Unable to dock {}: {error:?}", panel_label(&panel)),
                 });
             }
             CommandId::DockFloatingPanels => {
                 self.layout_message = Some(match dock_all_floating(&mut self.layout) {
                     Ok(()) => {
+                        self.dock_focus_pending = true;
                         "Floating panels docked. Save the layout to keep this arrangement.".into()
                     }
                     Err(error) => format!("Unable to dock floating panels: {error:?}"),
@@ -3352,7 +3365,13 @@ impl eframe::App for App {
             } else if stop.clicked() {
                 self.execute_command(CommandId::StopCapture);
             }
-            let (_, commands_clicked) = commands_toolbar_button(ui);
+            // The originating tab or Dock button may have disappeared. Return
+            // keyboard focus to a stable root control after a successful redock.
+            let restore_focus = std::mem::take(&mut self.dock_focus_pending);
+            if restore_focus {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            let (_, commands_clicked) = commands_toolbar_button(ui, restore_focus);
             if let Some(button_id) = commands_clicked {
                 request_command_palette(
                     &mut self.palette_open,
@@ -4102,6 +4121,7 @@ mod tests {
         assert_eq!(app.layout, floated);
         assert!(app.command_availability(dock).is_none());
         app.execute_command(dock);
+        assert!(app.dock_focus_pending);
         assert!(!panel_is_floating(&app.layout, Panel::ComparisonTrace));
         assert!(app.layout.contains(&Panel::ComparisonTrace));
         app.layout.validate().unwrap();
@@ -4248,7 +4268,7 @@ mod tests {
         let mut return_focus = None;
 
         run_ui_frame(&context, raw_input(Vec::new()), |ui| {
-            let (rect, _) = commands_toolbar_button(ui);
+            let (rect, _) = commands_toolbar_button(ui, false);
             button_rect = rect;
         });
         let pointer = button_rect.center();
@@ -4264,7 +4284,7 @@ mod tests {
                 },
             ]),
             |ui| {
-                commands_toolbar_button(ui);
+                commands_toolbar_button(ui, false);
             },
         );
         run_ui_frame(
@@ -4276,7 +4296,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }]),
             |ui| {
-                let (_, clicked) = commands_toolbar_button(ui);
+                let (_, clicked) = commands_toolbar_button(ui, false);
                 if let Some(id) = clicked {
                     button_id = Some(id);
                     request_command_palette(
@@ -4289,13 +4309,22 @@ mod tests {
             },
         );
         run_ui_frame(&context, raw_input(Vec::new()), |ui| {
-            commands_toolbar_button(ui);
+            commands_toolbar_button(ui, false);
         });
 
         let button_id = button_id.expect("toolbar click opens the command palette");
         assert!(palette_open);
         assert!(focus_pending);
         assert_eq!(return_focus, Some(Some(button_id)));
+        assert_eq!(context.memory(|memory| memory.focused()), Some(button_id));
+
+        // A redocked panel can invalidate the saved focus ID. Refocus the
+        // toolbar without reopening the palette.
+        context.memory_mut(|memory| memory.surrender_focus(button_id));
+        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
+            let (_, clicked) = commands_toolbar_button(ui, true);
+            assert!(clicked.is_none());
+        });
         assert_eq!(context.memory(|memory| memory.focused()), Some(button_id));
     }
 
