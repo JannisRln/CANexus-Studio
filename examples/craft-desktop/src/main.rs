@@ -2681,9 +2681,10 @@ impl App {
     /// when the asynchronous page is available.
     fn request_plot_jump(&mut self, snapshot: &Snapshot, id: RawEventId) {
         self.pending_plot_jump = None;
-        let retained = snapshot.oldest.zip(snapshot.newest).is_some_and(|(lo, hi)| {
-            (lo..=hi).contains(&id.sequence)
-        });
+        let retained = snapshot
+            .oldest
+            .zip(snapshot.newest)
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&id.sequence));
         if !retained {
             self.signals.report_link(
                 "Raw frame is outside retained Trace history. For offline data, seek and replay that interval.",
@@ -2694,7 +2695,11 @@ impl App {
             .into_iter()
             .find(|panel| {
                 let view = usize::from(*panel == Panel::ComparisonTrace);
-                let trace = if view == 0 { &self.trace } else { &self.comparison_trace };
+                let trace = if view == 0 {
+                    &self.trace
+                } else {
+                    &self.comparison_trace
+                };
                 self.layout.contains(panel)
                     && trace.mode == TraceMode::Chronological
                     && self.frozen[view].is_none()
@@ -2750,7 +2755,11 @@ impl App {
             }
             return;
         }
-        let page = if view == 0 { snapshot.clone() } else { snapshot.comparison_view() };
+        let page = if view == 0 {
+            snapshot.clone()
+        } else {
+            snapshot.comparison_view()
+        };
         if trace.select_exact_plot_sample(&page, request.id) {
             self.inspector_source = request.panel;
             self.signals.report_link("Exact raw frame selected in Trace Inspector.");
@@ -3819,6 +3828,60 @@ mod tests {
         assert_eq!(trace.selected, Some(event));
         trace.mode = TraceMode::Fixed;
         assert!(!trace.select_exact_plot_sample(&snapshot, event.id));
+    }
+
+    #[test]
+    fn plot_jump_waits_for_exact_page_and_preserves_other_view() {
+        let mut app = App::new(false, None);
+        app.layout = default_layout();
+        app.trace = Trace::default();
+        let mut snapshot = captured_fixture();
+        let id = snapshot.rows[0].id;
+        snapshot.oldest = Some(id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        let other_anchor = SequenceAnchor::Before(42);
+        app.comparison_trace.page_anchor = other_anchor;
+        let anchor = SequenceAnchor::AtOrAfter(id.sequence);
+        app.request_plot_jump(&snapshot, id);
+        assert_eq!(app.trace.page_anchor, anchor);
+        assert_eq!(app.comparison_trace.page_anchor, other_anchor);
+        assert!(!app.trace.controls.get(app.trace.mode).follow);
+        assert!(app.pending_plot_jump.is_some());
+        // A stale page cannot complete the request, even if it happens to contain the ID.
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_some());
+        assert!(app.trace.selected.is_none());
+        snapshot.anchors[0] = anchor;
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert_eq!(app.trace.selected.map(|event| event.id), Some(id));
+        assert_eq!(app.inspector_source, Panel::Trace);
+    }
+
+    #[test]
+    fn plot_jump_rejects_foreign_source_and_cancels_on_generation_change() {
+        let mut app = App::new(false, None);
+        app.layout = default_layout();
+        app.trace = Trace::default();
+        let mut snapshot = captured_fixture();
+        let id = snapshot.rows[0].id;
+        snapshot.oldest = Some(id.sequence);
+        snapshot.newest = snapshot.rows.last().map(|event| event.id.sequence);
+        let foreign = RawEventId {
+            source: SourceId::new(id.source.get() + 1),
+            sequence: id.sequence,
+        };
+        app.request_plot_jump(&snapshot, foreign);
+        snapshot.anchors[0] = SequenceAnchor::AtOrAfter(id.sequence);
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert!(app.trace.selected.is_none());
+
+        app.request_plot_jump(&snapshot, id);
+        app.signals.reset_session();
+        app.poll_plot_jump(&snapshot);
+        assert!(app.pending_plot_jump.is_none());
+        assert!(app.trace.selected.is_none());
     }
 
     #[test]
