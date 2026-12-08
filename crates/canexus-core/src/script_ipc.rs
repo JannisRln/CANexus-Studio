@@ -45,7 +45,9 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn connect(access: ScriptAccess) -> Result<Self, ErrorKind> {
-        if access.session.is_some_and(|s| s.project() != access.project)
+        if access
+            .session
+            .is_some_and(|s| s.project() != access.project)
             || (access.trace && access.session.is_none())
         {
             return Err(ErrorKind::InvalidScope);
@@ -140,15 +142,18 @@ impl Binding {
                 }
             }
             "trace" => {
-                let params: TraceParams = serde_json::from_value(request.params.clone())
-                    .map_err(|_| "invalid_params")?;
+                let params: TraceParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 if !(1..=MAX_SCRIPT_TRACE_ROWS).contains(&params.limit) {
                     return Err("invalid_params");
                 }
                 let session = self.session.ok_or("invalid_scope")?;
-                let selector = params.after.map_or(TraceSelector::Newest, |anchor| {
-                    TraceSelector::After { anchor }
-                });
+                let selector =
+                    params
+                        .after
+                        .map_or(TraceSelector::Newest, |anchor| TraceSelector::After {
+                            anchor,
+                        });
                 match self
                     .dispatch(Command::QueryTrace {
                         session,
@@ -246,11 +251,7 @@ fn error_reply(id: u64, code: &str) -> Value {
     json!({"version": IPC_VERSION, "id": id, "error": {"code": code}})
 }
 
-fn serve(
-    mut reader: impl BufRead,
-    mut writer: impl Write,
-    binding: &Binding,
-) -> io::Result<()> {
+fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) -> io::Result<()> {
     let mut previous = 0;
     while !binding.closed.load(Ordering::Acquire) {
         let Some(request) = read_request(&mut reader)? else {
@@ -343,9 +344,8 @@ mod tests {
 
     #[test]
     fn rejects_extra_envelope_fields_and_duplicate_ids() {
-        let mut duplicate = Cursor::new(
-            b"{\"version\":1,\"id\":1,\"id\":2,\"method\":\"ping\",\"params\":{}}\n",
-        );
+        let mut duplicate =
+            Cursor::new(b"{\"version\":1,\"id\":1,\"id\":2,\"method\":\"ping\",\"params\":{}}\n");
         assert!(read_request(&mut duplicate).is_err());
         let mut extra = Cursor::new(
             b"{\"version\":1,\"id\":1,\"method\":\"ping\",\"params\":{},\"project\":7}\n",
