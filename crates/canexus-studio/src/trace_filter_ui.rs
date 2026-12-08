@@ -204,6 +204,9 @@ pub(crate) fn show(ui: &mut egui::Ui, panel: &Panel, groups: &mut FilterGroups, 
                             ui.push_id(group.key, |ui| {
                                 let key = group.key;
                                 ui.group(|ui| {
+                                    if let Some(error) = FilterGroups::group_error(group, dbc) {
+                                        ui.colored_label(ui.visuals().warn_fg_color, error);
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.checkbox(&mut group.enabled, "Enabled");
                                         let mut name = group.name.clone();
