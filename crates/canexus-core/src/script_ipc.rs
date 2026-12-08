@@ -5,6 +5,10 @@ use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
 };
+use crate::can::{CanFormat, CanFrame};
+use crate::event::{EventDirection, Observed};
+use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
+use crate::SourceId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -13,7 +17,7 @@ use std::sync::{
     Arc, Mutex, Weak,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Internal IPC revision; independent of the application service revision.
 pub const IPC_VERSION: u16 = 1;
@@ -33,6 +37,8 @@ pub struct ScriptAccess {
     pub expires_at: Instant,
     pub project_info: bool,
     pub trace: bool,
+    /// Optional exact CAN source approved by the owner for live delivery.
+    pub can_source: Option<SourceId>,
 }
 
 pub(super) struct Binding {
@@ -41,6 +47,7 @@ pub(super) struct Binding {
     project: ProjectHandle,
     session: Option<SessionHandle>,
     closed: AtomicBool,
+    events: Mutex<Option<CanEvents>>,
 }
 
 impl Binding {
@@ -48,7 +55,7 @@ impl Binding {
         if access
             .session
             .is_some_and(|s| s.project() != access.project)
-            || (access.trace && access.session.is_none())
+            || ((access.trace || access.can_source.is_some()) && access.session.is_none())
         {
             return Err(ErrorKind::InvalidScope);
         }
@@ -71,18 +78,51 @@ impl Binding {
                     Permission::QueryTrace,
                 )?;
             }
+            if let Some(source) = access.can_source {
+                service.grant(
+                    client,
+                    Scope::Session(access.session.expect("validated CAN scope")),
+                    Permission::ReceiveCapture(source),
+                )?;
+            }
             Ok::<(), crate::app_service::ServiceError>(())
         })();
         if let Err(error) = grants {
             service.disconnect(client);
             return Err(error.kind());
         }
+        let events = if let Some(source) = access.can_source {
+            let session = access.session.expect("validated CAN scope");
+            let subscription = match service.capture(session) {
+                Some(StartedProvider::Can(capture)) => capture.subscribe(source, 1),
+                _ => {
+                    service.disconnect(client);
+                    return Err(ErrorKind::InvalidScope);
+                }
+            };
+            match subscription {
+                Ok(subscription) => Some(CanEvents {
+                    source,
+                    subscription,
+                    batch: None,
+                    offset: 0,
+                    last_poll: None,
+                }),
+                Err(_) => {
+                    service.disconnect(client);
+                    return Err(ErrorKind::Unavailable);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             service: Arc::downgrade(&access.service),
             client,
             project: access.project,
             session: access.session,
             closed: AtomicBool::new(false),
+            events: Mutex::new(events),
         })
     }
 
@@ -96,6 +136,9 @@ impl Binding {
             if let Ok(mut service) = service.lock() {
                 service.disconnect(self.client);
             }
+        }
+        if let Ok(mut events) = self.events.lock() {
+            *events = None;
         }
     }
 
@@ -113,6 +156,44 @@ impl Binding {
         service
             .dispatch(self.client, SERVICE_VERSION, command)
             .map_err(|error| error.kind())
+    }
+
+    fn poll_can(&self, limit: u32) -> Result<Value, &'static str> {
+        let session = self.session.ok_or("invalid_scope")?;
+        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = service.try_lock().map_err(|_| "unavailable")?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        let mut events = self.events.lock().map_err(|_| "unavailable")?;
+        let Some(state) = events.as_mut() else {
+            return Err("permission_denied");
+        };
+        if let Err(error) =
+            service.verify_approval(self.client, session, Permission::ReceiveCapture(state.source))
+        {
+            *events = None;
+            return Err(error_name(error.kind()));
+        }
+        let now = Instant::now();
+        if state
+            .last_poll
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(10))
+        {
+            return Err("rate_limited");
+        }
+        state.last_poll = Some(now);
+        // Keep authorization and dequeue under the same service guard.
+        // Copy at most one bounded page, then release the service before JSON.
+        let (frames, overflow, pending) = state.take(limit as usize)?;
+        drop(events);
+        drop(service);
+        Ok(json!({
+            "generation": session.generation().get(),
+            "frames": frames.iter().map(can_json).collect::<Vec<_>>(),
+            "overflow_events": overflow,
+            "pending_events": pending,
+        }))
     }
 
     fn execute(&self, request: &Request) -> Result<Value, &'static str> {
@@ -180,9 +261,96 @@ impl Binding {
                     _ => Err("unexpected_reply"),
                 }
             }
+            "poll_can" => {
+                let params: PollParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                if !(1..=32).contains(&params.limit) {
+                    return Err("invalid_params");
+                }
+                self.poll_can(params.limit)
+            }
             _ => Err("unsupported_method"),
         }
     }
+}
+
+// A single budgeted shared batch may be partially consumed. No per-frame
+// allocations occur on the capture path and no extra publisher is installed.
+struct CanEvents {
+    source: SourceId,
+    subscription: Subscription,
+    batch: Option<CaptureBatch>,
+    offset: usize,
+    last_poll: Option<Instant>,
+}
+
+type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
+
+impl CanEvents {
+    fn take(&mut self, limit: usize) -> Result<CanPage, &'static str> {
+        let mut frames = Vec::with_capacity(limit);
+        while frames.len() < limit {
+            if self.batch.is_none() {
+                match self.subscription.recv_timeout(Duration::ZERO) {
+                    Ok(batch) => {
+                        self.batch = Some(batch);
+                        self.offset = 0;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("stale_handle");
+                    }
+                }
+            }
+            let batch = self.batch.as_ref().expect("received batch");
+            let end = (self.offset + limit - frames.len()).min(batch.batch.len());
+            frames.extend_from_slice(&batch.batch.events()[self.offset..end]);
+            self.offset = end;
+            if end == batch.batch.len() {
+                self.batch = None;
+                self.offset = 0;
+            }
+        }
+        let status = self.subscription.status().ok_or("stale_handle")?;
+        let retained = self
+            .batch
+            .as_ref()
+            .map_or(0, |batch| batch.batch.len() - self.offset);
+        Ok((
+            frames,
+            status.overflow_events,
+            status.pending_events.saturating_add(retained as u64),
+        ))
+    }
+}
+
+fn can_json(frame: &Observed<CanFrame>) -> Value {
+    let flags = frame.value.flags();
+    let time = frame.timestamp;
+    json!({
+        "source": frame.id.source.get(),
+        "sequence": frame.id.sequence,
+        "channel": frame.channel.get(),
+        "direction": match frame.direction {
+            EventDirection::Rx => "rx",
+            EventDirection::Tx => "tx",
+        },
+        "can_id": frame.value.id().raw(),
+        "extended": frame.value.id().is_extended(),
+        "fd": flags.format == CanFormat::Fd,
+        "brs": flags.bit_rate_switch,
+        "esi": flags.error_state_indicator,
+        "remote": flags.remote,
+        "dlc": frame.value.dlc(),
+        "data": frame.value.data(),
+        "ticks": time.ticks,
+        "clock_domain": time.domain.get(),
+        "resolution_numerator_ns": time.resolution.numerator_ns(),
+        "resolution_denominator": time.resolution.denominator(),
+        "timestamp_ns": time.elapsed_ns(),
+        "timestamp_origin": time.origin.as_str(),
+        "timestamp_quality": format!("{:?}", time.quality),
+    })
 }
 
 impl Drop for Binding {
@@ -220,6 +388,12 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PollParams {
+    limit: u32,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
