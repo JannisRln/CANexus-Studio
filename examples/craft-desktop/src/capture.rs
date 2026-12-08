@@ -493,6 +493,11 @@ impl TxLink {
         &self.target
     }
 
+    /// Current central TX arm state (not an independent SDO permission).
+    pub(crate) fn canopen_armed(&self) -> bool {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).armed
+    }
+
     /// Snapshot of the physical SDO operation, without cloning Send rows.
     pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::ReadStatus {
         self.status
@@ -504,7 +509,6 @@ impl TxLink {
 
     /// Unbound route selection. The capture worker assigns the generation.
     pub(crate) fn canopen_endpoint(
-        &self,
         channel: ChannelId,
         node: canexus_core::canopen::NodeId,
     ) -> canexus_core::canopen::sdo::client::Endpoint {

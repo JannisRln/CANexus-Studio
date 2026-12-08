@@ -3,6 +3,11 @@
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 
+mod live_read;
+
+use crate::capture::TxLink;
+use crate::send_engine::canopen::ReadStatus;
+
 use crate::canopen_description::DescriptionWorkbench;
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
@@ -20,6 +25,7 @@ pub(crate) struct CanopenPanel {
     show_descriptions: bool,
     show_live: bool,
     live_timeout_ms: u32,
+    live_read: live_read::Form,
 }
 
 impl Default for CanopenPanel {
@@ -36,6 +42,7 @@ impl Default for CanopenPanel {
             show_descriptions: false,
             show_live: false,
             live_timeout_ms: 1000,
+            live_read: live_read::Form::default(),
         }
     }
 }
@@ -70,11 +77,18 @@ fn outcome<T>(
 }
 
 impl CanopenPanel {
+    /// Clear ephemeral physical TX consent on a new capture.
+    pub(crate) fn reset_live_session(&mut self) {
+        self.live_read.reset_session();
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
         active: bool,
+        read_status: &ReadStatus,
+        tx: Option<&TxLink>,
     ) {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -103,6 +117,10 @@ impl CanopenPanel {
             }
         });
         if self.show_live {
+            self.descriptions.poll();
+            ui.collapsing("Active SDO read (bench)", |ui| {
+                self.live_read.show(ui, tx, read_status, &self.descriptions, self.live_timeout_ms);
+            });
             crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
             return;
         }
