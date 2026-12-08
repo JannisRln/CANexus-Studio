@@ -75,6 +75,7 @@ impl CanopenPanel {
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
         active: bool,
+        service: Option<&crate::service_link::LiveService>,
     ) {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -133,7 +134,9 @@ impl CanopenPanel {
                 });
                 let mut authorized = network.authorized();
                 if ui.checkbox(&mut authorized, "Authorize virtual NMT and SDO").changed() {
-                    network.authorize(authorized);
+                    if let Err(reason) = network.authorize(authorized, service) {
+                        self.message = Some((false, format!("Not authorized: {reason}")));
+                    }
                     self.message = None;
                 }
                 ui.separator();

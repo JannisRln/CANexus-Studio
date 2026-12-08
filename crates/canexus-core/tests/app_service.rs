@@ -2347,3 +2347,69 @@ fn audit_tail_and_client_summaries_are_bounded_read_only_views() {
     );
     assert_eq!(summaries[0].grants, 0);
 }
+
+/// Defaults a future script or macro runner inherits (DEV-017 integration
+/// contract): no grants, the strict non-external limits, active approvals only
+/// through an explicit owner grant, safety stop always available.
+#[test]
+fn script_and_macro_clients_have_the_documented_defaults() {
+    for origin in [Origin::Script, Origin::Macro] {
+        assert!(origin.may_hold_active_approval());
+        assert!(!origin.is_external());
+        assert_eq!(
+            ClientLimits::for_origin(origin),
+            ClientLimits::for_origin(Origin::Gui)
+        );
+    }
+    assert!(!Origin::Plugin.may_hold_active_approval());
+    for origin in [Origin::Script, Origin::Macro] {
+        let mut host = service(false);
+        let project = host.open_project(&[SOURCE]).unwrap();
+        let client = connect(&mut host, project, origin);
+        let session = {
+            let starter = connect(&mut host, project, Origin::Gui);
+            host.grant(
+                starter,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            start(&mut host, starter, project, ProviderId::VirtualCan)
+        };
+        let endpoint = TxEndpoint::Virtual(0);
+        // Deny by default: no inherited or implicit approval.
+        assert!(host.active_approvals().is_empty());
+        error(
+            run(
+                &mut host,
+                client,
+                Command::ArmTransmit { session, endpoint },
+            ),
+            ErrorKind::PermissionDenied,
+        );
+        // Stop all and disarm never need a grant.
+        assert!(run(&mut host, client, Command::StopAllTx(project)).is_ok());
+        // An explicit owner grant is the only way to an approval, and the
+        // audit names the client kind.
+        host.set_tx_authority(Box::new(FakeTx {
+            log: TxLog::default(),
+            fail: false,
+        }));
+        host.grant(
+            client,
+            Scope::Session(session),
+            Permission::ArmTransmit(endpoint),
+        )
+        .unwrap();
+        assert!(run(
+            &mut host,
+            client,
+            Command::ArmTransmit { session, endpoint }
+        )
+        .is_ok());
+        assert!(host
+            .active_approvals()
+            .iter()
+            .all(|info| info.origin == origin));
+    }
+}

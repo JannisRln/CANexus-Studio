@@ -1,6 +1,6 @@
 # DEV-017 — Application service and authorization foundation
 
-Status: In Progress, branch `feat/DEV-017-app-service-contract`.
+Status: In Progress. Completion increment on `feat/DEV-017-completion` (see below); the earlier increments merged in #227, #245, #248 and #282.
 Base: `d507a29` (main merged into the branch). DEV-007 and DEV-028 are done. The broader command
 permission decision is still open; this increment uses a conservative internal
 contract without promoting Proposed product requirements.
@@ -233,30 +233,135 @@ Script and macro TX: no script or macro transmit entry points exist in the
 repository yet, so nothing was routed; they must use `Origin::Script` /
 `Origin::Macro` clients when they appear.
 
+## Completion increment (SDO gate, discovery, dispatcher, panel, runners)
+
+Additive over contract v2; `SERVICE_VERSION` stays 1.
+
+- **SDO gate on the worker's service.** `SdoGate` no longer owns a service. The
+  capture worker owns the `AppService` behind a `SharedService`
+  (`Arc<Mutex<_>>`, `service_link.rs`) and publishes a `LiveService` (project,
+  session, virtual endpoint, weak handle) while a capture runs. The explorer's
+  "Authorize virtual NMT and SDO" connects a GUI client to that service,
+  grants `ArmTransmit`, `Transmit` and `DiagnosticRequest` for the session's
+  virtual endpoint and arms it; each SDO request is an operation under
+  `DiagnosticRequest`. The approvals appear in `active_approvals()`; the
+  worker's Stop all and disarm (and the panel's revoke, session stop and
+  project close) revoke them, and a late response is rejected
+  (`StaleHandle`). Without a running capture, or with a hardware capture, the
+  approval fails with a readable reason (the explorer simulates a virtual node
+  and never arms a real bus). UI-side calls use `try_lock` and never wait: a
+  service the worker is using is an explicit `Unavailable` failure, and
+  `is_approved` then shows the last known answer while `begin`/`complete` stay
+  authoritative. Revoking the SDO approval disarms the endpoint only if this
+  approval armed it and no other client holds an approval on it.
+- **Hardware discovery as a command.** `Command::DiscoverHardware(project)`
+  (id `hardware.discover`, `Permission::Discover`, read-only, routine ring) is
+  served by a host `HardwareDiscovery` provider (`Unavailable` without one;
+  panics are contained and audited as `HostFault`). The reply is bounded: at
+  most `MAX_DISCOVERED_ENDPOINTS` (64) endpoints, text capped at
+  `MAX_DISCOVERED_TEXT` (128 bytes), `truncated` set when anything was cut. It
+  opens no channel, starts no session and carries no TX capability; a capture
+  still needs the exact `StartPhysical` grant. The desktop Vector Discover
+  button runs on its existing worker thread as a GUI client of a short-lived
+  service (explicit `Discover` grant, `DiscoverHardware`, bounded reply).
+  That discovery service is separate from the capture's, so its audit is not
+  shown in the Access & Audit panel.
+- **Shared dispatcher.** The palette (Ctrl+K) and the buttons both call
+  `App::execute_command`; start and stop capture were already one path. New
+  palette commands "Arm transmission", "Disarm transmission", "Stop all
+  transmission" call the same `SendPanel::set_armed` / `stop_all` as the
+  checkbox and button, so the worker translates them into the same
+  `ArmTransmit`, `DisarmTransmit` and `StopAllTx` dispatches. Arm from the
+  palette is refused for a real bus (it needs the Send panel's explicit
+  confirmation); disarm and Stop all are available whenever a capture runs.
+  Existing command ids and labels are unchanged. Test
+  `palette_and_buttons_reach_the_same_service_with_the_same_audit` compares the
+  audit rings of both paths (handle numbers normalized). The plugin host and
+  manager were not touched; plugins still cannot dispatch the new command
+  (`Context::dispatch` allows only `Discover` and `ReadHealth`).
+- **Access & Audit panel** (`access_panel.rs`, `Panel::AccessAudit`), hidden by
+  default: absent from the default layout and from the toolbar (so the Tab
+  order and accessible names of the default workspace are unchanged); the
+  palette command "Show Access & Audit" opens it and only then does a "Hide
+  Access & Audit" button appear. It lists active approvals (client kind and
+  handle, permission, endpoint, session generation, age, armed) with a Revoke
+  button each (revoking an arm approval also ends that client's dependent
+  transmit approvals on the endpoint), the client limits, the newest 32 records
+  of the control, routine and rejected rings with the overwritten and
+  de-duplicated counters, and a paged trace query (newest rows, next page) and
+  project query through `QueryTrace` and `ProjectInfo`. The UI thread only
+  enqueues bounded requests (queue of 16) and reads an immutable snapshot; the
+  capture worker executes revokes and queries, and publishes the snapshot
+  every 250 ms only while the panel is drawn. Variable-length lists are in
+  `ui.scope`. New core read-only owner views: `audit_tail(ring, max)`,
+  `client_summaries()` and the public `AuditRing`.
+- **Script and macro entry points.** No script, Python or macro runner with
+  transmit or capture capability exists in the repository (a search of all
+  crates and the desktop found none; the Send panel sequence runner is a
+  built-in TX engine already gated through `StartGate`). Nothing was invented.
+  Future runners must follow this contract:
+  1. Connect through `AppService::connect` with `Origin::Script` or
+     `Origin::Macro`; never reuse a GUI or CLI client and never choose the
+     origin from a payload.
+  2. Defaults (tested): no grants, the same limits as GUI/CLI
+     (`ClientLimits::for_origin`: 8 operations in flight, 200 commands per
+     second), no authentication step (not an external kind), `may_hold_active_approval`
+     true. Capture start, query and every active operation need exact grants
+     that the owner (a user confirmation in the entry point) adds per session
+     and endpoint (DEV-DEC-016, DEV-DEC-021); there is no project-level
+     pre-approval and nothing is inherited from the starting GUI or CLI.
+  3. Transmit, arm and diagnostic work goes through `ArmTransmit` and
+     `begin_operation` with `Transmit` / `DiagnosticRequest`; results are
+     delivered under the scope the operation started in. Stop all and disarm
+     are always available to the runner and the runner must call them when its
+     script ends, fails or is cancelled.
+  4. Python tests run in isolated per-script-session worker processes; the
+     worker process gets no raw session, input or driver handle, and the
+     owner-side adapter, not the worker, holds the `AppService` client and
+     maps `ServiceError::kind()` (never `HostError` text) to the script.
+  5. Hardware arming from a script needs the same per-channel confirmation as
+     the GUI (DEV-DEC-016); the adapter must refuse without it.
+  The defaults are covered by the core test
+  `script_and_macro_clients_have_the_documented_defaults`.
+
 ## Known gaps (independent review)
 
-- `QueryTrace` has a provider and a CLI demo but no GUI surface; the
-  ProjectInfo facts are a process-global published by the project UI.
-- The SDO gate keeps its own internal service and session; it is not the
-  capture worker's service, so its approvals are not listed with the worker's
-  and the capture worker's Stop all does not revoke the CANopen explorer's
-  virtual SDO approval (its own disarm/revoke does).
+- No MCP transport exists (DEV-018): `Authenticator` is only the contract
+  hook, and MCP/assistant clients are refused or read-oriented by design.
+- Real-bus behavior is not verified: everything here is tested with virtual
+  captures, fake adapters and the mock driver. Owner hardware verification of
+  arm, disarm, Stop all and revocation on a real Vector adapter is outstanding.
 - Per-start checks use the read-only `verify_approval` and are not audited.
-- Scripts and macros have no transmit entry points yet; plugins receive no
-  active permissions. The plugin manager and host were not touched.
-- Hardware discovery is not a service command.
-- No MCP transport exists; `Authenticator` is only the contract hook. The
-  async registry has no worker pool: the host runs workers and delivers
-  results. Rate limiting is per client, not global.
+- No script or macro runner exists, so those entry points are a documented
+  contract with core tests only; nothing is routed. Plugins receive no active
+  permissions and no discovery; the plugin host/manager (PR #272) was not
+  touched.
+- The service is in-process and synchronous. The async operation registry has
+  no worker pool: the host runs workers and delivers results. Rate limiting is
+  per client, not global. The SDO gate and the Access & Audit panel share the
+  worker's service through a mutex; a long worker operation (a stop that drains
+  for the grace period) makes the SDO gate fail with `Unavailable` and delays
+  panel actions until the worker's next pass.
+- Hardware discovery is audited only in its own short-lived service (the Access
+  & Audit panel shows the capture's service); its result is not cached.
 - Audit is volatile and in-process; the rejected ring can still lose old
-  rejected entries under a flood (counted, not hidden).
+  rejected entries under a flood (counted, not hidden). Nothing persists.
+- The ProjectInfo facts are still a process-global published by the project UI.
+- The trace query reads the retained in-memory history only; it does not page
+  the spilled disk history.
 - Expired clients are purged lazily on `connect`; dispatch already denies them.
+- No Windows UI Automation run of the new panel was possible in this
+  environment (it is hidden by default; the default panel set and accessible
+  names are unchanged and checked by the X11 workflow on Linux).
 
 ## Remaining DEV-017 acceptance
 
-Done in this increment: desktop Arm/Disarm/Stop all, sequences, trigger TX and
-SDO through the service, service-owned driver handle, desktop providers and a
-CLI entry point. Still open: script, macro and plugin entry points; a GUI
-surface for trace and project queries; unifying the SDO gate with the worker's
-service; DEV-018..021 remain separate and no full requirement is marked
-Verified. Real-bus behavior is not verified here (mock driver only).
+Backlog definition: versioned app-service/capability contracts and unified
+authorization with virtual fixture and stale-handle tests. Met in code and
+tests: contract v1/v2, deny-by-default grants, generation-scoped stale-handle
+rejection, TX authority, SDO, discovery, sequences, trigger TX and Stop all
+through one service, plus a GUI surface for approvals, audit and queries.
+Still outside this task and not claimed: DEV-018 (MCP stdio transport and
+authentication), DEV-019 and DEV-020 (AI project and dashboard edits), DEV-021,
+a real script or macro runner (documented contract only), and owner real-bus
+verification. No full requirement is marked Verified.

@@ -13,8 +13,8 @@
 //!   pass. The scheduler and adapter checks stay a second gate.
 //! - [`DesktopTraceProvider`] and [`DesktopProjectInfo`] serve the bounded
 //!   read-only queries of the service.
-//! - [`SdoGate`] gives the virtual CANopen explorer its own approval and the
-//!   operation registry for SDO request/response.
+//! - [`SdoGate`] gives the virtual CANopen explorer an approval on the capture
+//!   worker's own service and the operation registry for SDO request/response.
 //!
 //! Nothing here persists an approval and nothing arms by itself (DEV-DEC-016).
 
@@ -35,11 +35,6 @@ use canexus_core::{
     },
     can::CanFrame,
     event::{EventDirection, Observed},
-    ingest::{BatchBudget, BoundedIngest, IngestConfig},
-    session::{
-        provider::{CaptureProviders, ProviderId},
-        FlushClock, SessionConfig,
-    },
     trace_query::RetainedView,
 };
 use canexus_hardware::worker::TxHandle;
@@ -48,6 +43,7 @@ use canexus_project::{LoadedProject, ResourceChange, ResourceStatus as FileStatu
 use crate::{
     hardware_source::{describe_tx_fault, HardwareRequest},
     send_engine::{TxEngine, TxTarget, VIRTUAL_CHANNELS},
+    service_link::LiveService,
 };
 
 /// How long the GUI client of one capture stays connected. An approval ends
@@ -177,7 +173,7 @@ impl TxAuthority for DesktopTxAuthority {
 }
 
 /// Text of a refused service call for the panel.
-fn describe(error: &ServiceError) -> String {
+pub(crate) fn describe(error: &ServiceError) -> String {
     match error {
         ServiceError::Host(HostError(text)) => text.clone(),
         other => format!("refused by the application service ({:?})", other.kind()),
@@ -688,20 +684,6 @@ impl ProjectInfoProvider for DesktopProjectInfo {
     }
 }
 
-/// Authority of the explorer's local session: it has no adapter, so arming
-/// only records the service state.
-struct LocalAuthority;
-
-impl TxAuthority for LocalAuthority {
-    fn arm(&mut self, _request: TxArmRequest) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    fn disarm(&mut self, _session: SessionHandle, _endpoint: TxEndpoint) {}
-
-    fn stop_all(&mut self, _project: ProjectHandle) {}
-}
-
 /// A dispatched SDO request. The scope pins the session generation, so a
 /// response after revocation or a session change is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -711,193 +693,224 @@ pub struct SdoTicket {
 }
 
 struct SdoSession {
-    service: AppService,
+    live: LiveService,
     client: ClientHandle,
-    project: ProjectHandle,
-    session: SessionHandle,
     endpoint: TxEndpoint,
+    /// Whether this approval armed the endpoint (nobody had before). Only
+    /// then does ending the approval disarm it again.
+    armed_by_me: bool,
 }
 
-/// Approval and operation registry of the virtual CANopen explorer.
+const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 3] = |endpoint| {
+    [
+        Permission::ArmTransmit(endpoint),
+        Permission::Transmit(endpoint),
+        Permission::DiagnosticRequest(endpoint),
+    ]
+};
+
+/// Approval and operation registry of the virtual CANopen explorer, a GUI
+/// client of the **capture worker's** service.
 ///
-/// The explorer works without a capture, so its approval lives in a small
-/// service of its own with an internal virtual session. The user's
+/// The explorer has no service of its own: it needs the running virtual
+/// capture and shares its service, session and virtual endpoint. The user's
 /// "Authorize virtual NMT and SDO" is the explicit owner action: it grants
-/// `ArmTransmit`, `Transmit` (NMT) and `DiagnosticRequest` (SDO) for one
-/// virtual endpoint and arms it. Each SDO request is an operation; its
-/// response is delivered under the scope it started in.
+/// `ArmTransmit`, `Transmit` (NMT) and `DiagnosticRequest` (SDO) for the
+/// virtual endpoint and arms it. The approvals are listed with the worker's,
+/// the worker's disarm and Stop all revoke them, and each SDO request is an
+/// operation whose response is delivered under the scope it started in, so a
+/// stale response is refused. All calls are short and never wait for the
+/// worker; a busy service is an explicit failure. A hardware capture is
+/// refused: this explorer simulates a virtual node and never arms a real bus.
 #[derive(Default)]
 pub struct SdoGate {
     inner: Option<SdoSession>,
+    /// Last known answer, shown while the worker holds the service.
+    last_approved: std::cell::Cell<bool>,
 }
 
 impl SdoGate {
     /// A gate without approval.
     #[must_use]
-    pub const fn new() -> Self {
-        Self { inner: None }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// The user authorizes virtual NMT and SDO.
+    /// The user authorizes virtual NMT and SDO on the running capture.
     ///
     /// # Errors
     ///
-    /// A readable refusal; nothing is approved then.
-    pub fn approve(&mut self) -> Result<(), String> {
-        if self.inner.is_some() {
-            return Ok(());
+    /// A readable refusal; nothing is approved then. Without a running
+    /// virtual capture there is no service session to approve on.
+    pub fn approve(&mut self, live: Option<&LiveService>) -> Result<(), String> {
+        let live = live.ok_or_else(|| {
+            "Start the virtual capture first: SDO is authorized on its service session".to_owned()
+        })?;
+        if let Some(inner) = &self.inner {
+            if inner.live.same_session(live) && inner.live.is_alive() {
+                return Ok(());
+            }
+            // The capture changed: the old approval ended with it.
+            self.revoke();
         }
-        let ingest = IngestConfig::new(1, 1, 1).map_err(|error| format!("{error:?}"))?;
-        let bytes =
-            BoundedIngest::<CanFrame>::batch_bytes(ingest).map_err(|error| format!("{error:?}"))?;
-        let config = SessionConfig {
-            ingest,
-            flush_after: Duration::from_millis(1),
-            stop_grace: Duration::from_millis(1),
-            clock: FlushClock::Manual,
-        };
-        let mut service = AppService::new(
-            CaptureProviders::new(false),
-            config,
-            BatchBudget::new(bytes),
-        );
-        service.set_tx_authority(Box::new(LocalAuthority));
-        let source = canexus_core::SourceId::new(1);
-        let project = service
-            .open_project(&[source])
-            .map_err(|error| describe(&error))?;
-        let client = service
-            .connect(project, Origin::Gui, Instant::now() + GUI_LEASE)
-            .map_err(|error| describe(&error))?;
-        service
-            .grant(
-                client,
-                Scope::Project(project),
-                Permission::StartCapture(ProviderId::VirtualCan),
-            )
-            .map_err(|error| describe(&error))?;
-        let Reply::Started(session) = service
-            .dispatch(
-                client,
-                SERVICE_VERSION,
-                Command::StartCapture {
-                    project,
-                    provider: ProviderId::VirtualCan,
-                },
-            )
-            .map_err(|error| describe(&error))?
-        else {
-            return Err("unexpected service reply".into());
-        };
-        let endpoint = TxEndpoint::Virtual(0);
-        let scope = Scope::Session(session);
-        let armed = [
-            Permission::ArmTransmit(endpoint),
-            Permission::Transmit(endpoint),
-            Permission::DiagnosticRequest(endpoint),
-        ]
-        .into_iter()
-        .try_for_each(|permission| service.grant(client, scope, permission))
-        .and_then(|()| {
-            service.dispatch(
-                client,
-                SERVICE_VERSION,
-                Command::ArmTransmit { session, endpoint },
-            )
-        });
-        if let Err(error) = armed {
-            let _ = service.stop_capture(session);
-            return Err(describe(&error));
-        }
+        let endpoint = live.virtual_endpoint.ok_or_else(|| {
+            "The virtual CANopen explorer needs the virtual capture, not a hardware capture"
+                .to_owned()
+        })?;
+        let session = live.session;
+        let project = live.project;
+        let (client, armed_by_me) = live
+            .with(|service| {
+                let client = service
+                    .connect(project, Origin::Gui, Instant::now() + GUI_LEASE)
+                    .map_err(|error| describe(&error))?;
+                let scope = Scope::Session(session);
+                let armed = SDO_PERMISSIONS(endpoint)
+                    .into_iter()
+                    .try_for_each(|permission| service.grant(client, scope, permission))
+                    .and_then(|()| {
+                        service.dispatch(
+                            client,
+                            SERVICE_VERSION,
+                            Command::ArmTransmit { session, endpoint },
+                        )
+                    });
+                match armed {
+                    Ok(Reply::TxArmed { changed }) => Ok((client, changed)),
+                    Ok(_) => {
+                        service.disconnect(client);
+                        Err("unexpected service reply".to_owned())
+                    }
+                    Err(error) => {
+                        service.disconnect(client);
+                        Err(describe(&error))
+                    }
+                }
+            })
+            .map_err(|kind| format!("The capture service is not available ({kind:?})"))??;
         self.inner = Some(SdoSession {
-            service,
+            live: live.clone(),
             client,
-            project,
-            session,
             endpoint,
+            armed_by_me,
         });
+        self.last_approved.set(true);
         Ok(())
     }
 
-    /// Revokes the approval and ends the internal session (the service
-    /// disarms and drops every approval and operation).
+    /// Ends the approval: revokes this client's grants, disarms the endpoint
+    /// only if this approval armed it and nobody else holds it, and
+    /// disconnects (which cancels open requests).
     pub fn revoke(&mut self) {
-        if let Some(mut inner) = self.inner.take() {
-            let _ = inner.service.dispatch(
-                inner.client,
-                SERVICE_VERSION,
-                Command::StopAllTx(inner.project),
-            );
-            let _ = inner.service.stop_capture(inner.session);
-            inner.service.close_project(inner.project);
+        self.last_approved.set(false);
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let SdoSession {
+            live,
+            client,
+            endpoint,
+            armed_by_me,
+        } = inner;
+        let session = live.session;
+        let _ = live.with(|service| {
+            let scope = Scope::Session(session);
+            for permission in SDO_PERMISSIONS(endpoint) {
+                service.revoke(client, scope, permission);
+            }
+            let shared = service
+                .active_approvals()
+                .iter()
+                .any(|info| info.session == session && info.endpoint == endpoint);
+            if armed_by_me && !shared {
+                let _ = service.dispatch(
+                    client,
+                    SERVICE_VERSION,
+                    Command::DisarmTransmit { session, endpoint },
+                );
+            }
+            service.disconnect(client);
+        });
+    }
+
+    /// Whether `permission` is still approved right now. While the worker
+    /// holds the service this reports the last known answer; `begin` and
+    /// `complete` are always authoritative.
+    #[must_use]
+    pub fn is_approved(&self, diagnostic: bool) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        let permission = if diagnostic {
+            Permission::DiagnosticRequest(inner.endpoint)
+        } else {
+            Permission::Transmit(inner.endpoint)
+        };
+        let session = inner.live.session;
+        let client = inner.client;
+        match inner
+            .live
+            .with(|service| service.verify_approval(client, session, permission).is_ok())
+        {
+            Ok(approved) => {
+                self.last_approved.set(approved);
+                approved
+            }
+            Err(ErrorKind::Unavailable) => self.last_approved.get(),
+            Err(_) => false,
         }
     }
 
-    /// Whether `permission` is still approved right now.
-    #[must_use]
-    pub fn is_approved(&self, diagnostic: bool) -> bool {
-        self.inner.as_ref().is_some_and(|inner| {
-            let permission = if diagnostic {
-                Permission::DiagnosticRequest(inner.endpoint)
-            } else {
-                Permission::Transmit(inner.endpoint)
-            };
-            inner
-                .service
-                .verify_approval(inner.client, inner.session, permission)
-                .is_ok()
-        })
-    }
-
-    /// Starts one SDO request as an operation.
+    /// Starts one SDO request as an operation of the capture's service.
     ///
     /// # Errors
     ///
-    /// The approval was revoked or a service limit was reached.
+    /// The approval was revoked, the capture ended, the service was busy or a
+    /// limit was reached.
     pub fn begin(&mut self) -> Result<SdoTicket, ErrorKind> {
-        let inner = self.inner.as_mut().ok_or(ErrorKind::PermissionDenied)?;
-        let scope = Scope::Session(inner.session);
+        let inner = self.inner.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+        let scope = Scope::Session(inner.live.session);
         let permission = Permission::DiagnosticRequest(inner.endpoint);
-        let operation = inner
-            .service
-            .begin_operation(inner.client, SERVICE_VERSION, scope, permission)
-            .map_err(|error| error.kind())?;
+        let client = inner.client;
         inner
-            .service
-            .start_operation(inner.client, operation)
-            .map_err(|error| error.kind())?;
-        Ok(SdoTicket { operation, scope })
+            .live
+            .with(|service| {
+                let operation = service
+                    .begin_operation(client, SERVICE_VERSION, scope, permission)
+                    .map_err(|error| error.kind())?;
+                service
+                    .start_operation(client, operation)
+                    .map_err(|error| error.kind())?;
+                Ok(SdoTicket { operation, scope })
+            })
+            .and_then(|result| result)
     }
 
-    /// Delivers the response. A stale ticket (approval revoked, session
-    /// replaced) is refused and the response is dropped.
+    /// Delivers the response. A stale ticket (approval revoked by anyone,
+    /// session ended or replaced) is refused and the response is dropped.
     ///
     /// # Errors
     ///
-    /// The response was stale.
+    /// The response was stale or the service was busy.
     pub fn complete(&mut self, ticket: SdoTicket, response: Vec<u8>) -> Result<(), ErrorKind> {
-        let inner = self.inner.as_mut().ok_or(ErrorKind::StaleHandle)?;
+        let inner = self.inner.as_ref().ok_or(ErrorKind::StaleHandle)?;
         inner
-            .service
-            .complete_operation(ticket.operation, ticket.scope, response)
-            .map_err(|error| error.kind())
+            .live
+            .with(|service| {
+                service
+                    .complete_operation(ticket.operation, ticket.scope, response)
+                    .map_err(|error| error.kind())
+            })
+            .and_then(|result| result)
     }
 
     /// Reports a failed request. Stale tickets are ignored.
     pub fn fail(&mut self, ticket: SdoTicket, kind: ErrorKind) {
-        if let Some(inner) = self.inner.as_mut() {
-            let _ = inner
-                .service
-                .fail_operation(ticket.operation, ticket.scope, kind);
+        if let Some(inner) = &self.inner {
+            let _ = inner.live.with(|service| {
+                let _ = service.fail_operation(ticket.operation, ticket.scope, kind);
+            });
         }
-    }
-
-    /// The service, for tests that revoke as the owner.
-    #[cfg(test)]
-    pub fn service_mut(&mut self) -> Option<(&mut AppService, ClientHandle, SessionHandle)> {
-        self.inner
-            .as_mut()
-            .map(|inner| (&mut inner.service, inner.client, inner.session))
     }
 }
 
@@ -908,16 +921,17 @@ impl Drop for SdoGate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
     use canexus_core::{
-        app_service::{PhysicalStartError, PhysicalStartRequest, PhysicalStarter},
+        app_service::{ApprovalInfo, PhysicalStartError, PhysicalStartRequest, PhysicalStarter},
         can::{CanFrameFlags, CanId},
         event::ChannelId,
+        ingest::{BatchBudget, IngestConfig},
         session::{
-            provider::{StartedProvider, Transport},
-            CaptureSession,
+            provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
+            CaptureSession, FlushClock, SessionConfig,
         },
         transmit::sequence::{SequenceDefinition, SequenceLimits, SequenceStep, SequenceTimeout},
         trigger::{Condition, FrameCondition, IdMatch},
@@ -929,6 +943,7 @@ mod tests {
     use crate::{
         hardware_source::{ChannelRequest, DriverSource, VECTOR_BACKEND},
         send_engine::{RowJob, Schedule, TxCommand},
+        service_link::SharedService,
     };
 
     const SOURCE: SourceId = SourceId::new(1);
@@ -1699,62 +1714,240 @@ mod tests {
         assert!(matches!(reply, Err(ServiceError::Host(_))));
     }
 
-    // ---- SDO operation registry ----
+    // ---- SDO operation registry (shares the capture worker's service) ----
+
+    /// The worker's service with a virtual capture, as the SDO gate sees it.
+    pub(crate) struct SdoRig {
+        pub(crate) service: SharedService,
+        pub(crate) live: LiveService,
+        pub(crate) gate: TxGate,
+    }
+
+    pub(crate) fn sdo_rig() -> SdoRig {
+        let (mut service, project, starter, shared) = open_service();
+        service
+            .grant(
+                starter,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                starter,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("start")
+        };
+        let service = SharedService::new(service);
+        let live = LiveService::new(&service, project, session, Some(TxEndpoint::Virtual(0)));
+        let gate = TxGate::new(project, session, &TxTarget::Virtual, None, shared);
+        SdoRig {
+            service,
+            live,
+            gate,
+        }
+    }
+
+    impl SdoRig {
+        fn approvals(&self) -> Vec<ApprovalInfo> {
+            self.service.lock().active_approvals()
+        }
+    }
 
     #[test]
     fn sdo_requests_need_the_explicit_approval() {
+        let rig = sdo_rig();
         let mut gate = SdoGate::new();
         assert!(!gate.is_approved(true) && !gate.is_approved(false));
         assert_eq!(gate.begin().unwrap_err(), ErrorKind::PermissionDenied);
-        gate.approve().unwrap();
+        gate.approve(Some(&rig.live)).unwrap();
         assert!(gate.is_approved(true) && gate.is_approved(false));
         let ticket = gate.begin().unwrap();
         gate.complete(ticket, vec![1, 2, 3, 4]).unwrap();
         gate.revoke();
         assert!(!gate.is_approved(true));
         assert!(gate.begin().is_err());
+        assert!(rig.approvals().is_empty());
     }
 
     #[test]
-    fn a_stale_sdo_response_after_revocation_is_rejected() {
+    fn sdo_needs_a_running_virtual_capture() {
         let mut gate = SdoGate::new();
-        gate.approve().unwrap();
-        let ticket = gate.begin().unwrap();
-        // The owner withdraws the SDO approval while the request is in flight.
-        let (service, client, session) = gate.service_mut().unwrap();
-        service.revoke(
-            client,
-            Scope::Session(session),
-            Permission::DiagnosticRequest(TxEndpoint::Virtual(0)),
-        );
-        assert_eq!(
-            gate.complete(ticket, vec![9]).unwrap_err(),
-            ErrorKind::StaleHandle,
-            "the revocation cancelled the operation"
-        );
-        // The same ticket cannot be delivered twice, either.
-        assert!(gate.complete(ticket, vec![9]).is_err());
+        let error = gate.approve(None).unwrap_err();
+        assert!(error.contains("capture"), "{error}");
+        assert!(!gate.is_approved(false));
+        // A hardware capture exposes no virtual endpoint: refused, and
+        // nothing was approved on its service.
+        let mut rig = sdo_rig();
+        rig.live.virtual_endpoint = None;
+        let error = gate.approve(Some(&rig.live)).unwrap_err();
+        assert!(error.contains("virtual"), "{error}");
+        assert!(rig.approvals().is_empty());
+        // A capture that ended is a stale handle, not an approval.
+        let live = sdo_rig().live;
+        let error = gate.approve(Some(&live)).unwrap_err();
+        assert!(error.contains("not available"), "{error}");
+    }
+
+    #[test]
+    fn sdo_approvals_are_listed_with_the_workers_and_end_with_the_capture() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let listed = rig.approvals();
+        let endpoint = TxEndpoint::Virtual(0);
+        for permission in SDO_PERMISSIONS(endpoint) {
+            assert!(
+                listed.iter().any(|info| info.permission == permission
+                    && info.armed
+                    && info.origin == Origin::Gui),
+                "{permission:?} is listed"
+            );
+        }
+        let session = rig.live.session;
+        rig.service.lock().stop_capture(session).unwrap();
+        assert!(rig.approvals().is_empty(), "the session end revoked them");
         assert!(!gate.is_approved(true));
         assert!(gate.begin().is_err());
     }
 
     #[test]
-    fn an_sdo_response_from_another_session_is_rejected() {
+    fn the_workers_stop_all_revokes_sdo_and_rejects_the_stale_response() {
+        let mut rig = sdo_rig();
+        {
+            let mut service = rig.service.lock();
+            rig.gate.arm(&mut service).unwrap();
+        }
         let mut gate = SdoGate::new();
-        gate.approve().unwrap();
-        let old = gate.begin().unwrap();
+        gate.approve(Some(&rig.live)).unwrap();
+        let ticket = gate.begin().unwrap();
+        // The worker's Stop all through its own GUI client.
+        {
+            let mut service = rig.service.lock();
+            rig.gate.stop_all(&mut service);
+        }
+        assert!(rig.approvals().is_empty());
+        assert_eq!(
+            gate.complete(ticket, vec![9]).unwrap_err(),
+            ErrorKind::StaleHandle,
+            "the revocation cancelled the operation"
+        );
+        assert!(gate.complete(ticket, vec![9]).is_err(), "not twice either");
+        assert!(!gate.is_approved(true) && !gate.is_approved(false));
+        assert!(gate.begin().is_err());
+    }
+
+    #[test]
+    fn the_workers_disarm_revokes_sdo_approvals() {
+        let mut rig = sdo_rig();
+        {
+            let mut service = rig.service.lock();
+            rig.gate.arm(&mut service).unwrap();
+        }
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let ticket = gate.begin().unwrap();
+        // The Send panel's gate (another client of the same service) disarms.
+        {
+            let mut service = rig.service.lock();
+            rig.gate.disarm(&mut service);
+        }
+        assert!(rig.service.lock().active_approvals().is_empty());
+        assert!(gate.complete(ticket, vec![1]).is_err());
+        assert!(!gate.is_approved(true));
+    }
+
+    #[test]
+    fn a_stale_sdo_response_after_an_owner_revocation_is_rejected() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let ticket = gate.begin().unwrap();
+        let client = gate.inner.as_ref().unwrap().client;
+        // The owner (for example the Access & Audit panel) revokes it.
+        rig.service.lock().revoke(
+            client,
+            Scope::Session(rig.live.session),
+            Permission::DiagnosticRequest(TxEndpoint::Virtual(0)),
+        );
+        assert_eq!(
+            gate.complete(ticket, vec![9]).unwrap_err(),
+            ErrorKind::StaleHandle
+        );
+        assert!(!gate.is_approved(true));
+        assert!(gate.begin().is_err());
+    }
+
+    #[test]
+    fn revoking_sdo_keeps_an_arm_that_the_send_panel_holds() {
+        let mut rig = sdo_rig();
+        {
+            let mut service = rig.service.lock();
+            rig.gate.arm(&mut service).unwrap();
+        }
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        assert!(!gate.inner.as_ref().unwrap().armed_by_me);
         gate.revoke();
-        gate.approve().unwrap();
-        // The explorer authorized again: a new session generation.
+        let listed = rig.approvals();
+        assert!(!listed.is_empty() && listed.iter().all(|info| info.armed));
+        let mut service = rig.service.lock();
+        assert!(rig.gate.check_start(&service, &[0]).is_ok());
+        rig.gate.disarm(&mut service);
+    }
+
+    #[test]
+    fn revoking_sdo_disarms_what_only_sdo_armed() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        assert!(gate.inner.as_ref().unwrap().armed_by_me);
+        gate.revoke();
+        let service = rig.service.lock();
+        assert!(service.armed_endpoints(rig.live.session).is_empty());
+        assert!(service.active_approvals().is_empty());
+    }
+
+    #[test]
+    fn a_new_capture_session_replaces_the_stale_sdo_approval() {
+        let first = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&first.live)).unwrap();
+        let old = gate.begin().unwrap();
+        let second = sdo_rig();
+        gate.approve(Some(&second.live)).unwrap();
+        assert!(first.approvals().is_empty(), "the old session was released");
         let fresh = gate.begin().unwrap();
         assert!(gate.complete(old, vec![1]).is_err(), "stale generation");
         gate.complete(fresh, vec![2]).unwrap();
     }
 
     #[test]
-    fn many_sdo_requests_stay_within_the_operation_limits() {
+    fn a_busy_service_is_an_explicit_failure_not_an_approval() {
+        let rig = sdo_rig();
         let mut gate = SdoGate::new();
-        gate.approve().unwrap();
+        gate.approve(Some(&rig.live)).unwrap();
+        let guard = rig.service.lock();
+        // The worker holds the service: the UI-side call neither waits nor
+        // approves, and the display keeps the last known answer.
+        assert_eq!(gate.begin().unwrap_err(), ErrorKind::Unavailable);
+        assert!(gate.is_approved(true));
+        drop(guard);
+        assert!(gate.begin().is_ok());
+    }
+
+    #[test]
+    fn many_sdo_requests_stay_within_the_operation_limits() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
         for _ in 0..40 {
             let ticket = gate.begin().unwrap();
             gate.complete(ticket, vec![0]).unwrap();
