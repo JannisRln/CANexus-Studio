@@ -33,8 +33,8 @@ use canexus_core::{
     recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
-        EthernetCaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase, SessionStatus,
-        SourceStatus,
+        EthernetCaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase,
+        SessionStatus, SourceStatus,
     },
     time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
@@ -59,7 +59,11 @@ fn config() -> SessionConfig {
 
 fn connect(service: &mut AppService, project: ProjectHandle) -> ClientHandle {
     service
-        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .connect(
+            project,
+            Origin::Cli,
+            Instant::now() + Duration::from_secs(60),
+        )
         .unwrap()
 }
 
@@ -84,7 +88,8 @@ fn start(
             Permission::StartCapture(provider),
         )
         .unwrap();
-    let Reply::Started(session) = service.dispatch(client, SERVICE_VERSION, command).unwrap() else {
+    let Reply::Started(session) = service.dispatch(client, SERVICE_VERSION, command).unwrap()
+    else {
         panic!("expected capture");
     };
     assert_eq!(session.project(), project);
@@ -470,7 +475,11 @@ fn consumed_ethernet_loss_fences_recording_and_preserves_can_reserve() {
 
 #[test]
 fn ethernet_capture_is_read_only_and_disabled_provider_never_gets_a_grant() {
-    let mut service = AppService::new(CaptureProviders::new(true), config(), BatchBudget::new(4096));
+    let mut service = AppService::new(
+        CaptureProviders::new(true),
+        config(),
+        BatchBudget::new(4096),
+    );
     let project = service.open_project(&[ETH]).unwrap();
     let client = connect(&mut service, project);
     let session = start(&mut service, client, project, ProviderId::SyntheticEthernet);
@@ -490,7 +499,11 @@ fn ethernet_capture_is_read_only_and_disabled_provider_never_gets_a_grant() {
     }
     stop(&mut service, client, session);
 
-    let mut service = AppService::new(CaptureProviders::new(false), config(), BatchBudget::new(4096));
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        config(),
+        BatchBudget::new(4096),
+    );
     let project = service.open_project(&[CAN]).unwrap();
     let client = connect(&mut service, project);
     assert_eq!(
