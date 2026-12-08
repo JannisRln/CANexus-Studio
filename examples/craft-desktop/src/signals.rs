@@ -402,12 +402,17 @@ impl SignalWorkspace {
         // Keep selections from the departing project's exact resources pending.
         if let Some(hub) = &self.hub {
             let bindings = hub.with_state(|state| {
-                state.selection().iter().filter_map(|meta| {
-                    let slot = self.library.slots().iter().find(|slot| {
-                        old.contains(&slot.entry.id.get()) && slot.entry.id.get() == meta.key.dbc
-                    })?;
-                    binding_for(slot, &meta.key)
-                }).collect::<Vec<_>>()
+                state
+                    .selection()
+                    .iter()
+                    .filter_map(|meta| {
+                        let slot = self.library.slots().iter().find(|slot| {
+                            old.contains(&slot.entry.id.get())
+                                && slot.entry.id.get() == meta.key.dbc
+                        })?;
+                        binding_for(slot, &meta.key)
+                    })
+                    .collect::<Vec<_>>()
             });
             for binding in bindings {
                 if !self.pending_bindings.contains(&binding) {
@@ -672,7 +677,8 @@ impl SignalWorkspace {
         });
         if !matches!(result, Err(SelectError::LimitReached)) {
             if let Some(binding) = binding {
-                self.pending_bindings.retain(|candidate| candidate != &binding);
+                self.pending_bindings
+                    .retain(|candidate| candidate != &binding);
             }
         }
         self.message = match result {
@@ -868,7 +874,9 @@ impl SignalWorkspace {
 
     /// Current decoded dataset generation for an outstanding navigation request.
     pub(crate) fn data_generation(&self) -> Option<u64> {
-        self.hub.as_ref().map(|hub| hub.with_state(|state| state.data_generation()))
+        self.hub
+            .as_ref()
+            .map(|hub| hub.with_state(|state| state.data_generation()))
     }
 
     /// Reports the result of raw frame navigation in the plot panel.
@@ -881,10 +889,18 @@ impl SignalWorkspace {
         let mut preferences = self.plot.preferences();
         if let Some(hub) = &self.hub {
             preferences.bindings = hub.with_state(|state| {
-                state.selection().iter().filter_map(|meta| {
-                    let slot = self.library.slots().iter().find(|slot| slot.entry.id.get() == meta.key.dbc)?;
-                    binding_for(slot, &meta.key)
-                }).collect()
+                state
+                    .selection()
+                    .iter()
+                    .filter_map(|meta| {
+                        let slot = self
+                            .library
+                            .slots()
+                            .iter()
+                            .find(|slot| slot.entry.id.get() == meta.key.dbc)?;
+                        binding_for(slot, &meta.key)
+                    })
+                    .collect()
             });
         }
         for binding in &self.pending_bindings {
@@ -895,7 +911,9 @@ impl SignalWorkspace {
         // Duplicate imports may share an identity. Persist that identity once;
         // restoration refuses an ambiguous match rather than choosing a slot.
         let mut seen = HashSet::new();
-        preferences.bindings.retain(|binding| seen.insert(binding.clone()));
+        preferences
+            .bindings
+            .retain(|binding| seen.insert(binding.clone()));
         preferences
     }
 
@@ -903,7 +921,11 @@ impl SignalWorkspace {
         self.plot.restore_preferences(&preferences);
         if let Some(hub) = &self.hub {
             hub.with_state(|state| {
-                let keys: Vec<_> = state.selection().iter().map(|meta| meta.key.clone()).collect();
+                let keys: Vec<_> = state
+                    .selection()
+                    .iter()
+                    .map(|meta| meta.key.clone())
+                    .collect();
                 for key in keys {
                     state.deselect(&key);
                 }
@@ -1457,5 +1479,4 @@ mod tests {
         assert_eq!(workspace.selected_count(), 0);
         assert_eq!(workspace.pending_bindings.len(), 1);
     }
-
 }
