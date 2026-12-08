@@ -2030,6 +2030,8 @@ enum CommandId {
     RestoreLayout,
     ResetPanels,
     DockFloatingPanels,
+    FloatPanel(Panel),
+    DockPanel(Panel),
     ShowBusStatistics,
     ShowAccessAudit,
     ArmTransmit,
@@ -2074,6 +2076,116 @@ const COMMANDS: &[Command] = &[
         id: CommandId::DockFloatingPanels,
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Trace),
+        label: "Float Trace",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Trace),
+        label: "Dock Trace",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::ComparisonTrace),
+        label: "Float Comparison Trace",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::ComparisonTrace),
+        label: "Dock Comparison Trace",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Inspector),
+        label: "Float Inspector",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Inspector),
+        label: "Dock Inspector",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Diagnostics),
+        label: "Float Diagnostics",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Diagnostics),
+        label: "Dock Diagnostics",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Canopen),
+        label: "Float CANopen",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Canopen),
+        label: "Dock CANopen",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Signals),
+        label: "Float Signals",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Signals),
+        label: "Dock Signals",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Plot),
+        label: "Float Plot",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Plot),
+        label: "Dock Plot",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Send),
+        label: "Float Send",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Send),
+        label: "Dock Send",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::Trigger),
+        label: "Float Trigger",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::Trigger),
+        label: "Dock Trigger",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::BusStatistics),
+        label: "Float Bus Statistics",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::BusStatistics),
+        label: "Dock Bus Statistics",
+        keywords: "redock panel window",
+    },
+    Command {
+        id: CommandId::FloatPanel(Panel::AccessAudit),
+        label: "Float Access & Audit",
+        keywords: "undock panel window",
+    },
+    Command {
+        id: CommandId::DockPanel(Panel::AccessAudit),
+        label: "Dock Access & Audit",
+        keywords: "redock panel window",
     },
     Command {
         id: CommandId::ShowBusStatistics,
@@ -2454,6 +2566,20 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        match id {
+            CommandId::FloatPanel(panel) => {
+                if !self.layout.contains(&panel) {
+                    return Some("Panel is not open.");
+                }
+                if panel_is_floating(&self.layout, panel) {
+                    return Some("Panel is already floating.");
+                }
+            }
+            CommandId::DockPanel(panel) if !panel_is_floating(&self.layout, panel) => {
+                return Some("Panel is not floating.");
+            }
+            _ => {}
+        }
         if id == CommandId::DockFloatingPanels && self.layout.floating.is_empty() {
             return Some("No floating panels to dock.");
         }
@@ -2608,6 +2734,26 @@ impl App {
                     _ => self.send.stop_all(link.as_ref()),
                 }
             }
+            CommandId::FloatPanel(panel) => {
+                self.layout_message = Some(
+                    match self.layout.apply_with_permissions(
+                        Action::Float {
+                            panel,
+                            rect: [48.0, 64.0, 640.0, 420.0],
+                        },
+                        panel_permissions,
+                    ) {
+                        Ok(_) => format!("{} floating.", panel_label(&panel)),
+                        Err(error) => format!("Unable to float {}: {error:?}", panel_label(&panel)),
+                    },
+                );
+            }
+            CommandId::DockPanel(panel) => {
+                self.layout_message = Some(match dock_one_panel(&mut self.layout, panel) {
+                    Ok(()) => format!("{} docked.", panel_label(&panel)),
+                    Err(error) => format!("Unable to dock {}: {error:?}", panel_label(&panel)),
+                });
+            }
             CommandId::DockFloatingPanels => {
                 self.layout_message = Some(match dock_all_floating(&mut self.layout) {
                     Ok(()) => {
@@ -2698,27 +2844,34 @@ impl App {
                             .unwrap_or(entries.len() - 1);
                     }
                 }
-                for (index, item) in entries.iter().enumerate() {
-                    let reason = self.command_availability(item.id);
-                    let text = if let Some(reason) = reason {
-                        format!("{} — unavailable: {reason}", item.label)
-                    } else {
-                        item.label.to_owned()
-                    };
-                    let response = ui
-                        .add_enabled(
-                            reason.is_none(),
-                            egui::Button::new(text).selected(index == self.palette_selected),
-                        )
-                        .on_hover_text(item.keywords);
-                    focus_ids.push(response.id);
-                    if response.has_focus() {
-                        self.palette_selected = index;
-                    }
-                    if response.clicked() {
-                        selected = Some(item.id);
-                    }
-                }
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (index, item) in entries.iter().enumerate() {
+                            let reason = self.command_availability(item.id);
+                            let text = if let Some(reason) = reason {
+                                format!("{} — unavailable: {reason}", item.label)
+                            } else {
+                                item.label.to_owned()
+                            };
+                            let response = ui
+                                .add_enabled(
+                                    reason.is_none(),
+                                    egui::Button::new(text).selected(index == self.palette_selected),
+                                )
+                                .on_hover_text(item.keywords);
+                            focus_ids.push(response.id);
+                            if response.has_focus() {
+                                self.palette_selected = index;
+                            }
+                            if index == self.palette_selected
+                                && (navigate_up || navigate_down || query_changed)
+                            {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.clicked() {
+                                selected = Some(item.id);
+                            }
+                        }
+                });
             });
         self.palette_focus_ids = focus_ids;
         let current_focus = ctx.memory(|memory| memory.focused());
@@ -3581,6 +3734,46 @@ fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
     }
 }
 
+fn panel_is_floating(layout: &Layout<Panel>, panel: Panel) -> bool {
+    layout.floating.iter().any(|window| window.contains(&panel))
+}
+
+/// Redocks one panel without moving the other tabs in its floating window.
+/// If all panels were floated, the selected panel becomes the docked root.
+fn dock_one_panel(
+    layout: &mut Layout<Panel>,
+    panel: Panel,
+) -> Result<(), craft_ui::docking::DockError> {
+    if !panel_is_floating(layout, panel) {
+        return Err(craft_ui::docking::DockError::MissingPanel);
+    }
+    let mut docked = layout.clone();
+    if let Some(root) = &docked.root {
+        let anchor =
+            first_docked_panel(root).ok_or(craft_ui::docking::DockError::MissingTarget)?;
+        docked.apply_with_permissions(
+            Action::MovePanel {
+                panel,
+                to: Target::At {
+                    anchor,
+                    placement: Placement::Tab { before: None },
+                },
+            },
+            panel_permissions,
+        )?;
+        docked.apply_with_permissions(Action::Activate { panel }, panel_permissions)?;
+    } else {
+        docked.apply_with_permissions(Action::Close { panel }, panel_permissions)?;
+        docked.root = Some(Node::Tabs {
+            panels: vec![panel],
+            active: 0,
+        });
+        docked.validate()?;
+    }
+    *layout = docked;
+    Ok(())
+}
+
 /// Returns all floating panels to the main workspace in a single layout change.
 fn dock_all_floating(layout: &mut Layout<Panel>) -> Result<(), craft_ui::docking::DockError> {
     let mut docked = layout.clone();
@@ -3875,6 +4068,76 @@ mod tests {
             app.layout_message.as_deref(),
             Some("Floating panels docked. Save the layout to keep this arrangement.")
         );
+    }
+
+    #[test]
+    fn keyboard_float_and_dock_commands_keep_independent_trace_preferences() {
+        let mut app = App::new(false, None);
+        app.layout = default_layout();
+        app.trace.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        app.comparison_trace
+            .controls
+            .get_mut(TraceMode::Chronological)
+            .id = "456".into();
+
+        let float = CommandId::FloatPanel(Panel::ComparisonTrace);
+        let dock = CommandId::DockPanel(Panel::ComparisonTrace);
+        assert_eq!(
+            keyboard_activated_command("float comparison trace", 0, true),
+            Some(float)
+        );
+        assert_eq!(
+            keyboard_activated_command("dock comparison trace", 0, true),
+            Some(dock)
+        );
+        assert!(app.command_availability(float).is_none());
+        assert!(app.command_availability(dock).is_some());
+        app.execute_command(float);
+        assert!(panel_is_floating(&app.layout, Panel::ComparisonTrace));
+        assert!(!panel_is_floating(&app.layout, Panel::Trace));
+        let floated = app.layout.clone();
+        app.execute_command(float);
+        assert_eq!(app.layout, floated);
+        assert!(app.command_availability(dock).is_none());
+        app.execute_command(dock);
+        assert!(!panel_is_floating(&app.layout, Panel::ComparisonTrace));
+        assert!(app.layout.contains(&Panel::ComparisonTrace));
+        app.layout.validate().unwrap();
+        assert_eq!(app.trace.controls.get(TraceMode::Chronological).id, "123");
+        assert_eq!(
+            app.comparison_trace.controls.get(TraceMode::Chronological).id,
+            "456"
+        );
+        assert!(app
+            .command_availability(CommandId::FloatPanel(Panel::AccessAudit))
+            .is_some());
+    }
+
+    #[test]
+    fn individual_redock_recovers_empty_root_without_moving_other_floating_tabs() {
+        let mut layout = Layout {
+            root: None,
+            floating: vec![Floating::single(
+                vec![Panel::Trace, Panel::ComparisonTrace],
+                0,
+                [20.0, 30.0, 500.0, 400.0],
+            )],
+        };
+        let window_id = layout.floating[0].id;
+        dock_one_panel(&mut layout, Panel::Trace).unwrap();
+        assert_eq!(layout.floating[0].id, window_id);
+        assert!(panel_is_floating(&layout, Panel::ComparisonTrace));
+        assert!(!panel_is_floating(&layout, Panel::Trace));
+        let before = layout.clone();
+        assert!(dock_one_panel(&mut layout, Panel::Trace).is_err());
+        assert_eq!(layout, before);
+        dock_one_panel(&mut layout, Panel::ComparisonTrace).unwrap();
+        assert!(layout.floating.is_empty());
+        assert!(matches!(
+            layout.root.as_ref(),
+            Some(Node::Tabs { panels, active }) if panels == &[Panel::Trace, Panel::ComparisonTrace] && *active == 1
+        ));
+        layout.validate().unwrap();
     }
 
     #[test]
