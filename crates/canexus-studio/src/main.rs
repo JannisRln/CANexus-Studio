@@ -2894,7 +2894,7 @@ impl App {
             extras: self
                 .extra_traces
                 .iter()
-                .filter(|(panel, _)| self.layout.contains(panel))
+                .filter(|(panel, _, _)| self.layout.contains(panel))
                 .map(|(panel, trace)| (*panel, trace.settings()))
                 .collect(),
             plot: self.signals.plot_preferences(),
@@ -2933,7 +2933,7 @@ impl App {
         if let Some(pages) = pages {
             let active = pages
                 .graphics_panels()
-                .filter(|(panel, _)| self.layout.contains(panel))
+                .filter(|(panel, _, _)| self.layout.contains(panel))
                 .collect();
             self.signals.install_project_graphics(
                 views.graphics,
@@ -3025,8 +3025,8 @@ impl App {
                 Panel::Plot => {
                     return pages
                         .graphics_panels()
-                        .find(|(panel, _)| self.layout.contains(panel))
-                        .map_or(panel, |(panel, _)| panel)
+                        .find(|(panel, _, numeric)| !numeric && self.layout.contains(panel))
+                        .map_or(panel, |(panel, _, _)| panel)
                 }
                 _ => return panel,
             };
@@ -3063,7 +3063,7 @@ impl App {
         pages.capture(&self.layout, &views)?;
         let active = pages
             .graphics_panels()
-            .filter(|(panel, _)| self.layout.contains(panel))
+            .filter(|(panel, _, _)| self.layout.contains(panel))
             .collect();
         self.signals
             .update_project_graphics(active, |panel| pages.contains_dynamic_panel(panel));

@@ -33,6 +33,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trace", "Trace"),
     ("builtin.inspector", "Inspector"),
     ("builtin.graphics", "Graphics"),
+    ("builtin.numeric", "Numeric Display"),
     ("builtin.signals", "Signal Explorer"),
     ("builtin.canopen.monitor", "CANopen Monitor"),
     ("builtin.canopen", "CANopen Network Explorer"),
@@ -211,6 +212,7 @@ impl XcpView {
 enum View {
     Trace(Box<TraceView>),
     Plot(PlotPreferences),
+    Numeric(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
     Monitor(MonitorView),
@@ -365,6 +367,7 @@ fn read_view(
             Ok(View::Trace(Box::new(value)))
         }
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
+        "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
             let value: CanopenPreferences = decode(config)?;
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
@@ -392,7 +395,7 @@ fn read_view(
 fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
     match view {
         View::Trace(value) => encode(value),
-        View::Plot(value) => encode(&portable_plot(value.clone(), directory)?),
+        View::Plot(value) | View::Numeric(value) => encode(&portable_plot(value.clone(), directory)?),
         View::Canopen(value) => encode(value),
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
@@ -448,7 +451,7 @@ fn projected_binding(
         read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
     };
     let panel = match &view {
-        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) | View::Plot(_) => {
+        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) | View::Trace(_) | View::Plot(_) | View::Numeric(_) => {
             slots.panel(&instance.id)?
         }
         _ => slot.ok_or("Widget has no renderer slot")?,
@@ -637,7 +640,7 @@ fn project(
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
-            (View::Plot(value), panel) => views.graphics.push((panel, value.clone())),
+            (View::Plot(value) | View::Numeric(value), panel) => views.graphics.push((panel, value.clone())),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
         }
@@ -890,11 +893,11 @@ impl ProjectPages {
             .filter_map(|binding| matches!(binding.view, View::Trace(_)).then_some(binding.panel))
     }
 
-    pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String)> + '_ {
+    pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
         self.bindings
             .iter()
-            .filter(|binding| matches!(binding.view, View::Plot(_)))
-            .map(|binding| (binding.panel, binding.title().to_owned()))
+            .filter(|binding| matches!(binding.view, View::Plot(_) | View::Numeric(_)))
+            .map(|binding| (binding.panel, binding.title().to_owned(), matches!(binding.view, View::Numeric(_))))
     }
 
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
@@ -939,13 +942,17 @@ impl ProjectPages {
                 }
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-                Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_)) => {
+                Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_) | View::Numeric(_)) => {
                     if let Some((_, settings)) = views
                         .graphics
                         .iter()
                         .find(|(panel, _)| *panel == binding.panel)
                     {
-                        binding.view = View::Plot(settings.clone());
+                        binding.view = if matches!(binding.view, View::Numeric(_)) {
+                            View::Numeric(settings.clone())
+                        } else {
+                            View::Plot(settings.clone())
+                        };
                     }
                 }
                 Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
@@ -1072,7 +1079,7 @@ impl ProjectPages {
                         .count();
                     let available = match kind {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
+                        "builtin.graphics" | "builtin.numeric" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
                             true
                         }
                         _ => count == 0,
@@ -1235,7 +1242,7 @@ impl ProjectPages {
                         .count();
                     let room = match widget.kind.as_str() {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
+                        "builtin.graphics" | "builtin.numeric" | "builtin.canopen.monitor" | "builtin.xcp.monitor" => {
                             true
                         }
                         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
@@ -1402,12 +1409,14 @@ mod tests {
             vec![
                 widget("a", "builtin.graphics", "A"),
                 widget("b", "builtin.graphics", "B"),
+                widget("c", "builtin.numeric", "Values"),
             ],
         );
         let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
         let (mut pages, layout, mut views) =
             ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
-        assert_eq!(views.graphics.len(), 2);
+        assert_eq!(views.graphics.len(), 3);
+        assert!(pages.graphics_panels().any(|(panel, _, numeric)| numeric && panel == views.graphics[2].0));
         let first = views.graphics[0].0;
         let second = views.graphics[1].0;
         assert_ne!(first, second);
