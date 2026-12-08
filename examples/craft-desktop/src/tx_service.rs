@@ -47,7 +47,10 @@ use canexus_project::{LoadedProject, ResourceChange, ResourceStatus as FileStatu
 
 use crate::{
     hardware_source::{describe_tx_fault, HardwareRequest},
-    send_engine::{canopen::{SdoPhase, SdoRequest}, TxEngine, TxTarget, VIRTUAL_CHANNELS},
+    send_engine::{
+        canopen::{SdoPhase, SdoRequest},
+        TxEngine, TxTarget, VIRTUAL_CHANNELS,
+    },
 };
 
 /// How long the GUI client of one capture stays connected. An approval ends
@@ -520,7 +523,10 @@ impl TxGate {
         };
         self.canopen = None;
         if let Err(error) = result {
-            engine.refuse_canopen(&format!("SDO result not accepted by service: {}", describe(&error)));
+            engine.refuse_canopen(&format!(
+                "SDO result not accepted by service: {}",
+                describe(&error)
+            ));
         }
         service.revoke(client, scope, permission);
     }
@@ -1886,7 +1892,8 @@ mod tests {
                 Format::Eds,
                 Some(endpoint.node),
                 Limits::default(),
-            ).unwrap();
+            )
+            .unwrap();
             Plan::Write(WritePlan::described(endpoint, &description, address, "42").unwrap())
         } else {
             Plan::Read(ReadPlan::raw(endpoint, address).unwrap())
@@ -1908,21 +1915,38 @@ mod tests {
             let endpoint = rig.gate.endpoints[0];
             let diagnostic = Permission::DiagnosticRequest(endpoint);
             let calibration = Permission::CalibrationWrite(endpoint);
-            assert!(rig.service.verify_approval(client, rig.session, diagnostic).is_err());
-            assert!(rig.service.verify_approval(client, rig.session, calibration).is_err());
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, diagnostic)
+                .is_err());
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, calibration)
+                .is_err());
             let request = physical_sdo_request(write);
             if write {
                 let mut unconfirmed = request;
                 unconfirmed.write_confirmed = false;
-                assert!(rig.gate.begin_canopen(&mut rig.service, unconfirmed).is_err());
+                assert!(rig
+                    .gate
+                    .begin_canopen(&mut rig.service, unconfirmed)
+                    .is_err());
             }
             rig.gate.begin_canopen(&mut rig.service, request).unwrap();
             let granted = if write { calibration } else { diagnostic };
             let denied = if write { diagnostic } else { calibration };
-            assert!(rig.service.verify_approval(client, rig.session, granted).is_ok());
-            assert!(rig.service.verify_approval(client, rig.session, denied).is_err());
-            rig.service.revoke(client, Scope::Session(rig.session), granted);
-            rig.gate.reconcile_canopen(&mut rig.service, &mut rig.engine, Duration::ZERO);
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, granted)
+                .is_ok());
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, denied)
+                .is_err());
+            rig.service
+                .revoke(client, Scope::Session(rig.session), granted);
+            rig.gate
+                .reconcile_canopen(&mut rig.service, &mut rig.engine, Duration::ZERO);
             assert!(!rig.engine.is_armed());
             assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
             assert!(rig.gate.canopen.is_none());

@@ -75,7 +75,10 @@ pub enum State<'a> {
     AwaitingDrain(Completion),
     Verified(ReadResult<'a>),
     /// A download acknowledgement after the final drain, not a readback.
-    Acknowledged { plan: WritePlan, completion: Completion },
+    Acknowledged {
+        plan: WritePlan,
+        completion: Completion,
+    },
     Failed(Error),
 }
 

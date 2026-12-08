@@ -2405,7 +2405,9 @@ fn run(
                 }
             }
         }
-        capture_runtime.gate.finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
+        capture_runtime
+            .gate
+            .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2509,9 +2511,13 @@ fn run(
     // session below.
     drop(hw_guard);
     if runtime.engine.canopen_busy() {
-        runtime.engine.refuse_canopen("Capture stopped before final SDO verification");
+        runtime
+            .engine
+            .refuse_canopen("Capture stopped before final SDO verification");
     }
-    capture_runtime.gate.finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
+    capture_runtime
+        .gate
+        .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
     drop(runtime);
     capture_runtime.close_gate();
     let final_status = thread::scope(|scope| {

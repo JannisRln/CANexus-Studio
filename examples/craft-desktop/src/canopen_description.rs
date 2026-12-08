@@ -602,11 +602,16 @@ impl DescriptionWorkbench {
         if self.job.is_some() || self.error.is_some() {
             return Err("Description is loading or has an import error".into());
         }
-        let loaded = self.loaded.as_ref().ok_or("Import a device description first")?;
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or("Import a device description first")?;
         if loaded.errors != 0 {
             return Err("Resolve description validation errors before a typed write".into());
         }
-        let address = self.selected.ok_or("Select an Object Dictionary entry first")?;
+        let address = self
+            .selected
+            .ok_or("Select an Object Dictionary entry first")?;
         canexus_core::canopen::tools::live_write::WritePlan::described(
             endpoint,
             &loaded.description,

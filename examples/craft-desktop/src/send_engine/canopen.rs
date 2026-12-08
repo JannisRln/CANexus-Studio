@@ -368,9 +368,7 @@ impl Controller {
                 self.reject("SDO route busy or previous local TX observed", scheduler);
                 return;
             }
-            if elapsed < QUIET_WINDOW
-                || !Self::ready_state(request.plan, live.device.state)
-            {
+            if elapsed < QUIET_WINDOW || !Self::ready_state(request.plan, live.device.state) {
                 return;
             }
             let Some(sequence) = context.drained(first_poll, self.last_sequence) else {
@@ -559,10 +557,7 @@ impl Controller {
             }
             let selection = self.request.expect("registered read selection");
             if !Self::ready_state(selection.plan, self.fresh_state(selection, now)) {
-                self.reject(
-                    "Required fresh heartbeat state lost",
-                    scheduler,
-                );
+                self.reject("Required fresh heartbeat state lost", scheduler);
                 continue;
             }
             let node = u32::from(selection.plan.endpoint().node.get());
@@ -1031,10 +1026,11 @@ mod tests {
             Format::Eds,
             Some(endpoint.node),
             Limits::default(),
-        ).unwrap();
-        request.plan = Plan::Write(WritePlan::described(
-            endpoint, &description, Address::new(0x2000, 0), "42",
-        ).unwrap());
+        )
+        .unwrap();
+        request.plan = Plan::Write(
+            WritePlan::described(endpoint, &description, Address::new(0x2000, 0), "42").unwrap(),
+        );
         request.write_confirmed = true;
         request
     }
@@ -1042,7 +1038,9 @@ mod tests {
     #[test]
     fn typed_download_through_actual_bridge_shows_only_acknowledgement() {
         let mut fixture = Fixture::new();
-        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
         fixture.tick(0);
         fixture.empty_poll();
         fixture.tick(250);
@@ -1050,9 +1048,16 @@ mod tests {
         assert_eq!(sent.data(), &[0x23, 0, 0x20, 0, 42, 0, 0, 0]);
         assert_eq!(fixture.engine.snapshot().totals.pending, 1);
         fixture.observe(EventDirection::Tx, sent, 252);
-        fixture.observe(EventDirection::Rx, frame(0x583, &[0x60, 0, 0x20, 0, 0, 0, 0, 0]), 253);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x60, 0, 0x20, 0, 0, 0, 0, 0]),
+            253,
+        );
         fixture.tick(254);
-        assert_eq!(fixture.engine.canopen_status().phase, SdoPhase::AwaitingDrain);
+        assert_eq!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::AwaitingDrain
+        );
         fixture.empty_poll();
         fixture.tick(255);
         let SdoPhase::Acknowledged(result) = fixture.engine.canopen_status().phase else {
@@ -1068,24 +1073,34 @@ mod tests {
         request.write_confirmed = false;
         fixture.engine.apply(TxCommand::CanopenSdo(request), ms(0));
         fixture.tick(0);
-        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
 
         let mut fixture = Fixture::new();
         fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 0);
-        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
         fixture.tick(0);
         fixture.empty_poll();
         fixture.tick(250);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
         fixture.tick(3000);
-        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
     }
 
     #[test]
     fn changing_heartbeat_state_withdraws_queued_download() {
         let mut fixture = Fixture::new();
-        fixture.engine.apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
         fixture.tick(0);
         fixture.empty_poll();
         fixture.tick(250);
@@ -1093,6 +1108,9 @@ mod tests {
         fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 251);
         fixture.tick(252);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
-        assert!(matches!(fixture.engine.canopen_status().phase, SdoPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
     }
 }

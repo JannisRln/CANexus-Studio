@@ -10,7 +10,10 @@ use canexus_core::{
             scheduler::{host::Routed, Dispatch, Status},
         },
         tools::{
-            live_read::{physical::{Error, PhysicalRead, Plan, State}, ReadPlan},
+            live_read::{
+                physical::{Error, PhysicalRead, Plan, State},
+                ReadPlan,
+            },
             live_write::{PlanError, WritePlan},
         },
         Heartbeat, NodeId,
@@ -150,14 +153,31 @@ impl Fixture {
         let cfg = config();
         let mut context = live(cfg.endpoint, &auth);
         context.device.permission = Permission::ReadWrite;
-        let read = PhysicalRead::start(Plan::Write(plan), cfg, context, &scheduler, Duration::ZERO, 10).unwrap();
-        Self { scheduler, auth, read, permission: Permission::ReadWrite }
+        let read = PhysicalRead::start(
+            Plan::Write(plan),
+            cfg,
+            context,
+            &scheduler,
+            Duration::ZERO,
+            10,
+        )
+        .unwrap();
+        Self {
+            scheduler,
+            auth,
+            read,
+            permission: Permission::ReadWrite,
+        }
     }
 
     fn dispatch(&mut self, time: u64) -> TxRequest {
         let endpoint = config().endpoint;
         self.read
-            .drive(permitted(endpoint, &self.auth, self.permission), &mut self.scheduler, ms(time))
+            .drive(
+                permitted(endpoint, &self.auth, self.permission),
+                &mut self.scheduler,
+                ms(time),
+            )
             .unwrap();
         let request = self.scheduler.poll(ms(time)).unwrap().pop().unwrap();
         assert_eq!(
@@ -508,7 +528,6 @@ fn admission_refuses_missing_physical_permission_and_preexisting_scheduler_work(
     ));
 }
 
-
 fn description() -> Description {
     Description::parse(
         include_bytes!("fixtures/virtual_canopen.eds"),
@@ -520,7 +539,13 @@ fn description() -> Description {
 }
 
 fn write_plan(index: u16, input: &str) -> WritePlan {
-    WritePlan::described(config().endpoint, &description(), Address::new(index, 0), input).unwrap()
+    WritePlan::described(
+        config().endpoint,
+        &description(),
+        Address::new(index, 0),
+        input,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -577,16 +602,25 @@ fn expedited_download_ack_is_not_verified_before_echo_and_drain() {
     let plan = write_plan(0x2000, "-2");
     let mut fixture = Fixture::write(plan);
     let request = fixture.dispatch(0);
-    assert_eq!(request.frame.data(), &[0x27, 0, 0x20, 0, 0xfe, 0xff, 0xff, 0]);
+    assert_eq!(
+        request.frame.data(),
+        &[0x27, 0, 0x20, 0, 0xfe, 0xff, 0xff, 0]
+    );
     fixture.report(request, Ok(()), 1).unwrap();
-    fixture.response([0x60, 0, 0x20, 0, 0, 0, 0, 0], 11, 200, 2).unwrap();
+    fixture
+        .response([0x60, 0, 0x20, 0, 0, 0, 0, 0], 11, 200, 2)
+        .unwrap();
     assert_eq!(fixture.scheduler.pending_requests(), 1);
     assert_eq!(fixture.verify(11, 2), Err(Error::NotComplete));
     fixture.echo(request, 12, 100, 3).unwrap();
     assert!(matches!(fixture.read.state(), State::AwaitingDrain(_)));
     assert_eq!(fixture.verify(11, 3), Err(Error::DrainIncomplete));
     fixture.verify(12, 4).unwrap();
-    let State::Acknowledged { plan: actual, completion } = fixture.read.state() else {
+    let State::Acknowledged {
+        plan: actual,
+        completion,
+    } = fixture.read.state()
+    else {
         panic!("expected drained download acknowledgement");
     };
     assert_eq!(actual, plan);
@@ -603,22 +637,33 @@ fn segmented_download_requires_each_exact_frame_echo_and_server_ack() {
     assert_eq!(init.frame.data(), &[0x21, 2, 0x20, 0, 8, 0, 0, 0]);
     fixture.report(init, Ok(()), 1).unwrap();
     fixture.echo(init, 11, 100, 2).unwrap();
-    fixture.response([0x60, 2, 0x20, 0, 0, 0, 0, 0], 12, 200, 3).unwrap();
+    fixture
+        .response([0x60, 2, 0x20, 0, 0, 0, 0, 0], 12, 200, 3)
+        .unwrap();
 
     let first = fixture.dispatch(4);
-    assert_eq!(first.frame.data(), &[0, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34]);
+    assert_eq!(
+        first.frame.data(),
+        &[0, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34]
+    );
     fixture.report(first, Ok(()), 5).unwrap();
     fixture.echo(first, 13, 300, 6).unwrap();
-    fixture.response([0x20, 0, 0, 0, 0, 0, 0, 0], 14, 400, 7).unwrap();
+    fixture
+        .response([0x20, 0, 0, 0, 0, 0, 0, 0], 14, 400, 7)
+        .unwrap();
 
     let last = fixture.dispatch(8);
     assert_eq!(last.frame.data(), &[0x1d, 0x12, 0, 0, 0, 0, 0, 0]);
     fixture.echo(last, 15, 500, 9).unwrap();
-    fixture.response([0x30, 0, 0, 0, 0, 0, 0, 0], 16, 600, 10).unwrap();
+    fixture
+        .response([0x30, 0, 0, 0, 0, 0, 0, 0], 16, 600, 10)
+        .unwrap();
     assert_eq!(fixture.scheduler.pending_requests(), 1);
     fixture.report(last, Ok(()), 11).unwrap();
     fixture.verify(16, 12).unwrap();
-    assert!(matches!(fixture.read.state(), State::Acknowledged { completion, .. } if completion.size == Some(8)));
+    assert!(
+        matches!(fixture.read.state(), State::Acknowledged { completion, .. } if completion.size == Some(8))
+    );
 }
 
 #[test]
@@ -635,18 +680,23 @@ fn write_revocation_abort_and_lost_ack_never_show_success() {
     let sent = fixture.dispatch(0);
     fixture.report(sent, Ok(()), 1).unwrap();
     fixture.echo(sent, 11, 100, 2).unwrap();
-    assert!(fixture.response([0x80, 0, 0x20, 0, 0x30, 0, 9, 6], 12, 200, 3).is_err());
+    assert!(fixture
+        .response([0x80, 0, 0x20, 0, 0x30, 0, 9, 6], 12, 200, 3)
+        .is_err());
     assert!(matches!(fixture.read.state(), State::Failed(_)));
 
     let mut fixture = Fixture::write(plan);
     let sent = fixture.dispatch(0);
     fixture.report(sent, Ok(()), 1).unwrap();
     fixture.echo(sent, 11, 100, 2).unwrap();
-    assert!(fixture.read.drive(
-        permitted(config().endpoint, &fixture.auth, Permission::ReadWrite),
-        &mut fixture.scheduler,
-        ms(23),
-    ).is_err());
+    assert!(fixture
+        .read
+        .drive(
+            permitted(config().endpoint, &fixture.auth, Permission::ReadWrite),
+            &mut fixture.scheduler,
+            ms(23),
+        )
+        .is_err());
     assert!(matches!(fixture.read.state(), State::Failed(_)));
 }
 
@@ -656,7 +706,9 @@ fn download_candidate_is_invalidated_by_late_capture_loss() {
     let sent = fixture.dispatch(0);
     fixture.report(sent, Ok(()), 1).unwrap();
     fixture.echo(sent, 11, 100, 2).unwrap();
-    fixture.response([0x60, 0, 0x20, 0, 0, 0, 0, 0], 12, 200, 3).unwrap();
+    fixture
+        .response([0x60, 0, 0x20, 0, 0, 0, 0, 0], 12, 200, 3)
+        .unwrap();
     assert!(matches!(fixture.read.state(), State::AwaitingDrain(_)));
     fixture.read.note_loss(&mut fixture.scheduler);
     assert_eq!(fixture.read.state(), State::Failed(Error::CaptureLoss));

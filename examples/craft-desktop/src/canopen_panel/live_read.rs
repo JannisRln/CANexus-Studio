@@ -9,7 +9,11 @@ use crate::{
     },
 };
 use canexus_core::{
-    canopen::{dictionary::Address, tools::live_read::{physical::Plan, ReadPlan}, NodeId},
+    canopen::{
+        dictionary::Address,
+        tools::live_read::{physical::Plan, ReadPlan},
+        NodeId,
+    },
     event::ChannelId,
 };
 use eframe::egui;
@@ -160,7 +164,9 @@ impl Form {
         let plan = channel.and_then(|channel| {
             let endpoint = TxLink::canopen_endpoint(channel, NodeId::new(self.node)?);
             Some(if self.write {
-                descriptions.selected_write_plan(endpoint, &self.value).map(Plan::Write)
+                descriptions
+                    .selected_write_plan(endpoint, &self.value)
+                    .map(Plan::Write)
             } else if self.described {
                 descriptions.selected_read_plan(endpoint).map(Plan::Read)
             } else {
@@ -173,7 +179,10 @@ impl Form {
                     })
             })
         });
-        let current_plan = plan.as_ref().and_then(|result| result.as_ref().ok()).copied();
+        let current_plan = plan
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .copied();
         if self.confirmed_plan != current_plan {
             self.consent = false;
             self.write_consent = false;
@@ -191,7 +200,11 @@ impl Form {
                     plan.data_type()
                 ));
                 if let Plan::Write(write) = plan {
-                    ui.label(format!("Exact requested value: {:?} · bytes {:02X?}", write.value(), write.bytes()));
+                    ui.label(format!(
+                        "Exact requested value: {:?} · bytes {:02X?}",
+                        write.value(),
+                        write.bytes()
+                    ));
                 }
             }
             Some(Err(error)) => {
@@ -206,7 +219,10 @@ impl Form {
         if self.write {
             ui.add_enabled(
                 armed && self.consent && current_plan.is_some() && !status.busy() && !status.used,
-                egui::Checkbox::new(&mut self.write_consent, "I explicitly authorize changing this exact node, object and value"),
+                egui::Checkbox::new(
+                    &mut self.write_consent,
+                    "I explicitly authorize changing this exact node, object and value",
+                ),
             );
         }
         let enabled = armed
@@ -215,11 +231,12 @@ impl Form {
             && !status.busy()
             && !status.used
             && current_plan.is_some();
-        let action = if self.write { "Write live SDO" } else { "Read live SDO" };
-        if ui
-            .add_enabled(enabled, egui::Button::new(action))
-            .clicked()
-        {
+        let action = if self.write {
+            "Write live SDO"
+        } else {
+            "Read live SDO"
+        };
+        if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
             if let (Some(link), Some(Ok(plan))) = (tx, plan) {
                 let command = TxCommand::CanopenSdo(SdoRequest {
                     plan,
