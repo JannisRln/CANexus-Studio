@@ -543,3 +543,9 @@ DEV-025 remains Planned in `BACKLOG.md` at the production level; its open previe
 ## DEV-017 application service — 2026-12-07
 
 Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexus-Studio/pull/227) (exact-main workspace, desktop, format interop and project-state CI passed on Windows and Linux). See [contract and traceability](DEV-017-app-service-contract.md). Initial capture dispatcher, exact provider/project/session authorization, CLI discovery/fixture and desktop virtual capture adoption, virtual fixture and stale-handle tests are implemented on the branch. Broader command permission decision, other production entry points and acceptance remain open. Local Rust tooling unavailable; CI is the verification gate, not yet claimed successful.
+
+## DEV-042 — Python worker foundation (branch, not integrated)
+
+- Owner: script-engine session; branch `feat/DEV-042-python-script-engine`.
+- Owned scope: `canexus-core/src/script_engine.rs`, its module export, dedicated CI and task evidence. No changes to application service, desktop, native plugins or transport APIs.
+- In Progress; see [scope, traceability and limitations](DEV-042-script-engine.md). Local Rust toolchain unavailable; exact-head CI pending. No requirement verification or main integration claimed.
