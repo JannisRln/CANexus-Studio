@@ -50,6 +50,8 @@ pub(super) struct Preferences {
     direction: Option<Direction>,
     filter_id: String,
     extended_id: bool,
+    #[serde(default)]
+    pretrigger_seconds: u64,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -79,6 +81,7 @@ impl Preferences {
                 }),
             filter_id: controller.filter_id.trim().to_owned(),
             extended_id: controller.extended_id,
+            pretrigger_seconds: controller.pretrigger_seconds(),
         }
     }
 
@@ -105,6 +108,9 @@ impl Preferences {
             .is_some_and(|channel| channel >= u32::from(u16::MAX))
         {
             return Err(invalid("Recording channel is out of range"));
+        }
+        if self.pretrigger_seconds > 60 {
+            return Err(invalid("Pre-trigger duration exceeds 60 seconds"));
         }
         if self.filter_id.len() > 32 {
             return Err(invalid("Recording ID expression is too long"));
@@ -135,6 +141,7 @@ impl Preferences {
         };
         controller.filter_id = self.filter_id;
         controller.extended_id = self.extended_id;
+        controller.set_pretrigger_seconds(self.pretrigger_seconds);
     }
 
     pub(super) fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -200,6 +207,7 @@ mod tests {
         controller.filter.format = Some(CanFormat::Fd);
         controller.filter_id = "123".into();
         controller.extended_id = true;
+        controller.set_pretrigger_seconds(5);
         controller.set_rollover(RolloverPolicy {
             max_bytes: Some(64 * MIB),
             max_duration: None,
