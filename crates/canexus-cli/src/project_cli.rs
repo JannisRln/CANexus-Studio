@@ -45,7 +45,7 @@ pub fn run(arguments: &[OsString], help: &str) -> ExitCode {
 /// The parent directory is canonicalized (OS-correct handling of `..` and
 /// symlinked directories); the final component is kept as typed so a
 /// symlinked project file itself is not followed.
-fn absolute_argument(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn absolute_argument(path: &Path) -> std::io::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {

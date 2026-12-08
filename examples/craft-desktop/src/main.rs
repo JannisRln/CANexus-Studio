@@ -16,6 +16,7 @@ mod inspector_diff;
 mod native_renderer;
 mod offline_source;
 mod plot;
+mod plugin_ui;
 mod project_ui;
 mod recording_controller;
 #[cfg(test)]
@@ -1975,6 +1976,7 @@ struct App {
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
     project: project_ui::ProjectUi,
+    plugins: plugin_ui::PluginUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
     resource_manager: Result<ResourceManager, String>,
@@ -2214,6 +2216,7 @@ impl App {
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
             project: project_ui::ProjectUi::new(),
+            plugins: plugin_ui::PluginUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
             resource_manager: capture::configured_manager(),
@@ -2933,6 +2936,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
+        self.plugins.poll(ui.ctx());
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
             self.bus_stats = capture.bus_statistics();
@@ -2955,6 +2959,7 @@ impl eframe::App for App {
         // Decode either the live capture or the open replay, never both.
         if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
+            self.plugins.set_project(self.project.open_project());
         }
         self.signals.poll();
         self.signals
@@ -3115,7 +3120,13 @@ impl eframe::App for App {
             ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
             ui.ctx().set_theme(theme);
         });
-        ui.horizontal_wrapped(|ui| self.layout_controls(ui));
+        ui.horizontal_wrapped(|ui| {
+            self.layout_controls(ui);
+            if ui.button("Plugins").clicked() {
+                self.plugins.open();
+            }
+        });
+        self.plugins.window(ui.ctx());
         if self.source_choice == SourceChoice::Vector {
             match self.project.hardware_setup() {
                 Ok(None) => self.hardware.ui(ui, self.capture.is_some()),

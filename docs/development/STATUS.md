@@ -1,5 +1,10 @@
 # Implementation status
 
+## Plugin host integration checkpoint — 2026-12-08
+
+- [#242](https://github.com/JannisRln/CANexus-Studio/pull/242) and [#260](https://github.com/JannisRln/CANexus-Studio/pull/260) merged together as [73533d2](https://github.com/JannisRln/CANexus-Studio/commit/73533d2caeae1df490a6f68b0c0cea71fcc6d09a). Exact combined head a682310 passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923420), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923556), [hardware ABI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923398) on Windows/Linux. Integrated experimental host, packages/trust, native commands and typed capture, portable project requirements and headless panel contract. Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47990484037), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47990484017), and [hardware ABI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47990484129) all passed on Windows/Linux; no full requirement promotion.
+- Active integration: branch `feat/plugin-application-integration`, owner plugin application session. Read-only CLI project diagnostics, nonblocking command-only native panel controller and initial desktop Plugin Manager (#272). [Contract](plugin-application-integration.md). DEV-017/033 remain In Progress; DEV-026 full native acceptance still depends on DEV-022/025. Actual desktop adapter, shared capture/permissions and public SDK remain open. No XCP/CANopen edits.
+
 ## Active CANopen SDO integration — 2026-12-08
 
 - [#285](https://github.com/JannisRln/CANexus-Studio/pull/285) merged as [`bda838d`](https://github.com/JannisRln/CANexus-Studio/commit/bda838d519645f3d87933aeb2b13a542aa022888), including the original histories of [#275](https://github.com/JannisRln/CANexus-Studio/pull/275) and [#281](https://github.com/JannisRln/CANexus-Studio/pull/281). All three PRs are merged and closed. Preserved the concurrent recording, DWARF and DEV-017 integrations.

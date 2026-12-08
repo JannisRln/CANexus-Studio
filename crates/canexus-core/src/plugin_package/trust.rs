@@ -10,7 +10,7 @@ use super::{
 };
 use crate::plugin_host::{Requirement, Version};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Read};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
 pub const STORE_SCHEMA_VERSION: u16 = 1;
 pub const MAX_APPROVALS: usize = 256;
@@ -156,6 +156,28 @@ impl Store {
     #[must_use]
     pub fn is_approved(&self, pin: &Pin) -> bool {
         self.pins.contains(pin)
+    }
+
+    /// Read an explicitly selected owner-protected local snapshot. The caller
+    /// must keep the file and its ancestors protected from other writers.
+    /// No default path, project-relative lookup, creation or approval.
+    pub fn load(path: &Path) -> Result<Self, TrustError> {
+        if !path.is_absolute() {
+            return Err(Problem::NotAbsolute.into());
+        }
+        let metadata = super::regular(path)?;
+        if metadata.len() > MAX_STORE_BYTES as u64 {
+            return Err(TrustError::Limit);
+        }
+        let mut bytes = Vec::new();
+        let file = File::open(path).map_err(Problem::from)?;
+        if !file.metadata().map_err(Problem::from)?.is_file() {
+            return Err(Problem::NotRegularFile.into());
+        }
+        file.take(MAX_STORE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(Problem::from)?;
+        Self::decode(&bytes)
     }
 
     /// Restore a complete snapshot from owner-protected local storage only.
