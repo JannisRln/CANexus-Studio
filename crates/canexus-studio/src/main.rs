@@ -473,7 +473,9 @@ fn trace_panel_visible(layout: &Layout<Panel>, panel: Panel) -> bool {
         match node {
             Node::Tabs { panels, active } => panels.get(*active) == Some(&panel),
             Node::Split { first, second, .. } => visible(first, panel) || visible(second, panel),
-            Node::Stack { entries } => entries.iter().any(|entry| entry.panel == panel && entry.open),
+            Node::Stack { entries } => entries
+                .iter()
+                .any(|entry| entry.panel == panel && entry.open),
             Node::Dock { columns, .. } => columns
                 .iter()
                 .flat_map(|column| &column.groups)
@@ -3002,7 +3004,11 @@ impl App {
                 Panel::ComparisonTrace => 1,
                 _ => return panel,
             };
-            return self.project_trace_panels().get(index).copied().unwrap_or(panel);
+            return self
+                .project_trace_panels()
+                .get(index)
+                .copied()
+                .unwrap_or(panel);
         }
         panel
     }
@@ -3010,8 +3016,16 @@ impl App {
     fn workspace_panel_name(&self, panel: Panel) -> String {
         self.project_pages
             .as_ref()
-            .and_then(|pages| pages.bindings.iter().find(|binding| binding.panel() == panel))
-            .map_or_else(|| panel_label(&panel).to_owned(), |binding| binding.title().to_owned())
+            .and_then(|pages| {
+                pages
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.panel() == panel)
+            })
+            .map_or_else(
+                || panel_label(&panel).to_owned(),
+                |binding| binding.title().to_owned(),
+            )
     }
 
     fn sync_project_page(&mut self) -> Result<(), String> {
@@ -3433,7 +3447,8 @@ impl App {
                 }
             }
             CommandId::DockPanel(panel)
-                if !panel_is_floating(&self.layout, self.resolve_command_panel(panel)) => {
+                if !panel_is_floating(&self.layout, self.resolve_command_panel(panel)) =>
+            {
                 return Some("Panel is not floating.");
             }
             _ => {}
@@ -3893,7 +3908,9 @@ impl App {
         if self.project_pages.is_some() {
             let panels = self.project_trace_panels();
             let target = panels.iter().copied().find(|panel| {
-                self.extra_traces.get(panel).is_some_and(|trace| trace.can_page_for_plot())
+                self.extra_traces
+                    .get(panel)
+                    .is_some_and(|trace| trace.can_page_for_plot())
             });
             if let Some(panel) = target {
                 self.show_sequence_in(panel, id.sequence);
@@ -3907,9 +3924,14 @@ impl App {
                 return;
             }
             for panel in panels {
-                if self.extra_traces.get_mut(&panel).is_some_and(|trace| trace.select_exact_plot_sample(id)) {
+                if self
+                    .extra_traces
+                    .get_mut(&panel)
+                    .is_some_and(|trace| trace.select_exact_plot_sample(id))
+                {
                     self.inspector_source = panel;
-                    self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+                    self.signals
+                        .report_link("Exact raw frame selected in Trace Inspector.");
                     return;
                 }
             }
@@ -3982,35 +4004,42 @@ impl App {
             if self.signals.data_generation() != Some(request.generation)
                 || !self.layout.contains(&request.panel)
             {
-                self.signals.report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+                self.signals
+                    .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
                 return;
             }
             let Some(extra) = self.extra_traces.get_mut(&request.panel) else {
-                self.signals.report_link("Raw frame navigation cancelled; Trace was closed.");
+                self.signals
+                    .report_link("Raw frame navigation cancelled; Trace was closed.");
                 return;
             };
             if !extra.can_page_for_plot() {
-                self.signals.report_link("Raw frame navigation cancelled; Trace view changed.");
+                self.signals
+                    .report_link("Raw frame navigation cancelled; Trace view changed.");
                 return;
             }
             let (trace, page, _) = extra.parts();
             if trace.page_anchor != anchor {
-                self.signals.report_link("Raw frame navigation cancelled; Trace view changed.");
+                self.signals
+                    .report_link("Raw frame navigation cancelled; Trace view changed.");
                 return;
             }
             if page.anchors[0] != anchor {
                 if Instant::now() < request.deadline {
                     self.pending_plot_jump = Some(request);
                 } else {
-                    self.signals.report_link("Exact raw frame page was not available.");
+                    self.signals
+                        .report_link("Exact raw frame page was not available.");
                 }
                 return;
             }
             if trace.select_exact_plot_sample(page, request.id) {
                 self.inspector_source = request.panel;
-                self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+                self.signals
+                    .report_link("Exact raw frame selected in Trace Inspector.");
             } else {
-                self.signals.report_link("Exact raw frame unavailable in the retained page.");
+                self.signals
+                    .report_link("Exact raw frame unavailable in the retained page.");
             }
             return;
         }
@@ -4248,6 +4277,7 @@ impl eframe::App for App {
         // Raw retained rows before a query replaces the page (Fixed shows one
         // row per identity, which can be fewer than the preview threshold).
         let raw_rows = snapshot.rows.len();
+        self.refresh_project_trace_source();
         let dbc_slots = self.signals.dbc_library().slots();
         for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -4283,17 +4313,18 @@ impl eframe::App for App {
             }
             trace.query_active = active;
         }
-        self.refresh_project_trace_source();
         let pages = self.project_pages.as_ref();
-        self.extra_traces.retain(|panel, _| {
-            pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel))
-        });
+        self.extra_traces
+            .retain(|panel, _| pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel)));
         for (panel, trace) in &mut self.extra_traces {
             if self.layout.contains(panel)
                 && (trace_panel_visible(&self.layout, *panel)
                     || (*panel == self.inspector_source
                         && trace_panel_visible(&self.layout, Panel::Inspector))
-                    || self.pending_plot_jump.as_ref().is_some_and(|request| request.panel == *panel))
+                    || self
+                        .pending_plot_jump
+                        .as_ref()
+                        .is_some_and(|request| request.panel == *panel))
             {
                 trace.sync(&raw_snapshot, dbc_slots, ui.ctx());
             } else {
@@ -5730,7 +5761,12 @@ mod tests {
         assert!(app.layout.contains(&first));
         assert!(app.extra_traces[&first].is_frozen());
         assert_eq!(
-            app.extra_traces.get_mut(&first).unwrap().parts().0.page_anchor,
+            app.extra_traces
+                .get_mut(&first)
+                .unwrap()
+                .parts()
+                .0
+                .page_anchor,
             SequenceAnchor::AtOrAfter(42)
         );
         app.apply_page_command(WorkspaceCommand::DuplicateWidget {

@@ -412,7 +412,8 @@ impl WidgetSlots {
         if let Some(&slot) = self.ids.get(id) {
             return Ok(Panel::ProjectWidget(slot));
         }
-        let slot = u16::try_from(self.next).map_err(|_| "Widget key space exhausted; reopen the project")?;
+        let slot = u16::try_from(self.next)
+            .map_err(|_| "Widget key space exhausted; reopen the project")?;
         self.next += 1;
         self.ids.insert(id.to_owned(), slot);
         Ok(Panel::ProjectWidget(slot))
@@ -883,9 +884,9 @@ impl ProjectPages {
 
     /// The page order, not HashMap iteration order, determines default Trace targets.
     pub(crate) fn trace_panels(&self) -> impl Iterator<Item = Panel> + '_ {
-        self.bindings.iter().filter_map(|binding| {
-            matches!(binding.view, View::Trace(_)).then_some(binding.panel)
-        })
+        self.bindings
+            .iter()
+            .filter_map(|binding| matches!(binding.view, View::Trace(_)).then_some(binding.panel))
     }
 
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
@@ -1400,7 +1401,10 @@ mod tests {
             restored.views.extras[2].1.preferences.chronological.id,
             "789"
         );
-        assert_ne!(restored.views.extras[0].1.preferences.chronological.id, "789");
+        assert_ne!(
+            restored.views.extras[0].1.preferences.chronological.id,
+            "789"
+        );
     }
 
     #[test]

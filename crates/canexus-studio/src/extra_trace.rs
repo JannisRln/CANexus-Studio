@@ -189,10 +189,10 @@ impl ExtraTrace {
         }
     }
     pub(crate) fn sync(&mut self, raw: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
-        if self.epoch != Some(raw.epoch) {
+        if self.epoch.is_some_and(|epoch| epoch != raw.epoch) {
             self.reset();
-            self.epoch = Some(raw.epoch);
         }
+        self.epoch = Some(raw.epoch);
         self.active = true;
         self.trace.refresh_unseen(self.frozen.is_some(), raw);
         if self.frozen.is_some() {
