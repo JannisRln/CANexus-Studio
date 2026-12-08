@@ -96,20 +96,35 @@ def poll_can(limit=32):
     return _call("poll_can", {"limit": limit})
 
 
-def run(*, on_frame=None, on_timer=None, on_loss=None, interval_ms=100,
-        poll_ms=20, stop=None):
+def poll_signals(limit=4):
+    """Read live frames with the default DBC interpretation and omission counts.
+
+    Shares the same cursor as poll_can; do not alternate them to duplicate
+    delivery. Each frame has signals and signals_omitted fields.
+    """
+    if type(limit) is not int or not 1 <= limit <= 4:
+        raise ValueError("limit must be an integer from 1 to 4")
+    return _call("poll_signals", {"limit": limit})
+
+
+def run(*, on_frame=None, on_signal=None, on_timer=None, on_loss=None,
+        on_signal_loss=None, interval_ms=100, poll_ms=20, stop=None):
     """Run callbacks serially on this script thread until stop() is true.
 
     Timers use host monotonic time, skip missed ticks and do not claim real-time
     or replay-clock scheduling. Callback exceptions terminate the loop.
     on_loss receives the cumulative subscription overflow count.
+    on_signal(signal, frame) includes per-signal decode errors. If entries are
+    omitted, on_signal_loss(count, frame) is called or the loop raises.
     """
-    if on_frame is None and on_timer is None:
+    if on_frame is None and on_signal is None and on_timer is None:
         raise ValueError("at least one callback is required")
-    if on_loss is not None and on_frame is None:
-        raise ValueError("on_loss requires on_frame")
+    if on_loss is not None and on_frame is None and on_signal is None:
+        raise ValueError("on_loss requires a frame or signal callback")
+    if on_signal_loss is not None and on_signal is None:
+        raise ValueError("on_signal_loss requires on_signal")
     if any(fn is not None and not callable(fn)
-           for fn in (on_frame, on_timer, on_loss, stop)):
+           for fn in (on_frame, on_signal, on_timer, on_loss, on_signal_loss, stop)):
         raise TypeError("callbacks must be callable")
     if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
         raise ValueError("interval_ms must be 10..3600000")
@@ -119,9 +134,9 @@ def run(*, on_frame=None, on_timer=None, on_loss=None, interval_ms=100,
     next_timer = time.monotonic() + period
     overflow = 0
     while stop is None or not stop():
-        if on_frame is not None:
+        if on_frame is not None or on_signal is not None:
             try:
-                page = poll_can()
+                page = poll_signals() if on_signal is not None else poll_can()
             except ScriptApiError as error:
                 if error.code not in ("unavailable", "rate_limited"):
                     raise
@@ -133,7 +148,17 @@ def run(*, on_frame=None, on_timer=None, on_loss=None, interval_ms=100,
                 for frame in page["frames"]:
                     if stop is not None and stop():
                         return
-                    on_frame(frame)
+                    if on_signal is not None:
+                        if frame["signals_omitted"]:
+                            if on_signal_loss is None:
+                                raise ScriptApiError("signal_page_truncated")
+                            on_signal_loss(frame["signals_omitted"], frame)
+                        for signal in frame["signals"]:
+                            if stop is not None and stop():
+                                return
+                            on_signal(signal, frame)
+                    if on_frame is not None:
+                        on_frame(frame)
         now = time.monotonic()
         if on_timer is not None and now >= next_timer:
             on_timer()
@@ -151,6 +176,7 @@ sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
 sdk.poll_can = poll_can
+sdk.poll_signals = poll_signals
 sdk.run = run
 sys.modules["canexus"] = sdk
 
