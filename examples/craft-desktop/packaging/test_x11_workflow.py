@@ -1476,7 +1476,7 @@ def verify_canopen_descriptions():
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
     verify_canopen_virtual_network()
     click("Live CANopen", "toggle button")
-    find("Passive hardware capture only. No CANopen transmission.", "label")
+    find("Passive monitoring — no automatic CANopen transmission.", "label")
     find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
 

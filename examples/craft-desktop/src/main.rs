@@ -452,6 +452,7 @@ struct Panels<'a> {
     canopen: &'a mut canopen_panel::CanopenPanel,
     canopen_live: &'a canopen_live::Snapshot,
     canopen_capture_active: bool,
+    canopen_read: &'a send_engine::canopen::SdoStatus,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -526,9 +527,13 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
-            Panel::Canopen => self
-                .canopen
-                .show(ui, self.canopen_live, self.canopen_capture_active),
+            Panel::Canopen => self.canopen.show(
+                ui,
+                self.canopen_live,
+                self.canopen_capture_active,
+                self.canopen_read,
+                self.tx.as_ref(),
+            ),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => self.signals.show_plot(ui),
             Panel::Send => self
@@ -1918,6 +1923,7 @@ struct App {
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     canopen: canopen_panel::CanopenPanel,
     canopen_live: canopen_live::Snapshot,
+    canopen_read: send_engine::canopen::SdoStatus,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
@@ -2155,6 +2161,7 @@ impl App {
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             canopen: canopen_panel::CanopenPanel::default(),
             canopen_live: canopen_live::Snapshot::default(),
+            canopen_read: send_engine::canopen::SdoStatus::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
@@ -2304,6 +2311,8 @@ impl App {
         self.trace.bookmarks.borrow_mut().begin_live_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
         self.canopen_live = canopen_live::Snapshot::default();
+        self.canopen_read = send_engine::canopen::SdoStatus::default();
+        self.canopen.reset_live_session();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();
         self.error = None;
@@ -2732,12 +2741,14 @@ impl eframe::App for App {
             // Includes the final snapshot published when the capture ends.
             self.bus_stats = capture.bus_statistics();
             self.canopen_live = capture.canopen_snapshot();
+            self.canopen_read = capture.tx().canopen_status();
         }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {
                 self.bus_stats = capture.bus_statistics();
                 self.canopen_live = capture.canopen_snapshot();
+                self.canopen_read = capture.tx().canopen_status();
             }
             self.capture = None;
         }
@@ -3095,6 +3106,7 @@ impl eframe::App for App {
                     canopen: &mut self.canopen,
                     canopen_live: &self.canopen_live,
                     canopen_capture_active: capture_running,
+                    canopen_read: &self.canopen_read,
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,

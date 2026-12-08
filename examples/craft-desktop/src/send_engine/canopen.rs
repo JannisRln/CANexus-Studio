@@ -1,0 +1,1116 @@
+//! Capture-worker-owned bridge between the shared scheduler and physical SDO.
+//!
+//! First bench scope: one physical channel, one admitted SDO operation per capture,
+//! no previous local TX or observed SDO traffic on the selected route. Never
+//! use relay-assigned sequences or a UI snapshot as a transport drain fence.
+
+use canexus_core::{
+    can::CanFrame,
+    canopen::{
+        self,
+        sdo::{
+            client::{Authorization, Completion, Config, Permission},
+            scheduler::{host::Routed, Dispatch, Live},
+        },
+        tools::live_read::{
+            physical::{PhysicalRead, Plan, State, MAX_READ_BYTES},
+            Interpretation,
+        },
+        Heartbeat, Message, NmtTarget,
+    },
+    event::{ChannelId, EventDirection, Observed},
+    time::{TimestampOrigin, TimestampQuality},
+    transmit::{RequestId, TxAuthorization, TxFailure, TxRequest, TxScheduler},
+    SourceId,
+};
+use canexus_hardware::{
+    worker::{Health, Phase},
+    BusState,
+};
+use std::{sync::Arc, time::Duration};
+
+const PREFLIGHT_LIMIT: Duration = Duration::from_secs(3);
+const QUIET_WINDOW: Duration = Duration::from_millis(250);
+const FINAL_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// Explicit user request. The worker binds the immutable plan to its own
+/// capture generation; the UI's generation is never used for admission.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SdoRequest {
+    pub plan: Plan,
+    pub heartbeat_timeout: Duration,
+    pub exclusive_bench: bool,
+    pub write_confirmed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum SdoPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Active(String),
+    AwaitingDrain,
+    Verified(Arc<VerifiedTransfer>),
+    Acknowledged(Arc<VerifiedTransfer>),
+    Failed(String),
+}
+
+/// Immutable upload evidence allocated once, shared by worker/UI snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VerifiedTransfer {
+    pub bytes: Vec<u8>,
+    pub interpretation: Interpretation,
+    pub completion: Completion,
+    pub echo: Observed<CanFrame>,
+}
+
+/// Immutable, bounded UI snapshot, also retained after capture stops.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SdoStatus {
+    pub plan: Option<Plan>,
+    pub phase: SdoPhase,
+    pub used: bool,
+}
+
+impl SdoStatus {
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.phase,
+            SdoPhase::Preparing | SdoPhase::Active(_) | SdoPhase::AwaitingDrain
+        )
+    }
+}
+
+/// Actual single-channel worker context, refreshed on the capture thread.
+#[derive(Clone, Copy)]
+pub(crate) struct Context {
+    pub source: SourceId,
+    pub channel: ChannelId,
+    pub generation: u64,
+    pub health: Health,
+    pub queue_empty: bool,
+    pub capture_loss: u64,
+}
+
+impl Context {
+    fn healthy(self) -> bool {
+        self.health.phase == Phase::Running
+            && self.health.fault.is_none()
+            && self.health.close_fault.is_none()
+            && self
+                .health
+                .caps
+                .is_some_and(|caps| caps.transmit && !caps.shared_without_init)
+            && self.health.tx_armed
+            && self.health.bus.state == BusState::ErrorActive
+            && self.health.bus.chip_state_reports > 0
+            && self.health.bus.error_frames == 0
+            && self.health.driver_overflow_reports == 0
+            && self.health.rejected_frames == 0
+            && self.health.tx_reports_dropped == 0
+            && self.health.received_frames == self.health.submitted_frames
+            && self.capture_loss == 0
+    }
+
+    fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
+        if !self.healthy() || !self.queue_empty {
+            return None;
+        }
+        let sequence = self.health.drained_sequence(after_poll)?;
+        (delivered == Some(sequence)).then_some(sequence)
+    }
+}
+
+struct Pending {
+    started: Duration,
+    first_poll: Option<u64>,
+}
+
+pub(crate) struct Controller {
+    context: Option<Context>,
+    last_sequence: Option<u64>,
+    loss: bool,
+    heartbeat: [Option<(Heartbeat, Duration)>; 127],
+    seen_sdo: [bool; 127],
+    request: Option<SdoRequest>,
+    pending: Option<Pending>,
+    read: Option<PhysicalRead>,
+    final_drain: Option<(Duration, u64)>,
+    verified: Option<Arc<VerifiedTransfer>>,
+    refusal: Option<String>,
+    dirty: bool,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            context: None,
+            last_sequence: None,
+            loss: false,
+            heartbeat: [None; 127],
+            seen_sdo: [false; 127],
+            request: None,
+            pending: None,
+            read: None,
+            final_drain: None,
+            verified: None,
+            refusal: None,
+            dirty: false,
+        }
+    }
+}
+
+impl Controller {
+    pub fn update_context(&mut self, context: Context) {
+        self.loss |= context.capture_loss != 0
+            || context.health.driver_overflow_reports != 0
+            || context.health.rejected_frames != 0
+            || context.health.tx_reports_dropped != 0
+            || context.health.bus.error_frames != 0;
+        self.context = Some(context);
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+            || self.read.as_ref().is_some_and(|read| {
+                matches!(read.state(), State::InProgress(_) | State::AwaitingDrain(_))
+            })
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn snapshot(&self) -> SdoStatus {
+        let phase = if let Some(reason) = &self.refusal {
+            SdoPhase::Failed(reason.clone())
+        } else if self.pending.is_some() {
+            SdoPhase::Preparing
+        } else if let Some(read) = &self.read {
+            match read.state() {
+                State::InProgress(status) => SdoPhase::Active(format!("{status:?}")),
+                State::AwaitingDrain(_) => SdoPhase::AwaitingDrain,
+                State::Failed(error) => SdoPhase::Failed(format!("{error:?}")),
+                State::Verified(_) => self.verified.as_ref().map_or_else(
+                    || SdoPhase::Failed("Missing immutable hardware evidence".into()),
+                    |result| SdoPhase::Verified(Arc::clone(result)),
+                ),
+                State::Acknowledged { .. } => self.verified.as_ref().map_or_else(
+                    || SdoPhase::Failed("Missing immutable download evidence".into()),
+                    |result| SdoPhase::Acknowledged(Arc::clone(result)),
+                ),
+            }
+        } else {
+            SdoPhase::Idle
+        };
+        SdoStatus {
+            plan: self.request.map(|request| request.plan),
+            phase,
+            used: self.read.is_some(),
+        }
+    }
+
+    pub fn begin(
+        &mut self,
+        mut request: SdoRequest,
+        armed: bool,
+        other_jobs: bool,
+        scheduler: &TxScheduler,
+        now: Duration,
+    ) -> Result<(), String> {
+        if self.busy() || self.read.is_some() {
+            return Err(
+                "One admitted CANopen operation per capture; restart capture for another".into(),
+            );
+        }
+        self.request = Some(request);
+        self.refusal = None;
+        self.dirty = true;
+        let result = (|| {
+            if !request.exclusive_bench {
+                return Err("Explicit exclusive CANopen bench confirmation required");
+            }
+            if request.plan.is_write() && !request.write_confirmed {
+                return Err("Separate write confirmation required");
+            }
+            if !armed {
+                return Err("Transmission is not armed");
+            }
+            let context = self
+                .context
+                .ok_or("Single physical CAN channel required (relay not supported)")?;
+            let endpoint = request.plan.endpoint();
+            if endpoint.source != context.source || endpoint.channel != context.channel {
+                return Err("SDO target does not belong to this capture");
+            }
+            if !(Duration::from_millis(100)..=Duration::from_secs(10))
+                .contains(&request.heartbeat_timeout)
+            {
+                return Err("Invalid heartbeat timeout");
+            }
+            if other_jobs
+                || scheduler.stats().requested != 0
+                || scheduler.pending_requests() != 0
+                || !scheduler.active_jobs().is_empty()
+            {
+                return Err("SDO requires no preceding or active local TX in this capture");
+            }
+            if self.loss || self.seen_sdo[usize::from(endpoint.node.get() - 1)] {
+                return Err("Capture loss or preceding SDO traffic; restart on a quiet bench");
+            }
+            request.plan = request.plan.with_generation(context.generation);
+            Ok(())
+        })();
+        if let Err(reason) = result {
+            self.refusal = Some(reason.into());
+            return Err(reason.into());
+        }
+        self.request = Some(request);
+        self.pending = Some(Pending {
+            started: now,
+            first_poll: None,
+        });
+        Ok(())
+    }
+
+    fn auth(request: SdoRequest, armed: bool) -> TxAuthorization {
+        TxAuthorization::new([request.plan.endpoint().channel]).with_allow_physical(armed)
+    }
+
+    fn live<'a>(&self, request: SdoRequest, tx: &'a TxAuthorization, now: Duration) -> Live<'a> {
+        let endpoint = request.plan.endpoint();
+        let state = self.fresh_state(request, now);
+        Live {
+            device: Authorization {
+                endpoint,
+                permission: if request.plan.is_write() && request.write_confirmed {
+                    Permission::ReadWrite
+                } else {
+                    Permission::ReadOnly
+                },
+                state,
+            },
+            revision: endpoint.generation,
+            transmit: tx,
+        }
+    }
+
+    fn fresh_state(&self, request: SdoRequest, now: Duration) -> Option<Heartbeat> {
+        self.heartbeat[usize::from(request.plan.endpoint().node.get() - 1)]
+            .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
+            .map(|(state, _)| state)
+    }
+
+    fn ready_state(plan: Plan, state: Option<Heartbeat>) -> bool {
+        if plan.is_write() {
+            state == Some(Heartbeat::PreOperational)
+        } else {
+            matches!(
+                state,
+                Some(Heartbeat::Operational | Heartbeat::PreOperational)
+            )
+        }
+    }
+
+    pub fn reject(&mut self, reason: &str, scheduler: &mut TxScheduler) {
+        self.pending = None;
+        if let Some(read) = &mut self.read {
+            read.cancel(scheduler);
+        }
+        self.refusal = Some(reason.into());
+        self.dirty = true;
+    }
+
+    pub fn cancel(&mut self, scheduler: &mut TxScheduler) {
+        if self.busy() {
+            self.reject(
+                "Cancelled by central stop, disarm or capture shutdown",
+                scheduler,
+            );
+        }
+    }
+
+    pub fn tick(&mut self, scheduler: &mut TxScheduler, armed: bool, now: Duration) {
+        if !self.busy() {
+            return;
+        }
+        self.dirty = true;
+        let Some(request) = self.request else {
+            self.reject("Missing operation selection", scheduler);
+            return;
+        };
+        let Some(context) = self.context else {
+            self.reject("Physical capture context lost", scheduler);
+            return;
+        };
+        if !armed || self.loss {
+            self.reject("Transmission disarmed or capture evidence lost", scheduler);
+            return;
+        }
+        let auth = Self::auth(request, armed);
+        let live = self.live(request, &auth, now);
+        if let Some(pending) = &mut self.pending {
+            let first_poll = *pending
+                .first_poll
+                .get_or_insert(context.health.rx_drain.empty_polls);
+            let elapsed = now.saturating_sub(pending.started);
+            if elapsed >= PREFLIGHT_LIMIT {
+                self.reject("Preflight timed out: require fresh heartbeat, exclusive healthy channel and drained capture", scheduler);
+                return;
+            }
+            if self.seen_sdo[usize::from(request.plan.endpoint().node.get() - 1)]
+                || context.health.tx_accepted != 0
+                || context.health.tx_failed != 0
+                || scheduler.stats().requested != 0
+                || scheduler.pending_requests() != 0
+                || !scheduler.active_jobs().is_empty()
+            {
+                self.reject("SDO route busy or previous local TX observed", scheduler);
+                return;
+            }
+            if elapsed < QUIET_WINDOW || !Self::ready_state(request.plan, live.device.state) {
+                return;
+            }
+            let Some(sequence) = context.drained(first_poll, self.last_sequence) else {
+                return;
+            };
+            let config = Config {
+                endpoint: request.plan.endpoint(),
+                max_payload: MAX_READ_BYTES,
+                confirmation_timeout: Duration::from_millis(750),
+                response_timeout: Duration::from_millis(750),
+                transfer_timeout: Duration::from_secs(30),
+            };
+            match PhysicalRead::start(request.plan, config, live, scheduler, now, sequence) {
+                Ok(read) => {
+                    self.read = Some(read);
+                    self.pending = None;
+                }
+                Err(error) => {
+                    self.reject(&format!("SDO admission: {error:?}"), scheduler);
+                    return;
+                }
+            }
+        }
+        if !context.healthy() {
+            self.reject(
+                "Physical controller health or exclusive TX permission lost",
+                scheduler,
+            );
+            return;
+        }
+        let Some(read) = &mut self.read else {
+            return;
+        };
+        if read.drive(live, scheduler, now).is_err() {
+            return;
+        }
+        if matches!(read.state(), State::AwaitingDrain(_)) {
+            let (started, poll) = *self
+                .final_drain
+                .get_or_insert((now, context.health.rx_drain.empty_polls));
+            if now.saturating_sub(started) >= FINAL_DRAIN_LIMIT {
+                self.reject("Final hardware and subscriber drain timed out", scheduler);
+                return;
+            }
+            if let Some(sequence) = context.drained(poll, self.last_sequence) {
+                if read.verify_drained(sequence, live, scheduler, now).is_ok() {
+                    if let Some(echo) = read.final_echo() {
+                        self.verified = match read.state() {
+                            State::Verified(result) => Some(Arc::new(VerifiedTransfer {
+                                bytes: result.bytes.to_vec(),
+                                interpretation: result.interpretation,
+                                completion: result.completion,
+                                echo,
+                            })),
+                            State::Acknowledged { plan, completion } => {
+                                Some(Arc::new(VerifiedTransfer {
+                                    bytes: plan.bytes().to_vec(),
+                                    interpretation: Interpretation::Scalar(plan.value()),
+                                    completion,
+                                    echo,
+                                }))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Must receive the original requests before conversion to desktop
+    /// emissions. Reserved-route rejection never falls through to the bridge.
+    pub fn dispatch(
+        &mut self,
+        request: &TxRequest,
+        scheduler: &mut TxScheduler,
+        armed: bool,
+        now: Duration,
+    ) -> bool {
+        if self.read.is_none() {
+            return true;
+        }
+        let Some(selection) = self.request else {
+            return false;
+        };
+        let auth = Self::auth(selection, armed);
+        let live = self.live(selection, &auth, now);
+        let Some(read) = &mut self.read else {
+            return true;
+        };
+        match read.dispatch(request, live, scheduler, now) {
+            Ok(Routed::Unrelated)
+            | Ok(Routed::Endpoint {
+                result: Dispatch::Authorized,
+                ..
+            }) => true,
+            _ => {
+                self.dirty = true;
+                false
+            }
+        }
+    }
+
+    /// Consume every report owned by SDO, including retired requests.
+    /// No generic confirmation is allowed for these request IDs.
+    pub fn report(
+        &mut self,
+        id: RequestId,
+        result: Result<(), TxFailure>,
+        scheduler: &mut TxScheduler,
+        armed: bool,
+        now: Duration,
+    ) -> bool {
+        if self.read.as_ref().is_none_or(|read| !read.owns_request(id)) {
+            return false;
+        }
+        let selection = self.request.expect("registered read selection");
+        let auth = Self::auth(selection, armed);
+        let live = self.live(selection, &auth, now);
+        let read = self.read.as_mut().expect("owned request");
+        let _ = read.driver_report(id, result, live, scheduler, now);
+        self.dirty = true;
+        true
+    }
+
+    /// Track original source order and passive preflight evidence independent
+    /// of panel visibility, then feed exact observations to the active read.
+    pub fn observe(
+        &mut self,
+        frames: &[Observed<CanFrame>],
+        scheduler: &mut TxScheduler,
+        armed: bool,
+        now: Duration,
+    ) {
+        let Some(context) = self.context else {
+            return;
+        };
+        for frame in frames {
+            if frame.id.source != context.source || frame.channel != context.channel {
+                self.loss = true;
+                continue;
+            }
+            let expected = self
+                .last_sequence
+                .map_or(Some(0), |last| last.checked_add(1));
+            self.loss |= expected != Some(frame.id.sequence)
+                || frame.timestamp.origin != TimestampOrigin::Hardware
+                || frame.timestamp.quality == TimestampQuality::Discontinuous;
+            self.last_sequence = Some(frame.id.sequence);
+            if !frame.value.id().is_extended() {
+                let id = frame.value.id().raw();
+                if let Some(node) = match id {
+                    0x601..=0x67f => Some(id - 0x601),
+                    0x581..=0x5ff => Some(id - 0x581),
+                    _ => None,
+                } {
+                    self.seen_sdo[node as usize] = true;
+                }
+                if id == 0 || (0x701..=0x77f).contains(&id) {
+                    match canopen::decode(&frame.value) {
+                        Ok(Some(Message::Heartbeat(node, state)))
+                            if frame.direction == EventDirection::Rx =>
+                        {
+                            self.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
+                        }
+                        Ok(Some(Message::Nmt(target, _))) => match target {
+                            NmtTarget::All => self.heartbeat.fill(None),
+                            NmtTarget::Node(node) => {
+                                self.heartbeat[usize::from(node.get() - 1)] = None;
+                            }
+                        },
+                        Err(_) => {
+                            // A malformed heartbeat/NMT cannot preserve readiness.
+                            self.heartbeat.fill(None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.loss && self.busy() {
+                self.reject("Capture sequence or timestamp evidence lost", scheduler);
+                continue;
+            }
+            if !self.busy() || self.read.is_none() {
+                continue;
+            }
+            let selection = self.request.expect("registered read selection");
+            if !Self::ready_state(selection.plan, self.fresh_state(selection, now)) {
+                self.reject("Required fresh heartbeat state lost", scheduler);
+                continue;
+            }
+            let node = u32::from(selection.plan.endpoint().node.get());
+            let id = frame.value.id().raw();
+            if frame.value.id().is_extended()
+                || (id != 0x580 + node && id != 0x600 + node && id != 0x700 + node)
+            {
+                continue;
+            }
+            let auth = Self::auth(selection, armed);
+            let live = self.live(selection, &auth, now);
+            let read = self.read.as_mut().expect("active read");
+            let _ = read.observe(context.generation, frame, live, scheduler, now);
+            self.dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hardware_source::{BridgeChannel, TxBackend, TxBridge},
+        send_engine::{PhysicalChannel, RowJob, Schedule, TxCommand, TxEngine, TxTarget},
+    };
+    use canexus_core::{
+        can::{CanFrameFlags, CanId},
+        canopen::{dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId},
+        event::RawEventId,
+        time::{ClockDomainId, EventTimestamp, TimestampResolution},
+    };
+    use canexus_hardware::{
+        worker::{TxFault, TxReport},
+        BusHealth, ChannelCaps,
+    };
+    use std::{cell::RefCell, collections::VecDeque, time::Instant};
+
+    const SOURCE: SourceId = SourceId::new(1);
+    const CHANNEL: ChannelId = ChannelId::new(2);
+    const GENERATION: u64 = 9;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    fn request() -> SdoRequest {
+        SdoRequest {
+            plan: ReadPlan::raw(
+                Endpoint {
+                    source: SOURCE,
+                    channel: CHANNEL,
+                    node: NodeId::new(3).unwrap(),
+                    generation: 0,
+                },
+                Address::new(0x2000, 0),
+            )
+            .unwrap()
+            .into(),
+            heartbeat_timeout: ms(1000),
+            exclusive_bench: true,
+            write_confirmed: false,
+        }
+    }
+
+    fn frame(id: u16, data: &[u8]) -> CanFrame {
+        CanFrame::new(
+            CanId::standard(id).unwrap(),
+            CanFrameFlags::CLASSIC,
+            u8::try_from(data.len()).unwrap(),
+            data,
+        )
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        armed: bool,
+        queued: VecDeque<(RequestId, CanFrame)>,
+        reports: VecDeque<TxReport>,
+    }
+
+    impl TxBackend for RefCell<Mock> {
+        fn arm(&self) -> Result<(), TxFault> {
+            self.borrow_mut().armed = true;
+            Ok(())
+        }
+
+        fn disarm(&self) {
+            self.borrow_mut().armed = false;
+        }
+
+        fn is_armed(&self) -> bool {
+            self.borrow().armed
+        }
+
+        fn submit(&self, request: RequestId, frame: CanFrame) -> Result<(), TxFault> {
+            let mut state = self.borrow_mut();
+            if !state.armed {
+                return Err(TxFault::Disarmed);
+            }
+            state.queued.push_back((request, frame));
+            Ok(())
+        }
+
+        fn withdraw_stale(&self, pending: &mut dyn FnMut(RequestId) -> bool) -> usize {
+            let mut state = self.borrow_mut();
+            let before = state.queued.len();
+            state.queued.retain(|(id, _)| pending(*id));
+            before - state.queued.len()
+        }
+
+        fn take_reports(&self, max: usize) -> Vec<TxReport> {
+            let mut state = self.borrow_mut();
+            let count = max.min(state.reports.len());
+            state.reports.drain(..count).collect()
+        }
+    }
+
+    struct Fixture {
+        engine: TxEngine,
+        bridge: TxBridge<RefCell<Mock>>,
+        health: Health,
+        next: u64,
+        loss: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut engine = TxEngine::with_target(&TxTarget::Physical {
+                channels: vec![PhysicalChannel {
+                    channel: CHANNEL.get(),
+                    label: "fixture".into(),
+                    transmit: true,
+                }],
+            });
+            let bridge = TxBridge::with_channels(vec![BridgeChannel {
+                channel: CHANNEL.get(),
+                label: "fixture".into(),
+                transmit: true,
+                backend: RefCell::new(Mock::default()),
+            }]);
+            bridge.apply(&mut engine, TxCommand::Arm(true), Duration::ZERO);
+            let health = Health {
+                phase: Phase::Running,
+                caps: Some(ChannelCaps {
+                    transmit: true,
+                    shared_without_init: false,
+                }),
+                bus: BusHealth {
+                    state: BusState::ErrorActive,
+                    chip_state_reports: 1,
+                    ..BusHealth::default()
+                },
+                ..Health::default()
+            };
+            let mut fixture = Self {
+                engine,
+                bridge,
+                health,
+                next: 0,
+                loss: 0,
+            };
+            fixture.refresh();
+            fixture.observe(EventDirection::Rx, frame(0x703, &[127]), 0);
+            fixture.empty_poll();
+            fixture
+        }
+
+        fn refresh(&mut self) {
+            self.health.tx_armed = self.bridge.backend().is_armed();
+            self.engine.update_canopen_context(Context {
+                source: SOURCE,
+                channel: CHANNEL,
+                generation: GENERATION,
+                health: self.health,
+                queue_empty: self.bridge.backend().borrow().queued.is_empty(),
+                capture_loss: self.loss,
+            });
+        }
+
+        fn observe(&mut self, direction: EventDirection, value: CanFrame, at: u64) {
+            let event = Observed {
+                id: RawEventId {
+                    source: SOURCE,
+                    sequence: self.next,
+                },
+                channel: CHANNEL,
+                timestamp: EventTimestamp::new(
+                    at,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1_000_000, 1).unwrap(),
+                    TimestampOrigin::Hardware,
+                    TimestampQuality::Uncorrelated,
+                ),
+                direction,
+                value,
+            };
+            self.health.last_received_sequence = Some(self.next);
+            self.next += 1;
+            self.health.received_frames = self.next;
+            self.health.submitted_frames = self.next;
+            self.engine.feed_frames(&[event], ms(at));
+        }
+
+        fn empty_poll(&mut self) {
+            self.health.rx_drain.empty_polls += 1;
+            self.health.rx_drain.through_sequence = self.health.last_received_sequence;
+        }
+
+        fn start(&mut self) {
+            self.engine.apply(TxCommand::CanopenSdo(request()), ms(0));
+            self.tick(0);
+        }
+
+        fn tick(&mut self, now: u64) {
+            self.refresh();
+            let emissions = self.engine.step(ms(now), 16);
+            self.bridge.execute(&mut self.engine, emissions, ms(now));
+        }
+
+        fn admit(&mut self) {
+            self.start();
+            self.empty_poll();
+            self.tick(250);
+            assert_eq!(self.bridge.backend().borrow().queued.len(), 1);
+        }
+
+        fn accept(&mut self, now: u64) -> CanFrame {
+            let (request, frame) = self
+                .bridge
+                .backend()
+                .borrow_mut()
+                .queued
+                .pop_front()
+                .unwrap();
+            self.bridge
+                .backend()
+                .borrow_mut()
+                .reports
+                .push_back(TxReport {
+                    request,
+                    at: Instant::now(),
+                    result: Ok(()),
+                });
+            self.health.tx_accepted += 1;
+            self.bridge.pump_reports(&mut self.engine, ms(now));
+            frame
+        }
+
+        fn candidate(&mut self) {
+            self.admit();
+            let request = self.accept(251);
+            assert_eq!(self.engine.snapshot().totals.pending, 1);
+            self.observe(EventDirection::Tx, request, 252);
+            self.observe(
+                EventDirection::Rx,
+                frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+                253,
+            );
+            assert_eq!(
+                self.engine.snapshot().canopen.phase,
+                SdoPhase::AwaitingDrain
+            );
+            self.tick(254);
+        }
+    }
+
+    #[test]
+    fn read_uses_actual_bridge_and_requires_fresh_preflight_and_final_drain() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.empty_poll();
+        fixture.tick(251);
+        let sent = fixture.accept(252);
+        assert_eq!(sent.data(), &[0x40, 0, 0x20, 0, 0, 0, 0, 0]);
+        assert_eq!(fixture.engine.snapshot().totals.pending, 1);
+        fixture.observe(EventDirection::Tx, sent, 253);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+            254,
+        );
+        fixture.tick(255);
+        fixture.tick(256);
+        assert_eq!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::AwaitingDrain
+        );
+        // Driver has drained a newer frame, but the subscriber has not yet
+        // delivered that sequence. A driver-empty report alone is insufficient.
+        fixture.health.last_received_sequence = Some(fixture.next);
+        fixture.health.received_frames += 1;
+        fixture.health.submitted_frames += 1;
+        fixture.empty_poll();
+        fixture.tick(257);
+        assert_eq!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::AwaitingDrain
+        );
+        fixture.observe(EventDirection::Rx, frame(0x123, &[1]), 258);
+        fixture.tick(259);
+        let status = fixture.engine.snapshot();
+        let SdoPhase::Verified(result) = status.canopen.phase else {
+            panic!("expected verified physical read");
+        };
+        assert_eq!(result.bytes, [42]);
+        assert_eq!(result.completion.response.event.sequence, 2);
+        assert_eq!(result.echo.id.sequence, 1);
+        assert_eq!(
+            status.canopen.plan.unwrap().endpoint().generation,
+            GENERATION
+        );
+        assert_eq!(status.totals.pending, 0);
+        assert_eq!(
+            status
+                .log
+                .iter()
+                .filter(|entry| entry.text.contains("confirmed #"))
+                .count(),
+            1
+        );
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(request()), ms(260));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Verified(_)
+        ));
+        assert!(fixture.engine.step(ms(261), 16).is_empty());
+    }
+
+    #[test]
+    fn stop_all_withdraws_unclaimed_sdo_from_actual_bridge_queue() {
+        let mut fixture = Fixture::new();
+        fixture.admit();
+        fixture
+            .bridge
+            .apply(&mut fixture.engine, TxCommand::StopAll, ms(251));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert_eq!(fixture.engine.snapshot().totals.pending, 0);
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Failed(_)
+        ));
+        fixture.tick(252);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn loss_disarm_or_stopped_capture_invalidates_provisional_response() {
+        for case in 0..3 {
+            let mut fixture = Fixture::new();
+            fixture.candidate();
+            fixture.empty_poll();
+            match case {
+                0 => fixture.loss = 1,
+                1 => fixture
+                    .bridge
+                    .apply(&mut fixture.engine, TxCommand::Arm(false), ms(255)),
+                _ => fixture
+                    .engine
+                    .dispose(canexus_core::transmit::DisposeReason::AdapterDisconnected),
+            }
+            fixture.tick(256);
+            assert!(matches!(
+                fixture.engine.snapshot().canopen.phase,
+                SdoPhase::Failed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn competing_master_and_missing_arm_fail_without_transmitting() {
+        let mut fixture = Fixture::new();
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
+            0,
+        );
+        fixture.start();
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Failed(_)
+        ));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+
+        let mut fixture = Fixture::new();
+        fixture
+            .bridge
+            .apply(&mut fixture.engine, TxCommand::Arm(false), ms(0));
+        fixture.start();
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Failed(_)
+        ));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn ordinary_tx_is_refused_during_preflight_and_reserved_route_after_read() {
+        let mut fixture = Fixture::new();
+        let job = RowJob::Frame {
+            channel: CHANNEL,
+            frame: frame(0x603, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]),
+            schedule: Schedule::OneShot,
+        };
+        fixture.start();
+        fixture.engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job.clone(),
+            },
+            ms(0),
+        );
+        assert!(fixture.engine.row_error(1).is_some());
+        fixture.empty_poll();
+        fixture.tick(250);
+        let sent = fixture.accept(251);
+        fixture.observe(EventDirection::Tx, sent, 252);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
+            253,
+        );
+        fixture.tick(254);
+        fixture.empty_poll();
+        fixture.tick(255);
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Verified(_)
+        ));
+        fixture
+            .engine
+            .apply(TxCommand::Start { row: 2, job }, ms(256));
+        fixture.tick(257);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert_eq!(fixture.engine.snapshot().totals.pending, 0);
+    }
+
+    #[test]
+    fn unknown_bus_health_cannot_admit_read() {
+        let mut fixture = Fixture::new();
+        fixture.health.bus.state = BusState::Unknown;
+        fixture.start();
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.tick(3000);
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            SdoPhase::Failed(_)
+        ));
+    }
+
+    fn write_request() -> SdoRequest {
+        use canexus_core::canopen::{
+            eds::{Description, Format, Limits},
+            tools::live_write::WritePlan,
+        };
+        let mut request = request();
+        let endpoint = request.plan.endpoint();
+        let description = Description::parse(
+            include_bytes!("../canopen_fixture.eds"),
+            Format::Eds,
+            Some(endpoint.node),
+            Limits::default(),
+        )
+        .unwrap();
+        request.plan = Plan::Write(
+            WritePlan::described(endpoint, &description, Address::new(0x2000, 0), "42").unwrap(),
+        );
+        request.write_confirmed = true;
+        request
+    }
+
+    #[test]
+    fn typed_download_through_actual_bridge_shows_only_acknowledgement() {
+        let mut fixture = Fixture::new();
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        let sent = fixture.accept(251);
+        assert_eq!(sent.data(), &[0x23, 0, 0x20, 0, 42, 0, 0, 0]);
+        assert_eq!(fixture.engine.snapshot().totals.pending, 1);
+        fixture.observe(EventDirection::Tx, sent, 252);
+        fixture.observe(
+            EventDirection::Rx,
+            frame(0x583, &[0x60, 0, 0x20, 0, 0, 0, 0, 0]),
+            253,
+        );
+        fixture.tick(254);
+        assert_eq!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::AwaitingDrain
+        );
+        fixture.empty_poll();
+        fixture.tick(255);
+        let SdoPhase::Acknowledged(result) = fixture.engine.canopen_status().phase else {
+            panic!("expected drained write acknowledgement, not readback");
+        };
+        assert_eq!(result.bytes, [42, 0, 0, 0]);
+    }
+
+    #[test]
+    fn download_without_separate_confirmation_or_preoperational_state_does_not_send() {
+        let mut fixture = Fixture::new();
+        let mut request = write_request();
+        request.write_confirmed = false;
+        fixture.engine.apply(TxCommand::CanopenSdo(request), ms(0));
+        fixture.tick(0);
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+
+        let mut fixture = Fixture::new();
+        fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 0);
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        fixture.tick(3000);
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn changing_heartbeat_state_withdraws_queued_download() {
+        let mut fixture = Fixture::new();
+        fixture
+            .engine
+            .apply(TxCommand::CanopenSdo(write_request()), ms(0));
+        fixture.tick(0);
+        fixture.empty_poll();
+        fixture.tick(250);
+        assert_eq!(fixture.bridge.backend().borrow().queued.len(), 1);
+        fixture.observe(EventDirection::Rx, frame(0x703, &[5]), 251);
+        fixture.tick(252);
+        assert!(fixture.bridge.backend().borrow().queued.is_empty());
+        assert!(matches!(
+            fixture.engine.canopen_status().phase,
+            SdoPhase::Failed(_)
+        ));
+    }
+}
