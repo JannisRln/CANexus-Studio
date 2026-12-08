@@ -126,7 +126,7 @@ impl ProcessorInfo {
             && (!spec.timestamp || self.properties & 0x10 != 0)
     }
 
-    const fn max_pid(self) -> u8 {
+    pub(super) const fn max_pid(self) -> u8 {
         if self.properties & 0x40 != 0 {
             0x7b
         } else {
@@ -301,6 +301,7 @@ pub struct Decoder<'a> {
     table: [Option<(usize, usize)>; PID_COUNT],
     started: [bool; PID_COUNT],
     running: [bool; PID_COUNT],
+    active: usize,
     failed: bool,
 }
 
@@ -368,6 +369,7 @@ impl<'a> Decoder<'a> {
             table: [None; PID_COUNT],
             started: [false; PID_COUNT],
             running: [false; PID_COUNT],
+            active: 0,
             failed: false,
         })
     }
@@ -376,6 +378,7 @@ impl<'a> Decoder<'a> {
     pub fn invalidate(&mut self) {
         self.failed = true;
         self.running.fill(false);
+        self.active = 0;
     }
 
     #[must_use]
@@ -414,6 +417,7 @@ impl<'a> Decoder<'a> {
         }
         self.started[index] = true;
         self.running[index] = true;
+        self.active += 1;
         Ok(())
     }
 
@@ -448,7 +452,10 @@ impl<'a> Decoder<'a> {
                     .iter()
                     .position(|layout| layout.spec.list == list)
                 {
-                    self.running[index] = false;
+                    if self.running[index] {
+                        self.running[index] = false;
+                        self.active -= 1;
+                    }
                     self.started[index] = true;
                 }
                 return Ok(None);
@@ -469,7 +476,7 @@ impl<'a> Decoder<'a> {
             Outcome::Unsolicited(UnsolicitedKind::Data) => {}
             _ => return Ok(None),
         }
-        if !self.running.iter().any(|&running| running) {
+        if self.active == 0 {
             return Ok(None);
         }
         let pid = packet[0];

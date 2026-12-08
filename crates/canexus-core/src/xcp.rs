@@ -16,6 +16,9 @@ pub mod can_lifecycle;
 /// Shared CAN host routing for independent XCP owners.
 pub mod can_host;
 
+/// Predefined DAQ control and typed CAN DTO measurement decoding.
+pub mod daq;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 
@@ -128,6 +131,7 @@ pub enum CommandKind {
     ShortUpload,
     SetMta,
     Download,
+    Daq(daq::Control),
 }
 
 /// Fixed-capacity outgoing CTO. No transport header or padding is included.
@@ -164,6 +168,7 @@ enum Pending {
     Read { bytes: usize },
     SetMta,
     Download,
+    Daq(daq::Control),
 }
 
 impl Pending {
@@ -177,6 +182,7 @@ impl Pending {
             Self::Read { .. } => CommandKind::ShortUpload,
             Self::SetMta => CommandKind::SetMta,
             Self::Download => CommandKind::Download,
+            Self::Daq(control) => CommandKind::Daq(control),
         }
     }
 }
@@ -220,6 +226,8 @@ pub enum Response<'a> {
     WritePrepared,
     /// The ECU positively acknowledged the single DOWNLOAD command.
     Written,
+    /// A positive DAQ control or discovery reply.
+    Daq(daq::Reply),
     /// The ECU rejected the command; retain the raw error code.
     Rejected {
         command: CommandKind,
@@ -265,6 +273,8 @@ pub enum Error {
     MismatchNotAcknowledged,
     WriteContextChanged,
     CalibrationUnavailable,
+    DaqUnavailable,
+    DaqConfigurationUnverified,
     MisalignedWrite,
     WriteTooLarge {
         requested: usize,
@@ -321,6 +331,8 @@ pub struct Session {
     pending: Option<Pending>,
     identity_remaining: usize,
     prepared_write: Option<PreparedWrite>,
+    daq_processor: Option<daq::ProcessorInfo>,
+    daq_mode: Option<daq::ListMode>,
     transport_max_cto: u8,
     transport_max_dto: u16,
     padding: Padding,
@@ -340,6 +352,8 @@ impl Session {
             pending: None,
             identity_remaining: 0,
             prepared_write: None,
+            daq_processor: None,
+            daq_mode: None,
             transport_max_cto: max_cto,
             transport_max_dto: max_dto,
             padding,
@@ -372,6 +386,30 @@ impl Session {
         self.ensure_idle()?;
         self.connection()?;
         Ok(self.start(Pending::Status, [0xfd, 0, 0, 0, 0, 0, 0, 0], 1))
+    }
+
+    /// Queries DAQ capabilities or controls an explicitly verified predefined
+    /// acquisition list. Starting requires current processor evidence and a
+    /// matching immediately preceding GET_DAQ_LIST_MODE reply. The trusted
+    /// owner must validate the actual list layout and authorization separately.
+    pub fn daq_control(&mut self, control: daq::Control) -> Result<Command, Error> {
+        self.ensure_idle()?;
+        let info = self.connection()?;
+        if info.resources & daq::RESOURCE == 0 {
+            return Err(Error::DaqUnavailable);
+        }
+        if let daq::Control::StartList(spec) = control {
+            if !self.daq_processor.is_some_and(|processor| processor.supports(spec))
+                || !self.daq_mode.is_some_and(|mode| mode.matches(spec))
+            {
+                return Err(Error::DaqConfigurationUnverified);
+            }
+        }
+        if control == daq::Control::ProcessorInfo {
+            self.daq_processor = None;
+        }
+        let (bytes, len) = control.request(info.byte_order);
+        Ok(self.start(Pending::Daq(control), bytes, len))
     }
 
     /// Requests descriptive ID 0 or a configured vendor-specific ID (128..=255).
@@ -530,6 +568,8 @@ impl Session {
         self.pending = None;
         self.identity_remaining = 0;
         self.prepared_write = None;
+        self.daq_processor = None;
+        self.daq_mode = None;
         self.state = State::RecoveryRequired;
     }
 
@@ -552,8 +592,20 @@ impl Session {
             Ok(response) => {
                 self.pending = None;
                 match response {
-                    Response::Connected(info) => self.state = State::Connected(*info),
-                    Response::Disconnected => self.state = State::Disconnected,
+                    Response::Connected(info) => {
+                        self.state = State::Connected(*info);
+                        self.daq_processor = None;
+                        self.daq_mode = None;
+                    }
+                    Response::Disconnected => {
+                        self.state = State::Disconnected;
+                        self.daq_processor = None;
+                        self.daq_mode = None;
+                    }
+                    Response::Daq(daq::Reply::Processor(info)) => {
+                        self.daq_processor = Some(*info);
+                    }
+                    Response::Daq(daq::Reply::Mode(mode)) => self.daq_mode = Some(*mode),
                     Response::Identification {
                         data: Identification::Deferred { bytes },
                         ..
@@ -602,6 +654,7 @@ impl Session {
             self.identity_remaining = 0;
         }
         self.prepared_write = None;
+        self.daq_mode = None;
         self.pending = Some(pending);
         command
     }
@@ -740,6 +793,16 @@ impl Session {
             Pending::Download => {
                 self.check_response_length(packet, 1, maximum)?;
                 Ok(Response::Written)
+            }
+            Pending::Daq(control) => {
+                self.check_response_length(packet, control.response_len(), maximum)?;
+                let reply = control.reply(packet, self.connection()?.byte_order);
+                if let daq::Reply::Started { first_pid, .. } = reply {
+                    if !self.daq_processor.is_some_and(|processor| first_pid <= processor.max_pid()) {
+                        return Err(Error::UnexpectedResponse);
+                    }
+                }
+                Ok(Response::Daq(reply))
             }
             Pending::Read { bytes } => {
                 let offset = self.connection()?.granularity.bytes();
