@@ -294,9 +294,7 @@ fn active_transfer_round_trip_with_confirmed_flow_and_block_size() {
     let tx = registry
         .open::<Isotp>(CONTRACT_VERSION, transmit(&payload))
         .unwrap();
-    let rx = registry
-        .open::<Isotp>(CONTRACT_VERSION, receive())
-        .unwrap();
+    let rx = registry.open::<Isotp>(CONTRACT_VERSION, receive()).unwrap();
 
     // Twenty bytes use FF + two CFs. Block size one requires two CTS frames.
     for frame_index in 0..3 {
@@ -355,9 +353,7 @@ fn active_gap_cancels_proposals_and_timeout_is_inclusive() {
     assert_eq!(sender.abort_gap(), None);
     assert_eq!(sender.poll(NOW), Err(Error::Transmit(TxError::Cancelled)));
 
-    let rx = registry
-        .open::<Isotp>(CONTRACT_VERSION, receive())
-        .unwrap();
+    let rx = registry.open::<Isotp>(CONTRACT_VERSION, receive()).unwrap();
     let receiver = registry.get_mut::<Isotp>(rx).unwrap();
     let ff = classic(0x700, &[0x10, 9, 1, 2, 3, 4, 5, 6]);
     assert!(matches!(
@@ -372,15 +368,10 @@ fn active_gap_cancels_proposals_and_timeout_is_inclusive() {
             total: 9,
         })
     );
-    assert_eq!(
-        receiver.poll(NOW),
-        Err(Error::Receive(RxError::CaptureGap))
-    );
+    assert_eq!(receiver.poll(NOW), Err(Error::Receive(RxError::CaptureGap)));
 
     registry.close(rx).unwrap();
-    let rx = registry
-        .open::<Isotp>(CONTRACT_VERSION, receive())
-        .unwrap();
+    let rx = registry.open::<Isotp>(CONTRACT_VERSION, receive()).unwrap();
     let receiver = registry.get_mut::<Isotp>(rx).unwrap();
     receiver.observe(&event(route(), ff), NOW).unwrap();
     assert_eq!(
