@@ -296,7 +296,7 @@ impl BusEventRecorder {
 
     /// Fences the queue and waits for durable sealing with a bounded timeout.
     pub fn finish(mut self, timeout: Duration) -> io::Result<u64> {
-        self.sender.take();
+        drop(self.sender.take());
         self.result
             .recv_timeout(timeout)
             .map_err(|error| io::Error::other(format!("bus event worker: {error}")))?
@@ -309,9 +309,10 @@ mod tests {
 
     #[test]
     fn typed_events_roundtrip_without_losing_metadata() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = std::env::temp_dir().join(format!("canexus-bus-events-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
         let budget = BatchBudget::new(1_048_576);
-        let recorder = BusEventRecorder::start(directory.path(), &budget).unwrap();
+        let recorder = BusEventRecorder::start(&directory, &budget).unwrap();
         let values = [
             CanBusEvent::ErrorFrame { kind: CanErrorKind::Unknown(255) },
             CanBusEvent::StateChange { state: CanBusState::BusOff, tec: 255, rec: 128 },
@@ -332,15 +333,16 @@ mod tests {
         for event in events {
             assert!(recorder.try_submit(event));
         }
-        assert!(companion_count(directory.path()).is_err());
+        assert!(companion_count(&directory).is_err());
         assert_eq!(recorder.finish(Duration::from_secs(5)).unwrap(), 2);
-        assert_eq!(companion_count(directory.path()).unwrap(), Some(2));
-        let mut reader = BusEventReader::open(&directory.path().join(NAME)).unwrap();
+        assert_eq!(companion_count(&directory).unwrap(), Some(2));
+        let mut reader = BusEventReader::open(&directory.join(NAME)).unwrap();
         for event in events {
             assert_eq!(reader.next_event().unwrap(), Some(event));
         }
         assert_eq!(reader.next_event().unwrap(), None);
-        OpenOptions::new().append(true).open(directory.path().join(NAME)).unwrap().write_all(&[0]).unwrap();
-        assert!(companion_count(directory.path()).is_err());
+        OpenOptions::new().append(true).open(directory.join(NAME)).unwrap().write_all(&[0]).unwrap();
+        assert!(companion_count(&directory).is_err());
+        fs::remove_dir_all(&directory).unwrap();
     }
 }
