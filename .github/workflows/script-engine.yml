@@ -29,5 +29,5 @@ jobs:
         with:
           toolchain: '1.100.0'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: Python process fixtures
-        run: cargo test --locked -p canexus-core script_engine::tests -- --include-ignored
+      - name: Script IPC and Python process fixtures
+        run: cargo test --locked -p canexus-core --lib script_ -- --include-ignored
