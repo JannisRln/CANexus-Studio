@@ -2754,14 +2754,16 @@ impl App {
             || !self.layout.contains(&request.panel)
             || has_active_filters(trace)
         {
-            self.signals.report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+            self.signals
+                .report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
             return;
         }
         if snapshot.anchors[view] != anchor {
             if Instant::now() < request.deadline {
                 self.pending_plot_jump = Some(request);
             } else {
-                self.signals.report_link("Exact raw frame page was not available.");
+                self.signals
+                    .report_link("Exact raw frame page was not available.");
             }
             return;
         }
@@ -2772,9 +2774,11 @@ impl App {
         };
         if trace.select_exact_plot_sample(&page, request.id) {
             self.inspector_source = request.panel;
-            self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+            self.signals
+                .report_link("Exact raw frame selected in Trace Inspector.");
         } else {
-            self.signals.report_link("Exact raw frame unavailable in the retained page.");
+            self.signals
+                .report_link("Exact raw frame unavailable in the retained page.");
         }
     }
 
