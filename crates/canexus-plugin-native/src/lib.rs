@@ -5,8 +5,8 @@
 //! implied. The command-only panel session adapter keeps native calls off the UI thread.
 
 pub mod capture;
-pub mod runtime;
 pub mod panel_session;
+pub mod runtime;
 
 use canexus_core::{
     plugin_host::{Capabilities, Kind},

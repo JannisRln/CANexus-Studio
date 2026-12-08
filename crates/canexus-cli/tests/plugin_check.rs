@@ -1,25 +1,46 @@
 //! Process-level project plugin dependency diagnostics; fake binaries never execute.
 
-use std::{fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicU64, Ordering}};
-use canexus_core::plugin_package::{Sha256Digest, Target, MANIFEST_FILE, trust::{Store, Pin}, inspect_package};
+use canexus_core::plugin_package::{
+    inspect_package,
+    trust::{Pin, Store},
+    Sha256Digest, Target, MANIFEST_FILE,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("canexus-cli-plugins-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!(
+            "canexus-cli-plugins-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
 }
 impl Drop for Fixture {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(project: &Path, root: &Path, store: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_canexus-cli"));
-    command.args(["plugins", "check"]).arg(project).arg("--root").arg(root);
-    if let Some(store) = store { command.arg("--trust-store").arg(store); }
+    command
+        .args(["plugins", "check"])
+        .arg(project)
+        .arg("--root")
+        .arg(root);
+    if let Some(store) = store {
+        command.arg("--trust-store").arg(store);
+    }
     command.output().unwrap()
 }
 
@@ -60,10 +81,18 @@ fn inspect_missing_unapproved_and_approved_metadata_without_execution() {
     let store_file = fixture.0.join("trust.json");
     fs::write(&store_file, store.encode().unwrap()).unwrap();
     let out = run(&project, &root, Some(&store_file));
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("approved-metadata"));
     fs::write(&store_file, b"invalid").unwrap();
-    assert_eq!(run(&project, &root, Some(&store_file)).status.code(), Some(2));
+    assert_eq!(
+        run(&project, &root, Some(&store_file)).status.code(),
+        Some(2)
+    );
     assert_eq!(fs::read_to_string(&project).unwrap(), text);
     assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
 }

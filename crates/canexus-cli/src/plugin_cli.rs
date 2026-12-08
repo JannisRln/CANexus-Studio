@@ -77,11 +77,18 @@ fn check(options: Options) -> Result<bool, String> {
     let target = Target::current().ok_or("unsupported plugin target")?;
     let catalog = plugin_package::discover(&options.roots)
         .map_err(|error| format!("catalog: {:?}: {:?}", error.path, error.problem))?;
-    let trust = options.trust.as_deref().map(Store::load).transpose()
-        .map_err(|error| format!("local trust: {error:?}"))?.unwrap_or_default();
+    let trust = options
+        .trust
+        .as_deref()
+        .map(Store::load)
+        .transpose()
+        .map_err(|error| format!("local trust: {error:?}"))?
+        .unwrap_or_default();
     let mut clean = true;
     for diagnostic in &project.diagnostics {
-        if diagnostic.severity == Severity::Error && (diagnostic.key_path == "plugins" || diagnostic.key_path.starts_with("plugins.")) {
+        if diagnostic.severity == Severity::Error
+            && (diagnostic.key_path == "plugins" || diagnostic.key_path.starts_with("plugins."))
+        {
             eprintln!("invalid declaration: {diagnostic}");
             clean = false;
         }
@@ -96,14 +103,25 @@ fn check(options: Options) -> Result<bool, String> {
                 let [major, minor, patch] = pin.version();
                 println!(
                     "{} {}.{}.{} {:?} {} manifest-sha256={}",
-                    pin.id(), major, minor, patch, pin.target(),
-                    if approved { "approved-metadata" } else { "unapproved" },
+                    pin.id(),
+                    major,
+                    minor,
+                    patch,
+                    pin.target(),
+                    if approved {
+                        "approved-metadata"
+                    } else {
+                        "unapproved"
+                    },
                     pin.manifest_sha256()
                 );
                 clean &= approved;
             }
         }
     }
-    println!("{} requirement(s); no code executed", project.definition.plugins.len());
+    println!(
+        "{} requirement(s); no code executed",
+        project.definition.plugins.len()
+    );
     Ok(clean)
 }

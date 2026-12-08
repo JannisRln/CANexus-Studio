@@ -801,8 +801,14 @@ fn independent_native_panel_schema_and_commands_survive_view_recreation() {
 #[test]
 fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state() {
     use canexus_core::plugin_host::panel::{Placement, Reply, Status};
-    use canexus_plugin_native::panel_session::{Error as SessionError, Operation, Prepared, Session, Update};
-    use std::{sync::{Arc, RwLock}, thread, time::{Duration, Instant}};
+    use canexus_plugin_native::panel_session::{
+        Error as SessionError, Operation, Prepared, Session, Update,
+    };
+    use std::{
+        sync::{Arc, RwLock},
+        thread,
+        time::{Duration, Instant},
+    };
 
     fn poll(session: &mut Session) -> Update {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -827,7 +833,14 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
         let trust = Arc::clone(&trust);
         let root = root.clone();
         let trust_path = trust_path.clone();
-        move || Ok(Prepared { image, trust, stage_root: root, trust_path: Some(trust_path) })
+        move || {
+            Ok(Prepared {
+                image,
+                trust,
+                stage_root: root,
+                trust_path: Some(trust_path),
+            })
+        }
     };
     // SAFETY: independently compiled fixture and owner-private staging root.
     let mut session = unsafe { Session::start(prepare, None) }.unwrap();
@@ -835,30 +848,81 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     let ready = poll(&mut session);
     assert_eq!(ready.result, Ok(None));
     assert_eq!(ready.snapshot.unwrap().panels[0].id, "counter");
-    session.submit(Operation::Create { view: "one".into(), panel: "counter".into() }).unwrap();
+    session
+        .submit(Operation::Create {
+            view: "one".into(),
+            panel: "counter".into(),
+        })
+        .unwrap();
     let created = poll(&mut session);
     assert_eq!(created.result, Ok(None));
-    let Status::Bound(token) = created.snapshot.unwrap().views[0].status else { panic!("bound"); };
-    session.submit(Operation::Invoke { token, control: "increment".into() }).unwrap();
+    let Status::Bound(token) = created.snapshot.unwrap().views[0].status else {
+        panic!("bound");
+    };
+    session
+        .submit(Operation::Invoke {
+            token,
+            control: "increment".into(),
+        })
+        .unwrap();
     assert_eq!(poll(&mut session).result, Ok(Some(Reply::Command(vec![3]))));
-    session.submit(Operation::State { token, bytes: b"state".to_vec() }).unwrap();
+    session
+        .submit(Operation::State {
+            token,
+            bytes: b"state".to_vec(),
+        })
+        .unwrap();
     assert_eq!(poll(&mut session).result, Ok(None));
-    session.submit(Operation::Recreate { token, placement: Placement::Floating }).unwrap();
+    session
+        .submit(Operation::Recreate {
+            token,
+            placement: Placement::Floating,
+        })
+        .unwrap();
     let moved = poll(&mut session).snapshot.unwrap();
-    let Status::Bound(current) = moved.views[0].status else { panic!("bound"); };
+    let Status::Bound(current) = moved.views[0].status else {
+        panic!("bound");
+    };
     assert_ne!(token, current);
     assert_eq!(moved.views[0].saved.state(), b"state");
-    session.submit(Operation::Invoke { token, control: "increment".into() }).unwrap();
-    assert!(matches!(poll(&mut session).result, Err(SessionError::Panel(_))));
-    session.submit(Operation::Invoke { token: current, control: "value".into() }).unwrap();
-    assert_eq!(poll(&mut session).result, Ok(Some(Reply::Readout("3".into()))));
+    session
+        .submit(Operation::Invoke {
+            token,
+            control: "increment".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        poll(&mut session).result,
+        Err(SessionError::Panel(_))
+    ));
+    session
+        .submit(Operation::Invoke {
+            token: current,
+            control: "value".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        poll(&mut session).result,
+        Ok(Some(Reply::Readout("3".into())))
+    );
     fs::write(&trust_path, Store::default().encode().unwrap()).unwrap();
-    session.submit(Operation::Invoke { token: current, control: "increment".into() }).unwrap();
-    assert!(matches!(poll(&mut session).result, Err(SessionError::Panel(_))));
+    session
+        .submit(Operation::Invoke {
+            token: current,
+            control: "increment".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        poll(&mut session).result,
+        Err(SessionError::Panel(_))
+    ));
     session.submit(Operation::Shutdown).unwrap();
     let closed = poll(&mut session);
     assert!(closed.closed);
     assert_eq!(closed.result, Ok(None));
-    assert_eq!(session.submit(Operation::Shutdown), Err(SessionError::Closed));
+    assert_eq!(
+        session.submit(Operation::Shutdown),
+        Err(SessionError::Closed)
+    );
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }

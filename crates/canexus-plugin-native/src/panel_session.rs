@@ -6,10 +6,17 @@ use canexus_core::{
     app_service::AppService,
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
-        panel::{self, Catalog, Panel, Placement, Reply, SavedPanel, Status, ViewToken, Workspace, MAX_STATE_BYTES, MAX_WORKSPACE_BYTES},
-        Capabilities, Error as HostError, Host, Kind, Limits, Requirement, CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
+        panel::{
+            self, Catalog, Panel, Placement, Reply, SavedPanel, Status, ViewToken, Workspace,
+            MAX_STATE_BYTES, MAX_WORKSPACE_BYTES,
+        },
+        Capabilities, Error as HostError, Host, Kind, Limits, Requirement, CONTRACT_VERSION,
+        MAX_CLIENT_LIFETIME,
     },
-    plugin_package::{self, trust::{ArtifactImage, Store}},
+    plugin_package::{
+        self,
+        trust::{ArtifactImage, Store},
+    },
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
     SourceId,
 };
@@ -31,9 +38,11 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 struct Slot;
 impl Slot {
     fn acquire() -> Result<Self, Error> {
-        ACTIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_PANEL_SESSIONS).then_some(count + 1)
-        }).map_err(|_| Error::Limit)?;
+        ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_PANEL_SESSIONS).then_some(count + 1)
+            })
+            .map_err(|_| Error::Limit)?;
         Ok(Self)
     }
 }
@@ -57,10 +66,14 @@ pub enum Error {
     ShutdownFailed,
 }
 impl From<HostError> for Error {
-    fn from(error: HostError) -> Self { Self::Host(error) }
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
+    }
 }
 impl From<panel::Error> for Error {
-    fn from(error: panel::Error) -> Self { Self::Panel(error) }
+    fn from(error: panel::Error) -> Self {
+        Self::Panel(error)
+    }
 }
 
 /// Prepared by the application owner on the controller, not the GUI thread.
@@ -74,14 +87,34 @@ pub struct Prepared {
 
 #[derive(Debug)]
 pub enum Operation {
-    Create { view: String, panel: String },
-    Invoke { token: ViewToken, control: String },
-    State { token: ViewToken, bytes: Vec<u8> },
-    Recreate { token: ViewToken, placement: Placement },
-    Hide { token: ViewToken },
-    Show { view: String },
-    Remove { view: String },
-    Reset { view: String },
+    Create {
+        view: String,
+        panel: String,
+    },
+    Invoke {
+        token: ViewToken,
+        control: String,
+    },
+    State {
+        token: ViewToken,
+        bytes: Vec<u8>,
+    },
+    Recreate {
+        token: ViewToken,
+        placement: Placement,
+    },
+    Hide {
+        token: ViewToken,
+    },
+    Show {
+        view: String,
+    },
+    Remove {
+        view: String,
+    },
+    Reset {
+        view: String,
+    },
     Shutdown,
 }
 
@@ -140,30 +173,52 @@ impl Session {
     /// the entire lifetime as required by Module::load. The closure must
     /// never derive native execution authority from an ECU project.
     pub unsafe fn start<F>(prepare: F, saved: Option<Vec<u8>>) -> Result<Self, Error>
-    where F: FnOnce() -> Result<Prepared, Error> + Send + 'static {
-        if saved.as_ref().is_some_and(|bytes| bytes.len() > MAX_WORKSPACE_BYTES) {
+    where
+        F: FnOnce() -> Result<Prepared, Error> + Send + 'static,
+    {
+        if saved
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > MAX_WORKSPACE_BYTES)
+        {
             return Err(Error::InvalidRequest);
         }
         let slot = Slot::acquire()?;
         let (tx, requests) = mpsc::sync_channel(1);
         let (updates, rx) = mpsc::sync_channel(1);
-        thread::Builder::new().name("canexus-panel-owner".into()).spawn(move || {
-            let _slot = slot;
-            // SAFETY: caller provides the independent native trust contract.
-            let result = unsafe { run(prepare, saved, requests, &updates) };
-            if let Err(error) = result {
-                let _ = updates.send(Update { result: Err(error), snapshot: None, closed: true });
-            }
-        }).map_err(|_| Error::Worker)?;
-        Ok(Self { tx: Some(tx), rx, pending: true })
+        thread::Builder::new()
+            .name("canexus-panel-owner".into())
+            .spawn(move || {
+                let _slot = slot;
+                // SAFETY: caller provides the independent native trust contract.
+                let result = unsafe { run(prepare, saved, requests, &updates) };
+                if let Err(error) = result {
+                    let _ = updates.send(Update {
+                        result: Err(error),
+                        snapshot: None,
+                        closed: true,
+                    });
+                }
+            })
+            .map_err(|_| Error::Worker)?;
+        Ok(Self {
+            tx: Some(tx),
+            rx,
+            pending: true,
+        })
     }
 
     #[must_use]
-    pub const fn busy(&self) -> bool { self.pending }
+    pub const fn busy(&self) -> bool {
+        self.pending
+    }
 
     pub fn submit(&mut self, operation: Operation) -> Result<(), Error> {
-        if !operation.validate() { return Err(Error::InvalidRequest); }
-        if self.pending { return Err(Error::Busy); }
+        if !operation.validate() {
+            return Err(Error::InvalidRequest);
+        }
+        if self.pending {
+            return Err(Error::Busy);
+        }
         let tx = self.tx.as_ref().ok_or(Error::Closed)?;
         tx.try_send(operation).map_err(|error| match error {
             TrySendError::Full(_) => Error::Busy,
@@ -178,14 +233,20 @@ impl Session {
         match self.rx.try_recv() {
             Ok(update) => {
                 self.pending = false;
-                if update.closed { self.tx.take(); }
+                if update.closed {
+                    self.tx.take();
+                }
                 Some(update)
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) if self.tx.is_some() => {
                 self.tx.take();
                 self.pending = false;
-                Some(Update { result: Err(Error::Worker), snapshot: None, closed: true })
+                Some(Update {
+                    result: Err(Error::Worker),
+                    snapshot: None,
+                    closed: true,
+                })
             }
             Err(TryRecvError::Disconnected) => None,
         }
@@ -193,10 +254,17 @@ impl Session {
 }
 
 fn snapshot(catalog: &Catalog, workspace: &Workspace) -> Result<Snapshot, Error> {
-    let views = workspace.saved().map(|saved| {
-        let presentation = workspace.presentation(saved.id())?;
-        Ok(View { saved: saved.clone(), status: presentation.status, panel: presentation.panel.cloned() })
-    }).collect::<Result<Vec<_>, panel::Error>>()?;
+    let views = workspace
+        .saved()
+        .map(|saved| {
+            let presentation = workspace.presentation(saved.id())?;
+            Ok(View {
+                saved: saved.clone(),
+                status: presentation.status,
+                panel: presentation.panel.cloned(),
+            })
+        })
+        .collect::<Result<Vec<_>, panel::Error>>()?;
     Ok(Snapshot {
         plugin_id: catalog.plugin_id().to_owned(),
         panels: catalog.panels().to_vec(),
@@ -205,8 +273,17 @@ fn snapshot(catalog: &Catalog, workspace: &Workspace) -> Result<Snapshot, Error>
     })
 }
 
-fn bind_visible(host: &Host<'_>, service: &AppService, catalog: &Catalog, workspace: &mut Workspace) {
-    let ids = workspace.saved().filter(|saved| saved.visible()).map(|saved| saved.id().to_owned()).collect::<Vec<_>>();
+fn bind_visible(
+    host: &Host<'_>,
+    service: &AppService,
+    catalog: &Catalog,
+    workspace: &mut Workspace,
+) {
+    let ids = workspace
+        .saved()
+        .filter(|saved| saved.visible())
+        .map(|saved| saved.id().to_owned())
+        .collect::<Vec<_>>();
     for id in ids {
         // Missing or incompatible state remains a recoverable placeholder.
         let _ = workspace.bind(host, service, &id, catalog);
@@ -222,22 +299,42 @@ fn apply(
 ) -> Result<Option<Reply>, Error> {
     match operation {
         Operation::Create { view, panel } => {
-            let schema = catalog.panels().iter().find(|schema| schema.id == panel).ok_or(panel::Error::UnknownPanel)?;
-            workspace.insert(SavedPanel::new(&view, catalog.plugin_id(), &panel, schema.state_version, Placement::Docked)?)?;
+            let schema = catalog
+                .panels()
+                .iter()
+                .find(|schema| schema.id == panel)
+                .ok_or(panel::Error::UnknownPanel)?;
+            workspace.insert(SavedPanel::new(
+                &view,
+                catalog.plugin_id(),
+                &panel,
+                schema.state_version,
+                Placement::Docked,
+            )?)?;
             workspace.bind(host, service, &view, catalog)?;
         }
-        Operation::Invoke { token, control } => return Ok(Some(workspace.invoke(host, service, token, &control)?)),
+        Operation::Invoke { token, control } => {
+            return Ok(Some(workspace.invoke(host, service, token, &control)?))
+        }
         Operation::State { token, bytes } => workspace.set_state(token, &bytes)?,
-        Operation::Recreate { token, placement } => { workspace.recreate(token, placement)?; }
+        Operation::Recreate { token, placement } => {
+            workspace.recreate(token, placement)?;
+        }
         Operation::Hide { token } => workspace.hide(token)?,
         Operation::Show { view } => {
             workspace.show(&view)?;
             workspace.bind(host, service, &view, catalog)?;
         }
-        Operation::Remove { view } => { workspace.remove(&view)?; }
+        Operation::Remove { view } => {
+            workspace.remove(&view)?;
+        }
         Operation::Reset { view } => {
             let presentation = workspace.presentation(&view)?;
-            let schema = catalog.panels().iter().find(|schema| schema.id == presentation.saved.panel_id()).ok_or(panel::Error::UnknownPanel)?;
+            let schema = catalog
+                .panels()
+                .iter()
+                .find(|schema| schema.id == presentation.saved.panel_id())
+                .ok_or(panel::Error::UnknownPanel)?;
             workspace.reset_unbound_state(&view, schema.state_version)?;
             workspace.show(&view)?;
             workspace.bind(host, service, &view, catalog)?;
@@ -255,9 +352,18 @@ unsafe fn run<F>(
     requests: Receiver<Operation>,
     updates: &SyncSender<Update>,
 ) -> Result<(), Error>
-where F: FnOnce() -> Result<Prepared, Error> {
-    let Prepared { image, trust, stage_root, trust_path } = prepare()?;
-    if image.manifest().kind() != Kind::Panel || image.manifest().capabilities() != Capabilities::default() {
+where
+    F: FnOnce() -> Result<Prepared, Error>,
+{
+    let Prepared {
+        image,
+        trust,
+        stage_root,
+        trust_path,
+    } = prepare()?;
+    if image.manifest().kind() != Kind::Panel
+        || image.manifest().capabilities() != Capabilities::default()
+    {
         return Err(Error::UnsupportedPlugin);
     }
     let definition = Definition::new(&image);
@@ -273,7 +379,9 @@ where F: FnOnce() -> Result<Prepared, Error> {
         },
         BatchBudget::new(128 * 1024),
     );
-    let project = service.open_project(&[SourceId::new(1)]).map_err(|_| Error::Worker)?;
+    let project = service
+        .open_project(&[SourceId::new(1)])
+        .map_err(|_| Error::Worker)?;
     let mut host = Host::new(project, Limits::default())?;
     // SAFETY: independently trusted image, dependency and private-root contract.
     unsafe { definition.register(&mut host, Arc::clone(&trust), stage_root) }?;
@@ -289,12 +397,28 @@ where F: FnOnce() -> Result<Prepared, Error> {
         Workspace::new(project)
     };
     host.set_enabled(id, true)?;
-    let instance = host.open(&mut service, Requirement { id, minimum: version, maximum_exclusive: None }, CONTRACT_VERSION, MAX_CLIENT_LIFETIME)?;
+    let instance = host.open(
+        &mut service,
+        Requirement {
+            id,
+            minimum: version,
+            maximum_exclusive: None,
+        },
+        CONTRACT_VERSION,
+        MAX_CLIENT_LIFETIME,
+    )?;
     // Always perform explicit shutdown, including invalid schema or receiver loss.
-    let outcome = (|| {
+    let outcome: Result<bool, Error> = (|| {
         let catalog = Catalog::query(&mut host, &mut service, instance)?;
         bind_visible(&host, &service, &catalog, &mut workspace);
-        if updates.send(Update { result: Ok(None), snapshot: Some(snapshot(&catalog, &workspace)?), closed: false }).is_err() {
+        if updates
+            .send(Update {
+                result: Ok(None),
+                snapshot: Some(snapshot(&catalog, &workspace)?),
+                closed: false,
+            })
+            .is_err()
+        {
             return Ok(false);
         }
         while let Ok(operation) = requests.recv() {
@@ -311,7 +435,14 @@ where F: FnOnce() -> Result<Prepared, Error> {
             }
             workspace.prune(&host, &service);
             let result = apply(operation, &mut host, &mut service, &catalog, &mut workspace);
-            if updates.send(Update { result, snapshot: Some(snapshot(&catalog, &workspace)?), closed: false }).is_err() {
+            if updates
+                .send(Update {
+                    result,
+                    snapshot: Some(snapshot(&catalog, &workspace)?),
+                    closed: false,
+                })
+                .is_err()
+            {
                 return Ok(false);
             }
         }
@@ -319,9 +450,15 @@ where F: FnOnce() -> Result<Prepared, Error> {
     })();
     let report = host.close_all(&mut service);
     service.close_project(project);
-    if report.failed != 0 { return Err(Error::ShutdownFailed); }
+    if report.failed != 0 {
+        return Err(Error::ShutdownFailed);
+    }
     if outcome? {
-        let _ = updates.send(Update { result: Ok(None), snapshot: None, closed: true });
+        let _ = updates.send(Update {
+            result: Ok(None),
+            snapshot: None,
+            closed: true,
+        });
     }
     Ok(())
 }
