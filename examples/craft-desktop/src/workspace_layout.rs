@@ -446,6 +446,7 @@ enum PanelId {
     Send,
     Trigger,
     BusStatistics,
+    AccessAudit,
 }
 
 impl From<Panel> for PanelId {
@@ -461,6 +462,7 @@ impl From<Panel> for PanelId {
             Panel::Send => Self::Send,
             Panel::Trigger => Self::Trigger,
             Panel::BusStatistics => Self::BusStatistics,
+            Panel::AccessAudit => Self::AccessAudit,
         }
     }
 }
@@ -478,6 +480,7 @@ impl From<PanelId> for Panel {
             PanelId::Send => Self::Send,
             PanelId::Trigger => Self::Trigger,
             PanelId::BusStatistics => Self::BusStatistics,
+            PanelId::AccessAudit => Self::AccessAudit,
         }
     }
 }

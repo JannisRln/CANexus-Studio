@@ -25,9 +25,17 @@ use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
 
 use canexus_core::{
-    app_service::{PhysicalEndpoint, PhysicalSelection},
+    app_service::{
+        AppService, Command, DiscoveredEndpoint, HardwareDiscovery, HostError, Origin, Permission,
+        PhysicalEndpoint, PhysicalSelection, ProjectHandle, Reply, Scope, ServiceError,
+        SERVICE_VERSION,
+    },
     can::CanFrame,
-    session::provider::Transport,
+    ingest::{BatchBudget, BoundedIngest, IngestConfig},
+    session::{
+        provider::{CaptureProviders, Transport},
+        FlushClock, SessionConfig,
+    },
     transmit::{RequestId, TxFailure},
 };
 use canexus_hardware::{
@@ -929,13 +937,141 @@ pub fn discover_with(driver: DriverSource) -> Result<Discovered, String> {
     })
 }
 
-/// Discovery against the installed Vector driver.
+/// Discovery against the installed Vector driver, as a GUI client of the
+/// application service (see [`discover_through_service`]).
 ///
 /// # Errors
 ///
-/// See [`discover_with`].
+/// See [`discover_through_service`].
 pub fn discover() -> Result<Discovered, String> {
-    discover_with(DriverSource::VectorDriver)
+    discover_through_service(DriverSource::VectorDriver)
+}
+
+/// Host enumeration behind the service's `DiscoverHardware` command. It loads
+/// the driver and lists channels; it opens no channel for transmission and
+/// starts no session (`Adapter::discover` only enumerates).
+struct VectorDiscovery {
+    driver: DriverSource,
+}
+
+impl HardwareDiscovery for VectorDiscovery {
+    fn discover(
+        &self,
+        _project: ProjectHandle,
+        max: usize,
+    ) -> Result<Vec<DiscoveredEndpoint>, HostError> {
+        let found = discover_with(self.driver.clone()).map_err(HostError)?;
+        Ok(found
+            .channels
+            .iter()
+            .take(max)
+            .map(|row| DiscoveredEndpoint {
+                backend: VECTOR_BACKEND.to_owned(),
+                device: row.device.device_id.to_string(),
+                channel: row.device.channel,
+                controller: row.device.controller,
+                flags: row.device.capabilities,
+                label: row.label(),
+            })
+            .collect())
+    }
+}
+
+/// Runs one discovery as the GUI client of a short-lived application
+/// service: an explicit `Discover` grant, the `DiscoverHardware` command and
+/// a bounded reply. Nothing is opened for transmission; the service has no
+/// capture start hook, so it cannot start one either. Blocks on the driver
+/// load, so call it from a worker thread only.
+///
+/// # Errors
+///
+/// A readable message for a refused command or a driver failure.
+pub fn discover_through_service(driver: DriverSource) -> Result<Discovered, String> {
+    discover_in_service(driver.clone(), Box::new(VectorDiscovery { driver })).0
+}
+
+/// [`discover_through_service`] with an injectable host provider; also returns
+/// the service so tests can inspect its audit and state.
+fn discover_in_service(
+    driver: DriverSource,
+    provider: Box<dyn HardwareDiscovery>,
+) -> (Result<Discovered, String>, Option<AppService>) {
+    let mut service = match discovery_service(provider) {
+        Ok(service) => service,
+        Err(error) => return (Err(error), None),
+    };
+    let result = run_discovery(&mut service, driver);
+    (result, Some(service))
+}
+
+fn describe_refusal(error: &ServiceError) -> String {
+    match error {
+        ServiceError::Host(HostError(text)) => text.clone(),
+        other => format!(
+            "Discovery refused by the application service ({:?})",
+            other.kind()
+        ),
+    }
+}
+
+fn discovery_service(provider: Box<dyn HardwareDiscovery>) -> Result<AppService, String> {
+    let ingest = IngestConfig::new(1, 1, 1).map_err(|error| format!("{error:?}"))?;
+    let bytes =
+        BoundedIngest::<CanFrame>::batch_bytes(ingest).map_err(|error| format!("{error:?}"))?;
+    let config = SessionConfig {
+        ingest,
+        flush_after: Duration::from_millis(1),
+        stop_grace: Duration::from_millis(1),
+        clock: FlushClock::Manual,
+    };
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        config,
+        BatchBudget::new(bytes),
+    );
+    service.set_hardware_discovery(provider);
+    Ok(service)
+}
+
+fn run_discovery(service: &mut AppService, driver: DriverSource) -> Result<Discovered, String> {
+    let project = service
+        .open_project(&[canexus_core::SourceId::new(1)])
+        .map_err(|error| describe_refusal(&error))?;
+    let client = service
+        .connect(
+            project,
+            Origin::Gui,
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+        .map_err(|error| describe_refusal(&error))?;
+    // The Discover button is the explicit user action; the grant is project
+    // scoped, read-only and never implies a capture start.
+    service
+        .grant(client, Scope::Project(project), Permission::Discover)
+        .map_err(|error| describe_refusal(&error))?;
+    let reply = service
+        .dispatch(client, SERVICE_VERSION, Command::DiscoverHardware(project))
+        .map_err(|error| describe_refusal(&error))?;
+    service.disconnect(client);
+    let Reply::Hardware(report) = reply else {
+        return Err("Discovery returned an unexpected service reply".into());
+    };
+    let mut channels = Vec::with_capacity(report.endpoints.len());
+    for endpoint in report.endpoints {
+        let device_id = endpoint
+            .device
+            .parse::<u32>()
+            .map_err(|_| "Discovery returned a malformed device identity".to_owned())?;
+        channels.push(ChannelRow {
+            device: Device {
+                channel: endpoint.channel,
+                device_id,
+                controller: endpoint.controller,
+                capabilities: endpoint.flags,
+            },
+        });
+    }
+    Ok(Discovered { driver, channels })
 }
 
 /// State of the discovery.
@@ -2575,5 +2711,104 @@ data_bitrate = 2000000
         let found = discover_with(DriverSource::Shim(path)).unwrap();
         assert!(!found.channels.is_empty());
         assert!(!found.channels[0].label().is_empty());
+    }
+
+    struct FakeVectorDiscovery {
+        count: usize,
+        fail: bool,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl HardwareDiscovery for FakeVectorDiscovery {
+        fn discover(
+            &self,
+            _project: ProjectHandle,
+            _max: usize,
+        ) -> Result<Vec<DiscoveredEndpoint>, HostError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(HostError(driver_missing_text()));
+            }
+            Ok((0..self.count)
+                .map(|index| DiscoveredEndpoint {
+                    backend: VECTOR_BACKEND.to_owned(),
+                    device: (1000 + index).to_string(),
+                    channel: u32::try_from(index).unwrap(),
+                    controller: 0,
+                    flags: u32::from(index % 2 == 0),
+                    label: format!("fake {index}"),
+                })
+                .collect())
+        }
+    }
+
+    fn fake(
+        count: usize,
+        fail: bool,
+    ) -> (
+        Box<FakeVectorDiscovery>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Box::new(FakeVectorDiscovery {
+                count,
+                fail,
+                calls: std::sync::Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    #[test]
+    fn discovery_runs_as_a_gui_client_of_the_service_and_opens_nothing() {
+        use canexus_core::app_service::{AuditAction, AuditRing};
+        let (provider, calls) = fake(3, false);
+        let (found, service) = discover_in_service(DriverSource::VectorDriver, provider);
+        let found = found.unwrap();
+        let service = service.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(found.channels.len(), 3);
+        assert_eq!(found.channels[1].device.device_id, 1001);
+        assert!(found.channels[0].device.supports_fd());
+        assert!(!found.channels[1].device.supports_fd());
+        // The GUI client's grant and command are audited; the command is
+        // routine (read-only), and nothing was armed, approved or started.
+        assert!(service
+            .audit_tail(AuditRing::Control, 16)
+            .iter()
+            .any(
+                |e| matches!(e.action, AuditAction::Grant(_, Permission::Discover))
+                    && e.origin == Some(Origin::Gui)
+            ));
+        assert!(service
+            .audit_tail(AuditRing::Routine, 16)
+            .iter()
+            .any(
+                |e| matches!(e.action, AuditAction::Command(Command::DiscoverHardware(_)))
+                    && e.origin == Some(Origin::Gui)
+            ));
+        assert!(service.active_approvals().is_empty());
+        assert!(service.audit().all(|e| !matches!(
+            e.action,
+            AuditAction::Command(
+                Command::StartPhysical { .. }
+                    | Command::ArmTransmit { .. }
+                    | Command::StartCapture { .. }
+            )
+        )));
+    }
+
+    #[test]
+    fn discovery_results_are_bounded_and_failures_are_readable() {
+        let (provider, _) = fake(200, false);
+        let (found, _) = discover_in_service(DriverSource::VectorDriver, provider);
+        assert_eq!(found.unwrap().channels.len(), MAX_DISCOVERED);
+        let (provider, _) = fake(0, true);
+        let (found, service) = discover_in_service(DriverSource::VectorDriver, provider);
+        let message = found.unwrap_err();
+        assert!(message.contains("Vector driver library"), "{message}");
+        // The refusal is a rejected record, not a silent success.
+        assert!(service.unwrap().audit().any(|e| e.outcome.is_err()));
     }
 }

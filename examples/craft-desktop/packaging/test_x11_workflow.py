@@ -1384,6 +1384,14 @@ def verify_canopen_virtual_network():
         return find(name, "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
 
     assert not enabled("Read SDO"), "disarmed SDO read was enabled"
+    assert not find("Authorize virtual NMT and SDO", "check box").get_state_set().contains(Atspi.StateType.SENSITIVE), "virtual authorization enabled without capture"
+    find("Start a virtual capture to authorize virtual NMT and SDO.", "label")
+    click("Start")
+    poll(lambda nodes: True if any(
+        name == "Authorize virtual NMT and SDO"
+        and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "check box"
+    ) else None, "virtual capture service did not become available")
     click("Authorize virtual NMT and SDO", "check box")
     poll(lambda nodes: True if any(
         name == "Read SDO" and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
@@ -1439,7 +1447,12 @@ def verify_canopen_virtual_network():
     click("Authorize virtual NMT and SDO", "check box")
     click("Read SDO")
     find("SDO upload verified: 42", "label")
-    print("Passed CANopen native virtual authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect and independent node values", flush=True)
+    click("Stop")
+    poll(lambda nodes: True if any(
+        name == "Read SDO" and not node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        for role, name, node in nodes if role == "button"
+    ) else None, "capture stop did not revoke virtual SDO")
+    print("Passed CANopen native virtual capture authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect, independent node values and stop revocation", flush=True)
 
 
 def verify_canopen_descriptions():

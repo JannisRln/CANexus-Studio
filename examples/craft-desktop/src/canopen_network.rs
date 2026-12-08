@@ -248,16 +248,27 @@ impl Network {
 
     /// Whether the service still approves NMT (`Transmit`) now.
     pub(crate) fn authorized(&self) -> bool {
-        self.gate.is_approved(false)
+        self.gate.is_approved(false) && self.gate.is_approved(true)
     }
 
-    /// The user's explicit authorization or its withdrawal. A refused
-    /// approval leaves the network unauthorized.
-    pub(crate) fn authorize(&mut self, value: bool) {
+    /// Drop authorization on capture replacement or stop.
+    pub(crate) fn retain_service(&mut self, live: Option<&crate::service_link::LiveService>) {
+        self.gate.retain_session(live);
+    }
+
+    /// The user's explicit authorization or its withdrawal. `live` is the
+    /// running virtual capture's service session; without one the approval is
+    /// refused with a readable reason and the network stays unauthorized.
+    pub(crate) fn authorize(
+        &mut self,
+        value: bool,
+        live: Option<&crate::service_link::LiveService>,
+    ) -> Result<(), String> {
         if value {
-            let _ = self.gate.approve();
+            self.gate.approve(live)
         } else {
             self.gate.revoke();
+            Ok(())
         }
     }
 
@@ -419,7 +430,7 @@ impl Network {
 
     pub(crate) fn nmt(&mut self, node: NodeId, command: NmtCommand) -> Result<(), OperationError> {
         let index = self.index(node)?;
-        if !self.authorized() {
+        if !self.gate.verify_transmit() {
             return Err(OperationError::Unauthorized);
         }
         if self.devices[index].node.state().is_none() {
@@ -435,7 +446,7 @@ impl Network {
                 source: SOURCE,
                 channel: CHANNEL,
                 target,
-                allowed: self.authorized(),
+                allowed: true, // The live service checked the exact transmit grant above.
             },
         )
         .map_err(|_| OperationError::Unauthorized)?;
@@ -704,6 +715,7 @@ mod tests {
 
     #[test]
     fn two_nodes_are_discovered_and_nmt_is_confirmed_by_heartbeat() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
         let rows: Vec<_> = network.rows().collect();
         assert_eq!(rows.len(), 2);
@@ -714,7 +726,7 @@ mod tests {
             network.nmt(id(1), NmtCommand::Start),
             Err(OperationError::Unauthorized)
         );
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         network.nmt(id(1), NmtCommand::Start).unwrap();
         network.emergency(id(2), false).unwrap();
         let rows: Vec<_> = network.rows().collect();
@@ -735,12 +747,13 @@ mod tests {
 
     #[test]
     fn validated_write_persists_on_one_node_and_is_read_back() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
         assert_eq!(
             network.write(id(1), POSITION, 42, Fault::None),
             Err(OperationError::Unauthorized)
         );
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         assert_eq!(
             network.write(id(1), POSITION, 1001, Fault::None),
             Err(OperationError::InvalidValue)
@@ -766,8 +779,9 @@ mod tests {
 
     #[test]
     fn actual_server_abort_and_lost_ack_do_not_report_success() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         assert!(matches!(
             network.read(id(1), Address::new(0x2999, 0)),
             Err(OperationError::Protocol(client::Error::Abort(_)))
@@ -782,8 +796,9 @@ mod tests {
 
     #[test]
     fn disconnect_revokes_permission_and_heartbeat_times_out() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         assert_eq!(
             network.write(id(1), POSITION, 12, Fault::Disconnect),
             Err(OperationError::Protocol(client::Error::Cancelled))
@@ -798,14 +813,15 @@ mod tests {
         assert!(matches!(rows[1].presence, Presence::Fresh { .. }));
         network.reconnect(id(1)).unwrap();
         assert!(!network.authorized());
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         assert_eq!(network.read(id(1), POSITION), Ok(1));
     }
 
     #[test]
     fn history_preserves_failed_write_and_success_and_is_bounded() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         assert!(network.write(id(1), POSITION, 55, Fault::LostAck).is_err());
         let entry = *network.history().next_back().unwrap();
         assert_eq!(entry.node, id(1));
@@ -835,8 +851,9 @@ mod tests {
 
     #[test]
     fn reset_restores_initial_value_and_stop_blocks_sdo() {
+        let rig = crate::tx_service::tests::sdo_rig();
         let mut network = Network::new().unwrap();
-        network.authorize(true);
+        network.authorize(true, Some(&rig.live)).unwrap();
         network.write(id(1), POSITION, 77, Fault::None).unwrap();
         network.nmt(id(1), NmtCommand::Stop).unwrap();
         assert_eq!(

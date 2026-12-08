@@ -1,3 +1,4 @@
+mod access_panel;
 mod bus_stats;
 mod bus_stats_panel;
 mod canopen_description;
@@ -29,6 +30,7 @@ mod send_panel;
 mod sequence_host;
 mod sequence_model;
 mod sequence_panel;
+mod service_link;
 mod signal_store;
 mod signals;
 mod spill_pages;
@@ -90,6 +92,8 @@ enum Panel {
     Send,
     Trigger,
     BusStatistics,
+    /// Hidden by default: application-service approvals and audit (DEV-017).
+    AccessAudit,
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -104,6 +108,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Send => "Send",
         Panel::Trigger => "Trigger",
         Panel::BusStatistics => "Bus Statistics",
+        Panel::AccessAudit => "Access & Audit",
     }
 }
 
@@ -471,6 +476,7 @@ struct Panels<'a> {
     canopen_live: &'a canopen_live::Snapshot,
     canopen_capture_active: bool,
     canopen_read: &'a send_engine::canopen::SdoStatus,
+    canopen_service: Option<service_link::LiveService>,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -481,6 +487,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
+    service: Option<service_link::ServiceLink>,
 }
 
 struct PresetUi<'a> {
@@ -552,6 +559,7 @@ impl DockContent<Panel> for Panels<'_> {
                 self.canopen_capture_active,
                 self.canopen_read,
                 self.tx.as_ref(),
+                self.canopen_service.as_ref(),
             ),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => {
@@ -582,6 +590,7 @@ impl DockContent<Panel> for Panels<'_> {
                 self.snapshot,
                 self.bus_stats_capture_active,
             ),
+            Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
             Panel::Inspector => {
                 let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
                     (
@@ -646,6 +655,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Send => "Send",
             Panel::Trigger => "Trigger",
             Panel::BusStatistics => "Bus Statistics",
+            Panel::AccessAudit => "Access & Audit",
         }
         .into()
     }
@@ -2021,6 +2031,10 @@ enum CommandId {
     ResetPanels,
     DockFloatingPanels,
     ShowBusStatistics,
+    ShowAccessAudit,
+    ArmTransmit,
+    DisarmTransmit,
+    StopAllTransmit,
 }
 
 #[derive(Clone, Copy)]
@@ -2065,6 +2079,28 @@ const COMMANDS: &[Command] = &[
         id: CommandId::ShowBusStatistics,
         label: "Show Bus Statistics",
         keywords: "bus statistics load fps rate error counters TEC REC",
+    },
+    Command {
+        id: CommandId::ShowAccessAudit,
+        label: "Show Access & Audit",
+        keywords: "access audit approvals revoke service permissions limits query",
+    },
+    // The transmit commands reach the worker through the same Send panel
+    // methods as the buttons, so the application service sees one path.
+    Command {
+        id: CommandId::ArmTransmit,
+        label: "Arm transmission",
+        keywords: "transmit tx arm send",
+    },
+    Command {
+        id: CommandId::DisarmTransmit,
+        label: "Disarm transmission",
+        keywords: "transmit tx disarm send safety",
+    },
+    Command {
+        id: CommandId::StopAllTransmit,
+        label: "Stop all transmission",
+        keywords: "transmit tx stop all send safety",
     },
 ];
 
@@ -2329,6 +2365,18 @@ impl App {
                 }
             }
         }
+        // Hidden by default and absent from the toolbar until opened (from
+        // the palette); only then does it offer a way to hide it again.
+        if self.layout.contains(&Panel::AccessAudit) && ui.button("Hide Access & Audit").clicked() {
+            if let Err(error) = self.layout.apply_with_permissions(
+                Action::Close {
+                    panel: Panel::AccessAudit,
+                },
+                panel_permissions,
+            ) {
+                self.layout_message = Some(format!("Unable to change panels: {error:?}"));
+            }
+        }
         if let Some(message) = &self.layout_message {
             ui.label(message);
         }
@@ -2421,6 +2469,33 @@ impl App {
                 return Some(reason);
             }
         }
+        let tx_commands = [
+            CommandId::ArmTransmit,
+            CommandId::DisarmTransmit,
+            CommandId::StopAllTransmit,
+        ];
+        if tx_commands.contains(&id) {
+            let running = self.capture.as_ref().filter(|c| !c.is_stopping());
+            let Some(capture) = running else {
+                return Some("Start a capture to transmit.");
+            };
+            if id == CommandId::ArmTransmit {
+                let target = capture.tx().target().clone();
+                if target.is_physical() {
+                    return Some(
+                        "Arming a real bus needs the explicit confirmation in the Send panel.",
+                    );
+                }
+                if !target.can_arm() {
+                    return Some("This capture cannot transmit.");
+                }
+            }
+            // Disarm and Stop all are always available while a capture runs.
+            return None;
+        }
+        if id == CommandId::ShowAccessAudit && self.layout.contains(&Panel::AccessAudit) {
+            return Some("Access & Audit is already open.");
+        }
         command_unavailable_reason(
             id,
             self.capture.is_some(),
@@ -2504,6 +2579,34 @@ impl App {
                         Err(error) => format!("Unable to open Bus Statistics: {error:?}"),
                     }
                 });
+            }
+            CommandId::ShowAccessAudit => {
+                self.layout_message = Some(
+                    match self.layout.apply_with_permissions(
+                        Action::Open {
+                            panel: Panel::AccessAudit,
+                            anchor: self.layout.panels().first().map(|panel| **panel),
+                        },
+                        panel_permissions,
+                    ) {
+                        Ok(_) => "Access & Audit opened.".into(),
+                        Err(error) => format!("Unable to open Access & Audit: {error:?}"),
+                    },
+                );
+            }
+            CommandId::ArmTransmit | CommandId::DisarmTransmit | CommandId::StopAllTransmit => {
+                // The same Send panel methods as its checkbox and Stop all
+                // button: one path to the worker and its application service.
+                let link = self
+                    .capture
+                    .as_ref()
+                    .filter(|capture| !capture.is_stopping())
+                    .map(Capture::tx);
+                match id {
+                    CommandId::ArmTransmit => self.send.set_armed(link.as_ref(), true),
+                    CommandId::DisarmTransmit => self.send.set_armed(link.as_ref(), false),
+                    _ => self.send.stop_all(link.as_ref()),
+                }
             }
             CommandId::DockFloatingPanels => {
                 self.layout_message = Some(match dock_all_floating(&mut self.layout) {
@@ -2688,7 +2791,8 @@ impl App {
             | Panel::Plot
             | Panel::Send
             | Panel::Trigger
-            | Panel::BusStatistics => return,
+            | Panel::BusStatistics
+            | Panel::AccessAudit => return,
         };
         trace.jump_to_live();
         trace.reset_unseen();
@@ -3308,6 +3412,20 @@ impl eframe::App for App {
                 self.trigger.report_logging(request, outcome);
             }
         }
+        // The worker publishes bounded service snapshots only while the panel is visible.
+        let service_link = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .map(Capture::service);
+        if let Some(link) = &service_link {
+            link.set_visible(false);
+        }
+        let canopen_service = self
+            .capture
+            .as_ref()
+            .filter(|capture| !capture.is_stopping())
+            .and_then(Capture::live_service);
         let mut trigger_jump = None;
         let mut plot_jump = None;
         let mut jump_to_live = None;
@@ -3345,6 +3463,7 @@ impl eframe::App for App {
                     canopen_live: &self.canopen_live,
                     canopen_capture_active: capture_running,
                     canopen_read: &self.canopen_read,
+                    canopen_service: canopen_service.clone(),
                     signals: &mut self.signals,
                     send: &mut self.send,
                     tx,
@@ -3355,6 +3474,7 @@ impl eframe::App for App {
                     plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
+                    service: service_link.clone(),
                 },
             )
             .actions;
@@ -3909,6 +4029,179 @@ mod tests {
         assert!(focus_pending);
         assert_eq!(return_focus, Some(Some(button_id)));
         assert_eq!(context.memory(|memory| memory.focused()), Some(button_id));
+    }
+
+    /// Polls the capture's service snapshot until `done` holds.
+    fn wait_for_snapshot(
+        app: &App,
+        done: impl Fn(&service_link::ServiceSnapshot) -> bool,
+    ) -> Arc<service_link::ServiceSnapshot> {
+        let link = app.capture.as_ref().expect("capture running").service();
+        link.set_visible(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            link.request(service_link::ServiceRequest::Refresh);
+            std::thread::sleep(Duration::from_millis(15));
+            let snapshot = link.snapshot();
+            if snapshot.serial > 0 && done(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the service snapshot never reached the expected state"
+            );
+        }
+    }
+
+    /// Removes the process-global numbers of handles (they differ per run).
+    fn without_ids(mut text: String) -> String {
+        for tag in ["ProjectHandle(", "Generation("] {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(tag) {
+                let start = from + found + tag.len();
+                let digits = text[start..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .count();
+                text.replace_range(start..start + digits, "_");
+                from = start;
+            }
+        }
+        text
+    }
+
+    /// Audit lines of all rings without their global sequence numbers.
+    fn audit_shape(snapshot: &service_link::ServiceSnapshot) -> Vec<String> {
+        let strip = |line: &service_link::AuditLine| {
+            line.text
+                .split_once(' ')
+                .map_or(line.text.clone(), |(_, rest)| rest.to_owned())
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for (ring, list) in [
+            ("control", &snapshot.control),
+            ("routine", &snapshot.routine),
+            ("rejected", &snapshot.rejected),
+        ] {
+            lines.extend(
+                list.iter()
+                    .map(|line| without_ids(format!("{ring}: {}", strip(line)))),
+            );
+        }
+        lines
+    }
+
+    fn stop_and_join(app: &mut App) {
+        let capture = app.capture.as_mut().expect("capture running");
+        capture.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !app.capture.as_ref().is_some_and(Capture::is_finished) {
+            assert!(std::time::Instant::now() < deadline, "capture did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn palette_and_buttons_reach_the_same_service_with_the_same_audit() {
+        let armed = |s: &service_link::ServiceSnapshot| !s.approvals.is_empty();
+        let disarmed = |s: &service_link::ServiceSnapshot| s.approvals.is_empty();
+        let stopped = |s: &service_link::ServiceSnapshot| {
+            s.routine
+                .iter()
+                .any(|line| line.text.contains("tx.stop_all"))
+        };
+
+        // Buttons: the Send panel's checkbox and Stop all button call these.
+        let mut buttons = App::new(false, None);
+        buttons.start();
+        let link = buttons.capture.as_ref().unwrap().tx();
+        buttons.send.set_armed(Some(&link), true);
+        wait_for_snapshot(&buttons, armed);
+        buttons.send.set_armed(Some(&link), false);
+        wait_for_snapshot(&buttons, disarmed);
+        buttons.send.stop_all(Some(&link));
+        let by_buttons = wait_for_snapshot(&buttons, stopped);
+
+        // Palette: the same registered command ids through the dispatcher.
+        let mut palette = App::new(false, None);
+        palette.start();
+        assert!(palette
+            .command_availability(CommandId::ArmTransmit)
+            .is_none());
+        palette.execute_command(CommandId::ArmTransmit);
+        wait_for_snapshot(&palette, armed);
+        palette.execute_command(CommandId::DisarmTransmit);
+        wait_for_snapshot(&palette, disarmed);
+        palette.execute_command(CommandId::StopAllTransmit);
+        let by_palette = wait_for_snapshot(&palette, stopped);
+
+        let (a, b) = (audit_shape(&by_buttons), audit_shape(&by_palette));
+        assert_eq!(a, b, "one boundary, one audit");
+        assert!(
+            a.iter().any(|line| line.contains("tx.arm"))
+                && a.iter().any(|line| line.contains("tx.disarm"))
+                && a.iter().any(|line| line.contains("tx.stop_all")),
+            "{a:?}"
+        );
+        // Start and Stop use the single execute_command for both entry points.
+        buttons.execute_command(CommandId::StopCapture);
+        palette.execute_command(CommandId::StopCapture);
+        stop_and_join(&mut buttons);
+        stop_and_join(&mut palette);
+    }
+
+    #[test]
+    fn transmit_palette_commands_are_unavailable_without_a_capture_and_never_arm_a_real_bus() {
+        let app = App::new(false, None);
+        for id in [
+            CommandId::ArmTransmit,
+            CommandId::DisarmTransmit,
+            CommandId::StopAllTransmit,
+        ] {
+            assert!(app.command_availability(id).is_some(), "{id:?}");
+        }
+        // Executing while unavailable is a no-op, never a panic.
+        let mut app = app;
+        app.execute_command(CommandId::ArmTransmit);
+        assert!(app.capture.is_none());
+    }
+
+    #[test]
+    fn the_access_audit_panel_is_hidden_by_default_and_opens_from_the_palette() {
+        let mut app = App::new(false, None);
+        assert!(!app.layout.contains(&Panel::AccessAudit));
+        assert!(!default_layout().contains(&Panel::AccessAudit));
+        assert!(app
+            .command_availability(CommandId::ShowAccessAudit)
+            .is_none());
+        app.execute_command(CommandId::ShowAccessAudit);
+        assert!(app.layout.contains(&Panel::AccessAudit));
+        assert!(app
+            .command_availability(CommandId::ShowAccessAudit)
+            .is_some());
+        assert_eq!(panel_label(&Panel::AccessAudit), "Access & Audit");
+    }
+
+    #[test]
+    fn the_access_audit_panel_draws_without_and_with_a_capture() {
+        let context = egui::Context::default();
+        run_ui_frame(&context, egui::RawInput::default(), |ui| {
+            access_panel::AccessPanel::show(ui, None);
+        });
+        let mut app = App::new(false, None);
+        app.start();
+        let link = app.capture.as_ref().unwrap().service();
+        let tx = app.capture.as_ref().unwrap().tx();
+        app.send.set_armed(Some(&tx), true);
+        wait_for_snapshot(&app, |s| !s.approvals.is_empty());
+        for _ in 0..3 {
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(800.0, 500.0));
+                access_panel::AccessPanel::show(ui, Some(&link));
+            });
+        }
+        app.send.stop_all(Some(&tx));
+        stop_and_join(&mut app);
     }
 
     fn captured_fixture() -> Snapshot {

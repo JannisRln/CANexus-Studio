@@ -7,6 +7,10 @@ use crate::{
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
+    service_link::{
+        service_channel, LiveService, ServiceEnds, ServiceLink, ServiceWorker, SharedService,
+        Target,
+    },
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
     trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
@@ -17,9 +21,9 @@ use crate::{
 };
 use canexus_core::{
     app_service::{
-        AppService, ClientHandle, Command, Origin, Permission, PhysicalStartError,
-        PhysicalStartRequest, PhysicalStarter, ProjectHandle, Reply, Scope, ServiceError,
-        SessionHandle, TxEndpoint, SERVICE_VERSION,
+        AppService, Command, Origin, Permission, PhysicalStartError, PhysicalStartRequest,
+        PhysicalStarter, ProjectHandle, Reply, Scope, ServiceError, SessionHandle, TxEndpoint,
+        SERVICE_VERSION,
     },
     can::{
         bus_event::{BusEventRing, BusEventSet},
@@ -643,6 +647,7 @@ pub struct Capture {
     hardware: Arc<Mutex<Vec<HardwareStatus>>>,
     bus_stats: Arc<Mutex<BusStatsSnapshot>>,
     canopen_live: Arc<Mutex<canopen_live::Snapshot>>,
+    service: ServiceLink,
 }
 
 impl Capture {
@@ -719,6 +724,7 @@ impl Capture {
         let worker_jobs = Arc::clone(&jobs);
         let logging = LoggingQueue::default();
         let worker_logging = Arc::clone(&logging);
+        let (service_link, service_ends) = service_channel();
         tap.reset_epoch();
         let thread = thread::Builder::new()
             .name("virtual-can".into())
@@ -751,6 +757,7 @@ impl Capture {
                     &tx,
                     &triggers,
                     spill.as_ref(),
+                    service_ends,
                 );
                 if let Err(error) = result {
                     tap.note_capture_failure(&error);
@@ -773,6 +780,7 @@ impl Capture {
             hardware,
             bus_stats,
             canopen_live,
+            service: service_link,
             triggers: TriggerLink {
                 commands: trigger_commands,
                 status: trigger_status,
@@ -822,6 +830,20 @@ impl Capture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Handle for the hidden Access & Audit panel and for entry points that
+    /// share this capture's service.
+    #[must_use]
+    pub fn service(&self) -> ServiceLink {
+        self.service.clone()
+    }
+
+    /// The running capture's service session for non-blocking entry points
+    /// (the CANopen SDO gate); `None` before the capture is up and after it.
+    #[must_use]
+    pub fn live_service(&self) -> Option<LiveService> {
+        self.service.live()
     }
 
     /// Handle for driving the trigger engine of this session.
@@ -1748,18 +1770,13 @@ impl PhysicalStarter for VectorStarter {
 /// gate (DEV-DEC-016). A physical device is opened and closed under the
 /// service session (see [`DriverSession`]).
 struct CaptureRuntime {
-    service: Box<AppService>,
+    service: SharedService,
     handle: SessionHandle,
-    #[cfg_attr(not(test), allow(dead_code))]
     project: ProjectHandle,
     /// The open device of a physical capture (owned by the start hook).
     driver: Option<Arc<DriverSession>>,
     gate: TxGate,
-    #[cfg_attr(not(test), allow(dead_code))]
     trace_view: TraceView,
-    /// Read-only query client, connected on first use.
-    #[cfg_attr(not(test), allow(dead_code))]
-    query_client: Option<ClientHandle>,
 }
 
 impl CaptureRuntime {
@@ -1855,29 +1872,31 @@ impl CaptureRuntime {
         };
         let gate = TxGate::new(project, handle, &target, request, shared);
         Ok(Self {
-            service,
+            service: SharedService::new(*service),
             handle,
             project,
             driver,
             gate,
             trace_view,
-            query_client: None,
         })
     }
 
-    fn session(&self) -> &CaptureSession {
-        let Some(StartedProvider::Can(session)) = self.service.capture(self.handle) else {
+    /// Runs `call` on the running CAN session. The lock is held only for the
+    /// call, so UI-side entry points are never kept waiting.
+    fn with_session<R>(&self, call: impl FnOnce(&CaptureSession) -> R) -> R {
+        let service = self.service.lock();
+        let Some(StartedProvider::Can(session)) = service.capture(self.handle) else {
             unreachable!("running CAN capture session")
         };
-        session
+        call(session)
     }
 
     fn input(&self) -> TypedCaptureInput<CanFrame> {
-        self.session().input()
+        self.with_session(CaptureSession::input)
     }
 
     fn status(&self) -> SessionStatus {
-        self.session().status()
+        self.with_session(CaptureSession::status)
     }
 
     /// The receiver of the main session. A physical capture subscribed before
@@ -1891,15 +1910,14 @@ impl CaptureRuntime {
                 .take()
                 .ok_or_else(|| "The capture receiver was already taken".to_owned()),
             None => self
-                .session()
-                .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
+                .with_session(|session| session.subscribe(SOURCE, CAPTURE_QUEUE_BATCHES))
                 .map_err(|error| format!("Cannot subscribe to the capture: {error:?}")),
         }
     }
 
     /// Receiver queue drops plus ingest refusals of the main session.
     fn upstream_loss(&self, receiver: &Subscription) -> u64 {
-        upstream_loss(self.session(), receiver)
+        self.with_session(|session| upstream_loss(session, receiver))
     }
 
     /// Applies one command from the UI queue. Arming is the user's explicit
@@ -1918,28 +1936,30 @@ impl CaptureRuntime {
                     engine.note("One admitted CANopen operation per capture");
                     return;
                 }
-                match self.gate.begin_canopen(&mut self.service, request) {
+                match self.gate.begin_canopen(&mut self.service.lock(), request) {
                     Ok(()) => engine.apply(TxCommand::CanopenSdo(request), now),
                     Err(reason) => engine.refuse_canopen(&reason),
                 }
-                self.gate.finish_canopen(&mut self.service, engine);
+                self.gate.finish_canopen(&mut self.service.lock(), engine);
             }
             TxCommand::Arm(true) if engine.canopen_busy() => {
                 engine.note("CANopen operation active; cancel before re-arming");
             }
-            TxCommand::Arm(true) => match self.gate.arm_fresh(&mut self.service, engine, now) {
-                Ok(()) => engine.apply(TxCommand::Arm(true), now),
-                Err(reason) => engine.refuse_arm(&reason),
-            },
+            TxCommand::Arm(true) => {
+                match self.gate.arm_fresh(&mut self.service.lock(), engine, now) {
+                    Ok(()) => engine.apply(TxCommand::Arm(true), now),
+                    Err(reason) => engine.refuse_arm(&reason),
+                }
+            }
             TxCommand::Arm(false) => {
                 apply_command(hw, engine, TxCommand::Arm(false), now);
-                self.gate.disarm(&mut self.service);
+                self.gate.disarm(&mut self.service.lock());
             }
             command @ (TxCommand::Start { .. } | TxCommand::SeqStart { .. })
                 if engine.is_armed() =>
             {
                 let channels = crate::send_engine::start_channels(&command);
-                match self.gate.check_start(&self.service, &channels) {
+                match self.gate.check_start(&self.service.lock(), &channels) {
                     Ok(()) => apply_command(hw, engine, command, now),
                     Err(reason) => match command {
                         TxCommand::Start { row, .. } => engine.refuse_row(row, &reason),
@@ -1952,7 +1972,7 @@ impl CaptureRuntime {
             // is a start and needs the same dispatch-time approval.
             TxCommand::SetSignals { row, values } if engine.is_armed() => {
                 let approved = match engine.dbc_row_channel(row) {
-                    Some(channel) => self.gate.check_start(&self.service, &[channel]),
+                    Some(channel) => self.gate.check_start(&self.service.lock(), &[channel]),
                     None => Ok(()),
                 };
                 match approved {
@@ -1976,10 +1996,10 @@ impl CaptureRuntime {
         now: Duration,
     ) {
         if flags & SAFETY_DISARM != 0 {
-            self.gate.disarm(&mut self.service);
+            self.gate.disarm(&mut self.service.lock());
         }
         if flags & SAFETY_STOP_ALL != 0 {
-            self.gate.stop_all(&mut self.service);
+            self.gate.stop_all(&mut self.service.lock());
             if engine.is_armed() {
                 if let Some(hw) = hw {
                     hw.bridge.disarm();
@@ -1991,66 +2011,44 @@ impl CaptureRuntime {
 
     /// Keeps the engine and the service in step once per worker pass.
     fn reconcile(&mut self, engine: &mut TxEngine, now: Duration) {
-        self.gate.reconcile(&mut self.service, engine, now);
-        self.gate.reconcile_canopen(&mut self.service, engine, now);
+        let mut service = self.service.lock();
+        self.gate.reconcile(&mut service, engine, now);
+        self.gate.reconcile_canopen(&mut service, engine, now);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
         self.service
+            .lock()
             .stop_capture(self.handle)
             .map_err(|error| format!("Cannot stop capture: {error:?}"))
     }
 
     /// Ends the GUI client before the session stops (capture end).
     fn close_gate(&mut self) {
-        self.gate.close(&mut self.service);
+        self.gate.close(&mut self.service.lock());
     }
 
-    /// One bounded read-only Trace page through the service, as the GUI
-    /// client. The retained view is published only for this call. No GUI
-    /// surface calls it yet (see the contract's known gaps).
-    #[cfg(test)]
-    fn query_trace(
-        &mut self,
-        history: &TraceHistory<CanFrame>,
-        query: canexus_core::app_service::TraceQuery,
-    ) -> Result<canexus_core::app_service::TracePage, String> {
-        let client = match self.query_client {
-            Some(client) => client,
-            None => {
-                let client = self
-                    .service
-                    .connect(
-                        self.project,
-                        Origin::Gui,
-                        Instant::now() + Duration::from_secs(3600),
-                    )
-                    .map_err(|error| format!("{error:?}"))?;
-                self.service
-                    .grant(client, Scope::Session(self.handle), Permission::QueryTrace)
-                    .map_err(|error| format!("{error:?}"))?;
-                self.query_client = Some(client);
-                client
-            }
-        };
-        self.trace_view
-            .set(Some(canexus_core::trace_query::RetainedView::from_history(
-                history,
-            )));
-        let reply = self.service.dispatch(
-            client,
-            SERVICE_VERSION,
-            Command::QueryTrace {
-                session: self.handle,
-                query,
-            },
-        );
-        self.trace_view.set(None);
-        match reply {
-            Ok(Reply::Trace(page)) => Ok(page),
-            Ok(other) => Err(format!("unexpected reply {other:?}")),
-            Err(error) => Err(format!("{error:?}")),
+    /// What the Access & Audit worker lends for one pass: the shared service
+    /// and the retained history for `QueryTrace`.
+    fn service_target<'a>(&'a self, history: &'a TraceHistory<CanFrame>) -> Target<'a> {
+        Target {
+            service: &self.service,
+            project: self.project,
+            session: self.handle,
+            trace_view: &self.trace_view,
+            history,
         }
+    }
+
+    /// The service session entry points may share. Only a virtual capture
+    /// exposes a virtual endpoint (the explorer never arms a real bus).
+    fn live_service(&self, virtual_capture: bool) -> LiveService {
+        LiveService::new(
+            &self.service,
+            self.project,
+            self.handle,
+            virtual_capture.then_some(TxEndpoint::Virtual(0)),
+        )
     }
 }
 
@@ -2072,6 +2070,7 @@ fn run(
     tx: &TxPort<'_>,
     triggers: &TriggerPort<'_>,
     spill_request: Option<&SpillRequest>,
+    service_ends: ServiceEnds,
 ) -> Result<(), String> {
     let config = SessionConfig {
         ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
@@ -2126,6 +2125,10 @@ fn run(
             Err(reason) => return Err(reason),
         };
     let receiver = capture_runtime.subscribe()?;
+    let mut service_worker = ServiceWorker::new(service_ends);
+    service_worker.set_live(Some(
+        capture_runtime.live_service(matches!(source, CaptureSource::Virtual)),
+    ));
     let limits =
         HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
             .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
@@ -2287,6 +2290,8 @@ fn run(
         if stop_requested {
             capture_runtime.apply_safety(safety_flags, hw.as_deref(), &mut runtime.engine, now);
         }
+        // Apply queued revocations before checking either TX gate and emitting.
+        service_worker.pump(&capture_runtime.service_target(&history), now);
         capture_runtime.reconcile(&mut runtime.engine, now);
         // Evaluate triggers and dispatch their TX and logging actions on this
         // thread, after the safety flags above, so a disarm or Stop all
@@ -2294,6 +2299,7 @@ fn run(
         trigger_runtime.pump(now);
         let effects = trigger_runtime.host.take_effects();
         if !effects.is_empty() {
+            let service = capture_runtime.service.lock();
             dispatch(
                 &mut trigger_runtime.host,
                 effects,
@@ -2303,7 +2309,7 @@ fn run(
                 stop_requested,
                 &mut ServiceStartGate {
                     gate: &capture_runtime.gate,
-                    service: &capture_runtime.service,
+                    service: &service,
                 },
                 now,
             );
@@ -2408,7 +2414,7 @@ fn run(
         }
         capture_runtime
             .gate
-            .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
+            .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2518,8 +2524,10 @@ fn run(
     }
     capture_runtime
         .gate
-        .finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
+        .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
     drop(runtime);
+    // Entry points sharing the service lose it before the session stops.
+    service_worker.close(&capture_runtime.service);
     capture_runtime.close_gate();
     let final_status = thread::scope(|scope| {
         let stop = scope.spawn(|| capture_runtime.stop());
@@ -2884,6 +2892,7 @@ fn project_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service_link::ServiceRequest;
     use canexus_core::app_service::{AuditAction, PhysicalEndpoint, PhysicalSelection};
     use canexus_core::can::CanFormat;
     use std::fs;
@@ -4559,7 +4568,8 @@ mod tests {
         let handle = runtime.handle;
         let mut grants = 0;
         let mut started = false;
-        for entry in runtime.service.audit() {
+        let service = runtime.service.lock();
+        for entry in service.audit() {
             assert_eq!(entry.outcome, Ok(()));
             match entry.action {
                 AuditAction::Grant(_, Permission::StartPhysical(e)) => {
@@ -4577,11 +4587,13 @@ mod tests {
         }
         assert_eq!(grants, 2, "one grant per endpoint");
         assert!(started);
+        drop(service);
         // The typed session is live and stops through the audited owner path.
-        let _ = runtime.session().input();
+        let _ = runtime.input();
         runtime.stop().unwrap();
         assert!(runtime
             .service
+            .lock()
             .audit()
             .any(|e| e.action == AuditAction::OwnerStop(handle) && e.outcome == Ok(())));
         assert_eq!(
@@ -4614,60 +4626,82 @@ mod tests {
             seen += u64::try_from(delivery.batch.events().len()).unwrap();
             append(&mut history, &mut origins, delivery.batch).unwrap();
         }
-        let page = runtime
-            .query_trace(
-                &history,
-                TraceQuery {
-                    selector: TraceSelector::Newest,
-                    limit: 3,
-                },
-            )
-            .unwrap();
-        assert_eq!(page.session, runtime.handle);
+        let (link, ends) = service_channel();
+        let mut worker = ServiceWorker::new(ends);
+        let mut ask = |runtime: &CaptureRuntime, query: TraceQuery| {
+            assert!(link.request(ServiceRequest::Trace(query)));
+            worker.pump(&runtime.service_target(&history), Duration::ZERO);
+            link.snapshot()
+                .trace
+                .clone()
+                .expect("a trace result")
+                .expect("the query succeeded")
+        };
+        let page = ask(
+            &runtime,
+            TraceQuery {
+                selector: TraceSelector::Newest,
+                limit: 3,
+            },
+        );
+        assert_eq!(page.generation, runtime.handle.generation().get());
         assert_eq!(page.rows.len(), 3);
         assert_eq!(page.rows[2].sequence, count - 1, "newest rows, ascending");
         assert!(page.rows.windows(2).all(|w| w[0].sequence < w[1].sequence));
-        let next = runtime
-            .query_trace(
-                &history,
-                TraceQuery {
-                    selector: TraceSelector::After { anchor: 1 },
-                    limit: 2,
-                },
-            )
-            .unwrap();
+        let next = ask(
+            &runtime,
+            TraceQuery {
+                selector: TraceSelector::After { anchor: 1 },
+                limit: 2,
+            },
+        );
         assert_eq!(
             next.rows.iter().map(|r| r.sequence).collect::<Vec<_>>(),
             vec![2, 3]
         );
         assert_eq!(next.next_after, Some(3), "cursor for the next page");
         // The page never exceeds the service bound, whatever the client asks.
-        let all = runtime
-            .query_trace(
-                &history,
-                TraceQuery {
-                    selector: TraceSelector::Range {
-                        first: 0,
-                        last: u64::MAX,
-                    },
-                    limit: u32::MAX,
+        let all = ask(
+            &runtime,
+            TraceQuery {
+                selector: TraceSelector::Range {
+                    first: 0,
+                    last: u64::MAX,
                 },
-            )
-            .unwrap();
+                limit: u32::MAX,
+            },
+        );
         assert!(all.rows.len() <= MAX_TRACE_PAGE);
         assert_eq!(all.rows.len(), usize::try_from(count).unwrap());
         // The retained view is not pinned after the call.
-        let denied = runtime.service.dispatch(
-            runtime.query_client.unwrap(),
-            SERVICE_VERSION,
-            Command::QueryTrace {
-                session: runtime.handle,
-                query: TraceQuery {
-                    selector: TraceSelector::Newest,
-                    limit: 1,
+        let denied = {
+            let mut service = runtime.service.lock();
+            let client = service
+                .connect(
+                    runtime.project,
+                    Origin::Gui,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            service
+                .grant(
+                    client,
+                    Scope::Session(runtime.handle),
+                    Permission::QueryTrace,
+                )
+                .unwrap();
+            service.dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::QueryTrace {
+                    session: runtime.handle,
+                    query: TraceQuery {
+                        selector: TraceSelector::Newest,
+                        limit: 1,
+                    },
                 },
-            },
-        );
+            )
+        };
         assert!(matches!(denied, Err(ServiceError::Host(_))));
         runtime.stop().unwrap();
     }
@@ -4698,10 +4732,10 @@ mod tests {
     fn closing_the_project_also_closes_the_device() {
         let request = pure_hardware_request(&[OpenMode::ListenOnly]);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut runtime =
+        let runtime =
             start_runtime(&CaptureSource::Hardware(request), &counting_opener(&calls)).unwrap();
         let driver = runtime.driver.clone().unwrap();
-        runtime.service.close_project(runtime.project);
+        runtime.service.lock().close_project(runtime.project);
         assert!(driver.is_closed());
     }
 
