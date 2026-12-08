@@ -44,7 +44,10 @@ pub enum DiffError {
     LimitExceeded,
     AllocationFailed,
     /// An empty DWARF catalog cannot establish absence of symbols.
-    MissingDwarf { before: bool, after: bool },
+    MissingDwarf {
+        before: bool,
+        after: bool,
+    },
 }
 
 /// Exact logical key in deterministic raw-byte order. Scope runs from outer
@@ -273,19 +276,18 @@ impl<'elf> Iterator for Diff<'_, 'elf> {
             Change::Added
         } else if after_count == 0 {
             Change::Removed
+        } else if self.budget.remaining == 0 {
+            Change::Compared(Outcome::Indeterminate {
+                before: Some(LayoutError::LimitExceeded),
+                after: Some(LayoutError::LimitExceeded),
+            })
         } else {
-            if self.budget.remaining == 0 {
-                Change::Compared(Outcome::Indeterminate {
-                    before: Some(LayoutError::LimitExceeded),
-                    after: Some(LayoutError::LimitExceeded),
-                })
-            } else {
-                let a = metadata::resolve_root(self.before, before_node.expect("unique before"), &[]);
-                let b = metadata::resolve_root(self.after, after_node.expect("unique after"), &[]);
-                let result = compare_results(self.before, self.after, a, b, &mut self.budget);
-                comparison = Some(result);
-                Change::Compared(result.outcome)
-            }
+            let a =
+                metadata::resolve_root(self.before, before_node.expect("unique before"), &[]);
+            let b = metadata::resolve_root(self.after, after_node.expect("unique after"), &[]);
+            let result = compare_results(self.before, self.after, a, b, &mut self.budget);
+            comparison = Some(result);
+            Change::Compared(result.outcome)
         };
         Some(Row {
             key,
