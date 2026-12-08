@@ -8,6 +8,7 @@ use canexus_core::can::{CanFormat, CanFrame, CanId};
 pub mod plugin;
 pub mod receive;
 pub mod transmit;
+pub mod virtual_link;
 
 /// PCI placement for an already selected CAN identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

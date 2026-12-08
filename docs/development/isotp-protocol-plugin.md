@@ -50,7 +50,12 @@ Local Rust tooling and repository clone access were unavailable in this
 session. Exact-head Windows/Linux workspace formatting, Clippy, build
 and tests must be confirmed before merge. Existing borrowed ISO-TP API names remain available in the new crate;
 imports move from `canexus_core::can::isotp` to `canexus_plugin_isotp`.
-The virtual desktop diagnostic path uses the new crate. Live desktop/CLI integration, persisted plugin
+The virtual desktop diagnostic path uses the new crate's registered
+`virtual_link::Link` transport. Each message opens isolated TX/RX plugin
+handles and drives the existing state machines via typed observations and
+confirmed proposals. Frame and validated First Frame callbacks preserve the
+existing UDS history and P2/P2* timing without a PCI parser in the desktop.
+The virtual path owns one message copy at transfer setup, not per CAN frame. Live desktop/CLI integration, persisted plugin
 configuration, multi-channel orchestration, real adapter qualification
 and a public SDK are separate follow-ups. No new dependencies or GUI
 changes are included. Shared STATUS/BACKLOG updates are deferred until
