@@ -43,6 +43,8 @@ mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
 mod trace_export;
+mod trace_filter_groups;
+mod trace_filter_ui;
 mod trace_format;
 mod trace_projection;
 mod trace_query;
@@ -448,6 +450,7 @@ fn has_active_filters(trace: &Trace) -> bool {
         .any(|mode| {
             !active_filter_columns(trace.controls.get(mode), mode).is_empty()
                 || trace.controls.get(mode).signal_filter_active()
+                || !trace.controls.get(mode).groups.groups.is_empty()
         })
 }
 
@@ -998,7 +1001,8 @@ impl Panels<'_> {
             }
             let controls = trace.controls.get_mut(mode);
             let active = active_filter_columns(controls, mode).len()
-                + usize::from(controls.signal_filter_active());
+                + usize::from(controls.signal_filter_active())
+                + controls.groups.active_count();
             let toggle = ui.selectable_label(
                 trace.filters_open,
                 filters_toggle_label(trace.filters_open, active),
@@ -1239,6 +1243,12 @@ impl Panels<'_> {
                     }
                 });
             });
+            let mut groups = trace.controls.get(mode).groups.clone();
+            trace_filter_ui::show(ui, panel, &mut groups, dbc);
+            if groups != trace.controls.get(mode).groups {
+                trace.controls.set_groups(groups);
+                ui.ctx().request_repaint();
+            }
         }
         let columns_open = trace.columns_open;
         let mut columns_body = |ui: &mut egui::Ui| {
