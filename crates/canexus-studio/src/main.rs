@@ -2736,6 +2736,7 @@ impl App {
             return;
         };
         let mut open = true;
+        let mut close_requested = false;
         egui::Window::new("Measurement setup")
             .id(egui::Id::unique("measurement-setup"))
             .open(&mut open)
@@ -2748,6 +2749,8 @@ impl App {
                     for tab in SetupSection::ALL {
                         ui.selectable_value(&mut section, tab, tab.tab());
                     }
+                    ui.separator();
+                    close_requested = ui.button("Close setup").clicked();
                 });
                 ui.separator();
                 ui.push_id(section.tab(), |ui| match section {
@@ -2772,7 +2775,11 @@ impl App {
                     }
                 });
             });
-        self.set_setup_section(open.then_some(section));
+        let next = (open && !close_requested).then_some(section);
+        if next != self.setup_section {
+            self.set_setup_section(next);
+            ctx.request_repaint();
+        }
     }
 
     fn device_setup(&mut self, ui: &mut egui::Ui) {
@@ -3551,6 +3558,10 @@ impl eframe::App for App {
         if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
+        }
+        // Invalidate ephemeral project modes even when Device setup is hidden.
+        if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {
+            self.hardware.clear_project_modes();
         }
         self.signals.poll();
         self.signals
@@ -4383,7 +4394,10 @@ mod tests {
         assert_eq!(app.setup_section, None);
         for section in SetupSection::ALL {
             let command = CommandId::OpenSetup(section);
-            assert_eq!(keyboard_activated_command(section.action(), 0, true), Some(command));
+            assert_eq!(
+                keyboard_activated_command(section.action(), 0, true),
+                Some(command)
+            );
             assert!(app.command_availability(command).is_none());
             app.execute_command(command);
             assert_eq!(app.setup_section, Some(section));

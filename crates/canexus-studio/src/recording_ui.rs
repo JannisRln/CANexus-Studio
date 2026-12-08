@@ -308,13 +308,14 @@ impl RecordingUi {
     /// Edit the next recording and select an offline recording to open.
     pub fn setup(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Record to");
+            let label = ui.label("Record to");
             ui.add_enabled(
                 !self.controller.is_busy(),
                 egui::TextEdit::singleline(&mut self.controller.directory_text)
                     .desired_width(220.0)
                     .hint_text("output directory"),
             )
+            .labelled_by(label.id)
             .on_hover_text(
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
@@ -341,11 +342,13 @@ impl RecordingUi {
         ui.separator();
         ui.strong("Open an existing recording");
         ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Recording path");
             ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
-            );
+            )
+            .labelled_by(label.id);
             // Opening another recording cancels a running open or import.
             if ui
                 .add_enabled(

@@ -425,7 +425,6 @@ impl ProjectUi {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
         }
     }
-
 }
 
 /// Makes a typed project path absolute. Mirrors `absolute_argument` of
