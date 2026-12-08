@@ -3,7 +3,9 @@ use std::time::Duration;
 use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
-        import::{import_dbc, parse_dbc_source, DbcDiagnosticKind, DbcImportErrorKind, MAX_DIAGNOSTICS},
+        import::{
+            import_dbc, parse_dbc_source, DbcDiagnosticKind, DbcImportErrorKind, MAX_DIAGNOSTICS,
+        },
         DbcCatalog, DbcChannel, DbcSourceId,
     },
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
@@ -327,9 +329,7 @@ fn message_and_signal_metadata_preserves_declared_locations_and_comments() {
 fn strict_import_rejects_errors_even_after_diagnostic_storage_is_full() {
     use std::fmt::Write as _;
 
-    let mut text = String::from(
-        "BO_ 291 M: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
-    );
+    let mut text = String::from("BO_ 291 M: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n");
     // Duplicate value table declarations are warnings, filling the report
     // before finish_message discovers the out-of-payload signal below.
     for _ in 0..=MAX_DIAGNOSTICS {
@@ -358,11 +358,17 @@ fn accepts_whitespace_around_dbc_punctuation_and_escaped_units() {
     );
     let report = import_dbc(DbcSourceId::new(1), true, text).unwrap();
     assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-    let primary = report.source.message(CanId::standard(291).unwrap()).unwrap();
+    let primary = report
+        .source
+        .message(CanId::standard(291).unwrap())
+        .unwrap();
     assert_eq!(primary.signals[0].unit, "m\"s");
     assert_eq!(primary.signals[0].minimum, -1.0);
     assert_eq!(primary.signals[0].maximum, 636.5);
-    let ext = report.source.message(CanId::extended(291).unwrap()).unwrap();
+    let ext = report
+        .source
+        .message(CanId::extended(291).unwrap())
+        .unwrap();
     assert_eq!(
         ext.signals[0].layout.value_type(),
         canexus_core::dbc::signal::DbcValueType::Float32
@@ -395,7 +401,10 @@ fn quoted_multiline_value_label_cannot_start_a_new_dbc_declaration() {
     let report = import_dbc(DbcSourceId::new(1), true, text).unwrap();
     assert!(report.diagnostics.is_empty());
     assert_eq!(report.source.len(), 1);
-    let message = report.source.message(CanId::standard(291).unwrap()).unwrap();
+    let message = report
+        .source
+        .message(CanId::standard(291).unwrap())
+        .unwrap();
     assert_eq!(
         message.signals[0].value_table[0].label,
         "First line\nBO_ 292 inside the label\n\n// still part of the label"
