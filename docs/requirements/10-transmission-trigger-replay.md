@@ -6,6 +6,14 @@
 
 The CAN Analyzer supports **one-shot messages**, **cyclic transmission**, **multi-step sequences**, **sending by signal values** and **triggered operations**. These actions share a controlled transmission engine across GUI, scripts and protocol plugins rather than duplicating scheduling logic.
 
+## TX readiness (owner decision, 2026-12-08)
+
+Measurement Start is sufficient to enable ordinary trusted application TX on configured transmit-capable channels. The host establishes the required endpoint/session authorization internally, only for successfully opened channels. This readiness does not itself enqueue any frame or start a job. Manual send, configured cyclic/sequence/trigger operations and built-in protocol requests use the same scheduler without an additional global Arm TX action. Existing explicit job start conditions remain in effect; opening or loading a project alone never transmits. A deliberately configured measurement-start job can run at measurement start. A distinct confirmation for real-bus replay (REQ-TX-017), operation-specific approvals (e.g. calibration writes or flashing), and client-specific permissions for scripts, external plugins and AI/MCP remain separate from channel readiness and must not be bypassed.
+
+Stop all remains available independently of permissions; it cancels running/pending jobs without requiring a new TX-arm step for a subsequent explicitly requested send. Measurement stop, disconnect, bus-off, project close or invalid session generation revoke affected TX readiness and cancel pending jobs; never restore stale jobs or implicitly retry after a fault. Frames already accepted by a driver may not be recallable. This decision supersedes the manual session-arming and separate physical-channel confirmation defaults of DEV-DEC-016 and the corresponding global arming clauses of DEV-DEC-021. Internal authorization, auditing and scheduler/adapter validation remain mandatory.
+
+Rationale: ordinary CAN analysis and diagnostics should not require redundant interaction after starting a correctly configured measurement; retain explicit transmission intent, read-only operation and ownership boundaries.
+
 ## Requirements
 
 | ID | Priority | Status | Requirement |
@@ -29,6 +37,7 @@ The CAN Analyzer supports **one-shot messages**, **cyclic transmission**, **mult
 | REQ-TX-017 | P1 | Proposed | Replay targets a virtual channel by default; transmission to real hardware requires a distinct user-confirmed action. |
 | REQ-TX-018 | P2 | Proposed | Users can export selected or filtered trace sections and import supported recording formats. |
 | REQ-TX-019 | P2 | Proposed | Automation can inject deterministic virtual traffic into a simulation session and capture machine-readable test evidence. |
+| REQ-TX-020 | P0 | Accepted | Starting a measurement makes each successfully opened transmit-capable channel ready for ordinary authorized TX without a separate user-visible arm action or per-session physical-channel confirmation. Listen-only, capture-only, unavailable and faulted channels remain unable to transmit. |
 
 ## Acceptance tests
 
@@ -39,10 +48,13 @@ The CAN Analyzer supports **one-shot messages**, **cyclic transmission**, **mult
 5. Generate a trigger with 5s pre-trigger history and verify pre-trigger events are present in the file, subject to documented buffer limits.
 6. Replay through Virtual CAN without transmitting on any physical interface.
 7. Close a project while a script-owned sequence is active and verify its jobs are cancelled.
+8. Start a virtual or transmit-capable physical measurement and send a manual frame, cyclic job and built-in protocol request without a separate Arm TX action; verify only the requested traffic is emitted. Starting an idle measurement and opening a project must emit no application-requested frames.
+9. In a mixed channel measurement, verify listen-only and capture-only endpoints reject TX while transmit-capable endpoints accept authorized requests. Verify stop, disconnect, bus-off and stale generation reject new TX and cancel pending work; Stop all remains available and a later deliberate send on a healthy running channel needs no re-arm.
+10. Verify an unapproved client cannot inherit trusted owner TX permission; physical replay and separately protected operations retain their own approvals. Exercise the same policy in GUI, headless/CLI, scheduler and hardware fixtures on Windows and Linux; qualify real adapters separately.
 
 ## Open decisions
 
-Selection and validation of direct-write standard format, send scheduler jitter budgets, trigger expression syntax, export format order and TX authorization defaults.
+Selection and validation of direct-write standard format, send scheduler jitter budgets, trigger expression syntax, and export format order. TX readiness is decided above; implementation and verification are pending.
 
 ## v0.6 accepted direct-to-standard recording
 

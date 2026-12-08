@@ -20,6 +20,7 @@
 //! behaviour beyond what the host loop and adapter provide.
 
 pub mod event;
+pub mod generator;
 pub mod job;
 pub mod scheduler;
 pub mod sequence;
