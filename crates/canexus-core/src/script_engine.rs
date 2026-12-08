@@ -280,7 +280,7 @@ impl ScriptEngine {
         let mut command = Command::new(interpreter);
         command.args(["-E", "-B", "-u"]);
         if binding.is_some() {
-            command.args(["-c", include_str!("script_engine/worker.py")]);
+            command.args(["-I", "-c", include_str!("script_engine/worker.py")]);
             command.stdin(Stdio::piped());
         } else {
             command.stdin(Stdio::null());
@@ -593,4 +593,169 @@ mod tests {
         assert_eq!(retained + status.dropped_bytes, 262144);
         assert!(!status.read_failed);
     }
+
+    fn service() -> Arc<std::sync::Mutex<crate::app_service::AppService>> {
+        use crate::app_service::AppService;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{provider::CaptureProviders, FlushClock, SessionConfig};
+
+        Arc::new(std::sync::Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )))
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn sdk_round_trip_uses_exact_read_grants_and_disconnects() {
+        use crate::app_service::{
+            AuditAction, Command, HostError, Origin, Permission, ProjectDetails, ProjectHandle,
+            ProjectInfoProvider, Reply, Scope, SessionHandle, TraceProvider, TraceQuery, TraceRow,
+            SERVICE_VERSION,
+        };
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+
+        struct Project;
+        impl ProjectInfoProvider for Project {
+            fn project_info(&self, _: ProjectHandle) -> Result<ProjectDetails, HostError> {
+                Ok(ProjectDetails {
+                    name: "fixture".into(),
+                    resources: Vec::new(),
+                })
+            }
+        }
+
+        struct Trace;
+        impl TraceProvider for Trace {
+            fn query(
+                &self,
+                _: SessionHandle,
+                _: TraceQuery,
+                _: usize,
+            ) -> Result<Vec<TraceRow>, HostError> {
+                Ok(vec![TraceRow {
+                    sequence: 12,
+                    source: SourceId::new(1),
+                    timestamp_ns: 1234,
+                    kind: 1,
+                    data: vec![0, 255],
+                    truncated: false,
+                }])
+            }
+        }
+
+        let service = service();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, owner) = {
+            let mut host = service.lock().unwrap();
+            host.set_project_info_provider(Box::new(Project));
+            host.set_trace_provider(Box::new(Trace));
+            let project = host.open_project(&[SourceId::new(1)]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, session, owner)
+        };
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "sdk.py",
+            r#"import canexus
+assert canexus.ping() == {"ipc_version": 1}
+assert canexus.project_info()["name"] == "fixture"
+page = canexus.trace(1)
+assert page["rows"][0]["data"] == [0, 255]
+assert page["rows"][0]["sequence"] == 12
+print("sdk success")
+"#,
+        );
+        fixture.write(
+            "denied.py",
+            r#"import canexus
+for call in (canexus.project_info, canexus.trace):
+    try:
+        call()
+    except canexus.ScriptApiError as error:
+        assert error.code == "permission_denied"
+    else:
+        raise AssertionError("unexpected permission")
+print("denial success")
+"#,
+        );
+        let mut engine = ScriptEngine::default();
+        for (id, name, approved) in [(1, "sdk.py", true), (2, "denied.py", false)] {
+            engine
+                .start_sdk(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &python(),
+                    LaunchApproval::TrustedScript,
+                    ScriptAccess {
+                        service: Arc::clone(&service),
+                        project,
+                        session: Some(session),
+                        expires_at: expiry,
+                        project_info: approved,
+                        trace: approved,
+                    },
+                )
+                .unwrap();
+            finished(&mut engine, id);
+            assert_eq!(
+                engine.poll(id).unwrap(),
+                ScriptState::Exited {
+                    success: true,
+                    code: Some(0),
+                }
+            );
+            let mut output = Vec::new();
+            while let Some(chunk) = engine.read_output(id, OutputStream::Stderr).unwrap() {
+                output.extend(chunk);
+            }
+            assert!(String::from_utf8_lossy(&output).contains("success"));
+            assert!(engine
+                .read_output(id, OutputStream::Stdout)
+                .unwrap()
+                .is_none());
+            assert_eq!(engine.ipc_failed(id).unwrap(), Some(false));
+            wait_until(|| match engine.remove(id) {
+                Ok(()) => true,
+                Err(ScriptError::StillActive) => false,
+                Err(error) => panic!("unexpected removal error: {error:?}"),
+            });
+        }
+        let mut host = service.lock().unwrap();
+        assert_eq!(host.client_summaries().len(), 1);
+        assert!(host.audit().any(|entry| {
+            entry.origin == Some(Origin::Script) && entry.action == AuditAction::Disconnect
+        }));
+        host.stop_capture(session).unwrap();
+        host.disconnect(owner);
+    }
+
 }
