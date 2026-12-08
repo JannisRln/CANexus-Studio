@@ -3,6 +3,8 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
+mod recovery;
+
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -53,6 +55,7 @@ pub enum ViewChange {
 pub struct RecordingUi {
     tap: Arc<RecordingTap>,
     controller: RecordingController,
+    recovery: recovery::RecoveryUi,
     open_path: String,
     open_job: Option<OpenJob>,
     open_message: Option<String>,
@@ -75,6 +78,7 @@ impl RecordingUi {
         let tap = RecordingTap::new();
         Self {
             controller: RecordingController::new(Arc::clone(&tap)),
+            recovery: recovery::RecoveryUi::default(),
             tap,
             open_path: String::new(),
             open_job: None,
@@ -130,7 +134,10 @@ impl RecordingUi {
     /// True while an offline source is open or being indexed (repaint hint).
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.offline.is_some() || self.open_job.is_some() || self.controller.is_busy()
+        self.offline.is_some()
+            || self.open_job.is_some()
+            || self.controller.is_busy()
+            || self.recovery.is_active()
     }
 
     /// Polls background work. Call once per UI frame.
@@ -143,6 +150,7 @@ impl RecordingUi {
             self.controller.stop();
         }
         self.controller.poll();
+        self.recovery.poll();
         let mut change = None;
         let finished = self.open_job.as_ref().and_then(OpenJob::take_result);
         match finished {
@@ -236,6 +244,9 @@ impl RecordingUi {
         recorder_budget: Option<BatchBudget>,
     ) {
         ui.collapsing("Recording settings", |ui| self.recording_settings(ui));
+        ui.collapsing("Recover recording", |ui| {
+            self.recovery.show(ui, self.controller.is_busy());
+        });
         ui.horizontal_wrapped(|ui| {
             ui.label("Record to");
             ui.add_enabled(
