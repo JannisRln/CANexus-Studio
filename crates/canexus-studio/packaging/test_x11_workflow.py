@@ -1413,7 +1413,7 @@ def verify_floating_panels(app):
     print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
-def verify_setup_workflow():
+def verify_setup_workflow(binary):
     """Configuration changes must not interrupt measurement or recording."""
     state = Path(os.environ["XDG_STATE_HOME"])
     output = state / "recordings"
@@ -1430,7 +1430,9 @@ def verify_setup_workflow():
 
     for name in ("Project file", "Record to", "Temporary disk history", "Close setup"):
         absent(name)
-    click("Recording setup")
+    # The menu uses the same checked setup command as the toolbar.
+    click_at_screen_position("File", "button")
+    click("Open recording setup")
     find("Close setup", "button")
     enter("Record to", str(output))
     click("Close setup")
@@ -1445,6 +1447,25 @@ def verify_setup_workflow():
     poll(lambda nodes: True if any(re.match(r"Recording: [1-9]\d* frames", n)
                                    for _, n, _ in nodes) else None,
          "recording did not receive frames", timeout=15)
+
+    # Verify About against the actual installed binary while recording.
+    info = json.loads(subprocess.check_output([binary, "--build-info"], text=True, timeout=15))
+    version_label = "Version: " + info["version"]
+    click_at_screen_position("About", "button")
+    find(version_label, "label")
+    find("Git commit: " + info["commit"], "label")
+    find("Build channel: " + info["channel"], "label")
+    find("Copy build information", "button")
+    # Capture continues even while the root modal blocks interaction.
+    modal_before = poll(accepted, "capture count missing while About is open")
+    poll(lambda nodes: n if (n := accepted(nodes)) is not None and n > modal_before else None,
+         "About interrupted capture")
+    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    absent(version_label)
+    click_at_screen_position("About", "button")
+    find(version_label, "label")
+    click("Close About")
+    absent(version_label)
 
     click("Project setup")
     enter("Project file", str(project_file))
@@ -1816,7 +1837,7 @@ def run_on_display(binary, phase):
             elif phase == "floating-panels":
                 verify_floating_panels(app)
             elif phase == "setup-workflow":
-                verify_setup_workflow()
+                verify_setup_workflow(binary)
             elif phase == "monitor-recovery":
                 verify_missing_monitor_recovery(app, windows[0])
             elif phase == "trace-live":

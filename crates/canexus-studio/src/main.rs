@@ -1,4 +1,5 @@
 mod access_panel;
+mod build_identity;
 mod bus_stats;
 mod bus_stats_panel;
 mod canopen_description;
@@ -2174,6 +2175,9 @@ struct App {
     setup_section: Option<SetupSection>,
     setup_focus_pending: bool,
     setup_restore_focus: Option<SetupSection>,
+    about_open: bool,
+    about_focus_pending: bool,
+    about_restore_focus: bool,
 }
 
 /// User-local editor navigation, independent of capture and dock layout.
@@ -2228,6 +2232,7 @@ enum CommandId {
     FloatPanel(Panel),
     DockPanel(Panel),
     OpenSetup(SetupSection),
+    About,
     ShowBusStatistics,
     ShowAccessAudit,
     ArmTransmit,
@@ -2430,6 +2435,11 @@ const COMMANDS: &[Command] = &[
         label: "Disk history setup",
         keywords: "temporary cache storage quota",
     },
+    Command {
+        id: CommandId::About,
+        label: "About CANexus Studio",
+        keywords: "software information version build commit license",
+    },
 ];
 
 fn matching_commands(query: &str) -> Vec<&'static Command> {
@@ -2607,6 +2617,9 @@ impl App {
             setup_section: None,
             setup_focus_pending: false,
             setup_restore_focus: None,
+            about_open: false,
+            about_focus_pending: false,
+            about_restore_focus: false,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2636,6 +2649,118 @@ impl App {
             app.start();
         }
         app
+    }
+
+    /// Route menu actions through the same checked commands as the palette.
+    fn menu_command(&mut self, ui: &mut egui::Ui, id: CommandId, label: &str) {
+        let unavailable = self.command_availability(id);
+        let response = ui.add_enabled(unavailable.is_none(), egui::Button::new(label));
+        if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(reason);
+        } else if response.clicked() {
+            self.execute_command(id);
+            ui.close();
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                self.menu_command(
+                    ui,
+                    CommandId::OpenSetup(SetupSection::Project),
+                    "Open project setup",
+                );
+                self.menu_command(
+                    ui,
+                    CommandId::OpenSetup(SetupSection::Recording),
+                    "Open recording setup",
+                );
+            });
+            ui.menu_button("Measurement", |ui| {
+                self.menu_command(ui, CommandId::StartCapture, "Start capture");
+                self.menu_command(ui, CommandId::StopCapture, "Stop capture");
+                self.menu_command(
+                    ui,
+                    CommandId::OpenSetup(SetupSection::Device),
+                    "Configure device",
+                );
+            });
+            ui.menu_button("View", |ui| {
+                self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
+                self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
+                self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
+                self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
+                if ui.button("Manage workspace panels").clicked() {
+                    self.workspace_panels_open = !self.workspace_panels_open;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Setup", |ui| {
+                for section in SetupSection::ALL {
+                    self.menu_command(ui, CommandId::OpenSetup(section), section.action());
+                }
+                if ui.button("Plugin manager").clicked() {
+                    self.plugins.open();
+                    ui.close();
+                }
+            });
+            ui.separator();
+            let about = ui.button("About");
+            if std::mem::take(&mut self.about_restore_focus) {
+                about.request_focus();
+            }
+            if about.clicked() {
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
+                }
+                self.execute_command(CommandId::About);
+            }
+        });
+        ui.separator();
+    }
+
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let focus = std::mem::take(&mut self.about_focus_pending);
+        let response = egui::Modal::new(egui::Id::unique("about-canexus-studio")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("About CANexus Studio");
+            ui.label("CAN / CAN FD measurement and analysis");
+            ui.separator();
+            ui.strong(format!("Version: {}", build_identity::VERSION));
+            ui.label(format!("Build channel: {}", build_identity::CHANNEL));
+            ui.label(format!("Git commit: {}", build_identity::COMMIT));
+            ui.label(format!(
+                "Platform: {} / {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+            ui.label(format!("License: {}", env!("CARGO_PKG_LICENSE")));
+            ui.hyperlink_to(
+                "Project repository",
+                "https://github.com/JannisRln/CANexus-Studio",
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Copy build information").clicked() {
+                    ui.ctx().copy_text(build_identity::details());
+                }
+                let close = ui.button("Close About");
+                if focus {
+                    close.request_focus();
+                }
+                close.clicked()
+            })
+            .inner
+        });
+        if response.inner || response.should_close() {
+            self.about_open = false;
+            self.about_restore_focus = true;
+            ctx.request_repaint();
+        }
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
@@ -2973,6 +3098,10 @@ impl App {
             return;
         }
         match id {
+            CommandId::About => {
+                self.about_open = true;
+                self.about_focus_pending = true;
+            }
             CommandId::OpenSetup(section) => self.set_setup_section(Some(section)),
             CommandId::StartCapture => self.start(),
             CommandId::StopCapture => {
@@ -3542,7 +3671,9 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.command_palette(ui.ctx());
+        if !self.about_open {
+            self.command_palette(ui.ctx());
+        }
         self.plugins.poll(ui.ctx());
         self.hardware.poll();
         if self.hardware.is_discovering() {
@@ -3669,6 +3800,7 @@ impl eframe::App for App {
             .as_ref()
             .ok()
             .map(ResourceManager::recorder_budget);
+        self.menu_bar(ui);
         ui.horizontal_wrapped(|ui| {
             ui.heading("CANexus Studio");
             ui.separator();
@@ -4048,6 +4180,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
             eprintln!("CANexus Studio preview ready");
         }
+        self.about_dialog(ui.ctx());
         if self.smoke {
             assert!(self.error.is_none() && snapshot.error.is_none());
             if !self.smoke_stopped
@@ -4248,6 +4381,14 @@ fn configure_theme(ctx: &egui::Context) {
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("CANexus Studio {}", build_identity::VERSION);
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--build-info") {
+        println!("{}", build_identity::json());
+        return Ok(());
+    }
     let smoke = args.iter().any(|arg| arg == "--smoke");
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
     let preview_mode = if smoke {
@@ -4411,6 +4552,22 @@ mod tests {
         ids.sort_by_key(|id| format!("{id:?}"));
         ids.dedup();
         assert_eq!(ids.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn about_command_is_read_only_and_discoverable() {
+        let mut app = App::new(false, None);
+        let before = app.layout.clone();
+        assert_eq!(
+            keyboard_activated_command("about canexus studio", 0, true),
+            Some(CommandId::About)
+        );
+        assert!(app.command_availability(CommandId::About).is_none());
+        app.execute_command(CommandId::About);
+        assert!(app.about_open);
+        assert!(app.about_focus_pending);
+        assert!(app.capture.is_none());
+        assert_eq!(app.layout, before);
     }
 
     #[test]

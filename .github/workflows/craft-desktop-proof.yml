@@ -28,9 +28,8 @@ on:
       - 'rust-toolchain'
       - '.cargo/**'
       - 'LICENSE'
-      - 'crates/canexus-studio/**'
-      - 'crates/canexus-core/**'
-      - 'crates/canexus-hardware/**'
+      # Every workspace crate can change a distributed desktop build.
+      - 'crates/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/craft-desktop-proof.yml'
   workflow_dispatch:
@@ -49,6 +48,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/crates/canexus-studio/target
+      # Both matrix jobs share the workflow run number and checked-out SHA.
+      # Only main push builds receive a positive number; reruns retain it.
+      CANEXUS_BUILD_NUMBER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '0' }}
+      CANEXUS_BUILD_CHANNEL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-ci' || 'validation' }}
+      CANEXUS_BUILD_COMMIT: ${{ github.sha }}
     defaults:
       run:
         working-directory: crates/canexus-studio
@@ -90,6 +94,7 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked -p canexus-studio --release --bins --examples --target x86_64-pc-windows-msvc
       - run: python -m unittest discover -s packaging -p test_verify_distribution.py
+      - run: python -m unittest discover -s packaging -p test_build_identity.py
       - name: Build Linux package and smoke-test X11
         if: runner.os == 'Linux'
         run: |
@@ -98,6 +103,9 @@ jobs:
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           dpkg-deb --info "$package"
           dpkg-deb -x "$package" installed
+          version=$(python packaging/build_identity.py installed/usr/bin/canexus-studio)
+          test "$(dpkg-deb -f "$package" Version)" = "$version"
+          test "$(basename "$package")" = "CANexus-Studio-$version-linux-amd64.deb"
           python packaging/verify_distribution.py dist/linux-stage/usr installed/usr --json > dist/installed-payload.json
           readelf -d installed/usr/bin/canexus-studio > dist/installed-imports.txt
           xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 installed/usr/bin/canexus-studio --smoke
@@ -253,6 +261,19 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)" }
           $app = Join-Path $destination "canexus-studio.exe"
           if (!(Test-Path $app)) { throw "The installer did not write the application executable" }
+          $version = python packaging/build_identity.py $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($setup.Name -cne "CANexus-Studio-$version-windows-x64-setup.exe") {
+            throw "Installer filename and embedded version differ"
+          }
+          $key = 'CANexusStudio.VirtualDesktop_is1'
+          $registration = @(
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$key",
+            "HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$key"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (!$registration -or (Get-ItemProperty -LiteralPath $registration).DisplayVersion -cne $version) {
+            throw "Installed DisplayVersion and embedded version differ"
+          }
           python packaging/verify_distribution.py dist/windows-stage "$destination" --json > dist/installed-payload.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"

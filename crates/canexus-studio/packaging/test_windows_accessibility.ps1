@@ -1502,7 +1502,7 @@ function Invoke-CommandPaletteOnlyAcceptance {
 
     # Normalize only this process's in-memory workspace, then create a visible
     # state change for the harmless Reset workspace panels command to undo.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 30)
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 45)
     [void] (Focus-TargetByTab -Process $Process -Name 'Reset panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1585,6 +1585,39 @@ function Invoke-CommandPaletteOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Edit) -Absent -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Project setup' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+
+    # About must report the installed executable's identity and dismiss via Esc.
+    $info = & ($Process.MainModule.FileName) --build-info | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $info.version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+        throw 'Installed executable did not report a four-part version'
+    }
+    $versionLabel = "Version: $($info.version)"
+    $about = Wait-ForApplicationElement -Process $Process -Name 'About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $about -Name 'About'
+    [void] (Wait-ForApplicationElement -Process $Process -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForApplicationElement -Process $Process -Name "Git commit: $($info.commit)" `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '{ESC}'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys '^{k}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-TargetKey -Process $Process -Keys 'About CANexus Studio'
+    Send-TargetKey -Process $Process -Keys '{ENTER}'
+    [void] (Wait-ForApplicationElement -Process $Process -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    $closeAbout = Wait-ForApplicationElement -Process $Process -Name 'Close About' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $closeAbout -Name 'Close About'
+    $window = Get-ApplicationWindow -Process $Process
+    [void] (Wait-ForWindowElement -Window $window -Name $versionLabel `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -Absent -TimeoutSeconds $TimeoutSeconds)
 }
 
 function Invoke-TraceClipboardOnlyAcceptance {

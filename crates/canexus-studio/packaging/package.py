@@ -3,12 +3,11 @@ import argparse
 import json
 import shutil
 import subprocess
-import tomllib
+from build_identity import read_identity
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1]
 REPO = APP.parents[1]
-VERSION = tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 
 # These registry releases omit their upstream license files. The notice
 # directory names are shared across packages from the same source revision.
@@ -64,7 +63,7 @@ def notices(destination, target):
     shutil.copyfile(REPO / "LICENSE", destination / "LICENSE.txt")
 
 
-def linux(binary, output):
+def linux(binary, output, version):
     staging = output / "linux-stage"
     control = staging / "DEBIAN"
     docs = staging / "usr/share/doc/canexus-studio"
@@ -77,7 +76,7 @@ def linux(binary, output):
     notices(docs, "x86_64-unknown-linux-gnu")
     (control / "control").write_text(
         "Package: canexus-studio\n"
-        f"Version: {VERSION}\n"
+        f"Version: {version}\n"
         "Section: utils\nPriority: optional\nArchitecture: amd64\n"
         "Maintainer: CANexus Studio contributors\n"
         "Depends: libc6 (>= 2.39), libgcc-s1, libegl1, libgl1, libgl1-mesa-dri, libx11-6, "
@@ -96,17 +95,17 @@ def linux(binary, output):
         entry.chmod(0o755 if entry.is_dir() or entry == installed else 0o644)
     subprocess.run(
         ["dpkg-deb", "--root-owner-group", "--build", str(staging),
-         str(output / f"CANexus-Studio-{VERSION}-linux-amd64.deb")], check=True,
+         str(output / f"CANexus-Studio-{version}-linux-amd64.deb")], check=True,
     )
 
 
-def windows(binary, output, iscc):
+def windows(binary, output, iscc, version):
     staging = output / "windows-stage"
     staging.mkdir()
     shutil.copyfile(binary, staging / "canexus-studio.exe")
     notices(staging, "x86_64-pc-windows-msvc")
     subprocess.run(
-        [iscc, f"/DAppVersion={VERSION}", f"/DStage={staging}", f"/O{output}",
+        [iscc, f"/DAppVersion={version}", f"/DStage={staging}", f"/O{output}",
          str(APP / "packaging/windows.iss")], check=True,
     )
 
@@ -118,8 +117,9 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--iscc", default="ISCC.exe")
     args = parser.parse_args()
+    version = read_identity(args.binary)["version"]
     args.output.mkdir(exist_ok=True, parents=True)
     if args.platform == "linux":
-        linux(args.binary.resolve(), args.output.resolve())
+        linux(args.binary.resolve(), args.output.resolve(), version)
     else:
-        windows(args.binary.resolve(), args.output.resolve(), args.iscc)
+        windows(args.binary.resolve(), args.output.resolve(), args.iscc, version)
