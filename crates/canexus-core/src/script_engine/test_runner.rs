@@ -42,6 +42,7 @@ pub enum TestPhase {
     Discovering,
     Running,
     AwaitingExit,
+    Aborting,
     Finished,
     TimedOut,
     Cancelled,
@@ -109,15 +110,16 @@ impl TestReport {
         self.exit_code()?;
         let failures = self.cases.iter().filter(|case| case.outcome == TestOutcome::Failed).count();
         let suite_error = matches!(self.phase, TestPhase::WorkerError | TestPhase::TimedOut);
+        let suite_cancelled = self.phase == TestPhase::Cancelled;
         let errors = self.cases.iter().filter(|case| {
             matches!(case.outcome, TestOutcome::Error | TestOutcome::TimedOut)
         }).count() + usize::from(suite_error);
         let skipped = self.cases.iter().filter(|case| {
             matches!(case.outcome, TestOutcome::Skipped | TestOutcome::Cancelled | TestOutcome::NotRun)
-        }).count();
+        }).count() + usize::from(suite_cancelled);
         let mut xml = String::new();
         let file = xml_escape(&self.file);
-        let tests = self.cases.len() + usize::from(suite_error);
+        let tests = self.cases.len() + usize::from(suite_error || suite_cancelled);
         let _ = writeln!(
             xml,
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"{file}\" tests=\"{tests}\" failures=\"{failures}\" errors=\"{errors}\" skipped=\"{skipped}\">"
@@ -144,6 +146,10 @@ impl TestReport {
         if suite_error {
             let diagnostic = xml_escape(&self.diagnostic);
             let _ = writeln!(xml, "  <testcase classname=\"{file}\" name=\"__suite__\"><error>{diagnostic}</error></testcase>");
+        }
+        if suite_cancelled {
+            let diagnostic = xml_escape(&self.diagnostic);
+            let _ = writeln!(xml, "  <testcase classname=\"{file}\" name=\"__suite__\"><skipped>{diagnostic}</skipped></testcase>");
         }
         xml.push_str("</testsuite>\n");
         Some(xml)
@@ -231,13 +237,16 @@ impl TestRun {
     }
 
     pub(crate) fn expired(&self) -> bool {
-        self.report.exit_code().is_none()
-            && (self.began.elapsed() >= self.limits.suite_timeout
-                || self.active.is_some_and(|(_, began)| began.elapsed() >= self.limits.case_timeout))
+        self.report.phase == TestPhase::TimedOut
+            || self.began.elapsed() >= self.limits.suite_timeout
+            || self
+                .active
+                .is_some_and(|(_, began)| began.elapsed() >= self.limits.case_timeout)
     }
 
     pub(crate) fn request(&mut self, method: &str, value: Value) -> Result<Value, &'static str> {
         if self.expired() {
+            self.interrupt(TestPhase::TimedOut, "test deadline exceeded");
             return Err("test_timeout");
         }
         match method {
@@ -305,6 +314,7 @@ impl TestRun {
                     return Err("invalid_params");
                 }
                 self.interrupt(TestPhase::WorkerError, &p.detail);
+                self.report.phase = TestPhase::Aborting;
             }
             _ => return Err("invalid_test_state"),
         }
@@ -312,7 +322,9 @@ impl TestRun {
     }
 
     pub(crate) fn process_exit(&mut self, success: bool) {
-        if self.report.phase == TestPhase::AwaitingExit && success {
+        if self.report.phase == TestPhase::Aborting {
+            self.report.phase = TestPhase::WorkerError;
+        } else if self.report.phase == TestPhase::AwaitingExit && success {
             self.report.phase = TestPhase::Finished;
         } else if self.report.exit_code().is_none() {
             self.interrupt(TestPhase::WorkerError, "worker exited without completing the test protocol");

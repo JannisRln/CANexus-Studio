@@ -1247,4 +1247,171 @@ print("event success")
         assert_eq!(independent.status().unwrap().overflow_events, 0);
         service.lock().unwrap().stop_capture(session).unwrap();
     }
+
+    fn test_access(
+        service: &Arc<Mutex<crate::app_service::AppService>>,
+        project: crate::app_service::ProjectHandle,
+    ) -> ScriptAccess {
+        ScriptAccess {
+            service: Arc::clone(service),
+            project,
+            session: None,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            project_info: false,
+            trace: false,
+            can_channels: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn function_tests_discover_and_report_all_outcomes() {
+        use crate::SourceId;
+        use test_runner::TestOutcome;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "tests.py",
+            r#"import canexus
+from unittest import skip as imported_helper
+
+def helper():
+    raise RuntimeError("not a test")
+
+def test_pass(canexus):
+    assert canexus.ping() == {"ipc_version": 1}
+
+def test_assertion():
+    assert False, "<expected>&"
+
+def test_skip():
+    canexus.skip("not available")
+
+def test_error():
+    raise RuntimeError("test error")
+
+def test_bad_fixture(other):
+    pass
+
+async def test_async():
+    pass
+
+if __name__ == "__main__":
+    raise RuntimeError("main guard must not run")
+"#,
+        );
+        let service = service();
+        let project = service.lock().unwrap().open_project(&[SourceId::new(1)]).unwrap();
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_tests(
+                1,
+                &fixture.project(),
+                "tests.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                test_access(&service, project),
+                TestLimits::default(),
+            )
+            .unwrap();
+        finished(&mut engine, 1);
+        let report = engine.test_report(1).unwrap().unwrap();
+        assert_eq!(report.phase, TestPhase::Finished);
+        assert_eq!(report.file, "tests.py");
+        assert_eq!(report.exit_code(), Some(2));
+        assert_eq!(
+            report.cases.iter().map(|case| case.outcome).collect::<Vec<_>>(),
+            [
+                TestOutcome::Passed,
+                TestOutcome::Failed,
+                TestOutcome::Skipped,
+                TestOutcome::Error,
+                TestOutcome::Error,
+                TestOutcome::Error,
+            ]
+        );
+        assert_eq!(report.cases[0].name, "test_pass");
+        assert_eq!(report.cases[0].line, 7);
+        let xml = report.junit_xml().unwrap();
+        assert!(xml.contains("failures=\"1\""));
+        assert!(xml.contains("errors=\"3\""));
+        assert!(xml.contains("skipped=\"1\""));
+        assert!(xml.contains("&lt;expected&gt;&amp;"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["cases"][1]["outcome"], "failed");
+        wait_until(|| match engine.remove(1) {
+            Ok(()) => true,
+            Err(ScriptError::StillActive) => false,
+            Err(error) => panic!("unexpected removal error: {error:?}"),
+        });
+        assert!(service.lock().unwrap().client_summaries().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn function_tests_timeout_cancel_and_worker_crash_are_not_passes() {
+        use crate::SourceId;
+        use test_runner::TestOutcome;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "wait.py",
+            "import time\ndef test_wait():\n    while True: time.sleep(0.1)\ndef test_later(): pass\n",
+        );
+        fixture.write("crash.py", "import os\ndef test_crash(): os._exit(0)\n");
+        fixture.write("import_error.py", "raise RuntimeError('import failed')\ndef test_later(): pass\n");
+        let service = service();
+        let project = service.lock().unwrap().open_project(&[SourceId::new(1)]).unwrap();
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        for (id, name, limits) in [
+            (
+                1,
+                "wait.py",
+                TestLimits {
+                    suite_timeout: Duration::from_secs(12),
+                    case_timeout: Duration::from_millis(300),
+                },
+            ),
+            (2, "wait.py", TestLimits::default()),
+            (3, "crash.py", TestLimits::default()),
+            (4, "import_error.py", TestLimits::default()),
+        ] {
+            engine
+                .start_tests(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    test_access(&service, project),
+                    limits,
+                )
+                .unwrap();
+        }
+        wait_until(|| {
+            engine.test_report(2).unwrap().unwrap().cases.first()
+                .is_some_and(|case| case.outcome == TestOutcome::Running)
+        });
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        for id in 1..=4 {
+            finished(&mut engine, id);
+        }
+        assert_eq!(engine.poll(1).unwrap(), ScriptState::TimedOut);
+        let timed = engine.test_report(1).unwrap().unwrap();
+        assert_eq!(timed.exit_code(), Some(3));
+        assert_eq!(timed.cases[0].outcome, TestOutcome::TimedOut);
+        assert_eq!(timed.cases[1].outcome, TestOutcome::NotRun);
+        let cancelled = engine.test_report(2).unwrap().unwrap();
+        assert_eq!(cancelled.exit_code(), Some(4));
+        assert_eq!(cancelled.cases[0].outcome, TestOutcome::Cancelled);
+        assert_eq!(cancelled.cases[1].outcome, TestOutcome::NotRun);
+        let crash = engine.test_report(3).unwrap().unwrap();
+        assert_eq!(crash.exit_code(), Some(2));
+        assert_eq!(crash.cases[0].outcome, TestOutcome::Error);
+        let import = engine.test_report(4).unwrap().unwrap();
+        assert_eq!(import.exit_code(), Some(2));
+        assert_eq!(import.cases[0].outcome, TestOutcome::NotRun);
+        assert!(import.diagnostic.contains("import failed"));
+    }
 }
