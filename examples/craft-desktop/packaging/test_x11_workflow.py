@@ -1271,7 +1271,79 @@ def verify_floating_panels(app):
         lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
         "root Trace/Inspector state did not survive redocking",
     )
-    print("Passed Craft panel float/redock, layout save/restore, and Inspector selection")
+    # Keep the existing mouse and saved-layout coverage. Exercise the new
+    # per-panel command path using real keyboard events in the root window.
+    root_window = next(iter(main_windows))
+
+    def keyboard_command(label):
+        subprocess.run(
+            ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
+            check=True, timeout=5,
+        )
+        find("Search commands · ↑/↓ to select · Enter to run · Esc to close", "label")
+
+        def focused_search_text(nodes):
+            for role, name, node in nodes:
+                if role != "entry" or (role, name) not in focused_accessibles(nodes):
+                    continue
+                try:
+                    if not node.get_state_set().contains(Atspi.StateType.FOCUSED):
+                        continue
+                    text = node.get_text_iface()
+                    count = Atspi.Text.get_character_count(text)
+                    return Atspi.Text.get_text(text, 0, count)
+                except (AttributeError, GLib.Error):
+                    continue
+            return None
+
+        poll(
+            lambda nodes: True if focused_search_text(nodes) == "" else None,
+            "command palette did not focus its empty search entry",
+            process=app,
+        )
+        subprocess.run(["xdotool", "type", "--clearmodifiers", label], check=True, timeout=5)
+        poll(
+            lambda nodes: True if focused_search_text(nodes) == label else None,
+            f"command search did not receive {label!r}",
+            process=app,
+        )
+
+        def available_command(nodes):
+            # egui's selected Button is exposed as a toggle button by AT-SPI.
+            for role, name, node in nodes:
+                if name == label and role in ("button", "toggle button"):
+                    if node.get_state_set().contains(Atspi.StateType.ENABLED):
+                        return True
+            return None
+
+        poll(available_command, f"enabled command {label!r} missing", process=app)
+        subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+
+    keyboard_command("Float Comparison Trace")
+    poll(
+        one_floating_window,
+        "keyboard float did not create its own visible X11 window",
+        process=app,
+    )
+    keyboard_command("Dock Comparison Trace")
+    poll(
+        lambda _nodes: True if visible_x11_windows(app.pid) == main_windows else None,
+        "keyboard redock did not close the native X11 window",
+        process=app,
+    )
+    find("Comparison Trace docked.", "label")
+    find("Comparison Trace", "page tab")
+    poll(
+        lambda nodes: True if ("button", "Commands (Ctrl+K)") in focused_accessibles(nodes) else None,
+        "keyboard redock did not restore root toolbar focus",
+        process=app,
+    )
+    poll(
+        lambda nodes: True if selection in [name for role, name, _ in nodes] else None,
+        "Inspector selection changed during keyboard float/redock",
+        process=app,
+    )
+    print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
 def trace_drag(source, target):
