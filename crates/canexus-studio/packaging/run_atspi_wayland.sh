@@ -124,7 +124,28 @@ dbus-run-session -- bash -euo pipefail -c '
   checker_args=(--app-pid "$app_pid" --app-path "$app")
   if [[ "$5" == true ]]; then checker_args+=(--floating-docking); fi
   timeout --signal=TERM --kill-after=5 60 python3 "$checker" "${checker_args[@]}"
+  if [[ "$5" == true ]]; then
+    layout_path="$XDG_STATE_HOME/canexus-studio/workspace-layout.json"
+    saved_hash=$(sha256sum "$layout_path")
+  fi
   stop_process "$app_pid"
   app_pid=
+  if [[ "$5" == true ]]; then
+    # Keep the private compositor and saved layout, but require a new process.
+    if [[ "$(sha256sum "$layout_path")" != "$saved_hash" ]]; then
+      echo "Saved layout changed on first process exit" >&2
+      exit 1
+    fi
+    "$app" >>"$app_log" 2>&1 &
+    app_pid=$!
+    timeout --signal=TERM --kill-after=5 60 python3 "$checker" \
+      --app-pid "$app_pid" --app-path "$app" --floating-docking-restart
+    stop_process "$app_pid"
+    app_pid=
+    if [[ "$(sha256sum "$layout_path")" != "$saved_hash" ]]; then
+      echo "Saved layout changed during restart or redock" >&2
+      exit 1
+    fi
+  fi
   echo "Wayland AT-SPI workflow passed"
 ' bash "$app" "$checker" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$floating_docking"
