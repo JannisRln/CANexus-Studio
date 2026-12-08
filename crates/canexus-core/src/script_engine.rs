@@ -904,6 +904,16 @@ while not pathlib.Path("updated").exists():
     time.sleep(0.01)
 while True:
     try:
+        body = canexus.poll_can(channel="body")
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+        time.sleep(0.02)
+    else:
+        break
+assert body["frames"] == [] and body["pending_events"] == 0
+while True:
+    try:
         page = cache.refresh()
     except canexus.ScriptApiError as error:
         if error.code not in ("unavailable", "rate_limited"):
@@ -1059,6 +1069,33 @@ print("event success")
             .unwrap();
         let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(received.batch.events()[0].id.sequence, 3);
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source: secondary,
+                        sequence: 1,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        1,
+                        ClockDomainId::new(2),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[77],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
         fixture.write("updated", "");
         wait_until(|| fixture.0.join("checked").exists());
         {
