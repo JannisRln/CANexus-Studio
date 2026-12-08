@@ -1439,8 +1439,10 @@ mod tests {
         let live_frames: Vec<_> = (0..700).map(frame).collect();
         hub.feed(FeedOrigin::Live).submit(&live_frames);
         let live = collect();
-        let mut plot = PlotState::default();
-        plot.measurement = Some((0.0, 0.7));
+        let mut plot = PlotState {
+            measurement: Some((0.0, 0.7)),
+            ..PlotState::default()
+        };
         let live_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
         let live_stats = live_frame.measurements[0].statistics.unwrap();
         assert_eq!(live_stats.count, 3);
