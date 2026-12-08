@@ -839,21 +839,18 @@ impl Panels<'_> {
             if clicked {
                 *jump_to_live = Some(*panel);
             }
-            if *panel == Panel::ComparisonTrace {
-                // The primary view uses the toolbar button; this one freezes
-                // only the comparison view (REQ-TRACE-023/054).
-                let label = if frozen {
-                    "Resume comparison view"
-                } else {
-                    "Freeze comparison view"
-                };
-                if ui
-                    .button(label)
-                    .on_hover_text("Freeze or resume this view only; capture continues.")
-                    .clicked()
-                {
-                    *freeze_toggle = Some(*panel);
-                }
+            let label = match (*panel, frozen) {
+                (Panel::ComparisonTrace, true) => "Resume comparison view",
+                (Panel::ComparisonTrace, false) => "Freeze comparison view",
+                (_, true) => "Resume view",
+                (_, false) => "Freeze view",
+            };
+            if ui
+                .button(label)
+                .on_hover_text("Freeze or resume this Trace only; capture and recording continue.")
+                .clicked()
+            {
+                *freeze_toggle = Some(*panel);
             }
             if trace.mode == TraceMode::Fixed {
                 ui.label(if whole_history_scope(snapshot, page_index) {
@@ -1223,17 +1220,28 @@ impl Panels<'_> {
                         let controls = trace.controls.get(mode);
                         (controls.sort, controls.descending)
                     };
-                    let label = if sort == column {
+                    let sorted = sort == column;
+                    let active_filter = trace.controls.get(mode).column_filter_active(column);
+                    // Draw sort/filter indicators as geometry, not font-dependent glyphs.
+                    // Keep the accessible name (and keyboard contract) unchanged.
+                    let accessible_label = if sorted {
                         format!("{label} {}", if descending { "↓" } else { "↑" })
                     } else {
-                        label
+                        label.clone()
                     };
-                    let header = ui.add_sized(
-                        [width, 24.0],
-                        egui::Button::new(label.clone()).sense(egui::Sense::click_and_drag()),
-                    );
+                    let background = ui.painter().add(egui::Shape::Noop);
+                    let header = ui
+                        .add_sized(
+                            [width, 24.0],
+                            egui::Button::new(label.clone())
+                                .corner_radius(0)
+                                .frame_when_inactive(false)
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .accessible_name(accessible_label);
+                    paint_trace_header(ui, &header, background, sorted, descending, active_filter);
                     header.clone().on_hover_text(format!(
-                        "{}Shift+F10 to open column filter",
+                        "{}Click to sort; right-click or Shift+F10 to filter",
                         column_tooltip(column)
                     ));
                     if header.clicked() {
@@ -1538,7 +1546,9 @@ impl Panels<'_> {
                             let response = if column == Column::Sequence {
                                 let response = ui.add_sized(
                                     [width, 25.0],
-                                    egui::Button::selectable(selected, text),
+                                    egui::Button::selectable(selected, text)
+                                        .corner_radius(0)
+                                        .frame_when_inactive(false),
                                 );
                                 if response.clicked() {
                                     trace.selected = Some(*event);
@@ -1579,6 +1589,7 @@ impl Panels<'_> {
                                     .selection
                                     .click(row.first_sequence, kind, &rows);
                             }
+                            paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
                                 let can_filter = column.filterable()
@@ -1627,7 +1638,10 @@ impl Panels<'_> {
                             });
                         }
                     });
-                    if let Some(fill) = trace.tools.row_fill(row.first_sequence, ui.visuals()) {
+                    let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
+                        (this_item % 2 == 1).then_some(ui.visuals().faint_bg_color)
+                    });
+                    if let Some(fill) = fill {
                         ui.painter()
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
@@ -1648,6 +1662,57 @@ impl Panels<'_> {
             }
         });
     }
+}
+
+/// Paint one square table header while preserving the original Button interaction.
+fn paint_trace_header(
+    ui: &egui::Ui,
+    header: &egui::Response,
+    background: egui::layers::ShapeIdx,
+    sorted: bool,
+    descending: bool,
+    filtered: bool,
+) {
+    let visuals = ui.visuals();
+    let fill = if sorted {
+        visuals.selection.bg_fill
+    } else {
+        visuals.faint_bg_color
+    };
+    let rect = header.rect;
+    ui.painter()
+        .set(background, egui::Shape::rect_filled(rect, 0.0, fill));
+    paint_trace_cell_divider(ui, rect);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        visuals.widgets.noninteractive.bg_stroke,
+    );
+    let ink = visuals.selection.stroke.color;
+    if sorted {
+        let x = rect.right() - 7.0;
+        let y = rect.center().y;
+        let sign = if descending { 1.0 } else { -1.0 };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x - 3.0, y - sign * 2.0),
+                egui::pos2(x + 3.0, y - sign * 2.0),
+                egui::pos2(x, y + sign * 3.0),
+            ],
+            ink,
+            egui::Stroke::NONE,
+        ));
+    }
+    if filtered {
+        ui.painter()
+            .circle_filled(egui::pos2(rect.left() + 5.0, rect.top() + 5.0), 2.5, ink);
+    }
+}
+
+fn paint_trace_cell_divider(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
 }
 
 /// Columns with an active filter that apply in `mode` (Count and Cycle only in Fixed).
@@ -2011,7 +2076,6 @@ struct App {
     palette_focus_pending: bool,
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
-    palette_had_focus: bool,
     dock_focus_pending: bool,
 }
 
@@ -2241,10 +2305,6 @@ fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id
     focused.is_some_and(|id| palette_ids.contains(&id))
 }
 
-fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bool) -> bool {
-    current_focus || (had_focus && !pointer_clicked)
-}
-
 fn commands_toolbar_button(
     ui: &mut egui::Ui,
     restore_focus: bool,
@@ -2393,7 +2453,6 @@ impl App {
             palette_focus_pending: false,
             palette_return_focus: None,
             palette_focus_ids: Vec::new(),
-            palette_had_focus: false,
             dock_focus_pending: false,
         };
         app.recording
@@ -2785,8 +2844,17 @@ impl App {
         // `egui_wants_keyboard_input` includes every focused widget (buttons too).
         // Only text editors need to keep Ctrl/Command+K for their own editing.
         let editable_focused = ctx.text_edit_focused();
-        let open_shortcut = !editable_focused
+        let open_shortcut = (self.palette_open || !editable_focused)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        if self.palette_open
+            && (open_shortcut
+                || ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                }))
+        {
+            self.close_command_palette(ctx);
+            return;
+        }
         if open_shortcut {
             request_command_palette(
                 &mut self.palette_open,
@@ -2802,15 +2870,6 @@ impl App {
         let focused = ctx.memory(|memory| memory.focused());
         let palette_has_focus =
             focus_search || palette_has_keyboard_focus(focused, &self.palette_focus_ids);
-        // egui gives Escape to the focus manager before this frame's widgets run.
-        // Retain Escape ownership for that one focus-surrender frame, unless a
-        // pointer click has already moved interaction outside the palette.
-        let close = palette_owns_escape(
-            palette_has_focus,
-            self.palette_had_focus,
-            ctx.input(|input| input.pointer.any_click()),
-        ) && ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let navigate_down = palette_has_focus
             && ctx
                 .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
@@ -2821,13 +2880,15 @@ impl App {
         let mut selected = None;
         let mut entries = Vec::new();
         let mut focus_ids = Vec::new();
+        let mut keep_open = true;
         egui::Window::new("Command palette")
+            .open(&mut keep_open)
             .id(egui::Id::unique("command-palette"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
             .show(ctx, |ui| {
-                ui.label("Search commands · ↑/↓ to select · Enter to run · Esc to close");
+                ui.label("Search commands - Up/Down to select - Enter to run - Esc to close");
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
                         .hint_text("Type a command")
@@ -2874,6 +2935,7 @@ impl App {
                                 .add_enabled(
                                     reason.is_none(),
                                     egui::Button::new(text)
+                                        .min_size(egui::vec2(ui.available_width(), 26.0))
                                         .selected(index == self.palette_selected),
                                 )
                                 .on_hover_text(item.keywords);
@@ -2893,9 +2955,7 @@ impl App {
                     });
             });
         self.palette_focus_ids = focus_ids;
-        let current_focus = ctx.memory(|memory| memory.focused());
-        self.palette_had_focus = palette_has_keyboard_focus(current_focus, &self.palette_focus_ids);
-        if close {
+        if !keep_open {
             self.close_command_palette(ctx);
             return;
         }
@@ -2916,7 +2976,6 @@ impl App {
         self.palette_query.clear();
         self.palette_focus_pending = false;
         self.palette_focus_ids.clear();
-        self.palette_had_focus = false;
         if let Some(previous_focus) = self.palette_return_focus.take() {
             match previous_focus {
                 Some(id) => ctx.memory_mut(|memory| memory.request_focus(id)),
@@ -3210,6 +3269,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // eframe's default clear is translucent black, including in Light mode.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
         self.plugins.poll(ui.ctx());
@@ -3376,25 +3440,16 @@ impl eframe::App for App {
             }
             let (_, commands_clicked) = commands_toolbar_button(ui, restore_focus);
             if let Some(button_id) = commands_clicked {
-                request_command_palette(
-                    &mut self.palette_open,
-                    &mut self.palette_focus_pending,
-                    &mut self.palette_return_focus,
-                    Some(button_id),
-                );
-            }
-            // The toolbar button freezes the primary Trace only; the comparison
-            // view has its own button in its header (REQ-TRACE-023/054).
-            if ui
-                .button(if self.frozen[0].is_some() {
-                    "Resume view"
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
                 } else {
-                    "Freeze view"
-                })
-                .on_hover_text("Freezes the primary Trace; the Comparison Trace has its own button")
-                .clicked()
-            {
-                self.toggle_freeze(0, &snapshot);
+                    request_command_palette(
+                        &mut self.palette_open,
+                        &mut self.palette_focus_pending,
+                        &mut self.palette_return_focus,
+                        Some(button_id),
+                    );
+                }
             }
             let mut theme = ui.options(|options| options.theme_preference);
             ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
@@ -3686,8 +3741,8 @@ impl eframe::App for App {
             self.request_plot_jump(&snapshot, request);
             ui.ctx().request_repaint();
         }
-        if freeze_toggle == Some(Panel::ComparisonTrace) {
-            self.toggle_freeze(1, &snapshot);
+        if let Some(panel) = freeze_toggle {
+            self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot);
             ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
@@ -3899,6 +3954,22 @@ fn configure_theme(ctx: &egui::Context) {
     dark.selection.bg_fill = color(29, 51, 66);
     dark.selection.stroke.color = color(37, 211, 191);
     ctx.set_visuals_of(egui::Theme::Dark, dark);
+
+    // Keep the entire desktop, not just dock bodies, on a readable light palette.
+    let mut light = egui::Visuals::light();
+    light.panel_fill = color(244, 247, 250);
+    light.window_fill = color(255, 255, 255);
+    light.faint_bg_color = color(235, 240, 245);
+    light.extreme_bg_color = color(255, 255, 255);
+    light.widgets.noninteractive.bg_fill = color(235, 240, 245);
+    light.widgets.noninteractive.bg_stroke.color = color(186, 199, 210);
+    light.widgets.noninteractive.fg_stroke.color = color(32, 45, 59);
+    light.widgets.inactive.weak_bg_fill = color(226, 234, 241);
+    light.widgets.inactive.fg_stroke.color = color(32, 45, 59);
+    light.widgets.hovered.weak_bg_fill = color(211, 226, 239);
+    light.selection.bg_fill = color(190, 223, 242);
+    light.selection.stroke.color = color(16, 74, 105);
+    ctx.set_visuals_of(egui::Theme::Light, light);
 }
 
 fn main() -> eframe::Result {
@@ -4216,7 +4287,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_keys_are_owned_only_while_a_palette_widget_is_focused() {
+    fn palette_navigation_is_owned_only_while_a_palette_widget_is_focused() {
         let palette_search = egui::Id::unique("palette-search-focus-test");
         let unrelated_button = egui::Id::unique("unrelated-button-focus-test");
         assert!(palette_has_keyboard_focus(
@@ -4228,9 +4299,45 @@ mod tests {
             &[palette_search]
         ));
         assert!(!palette_has_keyboard_focus(None, &[palette_search]));
-        assert!(palette_owns_escape(false, true, false));
-        assert!(!palette_owns_escape(false, true, true));
-        assert!(!palette_owns_escape(false, false, false));
+
+    }
+
+    #[test]
+    fn escape_dismisses_palette_even_after_focus_leaves_it() {
+        let context = egui::Context::default();
+        let mut app = App::new(false, None);
+        let previous = egui::Id::new("palette-return-focus");
+        let outside = egui::Id::new("outside-palette");
+        for focus in [None, Some(outside)] {
+            app.palette_open = true;
+            app.palette_focus_pending = false;
+            app.palette_query = "restore".into();
+            app.palette_return_focus = Some(Some(previous));
+            run_ui_frame(&context, egui::RawInput::default(), |_| {
+                context.memory_mut(|memory| {
+                    if let Some(id) = focus {
+                        memory.request_focus(id);
+                    }
+                });
+            });
+            run_ui_frame(
+                &context,
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_| app.command_palette(&context),
+            );
+            assert!(!app.palette_open);
+            assert!(app.palette_query.is_empty());
+            assert!(app.palette_return_focus.is_none());
+        }
     }
 
     #[test]
