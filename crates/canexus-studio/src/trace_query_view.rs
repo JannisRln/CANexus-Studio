@@ -192,7 +192,7 @@ pub(crate) struct SyncInput<'a> {
 struct SpecKey {
     mode: TraceMode,
     controls: ModePreferences,
-    groups: Vec<(crate::trace_filter_groups::FilterKind, crate::trace_filter_groups::Target, String)>,
+    groups: crate::trace_filter_groups::QueryKey,
     need_delta: bool,
     /// The view follows the live end, so truncation keeps the newest rows.
     keep_last: bool,
@@ -1519,6 +1519,55 @@ mod tests {
             scope: crate::dbc_library::ChannelScope::All,
             enabled,
         }]
+    }
+
+    #[test]
+    fn named_groups_query_whole_history_independently_and_rebind() {
+        use crate::trace_filter_groups::{FilterKind, Target};
+        let count = 5_000;
+        let base = archive_snapshot(count);
+        let dbc = byte0_dbc(true);
+        let mut pass = ModeControls::default();
+        let key = pass.groups.add_group(FilterKind::Pass).unwrap();
+        let target = Target::from_dbc(
+            &dbc[0],
+            canexus_core::can::CanId::standard(0x100).unwrap(),
+            Some("Byte0"),
+            None,
+        ).unwrap();
+        pass.groups.add_targets(key, &[target]).unwrap();
+        pass.groups.groups[0].rules[0].condition = ">= 128".into();
+        let mut stop = ModeControls::default();
+        stop.groups = pass.groups.clone();
+        stop.groups.groups[0].kind = FilterKind::Stop;
+        let expected = (0..count).map(traffic).filter(|event| {
+            event.value.id().raw() == 0x100
+                && event.value.data().first().is_some_and(|byte| *byte >= 128)
+        }).count();
+        assert!(expected > 0);
+        let mut first = ViewQuery::default();
+        let mut second = ViewQuery::default();
+        let mut pass_input = input(&pass, TraceMode::Chronological);
+        pass_input.dbc = &dbc;
+        let mut stop_input = input(&stop, TraceMode::Chronological);
+        stop_input.dbc = &dbc;
+        let done = settle(&mut first, &base, 0, &pass_input);
+        let excluded = settle(&mut second, &base, 0, &stop_input);
+        assert_eq!(done.query[0].as_ref().unwrap().state.total_matches, expected as u64);
+        assert_eq!(excluded.query[0].as_ref().unwrap().state.total_matches, (count as usize - expected) as u64);
+        let generation = first.generation();
+        pass.groups.groups[0].name = "Engine".into();
+        let mut renamed = input(&pass, TraceMode::Chronological);
+        renamed.dbc = &dbc;
+        settle(&mut first, &base, 0, &renamed);
+        assert_eq!(first.generation(), generation);
+        let disabled = byte0_dbc(false);
+        renamed.dbc = &disabled;
+        let unresolved = settle(&mut first, &base, 0, &renamed);
+        let state = &unresolved.query[0].as_ref().unwrap().state;
+        assert_eq!(state.total_matches, 0);
+        assert!(state.notes.iter().any(|note| note.contains("Pass/Stop filter unresolved")));
+        assert_eq!(second.generation(), 1);
     }
 
     #[test]
