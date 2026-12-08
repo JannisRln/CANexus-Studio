@@ -240,12 +240,14 @@ impl ScriptEngine {
             .stderr(Stdio::piped())
             .spawn()?;
         let readers = (|| {
-            let stdout = child.stdout.take().ok_or_else(|| {
-                io::Error::other("missing script stdout pipe")
-            })?;
-            let stderr = child.stderr.take().ok_or_else(|| {
-                io::Error::other("missing script stderr pipe")
-            })?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing script stdout pipe"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("missing script stderr pipe"))?;
             Ok::<_, io::Error>((OutputReader::spawn(stdout)?, OutputReader::spawn(stderr)?))
         })();
         let (stdout, stderr) = match readers {
@@ -257,7 +259,7 @@ impl ScriptEngine {
             }
         };
         let pid = child.id();
-        self.sessions.insert(
+        let _ = self.sessions.insert(
             id,
             ScriptWorker {
                 child,
@@ -333,7 +335,7 @@ impl ScriptEngine {
         {
             return Err(ScriptError::StillActive);
         }
-        self.sessions.remove(&id);
+        let _ = self.sessions.remove(&id);
         Ok(())
     }
 }
