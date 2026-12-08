@@ -98,7 +98,8 @@ impl RecordingUi {
                 Ok(Some(saved)) => saved.apply(&mut controller),
                 Ok(None) => {}
                 Err(error) => {
-                    preferences_message = Some(format!("Recording settings could not be loaded: {error}"));
+                    preferences_message =
+                        Some(format!("Recording settings could not be loaded: {error}"));
                 }
             }
         }

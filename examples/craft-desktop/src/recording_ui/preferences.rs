@@ -70,10 +70,13 @@ impl Preferences {
                 CanFormat::Classic => Kind::Classic,
                 CanFormat::Fd => Kind::Fd,
             }),
-            direction: controller.filter.direction.map(|direction| match direction {
-                EventDirection::Rx => Direction::Rx,
-                EventDirection::Tx => Direction::Tx,
-            }),
+            direction: controller
+                .filter
+                .direction
+                .map(|direction| match direction {
+                    EventDirection::Rx => Direction::Rx,
+                    EventDirection::Tx => Direction::Tx,
+                }),
             filter_id: controller.filter_id.trim().to_owned(),
             extended_id: controller.extended_id,
         }
@@ -93,9 +96,14 @@ impl Preferences {
             return Err(invalid("Recording directory must be an absolute path"));
         }
         if self.split_mib > MAX_SPLIT_MIB || self.split_seconds > MAX_SPLIT_SECONDS {
-            return Err(invalid("Recording rollover setting exceeds the supported range"));
+            return Err(invalid(
+                "Recording rollover setting exceeds the supported range",
+            ));
         }
-        if self.channel.is_some_and(|channel| channel >= u32::from(u16::MAX)) {
+        if self
+            .channel
+            .is_some_and(|channel| channel >= u32::from(u16::MAX))
+        {
             return Err(invalid("Recording channel is out of range"));
         }
         if self.filter_id.len() > 32 {
@@ -139,7 +147,9 @@ impl Preferences {
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
-        File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        File::open(path)?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("Recording settings file is too large"));
         }
@@ -150,7 +160,9 @@ impl Preferences {
 
     pub(super) fn save(&self, path: &Path) -> io::Result<()> {
         self.validate()?;
-        let directory = path.parent().ok_or_else(|| invalid("Missing state directory"))?;
+        let directory = path
+            .parent()
+            .ok_or_else(|| invalid("Missing state directory"))?;
         let resolved = crate::spill_ui::resolve_existing_prefix(directory);
         if !directory.is_absolute()
             || crate::spill_ui::enclosing_project(directory).is_some()
@@ -196,7 +208,10 @@ mod tests {
         assert!(Preferences::load(&path).unwrap().is_none());
         saved.save(&path).unwrap();
         let mut restarted = RecordingController::new(RecordingTap::new());
-        Preferences::load(&path).unwrap().unwrap().apply(&mut restarted);
+        Preferences::load(&path)
+            .unwrap()
+            .unwrap()
+            .apply(&mut restarted);
         assert_eq!(Preferences::from_controller(&restarted), saved);
         assert_eq!(restarted.view().phase, RecordingPhaseView::Idle);
         restarted.filter_id = "456".into();
