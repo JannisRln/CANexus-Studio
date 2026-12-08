@@ -99,10 +99,13 @@ impl TraceView {
     }
 }
 
+const MAX_TRACES_PER_PAGE: usize = 16;
+
 #[derive(Clone, Default)]
 pub(crate) struct Views {
     pub(crate) primary: TraceView,
     pub(crate) comparison: TraceView,
+    pub(crate) extras: Vec<(Panel, TraceView)>,
     pub(crate) plot: PlotPreferences,
     pub(crate) canopen: CanopenPreferences,
 }
@@ -360,7 +363,7 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
-        "builtin.trace" if slot.is_some() => {
+        "builtin.trace" => {
             let value: TraceView = decode(config)?;
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
@@ -406,11 +409,19 @@ fn projected_binding(
     index: usize,
     used: &mut HashSet<Panel>,
     directory: &Path,
+    allow_trace: bool,
 ) -> Result<Binding, String> {
     let slot = candidate(&instance.kind, used);
-    let view = read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable);
+    let view = if instance.kind == "builtin.trace" && !allow_trace {
+        View::Unavailable("Trace limit reached (16 per page)".into())
+    } else {
+        read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
+    };
     let panel = match &view {
         View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) => {
+            Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
+        }
+        View::Trace(_) if slot.is_none() => {
             Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
         }
         _ => slot.ok_or("Widget has no renderer slot")?,
@@ -573,18 +584,23 @@ struct Projection {
 
 fn project(page: &WorkspacePage, directory: &Path) -> Result<Projection, String> {
     let mut used = HashSet::new();
+    let mut trace_count = 0;
     let bindings = page
         .widgets
         .iter()
         .cloned()
         .enumerate()
-        .map(|(index, instance)| projected_binding(instance, index, &mut used, directory))
+        .map(|(index, instance)| {
+            if instance.kind == "builtin.trace" { trace_count += 1; }
+            projected_binding(instance, index, &mut used, directory, trace_count <= MAX_TRACES_PER_PAGE)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut views = Views::default();
     for binding in &bindings {
         match (&binding.view, binding.panel) {
             (View::Trace(value), Panel::Trace) => views.primary = value.as_ref().clone(),
             (View::Trace(value), Panel::ComparisonTrace) => views.comparison = value.as_ref().clone(),
+            (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
             (View::Plot(value), Panel::Plot) => views.plot = value.clone(),
             (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
             _ => {}
@@ -840,6 +856,11 @@ impl ProjectPages {
                 Panel::ComparisonTrace => binding.view = View::Trace(Box::new(views.comparison.clone())),
                 Panel::Plot => binding.view = View::Plot(views.plot.clone()),
                 Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
+                Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
+                    if let Some((_, settings)) = views.extras.iter().find(|(panel, _)| *panel == binding.panel) {
+                        binding.view = View::Trace(Box::new(settings.clone()));
+                    }
+                }
                 _ => {}
             }
             let encoded = encode_view(&binding.view, &self.directory)?;
@@ -947,7 +968,7 @@ impl ProjectPages {
                         .filter(|binding| binding.instance.kind == kind)
                         .count();
                     let available = match kind {
-                        "builtin.trace" => count < 2,
+                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
                         "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
                         _ => count == 0,
                     };
@@ -1092,7 +1113,7 @@ impl ProjectPages {
                         .filter(|item| item.kind == widget.kind)
                         .count();
                     let room = match widget.kind.as_str() {
-                        "builtin.trace" => count < 2,
+                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
                         "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
                         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
                     };
@@ -1187,6 +1208,21 @@ mod tests {
         }).unwrap();
         assert_eq!(custom.primary.preferences.chronological.id, "789");
         assert_eq!(pages.bindings[0].title(), "Independent Trace");
+    }
+
+    #[test]
+    fn third_trace_has_independent_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let page = tab_page("test", "Test", vec![widget("a", "builtin.trace", "A"), widget("b", "builtin.trace", "B"), widget("c", "builtin.trace", "C")]);
+        let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
+        let (mut pages, layout, mut views) = ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        assert_eq!(views.extras.len(), 1);
+        assert!(layout.contains(&views.extras[0].0));
+        views.extras[0].1.preferences.chronological.id = "789".into();
+        pages.capture(&layout, &views).unwrap();
+        let restored = project(&pages.model().pages()[0], directory.path()).unwrap();
+        assert_eq!(restored.views.extras[0].1.preferences.chronological.id, "789");
+        assert_ne!(restored.views.primary.preferences.chronological.id, "789");
     }
 
     #[test]

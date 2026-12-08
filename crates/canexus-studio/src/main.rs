@@ -10,6 +10,7 @@ mod capture;
 mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
+mod extra_trace;
 mod diagnostics;
 mod diagnostics_panel;
 mod hardware_source;
@@ -74,6 +75,7 @@ use craft_ui::{
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -466,10 +468,22 @@ fn delete_selected_preset(
     Some(name)
 }
 
+fn trace_panel_visible(layout: &Layout<Panel>, panel: Panel) -> bool {
+    fn visible(node: &Node<Panel>, panel: Panel) -> bool {
+        match node {
+            Node::Tabs { panels, active } => panels.get(*active) == Some(&panel),
+            Node::Split { first, second, .. } => visible(first, panel) || visible(second, panel),
+            _ => true,
+        }
+    }
+    layout.contains(&panel) && (layout.root.as_ref().is_some_and(|root| visible(root, panel)) || layout.floating.iter().any(|window| !window.minimized && visible(&window.root, panel)))
+}
+
 struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
     frozen: [bool; 2],
@@ -603,7 +617,18 @@ impl DockContent<Panel> for Panels<'_> {
             ),
             Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
             Panel::ProjectWidget(_) => {
-                if let Some(binding) = self.project_bindings.as_deref_mut().and_then(|bindings| {
+                if let Some(extra) = self.extra_traces.get_mut(panel) {
+                    if let Some(notice) = &extra.notice { ui.label(notice); }
+                    let (trace, snapshot, frozen) = extra.parts();
+                    let preset_ui = PresetUi {
+                        presets: self.column_presets, name: self.preset_name, message: self.preset_message,
+                        other_selected_preset: &mut self.primary.selected_preset,
+                        dbc: self.signals.dbc_library().slots(),
+                    };
+                    ui.push_id(*panel, |ui| {
+                        Self::trace(ui, (snapshot, 0, frozen), trace, panel, self.inspector_source, preset_ui, (&mut *self.jump_to_live, &mut *self.freeze_toggle));
+                    });
+                } else if let Some(binding) = self.project_bindings.as_deref_mut().and_then(|bindings| {
                     bindings
                         .iter_mut()
                         .find(|binding| binding.panel() == *panel)
@@ -621,14 +646,14 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Inspector => {
-                let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
-                    (
-                        &mut self.comparison,
-                        "Comparison Trace",
-                        self.comparison_snapshot,
-                    )
+                let (trace, name, snapshot) = if let Some(extra) = self.extra_traces.get_mut(self.inspector_source) {
+                    let (trace, snapshot, _) = extra.parts();
+                    let name = self.project_bindings.as_deref().and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *self.inspector_source)).map_or("Trace", project_pages::Binding::title);
+                    (trace, name, snapshot)
+                } else if *self.inspector_source == Panel::ComparisonTrace {
+                    (&mut *self.comparison, "Comparison Trace", self.comparison_snapshot)
                 } else {
-                    (&mut self.primary, "Trace", self.snapshot)
+                    (&mut *self.primary, "Trace", self.snapshot)
                 };
                 let view = ViewContext {
                     origins: Some(&snapshot.time_origins),
@@ -2159,6 +2184,7 @@ struct App {
     preset_message: Option<String>,
     trace: Trace,
     comparison_trace: Trace,
+    extra_traces: HashMap<Panel, extra_trace::ExtraTrace>,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     pending_plot_jump: Option<PendingPlotJump>,
@@ -2614,6 +2640,7 @@ impl App {
                 filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
                 ..Trace::default()
             },
+            extra_traces: HashMap::new(),
             inspector_source: Panel::Trace,
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
@@ -2809,6 +2836,7 @@ impl App {
         project_pages::Views {
             primary: project_pages::TraceView::from_trace(&self.trace),
             comparison: project_pages::TraceView::from_trace(&self.comparison_trace),
+            extras: self.extra_traces.iter().map(|(panel, trace)| (*panel, trace.settings())).collect(),
             plot: self.signals.plot_preferences(),
             canopen: self.canopen.view_preferences(),
         }
@@ -2819,6 +2847,7 @@ impl App {
         self.native_monitors = native_monitors::MonitorTracker::default();
         views.primary.restore(&mut self.trace, false);
         views.comparison.restore(&mut self.comparison_trace, true);
+        self.extra_traces = views.extras.into_iter().map(|(panel, view)| (panel, extra_trace::ExtraTrace::new(view, Rc::clone(&self.trace.bookmarks)))).collect();
         if self.signals.plot_preferences() != views.plot {
             self.signals.restore_plot_preferences(views.plot);
         }
@@ -3663,6 +3692,7 @@ impl App {
     }
 
     fn jump_to_live(&mut self, panel: Panel) {
+        if let Some(trace) = self.extra_traces.get_mut(&panel) { trace.jump_to_live(); return; }
         let view = usize::from(panel == Panel::ComparisonTrace);
         let trace = match panel {
             Panel::Trace => &mut self.trace,
@@ -3691,6 +3721,7 @@ impl App {
     /// Pages the given Trace view to `sequence`, pausing Follow for that view
     /// only (shared by trigger jumps and bookmark jumps).
     fn show_sequence_in(&mut self, panel: Panel, sequence: u64) {
+        if let Some(trace) = self.extra_traces.get_mut(&panel) { trace.show_sequence(sequence); return; }
         let view = usize::from(panel == Panel::ComparisonTrace);
         let trace = if view == 1 {
             &mut self.comparison_trace
@@ -3833,14 +3864,14 @@ impl App {
             let view = usize::from(request.panel == Panel::ComparisonTrace);
             // A frozen view keeps its freeze, and a whole-history query is
             // not paged by sequence: say so and leave Follow and freeze alone.
-            if self.frozen[view].is_some() {
+            if self.extra_traces.get(&request.panel).map_or_else(|| self.frozen[view].is_some(), extra_trace::ExtraTrace::is_frozen) {
                 bookmarks
                     .borrow_mut()
                     .notify_in(request.panel, "Resume the view to jump to this bookmark.");
                 bookmarks.borrow_mut().flush();
                 return;
             }
-            if snapshot.query[view].is_some() {
+            if self.extra_traces.get(&request.panel).map_or_else(|| snapshot.query[view].is_some(), extra_trace::ExtraTrace::has_query) {
                 bookmarks.borrow_mut().notify_in(
                     request.panel,
                     "Clear filters/sort to jump to this bookmark.",
@@ -3886,6 +3917,7 @@ impl App {
             }
             // A seek clears the replay window: old page anchors would be empty.
             recording_ui::ViewChange::Seeked => {
+                for trace in self.extra_traces.values_mut() { trace.reset(); }
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
                 // The replay window changed; old comparison references are invalid.
@@ -3899,6 +3931,7 @@ impl App {
     }
 
     fn reset_session_view(&mut self) {
+        for trace in self.extra_traces.values_mut() { trace.reset(); }
         self.pending_plot_jump = None;
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -3938,6 +3971,7 @@ impl eframe::App for App {
         }
         let recording_base = self.recording.directory().to_owned();
         if self.spill.tick(ui.ctx(), &recording_base) {
+            for trace in self.extra_traces.values_mut() { trace.reset(); }
             self.spill_pager.invalidate();
             self.trace.query.reset();
             self.comparison_trace.query.reset();
@@ -3991,6 +4025,7 @@ impl eframe::App for App {
                 Err(error) => self.error = Some(error),
             }
         }
+        let raw_snapshot = snapshot.clone();
         self.spill_pager.sync(
             &mut snapshot,
             [self.trace.page_anchor, self.comparison_trace.page_anchor],
@@ -3999,7 +4034,6 @@ impl eframe::App for App {
         // Raw retained rows before a query replaces the page (Fixed shows one
         // row per identity, which can be fewer than the preview threshold).
         let raw_rows = snapshot.rows.len();
-        let raw_snapshot = snapshot.clone();
         let dbc_slots = self.signals.dbc_library().slots();
         for (index, trace) in [&mut self.trace, &mut self.comparison_trace]
             .into_iter()
@@ -4039,6 +4073,10 @@ impl eframe::App for App {
                 trace.reset_unseen();
             }
             trace.query_active = active;
+        }
+        self.extra_traces.retain(|panel, _| self.layout.contains(panel));
+        for (panel, trace) in &mut self.extra_traces {
+            if trace_panel_visible(&self.layout, *panel) || (*panel == self.inspector_source && trace_panel_visible(&self.layout, Panel::Inspector)) { trace.sync(&raw_snapshot, dbc_slots, ui.ctx()); } else { trace.deactivate(); }
         }
         self.poll_plot_jump(&snapshot);
         // The preview is ready once enough frames were captured and, after the
@@ -4379,6 +4417,7 @@ impl eframe::App for App {
                 &style,
                 &mut Panels {
                     snapshot: shown,
+                    extra_traces: &mut self.extra_traces,
                     raw_snapshot: &raw_snapshot,
                     project_bindings: self
                         .project_pages
@@ -4435,7 +4474,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         if let Some(panel) = freeze_toggle {
-            self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot);
+            if let Some(trace) = self.extra_traces.get_mut(&panel) { trace.toggle_freeze(); } else { self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot); }
             ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
