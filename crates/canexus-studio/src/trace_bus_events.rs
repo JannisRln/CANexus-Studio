@@ -366,27 +366,35 @@ pub(crate) fn draw_row(
                     })
                     .monospace(),
                 )
-                .truncate().sense(egui::Sense::CLICK),
+                .truncate()
+                .sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
                 [width, 25.0],
-                egui::Label::new(text(channel_text(event))).truncate().sense(egui::Sense::CLICK),
+                egui::Label::new(text(channel_text(event)))
+                    .truncate()
+                    .sense(egui::Sense::CLICK),
             ),
             Column::Dir => ui.add_sized(
                 [width, 25.0],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
-                    .truncate().sense(egui::Sense::CLICK),
+                    .truncate()
+                    .sense(egui::Sense::CLICK),
             ),
             Column::Data => {
                 described = true;
                 ui.add_sized(
                     [width, 25.0],
-                    egui::Label::new(text(description.clone())).truncate().sense(egui::Sense::CLICK),
+                    egui::Label::new(text(description.clone()))
+                        .truncate()
+                        .sense(egui::Sense::CLICK),
                 )
             }
             _ => ui.add_sized(
                 [width, 25.0],
-                egui::Label::new(text("—".into())).truncate().sense(egui::Sense::CLICK),
+                egui::Label::new(text("—".into()))
+                    .truncate()
+                    .sense(egui::Sense::CLICK),
             ),
         };
         super::paint_trace_cell_divider(ui, response.rect);

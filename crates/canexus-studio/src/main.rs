@@ -2210,13 +2210,13 @@ struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::StartCapture,
-        label: "Start virtual capture",
-        keywords: "capture start virtual CAN",
+        label: "Start capture",
+        keywords: "capture start virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::StopCapture,
-        label: "Stop virtual capture",
-        keywords: "capture stop virtual CAN",
+        label: "Stop capture",
+        keywords: "capture stop virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::SaveLayout,
