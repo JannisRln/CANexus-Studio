@@ -2,7 +2,8 @@
 
 ## DEV-025 usability correction — 2026-12-08
 
-- Owner reported Escape not dismissing an open palette, unreadable Light shell background, button-like Trace headers and poor toolbar organization. Active branch `fix/DEV-025-desktop-usability`, GUI session, based on the merged desktop relocation #291 (`d3cb716b`). Scope: palette dismiss/toggle and focus, opaque Light/Dark host clear, square table headers and rows, per-Trace Freeze and optional side tools. Keep existing capture/filter/query/recording semantics. See [workspace design](../design/EGUI-WORKSPACE.md). CI and native acceptance pending; DEV-025 remains In Progress.
+- [#292](https://github.com/JannisRln/CANexus-Studio/pull/292) merged at `899b671a26ee56cc4202800c256c555d52e7f325`: palette dismissal, opaque Light/Dark host clear, square table headers and rows, per-Trace Freeze and optional side tools. All six exact-head checks ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48055086251), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48055086339)) and all six exact-main checks ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48061877363), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48061877425)) passed. DEV-025 remains In Progress.
+- Active branch `feat/DEV-025-compact-measurement-shell`, GUI session: group Device/Project/Recording/Disk history into one modeless setup window, maintain capture/recording controls and background progress in the shell, keep directory checks single-flight and continue them when the editor closes. See [workspace design](../design/EGUI-WORKSPACE.md). No requirement promoted; native CI pending.
 
 ## DEV-022/025 keyboard docking integration — 2026-12-08
 
