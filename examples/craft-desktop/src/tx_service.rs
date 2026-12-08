@@ -47,7 +47,7 @@ use canexus_project::{LoadedProject, ResourceChange, ResourceStatus as FileStatu
 
 use crate::{
     hardware_source::{describe_tx_fault, HardwareRequest},
-    send_engine::{TxEngine, TxTarget, VIRTUAL_CHANNELS},
+    send_engine::{canopen::{SdoPhase, SdoRequest}, TxEngine, TxTarget, VIRTUAL_CHANNELS},
 };
 
 /// How long the GUI client of one capture stays connected. An approval ends
@@ -197,6 +197,8 @@ pub struct TxGate {
     shared: Arc<GateShared>,
     /// Whether the service believes every endpoint is armed.
     armed: bool,
+    /// Exactly one explicit physical SDO operation, with its independent grant.
+    canopen: Option<(ClientHandle, OperationId, Permission)>,
 }
 
 impl TxGate {
@@ -241,6 +243,7 @@ impl TxGate {
             client: None,
             shared,
             armed: false,
+            canopen: None,
         }
     }
 
@@ -426,6 +429,100 @@ impl TxGate {
                 })?;
         }
         Ok(())
+    }
+
+    /// Admit one explicit physical SDO command through its own service class.
+    /// A generic Transmit approval never implies a diagnostic or write grant.
+    pub(crate) fn begin_canopen(
+        &mut self,
+        service: &mut AppService,
+        request: SdoRequest,
+    ) -> Result<(), String> {
+        if self.canopen.is_some() {
+            return Err("A CANopen operation is already approved".into());
+        }
+        if !request.exclusive_bench || (request.plan.is_write() && !request.write_confirmed) {
+            return Err("Explicit CANopen operation confirmation is missing".into());
+        }
+        let channel = request.plan.endpoint().channel.get();
+        self.check_start(service, &[channel])?;
+        let client = self.client().ok_or("No live TX client")?;
+        let endpoint = self.endpoint_of(channel).ok_or("No physical TX endpoint")?;
+        if !matches!(endpoint, TxEndpoint::Physical(_)) {
+            return Err("Physical SDO requires a physical endpoint".into());
+        }
+        let scope = Scope::Session(self.session);
+        let permission = if request.plan.is_write() {
+            Permission::CalibrationWrite(endpoint)
+        } else {
+            Permission::DiagnosticRequest(endpoint)
+        };
+        service
+            .grant(client, scope, permission)
+            .map_err(|error| describe(&error))?;
+        let admitted = (|| {
+            let id = service.begin_operation(client, SERVICE_VERSION, scope, permission)?;
+            service.start_operation(client, id)?;
+            Ok::<_, ServiceError>(id)
+        })();
+        match admitted {
+            Ok(id) => {
+                self.canopen = Some((client, id, permission));
+                Ok(())
+            }
+            Err(error) => {
+                service.revoke(client, scope, permission);
+                Err(describe(&error))
+            }
+        }
+    }
+
+    /// Check the exact service approval on every worker pass, before the
+    /// protocol may dispatch another frame or accept a terminal result.
+    pub(crate) fn reconcile_canopen(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) {
+        if let Some((client, _, permission)) = self.canopen {
+            if let Err(error) = service.verify_approval(client, self.session, permission) {
+                let reason = format!("CANopen approval lost: {}", describe(&error));
+                engine.refuse_canopen(&reason);
+                self.finish_canopen(service, engine);
+                self.stop_all(service);
+                engine.force_disarm(&reason, now);
+            }
+        } else if engine.canopen_busy() {
+            engine.refuse_canopen("No live application-service SDO operation");
+            self.stop_all(service);
+            engine.force_disarm("CANopen approval missing", now);
+        }
+    }
+
+    /// Audit completion before publishing the local result. A revoked or
+    /// stale service operation must not surface a verified ECU response.
+    /// Release the operation-specific grant after every terminal outcome.
+    pub(crate) fn finish_canopen(&mut self, service: &mut AppService, engine: &mut TxEngine) {
+        let Some((client, id, permission)) = self.canopen else {
+            return;
+        };
+        let status = engine.canopen_status();
+        if status.busy() {
+            return;
+        }
+        let scope = Scope::Session(self.session);
+        let result = match status.phase {
+            SdoPhase::Verified(result) | SdoPhase::Acknowledged(result) => {
+                service.complete_operation(id, scope, result.bytes.clone())
+            }
+            _ => service.fail_operation(id, scope, ErrorKind::ProviderFailure),
+        };
+        self.canopen = None;
+        if let Err(error) = result {
+            engine.refuse_canopen(&format!("SDO result not accepted by service: {}", describe(&error)));
+        }
+        service.revoke(client, scope, permission);
     }
 
     /// Keeps engine and service in step; call once per worker pass, before

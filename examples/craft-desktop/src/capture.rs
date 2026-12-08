@@ -1913,6 +1913,20 @@ impl CaptureRuntime {
         now: Duration,
     ) {
         match command {
+            TxCommand::CanopenSdo(request) => {
+                if engine.canopen_busy() || engine.canopen_status().used {
+                    engine.note("One admitted CANopen operation per capture");
+                    return;
+                }
+                match self.gate.begin_canopen(&mut self.service, request) {
+                    Ok(()) => engine.apply(TxCommand::CanopenSdo(request), now),
+                    Err(reason) => engine.refuse_canopen(&reason),
+                }
+                self.gate.finish_canopen(&mut self.service, engine);
+            }
+            TxCommand::Arm(true) if engine.canopen_busy() => {
+                engine.note("CANopen operation active; cancel before re-arming");
+            }
             TxCommand::Arm(true) => match self.gate.arm_fresh(&mut self.service, engine, now) {
                 Ok(()) => engine.apply(TxCommand::Arm(true), now),
                 Err(reason) => engine.refuse_arm(&reason),
@@ -1978,6 +1992,7 @@ impl CaptureRuntime {
     /// Keeps the engine and the service in step once per worker pass.
     fn reconcile(&mut self, engine: &mut TxEngine, now: Duration) {
         self.gate.reconcile(&mut self.service, engine, now);
+        self.gate.reconcile_canopen(&mut self.service, engine, now);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
@@ -2390,6 +2405,7 @@ fn run(
                 }
             }
         }
+        capture_runtime.gate.finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2492,6 +2508,10 @@ fn run(
     // drains the relays into the still-live main session) when it stops the
     // session below.
     drop(hw_guard);
+    if runtime.engine.canopen_busy() {
+        runtime.engine.refuse_canopen("Capture stopped before final SDO verification");
+    }
+    capture_runtime.gate.finish_canopen(&mut capture_runtime.service, &mut runtime.engine);
     drop(runtime);
     capture_runtime.close_gate();
     let final_status = thread::scope(|scope| {
