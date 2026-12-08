@@ -60,3 +60,7 @@ Verified main at `3a7540c` includes DBC import [#105](https://github.com/JannisR
 - DEV-008/025: Jump to Live [#113](https://github.com/JannisRln/CANexus-Studio/pull/113) is integrated at `9562e83`; all six exact-head checks passed. Exact-main workspace and native desktop passed. Per-view unseen-event counts later merged in #189. Independent freeze, automatic pause and full production Trace remain open.
 
 Start with the earliest Ready task whose dependencies are satisfied. Update this backlog and STATUS.md after every delivery. M0/M1 are an initial vertical slice, not the entire v1 feature matrix. Optional AI/MCP backlog items DEV-018..021 are proposed planning placeholders; they are not Ready until the corresponding requirements, security and schema decisions are accepted. Do not silently remove existing product requirements.
+
+### CANopen integration follow-up (2026-12-08)
+
+[#247](https://github.com/JannisRln/CANexus-Studio/pull/247) and [#265](https://github.com/JannisRln/CANexus-Studio/pull/265) are integrated as `da5452b`, after #244. Exact-main workspace, native desktop and CANopen bench-probe CI passed; see STATUS.md. In Progress: [#275](https://github.com/JannisRln/CANexus-Studio/pull/275) adds physical read evidence gates, with desktop scheduler/adapter integration and actual hardware qualification still open. Keep active protocol and full network management acceptance separate from passive/virtual and scheduler-only evidence.
