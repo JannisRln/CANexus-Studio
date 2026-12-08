@@ -251,7 +251,7 @@ pub struct Dm1<'a> {
 impl Dm1<'_> {
     /// Iterates modern-format DTCs. An occurrence value of 127 is unavailable.
     pub fn dtcs(&self) -> impl Iterator<Item = Dtc> + '_ {
-        self.records.chunks_exact(4).map(|record| Dtc {
+        self.records.as_chunks::<4>().0.iter().map(|record| Dtc {
             spn: u32::from(record[0])
                 | (u32::from(record[1]) << 8)
                 | (u32::from(record[2] & 0xe0) << 11),
@@ -287,7 +287,6 @@ enum Phase {
     Receiving { remaining: u8 },
     AwaitAck,
 }
-
 
 /// J1939-81 NAME, preserving all 64 bits for arbitration and inspection.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -432,8 +431,8 @@ impl Monitor {
         }
         let slot = &mut self.claims[usize::from(source)];
         if let Some(previous) = slot {
-            claim.contested = !previous.uncertain
-                && (previous.contested || previous.name != name);
+            claim.contested =
+                !previous.uncertain && (previous.contested || previous.name != name);
         }
         *slot = Some(claim);
     }
@@ -455,14 +454,13 @@ impl Monitor {
         }
         self.last_time = now;
         let before = self.transfers.len();
-        self.transfers
-            .retain(|_, transfer| {
-                let timeout = match transfer.phase {
-                    Phase::Bam | Phase::Receiving { .. } => BAM_TIMEOUT,
-                    Phase::AwaitCts | Phase::AwaitAck => CONTROL_TIMEOUT,
-                };
-                now - transfer.last_time < timeout
-            });
+        self.transfers.retain(|_, transfer| {
+            let timeout = match transfer.phase {
+                Phase::Bam | Phase::Receiving { .. } => BAM_TIMEOUT,
+                Phase::AwaitCts | Phase::AwaitAck => CONTROL_TIMEOUT,
+            };
+            now - transfer.last_time < timeout
+        });
         let expired = before - self.transfers.len();
         self.expired_total = self.expired_total.saturating_add(expired as u64);
         Ok(expired)
