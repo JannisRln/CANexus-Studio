@@ -24,9 +24,14 @@ Performance includes both high-throughput CAN processing **and perceived respons
 | REQ-UX-010 | P1 | Proposed | UI performance is continuously measured with repeatable representative datasets. |
 | REQ-UX-012 | P0 | Proposed | Visible desktop views repaint on input, timers or new view data within configured update budgets. Idle and hidden views avoid recurring rendering work without a source of change. |
 | REQ-UX-013 | P1 | Proposed | The desktop restores versioned project workspace layouts from `canexus.toml` (application-local only when no project is open), across viewport changes, and reports a recoverable state for unavailable monitors or panels. Machine-specific monitor placement remains local. See REQ-PROJ-011. |
+| REQ-UX-015 | P0 | Accepted | Projects contain ordered, user-created named pages, each with its own dock tree and independently identified widget instances. Standard Analysis, XCP, CANopen and Diagnostics pages are editable templates, not special fixed views. |
+| REQ-UX-016 | P0 | Accepted | Built-in and plugin widgets use one catalog and instance lifecycle. Users can add, rename, duplicate, move between pages, dock, maximize, close, and restore widgets independently; eligible widgets and pages may float subject to native platform capability. |
+| REQ-UX-017 | P0 | Accepted | Page/widget lifecycle is independent from capture, protocol sessions and recorders. Invisible widgets do not request regular rendering; optional links synchronize time cursor or selection without coupling widget lifetimes. |
 | REQ-UX-014 | P1 | Accepted | The desktop exposes a top menu and About dialog with its embedded MAJOR.MINOR.PATCH.BUILD, build channel, and Git commit (when known). Main CI desktop builds use an increasing build number shared by both OS distributions; local and validation builds are identifiable separately. Installer and executable versions agree. |
 
 The Trace must support per-column filter/sort operations and both chronological and fixed-position modes; the corresponding accepted product decisions and proposed measurable detail requirements reside in [Trace Viewer](06-trace-viewer.md). Shared signal browsing and module-specific panels are specified in [Signal Workspace](07-signal-workspace.md).
+
+See [ADR-013 — Project pages and widget instances](28-adr-013-project-pages-widgets.md) for the architecture and measurable acceptance scenarios.
 
 ## Proposed release acceptance profiles
 

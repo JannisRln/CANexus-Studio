@@ -41,6 +41,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-025 | 2026-12-08 | Accepted (owner direction) | Store the opened project's window/workspace layout in `canexus.toml` by default (REQ-PROJ-011); supersedes user-local project layout default in ADR-012 and v0.6. Persist portable panel configuration, dock topology and floating intent through explicit project saves; keep physical monitor placement and personal reusable presets local. Existing separate shared dashboard definition files remain supported. Coordinate DEV-025/029/022; schema and implementation remain open. | Project layouts must travel with the project and be Git-versionable; no extra layout file or machine-specific state in the checkout. |
 
+| DEV-DEC-026 | 2026-12-08 | Accepted (owner direction) | Adopt user-defined workspace pages with independent widget instances, a common built-in/plugin registry and per-page docking; project layouts persist in `canexus.toml` per DEV-DEC-025. See ADR-013. | Engineering workflows can combine Trace, CANopen, XCP and generic measurement widgets freely without creating or interrupting protocol sessions. |
+
 ## Pending
 
 - Precise v1 release feature matrix.

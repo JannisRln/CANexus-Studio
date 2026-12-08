@@ -43,8 +43,11 @@
 25. [AI-Native Integration, MCP & Agent-Driven Engineering Workflows (Proposed)](24-ai-native-mcp-integration.md)
 26. [CAN Signal Generator & XCP Readiness (Post-v1)](27-can-signal-generator-xcp-readiness.md)
 
+28. [ADR-013 — Project pages and widget instances](28-adr-013-project-pages-widgets.md)
+
 ## Confirmed requirements since v0.5
 
+- User-defined project pages and independent dockable widgets, stored in the project manifest (owner direction 2026-12-08; ADR-013).
 - A CANalyzer-like Trace Viewer with chronological and fixed/overwrite modes, column sorting and filtering.
 - Unified Signal Explorer with protocol/module-specific views.
 - Manual, cyclic, sequence-based, signal-value-driven and triggered transmission.

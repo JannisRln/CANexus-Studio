@@ -9,6 +9,8 @@
 | REQ-PLG-012 | P1 | Accepted | A public UI plugin SDK enables independent extensions to contribute dockable panels to the desktop workspace through versioned host contracts. [ADR-012](26-adr-012-egui-craft-ui.md) supersedes the Slint-specific delivery mechanism. |
 | REQ-CMD-001 | P1 | Accepted | Provide a fully configurable command system: core and plugin commands, keyboard shortcuts, macros, context-menu actions and toolbar customization. |
 
+Built-in widgets and external plugin panels share a catalog and instance lifecycle; see [ADR-013](28-adr-013-project-pages-widgets.md). Type identity, instance identity and page identity are distinct. This does not stabilize the native SDK or grant permissions.
+
 ## Proposed requirements
 
 | ID | Status | Requirement |

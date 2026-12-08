@@ -22,7 +22,7 @@ The user has confirmed the following implementation priorities:
 
 ## 2. Architecture and ownership
 
-The UI workspace contains dockable visualization and calibration panels. Panel instances own view configuration and local interaction state, **not** hardware sessions or the measurement capture engine.
+The UI workspace contains dockable visualization and calibration panels, independently instantiable on any user-defined project page (see [ADR-013](28-adr-013-project-pages-widgets.md)). Panel instances own view configuration and local interaction state, **not** hardware sessions or the measurement capture engine.
 
 ```text
 Slint + pbSlintDock Workspace
