@@ -43,11 +43,7 @@ struct Outcome {
     end: String,
 }
 
-fn recover(
-    source: &Path,
-    destination: &Path,
-    cancel: &AtomicBool,
-) -> io::Result<Outcome> {
+fn recover(source: &Path, destination: &Path, cancel: &AtomicBool) -> io::Result<Outcome> {
     if cancel.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -64,7 +60,9 @@ fn recover(
         || name.ends_with(".partial")
         || name.starts_with("segment-")
     {
-        return Err(invalid("Choose a new, non-segment filename with the matching format"));
+        return Err(invalid(
+            "Choose a new, non-segment filename with the matching format",
+        ));
     }
     // A native set's inventory must not gain arbitrary entries. Resolve
     // aliases before comparing parents, including Windows path prefixes.
@@ -80,7 +78,9 @@ fn recover(
             .ok_or_else(|| invalid("Missing destination directory"))?,
     )?;
     if destination_parent.starts_with(&source_parent) {
-        return Err(invalid("Choose a destination outside the original recording directory"));
+        return Err(invalid(
+            "Choose a destination outside the original recording directory",
+        ));
     }
     match format {
         Format::Pcapng => {
