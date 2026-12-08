@@ -1,5 +1,10 @@
 # Implementation status
 
+## Plugin host integration checkpoint — 2026-12-08
+
+- [#242](https://github.com/JannisRln/CANexus-Studio/pull/242) and [#260](https://github.com/JannisRln/CANexus-Studio/pull/260) merged together as [73533d2](https://github.com/JannisRln/CANexus-Studio/commit/73533d2caeae1df490a6f68b0c0cea71fcc6d09a). Exact combined head a682310 passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923420), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923556), [hardware ABI](https://github.com/JannisRln/CANexus-Studio/actions/runs/47989923398) on Windows/Linux. Integrated experimental host, packages/trust, native commands and typed capture, portable project requirements and headless panel contract. Post-merge verification tracked separately; no full requirement promotion.
+- Active integration: branch `feat/plugin-application-integration`, owner plugin application session. Read-only CLI project diagnostics and nonblocking command-only native panel controller. [Contract](plugin-application-integration.md). DEV-017/033 remain In Progress; DEV-026 full native acceptance still depends on DEV-022/025. Actual desktop adapter, shared capture/permissions and public SDK remain open. No XCP/CANopen edits.
+
 ## DEV-029 integration checkpoint — 2026-12-07
 
 - [#236](https://github.com/JannisRln/CANexus-Studio/pull/236) merged as `9bca0ab`: scoped resource containment, revision monitoring and ELF artifact lifetime. [#257](https://github.com/JannisRln/CANexus-Studio/pull/257) merged as `e3eff7e`: selected-symbol semantic build comparison.

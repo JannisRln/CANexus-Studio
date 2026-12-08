@@ -2,10 +2,11 @@
 //!
 //! Only explicitly trusted, conforming libraries may be loaded. Native
 //! initializers run before symbol negotiation; no process or OS sandbox is
-//! implied. There is deliberately no production application integration.
+//! implied. The command-only panel session adapter keeps native calls off the UI thread.
 
 pub mod capture;
 pub mod runtime;
+pub mod panel_session;
 
 use canexus_core::{
     plugin_host::{Capabilities, Kind},
