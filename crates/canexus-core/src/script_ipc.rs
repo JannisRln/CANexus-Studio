@@ -11,7 +11,7 @@ use crate::dbc::{
     signal::{DbcRawValue, DbcSignalRaw},
     DbcCatalog,
 };
-use crate::event::{EventDirection, Observed};
+use crate::event::{ChannelId, EventDirection, Observed};
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
 use serde::Deserialize;
@@ -32,6 +32,8 @@ pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_RESPONSE_BYTES: usize = 65536;
 /// The script API deliberately exposes smaller pages than the core service.
 pub const MAX_SCRIPT_TRACE_ROWS: u32 = 64;
+/// Maximum logical CAN channels per managed worker.
+pub const MAX_SCRIPT_CAN_CHANNELS: usize = 8;
 
 /// Owner-selected access for one script process. No active operations exist
 /// in this version. All access is scoped to the supplied project/session.
@@ -42,9 +44,15 @@ pub struct ScriptAccess {
     pub expires_at: Instant,
     pub project_info: bool,
     pub trace: bool,
-    /// Optional exact CAN source approved by the owner for live delivery.
-    pub can_source: Option<SourceId>,
-    /// Immutable host-selected DBC catalog for the approved source.
+    /// Owner-selected logical CAN channels of the exact capture generation.
+    pub can_channels: Vec<ScriptCanChannel>,
+}
+
+/// A portable name mapped by the trusted host to one runtime CAN channel.
+pub struct ScriptCanChannel {
+    pub name: String,
+    pub source: SourceId,
+    pub channel: ChannelId,
     pub dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
 }
 
@@ -54,8 +62,7 @@ pub(super) struct Binding {
     project: ProjectHandle,
     session: Option<SessionHandle>,
     closed: AtomicBool,
-    events: Mutex<Option<CanEvents>>,
-    dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
+    events: Mutex<Vec<CanEvents>>,
 }
 
 impl Binding {
@@ -63,17 +70,11 @@ impl Binding {
         if access
             .session
             .is_some_and(|s| s.project() != access.project)
-            || ((access.trace || access.can_source.is_some()) && access.session.is_none())
+            || ((access.trace || !access.can_channels.is_empty()) && access.session.is_none())
         {
             return Err(ErrorKind::InvalidScope);
         }
-        if access
-            .dbc
-            .as_ref()
-            .is_some_and(|dbc| Some(dbc.channel().source) != access.can_source)
-        {
-            return Err(ErrorKind::InvalidScope);
-        }
+        validate_channels(&access.can_channels)?;
         let mut service = access.service.lock().map_err(|_| ErrorKind::Unavailable)?;
         let client = service
             .connect(access.project, Origin::Script, access.expires_at)
@@ -93,11 +94,17 @@ impl Binding {
                     Permission::QueryTrace,
                 )?;
             }
-            if let Some(source) = access.can_source {
+            for (index, channel) in access.can_channels.iter().enumerate() {
+                if access.can_channels[..index]
+                    .iter()
+                    .any(|prior| prior.source == channel.source)
+                {
+                    continue;
+                }
                 service.grant(
                     client,
                     Scope::Session(access.session.expect("validated CAN scope")),
-                    Permission::ReceiveCapture(source),
+                    Permission::ReceiveCapture(channel.source),
                 )?;
             }
             Ok::<(), crate::app_service::ServiceError>(())
@@ -106,18 +113,19 @@ impl Binding {
             service.disconnect(client);
             return Err(error.kind());
         }
-        let events = if let Some(source) = access.can_source {
+        let mut events = Vec::with_capacity(access.can_channels.len());
+        for channel in access.can_channels {
             let session = access.session.expect("validated CAN scope");
             let subscription = match service.capture(session) {
-                Some(StartedProvider::Can(capture)) => capture.subscribe(source, 1),
+                Some(StartedProvider::Can(capture)) => capture.subscribe(channel.source, 1),
                 _ => {
                     service.disconnect(client);
                     return Err(ErrorKind::InvalidScope);
                 }
             };
             match subscription {
-                Ok(subscription) => Some(CanEvents {
-                    source,
+                Ok(subscription) => events.push(CanEvents {
+                    channel,
                     subscription,
                     batch: None,
                     offset: 0,
@@ -128,9 +136,7 @@ impl Binding {
                     return Err(ErrorKind::Unavailable);
                 }
             }
-        } else {
-            None
-        };
+        }
         Ok(Self {
             service: Arc::downgrade(&access.service),
             client,
@@ -138,7 +144,6 @@ impl Binding {
             session: access.session,
             closed: AtomicBool::new(false),
             events: Mutex::new(events),
-            dbc: access.dbc,
         })
     }
 
@@ -154,7 +159,7 @@ impl Binding {
             }
         }
         if let Ok(mut events) = self.events.lock() {
-            *events = None;
+            events.clear();
         }
     }
 
@@ -179,12 +184,8 @@ impl Binding {
         limit: u32,
         decode: bool,
         selected: Option<&[SignalSelector]>,
+        channel: Option<&str>,
     ) -> Result<Value, &'static str> {
-        let dbc = if decode {
-            Some(self.dbc.as_ref().ok_or("missing_dbc")?)
-        } else {
-            None
-        };
         let session = self.session.ok_or("invalid_scope")?;
         let service = self.service.upgrade().ok_or("unavailable")?;
         let service = service.try_lock().map_err(|_| "unavailable")?;
@@ -192,18 +193,21 @@ impl Binding {
             return Err("unknown_client");
         }
         let mut events = self.events.lock().map_err(|_| "unavailable")?;
-        let Some(state) = events.as_mut() else {
-            return Err("permission_denied");
-        };
-        if let Err(error) = service.verify_approval(
-            self.client,
-            session,
-            Permission::ReceiveCapture(state.source),
-        ) {
-            *events = None;
+        let index = channel_index(&events, channel)?;
+        let source = events[index].channel.source;
+        if let Err(error) =
+            service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
+        {
+            events.retain(|state| state.channel.source != source);
             return Err(error_name(error.kind()));
         }
-        if let (Some(dbc), Some(selected)) = (dbc, selected) {
+        let state = &mut events[index];
+        let dbc = if decode {
+            Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
+        } else {
+            None
+        };
+        if let (Some(dbc), Some(selected)) = (&dbc, selected) {
             validate_signal_selection(dbc, selected)?;
         }
         let now = Instant::now();
@@ -217,13 +221,16 @@ impl Binding {
         // Keep authorization and dequeue under the same service guard.
         // Copy at most one bounded page, then release the service before JSON.
         let (frames, overflow, pending) = state.take(limit as usize)?;
+        let logical_channel = state.channel.name.clone();
         drop(events);
         drop(service);
         Ok(json!({
             "generation": session.generation().get(),
+            "logical_channel": logical_channel,
             "frames": frames.iter().map(|frame| {
                 let mut value = can_json(frame);
-                if let Some(dbc) = dbc {
+                value["logical_channel"] = json!(logical_channel);
+                if let Some(dbc) = &dbc {
                     let (signals, omitted) = decode_signals(dbc, frame, selected);
                     value["signals"] = json!(signals);
                     value["signals_omitted"] = json!(omitted);
@@ -233,6 +240,39 @@ impl Binding {
             "overflow_events": overflow,
             "pending_events": pending,
         }))
+    }
+
+    fn channels(&self) -> Result<Value, &'static str> {
+        let Some(session) = self.session else {
+            return Ok(json!([]));
+        };
+        let service = self.service.upgrade().ok_or("unavailable")?;
+        let service = service.try_lock().map_err(|_| "unavailable")?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        let events = self.events.lock().map_err(|_| "unavailable")?;
+        let channels: Vec<_> = events
+            .iter()
+            .filter(|state| {
+                service
+                    .verify_approval(
+                        self.client,
+                        session,
+                        Permission::ReceiveCapture(state.channel.source),
+                    )
+                    .is_ok()
+            })
+            .map(|state| {
+                json!({
+                    "name": state.channel.name,
+                    "source": state.channel.source.get(),
+                    "channel": state.channel.channel.get(),
+                    "dbc": state.channel.dbc.is_some(),
+                })
+            })
+            .collect();
+        Ok(json!(channels))
     }
 
     fn execute(&self, request: &Request) -> Result<Value, &'static str> {
@@ -300,13 +340,18 @@ impl Binding {
                     _ => Err("unexpected_reply"),
                 }
             }
+            "channels" => {
+                serde_json::from_value::<EmptyParams>(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                self.channels()
+            }
             "poll_can" => {
                 let params: PollParams =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, false, None)
+                self.poll_can(params.limit, false, None, params.channel.as_deref())
             }
             "poll_signals" => {
                 let params: SignalPollParams =
@@ -314,17 +359,59 @@ impl Binding {
                 if !(1..=4).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, true, params.signals.as_deref())
+                self.poll_can(
+                    params.limit,
+                    true,
+                    params.signals.as_deref(),
+                    params.channel.as_deref(),
+                )
             }
             _ => Err("unsupported_method"),
         }
     }
 }
 
+fn validate_channels(channels: &[ScriptCanChannel]) -> Result<(), ErrorKind> {
+    if channels.len() > MAX_SCRIPT_CAN_CHANNELS {
+        return Err(ErrorKind::LimitReached);
+    }
+    for (index, channel) in channels.iter().enumerate() {
+        if channel.name.is_empty()
+            || channel.name.len() > 128
+            || channel.name.trim() != channel.name
+            || channel.name.chars().any(char::is_control)
+            || channels[..index].iter().any(|prior| {
+                prior.name == channel.name
+                    || (prior.source == channel.source && prior.channel == channel.channel)
+            })
+            || channel.dbc.as_ref().is_some_and(|dbc| {
+                dbc.channel().source != channel.source || dbc.channel().channel != channel.channel
+            })
+        {
+            return Err(ErrorKind::InvalidScope);
+        }
+    }
+    Ok(())
+}
+
+fn channel_index(events: &[CanEvents], channel: Option<&str>) -> Result<usize, &'static str> {
+    if events.is_empty() {
+        return Err("permission_denied");
+    }
+    match channel {
+        Some(name) => events
+            .iter()
+            .position(|state| state.channel.name == name)
+            .ok_or("unknown_channel"),
+        None if events.len() == 1 => Ok(0),
+        None => Err("channel_required"),
+    }
+}
+
 // A single budgeted shared batch may be partially consumed. No per-frame
 // allocations occur on the capture path and no extra publisher is installed.
 struct CanEvents {
-    source: SourceId,
+    channel: ScriptCanChannel,
     subscription: Subscription,
     batch: Option<CaptureBatch>,
     offset: usize,
@@ -336,7 +423,8 @@ type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
 impl CanEvents {
     fn take(&mut self, limit: usize) -> Result<CanPage, &'static str> {
         let mut frames = Vec::with_capacity(limit);
-        while frames.len() < limit {
+        let mut scanned = 0;
+        while frames.len() < limit && scanned < 128 {
             if self.batch.is_none() {
                 match self.subscription.recv_timeout(Duration::ZERO) {
                     Ok(batch) => {
@@ -350,8 +438,15 @@ impl CanEvents {
                 }
             }
             let batch = self.batch.as_ref().expect("received batch");
-            let end = (self.offset + limit - frames.len()).min(batch.batch.len());
-            frames.extend_from_slice(&batch.batch.events()[self.offset..end]);
+            let count = (limit - frames.len()).min(128 - scanned);
+            let end = (self.offset + count).min(batch.batch.len());
+            frames.extend(
+                batch.batch.events()[self.offset..end]
+                    .iter()
+                    .filter(|event| event.channel == self.channel.channel)
+                    .copied(),
+            );
+            scanned += end - self.offset;
             self.offset = end;
             if end == batch.batch.len() {
                 self.batch = None;
@@ -540,12 +635,14 @@ struct EmptyParams {}
 #[serde(deny_unknown_fields)]
 struct PollParams {
     limit: u32,
+    channel: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignalPollParams {
     limit: u32,
+    channel: Option<String>,
     signals: Option<Vec<SignalSelector>>,
 }
 
