@@ -70,11 +70,19 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PROJ-011 | Accepted | Personal UI layouts, filter presets and preferences are stored in application-local data; only explicitly shared configuration goes into the single ECU project file. |
+| REQ-PROJ-011 | Accepted | The project window/workspace layout is stored directly in `canexus.toml` by default, including dock tree, tabs, stable panel instances, floating intent and portable per-panel configuration. Personal reusable presets, application preferences and physical monitor placement remain application-local. No separate project layout file is required. |
 | REQ-PROJ-012 | Accepted | ECU project references portable logical channels; physical device mappings are machine-local. |
 
-Acceptance: two checkouts resolve distinct DBCs; local view edits leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
+Acceptance: two checkouts resolve distinct DBCs and restore their own project layouts; saving a changed layout modifies only the opened `canexus.toml`; personal preset edits and opening/closing an unchanged project leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
 
 Local mapping identity and store: see DEV-DEC-020 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects are unmapped).
 
-Open: preset sharing/override schema.
+Open: named personal preset sharing/override schema (not project layout precedence).
+
+### Project layout persistence (owner direction, 2026-12-08)
+
+- Use a versioned, toolkit-neutral section of `canexus.toml` (see [ADR-013](28-adr-013-project-pages-widgets.md)); ordered pages, stable page/widget IDs, dock order, split ratios, active tabs, floating state, portable logical window sizes/relative positions and per-panel view settings are project configuration. Refer to separately defined dashboards by stable ID; do not duplicate their definitions.
+- Restore the project layout on open or switch. A missing layout uses the application default, not another project's layout. With no project open, application-local layout remains available. Do not silently override an existing project layout with local state.
+- Persist on explicit project Save/Save As, with dirty-state tracking and save/discard/cancel on close/switch. Do not write during dragging or resizing; opening without edits is read-only. Save atomically, preserve unrelated TOML keys/comments, detect external edits, and refuse destructive writes to unsupported/malformed data. No implicit modification on monitor recovery.
+- Physical monitor identity, DPI-specific absolute geometry, physical channel mappings, recent files, theme, credentials, capture data and active-operation grants are not shared. Reconcile floating windows to a visible display when a saved monitor is unavailable; preserve logical layout and unavailable plugin placeholders.
+- Acceptance: round-trip a split/tab workspace with two independent Trace panels and floating windows; restore it in a second checkout and on Windows/Linux with different monitors; save project A without changing project B or any extra project files; verify no-op saves, legacy projects without layout, unknown panel types and unsupported schema versions. Never arm TX or execute scripts on restore. Implementation and native evidence are tracked by DEV-025/029/022.

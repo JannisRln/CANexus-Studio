@@ -13,6 +13,7 @@
 //! [`RetainedView::into_batches`] so the pin shrinks as the scan advances.
 
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, PoisonError,
@@ -21,8 +22,10 @@ use std::{
 };
 
 use crate::{
-    event::Observed, ingest::SharedBatch, recording::reader::CancelToken,
-    trace_history::TraceHistory,
+    event::Observed,
+    ingest::SharedBatch,
+    recording::reader::CancelToken,
+    trace_history::{PageError, SequenceAnchor, TraceHistory},
 };
 
 /// An immutable, ordered set of retained batches captured at one instant.
@@ -123,13 +126,50 @@ pub enum ProbeError {
     TimedOut,
 }
 
+/// Independent indexed-page requests are bounded and served in small batches.
+pub const MAX_PENDING_SEQUENCE_PAGES: usize = 32;
+const PAGES_PER_PASS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SequencePageError {
+    Closed,
+    Busy,
+    InvalidPage(PageError),
+}
+
+type PageReply<T> = Result<Arc<[Observed<T>]>, SequencePageError>;
+
+struct SequencePageRequest<T> {
+    anchor: SequenceAnchor,
+    limit: usize,
+    reply: mpsc::Sender<PageReply<T>>,
+}
+
+/// Nonblocking ticket for one bounded, indexed sequence page. It never pins the
+/// complete retained history or starts a query thread.
+pub struct SequencePageTicket<T> {
+    receiver: mpsc::Receiver<PageReply<T>>,
+}
+
+impl<T> SequencePageTicket<T> {
+    pub fn poll(&self) -> Result<Option<Arc<[Observed<T>]>>, SequencePageError> {
+        match self.receiver.try_recv() {
+            Ok(result) => result.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(SequencePageError::Closed),
+        }
+    }
+}
+
 struct ProbeShared<T> {
     pending: AtomicBool,
+    page_pending: AtomicBool,
     state: Mutex<ProbeState<T>>,
 }
 
 struct ProbeState<T> {
     waiting: Vec<mpsc::Sender<RetainedView<T>>>,
+    pages: VecDeque<SequencePageRequest<T>>,
     closed: bool,
 }
 
@@ -174,8 +214,10 @@ impl<T> HistoryProbe<T> {
         Self {
             shared: Arc::new(ProbeShared {
                 pending: AtomicBool::new(false),
+                page_pending: AtomicBool::new(false),
                 state: Mutex::new(ProbeState {
                     waiting: Vec::new(),
+                    pages: VecDeque::new(),
                     closed: false,
                 }),
             }),
@@ -212,6 +254,65 @@ impl<T> HistoryProbe<T> {
         }
     }
 
+    /// Requests an indexed chronological page without pinning a full history.
+    /// A busy queue is reported to the caller, which may retry on a later frame.
+    pub fn request_page(
+        &self,
+        anchor: SequenceAnchor,
+        limit: usize,
+    ) -> Result<SequencePageTicket<T>, SequencePageError> {
+        let (reply, receiver) = mpsc::channel();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(SequencePageError::Closed);
+        }
+        if state.pages.len() >= MAX_PENDING_SEQUENCE_PAGES {
+            return Err(SequencePageError::Busy);
+        }
+        state.pages.push_back(SequencePageRequest {
+            anchor,
+            limit,
+            reply,
+        });
+        self.shared.page_pending.store(true, Ordering::Relaxed);
+        Ok(SequencePageTicket { receiver })
+    }
+
+    /// Worker-side bounded service for additional independent page consumers.
+    /// Only requested rows are copied, and at most four requests are served per pass.
+    pub fn serve_pages(&self, history: &TraceHistory<T>)
+    where
+        T: Clone,
+    {
+        if !self.shared.page_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        let requests = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let count = state.pages.len().min(PAGES_PER_PASS);
+            let requests: Vec<_> = state.pages.drain(..count).collect();
+            self.shared
+                .page_pending
+                .store(!state.pages.is_empty(), Ordering::Relaxed);
+            requests
+        };
+        for request in requests {
+            let result = history
+                .sequence_page(request.anchor, request.limit)
+                .map(|rows| rows.into_iter().cloned().collect::<Arc<[_]>>())
+                .map_err(SequencePageError::InvalidPage);
+            let _ = request.reply.send(result);
+        }
+    }
+
     /// Ends the probe: waiting and future readers get [`ProbeError::Closed`].
     pub fn close(&self) {
         let mut state = self
@@ -221,7 +322,9 @@ impl<T> HistoryProbe<T> {
             .unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.waiting.clear();
+        state.pages.clear();
         self.shared.pending.store(false, Ordering::Relaxed);
+        self.shared.page_pending.store(false, Ordering::Relaxed);
     }
 
     /// Registers a request for a view of the history. Reader side.

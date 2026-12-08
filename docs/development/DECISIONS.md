@@ -39,6 +39,10 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 | DEV-DEC-023 | 2026-12-08 | Accepted direction | Move the active production desktop package from `examples/craft-desktop` into `crates/canexus-studio`. Retain its Cargo package and installed executable names, toolkit pins, root lockfile, user-local state locations and independent Cargo examples. | Explicit owner request; the desktop is a first-class workspace crate, not an example application. No native acceptance gate is waived. |
 | DEV-DEC-024 | 2026-12-08 | Accepted (owner direction) | Desktop exposes About with MAJOR.MINOR.PATCH.BUILD. Cargo package version supplies MAJOR.MINOR.PATCH; desktop workflow main push run number supplies BUILD. Local and validation builds use 0 with a distinct channel; reruns keep identity. | Identify the installed build without changing dependency versions or committing an increment from CI. Both OS installers must match the embedded version and CI SHA. |
 
+| DEV-DEC-025 | 2026-12-08 | Accepted (owner direction) | Store the opened project's window/workspace layout in `canexus.toml` by default (REQ-PROJ-011); supersedes user-local project layout default in ADR-012 and v0.6. Persist portable panel configuration, dock topology and floating intent through explicit project saves; keep physical monitor placement and personal reusable presets local. Existing separate shared dashboard definition files remain supported. Coordinate DEV-025/029/022; schema and implementation remain open. | Project layouts must travel with the project and be Git-versionable; no extra layout file or machine-specific state in the checkout. |
+
+| DEV-DEC-026 | 2026-12-08 | Accepted (owner direction) | Adopt user-defined workspace pages with independent widget instances, a common built-in/plugin registry and per-page docking; project layouts persist in `canexus.toml` per DEV-DEC-025. See ADR-013. | Engineering workflows can combine Trace, CANopen, XCP and generic measurement widgets freely without creating or interrupting protocol sessions. |
+
 ## Pending
 
 - Precise v1 release feature matrix.

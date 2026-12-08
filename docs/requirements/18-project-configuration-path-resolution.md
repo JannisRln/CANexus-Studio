@@ -14,7 +14,7 @@ Git is **not** an application feature or dependency. There are no built-in commi
 
 1. The **directory containing the opened main project file** is the sole base for all project-relative resource paths, including paths occurring in nested configuration files. Never use the process working directory.
 2. Project-local input resources are resolved only within the respective opened project directory unless an explicit external-resource policy applies. Never fall back to another clone or worktree.
-3. The default ECU repository footprint is one `canexus.toml` file. Do not generate layouts, lockfiles, cache, recordings, application binaries, plugin files, logs or user settings inside the ECU repository by default.
+3. The default ECU repository footprint is one `canexus.toml` file. Store project layouts inside the manifest (REQ-PROJ-011); do not generate separate layout files, lockfiles, cache, recordings, application binaries, plugin files, logs or user settings inside the ECU repository by default.
 4. Resolve workspace expressions through one central, typed path-resolution service, also used by plugins via the application services. Plugins must not independently reinterpret variables.
 5. Separate **ProjectDefinition** (portable shared configuration), **ProjectInstance** (runtime identity for one opened project-file location), **ProjectSession** (active measurement/diagnostic/calibration session) and **LocalProjectState** (machine/user-specific storage outside the ECU checkout).
 6. Logical hardware channel names live in the project; actual adapter mappings are machine-local. An unresolved mapping must never silently choose a transmit-capable device.

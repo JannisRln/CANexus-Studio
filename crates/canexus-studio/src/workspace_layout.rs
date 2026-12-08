@@ -277,7 +277,7 @@ impl TraceColumns {
         true
     }
 
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if self.order.len() != DEFAULT_COLUMN_ORDER.len()
             || self
                 .order
@@ -447,6 +447,7 @@ enum PanelId {
     Trigger,
     BusStatistics,
     AccessAudit,
+    ProjectWidget(u16),
 }
 
 impl From<Panel> for PanelId {
@@ -463,6 +464,7 @@ impl From<Panel> for PanelId {
             Panel::Trigger => Self::Trigger,
             Panel::BusStatistics => Self::BusStatistics,
             Panel::AccessAudit => Self::AccessAudit,
+            Panel::ProjectWidget(id) => Self::ProjectWidget(id),
         }
     }
 }
@@ -481,6 +483,7 @@ impl From<PanelId> for Panel {
             PanelId::Trigger => Self::Trigger,
             PanelId::BusStatistics => Self::BusStatistics,
             PanelId::AccessAudit => Self::AccessAudit,
+            PanelId::ProjectWidget(id) => Self::ProjectWidget(id),
         }
     }
 }
@@ -584,6 +587,15 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn validate(layout: &Layout<Panel>) -> io::Result<()> {
+    if layout
+        .panels()
+        .iter()
+        .any(|panel| matches!(**panel, Panel::ProjectWidget(_)))
+    {
+        return Err(invalid(
+            "Project widgets must be saved in the project manifest",
+        ));
+    }
     let mut floating_ids = HashSet::new();
     if layout
         .floating
@@ -815,7 +827,7 @@ pub(crate) fn save_with_preferences(
     Ok(())
 }
 
-fn validate_preferences(preferences: &TracePreferences) -> io::Result<()> {
+pub(crate) fn validate_preferences(preferences: &TracePreferences) -> io::Result<()> {
     preferences.chronological.validate().map_err(invalid)?;
     preferences.fixed.validate().map_err(invalid)
 }

@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025/029 project pages and widgets — active branch
+
+- Owner direction ADR-013: [#295](https://github.com/JannisRln/CANexus-Studio/pull/295), branch `docs/project-owned-window-layout`, owns project workspace model, manifest save and native page/widget integration. Scope includes user-defined page tabs, built-in catalog, move/duplicate/rename, portable docking, per-widget Trace configuration, passive CANopen/XCP monitor instances and recoverable missing-provider placeholders. Capture and recording ownership remain in the application shell. Exact-head tests and native acceptance pending; DEV-025/029 remain In Progress. Remaining scope includes dynamic full Trace query slots, multi-instance Graphics and protocol management, whole-page native detachment, plugin SDK rendering and complete native verification. No requirement promoted.
+
 ## DEV-025 usability correction — 2026-12-08
 
 - [#292](https://github.com/JannisRln/CANexus-Studio/pull/292) merged at `899b671a26ee56cc4202800c256c555d52e7f325`: palette dismissal, opaque Light/Dark host clear, square table headers and rows, per-Trace Freeze and optional side tools. All six exact-head checks ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48055086251), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48055086339)) and all six exact-main checks ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48061877363), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48061877425)) passed. DEV-025 remains In Progress.

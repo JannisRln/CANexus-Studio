@@ -2,6 +2,14 @@
 
 Review baseline: main at `9f1723b`, 2026-11-24. The [target architecture](TARGET-ARCHITECTURE.md) is suitable for incremental development. The three existing crates can accommodate these responsibilities as modules. No new process or public ABI is needed for the analysis path. This review maps every requirement family in specifications 00–27 to a boundary and a proof. A mapped family can still contain open decisions and unimplemented requirements. Individual IDs, priorities and acceptance criteria remain in the [canonical specifications](../requirements/README.md).
 
+## Project page/widget delivery gates (ADR-013)
+
+| Requirement | Implementation boundary | Required evidence | Status |
+|---|---|---|---|
+| REQ-PROJ-011 / REQ-UX-015 | DEV-029: portable page/widget/dock model; DEV-025: page host | Headless round-trip, invalid graph and worktree tests; native create/rename/reorder/restore | Partial foundation in review; native integration open |
+| REQ-UX-016 / REQ-PLG-012/013/014 | DEV-025/026: common registry and per-instance view state | Duplicate two Trace and CANopen widgets, move between pages, close/restore, missing provider recovery | Open |
+| REQ-UX-017 / REQ-WORK-002/007 | DEV-025/022: session-independent page lifecycle | Capture/recording and protocol continuity, no invisible repaint, independent filters | Open |
+
 ## Coverage by responsibility
 
 | Requirement families (REQ- prefixes) | Responsible boundary and present maturity | Proof before claiming support |

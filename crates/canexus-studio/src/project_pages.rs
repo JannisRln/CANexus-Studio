@@ -1,0 +1,1371 @@
+//! Project-owned page tabs and the adapter to the existing Craft renderers.
+//! The portable model is authoritative; renderer slots are local to the active page.
+
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+};
+
+use canexus_project::{
+    DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
+    WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+};
+use craft_ui::{
+    docking::{Floating, Layout, Node},
+    layout::{SplitAxis, SplitSize},
+};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    canopen_panel::ViewPreferences as CanopenPreferences,
+    capture::Snapshot,
+    panel_label,
+    plot::PlotPreferences,
+    trace_controls::TracePreferences,
+    trace_projection::TraceMode,
+    workspace_layout::{self, TraceColumns},
+    Panel, Trace,
+};
+
+/// Built-in catalog. A known type can still be unavailable in the current renderer.
+pub(crate) const CATALOG: &[(&str, &str)] = &[
+    ("builtin.trace", "Trace"),
+    ("builtin.inspector", "Inspector"),
+    ("builtin.graphics", "Graphics"),
+    ("builtin.signals", "Signal Explorer"),
+    ("builtin.canopen.monitor", "CANopen Monitor"),
+    ("builtin.canopen", "CANopen Network Explorer"),
+    ("builtin.xcp.monitor", "XCP CTO Monitor"),
+    ("builtin.diagnostics", "Diagnostics"),
+    ("builtin.send", "Transmit"),
+    ("builtin.trigger", "Trigger"),
+    ("builtin.bus_statistics", "Bus Statistics"),
+    ("builtin.access_audit", "Access & Audit"),
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TraceView {
+    fixed: bool,
+    columns: TraceColumns,
+    preferences: TracePreferences,
+    side_tools: bool,
+}
+
+impl Default for TraceView {
+    fn default() -> Self {
+        Self {
+            fixed: false,
+            columns: TraceColumns::default(),
+            preferences: crate::TraceControls::default().preferences(),
+            side_tools: false,
+        }
+    }
+}
+
+impl TraceView {
+    pub(crate) fn from_trace(trace: &Trace) -> Self {
+        Self {
+            fixed: trace.mode == TraceMode::Fixed,
+            columns: trace.columns.clone(),
+            preferences: trace.controls.preferences(),
+            side_tools: trace.side_tools,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.columns.validate().map_err(|error| error.to_string())?;
+        workspace_layout::validate_preferences(&self.preferences).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn restore(self, trace: &mut Trace, comparison: bool) {
+        let bookmarks = std::rc::Rc::clone(&trace.bookmarks);
+        trace.query.reset();
+        *trace = Trace {
+            columns: self.columns,
+            mode: if self.fixed {
+                TraceMode::Fixed
+            } else {
+                TraceMode::Chronological
+            },
+            side_tools: self.side_tools,
+            filters_open: !comparison,
+            bookmarks,
+            ..Trace::default()
+        };
+        trace.controls.restore_preferences(self.preferences);
+        trace.filters_open |= crate::has_active_filters(trace);
+    }
+}
+
+const MAX_TRACES_PER_PAGE: usize = 16;
+
+#[derive(Clone, Default)]
+pub(crate) struct Views {
+    pub(crate) primary: TraceView,
+    pub(crate) comparison: TraceView,
+    pub(crate) extras: Vec<(Panel, TraceView)>,
+    pub(crate) plot: PlotPreferences,
+    pub(crate) canopen: CanopenPreferences,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct MonitorView {
+    timeout_ms: u32,
+}
+
+impl Default for MonitorView {
+    fn default() -> Self {
+        Self { timeout_ms: 1000 }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct XcpView {
+    channel: u32,
+    request_id: String,
+    response_id: String,
+    extended: bool,
+}
+
+impl XcpView {
+    fn valid(&self) -> bool {
+        self.request_id.len() <= 8 && self.response_id.len() <= 8
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ui.label("Passive XCP CTO monitor — current raw CAN page only. No connection or calibration commands are sent.");
+        ui.horizontal_wrapped(|ui| {
+            let channel = ui.label("Channel");
+            ui.add(egui::DragValue::new(&mut self.channel))
+                .labelled_by(channel.id);
+            let request = ui.label("Master CAN ID (hex)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.request_id)
+                    .char_limit(8)
+                    .desired_width(80.0),
+            )
+            .labelled_by(request.id);
+            let response = ui.label("Slave CAN ID (hex)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.response_id)
+                    .char_limit(8)
+                    .desired_width(80.0),
+            )
+            .labelled_by(response.id);
+            ui.checkbox(&mut self.extended, "Extended ID");
+        });
+        let parse = |value: &str| {
+            let id = u32::from_str_radix(value.trim(), 16).ok()?;
+            (id <= if self.extended { 0x1fff_ffff } else { 0x7ff }).then_some(id)
+        };
+        let (Some(request), Some(response)) = (parse(&self.request_id), parse(&self.response_id))
+        else {
+            ui.label("Enter the two configured XCP CAN identifiers to display matching packets.");
+            return;
+        };
+        if request == response {
+            ui.label("Master and slave identifiers must differ.");
+            return;
+        }
+        let mut count = 0;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for event in snapshot
+                .rows
+                .iter()
+                .rev()
+                .filter(|event| {
+                    let id = event.value.id();
+                    event.channel.get() == self.channel
+                        && id.is_extended() == self.extended
+                        && (id.raw() == request || id.raw() == response)
+                })
+                .take(64)
+            {
+                count += 1;
+                let direction = if event.value.id().raw() == request {
+                    "Master"
+                } else {
+                    "Slave"
+                };
+                ui.monospace(format!(
+                    "#{}  {}  {:X}  {}",
+                    event.id.sequence,
+                    direction,
+                    event.value.id().raw(),
+                    crate::diagnostics::hex(event.value.data())
+                ));
+            }
+        });
+        if count == 0 {
+            ui.label("No matching packets in the current page.");
+        }
+    }
+}
+
+#[derive(Clone)]
+enum View {
+    Trace(Box<TraceView>),
+    Plot(PlotPreferences),
+    Canopen(CanopenPreferences),
+    Stateless,
+    Monitor(MonitorView),
+    Xcp(XcpView),
+    Unavailable(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct Binding {
+    panel: Panel,
+    instance: WidgetInstance,
+    view: View,
+    // Preserve the exact provider payload unless its decoded settings change.
+    baseline: String,
+}
+
+impl Binding {
+    pub(crate) fn panel(&self) -> Panel {
+        self.panel
+    }
+    pub(crate) fn title(&self) -> &str {
+        &self.instance.title
+    }
+
+    pub(crate) fn render_extra(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        canopen: &crate::canopen_live::Snapshot,
+        active: bool,
+    ) {
+        match &mut self.view {
+            View::Monitor(view) => {
+                crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
+            }
+            View::Xcp(view) => view.show(ui, snapshot),
+            View::Unavailable(reason) => {
+                ui.heading(&self.instance.title);
+                ui.label(reason.as_str());
+                ui.label("The original widget type, ID and configuration remain in the project.");
+            }
+            _ => {
+                ui.label("Widget renderer unavailable.");
+            }
+        }
+    }
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|error| error.to_string())
+}
+
+fn decode<T: Default + for<'de> Deserialize<'de>>(configuration: &str) -> Result<T, String> {
+    if configuration.is_empty() {
+        Ok(T::default())
+    } else {
+        serde_json::from_str(configuration).map_err(|error| error.to_string())
+    }
+}
+
+fn portable_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Empty project-relative signal binding".into());
+    }
+    let parts: Result<Vec<_>, _> = path
+        .components()
+        .map(|component| match component {
+            Component::Normal(value) => value
+                .to_str()
+                .filter(|part| !part.contains(['\\', ':']))
+                .ok_or("Signal path is not portable"),
+            _ => Err("Signal path must be project-relative"),
+        })
+        .collect();
+    Ok(PathBuf::from(parts?.join("/")))
+}
+
+fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPreferences, String> {
+    if !value.valid() {
+        return Err("Invalid graphics configuration".into());
+    }
+    for binding in &mut value.bindings {
+        if let Some(path) = &binding.path {
+            let relative = path.strip_prefix(directory).map_err(|_| {
+                "Graphics uses a DBC outside this project; remove that binding before saving"
+            })?;
+            binding.path = Some(portable_path(relative)?);
+        }
+    }
+    Ok(value)
+}
+
+fn decode_plot(configuration: &str, directory: &Path) -> Result<PlotPreferences, String> {
+    let mut value: PlotPreferences = decode(configuration)?;
+    for binding in &mut value.bindings {
+        if let Some(path) = &binding.path {
+            let relative = portable_path(path)?;
+            binding.path = Some(directory.join(relative));
+        }
+    }
+    if !value.valid() {
+        return Err("Invalid graphics configuration".into());
+    }
+    Ok(value)
+}
+
+fn static_kind(panel: Panel) -> Option<&'static str> {
+    Some(match panel {
+        Panel::Trace | Panel::ComparisonTrace => "builtin.trace",
+        Panel::Inspector => "builtin.inspector",
+        Panel::Diagnostics => "builtin.diagnostics",
+        Panel::Canopen => "builtin.canopen",
+        Panel::Signals => "builtin.signals",
+        Panel::Plot => "builtin.graphics",
+        Panel::Send => "builtin.send",
+        Panel::Trigger => "builtin.trigger",
+        Panel::BusStatistics => "builtin.bus_statistics",
+        Panel::AccessAudit => "builtin.access_audit",
+        Panel::ProjectWidget(_) => return None,
+    })
+}
+
+fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
+    if kind == "builtin.trace" {
+        return [Panel::Trace, Panel::ComparisonTrace]
+            .into_iter()
+            .find(|panel| !used.contains(panel));
+    }
+    [
+        Panel::Inspector,
+        Panel::Diagnostics,
+        Panel::Canopen,
+        Panel::Signals,
+        Panel::Plot,
+        Panel::Send,
+        Panel::Trigger,
+        Panel::BusStatistics,
+        Panel::AccessAudit,
+    ]
+    .into_iter()
+    .find(|panel| static_kind(*panel) == Some(kind) && !used.contains(panel))
+}
+
+fn read_view(
+    instance: &WidgetInstance,
+    directory: &Path,
+    slot: Option<Panel>,
+) -> Result<View, String> {
+    if instance.configuration_version != 1 {
+        return Err("Unsupported widget configuration version".into());
+    }
+    let config = &instance.configuration;
+    match instance.kind.as_str() {
+        "builtin.trace" => {
+            let value: TraceView = decode(config)?;
+            value.validate()?;
+            Ok(View::Trace(Box::new(value)))
+        }
+        "builtin.graphics" if slot.is_some() => Ok(View::Plot(decode_plot(config, directory)?)),
+        "builtin.canopen" if slot.is_some() => {
+            let value: CanopenPreferences = decode(config)?;
+            if !value.valid() { return Err("Invalid CANopen configuration".into()); }
+            Ok(View::Canopen(value))
+        }
+        "builtin.canopen.monitor" => {
+            let value: MonitorView = decode(config)?;
+            if !(100..=10_000).contains(&value.timeout_ms) { return Err("Invalid heartbeat timeout".into()); }
+            Ok(View::Monitor(value))
+        }
+        "builtin.xcp.monitor" => {
+            let value: XcpView = decode(config)?;
+            if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
+            Ok(View::Xcp(value))
+        }
+        _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
+        _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
+        _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
+            "No additional full renderer slot is available on this page. Move the widget to another page.".into()
+        ),
+        _ => Err("Widget provider is not installed or not supported by this desktop build".into()),
+    }
+}
+
+fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
+    match view {
+        View::Trace(value) => encode(value),
+        View::Plot(value) => encode(&portable_plot(value.clone(), directory)?),
+        View::Canopen(value) => encode(value),
+        View::Monitor(value) => encode(value),
+        View::Xcp(value) => encode(value),
+        View::Stateless | View::Unavailable(_) => Ok(String::new()),
+    }
+}
+
+fn projected_binding(
+    instance: WidgetInstance,
+    index: usize,
+    used: &mut HashSet<Panel>,
+    directory: &Path,
+    allow_trace: bool,
+) -> Result<Binding, String> {
+    let slot = candidate(&instance.kind, used);
+    let view = if instance.kind == "builtin.trace" && !allow_trace {
+        View::Unavailable("Trace limit reached (16 per page)".into())
+    } else {
+        read_view(&instance, directory, slot).unwrap_or_else(View::Unavailable)
+    };
+    let panel = match &view {
+        View::Unavailable(_) | View::Monitor(_) | View::Xcp(_) => {
+            Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
+        }
+        View::Trace(_) if slot.is_none() => {
+            Panel::ProjectWidget(u16::try_from(index).map_err(|_| "Widget index out of range")?)
+        }
+        _ => slot.ok_or("Widget has no renderer slot")?,
+    };
+    used.insert(panel);
+    let baseline = encode_view(&view, directory)?;
+    Ok(Binding {
+        panel,
+        instance,
+        view,
+        baseline,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Graph {
+    root: Option<String>,
+    nodes: Vec<DockNode>,
+    floating: Vec<FloatingGroup>,
+}
+
+fn import_node(
+    page: &WorkspacePage,
+    id: &str,
+    bindings: &[Binding],
+) -> Result<Node<Panel>, String> {
+    let node = page
+        .nodes
+        .iter()
+        .find(|node| node.id() == id)
+        .ok_or("Missing dock node")?;
+    Ok(match node {
+        DockNode::Tabs {
+            widgets, active, ..
+        } => Node::Tabs {
+            panels: widgets
+                .iter()
+                .map(|id| {
+                    bindings
+                        .iter()
+                        .find(|binding| binding.instance.id == *id)
+                        .map(Binding::panel)
+                        .ok_or("Missing widget binding")
+                })
+                .collect::<Result<_, _>>()?,
+            active: *active,
+        },
+        DockNode::Split {
+            axis,
+            ratio_per_mille,
+            first,
+            second,
+            ..
+        } => Node::Split {
+            axis: match axis {
+                DockAxis::Horizontal => SplitAxis::Horizontal,
+                DockAxis::Vertical => SplitAxis::Vertical,
+            },
+            size: SplitSize::Ratio(f32::from(*ratio_per_mille) / 1000.0),
+            first: Box::new(import_node(page, first, bindings)?),
+            second: Box::new(import_node(page, second, bindings)?),
+        },
+    })
+}
+
+fn export_node(
+    node: &Node<Panel>,
+    nodes: &mut Vec<DockNode>,
+    bindings: &[Binding],
+) -> Result<String, String> {
+    let id = format!("node-{}", nodes.len());
+    // Reserve the identity before descending.
+    let index = nodes.len();
+    nodes.push(DockNode::Tabs {
+        id: id.clone(),
+        widgets: Vec::new(),
+        active: 0,
+    });
+    let encoded = match node {
+        Node::Tabs { panels, active } => DockNode::Tabs {
+            id: id.clone(),
+            widgets: panels
+                .iter()
+                .map(|panel| {
+                    bindings
+                        .iter()
+                        .find(|binding| binding.panel == *panel)
+                        .map(|binding| binding.instance.id.clone())
+                        .ok_or("Missing widget binding")
+                })
+                .collect::<Result<_, _>>()?,
+            active: *active,
+        },
+        Node::Split {
+            axis,
+            size,
+            first,
+            second,
+        } => {
+            let SplitSize::Ratio(ratio) = size else {
+                return Err(
+                    "Fixed-pixel dock splits cannot yet be saved in a portable project layout"
+                        .into(),
+                );
+            };
+            if !ratio.is_finite() || !(0.0..=1.0).contains(ratio) {
+                return Err("Invalid dock ratio".into());
+            }
+            DockNode::Split {
+                id: id.clone(),
+                axis: match axis {
+                    SplitAxis::Horizontal => DockAxis::Horizontal,
+                    SplitAxis::Vertical => DockAxis::Vertical,
+                },
+                ratio_per_mille: (ratio * 1000.0).round().clamp(1.0, 999.0) as u16,
+                first: export_node(first, nodes, bindings)?,
+                second: export_node(second, nodes, bindings)?,
+            }
+        }
+        _ => return Err("This dock node cannot yet be saved in the project layout".into()),
+    };
+    nodes[index] = encoded;
+    Ok(id)
+}
+
+fn graph(layout: &Layout<Panel>, bindings: &[Binding]) -> Result<Graph, String> {
+    layout.validate().map_err(|error| error.to_string())?;
+    let mut nodes = Vec::new();
+    let root = layout
+        .root
+        .as_ref()
+        .map(|node| export_node(node, &mut nodes, bindings))
+        .transpose()?;
+    let mut floating = Vec::new();
+    for window in &layout.floating {
+        let root = export_node(&window.root, &mut nodes, bindings)?;
+        let [_, _, width, height] = window.rect;
+        if !width.is_finite() || !height.is_finite() {
+            return Err("Invalid floating window dimensions".into());
+        }
+        floating.push(FloatingGroup {
+            root,
+            width: width.round().clamp(64.0, 16384.0) as u32,
+            height: height.round().clamp(64.0, 16384.0) as u32,
+        });
+    }
+    Ok(Graph {
+        root,
+        nodes,
+        floating,
+    })
+}
+
+struct Projection {
+    layout: Layout<Panel>,
+    bindings: Vec<Binding>,
+    views: Views,
+    graph: Graph,
+}
+
+fn project(page: &WorkspacePage, directory: &Path) -> Result<Projection, String> {
+    let mut used = HashSet::new();
+    let mut trace_count = 0;
+    let bindings = page
+        .widgets
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, instance)| {
+            if instance.kind == "builtin.trace" {
+                trace_count += 1;
+            }
+            projected_binding(
+                instance,
+                index,
+                &mut used,
+                directory,
+                trace_count <= MAX_TRACES_PER_PAGE,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut views = Views::default();
+    for binding in &bindings {
+        match (&binding.view, binding.panel) {
+            (View::Trace(value), Panel::Trace) => views.primary = value.as_ref().clone(),
+            (View::Trace(value), Panel::ComparisonTrace) => {
+                views.comparison = value.as_ref().clone()
+            }
+            (View::Trace(value), panel) => views.extras.push((panel, value.as_ref().clone())),
+            (View::Plot(value), Panel::Plot) => views.plot = value.clone(),
+            (View::Canopen(value), Panel::Canopen) => views.canopen = value.clone(),
+            _ => {}
+        }
+    }
+    let root = page
+        .root
+        .as_ref()
+        .map(|id| import_node(page, id, &bindings))
+        .transpose()?;
+    let floating = page
+        .floating_groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            Ok::<_, String>(Floating {
+                id: index as u64 + 1,
+                root: import_node(page, &group.root, &bindings)?,
+                rect: [
+                    48.0 + index as f32 * 16.0,
+                    64.0 + index as f32 * 16.0,
+                    group.width as f32,
+                    group.height as f32,
+                ],
+                native: None,
+                monitor: None,
+                monitor_size: None,
+                minimized: false,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let layout = Layout { root, floating };
+    let graph = graph(&layout, &bindings)?;
+    Ok(Projection {
+        layout,
+        bindings,
+        views,
+        graph,
+    })
+}
+
+fn empty_page(id: &str, name: &str) -> WorkspacePage {
+    WorkspacePage {
+        id: id.into(),
+        name: name.into(),
+        floating: false,
+        root: None,
+        widgets: Vec::new(),
+        nodes: Vec::new(),
+        floating_groups: Vec::new(),
+    }
+}
+
+fn widget(id: &str, kind: &str, title: &str) -> WidgetInstance {
+    WidgetInstance {
+        id: id.into(),
+        kind: kind.into(),
+        title: title.into(),
+        configuration_version: 1,
+        configuration: String::new(),
+    }
+}
+
+fn tabs(id: &str, widgets: &[&str]) -> DockNode {
+    DockNode::Tabs {
+        id: id.into(),
+        widgets: widgets.iter().map(|id| (*id).into()).collect(),
+        active: 0,
+    }
+}
+
+fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage {
+    let ids = widgets
+        .iter()
+        .map(|widget| widget.id.as_str())
+        .collect::<Vec<_>>();
+    let root = tabs("root", &ids);
+    WorkspacePage {
+        root: Some("root".into()),
+        widgets,
+        nodes: vec![root],
+        ..empty_page(id, name)
+    }
+}
+
+/// Initial pages are editable instances, not dedicated views in the shell.
+fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
+    let analysis = WorkspacePage {
+        root: Some("root".into()),
+        widgets: vec![
+            widget("trace-1", "builtin.trace", "Trace"),
+            widget("trace-2", "builtin.trace", "Comparison Trace"),
+            widget("inspector-1", "builtin.inspector", "Inspector"),
+            widget("signals-1", "builtin.signals", "Signal Explorer"),
+            widget("stats-1", "builtin.bus_statistics", "Bus Statistics"),
+            widget("send-1", "builtin.send", "Transmit"),
+            widget("trigger-1", "builtin.trigger", "Trigger"),
+        ],
+        nodes: vec![
+            DockNode::Split {
+                id: "root".into(),
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 730,
+                first: "traces".into(),
+                second: "tools".into(),
+            },
+            DockNode::Split {
+                id: "traces".into(),
+                axis: DockAxis::Vertical,
+                ratio_per_mille: 550,
+                first: "primary".into(),
+                second: "comparison".into(),
+            },
+            tabs("primary", &["trace-1"]),
+            tabs("comparison", &["trace-2", "signals-1"]),
+            tabs("tools", &["inspector-1", "stats-1", "send-1", "trigger-1"]),
+        ],
+        ..empty_page("analysis", "Analysis")
+    };
+    WorkspaceDefinition::new(
+        "analysis".into(),
+        vec![
+            analysis,
+            tab_page(
+                "measurement",
+                "Measurement",
+                vec![
+                    widget("graphics-1", "builtin.graphics", "Graphics"),
+                    widget("signals-2", "builtin.signals", "Signal Explorer"),
+                ],
+            ),
+            tab_page(
+                "xcp",
+                "XCP",
+                vec![widget("xcp-1", "builtin.xcp.monitor", "XCP CTO Monitor")],
+            ),
+            tab_page(
+                "canopen",
+                "CANopen",
+                vec![
+                    widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
+                    widget("canopen-2", "builtin.canopen", "CANopen Network Explorer"),
+                ],
+            ),
+            tab_page(
+                "diagnostics",
+                "Diagnostics",
+                vec![widget(
+                    "diagnostics-1",
+                    "builtin.diagnostics",
+                    "Diagnostics",
+                )],
+            ),
+        ],
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn active_page(model: &WorkspaceDefinition) -> &WorkspacePage {
+    model
+        .pages()
+        .iter()
+        .find(|page| page.id == model.active_page())
+        .expect("validated active page")
+}
+
+fn fresh_id(model: &WorkspaceDefinition, prefix: &str, reserved: &[Binding]) -> String {
+    (1..)
+        .map(|index| format!("{prefix}-{index}"))
+        .find(|id| {
+            !model
+                .pages()
+                .iter()
+                .any(|page| page.id == *id || page.widgets.iter().any(|widget| widget.id == *id))
+                && !reserved.iter().any(|binding| binding.instance.id == *id)
+        })
+        .expect("finite bounded workspace")
+}
+
+fn target_tabs(page: &WorkspacePage) -> String {
+    page.nodes
+        .iter()
+        .find_map(|node| match node {
+            DockNode::Tabs { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "root".into())
+}
+
+pub(crate) struct ProjectPages {
+    model: WorkspaceDefinition,
+    initial: WorkspaceDefinition,
+    directory: PathBuf,
+    pub(crate) bindings: Vec<Binding>,
+    graph: Graph,
+    name_input: String,
+    selected_widget: String,
+    widget_title: String,
+    target_page: String,
+    remove_confirmed: bool,
+}
+
+impl ProjectPages {
+    pub(crate) fn open(
+        model: Option<WorkspaceDefinition>,
+        directory: PathBuf,
+    ) -> Result<(Self, Layout<Panel>, Views), String> {
+        let model = match model {
+            Some(model) => model,
+            None => default_project_workspace()?,
+        };
+        let projection = project(active_page(&model), &directory)?;
+        let name_input = active_page(&model).name.clone();
+        let initial = model.clone();
+        Ok((
+            Self {
+                model,
+                initial,
+                directory,
+                bindings: projection.bindings,
+                graph: projection.graph,
+                name_input,
+                selected_widget: String::new(),
+                widget_title: String::new(),
+                target_page: String::new(),
+                remove_confirmed: false,
+            },
+            projection.layout,
+            projection.views,
+        ))
+    }
+
+    pub(crate) fn dock_id(&self) -> egui::Id {
+        egui::Id::unique((
+            "project-workspace",
+            &self.directory,
+            self.model.active_page(),
+        ))
+    }
+    pub(crate) fn model(&self) -> &WorkspaceDefinition {
+        &self.model
+    }
+    pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
+        &self.model != saved.unwrap_or(&self.initial)
+    }
+
+    pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {
+        let old_page = active_page(&self.model);
+        let mut bindings = self.bindings.clone();
+        bindings.retain(|binding| layout.contains(&binding.panel));
+        // Preserve the model's instance order; append newly opened legacy widgets.
+        for panel in layout.panels().into_iter().copied() {
+            if bindings.iter().any(|binding| binding.panel == panel) {
+                continue;
+            }
+            let kind = static_kind(panel).ok_or("Missing dynamic widget instance")?;
+            let id = fresh_id(&self.model, "widget", &bindings);
+            let instance = WidgetInstance {
+                id,
+                kind: kind.into(),
+                title: panel_label(&panel).into(),
+                configuration_version: 1,
+                configuration: String::new(),
+            };
+            let view = read_view(&instance, &self.directory, Some(panel))?;
+            let baseline = encode_view(&view, &self.directory)?;
+            bindings.push(Binding {
+                panel,
+                instance,
+                view,
+                baseline,
+            });
+        }
+        for binding in &mut bindings {
+            match binding.panel {
+                Panel::Trace => binding.view = View::Trace(Box::new(views.primary.clone())),
+                Panel::ComparisonTrace => {
+                    binding.view = View::Trace(Box::new(views.comparison.clone()))
+                }
+                Panel::Plot => binding.view = View::Plot(views.plot.clone()),
+                Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
+                Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
+                    if let Some((_, settings)) = views
+                        .extras
+                        .iter()
+                        .find(|(panel, _)| *panel == binding.panel)
+                    {
+                        binding.view = View::Trace(Box::new(settings.clone()));
+                    }
+                }
+                _ => {}
+            }
+            let encoded = encode_view(&binding.view, &self.directory)?;
+            if encoded != binding.baseline {
+                binding.instance.configuration.clone_from(&encoded);
+                binding.baseline = encoded;
+            }
+        }
+        let graph = graph(layout, &bindings)?;
+        let mut page = old_page.clone();
+        page.widgets = bindings
+            .iter()
+            .map(|binding| binding.instance.clone())
+            .collect();
+        if graph != self.graph {
+            page.root.clone_from(&graph.root);
+            page.nodes.clone_from(&graph.nodes);
+            page.floating_groups.clone_from(&graph.floating);
+        }
+        let (active, mut pages) = self.model.clone().into_parts();
+        let index = pages
+            .iter()
+            .position(|page| page.id == active)
+            .expect("validated active page");
+        pages[index] = page;
+        let model = WorkspaceDefinition::new(active, pages).map_err(|e| e.to_string())?;
+        self.model = model;
+        self.bindings = bindings;
+        self.graph = graph;
+        Ok(())
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        command: WorkspaceCommand,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        let mut model = self.model.clone();
+        model.apply(command).map_err(|error| error.to_string())?;
+        let projection = project(active_page(&model), &self.directory)?;
+        self.model = model;
+        self.bindings = projection.bindings;
+        self.graph = projection.graph;
+        self.name_input.clone_from(&active_page(&self.model).name);
+        self.remove_confirmed = false;
+        self.widget_title.clear();
+        Ok((projection.layout, projection.views))
+    }
+
+    pub(crate) fn restore_saved(
+        &mut self,
+        saved: Option<WorkspaceDefinition>,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        let model = saved.unwrap_or_else(|| self.initial.clone());
+        let projection = project(active_page(&model), &self.directory)?;
+        self.model = model;
+        self.bindings = projection.bindings;
+        self.graph = projection.graph;
+        self.name_input.clone_from(&active_page(&self.model).name);
+        self.remove_confirmed = false;
+        self.widget_title.clear();
+        Ok((projection.layout, projection.views))
+    }
+
+    /// The caller commits the live dock arrangement before applying a command.
+    pub(crate) fn controls(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
+        let mut command = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Pages");
+            for page in self.model.pages() {
+                if ui
+                    .selectable_label(page.id == self.model.active_page(), &page.name)
+                    .clicked()
+                    && page.id != self.model.active_page()
+                {
+                    command = Some(WorkspaceCommand::SelectPage {
+                        page: page.id.clone(),
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.model.pages().len() < MAX_WORKSPACE_PAGES,
+                    egui::Button::new("+ Page"),
+                )
+                .clicked()
+            {
+                let id = fresh_id(&self.model, "page", &[]);
+                command = Some(WorkspaceCommand::AddPage {
+                    name: format!("Page {}", self.model.pages().len() + 1),
+                    id,
+                });
+            }
+            ui.menu_button("Add widget", |ui| {
+                let total: usize = self
+                    .model
+                    .pages()
+                    .iter()
+                    .map(|page| page.widgets.len())
+                    .sum();
+                for &(kind, label) in CATALOG {
+                    let page = active_page(&self.model);
+                    let count = self
+                        .bindings
+                        .iter()
+                        .filter(|binding| binding.instance.kind == kind)
+                        .count();
+                    let available = match kind {
+                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
+                        "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        _ => count == 0,
+                    };
+                    if ui
+                        .add_enabled(
+                            available && total < MAX_WORKSPACE_WIDGETS,
+                            egui::Button::new(label),
+                        )
+                        .clicked()
+                    {
+                        command = Some(WorkspaceCommand::AddWidget {
+                            page: page.id.clone(),
+                            tabs: target_tabs(page),
+                            widget: WidgetInstance {
+                                id: fresh_id(&self.model, "widget", &self.bindings),
+                                kind: kind.into(),
+                                title: label.into(),
+                                configuration_version: 1,
+                                configuration: String::new(),
+                            },
+                        });
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Manage page", |ui| {
+                let page = active_page(&self.model);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.name_input)
+                        .char_limit(128)
+                        .hint_text("Page name"),
+                );
+                if ui.button("Rename page").clicked() {
+                    command = Some(WorkspaceCommand::RenamePage {
+                        page: page.id.clone(),
+                        name: self.name_input.clone(),
+                    });
+                    ui.close();
+                }
+                let index = self
+                    .model
+                    .pages()
+                    .iter()
+                    .position(|p| p.id == page.id)
+                    .expect("active page");
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Move page left"))
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::ReorderPage {
+                        page: page.id.clone(),
+                        index: index - 1,
+                    });
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        index + 1 < self.model.pages().len(),
+                        egui::Button::new("Move page right"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::ReorderPage {
+                        page: page.id.clone(),
+                        index: index + 1,
+                    });
+                    ui.close();
+                }
+                ui.checkbox(&mut self.remove_confirmed, "Remove page and its widgets");
+                if ui
+                    .add_enabled(
+                        self.model.pages().len() > 1
+                            && (page.widgets.is_empty() || self.remove_confirmed),
+                        egui::Button::new("Delete page"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::RemovePage {
+                        page: page.id.clone(),
+                        discard_widgets: self.remove_confirmed,
+                    });
+                    ui.close();
+                }
+            });
+            ui.menu_button("Manage widget", |ui| {
+                let page = active_page(&self.model);
+                if !page
+                    .widgets
+                    .iter()
+                    .any(|widget| widget.id == self.selected_widget)
+                {
+                    self.selected_widget = page
+                        .widgets
+                        .first()
+                        .map_or_else(String::new, |widget| widget.id.clone());
+                }
+                if !self.model.pages().iter().any(|p| p.id == self.target_page) {
+                    self.target_page = page.id.clone();
+                }
+                let selected_before = self.selected_widget.clone();
+                let selected = page
+                    .widgets
+                    .iter()
+                    .find(|widget| widget.id == self.selected_widget);
+                egui::ComboBox::from_id_salt("page-widget-source")
+                    .selected_text(selected.map_or("Select widget", |widget| widget.title.as_str()))
+                    .show_ui(ui, |ui| {
+                        for widget in &page.widgets {
+                            ui.selectable_value(
+                                &mut self.selected_widget,
+                                widget.id.clone(),
+                                &widget.title,
+                            );
+                        }
+                    });
+                if self.widget_title.is_empty() || selected_before != self.selected_widget {
+                    self.widget_title = page
+                        .widgets
+                        .iter()
+                        .find(|widget| widget.id == self.selected_widget)
+                        .map_or_else(String::new, |widget| widget.title.clone());
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.widget_title)
+                        .char_limit(128)
+                        .hint_text("Widget title"),
+                );
+                if ui
+                    .add_enabled(
+                        !self.selected_widget.is_empty(),
+                        egui::Button::new("Rename widget"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::RenameWidget {
+                        widget: self.selected_widget.clone(),
+                        title: self.widget_title.clone(),
+                    });
+                    ui.close();
+                }
+                let target = self.model.pages().iter().find(|p| p.id == self.target_page);
+                egui::ComboBox::from_id_salt("page-widget-target")
+                    .selected_text(target.map_or("Select page", |p| p.name.as_str()))
+                    .show_ui(ui, |ui| {
+                        for p in self.model.pages() {
+                            ui.selectable_value(&mut self.target_page, p.id.clone(), &p.name);
+                        }
+                    });
+                let selected = page
+                    .widgets
+                    .iter()
+                    .find(|widget| widget.id == self.selected_widget);
+                let target = self.model.pages().iter().find(|p| p.id == self.target_page);
+                if let (Some(widget), Some(target)) = (selected, target) {
+                    let count = target
+                        .widgets
+                        .iter()
+                        .filter(|item| item.kind == widget.kind)
+                        .count();
+                    let room = match widget.kind.as_str() {
+                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
+                        "builtin.canopen.monitor" | "builtin.xcp.monitor" => true,
+                        _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
+                    };
+                    if ui
+                        .add_enabled(
+                            room && target.id != page.id,
+                            egui::Button::new("Move widget"),
+                        )
+                        .clicked()
+                    {
+                        command = Some(WorkspaceCommand::MoveWidget {
+                            widget: widget.id.clone(),
+                            page: target.id.clone(),
+                            tabs: target_tabs(target),
+                        });
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(room, egui::Button::new("Duplicate widget"))
+                        .clicked()
+                    {
+                        command = Some(WorkspaceCommand::DuplicateWidget {
+                            widget: widget.id.clone(),
+                            new_id: fresh_id(&self.model, "widget", &self.bindings),
+                            title: format!("{} copy", widget.title),
+                            page: target.id.clone(),
+                            tabs: target_tabs(target),
+                        });
+                        ui.close();
+                    }
+                }
+            });
+            if active_page(&self.model).floating {
+                ui.label(
+                    "Floating page restored docked; native page detachment is not yet supported.",
+                );
+            }
+        });
+        command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_workspace_has_editable_pages_and_round_trips_without_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, views) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        assert_eq!(pages.model().pages().len(), 5);
+        assert!(layout.contains(&Panel::Trace));
+        assert!(layout.contains(&Panel::ComparisonTrace));
+        let original = pages.model().clone();
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model(), &original);
+        assert!(!pages.dirty(None));
+    }
+
+    #[test]
+    fn switching_pages_preserves_independent_trace_preferences_and_titles() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, mut views) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        views.primary.fixed = true;
+        views.primary.preferences.chronological.id = "123".into();
+        views.comparison.preferences.chronological.id = "456".into();
+        pages.capture(&layout, &views).unwrap();
+
+        let (empty, blank_views) = pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "custom".into(),
+                name: "Custom".into(),
+            })
+            .unwrap();
+        assert!(empty.root.is_none());
+        assert!(!blank_views.primary.fixed);
+        let (layout, mut views) = pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "custom".into(),
+                tabs: "root".into(),
+                widget: widget("custom-trace", "builtin.trace", "Independent Trace"),
+            })
+            .unwrap();
+        views.primary.preferences.chronological.id = "789".into();
+        pages.capture(&layout, &views).unwrap();
+
+        let (_, analysis) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "analysis".into(),
+            })
+            .unwrap();
+        assert!(analysis.primary.fixed);
+        assert_eq!(analysis.primary.preferences.chronological.id, "123");
+        assert_eq!(analysis.comparison.preferences.chronological.id, "456");
+
+        let (_, custom) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "custom".into(),
+            })
+            .unwrap();
+        assert_eq!(custom.primary.preferences.chronological.id, "789");
+        assert_eq!(pages.bindings[0].title(), "Independent Trace");
+    }
+
+    #[test]
+    fn third_trace_has_independent_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let page = tab_page(
+            "test",
+            "Test",
+            vec![
+                widget("a", "builtin.trace", "A"),
+                widget("b", "builtin.trace", "B"),
+                widget("c", "builtin.trace", "C"),
+            ],
+        );
+        let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
+        let (mut pages, layout, mut views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        assert_eq!(views.extras.len(), 1);
+        assert!(layout.contains(&views.extras[0].0));
+        views.extras[0].1.preferences.chronological.id = "789".into();
+        pages.capture(&layout, &views).unwrap();
+        let restored = project(&pages.model().pages()[0], directory.path()).unwrap();
+        assert_eq!(
+            restored.views.extras[0].1.preferences.chronological.id,
+            "789"
+        );
+        assert_ne!(restored.views.primary.preferences.chronological.id, "789");
+    }
+
+    #[test]
+    fn independent_monitor_instances_and_unknown_plugin_payload_survive_capture() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut unknown = widget("external", "vendor.widget", "External");
+        unknown.configuration_version = 7;
+        unknown.configuration = "opaque provider state".into();
+        let page = tab_page(
+            "test",
+            "Test",
+            vec![
+                widget("monitor-a", "builtin.canopen.monitor", "Monitor A"),
+                widget("monitor-b", "builtin.canopen.monitor", "Monitor B"),
+                unknown.clone(),
+            ],
+        );
+        let model = WorkspaceDefinition::new("test".into(), vec![page]).unwrap();
+        let (mut pages, layout, views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        assert_ne!(pages.bindings[0].panel, pages.bindings[1].panel);
+        if let View::Monitor(view) = &mut pages.bindings[0].view {
+            view.timeout_ms = 2500;
+        } else {
+            panic!("monitor renderer missing");
+        }
+        pages.capture(&layout, &views).unwrap();
+        let widgets = &pages.model().pages()[0].widgets;
+        assert!(widgets[0].configuration.contains("2500"));
+        assert!(widgets[1].configuration.is_empty());
+        assert_eq!(widgets[2], unknown);
+    }
+
+    #[test]
+    fn layout_change_preserves_widget_identity_and_persists_split_and_floating_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, mut layout, views) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let before = pages.model().pages()[0].widgets.clone();
+        let Node::Split { size, .. } = layout.root.as_mut().unwrap() else {
+            panic!("split expected")
+        };
+        *size = SplitSize::Ratio(0.65);
+        layout
+            .apply_with_permissions(
+                craft_ui::docking::Action::Float {
+                    panel: Panel::Inspector,
+                    rect: [48.0, 64.0, 640.0, 420.0],
+                },
+                crate::panel_permissions,
+            )
+            .unwrap();
+        pages.capture(&layout, &views).unwrap();
+        let page = &pages.model().pages()[0];
+        assert_eq!(page.widgets, before);
+        assert!(matches!(
+            page.nodes[0],
+            DockNode::Split {
+                ratio_per_mille: 650,
+                ..
+            }
+        ));
+        assert_eq!(page.floating_groups[0].width, 640);
+        let restored = project(page, directory.path()).unwrap();
+        assert!(restored.layout.floating[0].contains(&Panel::Inspector));
+        assert!(restored.layout.floating[0].native.is_none());
+    }
+}

@@ -1,0 +1,294 @@
+//! Independent project Trace state and indexed paging outside the two legacy slots.
+use crate::{
+    capture::{Snapshot, ROW_LIMIT},
+    dbc_library::DbcSlot,
+    project_pages::TraceView,
+    spill_pages::SpillPager,
+    trace_bookmarks,
+    trace_controls::Column,
+    trace_projection::TraceMode,
+    trace_query_view::SyncInput,
+    Trace,
+};
+use canexus_core::{
+    can::CanFrame,
+    event::Observed,
+    trace_history::SequenceAnchor,
+    trace_query::{SequencePageError, SequencePageTicket},
+};
+use eframe::egui;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+type Rows = Arc<[Observed<CanFrame>]>;
+struct Pending {
+    anchor: SequenceAnchor,
+    newest: Option<u64>,
+    ticket: SequencePageTicket<CanFrame>,
+    started: Instant,
+}
+#[derive(Default)]
+struct Pager {
+    pending: Option<Pending>,
+    cached: Option<(SequenceAnchor, Option<u64>, Rows)>,
+    spill: SpillPager,
+}
+impl Pager {
+    fn reset(&mut self) {
+        self.pending = None;
+        self.cached = None;
+        self.spill.invalidate();
+    }
+    fn fill(
+        &mut self,
+        snapshot: &mut Snapshot,
+        anchor: SequenceAnchor,
+        ctx: &egui::Context,
+    ) -> Option<String> {
+        if snapshot.spill.is_some() && crate::spill_pages::needs_spill(anchor, snapshot.oldest) {
+            self.pending = None;
+            self.cached = None;
+            self.spill
+                .sync(snapshot, [anchor, SequenceAnchor::Latest], Some(ctx));
+            return self.spill.error().map(str::to_owned);
+        }
+        self.spill.invalidate();
+        if snapshot.anchors[0] == anchor {
+            self.pending = None;
+            self.cached = None;
+            return None;
+        }
+        if snapshot.anchors[1] == anchor {
+            snapshot.rows = Arc::clone(&snapshot.comparison_rows);
+            snapshot.anchors[0] = anchor;
+            self.pending = None;
+            self.cached = None;
+            return None;
+        }
+        snapshot.rows = Arc::default();
+        if let Some(archive) = &snapshot.archive {
+            self.pending = None;
+            self.cached = None;
+            return match archive.history().sequence_page(anchor, ROW_LIMIT) {
+                Ok(rows) => {
+                    snapshot.rows = rows.into_iter().copied().collect();
+                    snapshot.anchors[0] = anchor;
+                    None
+                }
+                Err(error) => Some(format!("Trace page: {error:?}")),
+            };
+        }
+        let Some(probe) = &snapshot.probe else {
+            snapshot.anchors[0] = anchor;
+            return Some("Independent paging is not available for this replay source. Use Jump to Live or the primary replay Trace.".into());
+        };
+        let newest = snapshot.newest;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.anchor != anchor || p.started.elapsed() > Duration::from_secs(2))
+        {
+            self.pending = None;
+        }
+        if let Some(pending) = &self.pending {
+            match pending.ticket.poll() {
+                Ok(Some(rows)) => {
+                    self.cached = Some((pending.anchor, pending.newest, rows));
+                    self.pending = None;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.pending = None;
+                    return Some(format!("Trace page: {error:?}"));
+                }
+            }
+        }
+        let fresh = if let Some((cached_anchor, cached_newest, rows)) = &self.cached {
+            if *cached_anchor == anchor {
+                snapshot.rows = Arc::clone(rows);
+                snapshot.anchors[0] = anchor;
+                *cached_newest == newest
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !fresh && self.pending.is_none() {
+            match probe.request_page(anchor, ROW_LIMIT) {
+                Ok(ticket) => {
+                    self.pending = Some(Pending {
+                        anchor,
+                        newest,
+                        ticket,
+                        started: Instant::now(),
+                    })
+                }
+                Err(SequencePageError::Busy) => {}
+                Err(error) => return Some(format!("Trace page: {error:?}")),
+            }
+        }
+        if !fresh || self.pending.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        None
+    }
+}
+pub(crate) struct ExtraTrace {
+    trace: Trace,
+    snapshot: Snapshot,
+    frozen: Option<Snapshot>,
+    pager: Pager,
+    epoch: Option<u64>,
+    active: bool,
+    pub(crate) notice: Option<String>,
+}
+impl ExtraTrace {
+    pub(crate) fn new(view: TraceView, bookmarks: trace_bookmarks::Shared) -> Self {
+        let mut trace = Trace {
+            bookmarks,
+            ..Trace::default()
+        };
+        view.restore(&mut trace, false);
+        Self {
+            trace,
+            snapshot: Snapshot::default(),
+            frozen: None,
+            pager: Pager::default(),
+            epoch: None,
+            active: false,
+            notice: None,
+        }
+    }
+    pub(crate) fn settings(&self) -> TraceView {
+        TraceView::from_trace(&self.trace)
+    }
+    pub(crate) fn reset(&mut self) {
+        self.settings().restore(&mut self.trace, false);
+        self.snapshot = Snapshot::default();
+        self.frozen = None;
+        self.pager.reset();
+        self.epoch = None;
+        self.active = false;
+        self.notice = None;
+    }
+    pub(crate) fn deactivate(&mut self) {
+        if self.active {
+            self.trace.query.reset();
+            self.trace.query_active = false;
+            self.pager.reset();
+            self.snapshot = Snapshot::default();
+            self.active = false;
+        }
+    }
+    pub(crate) fn sync(&mut self, raw: &Snapshot, dbc: &[DbcSlot], ctx: &egui::Context) {
+        if self.epoch != Some(raw.epoch) {
+            self.reset();
+            self.epoch = Some(raw.epoch);
+        }
+        self.active = true;
+        self.trace.refresh_unseen(self.frozen.is_some(), raw);
+        if self.frozen.is_some() {
+            return;
+        }
+        let mut snapshot = raw.clone();
+        snapshot.query = [None, None];
+        snapshot.gaps = Default::default();
+        let mode = self.trace.mode;
+        let controls = self.trace.controls.get(mode);
+        self.notice = self.pager.fill(&mut snapshot, self.trace.page_anchor, ctx);
+        let input = SyncInput {
+            controls,
+            mode,
+            delta_visible: self.trace.columns.visible(Column::Delta),
+            dbc,
+            follow_tail: mode == TraceMode::Chronological
+                && controls.follow
+                && controls.sort == Column::Sequence
+                && !controls.descending,
+            frozen: false,
+        };
+        self.trace.query.sync(&input, &mut snapshot, 0, Some(ctx));
+        let active = snapshot.query[0].is_some();
+        if active && !self.trace.query_active {
+            self.trace.page_anchor = SequenceAnchor::Latest;
+            self.trace.reset_unseen();
+        }
+        self.trace.query_active = active;
+        self.snapshot = snapshot;
+    }
+    pub(crate) fn parts(&mut self) -> (&mut Trace, &Snapshot, bool) {
+        (
+            &mut self.trace,
+            self.frozen.as_ref().unwrap_or(&self.snapshot),
+            self.frozen.is_some(),
+        )
+    }
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+    pub(crate) fn has_query(&self) -> bool {
+        self.frozen.as_ref().unwrap_or(&self.snapshot).query[0].is_some()
+    }
+    pub(crate) fn toggle_freeze(&mut self) {
+        if self.frozen.take().is_none() {
+            let mut frozen = self.snapshot.clone();
+            self.trace.query.patch_frozen(&mut frozen, 0);
+            self.trace.query.reset();
+            self.pager.reset();
+            self.frozen = Some(frozen);
+        }
+    }
+    pub(crate) fn jump_to_live(&mut self) {
+        self.trace.jump_to_live();
+        self.trace.reset_unseen();
+        self.frozen = None;
+    }
+    pub(crate) fn show_sequence(&mut self, sequence: u64) {
+        self.trace.page_anchor = SequenceAnchor::AtOrAfter(sequence);
+        self.trace.controls.get_mut(self.trace.mode).follow = false;
+        self.frozen = None;
+    }
+}
+impl Drop for ExtraTrace {
+    fn drop(&mut self) {
+        self.trace.query.reset();
+        self.pager.reset();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capture::StoppedHistory, trace_query::tests::history_of};
+    #[test]
+    fn separate_archive_anchors_and_freeze_are_independent() {
+        let raw = Snapshot {
+            archive: Some(Arc::new(StoppedHistory::for_test(history_of(5000, 100)))),
+            retained: 5000,
+            oldest: Some(0),
+            newest: Some(4999),
+            epoch: 1,
+            ..Snapshot::default()
+        };
+        let ctx = egui::Context::default();
+        let bookmarks = crate::trace_bookmarks::BookmarkStore::shared();
+        let mut a = ExtraTrace::new(TraceView::default(), bookmarks.clone());
+        let mut b = ExtraTrace::new(TraceView::default(), bookmarks);
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        a.show_sequence(50);
+        b.show_sequence(2500);
+        a.sync(&raw, &[], &ctx);
+        b.sync(&raw, &[], &ctx);
+        assert_eq!(a.parts().1.rows[0].id.sequence, 50);
+        assert_eq!(b.parts().1.rows[0].id.sequence, 2500);
+        a.toggle_freeze();
+        b.show_sequence(100);
+        b.sync(&raw, &[], &ctx);
+        assert!(a.is_frozen());
+        assert_eq!(a.parts().1.rows[0].id.sequence, 50);
+        assert_eq!(b.parts().1.rows[0].id.sequence, 100);
+    }
+}

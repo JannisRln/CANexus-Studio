@@ -2,6 +2,7 @@
 
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 mod live_read;
 
@@ -12,6 +13,41 @@ use crate::canopen_description::DescriptionWorkbench;
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ViewPreferences {
+    pub(crate) node: u8,
+    pub(crate) index: u16,
+    pub(crate) subindex: u8,
+    pub(crate) filter: String,
+    pub(crate) descriptions: bool,
+    pub(crate) live: bool,
+    pub(crate) timeout_ms: u32,
+}
+
+impl Default for ViewPreferences {
+    fn default() -> Self {
+        Self {
+            node: 1,
+            index: POSITION.index,
+            subindex: POSITION.subindex,
+            filter: String::new(),
+            descriptions: false,
+            live: false,
+            timeout_ms: 1000,
+        }
+    }
+}
+
+impl ViewPreferences {
+    pub(crate) fn valid(&self) -> bool {
+        (1..=127).contains(&self.node)
+            && self.filter.chars().count() <= 128
+            && !(self.descriptions && self.live)
+            && (100..=10_000).contains(&self.timeout_ms)
+    }
+}
 
 pub(crate) struct CanopenPanel {
     network: Result<Network, OperationError>,
@@ -77,6 +113,29 @@ fn outcome<T>(
 }
 
 impl CanopenPanel {
+    pub(crate) fn view_preferences(&self) -> ViewPreferences {
+        ViewPreferences {
+            node: self.selected,
+            index: self.address.index,
+            subindex: self.address.subindex,
+            filter: self.filter.clone(),
+            descriptions: self.show_descriptions,
+            live: self.show_live,
+            timeout_ms: self.live_timeout_ms,
+        }
+    }
+
+    /// Only view settings are restored; the shared network and live session stay intact.
+    pub(crate) fn restore_view_preferences(&mut self, preferences: ViewPreferences) {
+        self.selected = preferences.node;
+        self.address = Address::new(preferences.index, preferences.subindex);
+        self.filter = preferences.filter;
+        self.show_descriptions = preferences.descriptions;
+        self.show_live = preferences.live;
+        self.live_timeout_ms = preferences.timeout_ms;
+        self.reset_live_session();
+    }
+
     /// Clear ephemeral physical TX consent on a new capture.
     pub(crate) fn reset_live_session(&mut self) {
         self.live_read.reset_session();
