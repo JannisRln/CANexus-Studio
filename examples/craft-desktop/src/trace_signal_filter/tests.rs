@@ -525,9 +525,7 @@ fn explicit_dbc_filter_rejects_missing_ambiguous_and_stale_sources() {
         .contains("Unknown DBC"));
     assert!(parse_syntax("@::Value = 1").is_err());
     assert!(parse_syntax("@primary.dbc Value = 1").is_err());
-    let filter = parse("@primary.dbc::Value = 10", &slots)
-        .unwrap()
-        .unwrap();
+    let filter = parse("@primary.dbc::Value = 10", &slots).unwrap().unwrap();
     let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10, 0]);
     assert!(filter.matches(&slots, &raw));
 
