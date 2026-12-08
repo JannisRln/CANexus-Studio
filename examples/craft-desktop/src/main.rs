@@ -66,7 +66,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use trace_controls::{Column, ModeControls, TraceControls};
 use trace_format::{NumberBase, TimeMode, ViewContext};
@@ -466,6 +466,7 @@ struct Panels<'a> {
     trigger_link: Option<TriggerLink>,
     trigger_last: Option<TriggerLink>,
     trigger_jump: &'a mut Option<u64>,
+    plot_jump: &'a mut Option<RawEventId>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
 }
@@ -548,9 +549,7 @@ impl DockContent<Panel> for Panels<'_> {
                         self.signals
                             .report_link("Exact frame selected in Comparison Trace Inspector.");
                     } else {
-                        self.signals.report_link(
-                            "Exact frame not in a loaded chronological Trace page. Page to its sequence or resume the view.",
-                        );
+                        *self.plot_jump = Some(id);
                     }
                     ui.ctx().request_repaint();
                 }
@@ -1932,6 +1931,14 @@ fn inspector(
     false
 }
 
+/// One outstanding page request, bound to the decoded dataset and Trace view.
+struct PendingPlotJump {
+    panel: Panel,
+    id: RawEventId,
+    generation: u64,
+    deadline: Instant,
+}
+
 struct App {
     layout: Layout<Panel>,
     layout_path: Option<PathBuf>,
@@ -1943,6 +1950,7 @@ struct App {
     comparison_trace: Trace,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
@@ -2182,6 +2190,7 @@ impl App {
                 ..Trace::default()
             },
             inspector_source: Panel::Trace,
+            pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
@@ -2667,6 +2676,89 @@ impl App {
         self.frozen[view] = None;
     }
 
+    /// Pages an independent chronological view without changing its filters
+    /// or silently unfreezing it. The exact source/sequence is checked again
+    /// when the asynchronous page is available.
+    fn request_plot_jump(&mut self, snapshot: &Snapshot, id: RawEventId) {
+        self.pending_plot_jump = None;
+        let retained = snapshot.oldest.zip(snapshot.newest).is_some_and(|(lo, hi)| {
+            (lo..=hi).contains(&id.sequence)
+        });
+        if !retained {
+            self.signals.report_link(
+                "Raw frame is outside retained Trace history. For offline data, seek and replay that interval.",
+            );
+            return;
+        }
+        let target = [Panel::Trace, Panel::ComparisonTrace]
+            .into_iter()
+            .find(|panel| {
+                let view = usize::from(*panel == Panel::ComparisonTrace);
+                let trace = if view == 0 { &self.trace } else { &self.comparison_trace };
+                self.layout.contains(panel)
+                    && trace.mode == TraceMode::Chronological
+                    && self.frozen[view].is_none()
+                    && snapshot.query[view].is_none()
+                    && !has_active_filters(trace)
+            });
+        let Some(panel) = target else {
+            self.signals.report_link(
+                "Open an unfiltered chronological Trace, resume it and clear any query to page to the sample.",
+            );
+            return;
+        };
+        let Some(generation) = self.signals.data_generation() else {
+            return;
+        };
+        self.show_sequence_in(panel, id.sequence);
+        self.pending_plot_jump = Some(PendingPlotJump {
+            panel,
+            id,
+            generation,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        self.signals.report_link("Loading exact raw frame…");
+    }
+
+    fn poll_plot_jump(&mut self, snapshot: &Snapshot) {
+        let Some(request) = self.pending_plot_jump.take() else {
+            return;
+        };
+        let view = usize::from(request.panel == Panel::ComparisonTrace);
+        let trace = if view == 0 {
+            &mut self.trace
+        } else {
+            &mut self.comparison_trace
+        };
+        let anchor = SequenceAnchor::AtOrAfter(request.id.sequence);
+        if self.signals.data_generation() != Some(request.generation)
+            || trace.page_anchor != anchor
+            || trace.mode != TraceMode::Chronological
+            || self.frozen[view].is_some()
+            || snapshot.query[view].is_some()
+            || !self.layout.contains(&request.panel)
+            || has_active_filters(trace)
+        {
+            self.signals.report_link("Raw frame navigation cancelled; dataset or Trace view changed.");
+            return;
+        }
+        if snapshot.anchors[view] != anchor {
+            if Instant::now() < request.deadline {
+                self.pending_plot_jump = Some(request);
+            } else {
+                self.signals.report_link("Exact raw frame page was not available.");
+            }
+            return;
+        }
+        let page = if view == 0 { snapshot.clone() } else { snapshot.comparison_view() };
+        if trace.select_exact_plot_sample(&page, request.id) {
+            self.inspector_source = request.panel;
+            self.signals.report_link("Exact raw frame selected in Trace Inspector.");
+        } else {
+            self.signals.report_link("Exact raw frame unavailable in the retained page.");
+        }
+    }
+
     /// Runs a pending bookmark jump and saves changed bookmarks.
     fn apply_bookmark_requests(&mut self, snapshot: &Snapshot) {
         let bookmarks = Rc::clone(&self.trace.bookmarks);
@@ -2731,6 +2823,7 @@ impl App {
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
                 // The replay window changed; old comparison references are invalid.
+                self.pending_plot_jump = None;
                 self.trace.diff_reference = None;
                 self.comparison_trace.diff_reference = None;
                 self.trace.reset_unseen();
@@ -2740,6 +2833,7 @@ impl App {
     }
 
     fn reset_session_view(&mut self) {
+        self.pending_plot_jump = None;
         self.trace.selected = None;
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
@@ -2841,6 +2935,7 @@ impl eframe::App for App {
             }
             trace.query_active = active;
         }
+        self.poll_plot_jump(&snapshot);
         // The preview is ready once enough frames were captured and, after the
         // capture stopped, the primary view's query (if any) has settled.
         let query_settled = snapshot.query[0].as_ref().is_none_or(|query| {
@@ -3093,6 +3188,7 @@ impl eframe::App for App {
             }
         }
         let mut trigger_jump = None;
+        let mut plot_jump = None;
         let mut jump_to_live = None;
         let mut freeze_toggle = None;
         let frozen = [self.frozen[0].is_some(), self.frozen[1].is_some()];
@@ -3131,6 +3227,7 @@ impl eframe::App for App {
                     trigger_link,
                     trigger_last: self.trigger_last.clone(),
                     trigger_jump: &mut trigger_jump,
+                    plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
                 },
@@ -3147,6 +3244,10 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.apply_bookmark_requests(&snapshot);
+        if let Some(id) = plot_jump {
+            self.request_plot_jump(&snapshot, id);
+            ui.ctx().request_repaint();
+        }
         if freeze_toggle == Some(Panel::ComparisonTrace) {
             self.toggle_freeze(1, &snapshot);
             ui.ctx().request_repaint();
@@ -3171,6 +3272,7 @@ impl eframe::App for App {
             || self.recording.is_active()
             || self.signals.is_loading()
             || self.project.is_loading()
+            || self.pending_plot_jump.is_some()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
