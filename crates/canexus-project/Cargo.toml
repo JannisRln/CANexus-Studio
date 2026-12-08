@@ -11,7 +11,7 @@ rust-version.workspace = true
 canexus-core = { path = "../canexus-core" }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
-[dev-dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tempfile = "3"
 
 [lints]

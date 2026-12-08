@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::PluginRequirements;
+use crate::{PluginRequirements, WorkspaceDefinition};
 
 /// Newest (and only) schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -110,9 +110,11 @@ pub struct ProjectDefinition {
     pub channels: BTreeMap<String, ChannelDefinition>,
     /// Portable external plugin dependencies, without paths or permissions.
     pub plugins: PluginRequirements,
+    /// Portable project pages and widgets; absent in legacy project files.
+    pub workspace: Option<WorkspaceDefinition>,
 }
 
-fn quote(out: &mut String, text: &str) {
+pub(crate) fn quote(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -143,6 +145,7 @@ impl ProjectDefinition {
             resources,
             channels,
             plugins: PluginRequirements::default(),
+            workspace: None,
         }
     }
 
@@ -199,6 +202,9 @@ impl ProjectDefinition {
             }
         }
         self.plugins.write_toml(&mut out);
+        if let Some(workspace) = &self.workspace {
+            workspace.write_toml(&mut out);
+        }
         out
     }
 }

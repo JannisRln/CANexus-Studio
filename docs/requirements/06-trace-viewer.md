@@ -92,4 +92,4 @@ Exact default columns; row identity for protocol-level decoded events; whether r
 | REQ-TRACE-027 | Accepted | Each Trace panel retains independent filters, sorting, columns and reusable named presets. |
 | REQ-TRACE-028 | Proposed | Local presets can be explicitly promoted into portable shared project configuration. |
 
-Acceptance: two Trace panels show distinct filters and sorts simultaneously; saved presets survive restart; personal preset changes cause no ECU Git diff; unavailable plugin-contributed columns are explicitly reported.
+Acceptance: two Trace panels show distinct filters and sorts simultaneously; their project panel configurations round-trip in `canexus.toml` (REQ-PROJ-011); saved reusable presets survive restart; personal preset changes cause no ECU Git diff; unavailable plugin-contributed columns are explicitly reported.

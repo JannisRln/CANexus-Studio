@@ -22,7 +22,7 @@ The ECU checkout needs only one **mandatory** CANexus file (provisionally `canex
 | Dashboard definition | One dashboard per file: stable dashboard ID, panels, bindings, layout | ELF addresses, authority to perform ECU writes |
 | Runtime/cache | Artifact index, resolved addresses, transient values, XCP bindings | Never committed or generated in checkout by default |
 
-One dashboard per file applies to *shared persisted dashboards*. Personal/unsaved dashboards and app-wide docking layout stay user-local, unless explicitly exported/shared.
+One dashboard per file applies to *shared persisted dashboards*. Personal/unsaved dashboards stay user-local unless explicitly exported/shared. The opened project's overall docking layout is stored in `canexus.toml` (owner direction 2026-12-08, REQ-PROJ-011).
 
 Illustrative layout, not mandatory:
 
@@ -121,7 +121,7 @@ symbols = ["motor.pid_kp", "motor.pid_ki"]
 columns = 2
 ```
 
-Symbol definitions, semantic metadata and dashboard layout are *not* duplicated across files. Dashboards refer to logical IDs, inherit applicable unit/conversion metadata and can override view-only presentation options. Missing symbols persist as unresolved references, not deleted entries. App-wide docking/personal layout is user-local by default.
+Symbol definitions, semantic metadata and dashboard layout are *not* duplicated across files. Dashboards refer to logical IDs, inherit applicable unit/conversion metadata and can override view-only presentation options. Missing symbols persist as unresolved references, not deleted entries. Project docking layout is manifest-owned; application-only layout without an open project and personal reusable presets remain user-local.
 
 Configuration merge is deterministic: artifact structural facts are immutable; optional imported A2L may contribute semantic/protocol facts; explicit user metadata supplies or overrides *semantic* and missing protocol facts, but cannot silently alter ELF structural facts or grant hardware permissions. Conflicting aliases/duplicate metadata definitions are diagnosed with file/field provenance, not resolved by filesystem enumeration order. No-op saves must be byte-identical; stable serialization should minimize Git diffs.
 
@@ -171,7 +171,7 @@ External plugins consume versioned services, not unstable internal Rust types. E
 | REQ-META-011 | P0 | Resolve conflicts deterministically with diagnostic provenance; no silent structural overrides. |
 | REQ-DASH-004 | P1 | Each shared dashboard is stored in its own file with stable ID and symbol references. |
 | REQ-DASH-005 | P1 | Dashboards store no build-specific addresses or access grants. |
-| REQ-DASH-006 | P1 | Personal docking layout changes do not modify shared dashboard/project files. |
+| REQ-DASH-006 | P1 | Application-only docking and personal preset changes do not modify project files; saving a project docking layout changes the manifest, not shared dashboard definition files. |
 | REQ-XCP-ELF-001 | P0 | Bind resolved ELF symbols to specific XCP sessions and invalidate stale bindings. |
 | REQ-XCP-ELF-002 | P0 | Support direct XCP read of supported addressable symbols. |
 | REQ-XCP-ELF-003 | P0 | Support direct XCP write of supported addressable symbols, respecting ECU protection and normal access checks. |

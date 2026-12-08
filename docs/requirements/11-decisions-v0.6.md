@@ -14,7 +14,7 @@
 | Plugin SDK | Public, versioned SDK for external developers | REQ-PLG-010 |
 | Tests | GUI and headless CLI | REQ-SCR-020 |
 | Hardware | Portable logical channel mapping to local devices | REQ-HAL-008 |
-| Preferences | Personal settings local, shared project settings in one ECU project file | REQ-PROJ-011 |
+| Preferences | Personal settings local; shared project settings, including project window layout by default (owner clarification 2026-12-08), in one ECU project file | REQ-PROJ-011 |
 | Loading | UI first, background resource processing | REQ-UX-011 |
 
 ## Conflict and risk register
@@ -26,7 +26,7 @@
 | CR-003 | Standard format interoperability may conflict with highest throughput and multi-network metadata | Direct standard write is mandatory; evaluate MDF4 and alternatives against independent readers, CAN FD, streaming, recovery, and replay. The precise format is **not yet decided**. Use disposable indexes if needed, not proprietary mandatory source recordings. |
 | CR-004 | Python automation can block hot paths or compromise host security | Execute through bounded asynchronous subscriptions; consider isolated workers; no implicit script auto-run. OS sandboxing remains an explicit design decision. |
 | CR-005 | Public native plugins can crash the process despite permissions | State in-process crash-isolation limits; consider out-of-process plugins for untrusted modules; perform ABI compatibility checks. |
-| CR-006 | Local UI settings vs shared project settings can produce confusing overrides | Define a deterministic precedence scheme with explicit 'local/shared' origin in UI. Only an explicit share action writes team settings into the single project file. |
+| CR-006 | Local UI settings vs shared project settings can produce confusing overrides | Define a deterministic precedence scheme with explicit 'local/shared' origin in UI. Project layout is project-owned by default and is persisted by project Save; only an explicit share action promotes other personal presets. |
 | CR-007 | Logical channels mapped per machine may be missing or ambiguous | Never auto-select a transmit-capable device ambiguously; allow explicit mapping and clear missing-device state. |
 | CR-008 | Immediate UI plus background parsing can yield incomplete or stale data | Per-resource loading states; cancellation and generation tokens; dependent views show unavailable/loading state instead of stale or false decoded values. |
 | CR-009 | Professional plots and formula signals with many histories are computationally expensive | Level-of-detail/downsampling for display, separate raw retained data, bounded calculation workers and measured responsiveness. |

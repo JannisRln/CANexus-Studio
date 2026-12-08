@@ -27,7 +27,7 @@ Standard CAN columns: timestamp, delta time, network/channel, RX/TX direction, 1
 - Search forward/back across ID, names, payload and protocol fields; matched count, cancel, scope and clear options are visible.
 - Context actions: filter to/exclude value, copy row/cell/selection, compare, bookmark, open inspector, jump to source and related Plot.
 - Multiple dockable Trace panels may show the same session with independent mode, filters, sorting, highlighting, column layouts and presets.
-- Personal view states stay user-local. Explicitly shared presets may use portable project configuration, consistent with ADR-007 modular file model.
+- Per-panel configuration in a project workspace (including filters, sorting, columns and view mode) belongs to its manifest layout (REQ-PROJ-011); transient view state such as live selections and personal reusable presets stays user-local. Explicitly shared presets may use portable project configuration, consistent with ADR-007 modular file model.
 - Protocol Inspector, Difference View and Statistics are separate dockable panels and use shared event/time navigation; missing plugins yield recoverable unavailability.
 
 ### Chronological mode

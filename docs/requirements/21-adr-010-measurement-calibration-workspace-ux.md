@@ -22,7 +22,7 @@ The user has confirmed the following implementation priorities:
 
 ## 2. Architecture and ownership
 
-The UI workspace contains dockable visualization and calibration panels. Panel instances own view configuration and local interaction state, **not** hardware sessions or the measurement capture engine.
+The UI workspace contains dockable visualization and calibration panels, independently instantiable on any user-defined project page (see [ADR-013](28-adr-013-project-pages-widgets.md)). Panel instances own view configuration and local interaction state, **not** hardware sessions or the measurement capture engine.
 
 ```text
 Slint + pbSlintDock Workspace
@@ -140,7 +140,7 @@ These features are in product scope but are not MVP prerequisites.
 
 ADR-007 defines **one shared dashboard per dedicated file**. Store logical symbol references, stable dashboard and panel IDs, visual settings and the dashboard's own panel arrangement. Do not store resolved ELF memory addresses, live pointer values, last measured samples or hardware transmit/write authorization in dashboard files.
 
-The overall application's personal docking arrangement stays user-local by default. Project-relative files follow ADR-006, with no Git integration. Save only the intentionally edited dashboard file; no-op save produces no unexpected Git diff. Missing symbol references remain visible with diagnostics and are not removed silently.
+The overall docking arrangement of an opened project is saved in `canexus.toml` by default (owner direction 2026-12-08, REQ-PROJ-011); the application-only arrangement when no project is open stays user-local. Project-relative files follow ADR-006, with no Git integration. Save only the intentionally edited dashboard file; no-op save produces no unexpected Git diff. Missing symbol references remain visible with diagnostics and are not removed silently.
 
 Illustrative dashboard schema (not yet ratified):
 
@@ -234,7 +234,7 @@ Earlier accepted requirements retain their original IDs and status. The followin
 11. A failed XCP write keeps the local draft and displays the ECU/protocol failure without reporting success.
 12. An acknowledged write is not automatically labeled readback-verified or persisted in NVM.
 13. Optional readback detects agreement or mismatch without conflating the protocol acknowledgement.
-14. Saving one shared dashboard modifies only its own file; personal dock layout changes do not modify ECU files.
+14. Saving one shared dashboard modifies only its own file; saving a project dock layout modifies only the manifest; application-only dock layout changes do not modify ECU files.
 15. Missing symbols remain configured and visible as resolution errors rather than disappearing.
 16. Replay/offline interaction invokes no implicit ECU reads or writes.
 17. Slow panel rendering cannot block unrelated CAN capture and recording.

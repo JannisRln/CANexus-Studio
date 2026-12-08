@@ -2254,6 +2254,7 @@ fn run(
         if probe.has_request() {
             probe.serve(&history);
         }
+        probe.serve_pages(&history);
         if hw.is_none() && now >= next_rx {
             let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
             let scheduled = rx_index

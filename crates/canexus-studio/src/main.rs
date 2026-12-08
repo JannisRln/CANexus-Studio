@@ -12,6 +12,7 @@ mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
+mod extra_trace;
 mod hardware_source;
 mod import;
 mod inspector_diff;
@@ -20,6 +21,7 @@ mod native_renderer;
 mod offline_source;
 mod plot;
 mod plugin_ui;
+mod project_pages;
 mod project_ui;
 mod recording_controller;
 #[cfg(test)]
@@ -73,6 +75,7 @@ use craft_ui::{
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -96,6 +99,8 @@ enum Panel {
     BusStatistics,
     /// Hidden by default: application-service approvals and audit (DEV-017).
     AccessAudit,
+    /// A portable widget with its own instance binding in the active page.
+    ProjectWidget(u16),
 }
 
 fn panel_label(panel: &Panel) -> &'static str {
@@ -111,6 +116,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Trigger => "Trigger",
         Panel::BusStatistics => "Bus Statistics",
         Panel::AccessAudit => "Access & Audit",
+        Panel::ProjectWidget(_) => "Project widget",
     }
 }
 
@@ -462,8 +468,30 @@ fn delete_selected_preset(
     Some(name)
 }
 
+fn trace_panel_visible(layout: &Layout<Panel>, panel: Panel) -> bool {
+    fn visible(node: &Node<Panel>, panel: Panel) -> bool {
+        match node {
+            Node::Tabs { panels, active } => panels.get(*active) == Some(&panel),
+            Node::Split { first, second, .. } => visible(first, panel) || visible(second, panel),
+            _ => true,
+        }
+    }
+    layout.contains(&panel)
+        && (layout
+            .root
+            .as_ref()
+            .is_some_and(|root| visible(root, panel))
+            || layout
+                .floating
+                .iter()
+                .any(|window| !window.minimized && visible(&window.root, panel)))
+}
+
 struct Panels<'a> {
     snapshot: &'a Snapshot,
+    raw_snapshot: &'a Snapshot,
+    project_bindings: Option<&'a mut [project_pages::Binding]>,
+    extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
     frozen: [bool; 2],
@@ -596,16 +624,72 @@ impl DockContent<Panel> for Panels<'_> {
                 self.bus_stats_capture_active,
             ),
             Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
-            Panel::Inspector => {
-                let (trace, name, snapshot) = if *self.inspector_source == Panel::ComparisonTrace {
-                    (
-                        &mut self.comparison,
-                        "Comparison Trace",
-                        self.comparison_snapshot,
-                    )
+            Panel::ProjectWidget(_) => {
+                if let Some(extra) = self.extra_traces.get_mut(panel) {
+                    if let Some(notice) = &extra.notice {
+                        ui.label(notice);
+                    }
+                    let (trace, snapshot, frozen) = extra.parts();
+                    let preset_ui = PresetUi {
+                        presets: self.column_presets,
+                        name: self.preset_name,
+                        message: self.preset_message,
+                        other_selected_preset: &mut self.primary.selected_preset,
+                        dbc: self.signals.dbc_library().slots(),
+                    };
+                    ui.push_id(*panel, |ui| {
+                        Self::trace(
+                            ui,
+                            (snapshot, 0, frozen),
+                            trace,
+                            panel,
+                            self.inspector_source,
+                            preset_ui,
+                            (&mut *self.jump_to_live, &mut *self.freeze_toggle),
+                        );
+                    });
+                } else if let Some(binding) =
+                    self.project_bindings.as_deref_mut().and_then(|bindings| {
+                        bindings
+                            .iter_mut()
+                            .find(|binding| binding.panel() == *panel)
+                    })
+                {
+                    ui.push_id(*panel, |ui| {
+                        binding.render_extra(
+                            ui,
+                            self.raw_snapshot,
+                            self.canopen_live,
+                            self.canopen_capture_active,
+                        )
+                    });
                 } else {
-                    (&mut self.primary, "Trace", self.snapshot)
-                };
+                    ui.label("Widget instance unavailable");
+                }
+            }
+            Panel::Inspector => {
+                let (trace, name, snapshot) =
+                    if let Some(extra) = self.extra_traces.get_mut(self.inspector_source) {
+                        let (trace, snapshot, _) = extra.parts();
+                        let name = self
+                            .project_bindings
+                            .as_deref()
+                            .and_then(|bindings| {
+                                bindings
+                                    .iter()
+                                    .find(|binding| binding.panel() == *self.inspector_source)
+                            })
+                            .map_or("Trace", project_pages::Binding::title);
+                        (trace, name, snapshot)
+                    } else if *self.inspector_source == Panel::ComparisonTrace {
+                        (
+                            &mut *self.comparison,
+                            "Comparison Trace",
+                            self.comparison_snapshot,
+                        )
+                    } else {
+                        (&mut *self.primary, "Trace", self.snapshot)
+                    };
                 let view = ViewContext {
                     origins: Some(&snapshot.time_origins),
                     dbc: self.signals.dbc_library().slots(),
@@ -649,6 +733,13 @@ impl DockContent<Panel> for Panels<'_> {
     }
 
     fn logical_label(&self, panel: &Panel) -> String {
+        if let Some(binding) = self
+            .project_bindings
+            .as_deref()
+            .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel))
+        {
+            return binding.title().to_owned();
+        }
         match panel {
             Panel::Trace => "Trace",
             Panel::ComparisonTrace => "Comparison Trace",
@@ -661,6 +752,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Trigger => "Trigger",
             Panel::BusStatistics => "Bus Statistics",
             Panel::AccessAudit => "Access & Audit",
+            Panel::ProjectWidget(_) => "Project widget",
         }
         .into()
     }
@@ -2127,6 +2219,7 @@ struct App {
     preset_message: Option<String>,
     trace: Trace,
     comparison_trace: Trace,
+    extra_traces: HashMap<Panel, extra_trace::ExtraTrace>,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
     pending_plot_jump: Option<PendingPlotJump>,
@@ -2147,6 +2240,10 @@ struct App {
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
     project: project_ui::ProjectUi,
+    project_pages: Option<project_pages::ProjectPages>,
+    standalone_workspace: Option<(Layout<Panel>, project_pages::Views)>,
+    workspace_exit_pending: bool,
+    workspace_allow_close: bool,
     plugins: plugin_ui::PluginUi,
     output: Arc<Mutex<Snapshot>>,
     page_requests: Arc<Mutex<PageRequests>>,
@@ -2578,6 +2675,7 @@ impl App {
                 filters_open: COMPARISON_FILTERS_OPEN_BY_DEFAULT,
                 ..Trace::default()
             },
+            extra_traces: HashMap::new(),
             inspector_source: Panel::Trace,
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
@@ -2593,6 +2691,10 @@ impl App {
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
             project: project_ui::ProjectUi::new(),
+            project_pages: None,
+            standalone_workspace: None,
+            workspace_exit_pending: false,
+            workspace_allow_close: false,
             plugins: plugin_ui::PluginUi::new(),
             output: Arc::new(Mutex::new(Snapshot::default())),
             page_requests: Arc::new(Mutex::new(PageRequests::default())),
@@ -2691,7 +2793,9 @@ impl App {
                 self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
                 self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
-                if ui.button("Manage workspace panels").clicked() {
+                if self.project.open_project().is_none()
+                    && ui.button("Manage workspace panels").clicked()
+                {
                     self.workspace_panels_open = !self.workspace_panels_open;
                     ui.close();
                 }
@@ -2763,6 +2867,204 @@ impl App {
         }
     }
 
+    fn current_workspace_views(&self) -> project_pages::Views {
+        project_pages::Views {
+            primary: project_pages::TraceView::from_trace(&self.trace),
+            comparison: project_pages::TraceView::from_trace(&self.comparison_trace),
+            extras: self
+                .extra_traces
+                .iter()
+                .map(|(panel, trace)| (*panel, trace.settings()))
+                .collect(),
+            plot: self.signals.plot_preferences(),
+            canopen: self.canopen.view_preferences(),
+        }
+    }
+
+    fn install_workspace_page(&mut self, layout: Layout<Panel>, views: project_pages::Views) {
+        self.layout = layout;
+        self.native_monitors = native_monitors::MonitorTracker::default();
+        views.primary.restore(&mut self.trace, false);
+        views.comparison.restore(&mut self.comparison_trace, true);
+        self.extra_traces = views
+            .extras
+            .into_iter()
+            .map(|(panel, view)| {
+                (
+                    panel,
+                    extra_trace::ExtraTrace::new(view, Rc::clone(&self.trace.bookmarks)),
+                )
+            })
+            .collect();
+        if self.signals.plot_preferences() != views.plot {
+            self.signals.restore_plot_preferences(views.plot);
+        }
+        self.canopen.restore_view_preferences(views.canopen);
+        self.frozen = [None, None];
+        self.inspector_source = Panel::Trace;
+        self.pending_plot_jump = None;
+        self.spill_pager.invalidate();
+        self.preset_message = None;
+    }
+
+    fn install_open_project_workspace(&mut self) {
+        let project = self.project.open_project().map(|project| {
+            (
+                project.definition.workspace.clone(),
+                project.instance.context().project_dir().to_path_buf(),
+            )
+        });
+        if let Some((model, directory)) = project {
+            if self.standalone_workspace.is_none() {
+                self.standalone_workspace =
+                    Some((self.layout.clone(), self.current_workspace_views()));
+            }
+            self.project_pages = None;
+            match project_pages::ProjectPages::open(model, directory) {
+                Ok((pages, layout, views)) => {
+                    self.project_pages = Some(pages);
+                    self.install_workspace_page(layout, views);
+                    self.layout_message = Some("Project workspace loaded".into());
+                }
+                Err(error) => {
+                    self.install_workspace_page(
+                        Layout {
+                            root: None,
+                            floating: Vec::new(),
+                        },
+                        project_pages::Views::default(),
+                    );
+                    self.layout_message = Some(format!("Unable to display project workspace: {error}. The project layout will not be overwritten."));
+                }
+            }
+        } else {
+            self.project_pages = None;
+            if let Some((layout, views)) = self.standalone_workspace.take() {
+                self.install_workspace_page(layout, views);
+            }
+            self.layout_message = None;
+        }
+    }
+
+    fn sync_project_page(&mut self) -> Result<(), String> {
+        if self.project_pages.is_none() {
+            return Ok(());
+        }
+        let views = self.current_workspace_views();
+        self.project_pages
+            .as_mut()
+            .expect("checked above")
+            .capture(&self.layout, &views)
+    }
+
+    fn project_workspace_dirty(&mut self) -> bool {
+        if let Err(error) = self.sync_project_page() {
+            self.layout_message = Some(format!("Unable to validate project layout: {error}"));
+            return true;
+        }
+        let saved = self
+            .project
+            .open_project()
+            .and_then(|project| project.definition.workspace.as_ref());
+        self.project_pages
+            .as_ref()
+            .is_some_and(|pages| pages.dirty(saved))
+    }
+
+    fn save_project_workspace(&mut self) {
+        let result = self.sync_project_page().and_then(|()| {
+            let model = self
+                .project_pages
+                .as_ref()
+                .ok_or("Project workspace unavailable")?
+                .model()
+                .clone();
+            self.project.request_workspace_save(model)
+        });
+        self.layout_message = Some(match result {
+            Ok(()) => "Project layout save requested".into(),
+            Err(error) => format!("Unable to save project layout: {error}"),
+        });
+    }
+
+    fn restore_project_workspace(&mut self) {
+        let saved = self
+            .project
+            .open_project()
+            .and_then(|project| project.definition.workspace.clone());
+        let Some(pages) = &mut self.project_pages else {
+            return;
+        };
+        self.layout_message = Some(match pages.restore_saved(saved) {
+            Ok((layout, views)) => {
+                self.install_workspace_page(layout, views);
+                "Saved project layout restored; unsaved layout changes discarded".into()
+            }
+            Err(error) => format!("Unable to restore project layout: {error}"),
+        });
+    }
+
+    fn apply_page_command(&mut self, command: canexus_project::WorkspaceCommand) {
+        let result = self.sync_project_page().and_then(|()| {
+            self.project_pages
+                .as_mut()
+                .ok_or("Project workspace unavailable")?
+                .apply(command)
+        });
+        match result {
+            Ok((layout, views)) => {
+                self.install_workspace_page(layout, views);
+                self.layout_message = None;
+            }
+            Err(error) => {
+                self.layout_message = Some(format!("Unable to change project workspace: {error}"))
+            }
+        }
+    }
+
+    fn workspace_close_guard(&mut self, ctx: &egui::Context) {
+        if self.project.open_project().is_none() || self.workspace_allow_close {
+            return;
+        }
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if !closing && !self.workspace_exit_pending {
+            return;
+        }
+        let dirty = self.project_workspace_dirty();
+        let busy = self.project.workspace_busy();
+        if closing && (dirty || busy) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.workspace_exit_pending = true;
+        }
+        if !self.workspace_exit_pending {
+            return;
+        }
+        if !dirty && !busy {
+            self.workspace_allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        egui::Window::new("Unsaved project layout")
+            .id(egui::Id::unique("project-layout-close-guard"))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label("Save the project layout before closing, or explicitly discard the unsaved changes.");
+                if let Some(message) = self.project.workspace_message() {
+                    ui.label(message);
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Save layout and close")).clicked() {
+                    self.save_project_workspace();
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Discard and close")).clicked() {
+                    self.workspace_allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.workspace_exit_pending = false;
+                }
+            });
+    }
+
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
         let floating = !self.layout.floating.is_empty();
         for (id, label) in [
@@ -2788,14 +3090,18 @@ impl App {
             self.execute_command(CommandId::DockFloatingPanels);
             ui.ctx().request_repaint();
         }
-        if ui
-            .button("Workspace panels")
-            .on_hover_text("Show or hide the panel-management controls.")
-            .clicked()
+        if self.project.open_project().is_none()
+            && ui
+                .button("Workspace panels")
+                .on_hover_text("Show or hide the panel-management controls.")
+                .clicked()
         {
             self.workspace_panels_open = !self.workspace_panels_open;
         }
         if let Some(message) = &self.layout_message {
+            ui.label(message);
+        }
+        if let Some(message) = self.project.workspace_message() {
             ui.label(message);
         }
     }
@@ -2902,10 +3208,12 @@ impl App {
                         let locked =
                             self.capture.is_some() && self.source_choice == SourceChoice::Vector;
                         ui.add_enabled_ui(!locked, |ui| {
+                            let dirty = self.project_workspace_dirty();
                             self.project.setup(
                                 ui,
                                 self.signals.project_notes(),
                                 self.hardware.discovered_channels(),
+                                dirty,
                             );
                         });
                         if locked {
@@ -3029,6 +3337,23 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if self.project.open_project().is_some() {
+            match id {
+                CommandId::SaveLayout | CommandId::RestoreLayout => {
+                    if self.project_pages.is_none() {
+                        return Some("The project workspace cannot be displayed safely.");
+                    }
+                    if self.project.workspace_busy() {
+                        return Some("A project operation is already in progress.");
+                    }
+                    return None;
+                }
+                CommandId::ResetPanels => {
+                    return Some("Edit the project page using the widget catalog.")
+                }
+                _ => {}
+            }
+        }
         match id {
             CommandId::FloatPanel(panel) => {
                 if !self.layout.contains(&panel) {
@@ -3110,6 +3435,10 @@ impl App {
                 }
             }
             CommandId::SaveLayout => {
+                if self.project.open_project().is_some() {
+                    self.save_project_workspace();
+                    return;
+                }
                 let path = self.layout_path.as_deref().expect("availability checked");
                 self.layout_message = Some(
                     match workspace_layout::save_with_preferences(
@@ -3130,6 +3459,10 @@ impl App {
                 );
             }
             CommandId::RestoreLayout => {
+                if self.project.open_project().is_some() {
+                    self.restore_project_workspace();
+                    return;
+                }
                 let path = self.layout_path.as_deref().expect("availability checked");
                 self.layout_message = Some(match workspace_layout::load(path) {
                     Ok(Some(saved)) => {
@@ -3407,6 +3740,10 @@ impl App {
     }
 
     fn jump_to_live(&mut self, panel: Panel) {
+        if let Some(trace) = self.extra_traces.get_mut(&panel) {
+            trace.jump_to_live();
+            return;
+        }
         let view = usize::from(panel == Panel::ComparisonTrace);
         let trace = match panel {
             Panel::Trace => &mut self.trace,
@@ -3419,7 +3756,8 @@ impl App {
             | Panel::Send
             | Panel::Trigger
             | Panel::BusStatistics
-            | Panel::AccessAudit => return,
+            | Panel::AccessAudit
+            | Panel::ProjectWidget(_) => return,
         };
         trace.jump_to_live();
         trace.reset_unseen();
@@ -3434,6 +3772,10 @@ impl App {
     /// Pages the given Trace view to `sequence`, pausing Follow for that view
     /// only (shared by trigger jumps and bookmark jumps).
     fn show_sequence_in(&mut self, panel: Panel, sequence: u64) {
+        if let Some(trace) = self.extra_traces.get_mut(&panel) {
+            trace.show_sequence(sequence);
+            return;
+        }
         let view = usize::from(panel == Panel::ComparisonTrace);
         let trace = if view == 1 {
             &mut self.comparison_trace
@@ -3576,14 +3918,20 @@ impl App {
             let view = usize::from(request.panel == Panel::ComparisonTrace);
             // A frozen view keeps its freeze, and a whole-history query is
             // not paged by sequence: say so and leave Follow and freeze alone.
-            if self.frozen[view].is_some() {
+            if self.extra_traces.get(&request.panel).map_or_else(
+                || self.frozen[view].is_some(),
+                extra_trace::ExtraTrace::is_frozen,
+            ) {
                 bookmarks
                     .borrow_mut()
                     .notify_in(request.panel, "Resume the view to jump to this bookmark.");
                 bookmarks.borrow_mut().flush();
                 return;
             }
-            if snapshot.query[view].is_some() {
+            if self.extra_traces.get(&request.panel).map_or_else(
+                || snapshot.query[view].is_some(),
+                extra_trace::ExtraTrace::has_query,
+            ) {
                 bookmarks.borrow_mut().notify_in(
                     request.panel,
                     "Clear filters/sort to jump to this bookmark.",
@@ -3629,6 +3977,9 @@ impl App {
             }
             // A seek clears the replay window: old page anchors would be empty.
             recording_ui::ViewChange::Seeked => {
+                for trace in self.extra_traces.values_mut() {
+                    trace.reset();
+                }
                 self.trace.page_anchor = SequenceAnchor::Latest;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
                 // The replay window changed; old comparison references are invalid.
@@ -3642,6 +3993,9 @@ impl App {
     }
 
     fn reset_session_view(&mut self) {
+        for trace in self.extra_traces.values_mut() {
+            trace.reset();
+        }
         self.pending_plot_jump = None;
         self.trace.selected = None;
         self.comparison_trace.selected = None;
@@ -3681,6 +4035,9 @@ impl eframe::App for App {
         }
         let recording_base = self.recording.directory().to_owned();
         if self.spill.tick(ui.ctx(), &recording_base) {
+            for trace in self.extra_traces.values_mut() {
+                trace.reset();
+            }
             self.spill_pager.invalidate();
             self.trace.query.reset();
             self.comparison_trace.query.reset();
@@ -3708,6 +4065,7 @@ impl eframe::App for App {
         if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
+            self.install_open_project_workspace();
         }
         // Invalidate ephemeral project modes even when Device setup is hidden.
         if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {
@@ -3733,6 +4091,7 @@ impl eframe::App for App {
                 Err(error) => self.error = Some(error),
             }
         }
+        let raw_snapshot = snapshot.clone();
         self.spill_pager.sync(
             &mut snapshot,
             [self.trace.page_anchor, self.comparison_trace.page_anchor],
@@ -3746,6 +4105,16 @@ impl eframe::App for App {
             .into_iter()
             .enumerate()
         {
+            let panel = if index == 0 {
+                Panel::Trace
+            } else {
+                Panel::ComparisonTrace
+            };
+            if self.project_pages.is_some() && !self.layout.contains(&panel) {
+                trace.query.reset();
+                trace.query_active = false;
+                continue;
+            }
             let mode = trace.mode;
             let controls = trace.controls.get(mode);
             let input = trace_query_view::SyncInput {
@@ -3770,6 +4139,18 @@ impl eframe::App for App {
                 trace.reset_unseen();
             }
             trace.query_active = active;
+        }
+        self.extra_traces
+            .retain(|panel, _| self.layout.contains(panel));
+        for (panel, trace) in &mut self.extra_traces {
+            if trace_panel_visible(&self.layout, *panel)
+                || (*panel == self.inspector_source
+                    && trace_panel_visible(&self.layout, Panel::Inspector))
+            {
+                trace.sync(&raw_snapshot, dbc_slots, ui.ctx());
+            } else {
+                trace.deactivate();
+            }
         }
         self.poll_plot_jump(&snapshot);
         // The preview is ready once enough frames were captured and, after the
@@ -3903,7 +4284,11 @@ impl eframe::App for App {
                 }
             }
         });
-        if self.workspace_panels_open {
+        let page_command = self.project_pages.as_mut().and_then(|pages| {
+            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui))
+                .inner
+        });
+        if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Panels");
@@ -4094,7 +4479,11 @@ impl eframe::App for App {
             floating: Vec::new(),
         });
         let rendered_layout = docked_only.as_ref().unwrap_or(&self.layout);
-        let actions = DockArea::new(egui::Id::unique("analysis-workspace"))
+        let dock_id = self.project_pages.as_ref().map_or_else(
+            || egui::Id::unique("analysis-workspace"),
+            project_pages::ProjectPages::dock_id,
+        );
+        let actions = DockArea::new(dock_id)
             .monitors(monitor_update.monitors)
             .show_content(
                 ui,
@@ -4102,6 +4491,12 @@ impl eframe::App for App {
                 &style,
                 &mut Panels {
                     snapshot: shown,
+                    extra_traces: &mut self.extra_traces,
+                    raw_snapshot: &raw_snapshot,
+                    project_bindings: self
+                        .project_pages
+                        .as_mut()
+                        .map(|pages| pages.bindings.as_mut_slice()),
                     comparison_snapshot: &comparison_snapshot,
                     frozen,
                     primary: &mut self.trace,
@@ -4135,8 +4530,13 @@ impl eframe::App for App {
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
+        let dock_changed = !actions.is_empty();
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
+        } else if dock_changed {
+            if let Err(error) = self.sync_project_page() {
+                self.layout_message = Some(format!("Unable to validate project layout: {error}"));
+            }
         }
         if let Some(sequence) = trigger_jump {
             self.show_sequence(sequence);
@@ -4148,13 +4548,22 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         if let Some(panel) = freeze_toggle {
-            self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot);
+            if let Some(trace) = self.extra_traces.get_mut(&panel) {
+                trace.toggle_freeze();
+            } else {
+                self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot);
+            }
             ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
             self.jump_to_live(panel);
             ui.ctx().request_repaint();
         }
+        if let Some(command) = page_command {
+            self.apply_page_command(command);
+            ui.ctx().request_repaint();
+        }
+        self.workspace_close_guard(ui.ctx());
         let anchors = [self.trace.page_anchor, self.comparison_trace.page_anchor];
         {
             let slot = self
