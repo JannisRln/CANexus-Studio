@@ -56,13 +56,7 @@ fn event(route: Route, frame: CanFrame) -> Observed<CanFrame> {
 }
 
 fn classic(value: u16, bytes: &[u8]) -> CanFrame {
-    CanFrame::new(
-        id(value),
-        CanFrameFlags::CLASSIC,
-        bytes.len() as u8,
-        bytes,
-    )
-    .unwrap()
+    CanFrame::new(id(value), CanFrameFlags::CLASSIC, bytes.len() as u8, bytes).unwrap()
 }
 
 fn passive(capacity: usize) -> Config {
@@ -85,10 +79,7 @@ fn registry() -> Registry {
 #[test]
 fn discovery_capacity_and_lifecycle() {
     let mut registry = registry();
-    assert_eq!(
-        registry.discover().collect::<Vec<_>>(),
-        [Isotp::MANIFEST]
-    );
+    assert_eq!(registry.discover().collect::<Vec<_>>(), [Isotp::MANIFEST]);
     for capacity in [0, MAX_PAYLOAD + 1, usize::MAX] {
         assert_eq!(
             registry.open::<Isotp>(CONTRACT_VERSION, passive(capacity)),
@@ -185,7 +176,10 @@ fn passive_route_isolation_and_capture_gap() {
         }))
     );
     let other = registry.get_mut::<Isotp>(second).unwrap();
-    assert_eq!(other.observe(&event(route(), ff), NOW), Ok(Observation::Ignored));
+    assert_eq!(
+        other.observe(&event(route(), ff), NOW),
+        Ok(Observation::Ignored)
+    );
     assert_eq!(other.status(), Status::Passive(None));
 }
 
@@ -378,7 +372,10 @@ fn active_gap_cancels_proposals_and_timeout_is_inclusive() {
             total: 9,
         })
     );
-    assert_eq!(receiver.poll(NOW), Err(Error::Receive(RxError::CaptureGap)));
+    assert_eq!(
+        receiver.poll(NOW),
+        Err(Error::Receive(RxError::CaptureGap))
+    );
 
     registry.close(rx).unwrap();
     let rx = registry
