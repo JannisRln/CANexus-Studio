@@ -1,6 +1,6 @@
 # DEV-032 — retained signal measurement
 
-Status: implementation increment; not full DEV-032 acceptance. Branch `feat/DEV-032-plot-measurement`; based on main `73533d2`. Ownership is limited to the plot and decoded signal store; no changes to open hardware, recorder, ELF explorer or CANopen branches. BACKLOG and STATUS remain In Progress on main.
+Status: implementation increment; not full DEV-032 acceptance. Branch `feat/DEV-032-plot-measurement`; based on main `73533d2`. Ownership is limited to analysis views, decoded signal store and machine-local layout preferences; no changes to open hardware, recorder, ELF explorer or CANopen branches. BACKLOG and STATUS remain In Progress on main.
 
 ## Semantics
 
@@ -9,6 +9,12 @@ Status: implementation increment; not full DEV-032 acceptance. Branch `feat/DEV-
 - Invalid/nonfinite samples are excluded and counted. No valid samples produces no result. Arithmetic overflow in the endpoint difference is explicit. Series identity and unit are shown. A range outside retained sample extent and decoder loss counters are reported; results are not a claim of continuous or complete history.
 - Measurement copies at most one ring of numeric values per series under the existing lock; the Core reduction runs after releasing the lock. The disabled measurement path does not copy additional samples. Native performance at the reference load is unverified.
 - A decoded dataset generation changes on reset (including replay seek). Old measurement cursors cannot carry into a different dataset. The existing time-domain rejection behavior is preserved.
+
+## Linked inspection and differences
+
+- Plot samples retain the exact raw event identity. Explicit Plot-to-Inspector navigation selects only an exact observation in a loaded chronological Trace page. Inspector-to-Plot navigation pins the exact retained sample timestamp. No nearest-time guess or Fixed aggregate substitution is allowed.
+- Each Trace view has its own optional immutable comparison reference, cleared on session change or replay seek. Byte comparisons distinguish replacement, addition and removal. Decoded differences use the same current DBC interpretation of both compatible frames; unavailable or inactive signals are reported explicitly.
+- Plot lane mode, follow mode and follow window are saved in the existing machine-local workspace JSON, with backwards-compatible defaults and range validation. Cursor, measurement, event identity and comparison reference are session-specific and are not serialized. Stable resource-based signal selection restoration is not implemented.
 
 ## Traceability
 
@@ -20,8 +26,12 @@ Status: implementation increment; not full DEV-032 acceptance. Branch `feat/DEV-
 | REQ-PLOT-007/008 (Proposed) | Explicit quality and arithmetic semantics, bounded original sample selection | Range test; performance not qualified | Partial |
 | REQ-TIME-001 | No new clock correlation; dataset generation invalidation | `new_dataset_invalidates_measurement_and_hover_cursor` | Partial |
 
+| Trace / Signal Inspector linkage | Exact source/sequence identity and explicit navigation | `plot_link_selects_exact_raw_id_and_never_a_fixed_aggregate`; execution pending | Partial (loaded pages only) |
+| Byte and decoded-signal differences | Per-view reference with compatible frame check | `compares_changed_added_removed_and_equal_payload_bytes`, `physical_difference_preserves_sign_and_rejects_nonfinite_results`; execution pending | Partial |
+| Analysis configuration persistence | Validated optional plot preferences in existing workspace layout | `plot_preferences_round_trip_and_reject_invalid_windows`, `plot_session_reset_preserves_preferences_but_not_cursors`; execution pending | Partial |
+
 ## Verification and remaining work
 
 Local checkout, Rustfmt, Clippy, build and test execution are unavailable in this chat. The exact PR-head workspace and native desktop workflows are required before merge. Do not mark requirements Verified or DEV-032 Done from these changes alone.
 
-Remaining: exact raw-frame identity and voluntary linked Trace/Plot/Inspector navigation, byte/decoded-signal differences in Inspector, persisted compatible plot bindings/preferences and restart/missing-resource tests, full recording-to-offline workflow with known fixtures and physical adapters on Windows/Linux, reference-load qualification and outstanding DEV-010/011/031 prerequisites. No cross-clock correlation is claimed.
+Remaining: navigation to raw frames outside loaded chronological pages, stable resource-based signal binding restoration and restart/missing-resource tests, full recording-to-offline workflow with known fixtures and physical adapters on Windows/Linux, reference-load qualification and outstanding DEV-010/011/031 prerequisites. No cross-clock correlation is claimed.
