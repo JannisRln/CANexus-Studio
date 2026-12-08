@@ -48,6 +48,7 @@ pub(crate) enum Op {
 /// Value side of a parsed filter.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Condition {
+    Presence,
     Compare(Op, f64),
     /// Inclusive range `low..high`.
     Range(f64, f64),
@@ -512,6 +513,43 @@ fn less_or_equal(a: f64, b: f64) -> bool {
 }
 
 impl SignalFilter {
+    /// Bind an exact DBC signal without resolving a possibly ambiguous label.
+    pub(crate) fn exact(
+        slot: &DbcSlot,
+        id: canexus_core::can::CanId,
+        name: &str,
+        predicate: &str,
+    ) -> Result<Self, String> {
+        let message = slot.entry.message(id).ok_or("Missing DBC message")?;
+        let mut signals = message.message.signals.iter().filter(|signal| signal.name == name);
+        let signal = signals.next().ok_or("Missing DBC signal")?;
+        if signals.next().is_some() {
+            return Err("Ambiguous DBC signal".to_owned());
+        }
+        let condition = if predicate.trim().is_empty() {
+            Condition::Presence
+        } else {
+            let expression = format!("S {predicate}");
+            // The common grammar caps the complete expression, including S.
+            parse_syntax(&expression)?.ok_or("Missing signal condition")?.condition
+        };
+        if let Condition::Text { text, .. } = &condition {
+            if !signal.value_table.iter().any(|entry| entry.label.eq_ignore_ascii_case(text)) {
+                return Err(format!("Signal has no value text '{text}'"));
+            }
+        }
+        Ok(Self {
+            resolved: Resolved {
+                source_generation: Some(slot.entry.generation),
+                message: message.message.name.clone(),
+                signal: name.to_owned(),
+                condition,
+                note: None,
+            },
+            undecodable: AtomicU64::new(0),
+        })
+    }
+
     /// Rows of the signal's message that failed to decode so far.
     pub(crate) fn undecodable(&self) -> u64 {
         self.undecodable.load(Ordering::Relaxed)
@@ -558,6 +596,7 @@ impl SignalFilter {
             return false;
         };
         match &this.condition {
+            Condition::Presence => value.physical.is_finite(),
             Condition::Compare(op, wanted) => match op {
                 Op::Eq => numbers_equal(value.physical, *wanted),
                 Op::Ne => !numbers_equal(value.physical, *wanted),
