@@ -7,13 +7,14 @@
 //! "bus" is an in-memory fixture owned by this module.
 
 use std::{
+    process::ExitCode,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use canexus_core::{
     app_service::{
-        AppService, AuditAction, Command, HostError, Origin, Permission, Reply, Scope,
+        AppService, AuditAction, Command, ErrorKind, HostError, Origin, Permission, Reply, Scope,
         SessionHandle, TraceProvider, TraceQuery, TraceRow, TraceSelector, TxArmRequest,
         TxAuthority, TxEndpoint, SERVICE_VERSION,
     },
@@ -31,16 +32,26 @@ const FRAME_KIND: u32 = 1;
 /// Most rows the demo fixture retains.
 const MAX_ROWS: usize = 64;
 
-/// Entry point for `canexus-cli service ...`. Returns the process error text.
-pub fn run(arguments: &[String], help: &str) -> Result<(), String> {
+/// Entry point for `canexus-cli service ...`. Exit 0: ok; 1: runtime error;
+/// 2: usage error (like the other subcommands).
+pub fn run(arguments: &[String], help: &str) -> ExitCode {
     match arguments {
-        [command] if command == "demo" => {
-            for line in demo()? {
-                println!("{line}");
+        [command] if command == "demo" => match demo() {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
             }
-            Ok(())
+            Err(error) => {
+                eprintln!("canexus-cli: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("canexus-cli: invalid arguments for `service`\n\n{help}");
+            ExitCode::from(2)
         }
-        _ => Err(format!("invalid arguments for `service`\n\n{help}")),
     }
 }
 
@@ -299,6 +310,12 @@ fn transmit(
             Ok(()) => format!("transmit data={byte:02x} sent seq={sequence}"),
             Err(error) => format!("transmit data={byte:02x} refused {:?}", error.kind()),
         },
-        None => format!("transmit data={byte:02x} refused HostNotArmed"),
+        None => {
+            // The fixture bus could not take the frame: fail the operation
+            // with a real service error kind instead of reporting success.
+            let kind = ErrorKind::Unavailable;
+            let _ = service.fail_operation(id, scope, kind);
+            format!("transmit data={byte:02x} refused {kind:?}")
+        }
     }
 }

@@ -1882,7 +1882,7 @@ impl CaptureRuntime {
         now: Duration,
     ) {
         match command {
-            TxCommand::Arm(true) => match self.gate.arm(&mut self.service) {
+            TxCommand::Arm(true) => match self.gate.arm_fresh(&mut self.service, engine, now) {
                 Ok(()) => engine.apply(TxCommand::Arm(true), now),
                 Err(reason) => engine.refuse_arm(&reason),
             },
@@ -1901,6 +1901,18 @@ impl CaptureRuntime {
                         TxCommand::SeqStart { id, .. } => engine.refuse_sequence(id, &reason),
                         _ => {}
                     },
+                }
+            }
+            // A signal change can restart the job (multiplexor change): that
+            // is a start and needs the same dispatch-time approval.
+            TxCommand::SetSignals { row, values } if engine.is_armed() => {
+                let approved = match engine.dbc_row_channel(row) {
+                    Some(channel) => self.gate.check_start(&self.service, &[channel]),
+                    None => Ok(()),
+                };
+                match approved {
+                    Ok(()) => apply_command(hw, engine, TxCommand::SetSignals { row, values }, now),
+                    Err(reason) => engine.refuse_row(row, &reason),
                 }
             }
             other => apply_command(hw, engine, other, now),

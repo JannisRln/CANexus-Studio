@@ -238,7 +238,9 @@ repository yet, so nothing was routed; they must use `Origin::Script` /
 - `QueryTrace` has a provider and a CLI demo but no GUI surface; the
   ProjectInfo facts are a process-global published by the project UI.
 - The SDO gate keeps its own internal service and session; it is not the
-  capture worker's service, so its approvals are not listed with the worker's.
+  capture worker's service, so its approvals are not listed with the worker's
+  and the capture worker's Stop all does not revoke the CANopen explorer's
+  virtual SDO approval (its own disarm/revoke does).
 - Per-start checks use the read-only `verify_approval` and are not audited.
 - Scripts and macros have no transmit entry points yet; plugins receive no
   active permissions. The plugin manager and host were not touched.

@@ -1435,6 +1435,12 @@ impl AppService {
                     }
                 };
                 if transport != first.transport {
+                    // The backend opened handles in `start`: release them
+                    // before the typed session stops, as on every stop path.
+                    starter.release(SessionHandle {
+                        project,
+                        generation,
+                    });
                     stop_provider(&session);
                     return Err(ErrorKind::ProviderFailure.into());
                 }

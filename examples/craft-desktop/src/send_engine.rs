@@ -960,6 +960,15 @@ impl TxEngine {
         self.purge_cancelled();
     }
 
+    /// Desktop channel of a running DBC row, if the row is DBC driven.
+    #[must_use]
+    pub fn dbc_row_channel(&self, row: RowId) -> Option<u32> {
+        self.running
+            .get(&row)
+            .and_then(|running| running.dbc.as_ref())
+            .map(|dbc| dbc.channel.get())
+    }
+
     fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
         let Some(running) = self.running.get_mut(&row) else {
             return;

@@ -301,6 +301,28 @@ impl TxGate {
         result
     }
 
+    /// The worker's handling of an explicit `Arm(true)`: first reconcile
+    /// with the engine, then drop any arm the service still holds, so a
+    /// stale armed state (for example after a bridge self-disarm that the
+    /// worker has not seen yet) can never hide that the adapters need to be
+    /// armed again. The arm that follows always reaches the adapters.
+    ///
+    /// # Errors
+    ///
+    /// A readable refusal; nothing stays armed then.
+    pub fn arm_fresh(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) -> Result<(), String> {
+        self.reconcile(service, engine, now);
+        if self.armed {
+            self.disarm(service);
+        }
+        self.arm(service)
+    }
+
     fn arm_endpoints(
         &self,
         service: &mut AppService,
@@ -426,7 +448,10 @@ impl TxGate {
         service.sweep_expired();
         let mut changed = false;
         if self.shared.take_disarmed() && self.armed {
-            self.armed = false;
+            // One endpoint was disarmed inside the service: the transmit
+            // state is all-or-nothing, so disarm the others, their approvals
+            // and their adapters too (idempotent).
+            self.disarm(service);
             if engine.is_armed() {
                 engine.force_disarm("Transmission was disarmed by the application service", now);
             }
@@ -1243,6 +1268,52 @@ mod tests {
         // Re-arming needs a new explicit arm, which grants again.
         rig.arm().unwrap();
         assert_eq!(rig.service.active_approvals().len(), 2);
+    }
+
+    #[test]
+    fn disarming_one_of_two_endpoints_disarms_the_others_too() {
+        let mut rig = physical_rig(&[OpenMode::Transmit, OpenMode::Transmit]);
+        rig.arm().unwrap();
+        assert_eq!(rig.service.active_approvals().len(), 4);
+        let client = rig.gate.client().expect("armed gate has a client");
+        let endpoint = rig.gate.endpoints[0];
+        rig.service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::DisarmTransmit {
+                    session: rig.session,
+                    endpoint,
+                },
+            )
+            .unwrap();
+        assert!(rig
+            .gate
+            .reconcile(&mut rig.service, &mut rig.engine, Duration::ZERO));
+        assert!(!rig.engine.is_armed());
+        assert!(!rig.gate.is_armed());
+        assert!(rig.service.armed_endpoints(rig.session).is_empty());
+        assert!(rig.service.active_approvals().is_empty());
+        assert!(rig.ports.iter().all(|p| !p.armed.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn arm_after_a_stale_self_disarm_rearms_the_adapters() {
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        rig.arm().unwrap();
+        // The bridge self-disarmed the adapters (bus-off) at the end of a
+        // pass; the service and the gate still say armed.
+        rig.ports[0].armed.store(false, Ordering::SeqCst);
+        assert!(rig.gate.is_armed());
+        rig.gate
+            .arm_fresh(&mut rig.service, &mut rig.engine, Duration::ZERO)
+            .unwrap();
+        assert!(
+            rig.ports[0].armed.load(Ordering::SeqCst),
+            "adapters re-armed"
+        );
+        assert!(rig.gate.is_armed());
+        rig.gate.check_start(&rig.service, &[0]).unwrap();
     }
 
     #[test]
