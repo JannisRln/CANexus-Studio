@@ -181,8 +181,9 @@ pub(crate) fn show(
 ) {
     let owner = egui::Id::new(("trace-filter-groups", state.instance));
     let selection = &mut state.selection;
+    let group_list = &groups.groups;
     let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop].into_iter()
-        .flat_map(|kind| groups.groups.iter().filter(move |group| group.kind == kind))
+        .flat_map(|kind| group_list.iter().filter(move |group| group.kind == kind))
         .flat_map(|group| &group.rules)
         .map(|rule| rule.key).collect();
     selection.selected.retain(|key| ordered.contains(key));
