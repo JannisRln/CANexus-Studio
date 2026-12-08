@@ -8,7 +8,7 @@ Each mode remembers its filters and sort order while the preview is open. View f
 
 **Save layout** remembers the split, tabs, active panes, and hidden panes. The app loads the saved layout on startup. **Restore layout** reloads it and **Reset panels** resets the current view. On Linux the file is under `$XDG_STATE_HOME/canexus-studio` or `$HOME/.local/state/canexus-studio`. On Windows it is under `%LOCALAPPDATA%\CANexus Studio`.
 
-Right-click a panel tab and choose **Float Panel**, or hold Ctrl while dragging it outside the workspace. Craft opens native floating windows on X11 and Windows. On Wayland, floating panels stay in the app window. Use **Dock floating panels** in the toolbar or the command palette (Ctrl+K) to return all floating panels to the main workspace. To dock one panel, drag its tab into a dock target.
+Right-click a panel tab and choose **Float Panel**, or hold Ctrl while dragging it outside the workspace. Craft opens native floating windows on X11 and Windows. On Wayland, floating panels stay in the app window. Use **Dock floating panels** in the toolbar or the command palette (Ctrl+K) to return all floating panels to the main workspace. To float or redock an individual open panel without dragging, press Ctrl+K in the main window, search for its command (for example **Float Comparison Trace** or **Dock Comparison Trace**) and press Enter. Commands that do not apply to the current layout are disabled. Redocking a panel leaves other floating panels in place.
 
 **Save layout** captures both docked and floating panels. **Restore layout** reopens the saved arrangement, and **Reset panels** returns to the built-in layout. Docked-only saves retain the existing file format. Workspaces with floating panels use format version 2.
 

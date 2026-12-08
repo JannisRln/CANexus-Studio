@@ -508,6 +508,57 @@ function Find-VisibleInspectorTab {
     return $null
 }
 
+# The Process.MainWindowHandle can change when a child viewport is opened.
+# Guard every native key against the original root HWND, not that heuristic.
+function Send-RootDockingKey {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [IntPtr] $RootHandle,
+        [string] $Keys
+    )
+
+    $Process.Refresh()
+    if ($Process.HasExited -or [CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle) {
+        throw 'Refusing docking input: the original CANexus root window is not foreground.'
+    }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($RootHandle)
+    if ($root.Current.ProcessId -ne $Process.Id -or $null -eq (Get-OwnedFocusedElement -Process $Process)) {
+        throw 'Refusing docking input: the original root window or keyboard focus is not owned by CANexus.'
+    }
+    [System.Windows.Forms.SendKeys]::SendWait($Keys)
+}
+
+function Invoke-RootDockingCommand {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [IntPtr] $RootHandle,
+        [string] $Name,
+        [int] $TimeoutSeconds
+    )
+
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle -and
+        -not [CanexusClipboardNative]::SetForegroundWindow($RootHandle)) {
+        throw 'Windows refused to foreground the original CANexus root window.'
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle -and
+        [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 50
+    }
+    [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
+    Send-RootDockingKey -Process $Process -RootHandle $RootHandle -Keys '^{k}'
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Type a command' -Property HelpText `
+        -ControlType ([System.Windows.Automation.ControlType]::Edit) -TimeoutSeconds $TimeoutSeconds)
+    Send-RootDockingKey -Process $Process -RootHandle $RootHandle -Keys $Name
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($RootHandle)
+    $command = Wait-ForWindowElement -Window $root -Name $Name `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    if (-not $command.Current.IsEnabled -or $command.Current.ProcessId -ne $Process.Id) {
+        throw "Docking command '$Name' is unavailable or not owned by the application."
+    }
+    Send-RootDockingKey -Process $Process -RootHandle $RootHandle -Keys '{ENTER}'
+}
+
 function Invoke-FloatingPanelsOnlyAcceptance {
     param(
         [System.Diagnostics.Process] $Process,
@@ -561,7 +612,22 @@ function Invoke-FloatingPanelsOnlyAcceptance {
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
     Wait-ForWindowElement -Window $mainWindow -Name 'Dock floating panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -Absent -TimeoutSeconds $TimeoutSeconds
-    Write-Output "Windows native floating-panel acceptance passed: Inspector opened in HWND $floating and redocked into the original main window."
+    Add-Type -AssemblyName System.Windows.Forms
+    $baselineHandles = [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)
+    Invoke-RootDockingCommand -Process $Process -RootHandle $mainHandle -Name 'Float Inspector' -TimeoutSeconds $TimeoutSeconds
+    $keyboardFloating = Wait-ForInspectorFloatingWindow -Process $Process `
+        -MainWindowHandle $mainHandle -BaselineHandles $baselineHandles -TimeoutSeconds $TimeoutSeconds
+    Invoke-RootDockingCommand -Process $Process -RootHandle $mainHandle -Name 'Dock Inspector' -TimeoutSeconds $TimeoutSeconds
+    Wait-ForTopLevelWindowClosed -Process $Process -Handle $keyboardFloating -TimeoutSeconds $TimeoutSeconds
+    $mainWindow = [System.Windows.Automation.AutomationElement]::FromHandle($mainHandle)
+    [void] (Wait-ForWindowElement -Window $mainWindow -Name 'Inspector docked.' `
+        -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
+    [void] (Wait-ForFocusedNamedElement -Process $Process -ExpectedValue 'Commands (Ctrl+K)' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds)
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $mainHandle) {
+        throw 'The original root HWND did not regain foreground focus after redock.'
+    }
+    Write-Output "Windows native floating-panel acceptance passed: Inspector opened in HWND $floating and redocked into the original main window, then keyboard float/redock closed HWND $keyboardFloating and restored toolbar focus."
 
 }
 
