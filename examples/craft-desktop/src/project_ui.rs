@@ -143,7 +143,6 @@ impl ProjectUi {
     }
 
     /// Currently open project, if any.
-    #[cfg(test)]
     #[must_use]
     pub fn open_project(&self) -> Option<&LoadedProject> {
         self.open.as_ref()

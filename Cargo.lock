@@ -590,6 +590,7 @@ version = "0.1.0"
 dependencies = [
  "canexus-core",
  "canexus-hardware",
+ "canexus-plugin-native",
  "canexus-project",
  "chrono",
  "craft-ui",

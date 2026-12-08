@@ -10,6 +10,7 @@ publish = false
 canexus-core = { path = "../../crates/canexus-core" }
 canexus-project = { path = "../../crates/canexus-project" }
 canexus-hardware = { path = "../../crates/canexus-hardware" }
+canexus-plugin-native = { path = "../../crates/canexus-plugin-native" }
 craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false, features = ["native-windows"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
