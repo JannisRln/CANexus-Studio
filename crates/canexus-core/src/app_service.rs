@@ -5,6 +5,32 @@
 //! configure resource budgets, or obtain a raw capture input. This in-process
 //! boundary is not a native-plugin sandbox or a wire authentication protocol.
 
+mod auth;
+mod operations;
+mod query;
+mod tx;
+
+pub use auth::{
+    AuthDenied, Authenticator, ClientLimits, MAX_COMMANDS_HARD, MAX_CREDENTIAL_BYTES,
+    MAX_IN_FLIGHT_HARD,
+};
+pub use operations::{
+    OperationId, OperationResult, OperationState, OperationStatus, MAX_OPERATIONS, MAX_RESULT_BYTES,
+};
+pub use query::{
+    ProjectDetails, ProjectInfoProvider, ProjectReport, ResourceInfo, ResourceStatus, TracePage,
+    TraceProvider, TraceQuery, TraceRow, TraceSelector, MAX_PROJECT_RESOURCES, MAX_ROW_BYTES,
+    MAX_TRACE_PAGE,
+};
+pub use tx::{
+    ApprovalInfo, HostError, RevokeReason, TxArmRequest, TxAuthority, TxEndpoint,
+    MAX_APPROVALS_PER_CLIENT, MAX_ARMED,
+};
+
+use auth::RateWindow;
+use operations::OperationRegistry;
+use tx::ArmRecord;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -198,6 +224,42 @@ pub enum Permission {
     /// Receive observations from exactly one source in an authorized session.
     ReceiveCapture(SourceId),
     StopCapture,
+    /// Read-only bounded trace query of one session generation.
+    QueryTrace,
+    /// Read-only project resources and status.
+    ProjectInfo,
+    /// Active: arm transmission on one endpoint of one session (DEV-DEC-016).
+    ArmTransmit(TxEndpoint),
+    /// Active: transmit on one armed endpoint of one session.
+    Transmit(TxEndpoint),
+    /// Active: send a diagnostic request on one armed endpoint.
+    DiagnosticRequest(TxEndpoint),
+    /// Active: write a calibration value through one armed endpoint.
+    CalibrationWrite(TxEndpoint),
+    /// Descriptor marker of disarm and stop-all. Always permitted for every
+    /// live client of the project; it is never granted and never needed.
+    SafetyStop,
+}
+
+impl Permission {
+    /// The endpoint of an active-operation permission, or `None` for read and
+    /// capture-control permissions (DEV-DEC-021 classes).
+    #[must_use]
+    pub const fn active_endpoint(self) -> Option<TxEndpoint> {
+        match self {
+            Self::ArmTransmit(e)
+            | Self::Transmit(e)
+            | Self::DiagnosticRequest(e)
+            | Self::CalibrationWrite(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an active-operation permission.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        self.active_endpoint().is_some()
+    }
 }
 
 /// A grant is bound to an exact live project or session generation.
@@ -220,10 +282,20 @@ impl Scope {
             (self, permission),
             (
                 Self::Project(_),
-                Permission::Discover | Permission::StartCapture(_) | Permission::StartPhysical(_)
+                Permission::Discover
+                    | Permission::StartCapture(_)
+                    | Permission::StartPhysical(_)
+                    | Permission::ProjectInfo
             ) | (
                 Self::Session(_),
-                Permission::ReadHealth | Permission::ReceiveCapture(_) | Permission::StopCapture
+                Permission::ReadHealth
+                    | Permission::ReceiveCapture(_)
+                    | Permission::StopCapture
+                    | Permission::QueryTrace
+                    | Permission::ArmTransmit(_)
+                    | Permission::Transmit(_)
+                    | Permission::DiagnosticRequest(_)
+                    | Permission::CalibrationWrite(_)
             )
         )
     }
@@ -255,9 +327,34 @@ pub enum Command {
     },
     ReadHealth(SessionHandle),
     StopCapture(SessionHandle),
+    /// Bounded, paged, read-only trace query.
+    QueryTrace {
+        session: SessionHandle,
+        query: TraceQuery,
+    },
+    /// Read-only project resources and status.
+    ProjectInfo(ProjectHandle),
+    /// Arms one endpoint. Needs an exact `ArmTransmit` approval.
+    ArmTransmit {
+        session: SessionHandle,
+        endpoint: TxEndpoint,
+    },
+    /// Disarms one endpoint. Always permitted for live clients of the project.
+    DisarmTransmit {
+        session: SessionHandle,
+        endpoint: TxEndpoint,
+    },
+    /// Stops all transmission of a project. Always permitted, never throttled.
+    StopAllTx(ProjectHandle),
 }
 
 impl Command {
+    /// Disarm and stop-all can never be lost, denied or rate limited.
+    #[must_use]
+    pub const fn is_safety(self) -> bool {
+        matches!(self, Self::DisarmTransmit { .. } | Self::StopAllTx(_))
+    }
+
     /// Returns the stable command descriptor for this operation.
     #[must_use]
     pub const fn descriptor(self) -> CommandDescriptor {
@@ -287,6 +384,31 @@ impl Command {
                 permission: Permission::StopCapture,
                 mutates: true,
             },
+            Self::QueryTrace { .. } => CommandDescriptor {
+                id: "trace.query",
+                permission: Permission::QueryTrace,
+                mutates: false,
+            },
+            Self::ProjectInfo(_) => CommandDescriptor {
+                id: "project.info",
+                permission: Permission::ProjectInfo,
+                mutates: false,
+            },
+            Self::ArmTransmit { endpoint, .. } => CommandDescriptor {
+                id: "tx.arm",
+                permission: Permission::ArmTransmit(endpoint),
+                mutates: true,
+            },
+            Self::DisarmTransmit { .. } => CommandDescriptor {
+                id: "tx.disarm",
+                permission: Permission::SafetyStop,
+                mutates: true,
+            },
+            Self::StopAllTx(_) => CommandDescriptor {
+                id: "tx.stop_all",
+                permission: Permission::SafetyStop,
+                mutates: true,
+            },
         }
     }
 
@@ -294,8 +416,14 @@ impl Command {
         match self {
             Self::Discover(project)
             | Self::StartCapture { project, .. }
-            | Self::StartPhysical { project, .. } => Scope::Project(project),
-            Self::ReadHealth(session) | Self::StopCapture(session) => Scope::Session(session),
+            | Self::StartPhysical { project, .. }
+            | Self::ProjectInfo(project)
+            | Self::StopAllTx(project) => Scope::Project(project),
+            Self::ReadHealth(session)
+            | Self::StopCapture(session)
+            | Self::QueryTrace { session, .. }
+            | Self::ArmTransmit { session, .. }
+            | Self::DisarmTransmit { session, .. } => Scope::Session(session),
         }
     }
 }
@@ -307,6 +435,22 @@ pub enum Reply {
     Started(SessionHandle),
     Health(SessionStatus),
     Stopped(Arc<SessionStatus>),
+    /// One bounded trace page.
+    Trace(TracePage),
+    /// Bounded project report.
+    Project(ProjectReport),
+    /// The endpoint is armed; `changed` is false if it already was.
+    TxArmed {
+        changed: bool,
+    },
+    /// Number of endpoints that were armed and are now disarmed.
+    TxDisarmed {
+        count: usize,
+    },
+    /// Number of armed endpoints stopped across the project.
+    TxStopped {
+        count: usize,
+    },
 }
 
 /// Stable error categories for clients and bounded audit records.
@@ -322,6 +466,10 @@ pub enum ErrorKind {
     LimitReached,
     Unavailable,
     ProviderFailure,
+    /// The client exceeded its command rate window.
+    RateLimited,
+    /// An external client failed or lacked authentication.
+    Unauthenticated,
 }
 
 /// Structured failure, retaining the underlying provider diagnostic when present.
@@ -330,6 +478,8 @@ pub enum ServiceError {
     Rejected(ErrorKind),
     Provider(ProviderError),
     Physical(PhysicalStartError),
+    /// A host hook (arming authority or query provider) failed.
+    Host(HostError),
 }
 
 impl ServiceError {
@@ -339,7 +489,7 @@ impl ServiceError {
         match self {
             Self::Rejected(kind) => *kind,
             Self::Provider(ProviderError::Disabled(_)) => ErrorKind::Unavailable,
-            Self::Provider(_) | Self::Physical(_) => ErrorKind::ProviderFailure,
+            Self::Provider(_) | Self::Physical(_) | Self::Host(_) => ErrorKind::ProviderFailure,
         }
     }
 }
@@ -366,6 +516,32 @@ pub enum AuditAction {
     CloseProject(ProjectHandle),
     /// Owner stopped an exact session (safety stop).
     OwnerStop(SessionHandle),
+    /// Owner stopped all transmission of a project.
+    OwnerStopAllTx(ProjectHandle),
+    /// An approval ended automatically (session stop, expiry, close, stale).
+    ApprovalRevoked {
+        session: SessionHandle,
+        endpoint: TxEndpoint,
+        reason: RevokeReason,
+    },
+    /// An asynchronous operation changed state.
+    Operation(OperationId, OperationEvent),
+    /// An asynchronous operation was refused before it got an identity.
+    OperationRefused(Scope, Permission),
+    /// An external client was refused at connect.
+    ConnectDenied(Origin),
+}
+
+/// Audited asynchronous-operation events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperationEvent {
+    Begin,
+    Dispatch,
+    Complete,
+    Fail,
+    Cancel,
+    /// A result was refused at delivery (stale generation or revoked approval).
+    RejectResult,
 }
 
 /// A bounded audit entry contains identities, the typed request and its outcome.
@@ -392,6 +568,10 @@ struct Client {
     grants: HashSet<(Scope, Permission)>,
     /// Only the plugin host owns the matching strong lease.
     plugin_lease: Option<Weak<()>>,
+    limits: ClientLimits,
+    rate: RateWindow,
+    /// When each active-operation approval was granted (never persisted).
+    active_since: HashMap<(Scope, Permission), Instant>,
 }
 
 impl Client {
@@ -423,6 +603,12 @@ pub struct AppService {
     clients: HashMap<ClientHandle, Client>,
     sessions: HashMap<SessionHandle, StartedProvider>,
     physical: HashMap<&'static str, Box<dyn PhysicalStarter>>,
+    authority: Option<Box<dyn TxAuthority>>,
+    armed: HashMap<(SessionHandle, TxEndpoint), ArmRecord>,
+    trace: Option<Box<dyn TraceProvider>>,
+    project_info: Option<Box<dyn ProjectInfoProvider>>,
+    authenticator: Option<Box<dyn Authenticator>>,
+    operations: OperationRegistry,
     /// Owner mutations and accepted mutating commands (control ring).
     audit: VecDeque<AuditEntry>,
     /// Accepted read-only commands such as health polling and discovery.
@@ -447,6 +633,12 @@ impl AppService {
             clients: HashMap::new(),
             sessions: HashMap::new(),
             physical: HashMap::new(),
+            authority: None,
+            armed: HashMap::new(),
+            trace: None,
+            project_info: None,
+            authenticator: None,
+            operations: OperationRegistry::default(),
             audit: VecDeque::new(),
             audit_routine: VecDeque::new(),
             audit_rejected: VecDeque::new(),
@@ -474,11 +666,42 @@ impl AppService {
     }
 
     /// Owner-only: authenticates a project-scoped client with no initial grants.
+    ///
+    /// External adapter kinds (MCP, assistant) are refused here with
+    /// `Unauthenticated`; they must use [`Self::connect_authenticated`].
     pub fn connect(
         &mut self,
         project: ProjectHandle,
         origin: Origin,
         expires_at: Instant,
+    ) -> Result<ClientHandle, ServiceError> {
+        self.connect_inner(project, origin, expires_at, None)
+    }
+
+    /// Owner-only: connects a client after checking its credentials with the
+    /// installed [`Authenticator`]. Only external kinds are checked; with no
+    /// authenticator installed, external kinds are always denied.
+    pub fn connect_authenticated(
+        &mut self,
+        project: ProjectHandle,
+        origin: Origin,
+        expires_at: Instant,
+        credentials: &[u8],
+    ) -> Result<ClientHandle, ServiceError> {
+        self.connect_inner(project, origin, expires_at, Some(credentials))
+    }
+
+    /// Owner-only: installs the authenticator for external adapters.
+    pub fn set_authenticator(&mut self, authenticator: Box<dyn Authenticator>) {
+        self.authenticator = Some(authenticator);
+    }
+
+    fn connect_inner(
+        &mut self,
+        project: ProjectHandle,
+        origin: Origin,
+        expires_at: Instant,
+        credentials: Option<&[u8]>,
     ) -> Result<ClientHandle, ServiceError> {
         if !self.projects.contains_key(&project) {
             return Err(ErrorKind::StaleHandle.into());
@@ -487,8 +710,33 @@ impl AppService {
         if expires_at <= now {
             return Err(ErrorKind::ExpiredClient.into());
         }
+        if origin.is_external() {
+            let allowed = match (credentials, self.authenticator.as_mut()) {
+                (Some(credentials), Some(authenticator))
+                    if credentials.len() <= MAX_CREDENTIAL_BYTES =>
+                {
+                    authenticator.authenticate(origin, credentials).is_ok()
+                }
+                _ => false,
+            };
+            if !allowed {
+                self.record(
+                    Ring::Rejected,
+                    None,
+                    Some(origin),
+                    SERVICE_VERSION,
+                    AuditAction::ConnectDenied(origin),
+                    None,
+                    Err(ErrorKind::Unauthenticated),
+                );
+                return Err(ErrorKind::Unauthenticated.into());
+            }
+        }
+        self.sweep(now);
         self.clients
             .retain(|_, client| client.check_live(now).is_ok());
+        self.operations
+            .forget_matching(|op| !self.clients.contains_key(&op.client));
         if self.clients.len() == MAX_CLIENTS {
             return Err(ErrorKind::LimitReached.into());
         }
@@ -501,9 +749,26 @@ impl AppService {
                 expires_at,
                 grants: HashSet::new(),
                 plugin_lease: None,
+                limits: ClientLimits::for_origin(origin),
+                rate: RateWindow::new(now),
+                active_since: HashMap::new(),
             },
         );
         Ok(handle)
+    }
+
+    /// Owner-only: sets a client's resource limits within the hard ceilings.
+    pub fn set_client_limits(
+        &mut self,
+        client: ClientHandle,
+        limits: ClientLimits,
+    ) -> Result<(), ServiceError> {
+        limits.validate()?;
+        self.clients
+            .get_mut(&client)
+            .ok_or(ErrorKind::UnknownClient)?
+            .limits = limits;
+        Ok(())
     }
 
     /// Connects a plugin with a non-persistent, owner-held revocation lease.
@@ -592,10 +857,23 @@ impl AppService {
                 .physical
                 .get(endpoint.backend)
                 .is_some_and(|starter| starter.transport() == endpoint.transport),
+            Permission::ArmTransmit(endpoint)
+            | Permission::Transmit(endpoint)
+            | Permission::DiagnosticRequest(endpoint)
+            | Permission::CalibrationWrite(endpoint) => match endpoint {
+                TxEndpoint::Virtual(_) => true,
+                TxEndpoint::Physical(e) => self
+                    .physical
+                    .get(e.backend)
+                    .is_some_and(|starter| starter.transport() == e.transport),
+            },
+            Permission::SafetyStop => false,
             Permission::Discover
             | Permission::ReadHealth
             | Permission::ReceiveCapture(_)
-            | Permission::StopCapture => true,
+            | Permission::StopCapture
+            | Permission::QueryTrace
+            | Permission::ProjectInfo => true,
         }
     }
 
@@ -648,18 +926,45 @@ impl AppService {
         if client.project != scope.project() {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        if let Some(endpoint) = permission.active_endpoint() {
+            // DEV-DEC-021: untrusted extension and AI clients never hold
+            // active-operation approvals in v1, and a listen-only endpoint
+            // can never be approved.
+            if !client.origin.may_hold_active_approval() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if !endpoint.is_transmit_capable() {
+                return Err(ErrorKind::InvalidScope.into());
+            }
+            if !client.active_since.contains_key(&(scope, permission))
+                && client.active_since.len() >= MAX_APPROVALS_PER_CLIENT
+            {
+                return Err(ErrorKind::LimitReached.into());
+            }
+            client
+                .active_since
+                .entry((scope, permission))
+                .or_insert_with(Instant::now);
+        }
         client.grants.insert((scope, permission));
         Ok(())
     }
 
     /// Owner-only: removes one grant immediately.
     pub fn revoke(&mut self, client: ClientHandle, scope: Scope, permission: Permission) {
-        let outcome = match self.clients.get_mut(&client) {
-            Some(entry) => {
+        let outcome = if self.clients.contains_key(&client) {
+            self.revoke_active(RevokeReason::Explicit, |c, s, p| {
+                c == client && s == scope && p == permission
+            });
+            if let Some(entry) = self.clients.get_mut(&client) {
                 entry.grants.remove(&(scope, permission));
-                Ok(())
             }
-            None => Err(ErrorKind::UnknownClient),
+            self.operations.cancel_matching(|op| {
+                op.client == client && op.scope == scope && op.permission == permission
+            });
+            Ok(())
+        } else {
+            Err(ErrorKind::UnknownClient)
         };
         self.owner_audit(
             Some(client),
@@ -672,6 +977,9 @@ impl AppService {
     /// Owner-only: revokes all access without stopping independently owned capture.
     pub fn disconnect(&mut self, client: ClientHandle) {
         let origin = self.clients.get(&client).map(|entry| entry.origin);
+        self.revoke_active(RevokeReason::ClientDisconnected, |c, _, _| c == client);
+        self.operations.cancel_matching(|op| op.client == client);
+        self.operations.forget_matching(|op| op.client == client);
         let outcome = if self.clients.remove(&client).is_some() {
             Ok(())
         } else {
@@ -687,6 +995,16 @@ impl AppService {
         } else {
             Err(ErrorKind::StaleHandle)
         };
+        if outcome.is_ok() {
+            self.revoke_active(RevokeReason::ProjectClosed, |_, scope, _| {
+                scope.project() == project
+            });
+            self.disarm_project(project);
+            self.operations
+                .cancel_matching(|op| op.scope.project() == project);
+            self.operations
+                .forget_matching(|op| op.scope.project() == project);
+        }
         self.clients.retain(|_, client| client.project != project);
         self.sessions.retain(|handle, session| {
             if handle.project == project {
@@ -725,6 +1043,12 @@ impl AppService {
             .remove(&handle)
             .ok_or(ErrorKind::StaleHandle)?;
         let status = stop_provider(&session);
+        self.revoke_active(RevokeReason::SessionStopped, |_, scope, _| {
+            scope == Scope::Session(handle)
+        });
+        self.disarm_session(handle);
+        self.operations
+            .cancel_matching(|op| op.scope == Scope::Session(handle));
         for client in self.clients.values_mut() {
             client
                 .grants
@@ -760,33 +1084,24 @@ impl AppService {
             (_, Scope::Session(handle)) => Some(handle),
             _ => None,
         };
-        self.audit_seq = self.audit_seq.saturating_add(1);
-        let entry = AuditEntry {
-            seq: self.audit_seq,
-            client: Some(client),
-            origin,
-            version,
-            action: AuditAction::Command(command),
-            session,
-            outcome: result.as_ref().map(|_| ()).map_err(ServiceError::kind),
-        };
         // Rejected and routine read-only commands cannot evict owner or
         // accepted mutating entries.
-        if result.is_ok() && command.descriptor().mutates {
-            push_ring(&mut self.audit, &mut self.audit_dropped, entry);
-        } else if result.is_ok() {
-            push_ring(
-                &mut self.audit_routine,
-                &mut self.audit_dropped_routine,
-                entry,
-            );
+        let ring = if result.is_err() {
+            Ring::Rejected
+        } else if command.descriptor().mutates {
+            Ring::Control
         } else {
-            push_ring(
-                &mut self.audit_rejected,
-                &mut self.audit_dropped_rejected,
-                entry,
-            );
-        }
+            Ring::Routine
+        };
+        self.record(
+            ring,
+            Some(client),
+            origin,
+            version,
+            AuditAction::Command(command),
+            session,
+            result.as_ref().map(|_| ()).map_err(ServiceError::kind),
+        );
         result
     }
 
@@ -851,17 +1166,51 @@ impl AppService {
         session: Option<SessionHandle>,
         outcome: Result<(), ErrorKind>,
     ) {
+        self.record(
+            Ring::Control,
+            client,
+            origin,
+            SERVICE_VERSION,
+            action,
+            session,
+            outcome,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)] // Flat audit record fields, internal helper.
+    fn record(
+        &mut self,
+        ring: Ring,
+        client: Option<ClientHandle>,
+        origin: Option<Origin>,
+        version: u16,
+        action: AuditAction,
+        session: Option<SessionHandle>,
+        outcome: Result<(), ErrorKind>,
+    ) {
         self.audit_seq = self.audit_seq.saturating_add(1);
         let entry = AuditEntry {
             seq: self.audit_seq,
             client,
             origin,
-            version: SERVICE_VERSION,
+            version,
             action,
             session,
             outcome,
         };
-        push_ring(&mut self.audit, &mut self.audit_dropped, entry);
+        match ring {
+            Ring::Control => push_ring(&mut self.audit, &mut self.audit_dropped, entry),
+            Ring::Routine => push_ring(
+                &mut self.audit_routine,
+                &mut self.audit_dropped_routine,
+                entry,
+            ),
+            Ring::Rejected => push_ring(
+                &mut self.audit_rejected,
+                &mut self.audit_dropped_rejected,
+                entry,
+            ),
+        }
     }
 
     fn validate_scope(&self, scope: Scope) -> Result<(), ServiceError> {
@@ -885,14 +1234,34 @@ impl AppService {
         if version != SERVICE_VERSION {
             return Err(ErrorKind::IncompatibleVersion.into());
         }
+        let now = Instant::now();
+        self.sweep(now);
         let scope = command.scope();
-        let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
-        client.check_live(Instant::now())?;
+        let handle = client;
+        let client = self
+            .clients
+            .get_mut(&handle)
+            .ok_or(ErrorKind::UnknownClient)?;
+        client.check_live(now)?;
         // Do not leak whether a handle belonging to another project is live.
         if client.project != scope.project() {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        self.validate_scope(scope)?;
+        // Disarm and stop-all are never throttled.
+        if !command.is_safety() {
+            client.rate.take(client.limits, now)?;
+        }
+        let origin = client.origin;
+        match command {
+            // A stopped session is already disarmed; disarm stays idempotent.
+            Command::DisarmTransmit { .. } => {
+                if !self.projects.contains_key(&scope.project()) {
+                    return Err(ErrorKind::StaleHandle.into());
+                }
+            }
+            _ => self.validate_scope(scope)?,
+        }
+        let client = self.clients.get(&handle).ok_or(ErrorKind::UnknownClient)?;
         let granted = match command {
             // One explicit grant per endpoint; none implies another. The
             // descriptor below is only a summary (first endpoint).
@@ -901,6 +1270,8 @@ impl AppService {
                     .grants
                     .contains(&(scope, Permission::StartPhysical(*e)))
             }),
+            // Safety commands need no grant: they cannot be lost.
+            Command::DisarmTransmit { .. } | Command::StopAllTx(_) => true,
             _ => client
                 .grants
                 .contains(&(scope, command.descriptor().permission)),
@@ -982,8 +1353,625 @@ impl AppService {
                 Ok(Reply::Health(status))
             }
             Command::StopCapture(handle) => self.stop_session(handle).map(Reply::Stopped),
+            Command::QueryTrace { session, query } => {
+                let max = query::validate_query(query)?;
+                let provider = self.trace.as_ref().ok_or(ErrorKind::Unavailable)?;
+                let rows = provider
+                    .query(session, query, max.saturating_add(1))
+                    .map_err(ServiceError::Host)?;
+                Ok(Reply::Trace(query::bound_page(session, query, rows, max)))
+            }
+            Command::ProjectInfo(project) => {
+                let provider = self.project_info.as_ref().ok_or(ErrorKind::Unavailable)?;
+                let mut details = provider.project_info(project).map_err(ServiceError::Host)?;
+                let mut truncated = query::bounded_text(&mut details.name);
+                if details.resources.len() > MAX_PROJECT_RESOURCES {
+                    details.resources.truncate(MAX_PROJECT_RESOURCES);
+                    truncated = true;
+                }
+                for resource in &mut details.resources {
+                    truncated |= query::bounded_text(&mut resource.kind);
+                    truncated |= query::bounded_text(&mut resource.path);
+                }
+                let mut sessions: Vec<SessionHandle> = self
+                    .sessions
+                    .keys()
+                    .copied()
+                    .filter(|handle| handle.project == project)
+                    .collect();
+                sessions.sort_by_key(|handle| handle.generation.get());
+                Ok(Reply::Project(ProjectReport {
+                    project,
+                    name: details.name,
+                    resources: details.resources,
+                    truncated,
+                    sources: self.projects.get(&project).cloned().unwrap_or_default(),
+                    sessions,
+                }))
+            }
+            Command::ArmTransmit { session, endpoint } => {
+                // Defence in depth: the grant itself is already refused for
+                // these client kinds.
+                if !origin.may_hold_active_approval() || !endpoint.is_transmit_capable() {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                if self.armed.contains_key(&(session, endpoint)) {
+                    return Ok(Reply::TxArmed { changed: false });
+                }
+                if self.armed.len() >= MAX_ARMED {
+                    return Err(ErrorKind::LimitReached.into());
+                }
+                let authority = self.authority.as_mut().ok_or(ErrorKind::Unavailable)?;
+                authority
+                    .arm(TxArmRequest {
+                        client: handle,
+                        origin,
+                        session,
+                        endpoint,
+                    })
+                    .map_err(ServiceError::Host)?;
+                self.armed
+                    .insert((session, endpoint), ArmRecord { client: handle });
+                Ok(Reply::TxArmed { changed: true })
+            }
+            Command::DisarmTransmit { session, endpoint } => {
+                let was_armed = self.disarm_endpoint(session, endpoint);
+                Ok(Reply::TxDisarmed {
+                    count: usize::from(was_armed),
+                })
+            }
+            Command::StopAllTx(project) => Ok(Reply::TxStopped {
+                count: self.disarm_project(project),
+            }),
         }
     }
+
+    /// Owner-only: registers the host arming hook. There is no other arming
+    /// path for entry points that adopt the service.
+    pub fn set_tx_authority(&mut self, authority: Box<dyn TxAuthority>) {
+        self.authority = Some(authority);
+    }
+
+    /// Owner-only: registers the host trace reader.
+    pub fn set_trace_provider(&mut self, provider: Box<dyn TraceProvider>) {
+        self.trace = Some(provider);
+    }
+
+    /// Owner-only: registers the host project-facts provider.
+    pub fn set_project_info_provider(&mut self, provider: Box<dyn ProjectInfoProvider>) {
+        self.project_info = Some(provider);
+    }
+
+    /// Owner-only: unconditional stop of all transmission of a project, even
+    /// without any connected client. Audited; returns the endpoints disarmed.
+    pub fn stop_all_tx(&mut self, project: ProjectHandle) -> usize {
+        let count = self.disarm_project(project);
+        self.audit_owner_entry(
+            None,
+            None,
+            AuditAction::OwnerStopAllTx(project),
+            None,
+            Ok(()),
+        );
+        count
+    }
+
+    /// Owner-only: revokes the approvals and armed state of expired or
+    /// revoked clients. Dispatch and connect call this too; the host should
+    /// also call it periodically so an idle expired client cannot stay armed.
+    pub fn sweep_expired(&mut self) {
+        self.sweep(Instant::now());
+    }
+
+    /// Owner-only: lists every live active-operation approval, oldest first.
+    /// The listing is read from in-memory state only and is never persisted.
+    #[must_use]
+    pub fn active_approvals(&self) -> Vec<ApprovalInfo> {
+        let mut list = Vec::new();
+        for (&handle, client) in &self.clients {
+            for (&(scope, permission), &since) in &client.active_since {
+                if let (Scope::Session(session), Some(endpoint)) =
+                    (scope, permission.active_endpoint())
+                {
+                    list.push(ApprovalInfo {
+                        client: handle,
+                        origin: client.origin,
+                        session,
+                        generation: session.generation(),
+                        endpoint,
+                        permission,
+                        since,
+                        armed: self.armed.contains_key(&(session, endpoint)),
+                    });
+                }
+            }
+        }
+        list.sort_by_key(|info| (info.since, info.client.0, info.session.generation.get()));
+        list
+    }
+
+    /// Endpoints currently armed in one session.
+    #[must_use]
+    pub fn armed_endpoints(&self, session: SessionHandle) -> Vec<TxEndpoint> {
+        self.armed
+            .keys()
+            .filter(|(s, _)| *s == session)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+
+    fn disarm_endpoint(&mut self, session: SessionHandle, endpoint: TxEndpoint) -> bool {
+        // Always tell the host, even for an endpoint the service did not
+        // know: disarming must fail safe.
+        if let Some(authority) = self.authority.as_mut() {
+            authority.disarm(session, endpoint);
+        }
+        let was_armed = self.armed.remove(&(session, endpoint)).is_some();
+        self.revoke_active(RevokeReason::Explicit, |_, scope, permission| {
+            scope == Scope::Session(session) && permission.active_endpoint() == Some(endpoint)
+        });
+        self.operations.cancel_matching(|op| {
+            op.scope == Scope::Session(session) && op.permission.active_endpoint() == Some(endpoint)
+        });
+        was_armed
+    }
+
+    fn disarm_session(&mut self, session: SessionHandle) {
+        let endpoints = self.armed_endpoints(session);
+        for endpoint in endpoints {
+            self.disarm_endpoint(session, endpoint);
+        }
+    }
+
+    fn disarm_project(&mut self, project: ProjectHandle) -> usize {
+        let count = self
+            .armed
+            .keys()
+            .filter(|(s, _)| s.project == project)
+            .count();
+        if let Some(authority) = self.authority.as_mut() {
+            authority.stop_all(project);
+        }
+        self.armed.retain(|(s, _), _| s.project != project);
+        self.revoke_active(RevokeReason::Explicit, |_, scope, permission| {
+            scope.project() == project && permission.is_active()
+        });
+        self.operations
+            .cancel_matching(|op| op.scope.project() == project && op.permission.is_active());
+        count
+    }
+
+    /// Removes matching active approvals, disarms endpoints armed under them,
+    /// cancels the matching client's operations on that endpoint and audits
+    /// every automatic revocation.
+    fn revoke_active(
+        &mut self,
+        reason: RevokeReason,
+        matches: impl Fn(ClientHandle, Scope, Permission) -> bool,
+    ) {
+        let mut removed = Vec::new();
+        for (&handle, client) in &mut self.clients {
+            let hits: Vec<(Scope, Permission)> = client
+                .active_since
+                .keys()
+                .copied()
+                .filter(|&(scope, permission)| matches(handle, scope, permission))
+                .collect();
+            for key in hits {
+                client.active_since.remove(&key);
+                client.grants.remove(&key);
+                removed.push((handle, client.origin, key.0, key.1));
+            }
+        }
+        removed.sort_by_key(|(client, ..)| client.0);
+        for (client, origin, scope, permission) in removed {
+            let (Scope::Session(session), Some(endpoint)) = (scope, permission.active_endpoint())
+            else {
+                continue;
+            };
+            if matches!(permission, Permission::ArmTransmit(_))
+                && self
+                    .armed
+                    .get(&(session, endpoint))
+                    .is_some_and(|record| record.client == client)
+            {
+                self.armed.remove(&(session, endpoint));
+                if let Some(authority) = self.authority.as_mut() {
+                    authority.disarm(session, endpoint);
+                }
+            }
+            self.operations.cancel_matching(|op| {
+                op.client == client
+                    && op.scope == scope
+                    && op.permission.active_endpoint() == Some(endpoint)
+            });
+            if reason != RevokeReason::Explicit {
+                self.record(
+                    Ring::Control,
+                    Some(client),
+                    Some(origin),
+                    SERVICE_VERSION,
+                    AuditAction::ApprovalRevoked {
+                        session,
+                        endpoint,
+                        reason,
+                    },
+                    Some(session),
+                    Ok(()),
+                );
+            }
+        }
+    }
+
+    /// Revokes everything held by expired or revoked clients and every
+    /// approval bound to a session generation that no longer exists.
+    fn sweep(&mut self, now: Instant) {
+        let dead: HashSet<ClientHandle> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.check_live(now).is_err())
+            .map(|(&handle, _)| handle)
+            .collect();
+        if !dead.is_empty() {
+            self.revoke_active(RevokeReason::ClientExpired, |c, _, _| dead.contains(&c));
+            self.operations
+                .cancel_matching(|op| dead.contains(&op.client));
+        }
+        let sessions = &self.sessions;
+        let has_stale = self.clients.values().any(|client| {
+            client
+                .active_since
+                .keys()
+                .any(|(scope, _)| matches!(scope, Scope::Session(s) if !sessions.contains_key(s)))
+        });
+        if has_stale {
+            let live: HashSet<SessionHandle> = self.sessions.keys().copied().collect();
+            self.revoke_active(
+                RevokeReason::StaleGeneration,
+                |_, scope, _| matches!(scope, Scope::Session(s) if !live.contains(&s)),
+            );
+        }
+        let stale: Vec<(SessionHandle, TxEndpoint)> = self
+            .armed
+            .keys()
+            .filter(|(s, _)| !self.sessions.contains_key(s))
+            .copied()
+            .collect();
+        for (session, endpoint) in stale {
+            self.disarm_endpoint(session, endpoint);
+        }
+    }
+
+    // ---- Asynchronous operations -------------------------------------
+
+    /// Re-checks everything an operation depends on: live client, live exact
+    /// scope generation, the exact grant, and for active operations the
+    /// origin rule and the armed endpoint.
+    fn authorize_operation(
+        &self,
+        client: ClientHandle,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<(), ErrorKind> {
+        let entry = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
+        entry.check_live(Instant::now())?;
+        if entry.project != scope.project() {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.validate_scope(scope).map_err(|e| e.kind())?;
+        if !scope.allows(permission) {
+            return Err(ErrorKind::InvalidScope);
+        }
+        if !entry.grants.contains(&(scope, permission)) {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        if let (Some(endpoint), Scope::Session(session)) = (permission.active_endpoint(), scope) {
+            if !entry.origin.may_hold_active_approval() {
+                return Err(ErrorKind::PermissionDenied);
+            }
+            if !matches!(permission, Permission::ArmTransmit(_))
+                && !self.armed.contains_key(&(session, endpoint))
+            {
+                return Err(ErrorKind::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+
+    /// Accepts a new asynchronous operation bound to the exact scope and
+    /// permission. Counts against the client's command rate and its
+    /// in-flight limit. The operation starts `Pending`.
+    pub fn begin_operation(
+        &mut self,
+        client: ClientHandle,
+        version: u16,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<OperationId, ServiceError> {
+        let origin = self.clients.get(&client).map(|entry| entry.origin);
+        let result = self.begin_operation_inner(client, version, scope, permission);
+        let session = match scope {
+            Scope::Session(handle) => Some(handle),
+            Scope::Project(_) => None,
+        };
+        let (action, ring, outcome) = match &result {
+            Ok(id) => (
+                AuditAction::Operation(*id, OperationEvent::Begin),
+                Ring::Control,
+                Ok(()),
+            ),
+            // No id exists yet; the refusal names the exact scope and permission.
+            Err(error) => (
+                AuditAction::OperationRefused(scope, permission),
+                Ring::Rejected,
+                Err(error.kind()),
+            ),
+        };
+        self.record(
+            ring,
+            Some(client),
+            origin,
+            version,
+            action,
+            session,
+            outcome,
+        );
+        result
+    }
+
+    fn begin_operation_inner(
+        &mut self,
+        client: ClientHandle,
+        version: u16,
+        scope: Scope,
+        permission: Permission,
+    ) -> Result<OperationId, ServiceError> {
+        if version != SERVICE_VERSION {
+            return Err(ErrorKind::IncompatibleVersion.into());
+        }
+        let now = Instant::now();
+        self.sweep(now);
+        let entry = self
+            .clients
+            .get_mut(&client)
+            .ok_or(ErrorKind::UnknownClient)?;
+        entry.check_live(now)?;
+        entry.rate.take(entry.limits, now)?;
+        let max = entry.limits.max_in_flight;
+        self.authorize_operation(client, scope, permission)?;
+        self.operations.begin(client, scope, permission, max)
+    }
+
+    /// Dispatches a pending operation to its worker. Authorization is checked
+    /// again here, so a revoked approval rejects the dispatch and cancels it.
+    pub fn start_operation(
+        &mut self,
+        client: ClientHandle,
+        id: OperationId,
+    ) -> Result<(), ServiceError> {
+        self.sweep(Instant::now());
+        let op = self
+            .operations
+            .get(id)
+            .filter(|op| op.client == client)
+            .ok_or(ErrorKind::StaleHandle)?;
+        let (scope, permission, state) = (op.scope, op.permission, op.state);
+        let session = match scope {
+            Scope::Session(handle) => Some(handle),
+            Scope::Project(_) => None,
+        };
+        let origin = self.clients.get(&client).map(|entry| entry.origin);
+        let result = if state == OperationState::Pending {
+            self.authorize_operation(client, scope, permission)
+        } else if state == OperationState::Cancelled {
+            Err(ErrorKind::StaleHandle)
+        } else {
+            Err(ErrorKind::InvalidScope)
+        };
+        match result {
+            Ok(()) => {
+                if let Some(op) = self.operations.get_mut(id) {
+                    op.state = OperationState::Running;
+                }
+                self.record(
+                    Ring::Control,
+                    Some(client),
+                    origin,
+                    SERVICE_VERSION,
+                    AuditAction::Operation(id, OperationEvent::Dispatch),
+                    session,
+                    Ok(()),
+                );
+                Ok(())
+            }
+            Err(kind) => {
+                if state == OperationState::Pending {
+                    if let Some(op) = self.operations.get_mut(id) {
+                        op.state = OperationState::Cancelled;
+                    }
+                }
+                self.record(
+                    Ring::Rejected,
+                    Some(client),
+                    origin,
+                    SERVICE_VERSION,
+                    AuditAction::Operation(id, OperationEvent::Dispatch),
+                    session,
+                    Err(kind),
+                );
+                Err(kind.into())
+            }
+        }
+    }
+
+    /// Host worker: delivers a result. `scope` is the exact scope the worker
+    /// was started with. A stale generation, a cancelled operation or a
+    /// revoked approval rejects the delivery and the result is dropped.
+    pub fn complete_operation(
+        &mut self,
+        id: OperationId,
+        scope: Scope,
+        bytes: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        self.finish_operation(id, scope, Ok(bytes))
+    }
+
+    /// Host worker: reports a failed operation, with the same delivery checks.
+    pub fn fail_operation(
+        &mut self,
+        id: OperationId,
+        scope: Scope,
+        kind: ErrorKind,
+    ) -> Result<(), ServiceError> {
+        self.finish_operation(id, scope, Err(kind))
+    }
+
+    fn finish_operation(
+        &mut self,
+        id: OperationId,
+        scope: Scope,
+        outcome: Result<Vec<u8>, ErrorKind>,
+    ) -> Result<(), ServiceError> {
+        self.sweep(Instant::now());
+        let op = self.operations.get(id).ok_or(ErrorKind::StaleHandle)?;
+        let (client, op_scope, permission, state) = (op.client, op.scope, op.permission, op.state);
+        let origin = self.clients.get(&client).map(|entry| entry.origin);
+        let session = match op_scope {
+            Scope::Session(handle) => Some(handle),
+            Scope::Project(_) => None,
+        };
+        let checked = match state {
+            OperationState::Running if scope == op_scope => {
+                self.authorize_operation(client, op_scope, permission)
+            }
+            OperationState::Running | OperationState::Cancelled => Err(ErrorKind::StaleHandle),
+            _ => Err(ErrorKind::InvalidScope),
+        };
+        let (event, result) = match (checked, outcome) {
+            (Err(kind), _) => {
+                if state == OperationState::Running {
+                    if let Some(op) = self.operations.get_mut(id) {
+                        op.state = OperationState::Cancelled;
+                        op.result = None;
+                    }
+                }
+                (OperationEvent::RejectResult, Err(kind))
+            }
+            (Ok(()), Ok(bytes)) if bytes.len() > MAX_RESULT_BYTES => {
+                self.set_operation(id, OperationState::Failed(ErrorKind::LimitReached), None);
+                (OperationEvent::RejectResult, Err(ErrorKind::LimitReached))
+            }
+            (Ok(()), Ok(bytes)) => {
+                self.set_operation(
+                    id,
+                    OperationState::Done,
+                    Some(OperationResult { scope, bytes }),
+                );
+                (OperationEvent::Complete, Ok(()))
+            }
+            (Ok(()), Err(kind)) => {
+                self.set_operation(id, OperationState::Failed(kind), None);
+                (OperationEvent::Fail, Ok(()))
+            }
+        };
+        let ring = if result.is_ok() {
+            Ring::Control
+        } else {
+            Ring::Rejected
+        };
+        self.record(
+            ring,
+            Some(client),
+            origin,
+            SERVICE_VERSION,
+            AuditAction::Operation(id, event),
+            session,
+            result,
+        );
+        result.map_err(Into::into)
+    }
+
+    fn set_operation(
+        &mut self,
+        id: OperationId,
+        state: OperationState,
+        result: Option<OperationResult>,
+    ) {
+        if let Some(op) = self.operations.get_mut(id) {
+            op.state = state;
+            op.result = result;
+        }
+    }
+
+    /// Cancels the client's own non-terminal operation. Always permitted.
+    pub fn cancel_operation(
+        &mut self,
+        client: ClientHandle,
+        id: OperationId,
+    ) -> Result<(), ServiceError> {
+        let origin = self.clients.get(&client).map(|entry| entry.origin);
+        let found = self
+            .operations
+            .get(id)
+            .filter(|op| op.client == client)
+            .map(|op| op.scope);
+        let Some(scope) = found else {
+            return Err(ErrorKind::StaleHandle.into());
+        };
+        let cancelled = self
+            .operations
+            .cancel_matching(|op| op.id == id && op.client == client)
+            > 0;
+        let session = match scope {
+            Scope::Session(handle) => Some(handle),
+            Scope::Project(_) => None,
+        };
+        self.record(
+            Ring::Control,
+            Some(client),
+            origin,
+            SERVICE_VERSION,
+            AuditAction::Operation(id, OperationEvent::Cancel),
+            session,
+            if cancelled {
+                Ok(())
+            } else {
+                Err(ErrorKind::InvalidScope)
+            },
+        );
+        if cancelled {
+            Ok(())
+        } else {
+            Err(ErrorKind::InvalidScope.into())
+        }
+    }
+
+    /// Reads the status (and tagged result) of the client's own operation.
+    pub fn operation_status(
+        &self,
+        client: ClientHandle,
+        id: OperationId,
+    ) -> Result<OperationStatus, ServiceError> {
+        self.operations
+            .get(id)
+            .filter(|op| op.client == client)
+            .cloned()
+            .ok_or_else(|| ErrorKind::StaleHandle.into())
+    }
+
+    /// Number of retained operation records (bounded by [`MAX_OPERATIONS`]).
+    #[must_use]
+    pub fn operation_count(&self) -> usize {
+        self.operations.len()
+    }
+}
+
+/// Which audit ring an entry belongs to.
+#[derive(Clone, Copy)]
+enum Ring {
+    Control,
+    Routine,
+    Rejected,
 }
 
 fn push_ring(ring: &mut VecDeque<AuditEntry>, dropped: &mut u64, entry: AuditEntry) {
@@ -1072,7 +2060,7 @@ mod tests {
         let client = host
             .connect(
                 project,
-                Origin::Mcp,
+                Origin::Script,
                 Instant::now() + Duration::from_secs(60),
             )
             .unwrap();
