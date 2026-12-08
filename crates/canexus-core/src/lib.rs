@@ -20,6 +20,7 @@ pub mod session;
 pub mod statistics;
 pub mod time;
 pub mod trace_history;
+pub mod trace_query;
 pub mod trace_spill;
 pub mod transmit;
 pub mod trigger;

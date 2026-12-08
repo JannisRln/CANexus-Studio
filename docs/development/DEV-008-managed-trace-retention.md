@@ -6,7 +6,7 @@ Depends on the DEV-023 managed RAM Core PR #126. Based on its corrected head plu
 
 - One application-owned ResourceManager is reused across virtual capture sessions. The fixed 512-frame history is replaced by a retention byte budget. Batch-slot limits derive from the actual configured batch charge, including sparse flush capacity. Capture headroom is reserved separately; the retention worker performs bounded pressure relief. A single virtual preview session retains the stopped archive until the next Start. Large archive destruction is off the GUI thread unless thread creation fails; the next capture worker waits for the old charge to drain before starting and can be cancelled during the wait.
 - Each Trace view has its own sequence-page anchor. Both default to the latest page. Older/Newer navigate independent bounded pages of at most 2,048 projected events; Jump to Live returns the selected view to its latest page. Equal requests share one projected allocation. Live requests execute on the capture worker. Stopped navigation uses immutable indexed pages; it neither scans the full archive nor waits for a capture lock.
-- Filters, sorting and Fixed aggregation apply to the current projected page only. This is explicitly labeled. Global filtering, indexed sorted results, and persistent selection across unavailable pages remain production Trace work.
+- Filters, sorting and Fixed aggregation apply to the whole retained history (RAM plus available disk spill) through a per-view background query; see [DEV-008-global-trace-query.md](DEV-008-global-trace-query.md). The query yields a capped index of matching event references in sort order; the view pages through it. The Trace keeps the indexed page path, with page-only filtering, only when the view needs no query (chronological, ascending sequence, no filter) or when its source offers no queryable history (offline replay window). Persistent selection across unavailable pages remains production Trace work.
 - Capture-only RAM mode is unchanged. No disk history or logging is automatically enabled.
 
 ## Resource profile
@@ -30,6 +30,7 @@ Windows presently uses a conservative 1 GiB default unless manually overridden. 
 |---|---|---|
 | REQ-ARCH-007/037, REQ-TRACE-045 | HistoryLimits::from_ingest_budget; app ResourceManager and bounded pressure relief | sparse capacity test, managed 1M history, profile validation |
 | REQ-TRACE-021/047/048/054 | TraceHistory::sequence_page, SequenceAnchor, per-pane request | gaps, old/new ranges, bounded page size, latest and trimmed range; stopped archive worker fixture |
+| REQ-TRACE-047/048/051/058 | trace_query (engine), trace_query_view (per-view generations, paging, refresh), core trace_query (RetainedView, HistoryProbe), TraceSpill::scan | brute-force equality incl. spill, result cap, cancellation and stale generation, gaps, live refresh, Fixed aggregation, capture loop over a 1M-event query |
 | REQ-LOG-006 | No implicit disk access | existing RAM-only virtual worker fixture |
 
 The one-million-event test retains real CAN observations and verifies accounting and projected pages. The 10M and 100M tests are intentionally ignored by ordinary CI; run on suitable memory-equipped 64-bit reference hosts, for example:

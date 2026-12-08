@@ -278,6 +278,13 @@ pub struct Snapshot {
     pub(crate) spill: Option<Arc<TraceSpill>>,
     /// Unavailable ranges of the spilled page shown by each Trace view.
     pub(crate) gaps: [Arc<[SpillGap]>; 2],
+    /// Hand-off for whole-history Trace queries of a running capture; the
+    /// worker answers it between loop passes. `None` for stopped, imported
+    /// and replayed snapshots.
+    pub(crate) probe: Option<canexus_core::trace_query::HistoryProbe<CanFrame>>,
+    /// Whole-history query state of each Trace view, set per frame by
+    /// `trace_query_view::ViewQuery::sync`; never produced by a worker.
+    pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
     /// Bus error frames and controller state transitions of this session,
@@ -1815,8 +1822,15 @@ fn run(
         history.set_eviction_sink(Some(spill.sink().into_eviction_sink()));
         history.set_pressure_loss_sink(Some(spill.sink().into_pressure_sink()));
     }
+    // Whole-history Trace queries ask for the retained batches through this
+    // probe; answering is a batch-handle clone, never a wait for the reader.
+    let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
+    let _probe_guard = CloseProbeOnDrop(probe.clone());
     loop {
         let now = clock.elapsed();
+        if probe.has_request() {
+            probe.serve(&history);
+        }
         if hw.is_none() && now >= next_rx {
             let mut fixture = fixtures[(rx_index % fixtures.len() as u64) as usize];
             let scheduled = rx_index
@@ -1989,6 +2003,7 @@ fn run(
                 spill.as_ref(),
                 &time_origins,
                 bus_store.current(),
+                &probe,
             )?;
         }
         match command.try_recv() {
@@ -2079,6 +2094,7 @@ fn run(
         spill.as_ref(),
         &time_origins,
         bus_store.current(),
+        &probe,
     )?;
     {
         let mut snapshot = output.lock().expect("trace snapshot");
@@ -2090,6 +2106,15 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Releases waiting queries when the worker ends, also on an early error.
+struct CloseProbeOnDrop(canexus_core::trace_query::HistoryProbe<CanFrame>);
+
+impl Drop for CloseProbeOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// Applies the UI's never-lost safety requests (Stop all, disarm) to the TX
@@ -2125,7 +2150,10 @@ fn apply_safety_flags(
         }
     }
     if flags & SAFETY_STOP_ALL != 0 {
-        engine.apply(TxCommand::StopAll, now);
+        match bridge {
+            Some(bridge) => bridge.apply(engine, TxCommand::StopAll, now),
+            None => engine.apply(TxCommand::StopAll, now),
+        }
     }
     true
 }
@@ -2188,7 +2216,12 @@ fn append(
     origins: &mut crate::trace_format::TimeOrigins,
     batch: canexus_core::ingest::SharedBatch<CanFrame>,
 ) -> Result<(), String> {
-    origins.record_first(batch.events());
+    // The host clock is read once per newly seen clock domain, right as the
+    // worker takes the batch: the closest point the Trace path has to the
+    // frame's arrival. Frames of known clocks never call it.
+    origins.record_first_with(batch.events(), &mut |ts| {
+        crate::trace_format::WallClock::host_receive(ts, std::time::SystemTime::now())
+    });
     history
         .append(batch)
         .map_err(|error| format!("Trace history: {error:?}"))?;
@@ -2207,6 +2240,7 @@ fn publish(
     spill: Option<&Arc<TraceSpill>>,
     time_origins: &crate::trace_format::TimeOrigins,
     bus_events: BusEventSet,
+    probe: &canexus_core::trace_query::HistoryProbe<CanFrame>,
 ) -> Result<(), String> {
     let receiver_status = receiver.status().expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
@@ -2235,6 +2269,8 @@ fn publish(
         waiting_for_release: false,
         spill: spill.cloned(),
         gaps: Default::default(),
+        probe: Some(probe.clone()),
+        query: Default::default(),
         time_origins: time_origins.clone(),
         bus_events,
     };
@@ -2522,6 +2558,41 @@ mod tests {
         };
         // The first retained frame is at or after the origin and is exact.
         assert!(ctx.relative_ms(&first).is_some());
+    }
+
+    #[test]
+    fn live_capture_records_one_host_wall_reading_per_clock_domain() {
+        use crate::trace_format::{TimeMode, WallSource, Zone};
+        let before = std::time::SystemTime::now();
+        let result = run_to_stop(None);
+        let after = std::time::SystemTime::now();
+        let rows = &result.rows;
+        let first = rows.first().expect("rows").timestamp;
+        let wall = result
+            .time_origins
+            .wall_clock(&first)
+            .expect("wall reading of the capture clock");
+        assert_eq!(wall.source, WallSource::HostReceive);
+        let unix = |t| crate::trace_format::system_time_unix_ns(t).unwrap();
+        assert!((unix(before)..=unix(after)).contains(&wall.anchor_unix_ns));
+        // Every later frame of the same clock maps through that one reading.
+        let ctx = crate::trace_format::ViewContext {
+            origins: Some(&result.time_origins),
+            time_mode: TimeMode::Absolute,
+            zone: Zone::Utc,
+            ..Default::default()
+        };
+        let last = rows.last().unwrap().timestamp;
+        assert_ne!(ctx.time_cell(&first), "n/a");
+        let (a, _) = result.time_origins.wall_unix_ns(&first).unwrap();
+        let (b, _) = result.time_origins.wall_unix_ns(&last).unwrap();
+        assert_eq!(
+            b - a,
+            crate::trace_format::ticks_to_ns(
+                i128::from(last.ticks) - i128::from(first.ticks),
+                last.resolution,
+            )
+        );
     }
 
     #[test]

@@ -26,11 +26,12 @@ use crate::{
     capture::{Snapshot, ROW_LIMIT},
     trace_controls::Column,
     trace_export::{
-        ExportError, ExportFormat, ExportInput, ExportJob, ExportNotes, ExportRequest, ExportScope,
-        HistoryInput,
+        ExportError, ExportFilter, ExportFormat, ExportInput, ExportJob, ExportNotes,
+        ExportRequest, ExportScope, HistoryInput, LiveInput,
     },
     trace_format::ViewContext,
     trace_projection::{TraceMode, TraceRow},
+    trace_query::HistorySource,
     trace_search::{SearchMode, SearchState, MAX_QUERY_CHARS},
     Panel,
 };
@@ -219,6 +220,8 @@ pub(crate) struct ExportUi {
     path: String,
     allow_project: bool,
     overwrite: bool,
+    /// All-history export writes only events matching the view's filters.
+    matching_only: bool,
     /// The last attempt was refused for lying inside an ECU project.
     project_refused: bool,
     job: Option<ExportJob>,
@@ -234,6 +237,7 @@ impl Default for ExportUi {
             path: String::new(),
             allow_project: false,
             overwrite: false,
+            matching_only: false,
             project_refused: false,
             job: None,
             message: None,
@@ -279,6 +283,8 @@ pub(crate) struct FrameInput<'a, 'r> {
     pub(crate) rows: &'a [TraceRow<'r>],
     pub(crate) columns: &'a [(Column, &'a str, f32)],
     pub(crate) view: &'a ViewContext<'a>,
+    /// Filters of the view's active mode, for "matching rows only" exports.
+    pub(crate) controls: Option<&'a crate::trace_controls::ModeControls>,
 }
 
 fn active_panel_id() -> egui::Id {
@@ -295,7 +301,7 @@ impl TraceTools {
         }
     }
 
-    fn is_active(ctx: &egui::Context, panel: Panel) -> bool {
+    pub(crate) fn is_active(ctx: &egui::Context, panel: Panel) -> bool {
         ctx.data(|data| data.get_temp::<Panel>(active_panel_id()))
             .unwrap_or(Panel::Trace)
             == panel
@@ -622,7 +628,11 @@ impl TraceTools {
             .iter()
             .filter(|row| selection.contains(row.first_sequence))
             .count();
-        let history_ready = snapshot.archive.is_some();
+        // A stopped archive or a running capture can both be exported.
+        let history_ready = snapshot.archive.is_some() || snapshot.probe.is_some();
+        let live = snapshot.archive.is_none() && snapshot.probe.is_some();
+        let fixed = self.selection.mode == Some(TraceMode::Fixed);
+        let can_filter = input.controls.is_some() && !fixed;
         let mut open = true;
         let mut start = false;
         let mut cancel = false;
@@ -673,9 +683,37 @@ impl TraceTools {
                         )
                     })
                     .response
+                    .on_hover_text(
+                        "Every retained event up to the newest one when the export starts, in capture order, independent of this view's filters unless \"matching rows only\" is ticked. While the capture runs, evicted events that are not on disk are reported as gaps; capture is not affected.",
+                    )
                     .on_disabled_hover_text(
-                        "Available after the capture is stopped: while it runs, the capture worker owns the history.",
+                        "No capture history is available in this view.",
                     );
+                    // Variable-count widgets stay in a scope so egui auto-ids
+                    // of the widgets around them do not move.
+                    ui.scope(|ui| {
+                        if export.scope != ExportScope::AllRetained {
+                            return;
+                        }
+                        ui.add_enabled_ui(can_filter, |ui| {
+                            ui.checkbox(
+                                &mut export.matching_only,
+                                "Matching rows only (apply this view's filters; unticked: all events)",
+                            )
+                        })
+                        .response
+                        .on_disabled_hover_text(
+                            "Filters are evaluated per event; Fixed mode aggregates need the displayed-rows scope.",
+                        );
+                        if live {
+                            ui.label(
+                                egui::RichText::new(
+                                    "The capture is running: the file covers events up to now; newer events are not included.",
+                                )
+                                .small(),
+                            );
+                        }
+                    });
                     ui.add_enabled_ui(selected > 0, |ui| {
                         ui.radio_value(
                             &mut export.scope,
@@ -779,16 +817,54 @@ impl TraceTools {
                 selected_in_page = list.len();
                 ExportInput::Frames(list)
             }
-            ExportScope::AllRetained => match &snapshot.archive {
-                Some(archive) => ExportInput::History(HistoryInput {
+            ExportScope::AllRetained => match (&snapshot.archive, &snapshot.probe) {
+                (Some(archive), _) => ExportInput::History(HistoryInput {
                     archive: archive.clone(),
                     spill: snapshot.spill.clone(),
                 }),
-                None => {
-                    export.message = Some("All retained history needs a stopped capture.".into());
+                (None, Some(_)) => match HistorySource::from_snapshot(snapshot) {
+                    Some(source) => ExportInput::Live(LiveInput {
+                        source,
+                        observer: None,
+                    }),
+                    None => {
+                        export.message = Some("No capture history is available.".into());
+                        return;
+                    }
+                },
+                (None, None) => {
+                    export.message =
+                        Some("All retained history needs a running or stopped capture.".into());
                     return;
                 }
             },
+        };
+        let live = matches!(data, ExportInput::Live(_));
+        let filter = if scope == ExportScope::AllRetained && export.matching_only {
+            let Some(controls) = input.controls else {
+                export.message = Some("This view has no filters to apply.".into());
+                return;
+            };
+            if self.selection.mode == Some(TraceMode::Fixed) {
+                export.message = Some(
+                    "Matching rows only needs Chronological mode; Fixed mode aggregates messages."
+                        .into(),
+                );
+                return;
+            }
+            match controls.parse_filters() {
+                Ok(filters) => Some(ExportFilter {
+                    filters,
+                    origins: snapshot.time_origins.clone(),
+                    dbc: input.view.dbc.to_vec(),
+                }),
+                Err(error) => {
+                    export.message = Some(format!("Fix the view's filters first: {error}"));
+                    return;
+                }
+            }
+        } else {
+            None
         };
         if matches!(&data, ExportInput::Frames(frames) if frames.is_empty()) {
             export.message = Some("Nothing to export for this scope.".into());
@@ -800,7 +876,8 @@ impl TraceTools {
             path: PathBuf::from(export.path.trim()),
             input: data,
             notes: ExportNotes {
-                evicted: snapshot.evicted,
+                // A live export measures its own gaps from the sequences.
+                evicted: if live { 0 } else { snapshot.evicted },
                 disk_history: snapshot.spill.is_some(),
                 page_gaps: snapshot.gaps[input.page_index.min(1)].to_vec(),
                 skipped_selected: if scope == ExportScope::Selected {
@@ -809,6 +886,7 @@ impl TraceTools {
                     0
                 },
             },
+            filter,
             allow_project: export.allow_project,
             overwrite: export.overwrite,
         };
@@ -948,6 +1026,7 @@ mod tests {
                     rows,
                     columns: &columns,
                     view: &view,
+                    controls: None,
                 },
             );
         });
@@ -1049,6 +1128,7 @@ mod tests {
                         rows: &rows,
                         columns: &columns,
                         view: &ViewContext::default(),
+                        controls: None,
                     },
                 );
             },
@@ -1093,6 +1173,7 @@ mod tests {
             rows: &rows,
             columns: &[],
             view: &ViewContext::default(),
+            controls: None,
         };
         tools.start_export(&input);
         assert!(tools.export.job.is_none());
