@@ -195,8 +195,9 @@ fn worker(
 ) -> Result<(), String> {
     let mut host = Host::new(live.project, Limits::default()).map_err(|e| format!("{e:?}"))?;
     let session = live.session;
+    let sink_output = output.clone();
     host.register(MANIFEST, move || {
-        Live::new(session, config, ViewSink::new(output.clone()))
+        Live::new(session, config, ViewSink::new(sink_output.clone()))
             .map_err(|_| canexus_core::plugin_host::Fault(1))
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -229,7 +230,6 @@ fn worker(
                 .map_err(|e| format!("Cannot subscribe: {e:?}"))?;
             Ok((feed, baseline))
         })?;
-        let mut dropped = 0;
         while !stop.load(Ordering::Acquire) {
             // The only callback under the short service lock is the trusted
             // built-in J1939 decoder. It has no service or GUI callback access.
@@ -241,14 +241,14 @@ fn worker(
                     .poll_capture(service, instance, feed)
                     .map_err(|e| format!("Capture feed: {e:?}"))?;
                 let status = host.capture_status(instance, feed).map_err(|e| format!("{e:?}"))?;
-                if status.delivery.dropped_events != dropped {
-                    // A loss may have occurred after the callback's status
-                    // snapshot. Stop conservatively rather than display stale
-                    // evidence until another batch happens to arrive.
-                    if poll == Poll::Empty {
-                        return Err("Subscriber loss without a new batch: reactivate monitor".into());
-                    }
-                    dropped = status.delivery.dropped_events;
+                let reported = output.lock().expect("J1939 view").dropped;
+                if status.delivery.dropped_events != reported {
+                    // Loss after the callback snapshot (or while the queue is
+                    // empty) is not yet reflected in the protocol inventory.
+                    return Err("Unobserved subscriber loss: reactivate monitor".into());
+                }
+                if producer_rejections(service, &live, config.source)? != baseline {
+                    return Err("Producer loss: reactivate monitor for fresh evidence".into());
                 }
                 Ok(poll)
             })?;
@@ -389,7 +389,7 @@ impl Panel {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, live: Option<LiveService>) {
-        ui.label("Passive J1939-21 / DM1 / DM2. No requests or CAN transmission.");
+        ui.label("Passive J1939-21 / DM1 / DM2. Last observed evidence, not ECU liveness. No requests or CAN transmission.");
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Source ID");
@@ -408,7 +408,7 @@ impl Panel {
         }
         ui.label(&self.notice);
         ui.label(format!(
-            "PGNs {} | malformed {} | dropped {} | fenced {} | gaps {} | pending {} | expired {}",
+            "PGNs {} | malformed {} | dropped {} | fenced {} | gaps {} | pending at last observation {} | expired {}",
             self.view.messages, self.view.malformed, self.view.dropped, self.view.fenced,
             self.view.gaps, self.view.pending, self.view.expired
         ));
@@ -467,5 +467,155 @@ impl Panel {
                 });
             }
         });
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service_link::SharedService;
+    use canexus_core::{
+        app_service::{Command, Origin, Reply, SERVICE_VERSION},
+        can::{CanFrame, CanFrameFlags, CanId},
+        event::{EventDirection, Observed, RawEventId},
+        ingest::{BatchBudget, IngestConfig},
+        session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        },
+        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    };
+
+    const SOURCE: SourceId = SourceId::new(1);
+
+    fn event(sequence: u64, id: u32, bytes: &[u8]) -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId { source: SOURCE, sequence },
+            channel: ChannelId::new(0),
+            direction: EventDirection::Rx,
+            timestamp: EventTimestamp::new(
+                sequence * 50_000_000,
+                ClockDomainId::new(1),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Uncorrelated,
+            ),
+            value: CanFrame::new(
+                CanId::extended(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                bytes.len() as u8,
+                bytes,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn wait(mut ready: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < until, "J1939 worker did not respond");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn diagnostic_view_reuses_unchanged_dtc_array_and_marks_loss() {
+        let output = Arc::new(Mutex::new(Arc::new(View::default())));
+        let mut sink = ViewSink::new(output.clone());
+        let mut monitor = Monitor::new(Config {
+            source: SOURCE,
+            channel: ChannelId::new(0),
+            max_transfers: 2,
+        }).unwrap();
+        let claim = event(0, 0x18eeff01, &42_u64.to_le_bytes());
+        let dm1 = event(1, 0x18feca01, &[0, 0xff, 1, 0, 3, 1, 0xff, 0xff]);
+        monitor.observe(&claim, Duration::ZERO).unwrap();
+        monitor.observe(&dm1, Duration::from_millis(50)).unwrap();
+        sink.publish(&monitor);
+        let first = output.lock().unwrap().clone();
+        let first = first.rows[&1].active.as_ref().unwrap();
+        monitor.note_loss_through(2);
+        sink.batch(&monitor, Report { dropped: 1, ..Report::default() });
+        let second = output.lock().unwrap().clone();
+        let second = second.rows[&1].active.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&first.dtcs, &second.dtcs));
+        assert!(second.uncertain);
+        assert!(!first.uncertain);
+        assert_eq!(second.name, Some(Name(42)));
+        sink.closed(&monitor);
+        assert!(output.lock().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn desktop_worker_coexists_with_trace_and_retires_on_capture_change() {
+        let mut service = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 32, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        );
+        let project = service.open_project(&[SOURCE]).unwrap();
+        let client = service
+            .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        service.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        ).unwrap();
+        let Reply::Started(session) = service.dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture { project, provider: ProviderId::VirtualCan },
+        ).unwrap() else { panic!("expected virtual capture"); };
+        let Some(StartedProvider::Can(capture)) = service.capture(session) else {
+            panic!("expected CAN capture");
+        };
+        let trace = capture.subscribe(SOURCE, 4).unwrap();
+        let input = capture.input();
+        let shared = SharedService::new(service);
+        let live = LiveService::new(&shared, project, session, None);
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        panel.start(live.clone());
+        wait(|| {
+            let service = shared.lock();
+            let Some(StartedProvider::Can(capture)) = service.capture(session) else {
+                return false;
+            };
+            capture.status().subscriptions.len() == 2
+        });
+        for event in [
+            event(0, 0x18eeff01, &42_u64.to_le_bytes()),
+            event(1, 0x18feca01, &[0, 0xff, 1, 0, 3, 1, 0xff, 0xff]),
+        ] {
+            input.submit(session.generation(), event).unwrap();
+            let delivery = trace.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(delivery.batch.events()[0].id, event.id);
+        }
+        wait(|| {
+            panel.poll(&ctx, Some(live.clone()));
+            panel.view.rows.get(&1).is_some_and(|row| row.active.is_some())
+        });
+        assert_eq!(panel.view.rows[&1].active.as_ref().unwrap().dtcs[0].spn, 1);
+        // Project/capture replacement must clear old evidence before the
+        // worker finishes and must never implicitly reactivate it.
+        panel.poll(&ctx, None);
+        assert!(panel.view.rows.is_empty());
+        wait(|| {
+            panel.poll(&ctx, None);
+            panel.job.is_none()
+        });
+        let mut service = shared.lock();
+        let Some(StartedProvider::Can(capture)) = service.capture(session) else {
+            panic!("expected CAN capture");
+        };
+        assert_eq!(capture.status().subscriptions.len(), 1);
+        service.stop_capture(session).unwrap();
     }
 }

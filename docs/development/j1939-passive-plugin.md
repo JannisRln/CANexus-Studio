@@ -162,8 +162,16 @@ The GUI receives immutable views and shares unchanged DTC arrays. It can
 inspect NAME/address, active and previous lists, lamps, SPN, FMI and
 occurrence without reading capture queues. The capture config reserves a
 second source consumer and 16 queued plus one in-flight batch of headroom.
-Producer loss or a loss observed without a delivery ends the monitor
+Producer loss or a loss not represented in the last callback ends the monitor
 conservatively. Close, project change, capture stop and generation changes
 retire the worker; no automatic reconnect or transmission. The window is
 not a Craft dockable instance; project persistence, native GUI acceptance
 and throughput qualification remain open. No requirement promoted.
+
+Two desktop worker tests exercise immutable DTC-array reuse and loss,
+real authorized virtual capture alongside the primary Trace subscriber,
+and immediate old-view clearing/consumer retirement on capture replacement.
+Transport timeout counters represent the last observed timestamp; idle bus
+liveness or deadlines are not inferred by the desktop view. The optional
+worker lease is bounded to the existing one-hour host limit and must be
+explicitly reactivated after expiry. No physical hardware test is claimed.
