@@ -1,5 +1,7 @@
 # Implementation status
 
+**Owner direction (2026-12-08):** DEV-DEC-027 / REQ-TX-020 replaces mandatory manual TX arming with measurement-bound readiness. Existing implementation still uses the former arm gates; DEV-012/010/017 integration, protocol callers, GUI/CLI and Windows/Linux regression evidence remain pending. No requirement verification or Rust change is claimed by this documentation update.
+
 ## DEV-025/029 project pages and widgets — active branch
 
 - Owner direction ADR-013: [#295](https://github.com/JannisRln/CANexus-Studio/pull/295), branch `docs/project-owned-window-layout`, owns project workspace model, manifest save and native page/widget integration. Scope includes user-defined page tabs, built-in catalog, move/duplicate/rename, portable docking, per-widget Trace configuration, passive CANopen/XCP monitor instances and recoverable missing-provider placeholders. Capture and recording ownership remain in the application shell. Exact-head tests and native acceptance pending; DEV-025/029 remain In Progress. Remaining scope includes dynamic full Trace query slots, multi-instance Graphics and protocol management, whole-page native detachment, plugin SDK rendering and complete native verification. No requirement promoted.
