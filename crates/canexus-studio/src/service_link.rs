@@ -26,6 +26,7 @@ use canexus_core::{
         TraceSelector, TxEndpoint, MAX_TRACE_PAGE, SERVICE_VERSION,
     },
     can::CanFrame,
+    plugin_host::ServiceAccess,
     trace_history::TraceHistory,
     trace_query::RetainedView,
 };
@@ -191,6 +192,67 @@ impl LiveService {
                 queue.push(client);
             }
         }
+    }
+}
+
+impl LiveService {
+    /// Short service operations on the plugin controller worker only.
+    /// No native callback may execute within this closure.
+    fn plugin_service<R>(
+        &self,
+        call: impl FnOnce(&mut AppService) -> Result<R, ErrorKind>,
+    ) -> Result<R, ErrorKind> {
+        let state = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
+        let mut service = state
+            .service
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.drain_disconnects(&mut service);
+        if service.capture(self.session).is_none() {
+            return Err(ErrorKind::StaleHandle);
+        }
+        call(&mut service)
+    }
+}
+
+impl ServiceAccess for LiveService {
+    fn connect_plugin(
+        &mut self,
+        project: ProjectHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        if project != self.project {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.plugin_service(|service| ServiceAccess::connect_plugin(service, project, expires_at))
+    }
+
+    fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        client: ClientHandle,
+    ) -> Result<(), ErrorKind> {
+        if project != self.project {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.plugin_service(|service| ServiceAccess::validate_plugin_client(service, project, client))
+    }
+
+    fn dispatch_plugin(
+        &mut self,
+        client: ClientHandle,
+        command: Command,
+    ) -> Result<Reply, ErrorKind> {
+        self.plugin_service(|service| {
+            ServiceAccess::validate_plugin_client(service, self.project, client)?;
+            ServiceAccess::dispatch_plugin(service, client, command)
+        })
+    }
+
+    fn disconnect_plugin(&mut self, client: ClientHandle) {
+        // Lease disposal immediately fences the client even if the capture
+        // ends before the worker gets a chance to drain this queue.
+        self.defer_disconnect(client);
     }
 }
 
@@ -827,6 +889,38 @@ mod tests {
             self.worker.pump(&target, now);
             self.link.snapshot()
         }
+    }
+
+    #[test]
+    fn plugin_worker_binding_uses_the_capture_service_and_fences_stop() {
+        let host = host();
+        let mut live = host.rig.live.clone();
+        let project = live.project;
+        let (client, lease) = live
+            .connect_plugin(project, Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(host.rig.service.lock().client_summaries().iter().any(|entry| {
+            entry.client == client && entry.origin == Origin::Plugin && entry.grants == 0
+        }));
+        assert_eq!(
+            live.dispatch_plugin(client, Command::Discover(project))
+                .unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+        host.rig.service.lock().stop_capture(live.session).unwrap();
+        assert_eq!(
+            live.validate_plugin_client(project, client),
+            Err(ErrorKind::StaleHandle)
+        );
+        live.disconnect_plugin(client);
+        drop(lease);
+        assert!(!host
+            .rig
+            .service
+            .lock()
+            .client_summaries()
+            .iter()
+            .any(|entry| entry.client == client));
     }
 
     #[test]
