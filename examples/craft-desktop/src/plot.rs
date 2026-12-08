@@ -260,6 +260,7 @@ pub struct PlotState {
     measurement: Option<(f64, f64)>,
     data_generation: Option<u64>,
     pinned_t: Option<f64>,
+    pinned_event: Option<RawEventId>,
     inspection: Option<(u64, RawEventId)>,
     link_status: Option<String>,
 }
@@ -275,6 +276,7 @@ impl Default for PlotState {
             measurement: None,
             data_generation: None,
             pinned_t: None,
+            pinned_event: None,
             inspection: None,
             link_status: None,
         }
@@ -295,6 +297,7 @@ impl PlotState {
         self.cursor_t = None;
         self.measurement = None;
         self.pinned_t = None;
+        self.pinned_event = None;
         self.inspection = None;
         self.link_status = None;
     }
@@ -320,6 +323,7 @@ impl PlotState {
             self.cursor_t = None;
             self.measurement = None;
             self.pinned_t = None;
+            self.pinned_event = None;
             self.inspection = None;
             self.link_status = None;
         }
@@ -337,12 +341,15 @@ impl PlotState {
                 self.follow = false;
                 self.view = Some((time - span / 2.0, time + span / 2.0));
                 self.pinned_t = Some(time);
+                self.pinned_event = Some(event.id);
                 self.link_status = Some(format!(
                     "Linked raw source {} / sequence {}",
                     event.id.source.get(),
                     event.id.sequence
                 ));
             } else {
+                self.pinned_t = None;
+                self.pinned_event = None;
                 self.link_status = Some("Exact decoded sample is not retained.".to_owned());
             }
         });
@@ -550,9 +557,14 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         let last = samples.partition_point(|sample| sample.t <= view.1);
         let range = first.saturating_sub(1)..(last + 1).min(samples.len());
         windows.push((series.meta.color, samples.range(range).copied().collect()));
-        let shown = match cursor {
-            Some(t) => series.sample_at(t),
-            None => series.latest.as_ref(),
+        let shown = match (plot.pinned_event, cursor) {
+            (Some(id), Some(t)) => {
+                let first = samples.partition_point(|sample| sample.t < t);
+                let last = samples.partition_point(|sample| sample.t <= t);
+                samples.range(first..last).find(|sample| sample.event_id == id)
+            }
+            (None, Some(t)) => series.sample_at(t),
+            (_, None) => series.latest.as_ref(),
         };
         let unit = if series.meta.unit.is_empty() {
             String::new()
@@ -711,6 +723,7 @@ impl PlotState {
             }
             if self.pinned_t.is_some() && ui.button("Clear pinned cursor").clicked() {
                 self.pinned_t = None;
+                self.pinned_event = None;
                 self.link_status = None;
             }
             ui.weak("Wheel: zoom   Drag: pan   Click: pin cursor   Double-click: reset");
@@ -745,6 +758,9 @@ impl PlotState {
         }
         if let Some(time) = self.pinned_t {
             ui.label(format!("Pinned cursor: {} s", format_value(time)));
+            if self.pinned_event.is_some() {
+                ui.weak("Readouts show only samples from the linked raw frame.");
+            }
         }
         if frame.legend.is_empty() {
             ui.add_space(8.0);
@@ -893,6 +909,7 @@ impl PlotState {
             .map(|pos| view.0 + span * f64::from((pos.x - plot.left()) / plot.width().max(1.0)));
         if response.clicked() && self.cursor_t.is_some() {
             self.pinned_t = self.cursor_t;
+            self.pinned_event = None;
             self.link_status = None;
         }
         if let Some(pos) = hover {
