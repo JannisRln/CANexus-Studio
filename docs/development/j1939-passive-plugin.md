@@ -132,3 +132,20 @@ forward skip, unsolicited duplicate, excessive CTS window or mid-block
 rewind is accepted. A complete replacement still requires EOM ACK.
 Two focused fixtures cover a corrected retransmission and a rejected gap.
 Full SAE retry-count and timing conformance remain unqualified.
+
+## Authorized live-feed adapter
+
+The J1939 functional host adapter declares only ReceiveCapture and uses
+borrowed typed CAN batches bound to one exact service session and source.
+The owner registers a factory, grants the source via Host, subscribes and
+polls on a worker. Queue loss watermarks fence queued older frames; source
+sequence gaps conservatively invalidate state. A foreign route does not
+publish messages. Clock discontinuities or regressing sequence fail closed.
+The sink receives complete borrowed messages and one bounded inventory view
+per delivery; it owns any presentation retention. Explicit close invalidates
+evidence. The adapter starts no worker, capture or transmission itself.
+The real AppService/Host test covers permission refusal, grant, foreign
+channel, queue overflow and stale subscription after revocation. Desktop
+registration and measurement configuration remain open; the owner must close
+instances on stop/reconnect, poll out-of-band health and forward producer
+loss even when no batch arrives. REQ-J1939-004/005 partial, CI pending.

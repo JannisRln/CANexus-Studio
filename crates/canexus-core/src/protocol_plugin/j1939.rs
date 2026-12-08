@@ -5,6 +5,7 @@
 
 pub mod dbc;
 pub mod diagnostics;
+pub mod live;
 
 use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
 use crate::{
