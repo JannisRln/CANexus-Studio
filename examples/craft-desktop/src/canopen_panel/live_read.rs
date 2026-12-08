@@ -106,7 +106,11 @@ impl Form {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label("Object index (hex)");
                     if ui
-                        .add(egui::TextEdit::singleline(&mut self.index).desired_width(65.0).char_limit(6))
+                        .add(
+                            egui::TextEdit::singleline(&mut self.index)
+                                .desired_width(65.0)
+                                .char_limit(6),
+                        )
                         .labelled_by(label.id)
                         .changed()
                     {
@@ -114,7 +118,11 @@ impl Form {
                     }
                     let label = ui.label("Subindex (hex)");
                     if ui
-                        .add(egui::TextEdit::singleline(&mut self.subindex).desired_width(45.0).char_limit(4))
+                        .add(
+                            egui::TextEdit::singleline(&mut self.subindex)
+                                .desired_width(45.0)
+                                .char_limit(4),
+                        )
                         .labelled_by(label.id)
                         .changed()
                     {
@@ -138,7 +146,14 @@ impl Form {
         match &plan {
             Some(Ok(plan)) => {
                 let address = plan.address();
-                ui.label(format!("CAN {} · Node {} · {:04X}:{:02X} · {:?}", plan.endpoint().channel.get() + 1, plan.endpoint().node.get(), address.index, address.subindex, plan.data_type()));
+                ui.label(format!(
+                    "CAN {} · Node {} · {:04X}:{:02X} · {:?}",
+                    plan.endpoint().channel.get() + 1,
+                    plan.endpoint().node.get(),
+                    address.index,
+                    address.subindex,
+                    plan.data_type()
+                ));
             }
             Some(Err(error)) => {
                 ui.label(error);
@@ -149,8 +164,12 @@ impl Form {
             armed && channel.is_some() && !status.busy() && !status.used,
             egui::Checkbox::new(&mut self.consent, "I confirm a dedicated bench, no other SDO master, and known default SDO support for this node"),
         );
-        let enabled = armed && self.consent && !status.busy() && !status.used && matches!(&plan, Some(Ok(_)));
-        if ui.add_enabled(enabled, egui::Button::new("Read live SDO")).clicked() {
+        let enabled =
+            armed && self.consent && !status.busy() && !status.used && matches!(&plan, Some(Ok(_)));
+        if ui
+            .add_enabled(enabled, egui::Button::new("Read live SDO"))
+            .clicked()
+        {
             if let (Some(link), Some(Ok(plan))) = (tx, plan) {
                 let command = TxCommand::CanopenRead(ReadRequest {
                     plan,
@@ -176,7 +195,13 @@ impl Form {
         }
         if let Some(plan) = status.plan {
             let address = plan.address();
-            ui.label(format!("Operation: CAN {} / node {} / {:04X}:{:02X}", plan.endpoint().channel.get() + 1, plan.endpoint().node.get(), address.index, address.subindex));
+            ui.label(format!(
+                "Operation: CAN {} / node {} / {:04X}:{:02X}",
+                plan.endpoint().channel.get() + 1,
+                plan.endpoint().node.get(),
+                address.index,
+                address.subindex
+            ));
         }
         match &status.phase {
             ReadPhase::Idle => {}
@@ -189,24 +214,53 @@ impl Form {
                 ui.label(state);
             }
             ReadPhase::AwaitingDrain => {
-                ui.label("Protocol response received — awaiting final hardware and subscriber drain");
+                ui.label(
+                    "Protocol response received — awaiting final hardware and subscriber drain",
+                );
             }
             ReadPhase::Failed(reason) => {
                 ui.colored_label(ui.visuals().error_fg_color, reason);
             }
-            ReadPhase::Verified { bytes, interpretation, completion, echo } => {
+            ReadPhase::Verified {
+                bytes,
+                interpretation,
+                completion,
+                echo,
+            } => {
                 ui.label("Verified physical SDO upload");
-                ui.label(format!("Meaningful length: {:?}; interpretation: {interpretation:?}", completion.size));
-                ui.label(format!("RX seq {} · ticks {} · domain {} · {:?}", completion.response.event.sequence, completion.response.timestamp.ticks, completion.response.timestamp.domain.get(), completion.response.timestamp.origin));
-                ui.label(format!("TX echo seq {} · ticks {} · domain {} · {:?}", echo.id.sequence, echo.timestamp.ticks, echo.timestamp.domain.get(), echo.timestamp.origin));
-                egui::ScrollArea::vertical().id_salt("physical-sdo-bytes").max_height(160.0).show_rows(ui, 20.0, bytes.len().div_ceil(16), |ui, rows| {
-                    for row in rows {
-                        let start = row * 16;
-                        let end = (start + 16).min(bytes.len());
-                        let data = bytes[start..end].iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
-                        ui.monospace(format!("{start:04X}  {data}"));
-                    }
-                });
+                ui.label(format!(
+                    "Meaningful length: {:?}; interpretation: {interpretation:?}",
+                    completion.size
+                ));
+                ui.label(format!(
+                    "RX seq {} · ticks {} · domain {} · {:?}",
+                    completion.response.event.sequence,
+                    completion.response.timestamp.ticks,
+                    completion.response.timestamp.domain.get(),
+                    completion.response.timestamp.origin
+                ));
+                ui.label(format!(
+                    "TX echo seq {} · ticks {} · domain {} · {:?}",
+                    echo.id.sequence,
+                    echo.timestamp.ticks,
+                    echo.timestamp.domain.get(),
+                    echo.timestamp.origin
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("physical-sdo-bytes")
+                    .max_height(160.0)
+                    .show_rows(ui, 20.0, bytes.len().div_ceil(16), |ui, rows| {
+                        for row in rows {
+                            let start = row * 16;
+                            let end = (start + 16).min(bytes.len());
+                            let data = bytes[start..end]
+                                .iter()
+                                .map(|byte| format!("{byte:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            ui.monospace(format!("{start:04X}  {data}"));
+                        }
+                    });
             }
         }
     }

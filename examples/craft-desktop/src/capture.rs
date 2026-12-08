@@ -495,7 +495,10 @@ impl TxLink {
 
     /// Current central TX arm state (not an independent SDO permission).
     pub(crate) fn canopen_armed(&self) -> bool {
-        self.status.lock().unwrap_or_else(PoisonError::into_inner).armed
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .armed
     }
 
     /// Snapshot of the physical SDO operation, without cloning Send rows.
@@ -1843,14 +1846,16 @@ fn run(
     };
     if let Some(hw) = &hw {
         if let [channel] = hw.channels.as_slice() {
-            runtime.engine.update_canopen_context(crate::send_engine::canopen::Context {
-                source: SOURCE,
-                channel: ChannelId::new(channel.request.desktop_channel),
-                generation: epoch,
-                health: channel.worker.health(),
-                queue_empty: channel.worker.tx().queued() == 0,
-                capture_loss: 0,
-            });
+            runtime
+                .engine
+                .update_canopen_context(crate::send_engine::canopen::Context {
+                    source: SOURCE,
+                    channel: ChannelId::new(channel.request.desktop_channel),
+                    generation: epoch,
+                    health: channel.worker.health(),
+                    queue_empty: channel.worker.tx().queued() == 0,
+                    capture_loss: 0,
+                });
         }
     }
     runtime.publish(Duration::ZERO, true);
@@ -1954,14 +1959,16 @@ fn run(
         if runtime.engine.canopen_busy() {
             if let Some(hw) = &hw {
                 if let [channel] = hw.channels.as_slice() {
-                    runtime.engine.update_canopen_context(crate::send_engine::canopen::Context {
-                        source: SOURCE,
-                        channel: ChannelId::new(channel.request.desktop_channel),
-                        generation: epoch,
-                        health: channel.worker.health(),
-                        queue_empty: channel.worker.tx().queued() == 0,
-                        capture_loss: upstream_loss(session, &receiver),
-                    });
+                    runtime
+                        .engine
+                        .update_canopen_context(crate::send_engine::canopen::Context {
+                            source: SOURCE,
+                            channel: ChannelId::new(channel.request.desktop_channel),
+                            generation: epoch,
+                            health: channel.worker.health(),
+                            queue_empty: channel.worker.tx().queued() == 0,
+                            capture_loss: upstream_loss(session, &receiver),
+                        });
                 }
             }
         }
@@ -2250,7 +2257,10 @@ fn apply_safety_flags(
     while let Ok(request) = tx.commands.try_recv() {
         if !matches!(
             request,
-            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::CanopenRead(_) | TxCommand::Arm(true)
+            TxCommand::Start { .. }
+                | TxCommand::SeqStart { .. }
+                | TxCommand::CanopenRead(_)
+                | TxCommand::Arm(true)
         ) {
             match bridge {
                 Some(bridge) => bridge.apply(engine, request, now),

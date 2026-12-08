@@ -212,7 +212,9 @@ impl Controller {
         now: Duration,
     ) -> Result<(), String> {
         if self.busy() || self.read.is_some() {
-            return Err("One admitted CANopen read per capture; restart capture to read again".into());
+            return Err(
+                "One admitted CANopen read per capture; restart capture to read again".into(),
+            );
         }
         self.request = Some(request);
         self.refusal = None;
@@ -265,12 +267,7 @@ impl Controller {
         TxAuthorization::new([request.plan.endpoint().channel]).with_allow_physical(armed)
     }
 
-    fn live<'a>(
-        &self,
-        request: ReadRequest,
-        tx: &'a TxAuthorization,
-        now: Duration,
-    ) -> Live<'a> {
+    fn live<'a>(&self, request: ReadRequest, tx: &'a TxAuthorization, now: Duration) -> Live<'a> {
         let endpoint = request.plan.endpoint();
         let state = self.fresh_state(request, now);
         Live {
@@ -301,7 +298,10 @@ impl Controller {
 
     pub fn cancel(&mut self, scheduler: &mut TxScheduler) {
         if self.busy() {
-            self.reject("Cancelled by central stop, disarm or capture shutdown", scheduler);
+            self.reject(
+                "Cancelled by central stop, disarm or capture shutdown",
+                scheduler,
+            );
         }
     }
 
@@ -373,7 +373,10 @@ impl Controller {
             }
         }
         if !context.healthy() {
-            self.reject("Physical controller health or exclusive TX permission lost", scheduler);
+            self.reject(
+                "Physical controller health or exclusive TX permission lost",
+                scheduler,
+            );
             return;
         }
         let Some(read) = &mut self.read else {
@@ -468,7 +471,9 @@ impl Controller {
                 self.loss = true;
                 continue;
             }
-            let expected = self.last_sequence.map_or(Some(0), |last| last.checked_add(1));
+            let expected = self
+                .last_sequence
+                .map_or(Some(0), |last| last.checked_add(1));
             self.loss |= expected != Some(frame.id.sequence)
                 || frame.timestamp.origin != TimestampOrigin::Hardware
                 || frame.timestamp.quality == TimestampQuality::Discontinuous;
@@ -484,22 +489,22 @@ impl Controller {
                 }
                 if id == 0 || (0x701..=0x77f).contains(&id) {
                     match canopen::decode(&frame.value) {
-                    Ok(Some(Message::Heartbeat(node, state)))
-                        if frame.direction == EventDirection::Rx =>
-                    {
-                        self.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
-                    }
-                    Ok(Some(Message::Nmt(target, _))) => match target {
-                        NmtTarget::All => self.heartbeat.fill(None),
-                        NmtTarget::Node(node) => {
-                            self.heartbeat[usize::from(node.get() - 1)] = None;
+                        Ok(Some(Message::Heartbeat(node, state)))
+                            if frame.direction == EventDirection::Rx =>
+                        {
+                            self.heartbeat[usize::from(node.get() - 1)] = Some((state, now));
                         }
-                    },
-                    Err(_) => {
-                        // A malformed heartbeat/NMT cannot preserve readiness.
-                        self.heartbeat.fill(None);
-                    }
-                    _ => {}
+                        Ok(Some(Message::Nmt(target, _))) => match target {
+                            NmtTarget::All => self.heartbeat.fill(None),
+                            NmtTarget::Node(node) => {
+                                self.heartbeat[usize::from(node.get() - 1)] = None;
+                            }
+                        },
+                        Err(_) => {
+                            // A malformed heartbeat/NMT cannot preserve readiness.
+                            self.heartbeat.fill(None);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -515,7 +520,10 @@ impl Controller {
                 self.fresh_state(selection, now),
                 Some(Heartbeat::Operational | Heartbeat::PreOperational)
             ) {
-                self.reject("Fresh operational/pre-operational heartbeat lost", scheduler);
+                self.reject(
+                    "Fresh operational/pre-operational heartbeat lost",
+                    scheduler,
+                );
                 continue;
             }
             let node = u32::from(selection.plan.endpoint().node.get());
@@ -742,12 +750,22 @@ mod tests {
         }
 
         fn accept(&mut self, now: u64) -> CanFrame {
-            let (request, frame) = self.bridge.backend().borrow_mut().queued.pop_front().unwrap();
-            self.bridge.backend().borrow_mut().reports.push_back(TxReport {
-                request,
-                at: Instant::now(),
-                result: Ok(()),
-            });
+            let (request, frame) = self
+                .bridge
+                .backend()
+                .borrow_mut()
+                .queued
+                .pop_front()
+                .unwrap();
+            self.bridge
+                .backend()
+                .borrow_mut()
+                .reports
+                .push_back(TxReport {
+                    request,
+                    at: Instant::now(),
+                    result: Ok(()),
+                });
             self.health.tx_accepted += 1;
             self.bridge.pump_reports(&mut self.engine, ms(now));
             frame
@@ -763,7 +781,10 @@ mod tests {
                 frame(0x583, &[0x4f, 0, 0x20, 0, 42, 0, 0, 0]),
                 253,
             );
-            assert_eq!(self.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+            assert_eq!(
+                self.engine.snapshot().canopen.phase,
+                ReadPhase::AwaitingDrain
+            );
             self.tick(254);
         }
     }
@@ -787,7 +808,10 @@ mod tests {
         );
         fixture.tick(255);
         fixture.tick(256);
-        assert_eq!(fixture.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+        assert_eq!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::AwaitingDrain
+        );
         // Driver has drained a newer frame, but the subscriber has not yet
         // delivered that sequence. A driver-empty report alone is insufficient.
         fixture.health.last_received_sequence = Some(fixture.next);
@@ -795,12 +819,18 @@ mod tests {
         fixture.health.submitted_frames += 1;
         fixture.empty_poll();
         fixture.tick(257);
-        assert_eq!(fixture.engine.snapshot().canopen.phase, ReadPhase::AwaitingDrain);
+        assert_eq!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::AwaitingDrain
+        );
         fixture.observe(EventDirection::Rx, frame(0x123, &[1]), 258);
         fixture.tick(259);
         let status = fixture.engine.snapshot();
         let ReadPhase::Verified {
-            bytes, completion, echo, ..
+            bytes,
+            completion,
+            echo,
+            ..
         } = status.canopen.phase
         else {
             panic!("expected verified physical read");
@@ -808,11 +838,26 @@ mod tests {
         assert_eq!(bytes, [42]);
         assert_eq!(completion.response.event.sequence, 2);
         assert_eq!(echo.id.sequence, 1);
-        assert_eq!(status.canopen.plan.unwrap().endpoint().generation, GENERATION);
+        assert_eq!(
+            status.canopen.plan.unwrap().endpoint().generation,
+            GENERATION
+        );
         assert_eq!(status.totals.pending, 0);
-        assert_eq!(status.log.iter().filter(|entry| entry.text.contains("confirmed #")).count(), 1);
-        fixture.engine.apply(TxCommand::CanopenRead(request()), ms(260));
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Verified { .. }));
+        assert_eq!(
+            status
+                .log
+                .iter()
+                .filter(|entry| entry.text.contains("confirmed #"))
+                .count(),
+            1
+        );
+        fixture
+            .engine
+            .apply(TxCommand::CanopenRead(request()), ms(260));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Verified { .. }
+        ));
         assert!(fixture.engine.step(ms(261), 16).is_empty());
     }
 
@@ -820,10 +865,15 @@ mod tests {
     fn stop_all_withdraws_unclaimed_sdo_from_actual_bridge_queue() {
         let mut fixture = Fixture::new();
         fixture.admit();
-        fixture.bridge.apply(&mut fixture.engine, TxCommand::StopAll, ms(251));
+        fixture
+            .bridge
+            .apply(&mut fixture.engine, TxCommand::StopAll, ms(251));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
         assert_eq!(fixture.engine.snapshot().totals.pending, 0);
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Failed(_)
+        ));
         fixture.tick(252);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
     }
@@ -836,11 +886,18 @@ mod tests {
             fixture.empty_poll();
             match case {
                 0 => fixture.loss = 1,
-                1 => fixture.bridge.apply(&mut fixture.engine, TxCommand::Arm(false), ms(255)),
-                _ => fixture.engine.dispose(canexus_core::transmit::DisposeReason::AdapterDisconnected),
+                1 => fixture
+                    .bridge
+                    .apply(&mut fixture.engine, TxCommand::Arm(false), ms(255)),
+                _ => fixture
+                    .engine
+                    .dispose(canexus_core::transmit::DisposeReason::AdapterDisconnected),
             }
             fixture.tick(256);
-            assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+            assert!(matches!(
+                fixture.engine.snapshot().canopen.phase,
+                ReadPhase::Failed(_)
+            ));
         }
     }
 
@@ -853,13 +910,21 @@ mod tests {
             0,
         );
         fixture.start();
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Failed(_)
+        ));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
 
         let mut fixture = Fixture::new();
-        fixture.bridge.apply(&mut fixture.engine, TxCommand::Arm(false), ms(0));
+        fixture
+            .bridge
+            .apply(&mut fixture.engine, TxCommand::Arm(false), ms(0));
         fixture.start();
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Failed(_)
+        ));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
     }
 
@@ -872,7 +937,13 @@ mod tests {
             schedule: Schedule::OneShot,
         };
         fixture.start();
-        fixture.engine.apply(TxCommand::Start { row: 1, job: job.clone() }, ms(0));
+        fixture.engine.apply(
+            TxCommand::Start {
+                row: 1,
+                job: job.clone(),
+            },
+            ms(0),
+        );
         assert!(fixture.engine.row_error(1).is_some());
         fixture.empty_poll();
         fixture.tick(250);
@@ -886,8 +957,13 @@ mod tests {
         fixture.tick(254);
         fixture.empty_poll();
         fixture.tick(255);
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Verified { .. }));
-        fixture.engine.apply(TxCommand::Start { row: 2, job }, ms(256));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Verified { .. }
+        ));
+        fixture
+            .engine
+            .apply(TxCommand::Start { row: 2, job }, ms(256));
         fixture.tick(257);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
         assert_eq!(fixture.engine.snapshot().totals.pending, 0);
@@ -902,6 +978,9 @@ mod tests {
         fixture.tick(250);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
         fixture.tick(3000);
-        assert!(matches!(fixture.engine.snapshot().canopen.phase, ReadPhase::Failed(_)));
+        assert!(matches!(
+            fixture.engine.snapshot().canopen.phase,
+            ReadPhase::Failed(_)
+        ));
     }
 }

@@ -526,9 +526,13 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
-            Panel::Canopen => self
-                .canopen
-                .show(ui, self.canopen_live, self.canopen_capture_active, self.canopen_read, self.tx.as_ref()),
+            Panel::Canopen => self.canopen.show(
+                ui,
+                self.canopen_live,
+                self.canopen_capture_active,
+                self.canopen_read,
+                self.tx.as_ref(),
+            ),
             Panel::Signals => self.signals.show_explorer(ui),
             Panel::Plot => self.signals.show_plot(ui),
             Panel::Send => self

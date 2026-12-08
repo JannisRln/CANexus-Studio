@@ -119,7 +119,13 @@ impl CanopenPanel {
         if self.show_live {
             self.descriptions.poll();
             ui.collapsing("Active SDO read (bench)", |ui| {
-                self.live_read.show(ui, tx, read_status, &self.descriptions, self.live_timeout_ms);
+                self.live_read.show(
+                    ui,
+                    tx,
+                    read_status,
+                    &self.descriptions,
+                    self.live_timeout_ms,
+                );
             });
             crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
             return;

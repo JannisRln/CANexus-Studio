@@ -700,7 +700,8 @@ impl TxEngine {
             TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
             TxCommand::SeqStart { id, def } => {
                 if self.canopen.busy() {
-                    self.sequences.refuse_start(id, "CANopen read owns TX", self.now);
+                    self.sequences
+                        .refuse_start(id, "CANopen read owns TX", self.now);
                     return;
                 }
                 let armed = self.is_armed();
@@ -763,7 +764,10 @@ impl TxEngine {
         let count = budget.min(self.outbox.len());
         let mut emissions = Vec::with_capacity(count);
         for request in self.outbox.drain(..count) {
-            if self.canopen.dispatch(&request, &mut self.scheduler, armed, self.now) {
+            if self
+                .canopen
+                .dispatch(&request, &mut self.scheduler, armed, self.now)
+            {
                 emissions.push(TxEmission {
                     request: request.request,
                     channel: request.channel,
@@ -786,7 +790,10 @@ impl TxEngine {
     /// path with a hardware timestamp; no second Tx event is synthesized.
     pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
         let armed = self.is_armed();
-        if self.canopen.report(request, Ok(()), &mut self.scheduler, armed, at) {
+        if self
+            .canopen
+            .report(request, Ok(()), &mut self.scheduler, armed, at)
+        {
             self.collect_events();
         } else {
             self.confirm_with(request, at, TimestampOrigin::Host);
@@ -803,7 +810,10 @@ impl TxEngine {
     /// Reports that the adapter could not emit the frame.
     pub fn fail(&mut self, request: RequestId, error: TxFailure) {
         let armed = self.is_armed();
-        if self.canopen.report(request, Err(error), &mut self.scheduler, armed, self.now) {
+        if self
+            .canopen
+            .report(request, Err(error), &mut self.scheduler, armed, self.now)
+        {
             self.collect_events();
             return;
         }
