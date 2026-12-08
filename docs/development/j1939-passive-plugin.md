@@ -30,7 +30,7 @@ workers, new dependencies or external ABI changes.
 | REQ-J1939-001 | Header/Pgn validation and round-trip fixtures; baseline CI passed | Latest-head CI, formal acceptance |
 | REQ-J1939-002 | Interleaved and 1785-byte BAM, malformed sequence, resource cap, timeout/loss fixtures; baseline CI passed | Latest-head CI, throughput and wire interoperability |
 | REQ-J1939-003 | NAME inventory, Request PGN, DM1/DM2 lists and bounded diagnostic snapshots | Latest-head CI, additional DM messages |
-| REQ-J1939-004 | Typed factory, explicit registration, lifecycle and isolated instances; offline CLI | Latest-head CI, live project/session subscription |
+| REQ-J1939-004 | Typed factory, lifecycle, offline CLI and authorized live-feed bridge | Latest-head CI, production owner registration and session lifecycle |
 | REQ-J1939-005 | PGN-aware DBC, logical payload decode, offline CLI reports | Latest-head CI, project config, Trace/live/replay, SPN validity, UI |
 | REQ-J1939-006 | Passive RTS/CTS, CTS hold/rewind, EOM ACK, abort and NAME evidence | Latest-head CI, authorized active operations, hardware qualification |
 

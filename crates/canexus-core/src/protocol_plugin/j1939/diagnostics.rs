@@ -118,8 +118,10 @@ impl Inventory {
                 *self.ecus.entry(message.source).or_default().slot(kind) = Some(snapshot);
             }
             Err(_) => {
-                if let Some(ecu) = self.ecus.get_mut(&message.source)
-                    && let Some(previous) = ecu.slot(kind)
+                if let Some(previous) = self
+                    .ecus
+                    .get_mut(&message.source)
+                    .and_then(|ecu| ecu.slot(kind).as_mut())
                 {
                     previous.uncertain = true;
                 }

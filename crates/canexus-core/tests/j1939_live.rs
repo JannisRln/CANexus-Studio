@@ -152,7 +152,9 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
         Permission::ReceiveCapture(SOURCE),
     )
     .unwrap();
-    let feed = host.subscribe_capture(&service, instance, session, SOURCE, 1).unwrap();
+    let feed = host
+        .subscribe_capture(&service, instance, session, SOURCE, 1)
+        .unwrap();
     let Some(StartedProvider::Can(capture)) = service.capture(session) else {
         panic!("expected CAN capture");
     };
@@ -176,10 +178,16 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
     );
     // Keep DT1 queued and overflow DT2. The reported watermark fences DT1.
     input
-        .submit(generation, frame(3, CHANNEL, 0x18ebff01, &[1, 1, 2, 3, 4, 5, 6, 7]))
+        .submit(
+            generation,
+            frame(3, CHANNEL, 0x18ebff01, &[1, 1, 2, 3, 4, 5, 6, 7]),
+        )
         .unwrap();
     input
-        .submit(generation, frame(4, CHANNEL, 0x18ebff01, &[2, 8, 9, 10, 0xff, 0xff, 0xff, 0xff]))
+        .submit(
+            generation,
+            frame(4, CHANNEL, 0x18ebff01, &[2, 8, 9, 10, 0xff, 0xff, 0xff, 0xff]),
+        )
         .unwrap();
     assert_eq!(
         host.poll_capture(&service, instance, feed),
@@ -192,10 +200,7 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
         assert_eq!(seen.report.fenced, 1);
         assert!(seen.uncertain);
     }
-    deliver(
-        &mut host,
-        frame(5, CHANNEL, 0x18f00401, &[9; 8]),
-    );
+    deliver(&mut host, frame(5, CHANNEL, 0x18f00401, &[9; 8]));
     assert_eq!(evidence.lock().unwrap().messages.len(), 2);
     host.revoke(
         &mut service,

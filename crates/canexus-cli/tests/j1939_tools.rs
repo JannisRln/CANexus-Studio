@@ -83,8 +83,12 @@ fn offline_analysis_reports_name_dm1_dm2_and_reassembled_signals() {
     assert!(text.contains("dtc kind=DM2 sa=1 spn=1209 fmi=4"));
     assert!(text.contains("signal pgn=0x0F004 sa=1 name=\"Value\" raw=9 physical=5.5"));
     assert!(text.contains("claim sa=1 name=0x000000000000002A"));
-    assert!(text.contains("diagnostic-snapshot sa=1 kind=Active name=Some(42) count=1 uncertain=false"));
-    assert!(text.contains("diagnostic-snapshot sa=1 kind=PreviouslyActive name=Some(42) count=1 uncertain=false"));
+    assert!(
+        text.contains("diagnostic-snapshot sa=1 kind=Active name=Some(42) count=1 uncertain=false")
+    );
+    assert!(text.contains(
+        "diagnostic-snapshot sa=1 kind=PreviouslyActive name=Some(42) count=1 uncertain=false"
+    ));
     assert!(!text.contains("claim sa=2 "));
     assert!(text.contains("summary selected=6 messages=4 invalid=0 skipped=0"));
     assert_eq!(fs::read_to_string(log).unwrap(), LOG);

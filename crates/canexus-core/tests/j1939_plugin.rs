@@ -497,7 +497,6 @@ fn name_fields_and_claim_inventory_track_conflicts_and_loss() {
     assert!(monitor.claim(254).is_none());
 }
 
-
 #[test]
 fn diagnostic_inventory_keeps_dm1_and_dm2_independent_and_loss_aware() {
     let mut monitor = Monitor::new(config()).unwrap();
@@ -513,7 +512,10 @@ fn diagnostic_inventory_keeps_dm1_and_dm2_independent_and_loss_aware() {
     assert_eq!(dm1.last.id, active.id);
     assert_eq!(dm1.age(ms(8)), Some(ms(6)));
     assert_eq!(dm1.dtcs()[0].spn, 1208);
-    assert_eq!(ecu.previously_active.as_ref().unwrap().dtcs()[0].spn, 1209);
+    assert_eq!(
+        ecu.previously_active.as_ref().unwrap().dtcs()[0].spn,
+        1209
+    );
     monitor.note_loss_through(4);
     let ecu = monitor.diagnostics().ecu(1).unwrap();
     assert!(ecu.active.as_ref().unwrap().uncertain);
@@ -555,7 +557,6 @@ fn diagnostic_inventory_does_not_reassign_evidence_to_new_name() {
     assert_eq!(dm1.dtcs()[0].spn, 2);
     assert!(!dm1.uncertain);
 }
-
 
 #[test]
 fn directed_cts_rewind_replaces_suffix_before_ack() {
