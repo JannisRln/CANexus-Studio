@@ -4,6 +4,8 @@
 //! threads. Process isolation is not a security sandbox: only trusted scripts
 //! and locally selected interpreters may be launched. No device API is exposed.
 
+pub mod test_runner;
+
 use crate::app_service::ErrorKind;
 use crate::project_path::{ProjectPathContext, ProjectPathError};
 use crate::script_ipc::{Binding, Bridge, ScriptAccess};
@@ -14,9 +16,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, TrySendError},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use test_runner::{TestLimits, TestPhase, TestReport, TestRun};
 
 /// Maximum number of retained sessions, including finished sessions.
 pub const MAX_SCRIPT_SESSIONS: usize = 16;
@@ -38,6 +41,7 @@ pub enum ScriptState {
     Running,
     Exited { success: bool, code: Option<i32> },
     Cancelled,
+    TimedOut,
 }
 
 /// Independent, bounded output streams.
@@ -65,6 +69,7 @@ pub enum ScriptError {
     StillActive,
     InvalidInterpreter,
     InvalidScript,
+    InvalidTestLimits,
     ProjectPath(ProjectPathError),
     Service(ErrorKind),
     Io(io::Error),
@@ -139,6 +144,7 @@ struct ScriptWorker {
     stdout: OutputReader,
     stderr: OutputReader,
     bridge: Option<Bridge>,
+    tests: Option<Arc<Mutex<TestRun>>>,
 }
 
 fn exited(status: ExitStatus) -> ScriptState {
@@ -153,6 +159,11 @@ impl ScriptWorker {
         if self.state == ScriptState::Running {
             if let Some(status) = self.child.try_wait()? {
                 self.state = exited(status);
+                self.test_exit(status.success());
+            } else if self.tests.as_ref().is_some_and(|tests| {
+                tests.lock().is_ok_and(|tests| tests.expired())
+            }) {
+                return self.terminate(ScriptState::TimedOut);
             }
         }
         if self.state != ScriptState::Running {
@@ -163,23 +174,45 @@ impl ScriptWorker {
         Ok(self.state)
     }
 
-    fn stop(&mut self) -> io::Result<ScriptState> {
-        if self.poll()? == ScriptState::Running {
-            if let Err(error) = self.child.kill() {
-                if let Some(status) = self.child.try_wait()? {
-                    self.state = exited(status);
-                    if let Some(bridge) = &self.bridge {
-                        bridge.close();
-                    }
-                    return Ok(self.state);
-                }
+    fn test_exit(&self, success: bool) {
+        if let Some(tests) = &self.tests {
+            if let Ok(mut tests) = tests.lock() {
+                tests.process_exit(success);
+            }
+        }
+    }
+
+    fn terminate(&mut self, state: ScriptState) -> io::Result<ScriptState> {
+        if let Err(error) = self.child.kill() {
+            if let Some(status) = self.child.try_wait()? {
+                self.state = exited(status);
+                self.test_exit(status.success());
+            } else {
                 return Err(error);
             }
+        } else {
             self.child.wait()?;
-            self.state = ScriptState::Cancelled;
-            if let Some(bridge) = &self.bridge {
-                bridge.close();
+            self.state = state;
+            if let Some(tests) = &self.tests {
+                if let Ok(mut tests) = tests.lock() {
+                    let (phase, detail) = if state == ScriptState::TimedOut {
+                        (TestPhase::TimedOut, "test deadline exceeded")
+                    } else {
+                        (TestPhase::Cancelled, "cancelled by owner")
+                    };
+                    tests.interrupt(phase, detail);
+                }
             }
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.close();
+        }
+        Ok(self.state)
+    }
+
+    fn stop(&mut self) -> io::Result<ScriptState> {
+        if self.poll()? == ScriptState::Running {
+            return self.terminate(ScriptState::Cancelled);
         }
         Ok(self.state)
     }
@@ -198,6 +231,12 @@ impl Drop for ScriptWorker {
         // Do not join a pipe reader here: a descendant may still hold the pipe.
         // Dropping its receiver makes the reader exit on its next successful read.
     }
+}
+
+enum LaunchMode {
+    Plain,
+    Managed(ScriptAccess),
+    Tests(ScriptAccess, TestLimits),
 }
 
 /// Bounded collection of independently owned Python processes.
@@ -224,7 +263,7 @@ impl ScriptEngine {
         interpreter: &Path,
         approval: LaunchApproval,
     ) -> Result<u32, ScriptError> {
-        self.start_inner(id, project, script, interpreter, approval, None)
+        self.start_inner(id, project, script, interpreter, approval, LaunchMode::Plain)
     }
 
     /// Starts a trusted script with a host-owned, read-only Python API.
@@ -239,7 +278,37 @@ impl ScriptEngine {
         approval: LaunchApproval,
         access: ScriptAccess,
     ) -> Result<u32, ScriptError> {
-        self.start_inner(id, project, script, interpreter, approval, Some(access))
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Managed(access),
+        )
+    }
+
+    /// Starts an explicitly approved file of Python test functions with the
+    /// same scoped SDK as ordinary scripts. Poll regularly on a control worker
+    /// to enforce the host-selected deadlines and reap the process.
+    pub fn start_tests(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        access: ScriptAccess,
+        limits: TestLimits,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Tests(access, limits),
+        )
     }
 
     fn start_inner(
@@ -249,7 +318,7 @@ impl ScriptEngine {
         script: &str,
         interpreter: &Path,
         approval: LaunchApproval,
-        access: Option<ScriptAccess>,
+        mode: LaunchMode,
     ) -> Result<u32, ScriptError> {
         if approval != LaunchApproval::TrustedScript {
             return Err(ScriptError::NotApproved);
@@ -272,21 +341,51 @@ impl ScriptEngine {
             return Err(ScriptError::InvalidScript);
         }
 
+        let (access, tests) = match mode {
+            LaunchMode::Plain => (None, None),
+            LaunchMode::Managed(access) => (Some(access), None),
+            LaunchMode::Tests(access, limits) => {
+                if !limits.valid() {
+                    return Err(ScriptError::InvalidTestLimits);
+                }
+                let relative = path
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or(ScriptError::InvalidScript)?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let tests = Arc::new(Mutex::new(TestRun::new(relative, limits)));
+                (Some(access), Some(tests))
+            }
+        };
+
         // Preserve the supplied interpreter path, including venv symlinks.
         let binding = access
-            .map(Binding::connect)
+            .map(|access| Binding::connect(access, tests.clone()))
             .transpose()
             .map_err(ScriptError::Service)?;
         let mut command = Command::new(interpreter);
         command.args(["-E", "-B", "-u"]);
         if binding.is_some() {
-            command.args(["-I", "-c", include_str!("script_engine/worker.py")]);
+            let bootstrap = if tests.is_some() {
+                concat!(
+                    include_str!("script_engine/worker.py"),
+                    "\n",
+                    include_str!("script_engine/test_worker.py")
+                )
+            } else {
+                include_str!("script_engine/worker.py")
+            };
+            command.args(["-I", "-c", bootstrap]);
             command.stdin(Stdio::piped());
         } else {
             command.stdin(Stdio::null());
         }
+        command.arg(path);
+        if tests.is_some() {
+            command.arg("--canexus-tests");
+        }
         let mut child = command
-            .arg(path)
             .current_dir(root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -330,12 +429,14 @@ impl ScriptEngine {
                 stdout,
                 stderr,
                 bridge,
+                tests,
             },
         );
         Ok(pid)
     }
 
-    /// Polls process completion without waiting for the script or its output.
+    /// Polls completion; an expired test deadline kills and reaps its child.
+    /// Call on the control worker, never on a GUI or capture thread.
     pub fn poll(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
         Ok(self
             .sessions
@@ -382,6 +483,21 @@ impl ScriptEngine {
             .ok_or(ScriptError::UnknownSession)?
             .output(stream)
             .status())
+    }
+
+    /// Returns a structured test snapshot, or None for an ordinary script.
+    pub fn test_report(&self, id: u64) -> Result<Option<TestReport>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        worker
+            .tests
+            .as_ref()
+            .map(|tests| {
+                tests
+                    .lock()
+                    .map(|tests| tests.snapshot())
+                    .map_err(|_| ScriptError::Io(io::Error::other("test report poisoned")))
+            })
+            .transpose()
     }
 
     /// Returns whether IPC failed, or None for a plain worker.

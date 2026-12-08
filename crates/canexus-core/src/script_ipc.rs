@@ -12,6 +12,7 @@ use crate::dbc::{
     DbcCatalog,
 };
 use crate::event::{ChannelId, EventDirection, Observed};
+use crate::script_engine::test_runner::TestRun;
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
 use serde::Deserialize;
@@ -64,10 +65,14 @@ pub(super) struct Binding {
     closed: AtomicBool,
     events: Mutex<Vec<CanEvents>>,
     requires_channel: bool,
+    tests: Option<Arc<Mutex<TestRun>>>,
 }
 
 impl Binding {
-    pub(super) fn connect(access: ScriptAccess) -> Result<Self, ErrorKind> {
+    pub(super) fn connect(
+        access: ScriptAccess,
+        tests: Option<Arc<Mutex<TestRun>>>,
+    ) -> Result<Self, ErrorKind> {
         if access
             .session
             .is_some_and(|s| s.project() != access.project)
@@ -147,6 +152,7 @@ impl Binding {
             closed: AtomicBool::new(false),
             events: Mutex::new(events),
             requires_channel,
+            tests,
         })
     }
 
@@ -281,6 +287,16 @@ impl Binding {
     fn execute(&self, request: &Request) -> Result<Value, &'static str> {
         if request.version != IPC_VERSION {
             return Err("incompatible_version");
+        }
+        if request.method.starts_with("test_") {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("unknown_client");
+            }
+            let tests = self.tests.as_ref().ok_or("unsupported_method")?;
+            return tests
+                .lock()
+                .map_err(|_| "unavailable")?
+                .request(&request.method, request.params.clone());
         }
         match request.method.as_str() {
             "ping" => {

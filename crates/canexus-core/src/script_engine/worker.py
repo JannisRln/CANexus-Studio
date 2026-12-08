@@ -314,6 +314,8 @@ sdk.run = run
 sys.modules["canexus"] = sdk
 
 script = sys.argv[1]
+_test_mode = len(sys.argv) == 3 and sys.argv[2] == "--canexus-tests"
 sys.argv = [script]
-sys.path.insert(0, os.path.dirname(script))
-runpy.run_path(script, run_name="__main__")
+if not _test_mode:
+    sys.path.insert(0, os.path.dirname(script))
+    runpy.run_path(script, run_name="__main__")
