@@ -1,6 +1,6 @@
 //! Job specifications and their sans-IO runtime state machines.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::{ns, InvalidJob, TxConfig, TxError};
 use crate::{
@@ -265,6 +265,7 @@ pub(crate) struct Periodic {
     slot: u64,
     slots: Option<u64>,
     signal: Option<SignalState>,
+    pattern: Option<Arc<[CanFrame]>>,
 }
 
 pub(crate) struct Sequence {
@@ -293,6 +294,7 @@ impl Runtime {
                     slot: 0,
                     slots: Some(1),
                     signal: None,
+                    pattern: None,
                 }),
                 TxJobKind::OneShot,
             ),
@@ -311,6 +313,7 @@ impl Runtime {
                     slot: 0,
                     slots: repetitions.map(u64::from),
                     signal: None,
+                    pattern: None,
                 }),
                 TxJobKind::Cyclic,
             ),
@@ -340,6 +343,7 @@ impl Runtime {
                         slot: 0,
                         slots: repetitions.map(u64::from),
                         signal: Some(signal),
+                        pattern: None,
                     }),
                     TxJobKind::SignalDriven,
                 )
@@ -354,6 +358,18 @@ impl Runtime {
                 TxJobKind::Sequence,
             ),
         })
+    }
+
+    /// Installs the prevalidated, nonempty pattern of a cyclic job.
+    pub(crate) fn set_pattern(&mut self, frames: Arc<[CanFrame]>) {
+        if let Self::Periodic(p) = self {
+            debug_assert!(!frames.is_empty());
+            p.pattern = Some(frames);
+        }
+    }
+
+    pub(crate) fn is_generator(&self) -> bool {
+        matches!(self, Self::Periodic(p) if p.pattern.is_some())
     }
 
     /// Next time this job needs attention, in ns.
@@ -459,7 +475,11 @@ impl Periodic {
                 out.skipped = skip;
             }
         }
-        out.frame = Some((self.channel, self.frame, self.next_due));
+        let frame = match &self.pattern {
+            Some(frames) => frames[(self.slot % frames.len() as u64) as usize],
+            None => self.frame,
+        };
+        out.frame = Some((self.channel, frame, self.next_due));
         self.slot += 1;
         self.next_due = self.next_due.saturating_add(self.period);
         out.completed = self.slots.is_some_and(|slots| self.slot >= slots);

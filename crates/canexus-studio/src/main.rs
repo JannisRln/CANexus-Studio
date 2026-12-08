@@ -3444,7 +3444,10 @@ impl App {
             spill,
             source,
         ) {
-            Ok(capture) => self.capture = Some(capture),
+            Ok(capture) => {
+                self.plugins.set_capture(Some(capture.service()));
+                self.capture = Some(capture);
+            }
             Err(error) => self.error = Some(format!("Unable to start capture: {error}")),
         }
     }
@@ -4264,6 +4267,7 @@ impl eframe::App for App {
                 self.canopen_read = capture.tx().canopen_status();
             }
             self.capture = None;
+            self.plugins.set_capture(None);
         }
         let capture_running = self.capture.as_ref().is_some_and(|c| !c.is_stopping());
         if let Some(change) = self.recording.tick(self.capture.is_some()) {

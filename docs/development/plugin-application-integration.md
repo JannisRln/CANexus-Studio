@@ -52,3 +52,29 @@ branches are not modified by the controller/CLI increment.
 ## Desktop manager
 
 The existing desktop toolbar has a Plugins button. Successful project loads provide the exact dependency declarations to the manager, disconnect old sessions and fence late scan results. The owner selects existing absolute package root, local approval file and private stage/state directory outside and separate from the ECU checkout. Explicit scan displays availability, compatible release, exact metadata fingerprint and approval. Activation requires independent trust confirmation, re-resolves the declared dependency and compares the displayed pin before loading; no auto-start. The manager renders actual native panel descriptions and calls commands asynchronously. Multiple independent views of one plugin can be opened, hidden, reopened, removed and saved explicitly. A local snapshot filename is derived from the canonical project-file identity and plugin ID, loaded/saved off the UI thread through atomic temporary-file replacement. No plugin-specific path is interpreted as a filesystem path. A single native plugin session at a time; the manager itself is an egui window, not yet a Craft docking contribution. Shared main/project UI insertions are narrow and layout schema untouched while #251/#247 are active. No XCP/CANopen code changes. Owner creates/protects the directories and approvals independently. No sandbox, timeout kill or automatic state save. Existing UI tests do not exercise an external panel window; dedicated native acceptance remains open.
+
+## Shared live capture service (DEV-017 follow-up)
+
+The native panel controller can borrow the live application's project service
+through the internal Rust `ServiceAccess` owner contract. The desktop binds
+only to the capture started under the current loaded project; a project
+change invalidates that link even if an old capture is still draining.
+Capture start and final stop retire existing panel controllers. Reactivation
+is explicit, and no permissions are inherited.
+
+The bridge takes the capture-service mutex only for client connection,
+validation or dispatch, never across native loading, invocation or teardown.
+Host validation runs before and after each command, so replies from retired
+clients are discarded and the output buffer is cleared. The shared service
+records the plugin client alongside other capture clients. Closing a panel
+disconnects only that client; it cannot close the capture project.
+
+The existing command-only manifest restriction remains. With no capture the
+controller still uses an isolated no-grant offline service. This does not
+yet implement a persistent project-wide service owner, native capture feeds
+in the desktop manager, native TX, or SDK stabilization. Untrusted plugins
+are not sandboxed. A hung in-process callback remains unkillable; the bounded
+worker slots remain in effect. GUI and core regression tests cover service
+identity, no inherited grants, stop fencing and late reply rejection.
+Windows/Linux workspace and native CI must pass before integration; no local
+Rust checks are claimed.
