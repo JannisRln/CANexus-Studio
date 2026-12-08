@@ -1,0 +1,174 @@
+use canexus_project::{
+    parse_definition, DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition,
+    WorkspacePage,
+};
+
+const PROJECT: &str = "schema_version = 1\n[project]\nname = \"ECU\"\n";
+
+fn widget(id: &str, kind: &str, configuration: &str) -> WidgetInstance {
+    WidgetInstance {
+        id: id.into(),
+        kind: kind.into(),
+        title: id.into(),
+        configuration_version: 1,
+        configuration: configuration.into(),
+    }
+}
+
+fn page() -> WorkspacePage {
+    WorkspacePage {
+        id: "analysis".into(),
+        name: "Analysis".into(),
+        floating: false,
+        root: Some("split".into()),
+        widgets: vec![
+            widget("trace-a", "builtin.trace", "channel = \"CAN1\""),
+            widget("trace-b", "builtin.trace", "channel = \"CAN2\""),
+            widget("monitor", "builtin.canopen.monitor", ""),
+            widget("custom", "vendor.unknown", "value = \"ä\""),
+        ],
+        nodes: vec![
+            DockNode::Split {
+                id: "split".into(),
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 600,
+                first: "left".into(),
+                second: "right".into(),
+            },
+            DockNode::Tabs {
+                id: "left".into(),
+                widgets: vec!["trace-a".into(), "trace-b".into()],
+                active: 1,
+            },
+            DockNode::Tabs {
+                id: "right".into(),
+                widgets: vec!["monitor".into()],
+                active: 0,
+            },
+            DockNode::Tabs {
+                id: "detached".into(),
+                widgets: vec!["custom".into()],
+                active: 0,
+            },
+        ],
+        floating_groups: vec![FloatingGroup {
+            root: "detached".into(),
+            width: 800,
+            height: 600,
+        }],
+    }
+}
+
+fn calibration() -> WorkspacePage {
+    WorkspacePage {
+        id: "calibration".into(),
+        name: "XCP calibration".into(),
+        floating: true,
+        root: Some("tabs".into()),
+        widgets: vec![widget("xcp-a", "builtin.xcp.calibration", "")],
+        nodes: vec![DockNode::Tabs {
+            id: "tabs".into(),
+            widgets: vec!["xcp-a".into()],
+            active: 0,
+        }],
+        floating_groups: Vec::new(),
+    }
+}
+
+#[test]
+fn legacy_project_has_no_workspace() {
+    let (definition, diagnostics) = parse_definition(PROJECT).unwrap();
+    assert!(diagnostics.is_empty());
+    assert!(definition.workspace.is_none());
+}
+
+#[test]
+fn multi_page_round_trip_preserves_instances_and_unknown_providers() {
+    let (mut definition, _) = parse_definition(PROJECT).unwrap();
+    let workspace =
+        WorkspaceDefinition::new("calibration".into(), vec![page(), calibration()]).unwrap();
+    definition.workspace = Some(workspace.clone());
+    let text = definition.to_toml_string();
+    let (loaded, diagnostics) = parse_definition(&text).unwrap();
+    assert!(diagnostics.is_empty());
+    assert_eq!(loaded.workspace.as_ref(), Some(&workspace));
+    assert_eq!(loaded.to_toml_string(), text);
+}
+
+#[test]
+fn invalid_topology_is_rejected() {
+    let mut invalid = page();
+    invalid.nodes[0] = DockNode::Split {
+        id: "split".into(),
+        axis: DockAxis::Vertical,
+        ratio_per_mille: 500,
+        first: "split".into(),
+        second: "right".into(),
+    };
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![invalid]).is_err());
+
+    let mut invalid = page();
+    invalid.floating_groups.clear();
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![invalid]).is_err());
+
+    let mut invalid = page();
+    invalid.nodes[2] = DockNode::Tabs {
+        id: "right".into(),
+        widgets: vec!["trace-a".into(), "monitor".into()],
+        active: 0,
+    };
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![invalid]).is_err());
+
+    let mut invalid = page();
+    invalid.nodes[1] = DockNode::Tabs {
+        id: "left".into(),
+        widgets: vec!["trace-a".into(), "trace-b".into()],
+        active: 2,
+    };
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![invalid]).is_err());
+}
+
+#[test]
+fn duplicate_instances_across_pages_and_unknown_active_page_are_rejected() {
+    let mut duplicate = calibration();
+    duplicate.widgets[0].id = "trace-a".into();
+    if let DockNode::Tabs { widgets, .. } = &mut duplicate.nodes[0] {
+        widgets[0] = "trace-a".into();
+    }
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![page(), duplicate]).is_err());
+    assert!(WorkspaceDefinition::new("missing".into(), vec![page()]).is_err());
+}
+
+#[test]
+fn newer_schema_and_unknown_fields_are_refused() {
+    let newer = format!("{PROJECT}\n[workspace]\nschema_version = 2\n");
+    assert!(parse_definition(&newer).is_err());
+    let unknown =
+        format!("{PROJECT}\n[workspace]\nschema_version = 1\nunknown = true\n");
+    assert!(parse_definition(&unknown).is_err());
+}
+
+#[test]
+fn independent_project_files_load_their_own_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let a = a.join("canexus.toml");
+    let b = b.join("canexus.toml");
+    let (mut definition, _) = parse_definition(PROJECT).unwrap();
+    definition.workspace = Some(WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap());
+    let first = definition.to_toml_string();
+    std::fs::write(&a, &first).unwrap();
+    definition.workspace =
+        Some(WorkspaceDefinition::new("calibration".into(), vec![calibration()]).unwrap());
+    let second = definition.to_toml_string();
+    std::fs::write(&b, &second).unwrap();
+    let one = canexus_project::load(&a).unwrap().definition.workspace.unwrap();
+    let two = canexus_project::load(&b).unwrap().definition.workspace.unwrap();
+    assert_eq!(one.active_page(), "analysis");
+    assert_eq!(two.active_page(), "calibration");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), first);
+    assert_eq!(std::fs::read_to_string(b).unwrap(), second);
+}

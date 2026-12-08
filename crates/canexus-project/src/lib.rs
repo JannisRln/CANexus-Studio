@@ -17,6 +17,7 @@ mod input;
 mod parse;
 mod plugin_requirements;
 mod revision;
+mod workspace;
 
 use std::fmt;
 use std::fs;
@@ -45,6 +46,11 @@ pub use plugin_requirements::{
 };
 pub use revision::{
     FileRevision, ResourceChange, ResourceRevision, ResourceWatch, RevisionedInput,
+};
+
+pub use workspace::{
+    DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition, WorkspacePage,
+    MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
 };
 
 /// Largest accepted project file in bytes (1 MiB).
