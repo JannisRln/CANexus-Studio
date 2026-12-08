@@ -127,6 +127,7 @@ struct Marker {
     segments: u64,
     recorded: u64,
     bytes: u64,
+    bus_events: Option<u64>,
 }
 
 /// An ordered view of a rolled recording directory.
@@ -168,9 +169,12 @@ fn read_marker(path: &Path) -> Result<String, io::ErrorKind> {
 
 fn parse_marker(text: &str) -> Option<Marker> {
     let mut lines = text.lines();
-    if lines.next()? != MARKER_VERSION {
-        return None;
-    }
+    let has_bus_events = match lines.next()? {
+        MARKER_VERSION => false,
+        "canexus-recording-v2" => true,
+        _ => return None,
+    };
+    let mut bus_events = None;
     let (mut segments, mut recorded, mut bytes) = (None, None, None);
     for line in lines {
         let (key, value) = line.split_once('=')?;
@@ -179,10 +183,15 @@ fn parse_marker(text: &str) -> Option<Marker> {
             "segments" => segments = Some(value),
             "recorded" => recorded = Some(value),
             "bytes" => bytes = Some(value),
+            "bus_events" if has_bus_events && bus_events.is_none() => bus_events = Some(value),
             _ => {}
         }
     }
+    if has_bus_events != bus_events.is_some() {
+        return None;
+    }
     Some(Marker {
+        bus_events,
         segments: segments?,
         recorded: recorded?,
         bytes: bytes?,
@@ -282,6 +291,9 @@ impl SegmentSet {
             });
         }
         if let Some(marker) = marker {
+            if super::bus_events::companion_count(directory).ok() != Some(marker.bus_events) {
+                issues.push(SegmentIssue::UnsupportedEntry { name: super::bus_events::NAME.into() });
+            }
             let found = sealed.len() as u64;
             if marker.segments >= expected {
                 // Trailing segments after the highest present number.

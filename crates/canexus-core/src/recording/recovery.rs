@@ -406,6 +406,8 @@ pub struct CompletionCounts {
     pub filtered: u64,
     /// Combined length of sealed segment files, including headers.
     pub bytes: u64,
+    /// Number of typed bus events in the companion, if present.
+    pub bus_events: Option<u64>,
 }
 
 /// Status of a directory created by the rolling recorder.
@@ -494,6 +496,9 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
             report.unexpected_entries = checked_add(report.unexpected_entries, 1)?;
             continue;
         };
+        if matches!(name, super::bus_events::NAME | super::bus_events::PENDING) && kind.is_file() {
+            continue;
+        }
         if name == "recording.complete" {
             marker_present = true;
             if kind.is_file() {
@@ -543,6 +548,7 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
                 && report.damaged_segments == 0
                 && report.pending_segments == 0
                 && report.unexpected_entries == 0
+                && super::bus_events::companion_count(directory).ok() == Some(marker.bus_events)
         });
         report.state = if matches {
             RunState::Committed
@@ -581,9 +587,11 @@ fn read_marker(path: &Path) -> io::Result<Option<CompletionCounts>> {
 
 fn parse_marker(text: &str) -> Option<CompletionCounts> {
     let mut lines = text.strip_suffix('\n')?.split('\n');
-    if lines.next()? != "canexus-recording-v1" {
-        return None;
-    }
+    let has_bus_events = match lines.next()? {
+        "canexus-recording-v1" => false,
+        "canexus-recording-v2" => true,
+        _ => return None,
+    };
     let mut read = |key| -> Option<u64> {
         let value = lines.next()?.strip_prefix(key)?;
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -596,6 +604,7 @@ fn parse_marker(text: &str) -> Option<CompletionCounts> {
         recorded: read("recorded=")?,
         filtered: read("filtered=")?,
         bytes: read("bytes=")?,
+        bus_events: if has_bus_events { Some(read("bus_events=")?) } else { None },
     };
     lines.next().is_none().then_some(counts)
 }
