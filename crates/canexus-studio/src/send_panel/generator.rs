@@ -123,9 +123,11 @@ impl WaveEdit {
                     if values.len() >= MAX_GENERATOR_SLOTS as usize {
                         return Err("Too many samples".into());
                     }
-                    values.push(token.parse::<f64>().map_err(|_| {
-                        format!("Invalid sample for {}: {token}", self.name)
-                    })?);
+                    values.push(
+                        token
+                            .parse::<f64>()
+                            .map_err(|_| format!("Invalid sample for {}: {token}", self.name))?,
+                    );
                 }
                 Waveform::Samples(values)
             }
@@ -145,7 +147,9 @@ impl WaveEdit {
                 .selected_text(self.kind.label())
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
-                        changed |= ui.selectable_value(&mut self.kind, kind, kind.label()).changed();
+                        changed |= ui
+                            .selectable_value(&mut self.kind, kind, kind.label())
+                            .changed();
                     }
                 });
             let fields = match self.kind {
@@ -158,10 +162,14 @@ impl WaveEdit {
             };
             if let Some((first, second)) = fields {
                 ui.label(first);
-                changed |= ui.add(egui::DragValue::new(&mut self.a).speed(0.1)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.a).speed(0.1))
+                    .changed();
                 if let Some(second) = second {
                     ui.label(second);
-                    changed |= ui.add(egui::DragValue::new(&mut self.b).speed(0.1)).changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut self.b).speed(0.1))
+                        .changed();
                 }
             } else {
                 changed |= ui
@@ -173,9 +181,19 @@ impl WaveEdit {
                     .changed();
             }
             if matches!(self.kind, Kind::Step | Kind::Square) {
-                ui.label(if self.kind == Kind::Step { "Step slot" } else { "High slots" });
-                let max = if self.kind == Kind::Step { slots - 1 } else { slots };
-                changed |= ui.add(egui::DragValue::new(&mut self.at).range(0..=max)).changed();
+                ui.label(if self.kind == Kind::Step {
+                    "Step slot"
+                } else {
+                    "High slots"
+                });
+                let max = if self.kind == Kind::Step {
+                    slots - 1
+                } else {
+                    slots
+                };
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.at).range(0..=max))
+                    .changed();
             }
             ui.label("Phase slots");
             changed |= ui
@@ -451,14 +469,20 @@ fn binding_current(row: &SendRow, library: &DbcLibrary) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dbc_library::{import_text, ChannelScope, DEMO_DBC}, send_model::DbcBinding};
+    use crate::{
+        dbc_library::{import_text, ChannelScope, DEMO_DBC},
+        send_model::DbcBinding,
+    };
 
     #[test]
     fn sampled_input_is_parsed_and_invalid_text_is_reported() {
         let mut edit = WaveEdit::new("A".into(), "V".into(), 1.0);
         edit.kind = Kind::Samples;
         edit.samples = "1, 2; 3\n4".into();
-        assert_eq!(edit.waveform().unwrap().waveform, Waveform::Samples(vec![1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(
+            edit.waveform().unwrap().waveform,
+            Waveform::Samples(vec![1.0, 2.0, 3.0, 4.0])
+        );
         edit.samples = "1, nope".into();
         assert!(edit.waveform().is_err());
     }
@@ -469,9 +493,10 @@ mod tests {
         let id = library.allocate_id();
         let entry = import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap();
         let message = &entry.messages[0];
-        let row = SendRow::from_dbc(1, DbcBinding::new(
-            "demo".into(), message.can_id, Arc::clone(&message.message),
-        ));
+        let row = SendRow::from_dbc(
+            1,
+            DbcBinding::new("demo".into(), message.can_id, Arc::clone(&message.message)),
+        );
         library.add(entry, ChannelScope::All).unwrap();
         assert!(binding_current(&row, &library));
         library.set_enabled(id, false);

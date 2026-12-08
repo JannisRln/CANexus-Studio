@@ -459,8 +459,13 @@ impl SendPanel {
             .rows
             .get(&row.id)
             .is_some_and(|status| status.state == RowState::Running);
-        if !running || row.mode != SendMode::Cyclic
-            || self.status.active.iter().any(|job| job.row == row.id && job.generator)
+        if !running
+            || row.mode != SendMode::Cyclic
+            || self
+                .status
+                .active
+                .iter()
+                .any(|job| job.row == row.id && job.generator)
         {
             return;
         }
@@ -551,7 +556,9 @@ impl SendPanel {
                     }
                 }
                 ui.separator();
-                let command = self.generator.show(ui, link, library, &self.rows, self.armed, &self.status);
+                let command =
+                    self.generator
+                        .show(ui, link, library, &self.rows, self.armed, &self.status);
                 if let (Some(link), Some(command)) = (link, command) {
                     self.send(link, command);
                 }
