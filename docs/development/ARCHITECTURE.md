@@ -18,7 +18,7 @@ The Rust workspace contains:
 |---|---|
 | `crates/canexus-core` | Headless typed CAN/CAN-FD models, timestamp/source/event primitives, deterministic virtual CAN, bounded generic batch ingress and bounded source-local RAM Trace history/query, virtual capture sessions, DBC interpretation priority, numeric sample statistics and clock correlation |
 | `crates/canexus-cli` | Headless `virtual-trace` command runs virtual capture through bounded RAM Trace and reports accepted, received and retained frames plus loss counters. Other capture and analysis command paths remain open. [CLI usage](../../README.md#headless-virtual-trace) |
-| `examples/craft-desktop` (`canexus-studio`) | Native egui/eframe host with Craft workspace integration, virtual capture controls, Trace and Inspector. The desktop preview is built and packaged from the root workspace. |
+| `crates/canexus-studio` (`canexus-studio`) | Native egui/eframe host with Craft workspace integration, virtual capture controls, Trace and Inspector. The desktop preview is built and packaged from the root workspace. |
 
 The current source code does not include a physical HAL, production recorder, protocol engines, central measurement engine, general application service facade or stable external plugin ABI. Successful Rust CI must not be confused with interactive GUI/hardware validation.
 
