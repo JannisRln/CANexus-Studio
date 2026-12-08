@@ -74,3 +74,17 @@ Loss marks all retained claims uncertain. The inventory is not proof of
 presence or a complete arbitration engine; it does not transmit claims.
 The NAME field fixture and conflict/move/loss fixture cover part of
 REQ-J1939-003/006. No requirement status promoted.
+
+## PGN-based DBC interpretation
+
+Explicitly supplied J1939 DBC sources are indexed by canonical PGN, preserving
+source priority, disabled sources, original DBC identifier and observation
+provenance. Multiple definitions for one PGN within a single source fail
+closed. Standard CAN IDs and extended data pages are rejected. The existing
+exact-ID catalog remains unchanged. Shared DBC extraction now supports a
+logical byte slice, so multiplexing/scaling can decode reassembled payloads
+without inventing a frame, CAN FD DLC or timestamp. Existing DBC parser
+limits (64 addressable bytes) remain; full 1785-byte signal definitions and
+SAE SPN-specific validity/metadata require further work. Three new fixtures
+cover PDU1 lookup, ordering, foreign routes, BAM beyond byte seven and
+ambiguous definitions. REQ-J1939-005 remains partial.

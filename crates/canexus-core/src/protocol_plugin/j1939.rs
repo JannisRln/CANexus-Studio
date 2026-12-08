@@ -3,6 +3,8 @@
 //! The owner supplies ordered observations, monotonic elapsed time and loss
 //! notifications. This module never opens hardware or transmits frames.
 
+pub mod dbc;
+
 use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
 use crate::{
     can::{CanFormat, CanFrame, CanId},
