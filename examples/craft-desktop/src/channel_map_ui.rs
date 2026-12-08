@@ -213,7 +213,7 @@ impl Draft {
     fn select_vector(&mut self, row: &ChannelRow) {
         self.backend = "vector".into();
         self.device = row.device.device_id.to_string();
-        self.channel = row.device.controller.to_string();
+        self.channel = format!("controller:{}", row.device.controller);
     }
 
     /// Validated selector; an empty channel field means the whole device.
@@ -595,7 +595,7 @@ fn vector_picker(
                     ui.selectable_label(
                         draft.backend == "vector"
                             && draft.device == row.device.device_id.to_string()
-                            && draft.channel == row.device.controller.to_string(),
+                            && draft.channel == format!("controller:{}", row.device.controller),
                         label,
                     )
                 });
@@ -674,7 +674,7 @@ mod tests {
         draft.select_vector(&row);
         assert_eq!(
             draft.selector().unwrap(),
-            DeviceSelector::new("vector", "4711", Some("2")).unwrap()
+            DeviceSelector::new("vector", "4711", Some("controller:2")).unwrap()
         );
     }
 

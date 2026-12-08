@@ -1055,10 +1055,12 @@ fn project_channels(
             .filter(|value| value.to_string() == mapping.device())
             .ok_or_else(|| format!("{name}: specify a decimal Vector device serial"))?;
         let controller = hardware_channel
-            .parse::<u32>()
-            .ok()
-            .filter(|value| value.to_string() == hardware_channel)
-            .ok_or_else(|| format!("{name}: specify a decimal Vector controller channel number"))?;
+            .strip_prefix("controller:")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| format!("controller:{value}") == hardware_channel)
+            .ok_or_else(|| {
+                format!("{name}: select and save a Vector controller:<number> mapping")
+            })?;
         // XL channelIndex is global and can change when devices are connected.
         // Match the physical hwChannel (controller) within the serial instead.
         let mut matches = discovered
@@ -1070,7 +1072,10 @@ fn project_channels(
         if matches.next().is_some() {
             return Err(format!("{name}: mapped Vector channel is ambiguous"));
         }
-        if channels.iter().any(|channel| channel.device == row.device) {
+        if channels
+            .iter()
+            .any(|channel| channel.device.channel == row.device.channel)
+        {
             return Err(format!(
                 "{name}: mapped hardware channel is already assigned"
             ));
@@ -2026,7 +2031,12 @@ data_bitrate = 2000000
             label: StateLabel::Mapped,
             detail: String::new(),
             selector: Some(
-                canexus_project::DeviceSelector::new("vector", "4711", Some(channel)).unwrap(),
+                canexus_project::DeviceSelector::new(
+                    "vector",
+                    "4711",
+                    Some(&format!("controller:{channel}")),
+                )
+                .unwrap(),
             ),
             declared: true,
         }
@@ -2147,9 +2157,10 @@ data_bitrate = 2000000
         let drive = mapped_row("Drive", "1");
         let mut power = mapped_row("Power", "0");
         for (backend, device, channel) in [
-            ("pcan", "4711", Some("0")),
-            ("vector", "04711", Some("0")),
-            ("vector", "4711", Some("00")),
+            ("pcan", "4711", Some("controller:0")),
+            ("vector", "04711", Some("controller:0")),
+            ("vector", "4711", Some("controller:00")),
+            ("vector", "4711", Some("0")),
             ("vector", "4711", None),
         ] {
             power.selector =
@@ -2181,7 +2192,10 @@ data_bitrate = 2000000
             .data_bitrate = Some(2_000_000);
         found.channels[0].device.device_id = 4712;
         mappings[1].selector =
-            Some(canexus_project::DeviceSelector::new("vector", "4712", Some("0")).unwrap());
+            Some(
+                canexus_project::DeviceSelector::new("vector", "4712", Some("controller:0"))
+                    .unwrap(),
+            );
         assert!(project_channels(&project, &mappings, &found.channels).is_err());
     }
 

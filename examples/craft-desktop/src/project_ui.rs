@@ -671,7 +671,7 @@ mod tests {
             &key,
             None,
             "Bus",
-            DeviceSelector::new("vector", "4711", Some("0")).unwrap(),
+            DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
         )
         .unwrap();
         map.save(&store).unwrap();
