@@ -15,7 +15,8 @@ use std::{
 };
 
 use canexus_core::{
-    can::CanId,
+    can::{CanFrame, CanId},
+    event::{Observed, RawEventId},
     dbc::{
         import::{DbcDiagnostic, DbcMessage, DbcSeverity, DbcSignal},
         DbcSourceId,
@@ -725,6 +726,23 @@ impl SignalWorkspace {
         } else if load_demo {
             self.start_load(DbcLoadJob::start_demo);
         }
+    }
+
+    /// Moves the plot cursor to an exact decoded raw frame, if retained.
+    pub fn focus_frame(&mut self, event: &Observed<CanFrame>) {
+        if let Some(hub) = &self.hub {
+            self.plot.focus_frame(hub, event);
+        }
+    }
+
+    /// Takes an explicit request to inspect a raw sample.
+    pub fn take_inspection(&mut self) -> Option<RawEventId> {
+        self.plot.take_inspection(self.hub.as_ref()?)
+    }
+
+    /// Reports the result of raw frame navigation in the plot panel.
+    pub fn report_link(&mut self, message: &str) {
+        self.plot.report_link(message);
     }
 
     /// Draws the Plot panel.
