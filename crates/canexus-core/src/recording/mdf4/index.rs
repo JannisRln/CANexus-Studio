@@ -166,6 +166,7 @@ struct Snapshot {
     directory: PathBuf,
     marker: CompletionCounts,
     identities: Vec<Identity>,
+    provenance: Option<FileIdentity>,
 }
 
 fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Result<Snapshot> {
@@ -186,7 +187,11 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
     if marker.segments > config.max_segments as u64 {
         return Err(IndexError::Limit);
     }
+    if crate::recording::bus_events::companion_count(&directory)? != marker.bus_events {
+        return Err(IndexError::InvalidRun);
+    }
     let mut found = 0_u64;
+    let mut provenance = None;
     for entry in fs::read_dir(&directory)? {
         check(cancel)?;
         let entry = entry?;
@@ -194,6 +199,14 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         let name = name.to_str().ok_or(IndexError::InvalidRun)?;
         if !entry.file_type()?.is_file() {
             return Err(IndexError::InvalidRun);
+        }
+        if name == super::provenance::NAME && marker.provenance {
+            super::provenance::ProvenanceReader::open(&directory, marker.recorded)?;
+            provenance = Some(FileIdentity::capture(&entry.path(), 0)?);
+            continue;
+        }
+        if name == crate::recording::bus_events::NAME && marker.bus_events.is_some() {
+            continue;
         }
         if name == MARKER {
             continue;
@@ -210,7 +223,7 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         }
         found = add(found, 1)?;
     }
-    if found != marker.segments {
+    if found != marker.segments || provenance.is_some() != marker.provenance {
         return Err(IndexError::InvalidRun);
     }
     let mut identities = Vec::with_capacity(found as usize);
@@ -230,6 +243,7 @@ fn snapshot(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Resu
         directory,
         marker,
         identities,
+        provenance,
     })
 }
 
@@ -257,6 +271,7 @@ pub struct RunIndex {
     directory: PathBuf,
     config: IndexConfig,
     marker: CompletionCounts,
+    provenance: Option<FileIdentity>,
     header: u64,
     segments: Vec<Segment>,
     bounds: Option<(u64, u64)>,
@@ -371,6 +386,14 @@ impl RunIndex {
     /// sparse points and segment metadata. No file-sized allocation.
     pub fn build(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Result<Self> {
         let snap = snapshot(directory, config, cancel)?;
+        let mut provenance = if snap.marker.provenance {
+            Some(super::provenance::ProvenanceReader::open(
+                &snap.directory,
+                snap.marker.recorded,
+            )?)
+        } else {
+            None
+        };
         let header = Mdf4Writer::<File>::recording_header_bytes();
         let mut segments = Vec::with_capacity(snap.identities.len());
         let mut total_points = 0_usize;
@@ -394,6 +417,9 @@ impl RunIndex {
                 check(cancel)?;
                 let (event, used) = decode(&mut file, add(first, local)?)?;
                 let ns = event.timestamp.ticks;
+                if let Some(provenance) = &mut provenance {
+                    provenance.read_for(add(first, local)?, event.channel, ns)?;
+                }
                 if local.is_multiple_of(config.stride) {
                     points.push(Point { offset, ns });
                 }
@@ -445,6 +471,7 @@ impl RunIndex {
             directory: snap.directory,
             config,
             marker: snap.marker,
+            provenance: snap.provenance,
             header,
             segments,
             bounds,
@@ -487,6 +514,7 @@ impl RunIndex {
             segment: 0,
             offset: self.header,
             input: None,
+            provenance: None,
             pending: None,
             failed: false,
         }
@@ -524,6 +552,21 @@ fn prefix(snap: &Snapshot, config: IndexConfig) -> Vec<u8> {
         snap.marker.bytes,
     ] {
         put(&mut out, value);
+    }
+    // Keep old v1 cache identities unchanged; v2 additionally binds the
+    // companion's ordinary file identity.
+    if let Some(file) = snap.provenance {
+        let (sec, nanos) = file.modified.unwrap_or((0, 0));
+        for value in [
+            file.len,
+            u64::from(file.modified.is_some()),
+            sec,
+            u64::from(nanos),
+            file.head,
+            file.tail,
+        ] {
+            put(&mut out, value);
+        }
     }
     for identity in &snap.identities {
         let file = identity.file;
@@ -664,6 +707,7 @@ impl RunIndex {
     pub fn save(&self, cache: &Path, cancel: &CancelToken) -> Result<()> {
         let snap = snapshot(&self.directory, self.config, cancel)?;
         if snap.marker != self.marker
+            || snap.provenance != self.provenance
             || !snap
                 .identities
                 .iter()
@@ -803,6 +847,8 @@ pub struct IndexedFrame {
     pub segment: u64,
     /// Native record offset and observation.
     pub frame: RecordedFrame,
+    /// Original run-local observation metadata when a v2 companion exists.
+    pub provenance: Option<super::provenance::OriginalProvenance>,
 }
 
 /// Independent ordered file cursor. Holds at most one segment input buffer.
@@ -816,6 +862,7 @@ pub struct IndexedReader {
     segment: usize,
     offset: u64,
     input: Option<BufReader<File>>,
+    provenance: Option<super::provenance::ProvenanceReader>,
     pending: Option<IndexedFrame>,
     failed: bool,
 }
@@ -845,9 +892,21 @@ impl IndexedReader {
         }
         let offset = self.offset;
         let (observed, used) = decode(self.input.as_mut().expect("open input"), self.ordinal)?;
+        if self.index.marker.provenance && self.provenance.is_none() {
+            self.provenance = Some(super::provenance::ProvenanceReader::open(
+                &self.index.directory,
+                self.index.frames(),
+            )?);
+        }
+        let provenance = self
+            .provenance
+            .as_mut()
+            .map(|reader| reader.read_for(self.ordinal, observed.channel, observed.timestamp.ticks))
+            .transpose()?;
         self.offset = add(self.offset, used)?;
         self.ordinal = add(self.ordinal, 1)?;
         let frame = IndexedFrame {
+            provenance,
             segment: segment.identity.file.number,
             frame: RecordedFrame {
                 timeline_ns: observed.timestamp.ticks,

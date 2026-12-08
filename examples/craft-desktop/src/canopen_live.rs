@@ -284,7 +284,7 @@ fn presence(
 
 pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout_ms: &mut u32) {
     ui.heading("Live CANopen");
-    ui.label("Passive hardware capture only. No CANopen transmission.");
+    ui.label("Passive monitoring — no automatic CANopen transmission.");
     ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity.");
     let running = active && !snapshot.finished;
     ui.label(if running {

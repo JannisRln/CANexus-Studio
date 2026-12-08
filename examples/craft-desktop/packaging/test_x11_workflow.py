@@ -306,10 +306,27 @@ def focused_in_panel(nodes, role, name, panel):
 
 
 def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, panel=None):
-    anchor = find(anchor_name, "button")
+    def matching_anchor(nodes):
+        for role, name, node in nodes:
+            if (role, name) != ("button", anchor_name):
+                continue
+            if panel is not None:
+                try:
+                    rect = node.get_extents(Atspi.CoordType.SCREEN)
+                except (AttributeError, GLib.Error):
+                    continue
+                if not trace_panel_contains_y(panel, rect.y):
+                    continue
+            return node
+
+    # Both Trace views have the same Active filters button. Focus the anchor
+    # in the requested pane, not whichever happens to be enumerated first.
+    anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
-    poll(lambda nodes: True if ("button", anchor_name) in focused_accessibles(nodes) else None,
-         f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
+    poll(lambda nodes: True if (
+        focused_in_panel(nodes, "button", anchor_name, panel)
+        if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
+    ) else None, f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
     find(target_name, role)
     last_focus = []
     for step in range(1, max_tabs + 1):
@@ -1459,7 +1476,7 @@ def verify_canopen_descriptions():
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
     verify_canopen_virtual_network()
     click("Live CANopen", "toggle button")
-    find("Passive hardware capture only. No CANopen transmission.", "label")
+    find("Passive monitoring — no automatic CANopen transmission.", "label")
     find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
 
