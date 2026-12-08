@@ -200,6 +200,7 @@ impl ProjectUi {
                     self.scan_error = None;
                     self.channels.start_load(&project);
                     self.open = Some(project);
+                    self.publish_facts();
                     return Some(dbcs);
                 }
                 Err(error) => self.error = Some(error),
@@ -207,6 +208,15 @@ impl ProjectUi {
         }
         self.poll_resource_scan(now);
         None
+    }
+
+    /// Reports the open project's resources and status to the application
+    /// service's project-info provider (read-only facts, never a path write).
+    fn publish_facts(&self) {
+        if let Some(project) = &self.open {
+            let changes: Vec<ResourceChange> = self.changes.values().cloned().collect();
+            crate::tx_service::project_facts().publish_project(project, &changes);
+        }
     }
 
     fn poll_resource_scan(&mut self, now: Instant) {
@@ -221,6 +231,7 @@ impl ProjectUi {
                             .map(|change| ((change.kind, change.index), change))
                             .collect();
                         self.scan_error = None;
+                        self.publish_facts();
                     }
                     self.scan_job = None;
                 }

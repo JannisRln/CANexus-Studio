@@ -74,6 +74,8 @@ pub enum RecordingSource {
     File(FileSource<BufReader<File>>),
     /// A rolled segment directory.
     Set(SegmentReader),
+    /// Native indexed MDF4 segment directory (no conversion).
+    Mdf4(Box<canexus_core::recording::mdf4::index::IndexedReader>),
     /// A temporary PCAPNG converted from an `.asc`, `.blf` or `.mf4` log.
     Imported(Box<ImportedSource>),
 }
@@ -157,7 +159,7 @@ impl RecordingSource {
     pub(crate) const fn wall_hint(&self) -> Option<ImportWall> {
         match self {
             Self::Imported(source) => source.wall,
-            Self::File(_) | Self::Set(_) => None,
+            Self::File(_) | Self::Set(_) | Self::Mdf4(_) => None,
         }
     }
 }
@@ -167,6 +169,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.next_frame(),
             Self::Set(source) => source.next_frame(),
+            Self::Mdf4(source) => source.next_frame(),
             Self::Imported(source) => source.source.next_frame(),
         }
     }
@@ -175,6 +178,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.seek_to_time(timeline_ns),
             Self::Set(source) => source.seek_to_time(timeline_ns),
+            Self::Mdf4(source) => source.seek_to_time(timeline_ns),
             Self::Imported(source) => source.source.seek_to_time(timeline_ns),
         }
     }
@@ -183,6 +187,7 @@ impl FrameSource for RecordingSource {
         match self {
             Self::File(source) => source.bounds(),
             Self::Set(source) => source.bounds(),
+            Self::Mdf4(source) => source.bounds(),
             Self::Imported(source) => source.source.bounds(),
         }
     }
@@ -385,10 +390,60 @@ pub(crate) fn open_recording_in(
         );
     }
     if metadata.is_dir() {
-        open_set(path, label, cancel, progress, limits)
+        if is_mdf4_directory(path, cancel)? {
+            open_mdf4_set(path, label, cancel)
+        } else {
+            open_set(path, label, cancel, progress, limits)
+        }
     } else {
         open_file(path, label, cancel, progress, limits)
     }
+}
+
+fn is_mdf4_directory(path: &Path, cancel: &CancelToken) -> Result<bool, OpenError> {
+    for entry in fs::read_dir(path).map_err(|error| io_error(path, &error))? {
+        if cancel.is_cancelled() {
+            return Err(OpenError::Cancelled);
+        }
+        let entry = entry.map_err(|error| io_error(path, &error))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("mdf4-recording.complete")
+            || (name.starts_with("segment-")
+                && (name.ends_with(".mf4") || name.ends_with(".mf4.partial")))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_mdf4_set(
+    path: &Path,
+    label: String,
+    cancel: &CancelToken,
+) -> Result<OpenedRecording, OpenError> {
+    use canexus_core::recording::mdf4::index::{IndexConfig, IndexError, RunIndex};
+
+    let index = Arc::new(
+        RunIndex::build(path, IndexConfig::default(), cancel).map_err(|error| match error {
+            IndexError::Cancelled => OpenError::Cancelled,
+            _ => OpenError::Failed(format!(
+                "Cannot open native MDF4 run: {error}. An incomplete run requires recovery."
+            )),
+        })?,
+    );
+    if !index.ordered() {
+        return Err(OpenError::Failed(
+            "Native MDF4 run timestamps are not ordered".into(),
+        ));
+    }
+    Ok(OpenedRecording {
+        frames: index.frames(),
+        source: RecordingSource::Mdf4(Box::new(index.cursor(CancelToken::new()))),
+        label,
+        warnings: Vec::new(),
+    })
 }
 
 pub(crate) fn open_file(

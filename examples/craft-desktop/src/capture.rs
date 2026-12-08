@@ -5,16 +5,21 @@ use crate::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
         HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
     },
-    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
+    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
     trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
+    tx_service::{
+        project_facts, DesktopProjectInfo, DesktopTraceProvider, DesktopTxAuthority, GateShared,
+        ServiceStartGate, TraceView, TxGate,
+    },
 };
 use canexus_core::{
     app_service::{
-        AppService, Command, Origin, Permission, PhysicalStartError, PhysicalStartRequest,
-        PhysicalStarter, Reply, Scope, ServiceError, SessionHandle, SERVICE_VERSION,
+        AppService, ClientHandle, Command, Origin, Permission, PhysicalStartError,
+        PhysicalStartRequest, PhysicalStarter, ProjectHandle, Reply, Scope, ServiceError,
+        SessionHandle, TxEndpoint, SERVICE_VERSION,
     },
     can::{
         bus_event::{BusEventRing, BusEventSet},
@@ -28,6 +33,7 @@ use canexus_core::{
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
         CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
+        TypedCaptureInput,
     },
     statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
@@ -44,8 +50,8 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -599,6 +605,8 @@ impl TriggerLink {
 
 pub struct Capture {
     stop: Option<mpsc::SyncSender<()>>,
+    /// Also seen by a device open that is still waiting (see `start_hardware`).
+    stop_flag: Arc<AtomicBool>,
     thread: JoinHandle<()>,
     tx: TxLink,
     triggers: TriggerLink,
@@ -667,6 +675,8 @@ impl Capture {
         let canopen_live = Arc::new(Mutex::new(canopen_live::Snapshot::default()));
         let worker_canopen_live = Arc::clone(&canopen_live);
         let (stop, command) = mpsc::sync_channel(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop_flag = Arc::clone(&stop_flag);
         let (tx_commands, tx_receiver) = mpsc::sync_channel(TX_COMMAND_QUEUE);
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
         let worker_status = Arc::clone(&tx_status);
@@ -702,6 +712,7 @@ impl Capture {
                     &worker_bus_stats,
                     &worker_canopen_live,
                     &command,
+                    &worker_stop_flag,
                     &output,
                     &manager,
                     &pages,
@@ -711,13 +722,15 @@ impl Capture {
                     &triggers,
                     spill.as_ref(),
                 );
-                tap.reset_epoch();
                 if let Err(error) = result {
+                    tap.note_capture_failure(&error);
                     output.lock().expect("trace snapshot").error = Some(error);
                 }
+                tap.reset_epoch();
             })?;
         Ok(Self {
             stop: Some(stop),
+            stop_flag,
             thread,
             tx: TxLink {
                 commands: tx_commands,
@@ -788,6 +801,7 @@ impl Capture {
     }
 
     pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
             let _ = stop.try_send(());
         }
@@ -1230,7 +1244,7 @@ enum OpenEnd {
 }
 
 /// Waits until the worker has opened its channel.
-fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(), OpenEnd> {
+fn wait_open(worker: &CaptureWorker, stop: &AtomicBool) -> Result<(), OpenEnd> {
     let began = Instant::now();
     loop {
         let health = worker.health();
@@ -1243,11 +1257,9 @@ fn wait_open(worker: &CaptureWorker, command: &mpsc::Receiver<()>) -> Result<(),
                 fatal_text(&health).unwrap_or_else(|| "the channel did not open".into()),
             ));
         }
-        match command.recv_timeout(OPEN_POLL) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(OpenEnd::Stopped);
-            }
+        thread::sleep(OPEN_POLL);
+        if stop.load(Ordering::SeqCst) {
+            return Err(OpenEnd::Stopped);
         }
         if began.elapsed() >= OPEN_TIMEOUT {
             return Err(OpenEnd::Failed(format!(
@@ -1268,7 +1280,7 @@ fn start_hardware(
     input: &canexus_core::session::TypedCaptureInput<CanFrame>,
     config: &SessionConfig,
     budget: &BatchBudget,
-    command: &mpsc::Receiver<()>,
+    stop: &AtomicBool,
 ) -> Result<Option<HardwareRuntime>, String> {
     let request = authorized.request();
     request.validate()?;
@@ -1345,7 +1357,7 @@ fn start_hardware(
                 ));
             }
         };
-        if let Err(end) = wait_open(&worker, command) {
+        if let Err(end) = wait_open(&worker, stop) {
             let mut worker = worker;
             let _ = worker.stop();
             close_all(&mut started);
@@ -1524,17 +1536,105 @@ fn apply_command(
 /// Wait granularity of a hardware session (reports and health).
 const HARDWARE_WAIT: Duration = Duration::from_millis(2);
 
+/// Message of the start error that means "stopped while the channels were
+/// opening": a normal stop, not a failure.
+const STOPPED_WHILE_OPENING: &str = "Capture stopped while the channels were opening";
+
+/// Opens the hardware channels of an authorized request. The production
+/// opener is [`start_hardware`]; tests pass a fake that opens no driver.
+type DeviceOpener = Arc<
+    dyn Fn(
+            &AuthorizedHardware,
+            &TypedCaptureInput<CanFrame>,
+            &SessionConfig,
+            &BatchBudget,
+            &AtomicBool,
+        ) -> Result<Option<HardwareRuntime>, String>
+        + Send
+        + Sync,
+>;
+
+/// The opener that loads the Vector driver (see [`start_hardware`]).
+fn vector_opener() -> DeviceOpener {
+    Arc::new(start_hardware)
+}
+
+/// The open device of one physical capture: the driver handle, the channel
+/// workers and the relay sessions.
+///
+/// Only the service's start hook creates it (after authorization and audit)
+/// and only the hook's `release` closes it, when the service stops or closes
+/// the session. The worker thread merely borrows the running channels through
+/// [`Self::lock`]; it never owns the handle.
+struct DriverSession {
+    runtime: Mutex<Option<HardwareRuntime>>,
+    /// Input of the main session, for the relay drain at close.
+    input: TypedCaptureInput<CanFrame>,
+    grace: Duration,
+    /// Subscription created before the device opened, so no early frame is
+    /// missed.
+    receiver: Mutex<Option<Subscription>>,
+    closed: AtomicBool,
+    close_error: Mutex<Option<String>>,
+    shared: Arc<GateShared>,
+}
+
+impl DriverSession {
+    /// Borrows the running channels. Must not be held while the service
+    /// stops the session.
+    fn lock(&self) -> MutexGuard<'_, Option<HardwareRuntime>> {
+        self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the channels were closed.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Disarms and closes every channel and drains the relays into the main
+    /// session. Idempotent.
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self.lock();
+        if let Some(hw) = guard.as_mut() {
+            hw.bridge.disarm();
+            if let Err(error) = hw.stop(&self.input, self.grace) {
+                *self
+                    .close_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(error);
+            }
+        }
+        self.shared.clear_ports();
+    }
+
+    fn take_close_error(&self) -> Option<String> {
+        self.close_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+type DriverSlot = Arc<Mutex<Option<Arc<DriverSession>>>>;
+
 /// Start hook of the Vector XL backend for the application service.
 ///
-/// It only creates the typed capture session that will receive frames. The
-/// service has authorized the exact endpoints first; the driver is loaded and
-/// the channels are opened afterwards by [`start_hardware`], never here, and
-/// no device is probed. The hook binds the request to the authorized
-/// endpoints; [`start_hardware`] accepts only that bound request. The service owns no driver handle.
+/// Under the service's authorization (exact endpoints, audited) it binds the
+/// request 1:1 to the authorized endpoints (fail closed, before any session
+/// exists), creates the typed capture session, subscribes, and only then
+/// loads the driver and opens the channels. The resulting [`DriverSession`]
+/// belongs to this hook, which closes it in [`PhysicalStarter::release`]
+/// before the service stops the session. No device is probed implicitly.
 struct VectorStarter {
     request: HardwareRequest,
-    /// Receives the request bound to the authorized endpoints.
-    bound: Arc<Mutex<Option<AuthorizedHardware>>>,
+    opener: DeviceOpener,
+    /// Set when the user stops the capture (aborts a pending open).
+    stop: Arc<AtomicBool>,
+    shared: Arc<GateShared>,
+    slot: DriverSlot,
 }
 
 impl PhysicalStarter for VectorStarter {
@@ -1550,29 +1650,85 @@ impl PhysicalStarter for VectorStarter {
         &self,
         request: PhysicalStartRequest<'_>,
     ) -> Result<StartedProvider, PhysicalStartError> {
-        // Fail closed before any session exists: the request the device open
-        // will use must equal the authorized endpoints.
         let bound = self
             .request
             .bind(request.endpoints)
             .map_err(PhysicalStartError)?;
-        let session = CaptureSession::start(request.config, request.budget, request.sources)
-            .map(StartedProvider::Can)
-            .map_err(|error| PhysicalStartError(format!("Cannot start capture: {error:?}")))?;
-        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound);
-        Ok(session)
+        let session =
+            CaptureSession::start(request.config, request.budget.clone(), request.sources)
+                .map_err(|error| PhysicalStartError(format!("Cannot start capture: {error:?}")))?;
+        let receiver = match session.subscribe(SOURCE, CAPTURE_QUEUE_BATCHES) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                session.stop();
+                return Err(PhysicalStartError(format!(
+                    "Cannot subscribe to the capture: {error:?}"
+                )));
+            }
+        };
+        let input = session.input();
+        match (self.opener)(&bound, &input, &request.config, &request.budget, &self.stop) {
+            Ok(Some(hw)) => {
+                for channel in hw.channels.iter().filter(|c| c.request.transmit()) {
+                    self.shared.add_port(
+                        TxEndpoint::Physical(channel.request.endpoint()),
+                        Arc::new(channel.worker.tx()),
+                    );
+                }
+                *self.slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(Arc::new(DriverSession {
+                        runtime: Mutex::new(Some(hw)),
+                        input,
+                        grace: request.config.stop_grace,
+                        receiver: Mutex::new(Some(receiver)),
+                        closed: AtomicBool::new(false),
+                        close_error: Mutex::new(None),
+                        shared: Arc::clone(&self.shared),
+                    }));
+                Ok(StartedProvider::Can(session))
+            }
+            Ok(None) => {
+                session.stop();
+                Err(PhysicalStartError(STOPPED_WHILE_OPENING.to_owned()))
+            }
+            Err(reason) => {
+                session.stop();
+                Err(PhysicalStartError(reason))
+            }
+        }
+    }
+
+    fn release(&self, _session: SessionHandle) {
+        let driver = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(driver) = driver {
+            driver.close();
+        }
     }
 }
 
 /// Owns the capture session behind the application service. Both the virtual
 /// fixture and physical Vector capture start through an exact, audited GUI
-/// grant. The service has no arm or transmit command: transmission stays
-/// governed by DEV-DEC-016 in the scheduler and the hardware bridge.
+/// grant. Arming, disarming and Stop all go through the service as the GUI
+/// client ([`TxGate`]); the scheduler and the hardware bridge remain a second
+/// gate (DEV-DEC-016). A physical device is opened and closed under the
+/// service session (see [`DriverSession`]).
 struct CaptureRuntime {
     service: Box<AppService>,
     handle: SessionHandle,
-    /// Hardware request bound to the authorized endpoints (hardware only).
-    bound: Option<AuthorizedHardware>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    project: ProjectHandle,
+    /// The open device of a physical capture (owned by the start hook).
+    driver: Option<Arc<DriverSession>>,
+    gate: TxGate,
+    #[cfg_attr(not(test), allow(dead_code))]
+    trace_view: TraceView,
+    /// Read-only query client, connected on first use.
+    #[cfg_attr(not(test), allow(dead_code))]
+    query_client: Option<ClientHandle>,
 }
 
 impl CaptureRuntime {
@@ -1580,18 +1736,28 @@ impl CaptureRuntime {
         source: &CaptureSource,
         config: SessionConfig,
         budget: BatchBudget,
+        stop: &Arc<AtomicBool>,
+        opener: &DeviceOpener,
     ) -> Result<Self, String> {
         let mut service = Box::new(AppService::new(
             CaptureProviders::new(false),
             config,
             budget,
         ));
-        let bound = Arc::new(Mutex::new(None));
+        let shared = Arc::new(GateShared::default());
+        let trace_view = TraceView::default();
+        service.set_tx_authority(Box::new(DesktopTxAuthority::new(Arc::clone(&shared))));
+        service.set_trace_provider(Box::new(DesktopTraceProvider::new(trace_view.clone())));
+        service.set_project_info_provider(Box::new(DesktopProjectInfo::new(project_facts())));
+        let slot: DriverSlot = Arc::default();
         if let CaptureSource::Hardware(request) = source {
             service
                 .register_physical(Box::new(VectorStarter {
                     request: request.clone(),
-                    bound: Arc::clone(&bound),
+                    opener: Arc::clone(opener),
+                    stop: Arc::clone(stop),
+                    shared: Arc::clone(&shared),
+                    slot: Arc::clone(&slot),
                 }))
                 .map_err(|error| format!("Cannot register hardware backend: {error:?}"))?;
         }
@@ -1636,28 +1802,35 @@ impl CaptureRuntime {
                 Command::StartPhysical { project, selection }
             }
         };
-        let Reply::Started(handle) =
-            service
-                .dispatch(client, SERVICE_VERSION, command)
-                .map_err(|error| match error {
-                    ServiceError::Physical(PhysicalStartError(message)) => message,
-                    error => format!("Cannot start capture: {error:?}"),
-                })?
+        let started = service.dispatch(client, SERVICE_VERSION, command);
+        // The start client is not a long-lived remote client: it ends here,
+        // whatever the result. The worker's safety stop is the owner's.
+        service.disconnect(client);
+        let Reply::Started(handle) = started.map_err(|error| match error {
+            ServiceError::Physical(PhysicalStartError(message)) => message,
+            error => format!("Cannot start capture: {error:?}"),
+        })?
         else {
             return Err("Capture start returned unexpected service reply".into());
         };
-        // The worker is the owner, not a long-lived remote client. Its safety
-        // stop must remain available independently of client lifetime.
-        service.disconnect(client);
-        let bound = bound.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if matches!(source, CaptureSource::Hardware(_)) && bound.is_none() {
+        let driver = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if matches!(source, CaptureSource::Hardware(_)) && driver.is_none() {
             let _ = service.stop_capture(handle);
-            return Err("Capture start did not bind the hardware request".into());
+            return Err("Capture start did not open the hardware channels".into());
         }
+        let (target, request) = match source {
+            CaptureSource::Virtual => (TxTarget::Virtual, None),
+            CaptureSource::Hardware(request) => (request.target(), Some(request)),
+        };
+        let gate = TxGate::new(project, handle, &target, request, shared);
         Ok(Self {
             service,
             handle,
-            bound,
+            project,
+            driver,
+            gate,
+            trace_view,
+            query_client: None,
         })
     }
 
@@ -1668,10 +1841,170 @@ impl CaptureRuntime {
         session
     }
 
+    fn input(&self) -> TypedCaptureInput<CanFrame> {
+        self.session().input()
+    }
+
+    fn status(&self) -> SessionStatus {
+        self.session().status()
+    }
+
+    /// The receiver of the main session. A physical capture subscribed before
+    /// its device opened.
+    fn subscribe(&self) -> Result<Subscription, String> {
+        match &self.driver {
+            Some(driver) => driver
+                .receiver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| "The capture receiver was already taken".to_owned()),
+            None => self
+                .session()
+                .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
+                .map_err(|error| format!("Cannot subscribe to the capture: {error:?}")),
+        }
+    }
+
+    /// Receiver queue drops plus ingest refusals of the main session.
+    fn upstream_loss(&self, receiver: &Subscription) -> u64 {
+        upstream_loss(self.session(), receiver)
+    }
+
+    /// Applies one command from the UI queue. Arming is the user's explicit
+    /// act and always goes through the service; starts are checked against
+    /// the service approval at dispatch.
+    fn apply_tx(
+        &mut self,
+        hw: Option<&HardwareRuntime>,
+        engine: &mut TxEngine,
+        command: TxCommand,
+        now: Duration,
+    ) {
+        match command {
+            TxCommand::Arm(true) => match self.gate.arm_fresh(&mut self.service, engine, now) {
+                Ok(()) => engine.apply(TxCommand::Arm(true), now),
+                Err(reason) => engine.refuse_arm(&reason),
+            },
+            TxCommand::Arm(false) => {
+                apply_command(hw, engine, TxCommand::Arm(false), now);
+                self.gate.disarm(&mut self.service);
+            }
+            command @ (TxCommand::Start { .. } | TxCommand::SeqStart { .. })
+                if engine.is_armed() =>
+            {
+                let channels = crate::send_engine::start_channels(&command);
+                match self.gate.check_start(&self.service, &channels) {
+                    Ok(()) => apply_command(hw, engine, command, now),
+                    Err(reason) => match command {
+                        TxCommand::Start { row, .. } => engine.refuse_row(row, &reason),
+                        TxCommand::SeqStart { id, .. } => engine.refuse_sequence(id, &reason),
+                        _ => {}
+                    },
+                }
+            }
+            // A signal change can restart the job (multiplexor change): that
+            // is a start and needs the same dispatch-time approval.
+            TxCommand::SetSignals { row, values } if engine.is_armed() => {
+                let approved = match engine.dbc_row_channel(row) {
+                    Some(channel) => self.gate.check_start(&self.service, &[channel]),
+                    None => Ok(()),
+                };
+                match approved {
+                    Ok(()) => apply_command(hw, engine, TxCommand::SetSignals { row, values }, now),
+                    Err(reason) => engine.refuse_row(row, &reason),
+                }
+            }
+            other => apply_command(hw, engine, other, now),
+        }
+    }
+
+    /// Mirrors a handled Disarm / Stop all request into the service. The
+    /// direct safety path already ran; the service call is the second,
+    /// audited one and never replaces it. Stop all through the service also
+    /// disarms, so the engine follows.
+    fn apply_safety(
+        &mut self,
+        flags: u8,
+        hw: Option<&HardwareRuntime>,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) {
+        if flags & SAFETY_DISARM != 0 {
+            self.gate.disarm(&mut self.service);
+        }
+        if flags & SAFETY_STOP_ALL != 0 {
+            self.gate.stop_all(&mut self.service);
+            if engine.is_armed() {
+                if let Some(hw) = hw {
+                    hw.bridge.disarm();
+                }
+                engine.force_disarm("Stop all also disarmed transmission", now);
+            }
+        }
+    }
+
+    /// Keeps the engine and the service in step once per worker pass.
+    fn reconcile(&mut self, engine: &mut TxEngine, now: Duration) {
+        self.gate.reconcile(&mut self.service, engine, now);
+    }
+
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
         self.service
             .stop_capture(self.handle)
             .map_err(|error| format!("Cannot stop capture: {error:?}"))
+    }
+
+    /// Ends the GUI client before the session stops (capture end).
+    fn close_gate(&mut self) {
+        self.gate.close(&mut self.service);
+    }
+
+    /// One bounded read-only Trace page through the service, as the GUI
+    /// client. The retained view is published only for this call. No GUI
+    /// surface calls it yet (see the contract's known gaps).
+    #[cfg(test)]
+    fn query_trace(
+        &mut self,
+        history: &TraceHistory<CanFrame>,
+        query: canexus_core::app_service::TraceQuery,
+    ) -> Result<canexus_core::app_service::TracePage, String> {
+        let client = match self.query_client {
+            Some(client) => client,
+            None => {
+                let client = self
+                    .service
+                    .connect(
+                        self.project,
+                        Origin::Gui,
+                        Instant::now() + Duration::from_secs(3600),
+                    )
+                    .map_err(|error| format!("{error:?}"))?;
+                self.service
+                    .grant(client, Scope::Session(self.handle), Permission::QueryTrace)
+                    .map_err(|error| format!("{error:?}"))?;
+                self.query_client = Some(client);
+                client
+            }
+        };
+        self.trace_view
+            .set(Some(canexus_core::trace_query::RetainedView::from_history(
+                history,
+            )));
+        let reply = self.service.dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::QueryTrace {
+                session: self.handle,
+                query,
+            },
+        );
+        self.trace_view.set(None);
+        match reply {
+            Ok(Reply::Trace(page)) => Ok(page),
+            Ok(other) => Err(format!("unexpected reply {other:?}")),
+            Err(error) => Err(format!("{error:?}")),
+        }
     }
 }
 
@@ -1684,6 +2017,7 @@ fn run(
     bus_stats_output: &Mutex<BusStatsSnapshot>,
     canopen_output: &Mutex<canopen_live::Snapshot>,
     command: &mpsc::Receiver<()>,
+    stop_flag: &Arc<AtomicBool>,
     output: &Mutex<Snapshot>,
     manager: &ResourceManager,
     pages: &Mutex<PageRequests>,
@@ -1723,9 +2057,10 @@ fn run(
         }
         _ => 0,
     };
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches)
-        .checked_mul(batch_bytes)
-        .ok_or("Capture queue headroom overflow")?;
+    let headroom =
+        (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
+            .checked_mul(batch_bytes)
+            .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)
@@ -1736,32 +2071,30 @@ fn run(
         std::env::var(RETENTION_TEST_ENV).ok().as_deref(),
     );
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let mut capture_runtime = CaptureRuntime::start(source, config, budget.clone())?;
-    let session = capture_runtime.session();
-    let receiver = session
-        .subscribe(SOURCE, CAPTURE_QUEUE_BATCHES)
-        .expect("fixed subscriber");
+    // A physical device is opened by the service's start hook (after the
+    // authorization) and stays owned by the service session.
+    let mut capture_runtime =
+        match CaptureRuntime::start(source, config, budget.clone(), stop_flag, &vector_opener()) {
+            Ok(runtime) => runtime,
+            Err(reason) if reason == STOPPED_WHILE_OPENING => return Ok(()),
+            Err(reason) => return Err(reason),
+        };
+    let receiver = capture_runtime.subscribe()?;
     let limits =
         HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
             .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
     let mut history = TraceHistory::new(SOURCE, limits);
     let mut time_origins = crate::trace_format::TimeOrigins::default();
     let fixtures = fixtures::mixed_classic_fd();
-    let input = session.input();
-    let mut hw = match (source, capture_runtime.bound.as_ref()) {
-        (CaptureSource::Hardware(_), Some(authorized)) => {
-            match start_hardware(authorized, &input, &config, &budget, command)? {
-                Some(hw) => Some(hw),
-                // Stopped while the channels were opening: a normal stop.
-                None => return Ok(()),
-            }
-        }
-        (CaptureSource::Hardware(_), None) => {
-            return Err("Hardware capture has no authorized request".into());
-        }
-        (CaptureSource::Virtual, _) => None,
-    };
-    if let Some(hw) = &hw {
+    let input = capture_runtime.input();
+    tap.set_generation(input.generation());
+    tap.set_spill_directory(spill_request.map(|request| request.directory.clone()));
+    // The worker only borrows the running channels; the service session owns
+    // them and closes them when it stops.
+    let driver = capture_runtime.driver.clone();
+    let mut hw_guard = driver.as_ref().map(|driver| driver.lock());
+    let mut hw: Option<&mut HardwareRuntime> = hw_guard.as_mut().and_then(|guard| guard.as_mut());
+    if let Some(hw) = hw.as_deref() {
         *tx.adapters.lock().unwrap_or_else(PoisonError::into_inner) = hw.bridge.backend_handles();
         tap.set_channels(
             hw.channels
@@ -1884,12 +2217,17 @@ fn run(
         }
         // Safety requests first: they cannot be lost to a full queue. Queued
         // starts are discarded so nothing restarts after a central stop.
-        let stop_requested = apply_safety_flags(
+        let safety_flags = apply_safety_flags(
             tx,
             &mut runtime.engine,
-            hw.as_ref().map(|hw| &hw.bridge),
+            hw.as_deref().map(|hw| &hw.bridge),
             now,
         );
+        let stop_requested = safety_flags != 0;
+        if stop_requested {
+            capture_runtime.apply_safety(safety_flags, hw.as_deref(), &mut runtime.engine, now);
+        }
+        capture_runtime.reconcile(&mut runtime.engine, now);
         // Evaluate triggers and dispatch their TX and logging actions on this
         // thread, after the safety flags above, so a disarm or Stop all
         // requested by the UI always wins over a start in the same pass.
@@ -1903,6 +2241,10 @@ fn run(
                 tx.jobs,
                 triggers.logging,
                 stop_requested,
+                &mut ServiceStartGate {
+                    gate: &capture_runtime.gate,
+                    service: &capture_runtime.service,
+                },
                 now,
             );
         }
@@ -1910,7 +2252,7 @@ fn run(
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
-        let emissions = match &hw {
+        let emissions = match hw.as_deref() {
             Some(hw) => {
                 hw.bridge.execute(&mut runtime.engine, emissions, now);
                 Vec::new()
@@ -1940,7 +2282,7 @@ fn run(
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
             }
         }
-        if let Some(hw) = &mut hw {
+        if let Some(hw) = hw.as_deref_mut() {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
             if bus_store.drain(hw) {
@@ -2002,7 +2344,7 @@ fn run(
                         &mut spill,
                     )?;
                 }
-                tap.submit(&delivery.batch);
+                tap.submit(&delivery);
                 submit_signals(signals, &delivery.batch);
                 bus_stats.observe(delivery.batch.events());
                 canopen.observe(delivery.batch.events(), clock.elapsed());
@@ -2011,8 +2353,10 @@ fn run(
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
             tap.note_loss(
-                upstream_loss(session, &receiver)
-                    .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+                input.generation(),
+                capture_runtime
+                    .upstream_loss(&receiver)
+                    .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss)),
             );
             history
                 .trim_for_headroom(
@@ -2024,7 +2368,7 @@ fn run(
             publish(
                 output,
                 &history,
-                &session.status(),
+                &capture_runtime.status(),
                 &receiver,
                 &budget,
                 pages,
@@ -2039,8 +2383,9 @@ fn run(
         if canopen.due(canopen_now) {
             canopen.tick(
                 canopen_now,
-                upstream_loss(session, &receiver)
-                    .saturating_add(hw.as_ref().map_or(0, HardwareRuntime::relay_loss)),
+                capture_runtime
+                    .upstream_loss(&receiver)
+                    .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss)),
             );
         }
         match command.try_recv() {
@@ -2062,7 +2407,12 @@ fn run(
         if commands_open {
             match tx.commands.recv_timeout(wait) {
                 Ok(request) => {
-                    apply_command(hw.as_ref(), &mut runtime.engine, request, clock.elapsed());
+                    capture_runtime.apply_tx(
+                        hw.as_deref(),
+                        &mut runtime.engine,
+                        request,
+                        clock.elapsed(),
+                    );
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2075,31 +2425,15 @@ fn run(
     }
     // Capture stop ends every transmit job before the session drains. The
     // adapter is disarmed first, so nothing queued can still be sent.
-    if let Some(hw) = &hw {
+    if let Some(hw) = hw.as_deref() {
         hw.bridge.disarm();
     }
+    // Release the borrow of the channels: the service closes them (and
+    // drains the relays into the still-live main session) when it stops the
+    // session below.
+    drop(hw_guard);
     drop(runtime);
-    if let Some(hw) = &mut hw {
-        // Closes the channels and joins the hardware threads; the session must
-        // outlive them so no frame is submitted into a stopped session. A
-        // multi-channel capture then drains its relay queues into the main
-        // session.
-        let relay_loss = hw.relay_loss();
-        let drained = hw.stop(&input, config.stop_grace);
-        canopen.note_loss(relay_loss.max(hw.relay_loss()));
-        for channel in &hw.channels {
-            canopen.health(
-                ChannelId::new(channel.request.desktop_channel),
-                &channel.worker.health(),
-            );
-        }
-        // Events queued between the last pass and the join.
-        bus_store.drain(hw);
-        *hardware_status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
-        drained?;
-    }
+    capture_runtime.close_gate();
     let final_status = thread::scope(|scope| {
         let stop = scope.spawn(|| capture_runtime.stop());
         while let Ok(delivery) = receiver.recv_timeout(config.stop_grace) {
@@ -2112,7 +2446,7 @@ fn run(
                     &mut spill,
                 )?;
             }
-            tap.submit(&delivery.batch);
+            tap.submit(&delivery);
             submit_signals(signals, &delivery.batch);
             bus_stats.observe(delivery.batch.events());
             canopen.observe(delivery.batch.events(), clock.elapsed());
@@ -2122,6 +2456,31 @@ fn run(
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
+    let mut final_relay_loss = 0;
+    if let Some(driver) = &driver {
+        debug_assert!(driver.is_closed(), "the service closed the device");
+        {
+            let mut guard = driver.lock();
+            if let Some(hw) = guard.as_mut() {
+                final_relay_loss = hw.relay_loss();
+                canopen.note_loss(final_relay_loss);
+                for channel in &hw.channels {
+                    canopen.health(
+                        ChannelId::new(channel.request.desktop_channel),
+                        &channel.worker.health(),
+                    );
+                }
+                // Events queued between the last pass and the join.
+                bus_store.drain(hw);
+                *hardware_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
+            }
+        }
+        if let Some(error) = driver.take_close_error() {
+            return Err(error);
+        }
+    }
     // Final (not live) snapshot; an early error return publishes it on drop.
     drop(bus_stats);
     let final_loss = final_status
@@ -2133,6 +2492,13 @@ fn run(
                 .status()
                 .map_or(0, |status| status.delivery.dropped_events),
         );
+    tap.note_loss(
+        input.generation(),
+        final_loss.saturating_add(final_relay_loss),
+    );
+    if let Some(error) = &hw_error {
+        tap.note_capture_failure(error);
+    }
     canopen.tick(clock.elapsed(), final_loss);
     drop(canopen);
     if let Some(spill) = &spill {
@@ -2184,10 +2550,10 @@ fn apply_safety_flags(
     engine: &mut TxEngine,
     bridge: Option<&TxBridge<canexus_hardware::worker::TxHandle>>,
     now: Duration,
-) -> bool {
+) -> u8 {
     let flags = tx.safety.swap(0, Ordering::SeqCst);
     if flags == 0 {
-        return false;
+        return 0;
     }
     while let Ok(request) = tx.commands.try_recv() {
         if !matches!(
@@ -2212,7 +2578,7 @@ fn apply_safety_flags(
             None => engine.apply(TxCommand::StopAll, now),
         }
     }
-    true
+    flags
 }
 
 /// Offers a delivered batch to the signal decoder without ever blocking.
@@ -3126,6 +3492,61 @@ mod tests {
     }
 
     #[test]
+    fn stop_all_goes_through_the_service_and_leaves_transmission_disarmed() {
+        let mut harness = Harness::start();
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("armed", |h| h.tx.status().armed);
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 1,
+                job: test_job(Schedule::Cyclic {
+                    initial_delay: Duration::ZERO,
+                    period: Duration::from_millis(15),
+                    repetitions: None,
+                }),
+            })
+            .unwrap();
+        harness.wait_for("cyclic traffic", |h| h.test_frames().len() >= 2);
+        harness.tx.request_stop_all();
+        // The service's stop-all disarms: the engine follows and the panel
+        // sees the forced disarm, so the next start needs a new arm.
+        harness.wait_for("disarmed", |h| {
+            let status = h.tx.status();
+            !status.armed && status.active.is_empty() && status.forced_disarms >= 1
+        });
+        // Frames already handed to the driver may still be relayed; wait
+        // until the count is quiet, then require that it stays quiet.
+        let mut settled = harness.test_frames().len();
+        let quiet_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let now = harness.test_frames().len();
+            if now == settled {
+                break;
+            }
+            settled = now;
+            assert!(Instant::now() < quiet_deadline, "traffic never settled");
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(harness.test_frames().len(), settled);
+        harness
+            .tx
+            .send(TxCommand::Start {
+                row: 2,
+                job: test_job(Schedule::OneShot),
+            })
+            .unwrap();
+        harness.wait_for("refusal", |h| {
+            h.tx.status().rows.get(&2).map(|r| r.state) == Some(RowState::Rejected)
+        });
+        // Arming again is a new explicit act and works.
+        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("re-armed", |h| h.tx.status().armed);
+        harness.finish();
+    }
+
+    #[test]
     fn dropping_the_capture_stops_jobs_like_closing_the_app() {
         let harness = Harness::start();
         let Harness {
@@ -3800,9 +4221,11 @@ mod tests {
         wait_until("recording started", || {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    LoggingKind::Start => {
-                        recording.trigger_start(true, Some(manager.recorder_budget()))
-                    }
+                    LoggingKind::Start => recording.trigger_start(
+                        true,
+                        Some(manager.recorder_budget()),
+                        request.origin.at,
+                    ),
                     LoggingKind::Stop => recording.trigger_stop(),
                 };
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
@@ -3815,7 +4238,11 @@ mod tests {
         // A later firing while recording is ignored with a note.
         wait_until("an ignored second start", || {
             for request in link.take_logging() {
-                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()));
+                let outcome = recording.trigger_start(
+                    true,
+                    Some(manager.recorder_budget()),
+                    request.origin.at,
+                );
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
                     .unwrap();
                 applied.push(outcome);
@@ -3876,8 +4303,14 @@ mod tests {
                 kind: crate::trigger_host::EffectKind::StartTx(TxJobRef(1)),
             };
             // The worker's order inside one pass: safety flags, then dispatch.
-            let blocked = apply_safety_flags(&port, &mut engine, None, Duration::ZERO);
+            let blocked = apply_safety_flags(&port, &mut engine, None, Duration::ZERO) != 0;
             assert!(blocked);
+            struct Allow;
+            impl crate::tx_service::StartGate for Allow {
+                fn allow(&mut self, _channels: &[u32]) -> Result<(), String> {
+                    Ok(())
+                }
+            }
             dispatch(
                 &mut host,
                 vec![effect],
@@ -3885,6 +4318,7 @@ mod tests {
                 &link.jobs,
                 &LoggingQueue::default(),
                 blocked,
+                &mut Allow,
                 Duration::ZERO,
             );
             assert!(!engine.is_running(1));
@@ -3915,7 +4349,7 @@ mod tests {
         .unwrap();
         wait_until("capture epoch", || recording.tap().epoch().is_some());
         assert_eq!(
-            recording.trigger_start(true, Some(manager.recorder_budget())),
+            recording.trigger_start(true, Some(manager.recorder_budget()), Duration::ZERO),
             LoggingOutcome::StartRequested
         );
         // No tick yet: the recorder is still starting.
@@ -3967,7 +4401,8 @@ mod tests {
     }
 
     fn pure_hardware_request(modes: &[OpenMode]) -> HardwareRequest {
-        // The service start hook never loads the driver, so no shim is needed.
+        // The tests below open the device through a fake opener, so no shim
+        // is needed.
         let mut request = mock_request_with(PathBuf::from("unused-shim"), modes);
         for (index, channel) in request.channels.iter_mut().enumerate() {
             channel.device.channel = 42 + u32::try_from(index).unwrap();
@@ -3984,6 +4419,36 @@ mod tests {
         }
     }
 
+    /// An opener that opens no driver and counts its calls. The fake device
+    /// has no channel workers, so it can be closed and inspected anywhere.
+    fn counting_opener(calls: &Arc<std::sync::atomic::AtomicUsize>) -> DeviceOpener {
+        let calls = Arc::clone(calls);
+        Arc::new(move |_authorized, _input, _config, _budget, _stop| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(HardwareRuntime {
+                channels: Vec::new(),
+                bridge: TxBridge::with_channels(Vec::new()),
+                relay_sequence: 0,
+                merge: RelayMerge::new(0, Duration::ZERO),
+                seen_total: 0,
+                last_publish: Duration::ZERO,
+            }))
+        })
+    }
+
+    fn start_runtime(
+        source: &CaptureSource,
+        opener: &DeviceOpener,
+    ) -> Result<CaptureRuntime, String> {
+        CaptureRuntime::start(
+            source,
+            runtime_config(),
+            BatchBudget::new(1 << 20),
+            &Arc::new(AtomicBool::new(false)),
+            opener,
+        )
+    }
+
     #[test]
     fn hardware_start_goes_through_the_service_hook_and_is_audited() {
         let request = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::Transmit]);
@@ -3991,12 +4456,10 @@ mod tests {
         assert_eq!(selection.endpoints().len(), 2);
         assert!(!selection.endpoints()[0].transmit_capable);
         assert!(selection.endpoints()[1].transmit_capable);
-        let mut runtime = CaptureRuntime::start(
-            &CaptureSource::Hardware(request),
-            runtime_config(),
-            BatchBudget::new(1 << 20),
-        )
-        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime =
+            start_runtime(&CaptureSource::Hardware(request), &counting_opener(&calls)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the device opened once");
         let handle = runtime.handle;
         let mut grants = 0;
         let mut started = false;
@@ -4012,7 +4475,7 @@ mod tests {
                     assert_eq!(entry.session, Some(handle));
                     started = true;
                 }
-                AuditAction::Disconnect => {}
+                AuditAction::Disconnect | AuditAction::Connect(_) => {}
                 other => panic!("unexpected audit action {other:?}"),
             }
         }
@@ -4032,15 +4495,147 @@ mod tests {
     }
 
     #[test]
+    fn trace_query_through_the_service_returns_bounded_pages_of_the_retained_history() {
+        use canexus_core::app_service::{TraceQuery, TraceSelector, MAX_TRACE_PAGE};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime = start_runtime(&CaptureSource::Virtual, &counting_opener(&calls)).unwrap();
+        let receiver = runtime.subscribe().unwrap();
+        let input = runtime.input();
+        let fixtures = fixtures::mixed_classic_fd();
+        let count = u64::try_from(fixtures.len()).unwrap();
+        for (sequence, fixture) in (0_u64..).zip(fixtures.iter().copied()) {
+            let event = virtual_event(fixture, sequence).unwrap();
+            input.submit(input.generation(), event).unwrap();
+        }
+        let ingest = IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).unwrap();
+        let limits =
+            HistoryLimits::from_ingest_budget::<CanFrame>(1 << 19, ingest, ROW_LIMIT).unwrap();
+        let mut history = TraceHistory::new(SOURCE, limits);
+        let mut origins = crate::trace_format::TimeOrigins::default();
+        let mut seen = 0_u64;
+        while seen < count {
+            let delivery = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            seen += u64::try_from(delivery.batch.events().len()).unwrap();
+            append(&mut history, &mut origins, delivery.batch).unwrap();
+        }
+        let page = runtime
+            .query_trace(
+                &history,
+                TraceQuery {
+                    selector: TraceSelector::Newest,
+                    limit: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.session, runtime.handle);
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[2].sequence, count - 1, "newest rows, ascending");
+        assert!(page.rows.windows(2).all(|w| w[0].sequence < w[1].sequence));
+        let next = runtime
+            .query_trace(
+                &history,
+                TraceQuery {
+                    selector: TraceSelector::After { anchor: 1 },
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            next.rows.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(next.next_after, Some(3), "cursor for the next page");
+        // The page never exceeds the service bound, whatever the client asks.
+        let all = runtime
+            .query_trace(
+                &history,
+                TraceQuery {
+                    selector: TraceSelector::Range {
+                        first: 0,
+                        last: u64::MAX,
+                    },
+                    limit: u32::MAX,
+                },
+            )
+            .unwrap();
+        assert!(all.rows.len() <= MAX_TRACE_PAGE);
+        assert_eq!(all.rows.len(), usize::try_from(count).unwrap());
+        // The retained view is not pinned after the call.
+        let denied = runtime.service.dispatch(
+            runtime.query_client.unwrap(),
+            SERVICE_VERSION,
+            Command::QueryTrace {
+                session: runtime.handle,
+                query: TraceQuery {
+                    selector: TraceSelector::Newest,
+                    limit: 1,
+                },
+            },
+        );
+        assert!(matches!(denied, Err(ServiceError::Host(_))));
+        runtime.stop().unwrap();
+    }
+
+    #[test]
+    fn the_device_is_owned_by_the_service_session_and_closed_on_stop() {
+        let request = pure_hardware_request(&[OpenMode::Transmit]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime =
+            start_runtime(&CaptureSource::Hardware(request), &counting_opener(&calls)).unwrap();
+        let driver = runtime
+            .driver
+            .clone()
+            .expect("the service session owns the device");
+        assert!(!driver.is_closed());
+        // The worker only borrows the channels; nothing but the service
+        // session's hook closes them.
+        drop(driver.lock());
+        assert!(!driver.is_closed());
+        runtime.stop().unwrap();
+        assert!(driver.is_closed(), "StopCapture closed the device");
+        // Closing is idempotent and a second stop is refused as stale.
+        driver.close();
+        assert!(runtime.stop().is_err());
+    }
+
+    #[test]
+    fn closing_the_project_also_closes_the_device() {
+        let request = pure_hardware_request(&[OpenMode::ListenOnly]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime =
+            start_runtime(&CaptureSource::Hardware(request), &counting_opener(&calls)).unwrap();
+        let driver = runtime.driver.clone().unwrap();
+        runtime.service.close_project(runtime.project);
+        assert!(driver.is_closed());
+    }
+
+    #[test]
+    fn a_failed_open_leaves_no_session_and_no_device() {
+        let request = pure_hardware_request(&[OpenMode::Transmit]);
+        let failing: DeviceOpener =
+            Arc::new(|_, _, _, _, _| Err("CAN 1: the channel did not open".to_owned()));
+        let error = start_runtime(&CaptureSource::Hardware(request.clone()), &failing)
+            .err()
+            .expect("start refused");
+        assert!(error.contains("did not open"), "{error}");
+        let stopped: DeviceOpener = Arc::new(|_, _, _, _, _| Ok(None));
+        assert_eq!(
+            start_runtime(&CaptureSource::Hardware(request), &stopped)
+                .err()
+                .as_deref(),
+            Some(STOPPED_WHILE_OPENING)
+        );
+    }
+
+    #[test]
     fn invalid_hardware_selection_is_refused_before_any_session_exists() {
         let mut request = pure_hardware_request(&[OpenMode::ListenOnly]);
         request.channels.clear();
-        assert!(CaptureRuntime::start(
-            &CaptureSource::Hardware(request),
-            runtime_config(),
-            BatchBudget::new(1 << 20),
-        )
-        .is_err());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(
+            start_runtime(&CaptureSource::Hardware(request), &counting_opener(&calls)).is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         // Two desktop channels on one device channel need one grant.
         let mut shared = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
         shared.channels[1].device = shared.channels[0].device;
@@ -4048,16 +4643,17 @@ mod tests {
     }
 
     /// Dispatches `StartPhysical` for `granted` against a starter built from
-    /// `request`, as a mismatched host would.
+    /// `request`, as a mismatched host would. Returns how often the device
+    /// opened.
     fn start_with_granted(
         request: &HardwareRequest,
         granted: &[PhysicalEndpoint],
     ) -> (
         Result<Reply, ServiceError>,
         AppService,
-        Arc<Mutex<Option<AuthorizedHardware>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let bound = Arc::new(Mutex::new(None));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut service = AppService::new(
             CaptureProviders::new(false),
             runtime_config(),
@@ -4066,7 +4662,10 @@ mod tests {
         service
             .register_physical(Box::new(VectorStarter {
                 request: request.clone(),
-                bound: Arc::clone(&bound),
+                opener: counting_opener(&calls),
+                stop: Arc::new(AtomicBool::new(false)),
+                shared: Arc::default(),
+                slot: Arc::default(),
             }))
             .unwrap();
         let project = service.open_project(&[SOURCE]).unwrap();
@@ -4092,18 +4691,17 @@ mod tests {
             SERVICE_VERSION,
             Command::StartPhysical { project, selection },
         );
-        (reply, service, bound)
+        (reply, service, calls)
     }
 
     #[test]
     fn mismatched_authorized_selection_is_refused_before_any_session() {
-        // Unused shim: a refused start must never reach the driver loader.
         let request = pure_hardware_request(&[OpenMode::ListenOnly]);
         let mut other = request.clone();
         other.channels[0].device.channel += 1;
-        let (reply, service, bound) = start_with_granted(&request, &[other.channels[0].endpoint()]);
+        let (reply, service, calls) = start_with_granted(&request, &[other.channels[0].endpoint()]);
         assert!(matches!(reply, Err(ServiceError::Physical(_))));
-        assert!(bound.lock().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no device was opened");
         assert_eq!(
             service
                 .audit()
@@ -4111,11 +4709,11 @@ mod tests {
                 .count(),
             0
         );
-        // The matching grant binds and exposes the identical request.
-        let (reply, _service, bound) =
+        // The matching grant binds, opens and starts.
+        let (reply, _service, calls) =
             start_with_granted(&request, &[request.channels[0].endpoint()]);
         assert!(matches!(reply, Ok(Reply::Started(_))));
-        assert!(bound.lock().unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -4125,10 +4723,10 @@ mod tests {
         transmit.channels[0].mode = OpenMode::Transmit;
         assert!(transmit.bind(&[listen.channels[0].endpoint()]).is_err());
         assert!(listen.bind(&[transmit.channels[0].endpoint()]).is_err());
-        let (reply, _service, bound) =
+        let (reply, _service, calls) =
             start_with_granted(&transmit, &[listen.channels[0].endpoint()]);
         assert!(matches!(reply, Err(ServiceError::Physical(_))));
-        assert!(bound.lock().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no device was opened");
         // Extra or missing endpoints are not 1:1 either.
         let two = pure_hardware_request(&[OpenMode::ListenOnly, OpenMode::ListenOnly]);
         assert!(two.bind(&[two.channels[0].endpoint()]).is_err());
@@ -4299,14 +4897,15 @@ mod tests {
                 })
             })
         });
-        // A channel without hardware is refused per row.
+        // A channel without hardware has no service endpoint: refused per row
+        // at dispatch (the bridge would refuse it as a second gate).
         tx.send(frame_start(3, 2)).unwrap();
         wait_until("the row refusal", || {
             tx.status()
                 .rows
                 .get(&3)
                 .and_then(|row| row.error.clone())
-                .is_some_and(|error| error.contains("not assigned"))
+                .is_some_and(|error| error.contains("no transmit endpoint"))
         });
         // The UI-side disarm reaches every adapter before the call returns.
         let handles = tx.adapters.lock().unwrap().clone();

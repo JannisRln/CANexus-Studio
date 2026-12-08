@@ -173,7 +173,7 @@ pub(crate) fn check_directory(
 /// Canonicalizes the deepest existing ancestor of `path` and re-appends the
 /// missing tail, so existing and not-yet-created paths compare in the same
 /// form (on Windows, `canonicalize` yields `\\?\` long paths).
-fn resolve_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn resolve_existing_prefix(path: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut current = path;
     loop {

@@ -48,6 +48,7 @@ mod trigger_actions;
 mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
+mod tx_service;
 mod workspace_layout;
 
 use canexus_core::{
@@ -3049,9 +3050,11 @@ impl eframe::App for App {
         if let Some(link) = &trigger_link {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    trigger_host::LoggingKind::Start => self
-                        .recording
-                        .trigger_start(capture_running, recorder_budget.clone()),
+                    trigger_host::LoggingKind::Start => self.recording.trigger_start(
+                        capture_running,
+                        recorder_budget.clone(),
+                        request.origin.at,
+                    ),
                     trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
                 };
                 self.trigger.report_logging(request, outcome);

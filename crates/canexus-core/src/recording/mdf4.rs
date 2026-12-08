@@ -7,6 +7,7 @@
 
 pub mod index;
 pub mod inventory;
+pub mod provenance;
 pub mod rolling;
 
 use std::{

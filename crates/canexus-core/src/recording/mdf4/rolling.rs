@@ -53,6 +53,7 @@ struct RollingWriter {
     policy: RolloverPolicy,
     header: u64,
     segment: Option<Segment>,
+    provenance: Option<provenance::ProvenanceWriter>,
     stats: RollingMdf4Progress,
     progress: Arc<Mutex<RollingMdf4Progress>>,
     _reservation: MemoryReservation,
@@ -159,6 +160,9 @@ impl RollingWriter {
             let events = add(segment.events, 1)?;
             let recorded = add(self.stats.recorded_events, 1)?;
             segment.writer.write_frame(&mapped)?;
+            if let Some(provenance) = &mut self.provenance {
+                provenance.write(event, &mapped)?;
+            }
             segment.events = events;
             segment.bytes = next;
             self.stats.recorded_events = recorded;
@@ -170,6 +174,9 @@ impl RollingWriter {
                 return Err(io::Error::other("MDF4 segment length mismatch"));
             }
             self.stats.active_flushed_bytes = bytes;
+        }
+        if let Some(provenance) = &mut self.provenance {
+            provenance.flush()?;
         }
         Ok(())
     }
@@ -183,7 +190,12 @@ impl RecordingWriter<CanFrame> for RollingWriter {
     }
 
     fn finalize(&mut self) -> io::Result<()> {
-        let result = self.seal();
+        let result = self.seal().and_then(|()| {
+            if let Some(provenance) = self.provenance.take() {
+                provenance.finish()?;
+            }
+            Ok(())
+        });
         self.publish_stats();
         result
     }
@@ -198,6 +210,7 @@ pub struct RollingMdf4Recorder {
     directory: PathBuf,
     progress: Arc<Mutex<RollingMdf4Progress>>,
     published: bool,
+    has_provenance: bool,
 }
 
 impl RollingMdf4Recorder {
@@ -205,6 +218,16 @@ impl RollingMdf4Recorder {
     /// creating an exclusive run directory. Opens segments lazily, only on
     /// selected frames. The byte limit includes the native header.
     pub fn start(config: RollingMdf4Config) -> io::Result<Self> {
+        Self::start_inner(config, false)
+    }
+
+    /// Starts a native MDF4 run with a lossless original-provenance companion.
+    /// The caller must budget the extra fixed provenance writer buffer.
+    pub fn start_with_provenance(config: RollingMdf4Config) -> io::Result<Self> {
+        Self::start_inner(config, true)
+    }
+
+    fn start_inner(config: RollingMdf4Config, has_provenance: bool) -> io::Result<Self> {
         let c = config.recording;
         let routes = prepare(&c)?;
         let header = Mdf4Writer::<File>::recording_header_bytes();
@@ -224,6 +247,11 @@ impl RollingMdf4Recorder {
             .try_reserve_bytes(MDF4_RECORDING_BUFFER_BYTES)
             .ok_or_else(|| io::Error::other("MDF4 recording buffer budget exhausted"))?;
         fs::create_dir(&c.destination)?;
+        let provenance = if has_provenance {
+            Some(provenance::ProvenanceWriter::start(&c)?)
+        } else {
+            None
+        };
         let progress = Arc::new(Mutex::new(RollingMdf4Progress::default()));
         let recorder = Recorder::start(
             RollingWriter {
@@ -234,6 +262,7 @@ impl RollingMdf4Recorder {
                 policy: config.rollover,
                 header,
                 segment: None,
+                provenance,
                 stats: RollingMdf4Progress::default(),
                 progress: Arc::clone(&progress),
                 _reservation: reservation,
@@ -247,6 +276,7 @@ impl RollingMdf4Recorder {
             directory: c.destination,
             progress,
             published: false,
+            has_provenance,
         })
     }
 
@@ -319,9 +349,17 @@ impl RollingMdf4Recorder {
             .write(true)
             .create_new(true)
             .open(&pending)?;
+        let version = if self.has_provenance {
+            "canexus-mdf4-recording-v2"
+        } else {
+            "canexus-mdf4-recording-v1"
+        };
+        if self.has_provenance {
+            provenance::ProvenanceReader::open(&self.directory, stats.sealed_events)?;
+        }
         writeln!(
             file,
-            "canexus-mdf4-recording-v1\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
+            "{version}\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
             stats.sealed_segments, stats.sealed_events, stats.filtered_events, stats.sealed_bytes
         )?;
         file.sync_all()?;
