@@ -56,6 +56,12 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct Generation(u64);
 
 impl Generation {
+    /// Process-local identity for foreign capture consumers. Not persistent.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
     /// Creates a clock epoch for a counter that remained uninterrupted for
     /// this entire capture session.
     ///
@@ -146,6 +152,14 @@ pub enum SessionPhase {
 /// Identity of a subscription within a generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SubscriptionId(u64);
+
+impl SubscriptionId {
+    /// Receiver identity within its capture generation. Not persistent.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// A delivery with the generation required to interpret its raw observation IDs.
 #[derive(Debug)]

@@ -87,7 +87,13 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     let mut diagnostics = Vec::new();
     warn_unknown(
         &root,
-        &["schema_version", "project", "resources", "channels"],
+        &[
+            "schema_version",
+            "project",
+            "resources",
+            "channels",
+            "plugins",
+        ],
         "",
         &mut diagnostics,
     );
@@ -211,11 +217,13 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
         Some(_) => return Err(schema_error("channels", "must be a table")),
     }
 
+    let plugins = crate::plugin_requirements::parse(root.get("plugins"), &mut diagnostics)?;
     Ok((
         ProjectDefinition {
             name,
             resources,
             channels,
+            plugins,
         },
         diagnostics,
     ))
