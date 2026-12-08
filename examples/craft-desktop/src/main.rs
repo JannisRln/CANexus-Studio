@@ -49,7 +49,7 @@ mod workspace_layout;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    event::{EventDirection, Observed},
+    event::{EventDirection, Observed, RawEventId},
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
@@ -338,6 +338,19 @@ impl Trace {
         Ok(rows)
     }
 
+    /// Selects an exact raw observation without substituting a Fixed aggregate.
+    fn select_exact_plot_sample(&mut self, snapshot: &Snapshot, id: RawEventId) -> bool {
+        if self.mode != TraceMode::Chronological {
+            return false;
+        }
+        let Some(event) = snapshot.rows.iter().find(|event| event.id == id) else {
+            return false;
+        };
+        self.selected = Some(*event);
+        self.bus_events.selected = None;
+        true
+    }
+
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
         let selected = self.selected.as_ref()?;
         if self.mode == TraceMode::Fixed {
@@ -521,7 +534,27 @@ impl DockContent<Panel> for Panels<'_> {
             }
             Panel::Diagnostics => self.diagnostics.show(ui),
             Panel::Signals => self.signals.show_explorer(ui),
-            Panel::Plot => self.signals.show_plot(ui),
+            Panel::Plot => {
+                self.signals.show_plot(ui);
+                if let Some(id) = self.signals.take_inspection() {
+                    if self.primary.select_exact_plot_sample(self.snapshot, id) {
+                        *self.inspector_source = Panel::Trace;
+                        self.signals.report_link("Exact frame selected in Trace Inspector.");
+                    } else if self
+                        .comparison
+                        .select_exact_plot_sample(self.comparison_snapshot, id)
+                    {
+                        *self.inspector_source = Panel::ComparisonTrace;
+                        self.signals
+                            .report_link("Exact frame selected in Comparison Trace Inspector.");
+                    } else {
+                        self.signals.report_link(
+                            "Exact frame not in a loaded chronological Trace page. Page to its sequence or resume the view.",
+                        );
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
             Panel::Send => self
                 .send
                 .show(ui, self.tx.as_ref(), self.signals.dbc_library()),
@@ -584,6 +617,10 @@ impl DockContent<Panel> for Panels<'_> {
                             rel,
                         );
                         inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                        if ui.button("Show exact frame in Plot").clicked() {
+                            self.signals.focus_frame(&event);
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
                 ui.label(format!("Following {}", name));
@@ -3652,6 +3689,23 @@ mod tests {
             rows,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn plot_link_selects_exact_raw_id_and_never_a_fixed_aggregate() {
+        let snapshot = captured_fixture();
+        let event = snapshot.rows[0];
+        let mut trace = Trace::default();
+        assert!(trace.select_exact_plot_sample(&snapshot, event.id));
+        assert_eq!(trace.inspected_frame(&snapshot), Some(&event));
+        let foreign = RawEventId {
+            source: SourceId::new(event.id.source.get() + 1),
+            sequence: event.id.sequence,
+        };
+        assert!(!trace.select_exact_plot_sample(&snapshot, foreign));
+        assert_eq!(trace.selected, Some(event));
+        trace.mode = TraceMode::Fixed;
+        assert!(!trace.select_exact_plot_sample(&snapshot, event.id));
     }
 
     #[test]
