@@ -497,6 +497,50 @@ mod tests {
     }
 
     #[test]
+    fn exact_dbc_signal_presence_respects_mux_and_missing_resource() {
+        use crate::dbc_library::import_text;
+        use canexus_core::{can::CanFrameFlags, dbc::DbcSourceId};
+        use std::sync::Arc;
+
+        let fixture = "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+BO_ 291 Muxed: 2 ECU\n \
+SG_ Sel M : 0|8@1+ (1,0) [0|255] \"\" ECU\n \
+SG_ A m0 : 8|8@1+ (1,0) [0|255] \"\" ECU\n \
+SG_ B m1 : 8|8@1+ (1,0) [0|255] \"\" ECU\n";
+        let slot = DbcSlot {
+            entry: Arc::new(import_text(
+                DbcSourceId::new(1),
+                "fixture.dbc".into(),
+                None,
+                fixture,
+                false,
+            ).unwrap()),
+            scope: ChannelScope::All,
+            enabled: true,
+        };
+        let slots = [slot];
+        let id = CanId::standard(0x123).unwrap();
+        let mut groups = FilterGroups::default();
+        let pass = groups.add_group(FilterKind::Pass).unwrap();
+        let a = Target::from_dbc(&slots[0], id, Some("A"), Some(0)).unwrap();
+        groups.add_targets(pass, &[a]).unwrap();
+
+        let mut event = test_event(1);
+        event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
+        assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
+        event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[1, 42]).unwrap();
+        assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
+        groups.groups[0].rules[0].condition = "> 50".into();
+        event.value = CanFrame::new(id, CanFrameFlags::CLASSIC, 2, &[0, 42]).unwrap();
+        assert!(!groups.compile(&slots).unwrap().matches(&slots, &event));
+        groups.groups[0].rules[0].condition = "> 40".into();
+        assert!(groups.compile(&slots).unwrap().matches(&slots, &event));
+        assert!(groups.compile(&[]).is_err());
+        groups.groups[0].enabled = false;
+        assert!(groups.compile(&[]).unwrap().matches(&[], &event));
+    }
+
+    #[test]
     fn empty_groups_are_neutral_and_extended_ids_remain_distinct() {
         let mut groups = FilterGroups::default();
         let pass = groups.add_group(FilterKind::Pass).unwrap();
