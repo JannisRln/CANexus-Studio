@@ -6,6 +6,8 @@ Status: implementation increment, not yet accepted. Base: `0ea1816`.
 
 Open the project's `canexus.toml`, select Vector (XL), discover channels and
 save the mapping of every logical channel in the Channel mappings panel.
+Choose an endpoint in the per-logical-channel discovered Vector picker and
+press Save mapping; manual backend/device/channel entry remains available.
 Use backend `vector`, the decimal device serial and the explicit decimal
 hardware channel number printed by discovery. Device-wide selectors and
 noncanonical decimal aliases are not accepted by this backend. The preview
@@ -23,9 +25,12 @@ clocks blocks start. No partial plan or manual fallback is used. Mapping
 resolution uses the loaded/saved local state, not unsaved editor drafts;
 reload the project to read an external change to the mapping store.
 
-All project-bound channels are listen-only in this increment. A saved mapping
-does not authorize TX. The established application-service endpoint
-authorization, rediscovery, capture worker and rollback remain in use.
+Project-bound channels default to listen-only. For the next capture only,
+the operator may explicitly select Receive + Transmit for each logical channel.
+Choices are revision-bound, cleared on rediscovery, source change and start,
+and never persisted. Opening a TX-capable channel is not arming: the explicit
+Send-panel arm still goes through DEV-017's application service. The established
+endpoint authorization, rediscovery, capture worker and rollback remain in use.
 No new portable schema, vendor dependency or ECU project file is introduced.
 
 ## Requirements traceability
@@ -34,7 +39,7 @@ No new portable schema, vendor dependency or ECU project file is introduced.
 | --- | --- | --- |
 | REQ-PROJ-012, REQ-HAL-008 | `hardware_source::project_channels`, `HardwareUi::project_request`, desktop capture start and project mapping readiness; mock discovery and saved store isolation tests | Partial implementation; CI/bench pending |
 | REQ-HAL-005 | Classic/FD timing from portable definition, no fallback timing for missing FD data rate; capability and timing tests | Partial, driver acceptance pending |
-| REQ-HAL-006, DEV-DEC-016 | Listen-only request, existing endpoint authorization; test refuses inherited manual TX capability | Partial; project TX workflow deferred |
+| REQ-HAL-006, DEV-DEC-016 | Listen-only default, explicit per-channel one-shot mode, existing service authorization; tests reject inherited manual TX and stale choices | Partial; bench evidence pending |
 | REQ-PATH-003/005, DEV-DEC-020 | Project location scoped mapping; isolated worktree/corrupt store test; no ECU state writes | Regression evidence authored; CI pending |
 | REQ-MEAS-010/019/021 | All-or-nothing validated start, locked project editing during physical capture, no mixed adapters | Partial, native lifecycle and actual hardware evidence pending |
 
@@ -45,8 +50,8 @@ No new portable schema, vendor dependency or ECU project file is introduced.
   start, stop and project switch, using a driver fixture where practical.
 - Bench verification on the owner's Vector hardware: compare actual traffic
   and channel identity against the project, including disconnect and rollback.
-- Project-bound TX needs explicit per-session, per-channel confirmation; do
-  not infer permission from a mapping. Other backends, multiple unsynchronized
+- Verify the per-channel explicit next-capture TX choice and separate service
+  arming against the hardware bench. Other backends, multiple unsynchronized
   adapters, and stable logical names throughout all downstream panels remain
   separate integration work.
 - ELF/DWARF, XCP and non-DBC resource workflows are outside this increment.

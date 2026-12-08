@@ -1108,6 +1108,8 @@ pub struct HardwareUi {
     discovery: Discovery,
     /// One setup per discovered channel (same order).
     setups: Vec<ChannelSetup>,
+    // One-shot open-mode choices, valid only for this saved mapping revision.
+    project_modes: Option<(u64, [bool; MAX_HARDWARE_CHANNELS])>,
 }
 
 impl Default for HardwareUi {
@@ -1124,6 +1126,7 @@ impl HardwareUi {
         Self {
             discovery: Discovery::Idle,
             setups: Vec::new(),
+            project_modes: None,
         }
     }
 
@@ -1158,6 +1161,7 @@ impl HardwareUi {
         if self.is_discovering() {
             return;
         }
+        self.clear_project_modes();
         let (sender, receiver) = mpsc::sync_channel(1);
         let spawned = thread::Builder::new()
             .name("vector-discovery".into())
@@ -1190,6 +1194,7 @@ impl HardwareUi {
     }
 
     fn adopt(&mut self, found: Discovered) {
+        self.clear_project_modes();
         self.setups = (0..found.channels.len().min(MAX_DISCOVERED))
             .map(ChannelSetup::initial)
             .collect();
@@ -1246,6 +1251,97 @@ impl HardwareUi {
             driver: found.driver.clone(),
             channels: project_channels(project, mappings, &found.channels)?,
         })
+    }
+
+    /// Current discovery results, never a default assignment.
+    pub(crate) fn discovered_channels(&self) -> &[ChannelRow] {
+        match &self.discovery {
+            Discovery::Done(found) => &found.channels,
+            _ => &[],
+        }
+    }
+
+    /// Discards all open-mode choices. This does not arm or disarm a session.
+    pub(crate) fn clear_project_modes(&mut self) {
+        self.project_modes = None;
+    }
+
+    /// Explicit choice for one validated logical channel of the next capture.
+    fn set_project_mode(&mut self, revision: u64, index: usize, transmit: bool) {
+        let modes = self
+            .project_modes
+            .get_or_insert((revision, [false; MAX_HARDWARE_CHANNELS]));
+        if modes.0 != revision {
+            *modes = (revision, [false; MAX_HARDWARE_CHANNELS]);
+        }
+        if let Some(mode) = modes.1.get_mut(index) {
+            *mode = transmit;
+        }
+    }
+
+    /// Applies ephemeral, revision-bound open modes to a complete plan.
+    /// The application service still owns all per-session TX arming.
+    pub(crate) fn project_request_with_modes(
+        &self,
+        project: &LoadedProject,
+        mappings: &[DisplayRow],
+        revision: u64,
+    ) -> Result<HardwareRequest, String> {
+        let mut request = self.project_request(project, mappings)?;
+        if let Some((_, modes)) = self.project_modes.filter(|(r, _)| *r == revision) {
+            for (channel, transmit) in request.channels.iter_mut().zip(modes) {
+                if transmit {
+                    channel.mode = OpenMode::Transmit;
+                }
+            }
+        }
+        Ok(request)
+    }
+
+    /// Displays the next complete project plan and per-channel open mode.
+    pub(crate) fn project_setup_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        mappings: &[DisplayRow],
+        revision: u64,
+    ) {
+        ui.label("Project measurement setup (saved mappings)");
+        let request = match self.project_request_with_modes(project, mappings, revision) {
+            Ok(request) => request,
+            Err(error) => {
+                self.clear_project_modes();
+                ui.label(error);
+                return;
+            }
+        };
+        ui.label("Receive + Transmit is a one-capture choice. TX stays disarmed until armed.");
+        for (index, (name, channel)) in project
+            .definition
+            .channels
+            .keys()
+            .zip(&request.channels)
+            .enumerate()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{name}: {} / nominal {} bit/s / data {} bit/s",
+                    channel.label(),
+                    channel.timing.nominal_bitrate,
+                    channel.timing.data_bitrate
+                ));
+                let mut transmit = channel.transmit();
+                if ui
+                    .checkbox(&mut transmit, "Receive + Transmit")
+                    .on_hover_text(format!(
+                        "Allow {name} to be opened for TX in the next capture only"
+                    ))
+                    .changed()
+                {
+                    self.set_project_mode(revision, index, transmit);
+                }
+            });
+        }
     }
 
     /// Draws the shared asynchronous discovery controls.
@@ -1986,6 +2082,30 @@ data_bitrate = 2000000
         found.channels[0].device.capabilities = 1;
         found.channels.push(found.channels[0]);
         assert!(project_channels(&project, &mappings, &found.channels).is_err());
+    }
+
+    #[test]
+    fn project_open_modes_are_explicit_revision_bound_and_one_shot() {
+        let project = mapped_project();
+        let mappings = [mapped_row("Drive", "1"), mapped_row("Power", "0")];
+        let mut ui = HardwareUi::new();
+        ui.set_done(discovered(2));
+        let request = ui.project_request_with_modes(&project, &mappings, 1).unwrap();
+        assert!(!request.target().can_arm());
+
+        ui.set_project_mode(1, 1, true);
+        let request = ui.project_request_with_modes(&project, &mappings, 1).unwrap();
+        assert!(!request.channels[0].transmit());
+        assert!(request.channels[1].transmit());
+        assert!(request.target().can_arm());
+        let next_revision = ui.project_request_with_modes(&project, &mappings, 2).unwrap();
+        assert!(!next_revision.target().can_arm());
+
+        ui.clear_project_modes();
+        assert!(!ui.project_request_with_modes(&project, &mappings, 1).unwrap().target().can_arm());
+        ui.set_project_mode(1, 0, true);
+        ui.set_done(discovered(2));
+        assert!(!ui.project_request_with_modes(&project, &mappings, 1).unwrap().target().can_arm());
     }
 
     #[test]

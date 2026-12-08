@@ -2281,12 +2281,32 @@ impl App {
 
     fn hardware_request(&self) -> Result<hardware_source::HardwareRequest, String> {
         match self.project.hardware_setup()? {
-            Some((project, mappings)) => self.hardware.project_request(project, mappings),
+            Some((project, mappings)) => self.hardware.project_request_with_modes(
+                project,
+                mappings,
+                self.project.hardware_setup_revision(),
+            ),
             None => self.hardware.request(),
         }
     }
 
     fn start(&mut self) {
+        let hardware_request = if self.source_choice == SourceChoice::Vector {
+            Some(self.hardware_request())
+        } else {
+            None
+        };
+        self.hardware.clear_project_modes();
+        let source = match hardware_request {
+            None => capture::CaptureSource::Virtual,
+            Some(result) => match result {
+                Ok(request) => capture::CaptureSource::Hardware(request),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
+        };
         let manager = match &self.resource_manager {
             Ok(manager) => manager.clone(),
             Err(error) => {
@@ -2300,16 +2320,6 @@ impl App {
                 self.error = Some(error);
                 return;
             }
-        };
-        let source = match self.source_choice {
-            SourceChoice::Virtual => capture::CaptureSource::Virtual,
-            SourceChoice::Vector => match self.hardware_request() {
-                Ok(request) => capture::CaptureSource::Hardware(request),
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
-            },
         };
         self.output = Arc::new(Mutex::new(Snapshot::default()));
         self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
@@ -2863,6 +2873,9 @@ impl eframe::App for App {
                     .response
                     .on_hover_text("Frame source of the next capture");
             });
+            if before != self.source_choice {
+                self.hardware.clear_project_modes();
+            }
             if before != self.source_choice
                 && self.source_choice == SourceChoice::Vector
                 && self.hardware.is_idle()
@@ -2917,31 +2930,22 @@ impl eframe::App for App {
                 Ok(None) => self.hardware.ui(ui, self.capture.is_some()),
                 setup => {
                     self.hardware.discovery_ui(ui, self.capture.is_some());
-                    ui.label("Project measurement setup (saved mappings, listen-only)");
-                    match setup {
-                        Ok(Some((project, mappings))) => {
-                            match self.hardware.project_request(project, mappings) {
-                                Ok(request) => {
-                                    for (name, channel) in
-                                        project.definition.channels.keys().zip(&request.channels)
-                                    {
-                                        ui.label(format!(
-                                            "{name}: {} / nominal {} bit/s / data {} bit/s",
-                                            channel.label(),
-                                            channel.timing.nominal_bitrate,
-                                            channel.timing.data_bitrate
-                                        ));
-                                    }
-                                }
-                                Err(error) => {
-                                    ui.label(error);
-                                }
+                    if self.capture.is_some() {
+                        ui.label("Project measurement setup locked during capture.");
+                    } else {
+                        match setup {
+                            Ok(Some((project, mappings))) => self.hardware.project_setup_ui(
+                                ui,
+                                project,
+                                mappings,
+                                self.project.hardware_setup_revision(),
+                            ),
+                            Err(error) => {
+                                self.hardware.clear_project_modes();
+                                ui.label(error);
                             }
+                            Ok(None) => {}
                         }
-                        Err(error) => {
-                            ui.label(error);
-                        }
-                        Ok(None) => {}
                     }
                 }
             }
@@ -2985,6 +2989,7 @@ impl eframe::App for App {
                 ui,
                 self.signals.project_notes(),
                 self.signals.project_dbc_count(),
+                self.hardware.discovered_channels(),
             );
         });
         if let Some(change) = self.recording.replay_bar(ui) {

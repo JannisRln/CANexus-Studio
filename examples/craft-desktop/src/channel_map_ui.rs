@@ -22,6 +22,8 @@ use canexus_project::{
 };
 use eframe::egui;
 
+use crate::hardware_source::ChannelRow;
+
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
 pub(crate) const KNOWN_BACKENDS: [&str; 4] = ["virtual", "socketcan", "pcan", "vector"];
 
@@ -207,6 +209,13 @@ impl Draft {
         }
     }
 
+    /// Populates only the editable draft from a concrete discovered endpoint.
+    fn select_vector(&mut self, row: &ChannelRow) {
+        self.backend = "vector".into();
+        self.device = row.device.device_id.to_string();
+        self.channel = row.device.channel.to_string();
+    }
+
     /// Validated selector; an empty channel field means the whole device.
     pub(crate) fn selector(&self) -> Result<DeviceSelector, MapError> {
         let channel = self.channel.trim();
@@ -229,6 +238,7 @@ pub(crate) struct ChannelMapUi {
     project_file: Option<PathBuf>,
     label: String,
     generation: u64,
+    revision: u64,
     worker: Option<(u64, mpsc::Receiver<JobResult>)>,
     queued: Option<Request>,
     map: Option<LocalChannelMap>,
@@ -253,6 +263,11 @@ impl ChannelMapUi {
         self.worker.is_some() || self.queued.is_some()
     }
 
+    /// Changes on every project load or submitted store edit.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Current saved mapping rows.
     pub(crate) fn rows(&self) -> &[DisplayRow] {
         &self.rows
@@ -273,6 +288,7 @@ impl ChannelMapUi {
     /// Nothing here touches the filesystem; the key is built on the worker.
     pub(crate) fn start_load(&mut self, project: &LoadedProject) {
         self.generation += 1;
+        self.revision += 1;
         self.map = None;
         self.rows.clear();
         self.drafts.clear();
@@ -386,6 +402,7 @@ impl ChannelMapUi {
         let Some(project_file) = self.project_file.clone() else {
             return;
         };
+        self.revision += 1;
         self.queued = Some(Request {
             project_file,
             label: self.label.clone(),
@@ -430,7 +447,12 @@ impl ChannelMapUi {
     }
 
     /// Draws the mapping section.
-    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+    ) {
         ui.strong("Local channel mappings");
         ui.label(SAFETY_HINT);
         match &self.store_path {
@@ -472,6 +494,14 @@ impl ChannelMapUi {
             });
             ui.horizontal_wrapped(|ui| {
                 if row.declared {
+                    let requires_fd = project
+                        .definition
+                        .channels
+                        .get(&row.name)
+                        .is_some_and(|definition| definition.kind == canexus_project::ChannelKind::CanFd);
+                    ui.add_enabled_ui(editable && !devices.is_empty(), |ui| {
+                        vector_picker(ui, &row.name, draft, devices, requires_fd);
+                    });
                     backend_combo(ui, &row.name, &mut draft.backend);
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.device)
@@ -515,6 +545,49 @@ impl ChannelMapUi {
             self.remove_mapping(&name);
         }
     }
+}
+
+/// Checks the same identity and capability conditions used by capture.
+fn selectable_vector(row: &ChannelRow, devices: &[ChannelRow], requires_fd: bool) -> bool {
+    (!requires_fd || row.device.supports_fd())
+        && devices
+            .iter()
+            .filter(|other| {
+                other.device.device_id == row.device.device_id
+                    && other.device.channel == row.device.channel
+            })
+            .count()
+            == 1
+}
+
+fn vector_picker(
+    ui: &mut egui::Ui,
+    logical: &str,
+    draft: &mut Draft,
+    devices: &[ChannelRow],
+    requires_fd: bool,
+) {
+    egui::ComboBox::from_id_salt(("channel-map-vector", logical))
+        .selected_text("Choose discovered Vector channel")
+        .show_ui(ui, |ui| {
+            for row in devices.iter().take(64) {
+                let selectable = selectable_vector(row, devices, requires_fd);
+                let label = row.label();
+                let result = ui.add_enabled_ui(selectable, |ui| {
+                    ui.selectable_label(
+                        draft.backend == "vector"
+                            && draft.device == row.device.device_id.to_string()
+                            && draft.channel == row.device.channel.to_string(),
+                        label,
+                    )
+                });
+                if result.inner.clicked() {
+                    draft.select_vector(row);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Choose an exact discovered endpoint, then Save mapping. Discover in Vector setup first.");
 }
 
 fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
@@ -564,6 +637,27 @@ mod tests {
         let draft = ui.draft_mut(channel).unwrap();
         draft.backend = backend.to_owned();
         draft.device = device.to_owned();
+    }
+
+    #[test]
+    fn discovered_vector_picker_sets_only_draft_and_rejects_ambiguous_or_incompatible_rows() {
+        let row = ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: 4711,
+                channel: 2,
+                controller: 2,
+                capabilities: 0,
+            },
+        };
+        let mut draft = Draft::default();
+        assert!(selectable_vector(&row, &[row], false));
+        assert!(!selectable_vector(&row, &[row], true));
+        assert!(!selectable_vector(&row, &[row, row], false));
+        draft.select_vector(&row);
+        assert_eq!(
+            draft.selector().unwrap(),
+            DeviceSelector::new("vector", "4711", Some("2")).unwrap()
+        );
     }
 
     #[test]

@@ -165,6 +165,11 @@ impl ProjectUi {
         Ok(Some((project, self.channels.rows())))
     }
 
+    /// Identity of the currently loaded/saved mapping state.
+    pub(crate) fn hardware_setup_revision(&self) -> u64 {
+        self.channels.revision()
+    }
+
     /// Currently open project, if any.
     #[cfg(test)]
     #[must_use]
@@ -282,7 +287,13 @@ impl ProjectUi {
     }
 
     /// Draws the project row. `dbc_notes` are per-file DBC import failures.
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, dbc_notes: &[String], project_dbcs: usize) {
+    pub fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        dbc_notes: &[String],
+        project_dbcs: usize,
+        devices: &[crate::hardware_source::ChannelRow],
+    ) {
         let mut open = false;
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
@@ -359,7 +370,7 @@ impl ProjectUi {
                 .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
             egui::CollapsingHeader::new("Channel mappings")
                 .id_salt("project-channel-map")
-                .show(ui, |ui| self.channels.ui(ui));
+                .show(ui, |ui| self.channels.ui(ui, project, devices));
         }
     }
 }
