@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+mod transfer;
+
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
 
@@ -107,6 +109,7 @@ struct Row {
     sdo_requests: u64,
     sdo_responses: u64,
     sdo_last: Option<SdoObservation>,
+    transfer: transfer::Status,
     pdo: PdoActivity,
 }
 
@@ -151,6 +154,7 @@ struct ChannelState {
     monitor: NetworkMonitor,
     sdo: [[u64; 2]; 127],
     sdo_last: [Option<SdoObservation>; 127],
+    transfers: Vec<transfer::Tracker>,
     pdo: [PdoActivity; 127],
     overflow_reports: u64,
     rejected_frames: u64,
@@ -158,6 +162,17 @@ struct ChannelState {
     bus_state: BusState,
     faulted: bool,
     bus_error_frames: u64,
+}
+
+impl ChannelState {
+    fn uncertain(&self) -> bool {
+        self.overflow_reports > 0
+            || self.rejected_frames > 0
+            || self.malformed > 0
+            || self.faulted
+            || self.bus_error_frames > 0
+            || self.bus_state == BusState::BusOff
+    }
 }
 
 pub(crate) struct Collector<'a> {
@@ -184,6 +199,15 @@ impl<'a> Collector<'a> {
                 monitor: NetworkMonitor::new(source, channel),
                 sdo: [[0; 2]; 127],
                 sdo_last: [None; 127],
+                transfers: (1..=127)
+                    .map(|raw| {
+                        transfer::Tracker::new(
+                            source,
+                            channel,
+                            NodeId::new(raw).expect("valid node"),
+                        )
+                    })
+                    .collect(),
                 pdo: [PdoActivity::default(); 127],
                 overflow_reports: 0,
                 rejected_frames: 0,
@@ -235,6 +259,15 @@ impl<'a> Collector<'a> {
                 channel.malformed = channel.malformed.saturating_add(1);
             }
             let raw = frame.id().raw();
+            let correlate = self.capture_loss == 0 && !channel.uncertain();
+            // Only a received boot-up can restore a server's correlation epoch.
+            if correlate
+                && event.direction == EventDirection::Rx
+                && (0x701..=0x77f).contains(&raw)
+                && frame.data() == [0]
+            {
+                channel.transfers[(raw - 0x701) as usize].observe(event, now);
+            }
             if let Some((node, slot)) = default_pdo(raw) {
                 channel.pdo[node].observe(slot, event);
                 continue;
@@ -256,6 +289,9 @@ impl<'a> Collector<'a> {
                 Err(error) => Err(error),
                 Ok(None) => continue,
             };
+            if correlate {
+                channel.transfers[node as usize - 1].observe(event, now);
+            }
             channel.sdo_last[node as usize - 1] = Some(SdoObservation {
                 sequence: event.id.sequence,
                 direction: event.direction,
@@ -300,6 +336,13 @@ impl<'a> Collector<'a> {
             return;
         }
         if self.due(now) {
+            for channel in &mut self.channels {
+                if self.capture_loss == 0 && !channel.uncertain() {
+                    for tracker in &mut channel.transfers {
+                        tracker.expire(self.elapsed);
+                    }
+                }
+            }
             self.publish(false);
             self.published = Some(now);
         }
@@ -332,6 +375,8 @@ impl<'a> Collector<'a> {
                             sdo_requests,
                             sdo_responses,
                             sdo_last: channel.sdo_last[usize::from(raw - 1)],
+                            transfer: channel.transfers[usize::from(raw - 1)]
+                                .status(self.capture_loss > 0 || channel.uncertain(), finished),
                             pdo,
                         })
                     })
@@ -395,7 +440,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
     ui.heading("Live CANopen");
     ui.label("Passive monitoring — no automatic CANopen transmission.");
     ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
-    ui.label("SDO details describe individual observed frames, not a verified transfer or stored ECU value.");
+    ui.label("SDO correlation describes matching observed frames only, never authorization, readback or persistence. Default expedited/segmented transfers, 256-byte bound; disabled after capture uncertainty.");
     ui.label("PDO counts: T = TPDO, R = RPDO, numbered 1–4. RX and local TX are separate; PDO activity does not establish heartbeat presence.");
     let running = active && !snapshot.finished;
     ui.label(if running {
@@ -434,7 +479,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                     return;
                 }
                 egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
-                    for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
+                    for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "SDO transfer", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
                         ui.strong(label);
                     }
                     ui.end_row();
@@ -457,6 +502,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                         ui.label(row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}")));
                         ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
                         ui.label(row.sdo_last.map_or_else(|| "None observed".into(), sdo_text));
+                        ui.label(row.transfer.text());
                         ui.label(pdo_counts(&row.pdo.rx));
                         ui.label(pdo_counts(&row.pdo.tx));
                         if let Some(last) = row.pdo.last {
@@ -598,6 +644,77 @@ mod tests {
         );
         assert!(sdo_text(observation).contains("Object does not exist"));
         assert_eq!(presence(&snapshot, channel, row, ms(100)), Presence::Unknown);
+    }
+
+    #[test]
+    fn matched_sdo_is_not_reported_after_capture_loss() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector =
+            Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        collector.observe(
+            &[
+                event(0, 0, 0x603, &[0x40, 0, 0x20, 1, 0, 0, 0, 0]),
+                event(0, 1, 0x583, &[0x43, 0, 0x20, 1, 1, 2, 3, 4]),
+            ],
+            ms(0),
+        );
+        collector.tick(ms(0), 0);
+        {
+            let snapshot = output.lock().unwrap();
+            let transfer::Status::Complete {
+                evidence,
+                bytes,
+                len,
+                retained,
+            } = snapshot.channels[0].rows[0].transfer
+            else {
+                panic!("expected matching observed frames");
+            };
+            assert_eq!(evidence.request.event.sequence, 0);
+            assert_eq!(evidence.response.event.sequence, 1);
+            assert_eq!(evidence.size, Some(4));
+            assert_eq!(retained, 4);
+            assert_eq!(&bytes[..len], &[1, 2, 3, 4]);
+        }
+        collector.tick(ms(100), 1);
+        assert!(matches!(
+            output.lock().unwrap().channels[0].rows[0].transfer,
+            transfer::Status::Uncertain
+        ));
+    }
+
+    #[test]
+    fn pending_sdo_expires_without_another_frame_and_stop_is_incomplete() {
+        let output = Mutex::new(Snapshot::default());
+        {
+            let mut collector =
+                Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+            collector.observe(
+                &[event(0, 0, 0x603, &[0x40, 0, 0x20, 1, 0, 0, 0, 0])],
+                ms(0),
+            );
+            collector.tick(ms(0), 0);
+            assert!(matches!(
+                output.lock().unwrap().channels[0].rows[0].transfer,
+                transfer::Status::Pending
+            ));
+            collector.tick(ms(1000), 0);
+            assert!(matches!(
+                output.lock().unwrap().channels[0].rows[0].transfer,
+                transfer::Status::Failed(sdo::Error::TimedOut)
+            ));
+            collector.observe(
+                &[
+                    event(0, 1, 0x703, &[0]),
+                    event(0, 2, 0x603, &[0x40, 0, 0x20, 1, 0, 0, 0, 0]),
+                ],
+                ms(1100),
+            );
+        }
+        assert!(matches!(
+            output.lock().unwrap().channels[0].rows[0].transfer,
+            transfer::Status::Incomplete
+        ));
     }
 
     #[test]
