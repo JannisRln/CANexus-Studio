@@ -2,9 +2,8 @@
 
 use canexus_core::{
     app_service::{
-        AppService, AuditAction, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle,
-        Reply,
-        Scope, SessionHandle, SERVICE_VERSION,
+        AppService, AuditAction, ClientHandle, Command, ErrorKind, Origin, Permission,
+        ProjectHandle, Reply, Scope, SessionHandle, SERVICE_VERSION,
     },
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
