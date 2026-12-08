@@ -362,7 +362,16 @@ fn read_view(
     let config = &instance.configuration;
     match instance.kind.as_str() {
         "builtin.trace" => {
-            let value: TraceView = decode(config)?;
+            let mut value: TraceView = decode(config)?;
+            for group in &mut value.preferences.groups.groups {
+                for rule in &mut group.rules {
+                    if let Some(binding) = &mut rule.target.dbc {
+                        if let Some(path) = &binding.path {
+                            binding.path = Some(directory.join(portable_path(path)?));
+                        }
+                    }
+                }
+            }
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
         }
@@ -394,7 +403,23 @@ fn read_view(
 
 fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
     match view {
-        View::Trace(value) => encode(value),
+        View::Trace(value) => {
+            let mut value = value.as_ref().clone();
+            value.validate()?;
+            for group in &mut value.preferences.groups.groups {
+                for rule in &mut group.rules {
+                    if let Some(binding) = &mut rule.target.dbc {
+                        if let Some(path) = &binding.path {
+                            let relative = path.strip_prefix(directory).map_err(|_| {
+                                "Trace uses a DBC outside this project; remove that filter binding before saving"
+                            })?;
+                            binding.path = Some(portable_path(relative)?);
+                        }
+                    }
+                }
+            }
+            encode(&value)
+        }
         View::Plot(value) | View::Numeric(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
