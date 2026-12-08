@@ -25,6 +25,7 @@ const TP_DT: u32 = 0xeb00;
 const ADDRESS_CLAIM: u32 = 0xee00;
 const REQUEST: u32 = 0xea00;
 const DM1: u32 = 0xfeca;
+const DM2: u32 = 0xfecb;
 
 /// Canonical 18-bit parameter group number (PDU1 excludes destination).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -210,7 +211,17 @@ impl Message<'_> {
     /// Decodes DM1 lamp bytes and modern-format DTC records.
     /// Legacy SPN conversion is explicitly unsupported.
     pub fn dm1(&self) -> Result<Option<Dm1<'_>>, Error> {
-        if self.pgn.raw() != DM1 {
+        self.diagnostic_list(DM1)
+    }
+
+    /// Decodes DM2 previously active DTCs using the same modern record format.
+    /// The lamp bytes are preserved as reported, not interpreted as live state.
+    pub fn dm2(&self) -> Result<Option<Dm1<'_>>, Error> {
+        self.diagnostic_list(DM2)
+    }
+
+    fn diagnostic_list(&self, pgn: u32) -> Result<Option<Dm1<'_>>, Error> {
+        if self.pgn.raw() != pgn {
             return Ok(None);
         }
         let bytes = self.payload.as_ref();

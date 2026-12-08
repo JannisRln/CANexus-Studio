@@ -88,3 +88,20 @@ limits (64 addressable bytes) remain; full 1785-byte signal definitions and
 SAE SPN-specific validity/metadata require further work. Three new fixtures
 cover PDU1 lookup, ordering, foreign routes, BAM beyond byte seven and
 ambiguous definitions. REQ-J1939-005 remains partial.
+
+## Offline application integration
+
+The previous head 47b9dfc passed all Windows/Linux CI jobs (run 48153933943).
+The new CLI command j1939 monitor LOG --source N --channel N [--dbc FILE]
+opens an explicit registry instance, streams decoded PGNs and DM1/DM2 DTCs,
+optional PGN DBC signals, and final NAME observations. Uses existing ASC,
+BLF, MF4 and PCAPNG readers, without writing input or starting a device.
+Reader skips invalidate partial transports before the next returned frame;
+end-of-file skips mark retained claims uncertain. Invalid, expired or
+incomplete evidence returns nonzero. No capture-loss guarantee is implied
+for file formats without loss metadata. Four process fixtures exercise ASC,
+route selection, DBC, DM1/DM2, incomplete transport and reader skips.
+DM2 uses PGN 65227 and the existing modern DTC layout (see MicroControl
+J1939 diagnostic documentation https://microcontrol-germany.github.io/j1939-stack/j1939__diag_8h.html).
+REQ-J1939-003/005 partial; no live capture, desktop, active TX or requirement
+promotion. New head CI pending.
