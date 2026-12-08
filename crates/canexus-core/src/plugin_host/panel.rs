@@ -5,10 +5,7 @@
 //! grant or toolkit object. The owner persists only local layout/view state.
 
 use super::{CommandBinding, Error as HostError, Handle, Host, Kind, Manifest, ServiceAccess};
-use crate::{
-    app_service::ProjectHandle,
-    plugin_package::valid_id,
-};
+use crate::{app_service::ProjectHandle, plugin_package::valid_id};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
