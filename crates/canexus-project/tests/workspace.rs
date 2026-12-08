@@ -242,3 +242,95 @@ fn explicit_save_refuses_stale_or_unsupported_manifests() {
     assert!(WorkspaceEdit::open(&path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), unsupported);
 }
+
+#[test]
+fn page_and_widget_commands_preserve_independent_identity_and_prune_dock_trees() {
+    use canexus_project::WorkspaceCommand as Command;
+
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    workspace
+        .apply(Command::AddPage {
+            id: "calibration".into(),
+            name: "Calibration".into(),
+        })
+        .unwrap();
+    assert_eq!(workspace.active_page(), "calibration");
+    workspace
+        .apply(Command::DuplicateWidget {
+            widget: "trace-a".into(),
+            new_id: "trace-c".into(),
+            title: "Third trace".into(),
+            page: "calibration".into(),
+            tabs: "root".into(),
+        })
+        .unwrap();
+    workspace
+        .apply(Command::MoveWidget {
+            widget: "monitor".into(),
+            page: "calibration".into(),
+            tabs: "root".into(),
+        })
+        .unwrap();
+    let source = &workspace.pages()[0];
+    assert_eq!(source.root.as_deref(), Some("left"));
+    assert_eq!(source.nodes.len(), 2);
+    let target = &workspace.pages()[1];
+    assert_eq!(target.widgets[0].id, "trace-c");
+    assert_eq!(target.widgets[0].configuration, source.widgets[0].configuration);
+    assert_eq!(target.widgets[1].id, "monitor");
+
+    workspace
+        .apply(Command::RemoveWidget {
+            widget: "custom".into(),
+        })
+        .unwrap();
+    assert!(workspace.pages()[0].floating_groups.is_empty());
+    workspace
+        .apply(Command::RenamePage {
+            page: "calibration".into(),
+            name: "Measurement".into(),
+        })
+        .unwrap();
+    workspace
+        .apply(Command::ReorderPage {
+            page: "calibration".into(),
+            index: 0,
+        })
+        .unwrap();
+    assert_eq!(workspace.pages()[0].name, "Measurement");
+    assert_eq!(workspace.active_page(), "calibration");
+}
+
+#[test]
+fn failed_widget_transactions_leave_workspace_unchanged() {
+    use canexus_project::WorkspaceCommand as Command;
+
+    let mut workspace =
+        WorkspaceDefinition::new("analysis".into(), vec![page(), calibration()]).unwrap();
+    let before = workspace.clone();
+    assert!(workspace
+        .apply(Command::MoveWidget {
+            widget: "trace-a".into(),
+            page: "calibration".into(),
+            tabs: "missing".into(),
+        })
+        .is_err());
+    assert_eq!(workspace, before);
+    assert!(workspace
+        .apply(Command::DuplicateWidget {
+            widget: "trace-a".into(),
+            new_id: "trace-b".into(),
+            title: "Duplicate ID".into(),
+            page: "analysis".into(),
+            tabs: "left".into(),
+        })
+        .is_err());
+    assert_eq!(workspace, before);
+    assert!(workspace
+        .apply(Command::RemovePage {
+            page: "analysis".into(),
+            discard_widgets: false,
+        })
+        .is_err());
+    assert_eq!(workspace, before);
+}

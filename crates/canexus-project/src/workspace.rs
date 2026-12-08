@@ -85,8 +85,8 @@ pub struct WorkspacePage {
 /// Validated project workspace. Replace it transactionally via `new`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceDefinition {
-    active_page: String,
-    pages: Vec<WorkspacePage>,
+    pub(super) active_page: String,
+    pub(super) pages: Vec<WorkspacePage>,
 }
 
 fn invalid(message: impl Into<String>) -> LoadError {

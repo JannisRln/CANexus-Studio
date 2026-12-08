@@ -18,6 +18,7 @@ mod parse;
 mod plugin_requirements;
 mod revision;
 mod workspace;
+mod workspace_commands;
 mod workspace_save;
 
 use std::fmt;
@@ -54,6 +55,7 @@ pub use workspace::{
     MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
 };
 
+pub use workspace_commands::WorkspaceCommand;
 pub use workspace_save::{WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome};
 
 /// Largest accepted project file in bytes (1 MiB).

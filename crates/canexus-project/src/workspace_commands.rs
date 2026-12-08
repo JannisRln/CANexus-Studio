@@ -1,0 +1,301 @@
+//! Transactional mutations of the portable workspace graph.
+
+use crate::{DockNode, LoadError, WidgetInstance, WorkspaceDefinition, WorkspacePage};
+
+/// One portable workspace edit. No command starts an acquisition or a protocol.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceCommand {
+    SelectPage {
+        page: String,
+    },
+    AddPage {
+        id: String,
+        name: String,
+    },
+    RenamePage {
+        page: String,
+        name: String,
+    },
+    ReorderPage {
+        page: String,
+        index: usize,
+    },
+    RemovePage {
+        page: String,
+        /// Nonempty pages require explicit confirmation by the caller.
+        discard_widgets: bool,
+    },
+    AddWidget {
+        page: String,
+        tabs: String,
+        widget: WidgetInstance,
+    },
+    RenameWidget {
+        widget: String,
+        title: String,
+    },
+    DuplicateWidget {
+        widget: String,
+        new_id: String,
+        title: String,
+        page: String,
+        tabs: String,
+    },
+    MoveWidget {
+        widget: String,
+        page: String,
+        tabs: String,
+    },
+    RemoveWidget {
+        widget: String,
+    },
+}
+
+fn invalid(message: impl Into<String>) -> LoadError {
+    LoadError::Schema {
+        key_path: "workspace".to_owned(),
+        message: message.into(),
+    }
+}
+
+impl WorkspaceDefinition {
+    /// Applies an edit to a bounded copy, validates the result and commits
+    /// only on success. A failed operation leaves the workspace unchanged.
+    ///
+    /// Add/move/duplicate target an existing tabs node, or a fresh root tabs
+    /// node when the target page has no docked root.
+    pub fn apply(&mut self, command: WorkspaceCommand) -> Result<(), LoadError> {
+        let mut pages = self.pages.clone();
+        let mut active = self.active_page.clone();
+        match command {
+            WorkspaceCommand::SelectPage { page } => active = page,
+            WorkspaceCommand::AddPage { id, name } => {
+                active.clone_from(&id);
+                pages.push(WorkspacePage {
+                    id,
+                    name,
+                    floating: false,
+                    root: None,
+                    widgets: Vec::new(),
+                    nodes: Vec::new(),
+                    floating_groups: Vec::new(),
+                });
+            }
+            WorkspaceCommand::RenamePage { page, name } => {
+                find_page(&mut pages, &page)?.name = name;
+            }
+            WorkspaceCommand::ReorderPage { page, index } => {
+                if index >= pages.len() {
+                    return Err(invalid("page destination index is out of range"));
+                }
+                let old = page_index(&pages, &page)?;
+                let page = pages.remove(old);
+                pages.insert(index, page);
+            }
+            WorkspaceCommand::RemovePage {
+                page,
+                discard_widgets,
+            } => {
+                let index = page_index(&pages, &page)?;
+                if pages.len() == 1 {
+                    return Err(invalid("cannot remove the last page"));
+                }
+                if !discard_widgets && !pages[index].widgets.is_empty() {
+                    return Err(invalid("nonempty page requires explicit removal confirmation"));
+                }
+                pages.remove(index);
+                if active == page {
+                    active.clone_from(&pages[index.min(pages.len() - 1)].id);
+                }
+            }
+            WorkspaceCommand::AddWidget { page, tabs, widget } => {
+                insert_widget(find_page(&mut pages, &page)?, tabs, widget)?;
+            }
+            WorkspaceCommand::RenameWidget { widget, title } => {
+                let (page, index) = widget_index(&pages, &widget)?;
+                pages[page].widgets[index].title = title;
+            }
+            WorkspaceCommand::DuplicateWidget {
+                widget,
+                new_id,
+                title,
+                page,
+                tabs,
+            } => {
+                let (source, index) = widget_index(&pages, &widget)?;
+                let mut copy = pages[source].widgets[index].clone();
+                copy.id = new_id;
+                copy.title = title;
+                insert_widget(find_page(&mut pages, &page)?, tabs, copy)?;
+            }
+            WorkspaceCommand::MoveWidget { widget, page, tabs } => {
+                let (source, index) = widget_index(&pages, &widget)?;
+                let target = page_index(&pages, &page)?;
+                if source == target
+                    && pages[source].nodes.iter().any(|node| {
+                        matches!(node, DockNode::Tabs { id, widgets, .. }
+                            if id == &tabs && widgets.contains(&widget))
+                    })
+                {
+                    return Ok(());
+                }
+                let instance = detach_widget(&mut pages[source], index)?;
+                insert_widget(&mut pages[target], tabs, instance)?;
+            }
+            WorkspaceCommand::RemoveWidget { widget } => {
+                let (page, index) = widget_index(&pages, &widget)?;
+                detach_widget(&mut pages[page], index)?;
+            }
+        }
+        *self = Self::new(active, pages)?;
+        Ok(())
+    }
+}
+
+fn page_index(pages: &[WorkspacePage], id: &str) -> Result<usize, LoadError> {
+    pages
+        .iter()
+        .position(|page| page.id == id)
+        .ok_or_else(|| invalid("unknown page"))
+}
+
+fn find_page<'a>(
+    pages: &'a mut [WorkspacePage],
+    id: &str,
+) -> Result<&'a mut WorkspacePage, LoadError> {
+    let index = page_index(pages, id)?;
+    Ok(&mut pages[index])
+}
+
+fn widget_index(pages: &[WorkspacePage], id: &str) -> Result<(usize, usize), LoadError> {
+    pages
+        .iter()
+        .enumerate()
+        .find_map(|(page, definition)| {
+            definition
+                .widgets
+                .iter()
+                .position(|widget| widget.id == id)
+                .map(|index| (page, index))
+        })
+        .ok_or_else(|| invalid("unknown widget"))
+}
+
+fn insert_widget(
+    page: &mut WorkspacePage,
+    tabs: String,
+    widget: WidgetInstance,
+) -> Result<(), LoadError> {
+    if let Some(node) = page.nodes.iter_mut().find(|node| node.id() == tabs) {
+        let DockNode::Tabs {
+            widgets, active, ..
+        } = node
+        else {
+            return Err(invalid("widget destination must be a tabs node"));
+        };
+        *active = widgets.len();
+        widgets.push(widget.id.clone());
+    } else if page.root.is_none() {
+        page.root = Some(tabs.clone());
+        page.nodes.push(DockNode::Tabs {
+            id: tabs,
+            widgets: vec![widget.id.clone()],
+            active: 0,
+        });
+    } else {
+        return Err(invalid("unknown widget destination tabs"));
+    }
+    page.widgets.push(widget);
+    Ok(())
+}
+
+fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstance, LoadError> {
+    let instance = page.widgets.remove(index);
+    let mut empty_tabs = None;
+    let mut found = false;
+    for node in &mut page.nodes {
+        let DockNode::Tabs {
+            id,
+            widgets,
+            active,
+        } = node
+        else {
+            continue;
+        };
+        if let Some(index) = widgets.iter().position(|widget| widget == &instance.id) {
+            found = true;
+            widgets.remove(index);
+            if widgets.is_empty() {
+                empty_tabs = Some(id.clone());
+            } else if *active > index {
+                *active -= 1;
+            } else if *active == index {
+                *active = index.min(widgets.len() - 1);
+            }
+            break;
+        }
+    }
+    if !found {
+        return Err(invalid("widget has no dock placement"));
+    }
+    if let Some(id) = empty_tabs {
+        prune_empty_tabs(page, &id)?;
+    }
+    Ok(instance)
+}
+
+fn prune_empty_tabs(page: &mut WorkspacePage, id: &str) -> Result<(), LoadError> {
+    page.nodes.retain(|node| node.id() != id);
+    if page.root.as_deref() == Some(id) {
+        page.root = None;
+        return Ok(());
+    }
+    if let Some(index) = page.floating_groups.iter().position(|group| group.root == id) {
+        page.floating_groups.remove(index);
+        return Ok(());
+    }
+    let (parent, sibling) = page
+        .nodes
+        .iter()
+        .find_map(|node| match node {
+            DockNode::Split {
+                id: parent,
+                first,
+                second,
+                ..
+            } if first == id => Some((parent.clone(), second.clone())),
+            DockNode::Split {
+                id: parent,
+                first,
+                second,
+                ..
+            } if second == id => Some((parent.clone(), first.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| invalid("empty tabs have no parent"))?;
+    page.nodes.retain(|node| node.id() != parent);
+    if page.root.as_ref() == Some(&parent) {
+        page.root = Some(sibling);
+    } else if let Some(group) = page
+        .floating_groups
+        .iter_mut()
+        .find(|group| group.root == parent)
+    {
+        group.root = sibling;
+    } else {
+        for node in &mut page.nodes {
+            if let DockNode::Split { first, second, .. } = node {
+                if *first == parent {
+                    *first = sibling;
+                    return Ok(());
+                }
+                if *second == parent {
+                    *second = sibling;
+                    return Ok(());
+                }
+            }
+        }
+        return Err(invalid("split has no parent"));
+    }
+    Ok(())
+}
