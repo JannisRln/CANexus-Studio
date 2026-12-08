@@ -90,11 +90,24 @@ def trace(limit=64, *, after=None):
     return _call("trace", {"limit": limit, "after": after})
 
 
-def poll_can(limit=32):
+def channels():
+    """List currently authorized logical CAN channels and their runtime mapping."""
+    return _call("channels", {})
+
+
+def _channel_params(channel):
+    if channel is None:
+        return {}
+    if not isinstance(channel, str) or not 1 <= len(channel.encode("utf-8")) <= 128:
+        raise ValueError("invalid logical channel name")
+    return {"channel": channel}
+
+
+def poll_can(limit=32, *, channel=None):
     """Read live CAN observations and cumulative subscription overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _call("poll_can", {"limit": limit})
+    return _call("poll_can", {"limit": limit, **_channel_params(channel)})
 
 
 def signal_key(can_id, name, *, extended=False):
@@ -119,7 +132,7 @@ def _signal_keys(signals):
     return keys
 
 
-def poll_signals(limit=4, *, signals=None):
+def poll_signals(limit=4, *, signals=None, channel=None):
     """Read live frames with the default DBC interpretation and omission counts.
 
     Shares the same cursor as poll_can; do not alternate them to duplicate
@@ -127,7 +140,7 @@ def poll_signals(limit=4, *, signals=None):
     """
     if type(limit) is not int or not 1 <= limit <= 4:
         raise ValueError("limit must be an integer from 1 to 4")
-    params = {"limit": limit}
+    params = {"limit": limit, **_channel_params(channel)}
     if signals is not None:
         params["signals"] = [
             {"can_id": can_id, "extended": extended, "name": name}
@@ -145,8 +158,10 @@ class SignalCache:
     Use from one script thread, not concurrent refresh calls.
     """
 
-    def __init__(self, signals):
+    def __init__(self, signals, *, channel=None):
         self._keys = _signal_keys(signals)
+        _channel_params(channel)
+        self._channel = channel
         self._samples = {}
         self.generation = None
         self.incomplete = False
@@ -157,7 +172,7 @@ class SignalCache:
     def refresh(self):
         """Consume one bounded selected page and update last-observed samples."""
         try:
-            page = poll_signals(signals=self._keys)
+            page = poll_signals(signals=self._keys, channel=self._channel)
         except ScriptApiError as error:
             self.last_poll_error = error.code
             if error.code not in ("unavailable", "rate_limited"):
@@ -208,7 +223,7 @@ class SignalCache:
 
 
 def run(*, on_frame=None, on_signal=None, on_timer=None, on_loss=None,
-        on_signal_loss=None, signals=None, cache=None,
+        on_signal_loss=None, signals=None, cache=None, channel=None,
         interval_ms=100, poll_ms=20, stop=None):
     """Run callbacks serially on this script thread until stop() is true.
 
@@ -220,6 +235,9 @@ def run(*, on_frame=None, on_signal=None, on_timer=None, on_loss=None,
     """
     if on_frame is None and on_signal is None and on_timer is None:
         raise ValueError("at least one callback is required")
+    _channel_params(channel)
+    if cache is not None and channel is not None:
+        raise ValueError("choose the channel on SignalCache instead")
     if cache is not None and not isinstance(cache, SignalCache):
         raise TypeError("cache must be a SignalCache")
     if signals is not None:
@@ -246,9 +264,9 @@ def run(*, on_frame=None, on_signal=None, on_timer=None, on_loss=None,
                 if cache is not None:
                     page = cache.refresh()
                 elif on_signal is not None:
-                    page = poll_signals(signals=signals)
+                    page = poll_signals(signals=signals, channel=channel)
                 else:
-                    page = poll_can()
+                    page = poll_can(channel=channel)
             except ScriptApiError as error:
                 if error.code not in ("unavailable", "rate_limited"):
                     raise
@@ -287,6 +305,7 @@ sdk.ScriptApiError = ScriptApiError
 sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
+sdk.channels = channels
 sdk.poll_can = poll_can
 sdk.poll_signals = poll_signals
 sdk.signal_key = signal_key
