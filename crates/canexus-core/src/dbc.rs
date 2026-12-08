@@ -102,6 +102,25 @@ impl<T> DbcSource<T> {
         self.enabled
     }
 
+    /// Looks up a definition by its exact typed CAN identifier, without
+    /// selecting an interpretation for an observation.
+    #[must_use]
+    pub fn message(&self, id: CanId) -> Option<&T> {
+        self.messages.get(&id)
+    }
+
+    /// Enumerates imported definitions in unspecified order for resource
+    /// browsers. No frames are fabricated and no definitions are cloned.
+    pub fn messages(&self) -> impl Iterator<Item = (CanId, &T)> {
+        self.messages.iter().map(|(&id, definition)| (id, definition))
+    }
+
+    /// Transfers the imported definitions to a resource browser without
+    /// cloning. Enumeration order is unspecified.
+    pub fn into_messages(self) -> impl Iterator<Item = (CanId, T)> {
+        self.messages.into_iter()
+    }
+
     /// Returns the number of indexed messages.
     #[must_use]
     pub fn len(&self) -> usize {
