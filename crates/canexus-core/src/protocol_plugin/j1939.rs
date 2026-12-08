@@ -1,0 +1,476 @@
+//! Passive SAE J1939-21 Classic CAN analysis, scoped to one capture route.
+//!
+//! The owner supplies ordered observations, monotonic elapsed time and loss
+//! notifications. This module never opens hardware or transmits frames.
+
+use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
+use crate::{
+    can::{CanFormat, CanFrame, CanId},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    time::EventTimestamp,
+    SourceId,
+};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
+
+/// Maximum payload of the J1939-21 transport protocol.
+pub const MAX_PAYLOAD: usize = 1785;
+/// Maximum supported inter-packet silence for passive BAM reassembly.
+pub const BAM_TIMEOUT: Duration = Duration::from_millis(750);
+const TP_CM: u32 = 0xec00;
+const TP_DT: u32 = 0xeb00;
+const ADDRESS_CLAIM: u32 = 0xee00;
+const REQUEST: u32 = 0xea00;
+const DM1: u32 = 0xfeca;
+
+/// Canonical 18-bit parameter group number (PDU1 excludes destination).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Pgn(u32);
+
+impl Pgn {
+    /// Rejects out-of-range and noncanonical PDU1 values.
+    pub const fn new(value: u32) -> Option<Self> {
+        if value > 0x3ffff || ((value >> 8) & 0xff < 240 && value & 0xff != 0) {
+            None
+        } else {
+            Some(Self(value))
+        }
+    }
+
+    /// Returns the canonical numerical PGN.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Reports whether the PDU format carries a destination address.
+    pub const fn is_pdu1(self) -> bool {
+        (self.0 >> 8) & 0xff < 240
+    }
+}
+
+/// Decoded 29-bit arbitration identifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header {
+    pub priority: u8,
+    pub pgn: Pgn,
+    pub source: u8,
+    pub destination: Option<u8>,
+}
+
+impl Header {
+    /// Decodes an extended ID without treating the PDU1 destination as PGN.
+    pub fn decode(id: CanId) -> Option<Self> {
+        if !id.is_extended() {
+            return None;
+        }
+        let raw = id.raw();
+        let mut pgn = (raw >> 8) & 0x3ffff;
+        let destination = if (pgn >> 8) & 0xff < 240 {
+            let address = pgn as u8;
+            pgn &= !0xff;
+            Some(address)
+        } else {
+            None
+        };
+        Some(Self {
+            priority: (raw >> 26) as u8,
+            pgn: Pgn(pgn),
+            source: raw as u8,
+            destination,
+        })
+    }
+
+    /// Encodes a header without performing or authorizing transmission.
+    pub fn encode(self) -> Option<CanId> {
+        if self.priority > 7 || self.pgn.is_pdu1() != self.destination.is_some() {
+            return None;
+        }
+        CanId::extended(
+            (u32::from(self.priority) << 26)
+                | (self.pgn.raw() << 8)
+                | (u32::from(self.destination.unwrap_or(0)) << 8)
+                | u32::from(self.source),
+        )
+    }
+}
+
+/// Route and resource limits for one independent passive monitor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub source: SourceId,
+    pub channel: ChannelId,
+    /// Maximum simultaneous BAM transfers; one per transmitting address.
+    pub max_transfers: usize,
+}
+
+/// Built-in, read-only J1939 protocol factory.
+pub struct J1939;
+
+impl ProtocolPlugin for J1939 {
+    const MANIFEST: Manifest = Manifest {
+        id: "org.canexus.j1939",
+        version: [0, 1, 0],
+        contract_version: CONTRACT_VERSION,
+        input: Input::CanObservation,
+        request_planning: false,
+    };
+    type Config = Config;
+    type Instance = Monitor;
+    type Error = Error;
+
+    fn create(config: Config) -> Result<Monitor, Error> {
+        Monitor::new(config)
+    }
+}
+
+/// Explicit failures; no malformed or incomplete transfer is published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidLimit,
+    NonMonotonicTime,
+    StaleObservation,
+    InvalidSource,
+    InvalidTransport,
+    UnsupportedTransport,
+    TransferLimit,
+    ReplacedTransfer,
+    UnexpectedPacket,
+    InvalidSequence,
+    InvalidPayload,
+    UnsupportedConversion,
+}
+
+/// Original observation identity and timestamp; no clock conversion is implied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Provenance {
+    pub id: RawEventId,
+    pub timestamp: EventTimestamp,
+    pub direction: EventDirection,
+}
+
+impl From<&Observed<CanFrame>> for Provenance {
+    fn from(event: &Observed<CanFrame>) -> Self {
+        Self {
+            id: event.id,
+            timestamp: event.timestamp,
+            direction: event.direction,
+        }
+    }
+}
+
+/// Decoded single-frame or fully reassembled parameter group.
+/// Single-frame payloads borrow the input, without heap allocation.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Message<'a> {
+    pub pgn: Pgn,
+    pub source: u8,
+    pub destination: Option<u8>,
+    /// Unknown for BAM: the original PG priority is not carried by TP.CM.
+    pub priority: Option<u8>,
+    pub channel: ChannelId,
+    pub first: Provenance,
+    pub last: Provenance,
+    pub payload: Cow<'a, [u8]>,
+}
+
+impl Message<'_> {
+    /// Decodes a global Address Claimed/Cannot Claim NAME as a raw 64-bit value.
+    pub fn address_claim(&self) -> Result<Option<u64>, Error> {
+        if self.pgn.raw() != ADDRESS_CLAIM {
+            return Ok(None);
+        }
+        if self.destination != Some(255) {
+            return Err(Error::InvalidPayload);
+        }
+        let bytes = self
+            .payload
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::InvalidPayload)?;
+        Ok(Some(u64::from_le_bytes(bytes)))
+    }
+
+    /// Decodes the requested canonical PGN; does not issue a request.
+    pub fn requested_pgn(&self) -> Result<Option<Pgn>, Error> {
+        if self.pgn.raw() != REQUEST {
+            return Ok(None);
+        }
+        let bytes = self.payload.as_ref();
+        if bytes.len() != 3 {
+            return Err(Error::InvalidPayload);
+        }
+        read_pgn(bytes).map(Some)
+    }
+
+    /// Decodes DM1 lamp bytes and modern-format DTC records.
+    /// Legacy SPN conversion is explicitly unsupported.
+    pub fn dm1(&self) -> Result<Option<Dm1<'_>>, Error> {
+        if self.pgn.raw() != DM1 {
+            return Ok(None);
+        }
+        let bytes = self.payload.as_ref();
+        let bytes = if self.priority.is_some() && bytes.len() == 8 {
+            if bytes[6..] != [0xff, 0xff] {
+                return Err(Error::InvalidPayload);
+            }
+            &bytes[..6]
+        } else {
+            bytes
+        };
+        if bytes.len() < 6 || (bytes.len() - 2) % 4 != 0 {
+            return Err(Error::InvalidPayload);
+        }
+        let mut records = &bytes[2..];
+        if records == [0, 0, 0, 0] {
+            records = &[];
+        }
+        for record in records.chunks_exact(4) {
+            if record[3] & 0x80 != 0 {
+                return Err(Error::UnsupportedConversion);
+            }
+        }
+        Ok(Some(Dm1 {
+            lamps: bytes[0],
+            flash: bytes[1],
+            records,
+        }))
+    }
+}
+
+/// Raw lamp and flash encodings, with allocation-free DTC iteration.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Dm1<'a> {
+    pub lamps: u8,
+    pub flash: u8,
+    records: &'a [u8],
+}
+
+impl Dm1<'_> {
+    /// Iterates modern-format DTCs. An occurrence value of 127 is unavailable.
+    pub fn dtcs(&self) -> impl Iterator<Item = Dtc> + '_ {
+        self.records.chunks_exact(4).map(|record| Dtc {
+            spn: u32::from(record[0])
+                | (u32::from(record[1]) << 8)
+                | (u32::from(record[2] & 0xe0) << 11),
+            fmi: record[2] & 0x1f,
+            occurrence_count: match record[3] & 0x7f {
+                127 => None,
+                count => Some(count),
+            },
+        })
+    }
+}
+
+/// Modern SPN conversion method diagnostic trouble code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dtc {
+    pub spn: u32,
+    pub fmi: u8,
+    pub occurrence_count: Option<u8>,
+}
+
+/// Outcome of an observed frame.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome<'a> {
+    Ignored,
+    Pending,
+    Message(Message<'a>),
+}
+
+struct Transfer {
+    pgn: Pgn,
+    first: Provenance,
+    last_time: Duration,
+    length: usize,
+    next: u16,
+    payload: Vec<u8>,
+}
+
+/// Bounded passive monitor; ordinary messages never enter the transfer map.
+pub struct Monitor {
+    config: Config,
+    transfers: BTreeMap<u8, Transfer>,
+    last_time: Duration,
+    last_sequence: Option<u64>,
+}
+
+fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
+    Pgn::new(u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16))
+        .ok_or(Error::InvalidPayload)
+}
+
+impl Monitor {
+    /// Limits active BAM state to at most 254 legal transmitting addresses.
+    pub fn new(config: Config) -> Result<Self, Error> {
+        if !(1..=254).contains(&config.max_transfers) {
+            return Err(Error::InvalidLimit);
+        }
+        Ok(Self {
+            config,
+            transfers: BTreeMap::new(),
+            last_time: Duration::ZERO,
+            last_sequence: None,
+        })
+    }
+
+    /// Number of currently buffered transfers.
+    pub fn pending(&self) -> usize {
+        self.transfers.len()
+    }
+
+    /// Advances elapsed time and returns the number of expired transfers.
+    pub fn expire(&mut self, now: Duration) -> Result<usize, Error> {
+        if now < self.last_time {
+            return Err(Error::NonMonotonicTime);
+        }
+        self.last_time = now;
+        let before = self.transfers.len();
+        self.transfers
+            .retain(|_, transfer| now - transfer.last_time < BAM_TIMEOUT);
+        Ok(before - self.transfers.len())
+    }
+
+    /// Discards all partial data after reported capture loss.
+    /// Subsequent observations at or before the loss watermark are rejected.
+    pub fn note_loss_through(&mut self, sequence: u64) -> usize {
+        self.last_sequence = Some(self.last_sequence.map_or(sequence, |last| last.max(sequence)));
+        let discarded = self.transfers.len();
+        self.transfers.clear();
+        discarded
+    }
+
+    /// Consumes one ordered CAN observation on the configured route.
+    /// Non-J1939 candidates and foreign routes do not publish messages.
+    pub fn observe<'a>(
+        &mut self,
+        event: &'a Observed<CanFrame>,
+        now: Duration,
+    ) -> Result<Outcome<'a>, Error> {
+        if event.id.source != self.config.source || event.channel != self.config.channel {
+            return Ok(Outcome::Ignored);
+        }
+        if self
+            .last_sequence
+            .is_some_and(|last| event.id.sequence <= last)
+        {
+            return Err(Error::StaleObservation);
+        }
+        self.expire(now)?;
+        self.last_sequence = Some(event.id.sequence);
+        if event.value.flags().format != CanFormat::Classic || event.value.flags().remote {
+            return Ok(Outcome::Ignored);
+        }
+        let Some(header) = Header::decode(event.value.id()) else {
+            return Ok(Outcome::Ignored);
+        };
+        // The extended data page and J1939-22 are outside this profile.
+        if header.pgn.raw() & 0x20000 != 0 {
+            return Ok(Outcome::Ignored);
+        }
+        if header.source == 255 || (header.source == 254 && header.pgn.raw() != ADDRESS_CLAIM) {
+            return Err(Error::InvalidSource);
+        }
+        match header.pgn.raw() {
+            TP_CM => self.control(event, header, now),
+            TP_DT => self.packet(event, header, now),
+            _ => Ok(Outcome::Message(Message {
+                pgn: header.pgn,
+                source: header.source,
+                destination: header.destination,
+                priority: Some(header.priority),
+                channel: event.channel,
+                first: event.into(),
+                last: event.into(),
+                payload: Cow::Borrowed(event.value.data()),
+            })),
+        }
+    }
+
+    fn control<'a>(
+        &mut self,
+        event: &'a Observed<CanFrame>,
+        header: Header,
+        now: Duration,
+    ) -> Result<Outcome<'a>, Error> {
+        let data = event.value.data();
+        if header.destination != Some(255) {
+            return Err(Error::UnsupportedTransport);
+        }
+        if data.len() != 8 || data[0] != 0x20 || data[4] != 0xff {
+            self.transfers.remove(&header.source);
+            return Err(Error::InvalidTransport);
+        }
+        let length = usize::from(u16::from_le_bytes([data[1], data[2]]));
+        let pgn = read_pgn(&data[5..]).map_err(|error| {
+            self.transfers.remove(&header.source);
+            error
+        })?;
+        if !(9..=MAX_PAYLOAD).contains(&length)
+            || usize::from(data[3]) != length.div_ceil(7)
+            || matches!(pgn.raw(), TP_CM | TP_DT | ADDRESS_CLAIM | REQUEST)
+            || pgn.raw() & 0x20000 != 0
+        {
+            self.transfers.remove(&header.source);
+            return Err(Error::InvalidTransport);
+        }
+        if self.transfers.remove(&header.source).is_some() {
+            // Fail closed on overlapping announcements from one address.
+            return Err(Error::ReplacedTransfer);
+        }
+        if self.transfers.len() >= self.config.max_transfers {
+            return Err(Error::TransferLimit);
+        }
+        self.transfers.insert(
+            header.source,
+            Transfer {
+                pgn,
+                first: event.into(),
+                last_time: now,
+                length,
+                next: 1,
+                payload: Vec::with_capacity(length),
+            },
+        );
+        Ok(Outcome::Pending)
+    }
+
+    fn packet<'a>(
+        &mut self,
+        event: &'a Observed<CanFrame>,
+        header: Header,
+        now: Duration,
+    ) -> Result<Outcome<'a>, Error> {
+        if header.destination != Some(255) {
+            return Err(Error::UnsupportedTransport);
+        }
+        let data = event.value.data();
+        let mut transfer = self
+            .transfers
+            .remove(&header.source)
+            .ok_or(Error::UnexpectedPacket)?;
+        if data.len() != 8 || u16::from(data[0]) != transfer.next {
+            return Err(Error::InvalidSequence);
+        }
+        let remaining = transfer.length - transfer.payload.len();
+        let count = remaining.min(7);
+        if data[1 + count..].iter().any(|&byte| byte != 0xff) {
+            return Err(Error::InvalidPayload);
+        }
+        transfer.payload.extend_from_slice(&data[1..1 + count]);
+        if transfer.payload.len() == transfer.length {
+            return Ok(Outcome::Message(Message {
+                pgn: transfer.pgn,
+                source: header.source,
+                destination: transfer.pgn.is_pdu1().then_some(255),
+                priority: None,
+                channel: event.channel,
+                first: transfer.first,
+                last: event.into(),
+                payload: Cow::Owned(transfer.payload),
+            }));
+        }
+        transfer.next += 1;
+        transfer.last_time = now;
+        self.transfers.insert(header.source, transfer);
+        Ok(Outcome::Pending)
+    }
+}
