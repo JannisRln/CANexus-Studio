@@ -203,10 +203,7 @@ impl LiveService {
         call: impl FnOnce(&mut AppService) -> Result<R, ErrorKind>,
     ) -> Result<R, ErrorKind> {
         let state = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
-        let mut service = state
-            .service
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut service = state.service.lock().unwrap_or_else(PoisonError::into_inner);
         state.drain_disconnects(&mut service);
         if service.capture(self.session).is_none() {
             return Err(ErrorKind::StaleHandle);
@@ -235,7 +232,9 @@ impl ServiceAccess for LiveService {
         if project != self.project {
             return Err(ErrorKind::PermissionDenied);
         }
-        self.plugin_service(|service| ServiceAccess::validate_plugin_client(service, project, client))
+        self.plugin_service(|service| {
+            ServiceAccess::validate_plugin_client(service, project, client)
+        })
     }
 
     fn dispatch_plugin(
@@ -899,9 +898,15 @@ mod tests {
         let (client, lease) = live
             .connect_plugin(project, Instant::now() + Duration::from_secs(60))
             .unwrap();
-        assert!(host.rig.service.lock().client_summaries().iter().any(|entry| {
-            entry.client == client && entry.origin == Origin::Plugin && entry.grants == 0
-        }));
+        assert!(host
+            .rig
+            .service
+            .lock()
+            .client_summaries()
+            .iter()
+            .any(|entry| {
+                entry.client == client && entry.origin == Origin::Plugin && entry.grants == 0
+            }));
         assert_eq!(
             live.dispatch_plugin(client, Command::Discover(project))
                 .unwrap_err(),
