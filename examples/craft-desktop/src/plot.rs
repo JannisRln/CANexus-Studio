@@ -207,9 +207,10 @@ impl SignalBinding {
         self.can_id().is_some()
             && !self.signal.is_empty()
             && self.signal.len() <= 1024
-            && self.path.as_ref().is_none_or(|path| {
-                path.is_absolute() && path.as_os_str().len() <= 8192
-            })
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| path.is_absolute() && path.as_os_str().len() <= 8192)
     }
 }
 
@@ -240,7 +241,11 @@ impl PlotPreferences {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
-            && self.bindings.iter().collect::<std::collections::HashSet<_>>().len()
+            && self
+                .bindings
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
                 == self.bindings.len()
     }
 }
@@ -561,7 +566,9 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             (Some(id), Some(t)) => {
                 let first = samples.partition_point(|sample| sample.t < t);
                 let last = samples.partition_point(|sample| sample.t <= t);
-                samples.range(first..last).find(|sample| sample.event_id == id)
+                samples
+                    .range(first..last)
+                    .find(|sample| sample.event_id == id)
             }
             (None, Some(t)) => series.sample_at(t),
             (_, None) => series.latest.as_ref(),
@@ -833,10 +840,7 @@ impl PlotState {
                                     ui.label("No valid samples in range");
                                 }
                                 if result.invalid > 0 {
-                                    ui.weak(format!(
-                                        "{} invalid samples excluded",
-                                        result.invalid
-                                    ));
+                                    ui.weak(format!("{} invalid samples excluded", result.invalid));
                                 }
                                 if result.outside_extent {
                                     ui.weak("Range extends beyond retained sample extent");
@@ -1417,14 +1421,18 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let samples = hub.with_state(|state| {
-                    state.series().first().map(|series| {
-                        series.samples().iter().copied().collect::<Vec<_>>()
-                    })
+                    state
+                        .series()
+                        .first()
+                        .map(|series| series.samples().iter().copied().collect::<Vec<_>>())
                 });
                 if let Some(samples) = samples.filter(|samples| samples.len() == 3) {
                     return samples;
                 }
-                assert!(Instant::now() < deadline, "decoder did not receive expected samples");
+                assert!(
+                    Instant::now() < deadline,
+                    "decoder did not receive expected samples"
+                );
                 thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1460,7 +1468,10 @@ mod tests {
         }
         assert_eq!(player.status(Duration::ZERO).state, ReplayState::Finished);
         let replay = collect();
-        assert_eq!(live, replay, "sample times, raw values and source identities");
+        assert_eq!(
+            live, replay,
+            "sample times, raw values and source identities"
+        );
         let replay_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
         assert_eq!(replay_frame.measurements[0].statistics, Some(live_stats));
         let event = frame(356);
@@ -1470,5 +1481,4 @@ mod tests {
         assert_eq!(linked.legend[0].sample.map(|(id, _)| id), Some(event.id));
         assert_eq!(hub.counters().queue_dropped_frames, 0);
     }
-
 }
