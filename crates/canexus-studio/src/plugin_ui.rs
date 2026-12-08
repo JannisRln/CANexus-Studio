@@ -13,7 +13,7 @@ use canexus_core::{
         Sha256Digest, Target,
     },
 };
-use canexus_plugin_native::panel_session::{self, Operation, Prepared, Session, Snapshot};
+use canexus_plugin_native::panel_session::{self, Operation, Prepared, ServiceBinding, Session, Snapshot};
 use canexus_project::{LoadedProject, PluginRequirements, PluginState, Severity};
 use eframe::egui;
 use std::{
@@ -22,6 +22,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use crate::service_link::{LiveService, ServiceLink};
 
 const MAX_PATH: usize = 4096;
 
@@ -208,6 +210,8 @@ pub(crate) struct PluginUi {
     consent: bool,
     job: Option<ScanJob>,
     session: Option<Session>,
+    capture: Option<ServiceLink>,
+    bound_capture: Option<LiveService>,
     snapshot: Option<Snapshot>,
     message: Option<String>,
     last_reply: Option<(String, String, String)>,
@@ -233,6 +237,8 @@ impl PluginUi {
             consent: false,
             job: None,
             session: None,
+            capture: None,
+            bound_capture: None,
             snapshot: None,
             message: None,
             last_reply: None,
@@ -241,8 +247,10 @@ impl PluginUi {
     }
 
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
-        self.session = None;
-        self.snapshot = None;
+        self.retire_session();
+        // A running capture belongs to the project that started it, not to
+        // a newly loaded project. Only a new capture can supply a new binding.
+        self.capture = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -255,6 +263,22 @@ impl PluginUi {
         self.last_reply = None;
         self.pending_reply = None;
     }
+    fn retire_session(&mut self) {
+        self.session = None;
+        self.bound_capture = None;
+        self.snapshot = None;
+        self.consent = false;
+        self.pending_reply = None;
+        self.last_reply = None;
+    }
+
+    /// Called by the application on capture start and final stop.
+    /// No plugin is implicitly reactivated across a capture boundary.
+    pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
+        self.retire_session();
+        self.capture = capture;
+    }
+
     pub(crate) fn open(&mut self) {
         self.open = true;
     }
@@ -290,6 +314,13 @@ impl PluginUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(bound) = &self.bound_capture {
+            let current = self.capture.as_ref().and_then(ServiceLink::live);
+            if !current.is_some_and(|live| live.same_session(bound) && live.is_alive()) {
+                self.retire_session();
+                self.message = Some("Capture ended; activate the plugin again".into());
+            }
+        }
         if let Some(job) = &self.job {
             let result = match job.receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -330,9 +361,7 @@ impl PluginUi {
             }
             self.pending_reply = None;
             if update.closed {
-                self.session = None;
-                self.snapshot = None;
-                self.consent = false;
+                self.retire_session();
             }
         }
         if self.job.is_some() || self.session.as_ref().is_some_and(Session::busy) {
@@ -355,13 +384,28 @@ impl PluginUi {
         {
             return;
         }
+        let live = if let Some(capture) = &self.capture {
+            let Some(live) = capture.live().filter(LiveService::is_alive) else {
+                self.message = Some("Capture service not ready; retry activation".into());
+                return;
+            };
+            Some(live)
+        } else {
+            None
+        };
+        let binding = live.clone().map(|access| ServiceBinding {
+            project: access.project,
+            access: Box::new(access),
+        });
         let config = self.config.clone();
         // SAFETY: explicit local-owner consent is tied to the exact approved
         // pin; preparation rechecks identity and external protected staging.
         // Native code and its dependencies are trusted, not sandboxed.
-        match unsafe { Session::start(move || prepare(project, config, pin), None) } {
+        match unsafe { Session::start_bound(move || prepare(project, config, pin), None, binding) }
+        {
             Ok(session) => {
                 self.session = Some(session);
+                self.bound_capture = live;
                 self.snapshot = None;
                 self.message = None;
                 self.last_reply = None;
