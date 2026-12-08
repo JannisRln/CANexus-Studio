@@ -344,8 +344,8 @@ pub enum TxCommand {
     },
     /// Cancels one running sequence.
     SeqStop(SeqId),
-    /// Starts an explicitly confirmed physical CANopen upload.
-    CanopenRead(canopen::ReadRequest),
+    /// Starts an explicitly confirmed physical CANopen SDO operation.
+    CanopenSdo(canopen::SdoRequest),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -473,7 +473,7 @@ pub struct TxStatus {
     /// Most recent sequence events, oldest first.
     pub sequence_log: Vec<SeqLogEntry>,
     /// Physical CANopen operation owned by this transmit session.
-    pub(crate) canopen: canopen::ReadStatus,
+    pub(crate) canopen: canopen::SdoStatus,
 }
 
 /// Active DBC job data needed for in-place updates and restarts.
@@ -635,6 +635,16 @@ impl TxEngine {
         self.canopen.busy()
     }
 
+    pub(crate) fn canopen_status(&self) -> canopen::SdoStatus {
+        self.canopen.snapshot()
+    }
+
+    pub(crate) fn refuse_canopen(&mut self, reason: &str) {
+        self.canopen.reject(reason, &mut self.scheduler);
+        self.purge_cancelled();
+        self.collect_events();
+    }
+
     /// Whether transmission is currently armed (the check a manual Start and
     /// a trigger-initiated start both rely on).
     #[must_use]
@@ -715,7 +725,7 @@ impl TxEngine {
             TxCommand::SeqStart { id, def } => {
                 if self.canopen.busy() {
                     self.sequences
-                        .refuse_start(id, "CANopen read owns TX", self.now);
+                        .refuse_start(id, "CANopen SDO owns TX", self.now);
                     return;
                 }
                 let armed = self.is_armed();
@@ -739,7 +749,7 @@ impl TxEngine {
                 }
             }
             TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
-            TxCommand::CanopenRead(request) => {
+            TxCommand::CanopenSdo(request) => {
                 let armed = self.is_armed() && self.physical;
                 if let Err(reason) = self.canopen.begin(
                     request,
@@ -920,7 +930,7 @@ impl TxEngine {
 
     fn start(&mut self, row: RowId, job: RowJob, now: Duration) {
         if self.canopen.busy() {
-            self.reject(row, "CANopen read owns TX");
+            self.reject(row, "CANopen SDO owns TX");
             return;
         }
         if self.disposed {

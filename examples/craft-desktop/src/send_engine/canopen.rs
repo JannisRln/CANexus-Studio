@@ -1,6 +1,6 @@
 //! Capture-worker-owned bridge between the shared scheduler and physical SDO.
 //!
-//! First bench scope: one physical channel, one admitted read per capture,
+//! First bench scope: one physical channel, one admitted SDO operation per capture,
 //! no previous local TX or observed SDO traffic on the selected route. Never
 //! use relay-assigned sequences or a UI snapshot as a transport drain fence.
 
@@ -13,8 +13,8 @@ use canexus_core::{
             scheduler::{host::Routed, Dispatch, Live},
         },
         tools::live_read::{
-            physical::{PhysicalRead, State, MAX_READ_BYTES},
-            Interpretation, ReadPlan,
+            physical::{PhysicalRead, Plan, State, MAX_READ_BYTES},
+            Interpretation,
         },
         Heartbeat, Message, NmtTarget,
     },
@@ -36,26 +36,28 @@ const FINAL_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// Explicit user request. The worker binds the immutable plan to its own
 /// capture generation; the UI's generation is never used for admission.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReadRequest {
-    pub plan: ReadPlan,
+pub(crate) struct SdoRequest {
+    pub plan: Plan,
     pub heartbeat_timeout: Duration,
     pub exclusive_bench: bool,
+    pub write_confirmed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) enum ReadPhase {
+pub(crate) enum SdoPhase {
     #[default]
     Idle,
     Preparing,
     Active(String),
     AwaitingDrain,
-    Verified(Arc<VerifiedRead>),
+    Verified(Arc<VerifiedTransfer>),
+    Acknowledged(Arc<VerifiedTransfer>),
     Failed(String),
 }
 
 /// Immutable upload evidence allocated once, shared by worker/UI snapshots.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VerifiedRead {
+pub(crate) struct VerifiedTransfer {
     pub bytes: Vec<u8>,
     pub interpretation: Interpretation,
     pub completion: Completion,
@@ -64,17 +66,17 @@ pub(crate) struct VerifiedRead {
 
 /// Immutable, bounded UI snapshot, also retained after capture stops.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ReadStatus {
-    pub plan: Option<ReadPlan>,
-    pub phase: ReadPhase,
+pub(crate) struct SdoStatus {
+    pub plan: Option<Plan>,
+    pub phase: SdoPhase,
     pub used: bool,
 }
 
-impl ReadStatus {
+impl SdoStatus {
     pub fn busy(&self) -> bool {
         matches!(
             self.phase,
-            ReadPhase::Preparing | ReadPhase::Active(_) | ReadPhase::AwaitingDrain
+            SdoPhase::Preparing | SdoPhase::Active(_) | SdoPhase::AwaitingDrain
         )
     }
 }
@@ -130,11 +132,11 @@ pub(crate) struct Controller {
     loss: bool,
     heartbeat: [Option<(Heartbeat, Duration)>; 127],
     seen_sdo: [bool; 127],
-    request: Option<ReadRequest>,
+    request: Option<SdoRequest>,
     pending: Option<Pending>,
     read: Option<PhysicalRead>,
     final_drain: Option<(Duration, u64)>,
-    verified: Option<Arc<VerifiedRead>>,
+    verified: Option<Arc<VerifiedTransfer>>,
     refusal: Option<String>,
     dirty: bool,
 }
@@ -179,25 +181,29 @@ impl Controller {
         std::mem::take(&mut self.dirty)
     }
 
-    pub fn snapshot(&self) -> ReadStatus {
+    pub fn snapshot(&self) -> SdoStatus {
         let phase = if let Some(reason) = &self.refusal {
-            ReadPhase::Failed(reason.clone())
+            SdoPhase::Failed(reason.clone())
         } else if self.pending.is_some() {
-            ReadPhase::Preparing
+            SdoPhase::Preparing
         } else if let Some(read) = &self.read {
             match read.state() {
-                State::InProgress(status) => ReadPhase::Active(format!("{status:?}")),
-                State::AwaitingDrain(_) => ReadPhase::AwaitingDrain,
-                State::Failed(error) => ReadPhase::Failed(format!("{error:?}")),
+                State::InProgress(status) => SdoPhase::Active(format!("{status:?}")),
+                State::AwaitingDrain(_) => SdoPhase::AwaitingDrain,
+                State::Failed(error) => SdoPhase::Failed(format!("{error:?}")),
                 State::Verified(_) => self.verified.as_ref().map_or_else(
-                    || ReadPhase::Failed("Missing immutable hardware evidence".into()),
-                    |result| ReadPhase::Verified(Arc::clone(result)),
+                    || SdoPhase::Failed("Missing immutable hardware evidence".into()),
+                    |result| SdoPhase::Verified(Arc::clone(result)),
+                ),
+                State::Acknowledged { .. } => self.verified.as_ref().map_or_else(
+                    || SdoPhase::Failed("Missing immutable download evidence".into()),
+                    |result| SdoPhase::Acknowledged(Arc::clone(result)),
                 ),
             }
         } else {
-            ReadPhase::Idle
+            SdoPhase::Idle
         };
-        ReadStatus {
+        SdoStatus {
             plan: self.request.map(|request| request.plan),
             phase,
             used: self.read.is_some(),
@@ -206,7 +212,7 @@ impl Controller {
 
     pub fn begin(
         &mut self,
-        mut request: ReadRequest,
+        mut request: SdoRequest,
         armed: bool,
         other_jobs: bool,
         scheduler: &TxScheduler,
@@ -214,7 +220,7 @@ impl Controller {
     ) -> Result<(), String> {
         if self.busy() || self.read.is_some() {
             return Err(
-                "One admitted CANopen read per capture; restart capture to read again".into(),
+                "One admitted CANopen operation per capture; restart capture for another".into(),
             );
         }
         self.request = Some(request);
@@ -224,6 +230,9 @@ impl Controller {
             if !request.exclusive_bench {
                 return Err("Explicit exclusive CANopen bench confirmation required");
             }
+            if request.plan.is_write() && !request.write_confirmed {
+                return Err("Separate write confirmation required");
+            }
             if !armed {
                 return Err("Transmission is not armed");
             }
@@ -232,7 +241,7 @@ impl Controller {
                 .ok_or("Single physical CAN channel required (relay not supported)")?;
             let endpoint = request.plan.endpoint();
             if endpoint.source != context.source || endpoint.channel != context.channel {
-                return Err("Read target does not belong to this capture");
+                return Err("SDO target does not belong to this capture");
             }
             if !(Duration::from_millis(100)..=Duration::from_secs(10))
                 .contains(&request.heartbeat_timeout)
@@ -244,7 +253,7 @@ impl Controller {
                 || scheduler.pending_requests() != 0
                 || !scheduler.active_jobs().is_empty()
             {
-                return Err("Read requires no preceding or active local TX in this capture");
+                return Err("SDO requires no preceding or active local TX in this capture");
             }
             if self.loss || self.seen_sdo[usize::from(endpoint.node.get() - 1)] {
                 return Err("Capture loss or preceding SDO traffic; restart on a quiet bench");
@@ -264,17 +273,21 @@ impl Controller {
         Ok(())
     }
 
-    fn auth(request: ReadRequest, armed: bool) -> TxAuthorization {
+    fn auth(request: SdoRequest, armed: bool) -> TxAuthorization {
         TxAuthorization::new([request.plan.endpoint().channel]).with_allow_physical(armed)
     }
 
-    fn live<'a>(&self, request: ReadRequest, tx: &'a TxAuthorization, now: Duration) -> Live<'a> {
+    fn live<'a>(&self, request: SdoRequest, tx: &'a TxAuthorization, now: Duration) -> Live<'a> {
         let endpoint = request.plan.endpoint();
         let state = self.fresh_state(request, now);
         Live {
             device: Authorization {
                 endpoint,
-                permission: Permission::ReadOnly,
+                permission: if request.plan.is_write() && request.write_confirmed {
+                    Permission::ReadWrite
+                } else {
+                    Permission::ReadOnly
+                },
                 state,
             },
             revision: endpoint.generation,
@@ -282,13 +295,24 @@ impl Controller {
         }
     }
 
-    fn fresh_state(&self, request: ReadRequest, now: Duration) -> Option<Heartbeat> {
+    fn fresh_state(&self, request: SdoRequest, now: Duration) -> Option<Heartbeat> {
         self.heartbeat[usize::from(request.plan.endpoint().node.get() - 1)]
             .filter(|(_, observed)| now.saturating_sub(*observed) < request.heartbeat_timeout)
             .map(|(state, _)| state)
     }
 
-    fn reject(&mut self, reason: &str, scheduler: &mut TxScheduler) {
+    fn ready_state(plan: Plan, state: Option<Heartbeat>) -> bool {
+        if plan.is_write() {
+            state == Some(Heartbeat::PreOperational)
+        } else {
+            matches!(
+                state,
+                Some(Heartbeat::Operational | Heartbeat::PreOperational)
+            )
+        }
+    }
+
+    pub fn reject(&mut self, reason: &str, scheduler: &mut TxScheduler) {
         self.pending = None;
         if let Some(read) = &mut self.read {
             read.cancel(scheduler);
@@ -345,10 +369,7 @@ impl Controller {
                 return;
             }
             if elapsed < QUIET_WINDOW
-                || !matches!(
-                    live.device.state,
-                    Some(Heartbeat::Operational | Heartbeat::PreOperational)
-                )
+                || !Self::ready_state(request.plan, live.device.state)
             {
                 return;
             }
@@ -368,7 +389,7 @@ impl Controller {
                     self.pending = None;
                 }
                 Err(error) => {
-                    self.reject(&format!("Read admission: {error:?}"), scheduler);
+                    self.reject(&format!("SDO admission: {error:?}"), scheduler);
                     return;
                 }
             }
@@ -396,14 +417,24 @@ impl Controller {
             }
             if let Some(sequence) = context.drained(poll, self.last_sequence) {
                 if read.verify_drained(sequence, live, scheduler, now).is_ok() {
-                    if let (State::Verified(result), Some(echo)) = (read.state(), read.final_echo())
-                    {
-                        self.verified = Some(Arc::new(VerifiedRead {
-                            bytes: result.bytes.to_vec(),
-                            interpretation: result.interpretation,
-                            completion: result.completion,
-                            echo,
-                        }));
+                    if let Some(echo) = read.final_echo() {
+                        self.verified = match read.state() {
+                            State::Verified(result) => Some(Arc::new(VerifiedTransfer {
+                                bytes: result.bytes.to_vec(),
+                                interpretation: result.interpretation,
+                                completion: result.completion,
+                                echo,
+                            })),
+                            State::Acknowledged { plan, completion } => {
+                                Some(Arc::new(VerifiedTransfer {
+                                    bytes: plan.bytes().to_vec(),
+                                    interpretation: Interpretation::Scalar(plan.value()),
+                                    completion,
+                                    echo,
+                                }))
+                            }
+                            _ => None,
+                        };
                     }
                 }
             }
@@ -527,12 +558,9 @@ impl Controller {
                 continue;
             }
             let selection = self.request.expect("registered read selection");
-            if !matches!(
-                self.fresh_state(selection, now),
-                Some(Heartbeat::Operational | Heartbeat::PreOperational)
-            ) {
+            if !Self::ready_state(selection.plan, self.fresh_state(selection, now)) {
                 self.reject(
-                    "Fresh operational/pre-operational heartbeat lost",
+                    "Required fresh heartbeat state lost",
                     scheduler,
                 );
                 continue;
@@ -562,7 +590,7 @@ mod tests {
     };
     use canexus_core::{
         can::{CanFrameFlags, CanId},
-        canopen::{dictionary::Address, sdo::client::Endpoint, NodeId},
+        canopen::{dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId},
         event::RawEventId,
         time::{ClockDomainId, EventTimestamp, TimestampResolution},
     };
@@ -580,8 +608,8 @@ mod tests {
         Duration::from_millis(value)
     }
 
-    fn request() -> ReadRequest {
-        ReadRequest {
+    fn request() -> SdoRequest {
+        SdoRequest {
             plan: ReadPlan::raw(
                 Endpoint {
                     source: SOURCE,
@@ -591,9 +619,11 @@ mod tests {
                 },
                 Address::new(0x2000, 0),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             heartbeat_timeout: ms(1000),
             exclusive_bench: true,
+            write_confirmed: false,
         }
     }
 
@@ -743,7 +773,7 @@ mod tests {
         }
 
         fn start(&mut self) {
-            self.engine.apply(TxCommand::CanopenRead(request()), ms(0));
+            self.engine.apply(TxCommand::CanopenSdo(request()), ms(0));
             self.tick(0);
         }
 
@@ -794,7 +824,7 @@ mod tests {
             );
             assert_eq!(
                 self.engine.snapshot().canopen.phase,
-                ReadPhase::AwaitingDrain
+                SdoPhase::AwaitingDrain
             );
             self.tick(254);
         }
@@ -821,7 +851,7 @@ mod tests {
         fixture.tick(256);
         assert_eq!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::AwaitingDrain
+            SdoPhase::AwaitingDrain
         );
         // Driver has drained a newer frame, but the subscriber has not yet
         // delivered that sequence. A driver-empty report alone is insufficient.
@@ -832,12 +862,12 @@ mod tests {
         fixture.tick(257);
         assert_eq!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::AwaitingDrain
+            SdoPhase::AwaitingDrain
         );
         fixture.observe(EventDirection::Rx, frame(0x123, &[1]), 258);
         fixture.tick(259);
         let status = fixture.engine.snapshot();
-        let ReadPhase::Verified(result) = status.canopen.phase else {
+        let SdoPhase::Verified(result) = status.canopen.phase else {
             panic!("expected verified physical read");
         };
         assert_eq!(result.bytes, [42]);
@@ -858,10 +888,10 @@ mod tests {
         );
         fixture
             .engine
-            .apply(TxCommand::CanopenRead(request()), ms(260));
+            .apply(TxCommand::CanopenSdo(request()), ms(260));
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Verified(_)
+            SdoPhase::Verified(_)
         ));
         assert!(fixture.engine.step(ms(261), 16).is_empty());
     }
@@ -877,7 +907,7 @@ mod tests {
         assert_eq!(fixture.engine.snapshot().totals.pending, 0);
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Failed(_)
+            SdoPhase::Failed(_)
         ));
         fixture.tick(252);
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
@@ -901,7 +931,7 @@ mod tests {
             fixture.tick(256);
             assert!(matches!(
                 fixture.engine.snapshot().canopen.phase,
-                ReadPhase::Failed(_)
+                SdoPhase::Failed(_)
             ));
         }
     }
@@ -917,7 +947,7 @@ mod tests {
         fixture.start();
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Failed(_)
+            SdoPhase::Failed(_)
         ));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
 
@@ -928,7 +958,7 @@ mod tests {
         fixture.start();
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Failed(_)
+            SdoPhase::Failed(_)
         ));
         assert!(fixture.bridge.backend().borrow().queued.is_empty());
     }
@@ -964,7 +994,7 @@ mod tests {
         fixture.tick(255);
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Verified(_)
+            SdoPhase::Verified(_)
         ));
         fixture
             .engine
@@ -985,7 +1015,7 @@ mod tests {
         fixture.tick(3000);
         assert!(matches!(
             fixture.engine.snapshot().canopen.phase,
-            ReadPhase::Failed(_)
+            SdoPhase::Failed(_)
         ));
     }
 }

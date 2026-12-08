@@ -6,7 +6,7 @@ use eframe::egui;
 mod live_read;
 
 use crate::capture::TxLink;
-use crate::send_engine::canopen::ReadStatus;
+use crate::send_engine::canopen::SdoStatus;
 
 use crate::canopen_description::DescriptionWorkbench;
 use crate::canopen_network::{
@@ -87,7 +87,7 @@ impl CanopenPanel {
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
         active: bool,
-        read_status: &ReadStatus,
+        read_status: &SdoStatus,
         tx: Option<&TxLink>,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -118,7 +118,7 @@ impl CanopenPanel {
         });
         if self.show_live {
             self.descriptions.poll();
-            ui.collapsing("Active SDO read (bench)", |ui| {
+            ui.collapsing("Active SDO read / write (bench)", |ui| {
                 self.live_read.show(
                     ui,
                     tx,

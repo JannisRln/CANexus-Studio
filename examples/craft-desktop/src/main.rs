@@ -452,7 +452,7 @@ struct Panels<'a> {
     canopen: &'a mut canopen_panel::CanopenPanel,
     canopen_live: &'a canopen_live::Snapshot,
     canopen_capture_active: bool,
-    canopen_read: &'a send_engine::canopen::ReadStatus,
+    canopen_read: &'a send_engine::canopen::SdoStatus,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
     tx: Option<TxLink>,
@@ -1923,7 +1923,7 @@ struct App {
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     canopen: canopen_panel::CanopenPanel,
     canopen_live: canopen_live::Snapshot,
-    canopen_read: send_engine::canopen::ReadStatus,
+    canopen_read: send_engine::canopen::SdoStatus,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
     trigger: trigger_panel::TriggerPanel,
@@ -2161,7 +2161,7 @@ impl App {
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             canopen: canopen_panel::CanopenPanel::default(),
             canopen_live: canopen_live::Snapshot::default(),
-            canopen_read: send_engine::canopen::ReadStatus::default(),
+            canopen_read: send_engine::canopen::SdoStatus::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
             trigger: trigger_panel::TriggerPanel::new(),
@@ -2311,7 +2311,7 @@ impl App {
         self.trace.bookmarks.borrow_mut().begin_live_session();
         self.bus_stats = bus_stats::BusStatsSnapshot::default();
         self.canopen_live = canopen_live::Snapshot::default();
-        self.canopen_read = send_engine::canopen::ReadStatus::default();
+        self.canopen_read = send_engine::canopen::SdoStatus::default();
         self.canopen.reset_live_session();
         // A new session never inherits armed transmission (REQ-TX-008).
         self.send.reset_session();

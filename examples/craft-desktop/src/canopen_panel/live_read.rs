@@ -4,12 +4,12 @@ use crate::{
     canopen_description::DescriptionWorkbench,
     capture::TxLink,
     send_engine::{
-        canopen::{ReadPhase, ReadRequest, ReadStatus},
+        canopen::{SdoPhase, SdoRequest, SdoStatus},
         TxCommand,
     },
 };
 use canexus_core::{
-    canopen::{dictionary::Address, tools::live_read::ReadPlan, NodeId},
+    canopen::{dictionary::Address, tools::live_read::{physical::Plan, ReadPlan}, NodeId},
     event::ChannelId,
 };
 use eframe::egui;
@@ -20,7 +20,11 @@ pub(super) struct Form {
     index: String,
     subindex: String,
     described: bool,
+    write: bool,
+    value: String,
     consent: bool,
+    write_consent: bool,
+    confirmed_plan: Option<Plan>,
     notice: Option<String>,
 }
 
@@ -31,7 +35,11 @@ impl Default for Form {
             index: "1000".into(),
             subindex: "00".into(),
             described: false,
+            write: false,
+            value: String::new(),
             consent: false,
+            write_consent: false,
+            confirmed_plan: None,
             notice: None,
         }
     }
@@ -55,6 +63,10 @@ fn address(index: &str, subindex: &str) -> Option<Address> {
 impl Form {
     pub(super) fn reset_session(&mut self) {
         self.consent = false;
+        self.write_consent = false;
+        self.confirmed_plan = None;
+        self.write = false;
+        self.value.clear();
         self.notice = None;
     }
 
@@ -62,11 +74,11 @@ impl Form {
         &mut self,
         ui: &mut egui::Ui,
         tx: Option<&TxLink>,
-        status: &ReadStatus,
+        status: &SdoStatus,
         descriptions: &DescriptionWorkbench,
         heartbeat_ms: u32,
     ) {
-        ui.label("Read-only upload on a dedicated single-channel CANopen bench. A read sends CAN frames. One admitted operation per capture; no automatic retry.");
+        ui.label("Explicit SDO upload or typed download on a dedicated single-channel CANopen bench. Both send CAN frames. One admitted operation per capture; no automatic retry.");
         let channel = tx.and_then(|link| {
             let target = link.target();
             let channels = target.transmit_channels();
@@ -84,10 +96,12 @@ impl Form {
         }
         if tx.is_none() || !armed || status.used || status.busy() {
             self.consent = false;
+            self.write_consent = false;
+            self.confirmed_plan = None;
         }
         ui.add_enabled_ui(!status.busy() && !status.used, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Live read node ID");
+                let label = ui.label("Live SDO node ID");
                 if ui
                     .add(egui::DragValue::new(&mut self.node).range(1..=127))
                     .labelled_by(label.id)
@@ -102,7 +116,19 @@ impl Form {
                     self.consent = false;
                 }
             });
-            if !self.described {
+            if ui.checkbox(&mut self.write, "Write selected EDS/DCF object").changed() {
+                self.consent = false;
+                self.write_consent = false;
+                self.confirmed_plan = None;
+            }
+            if self.write {
+                self.described = true;
+                ui.label("Writes require a fresh pre-operational heartbeat and a selected read/write scalar. Acknowledgement is not readback or persistence.");
+                let label = ui.label("New value (EDS scalar syntax)");
+                ui.add(egui::TextEdit::singleline(&mut self.value).char_limit(128))
+                    .labelled_by(label.id);
+            }
+            if !self.described && !self.write {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label("Object index (hex)");
                     if ui
@@ -133,16 +159,26 @@ impl Form {
         });
         let plan = channel.and_then(|channel| {
             let endpoint = TxLink::canopen_endpoint(channel, NodeId::new(self.node)?);
-            Some(if self.described {
-                descriptions.selected_read_plan(endpoint)
+            Some(if self.write {
+                descriptions.selected_write_plan(endpoint, &self.value).map(Plan::Write)
+            } else if self.described {
+                descriptions.selected_read_plan(endpoint).map(Plan::Read)
             } else {
                 address(&self.index, &self.subindex)
                     .ok_or_else(|| "Enter a nonzero index and 8-bit subindex in hex".into())
                     .and_then(|address| {
-                        ReadPlan::raw(endpoint, address).map_err(|error| format!("{error:?}"))
+                        ReadPlan::raw(endpoint, address)
+                            .map(Plan::Read)
+                            .map_err(|error| format!("{error:?}"))
                     })
             })
         });
+        let current_plan = plan.as_ref().and_then(|result| result.as_ref().ok()).copied();
+        if self.confirmed_plan != current_plan {
+            self.consent = false;
+            self.write_consent = false;
+            self.confirmed_plan = current_plan;
+        }
         match &plan {
             Some(Ok(plan)) => {
                 let address = plan.address();
@@ -154,6 +190,9 @@ impl Form {
                     address.subindex,
                     plan.data_type()
                 ));
+                if let Plan::Write(write) = plan {
+                    ui.label(format!("Exact requested value: {:?} · bytes {:02X?}", write.value(), write.bytes()));
+                }
             }
             Some(Err(error)) => {
                 ui.label(error);
@@ -164,28 +203,41 @@ impl Form {
             armed && channel.is_some() && !status.busy() && !status.used,
             egui::Checkbox::new(&mut self.consent, "I confirm a dedicated bench, no other SDO master, and known default SDO support for this node"),
         );
-        let enabled =
-            armed && self.consent && !status.busy() && !status.used && matches!(&plan, Some(Ok(_)));
+        if self.write {
+            ui.add_enabled(
+                armed && self.consent && current_plan.is_some() && !status.busy() && !status.used,
+                egui::Checkbox::new(&mut self.write_consent, "I explicitly authorize changing this exact node, object and value"),
+            );
+        }
+        let enabled = armed
+            && self.consent
+            && (!self.write || self.write_consent)
+            && !status.busy()
+            && !status.used
+            && current_plan.is_some();
+        let action = if self.write { "Write live SDO" } else { "Read live SDO" };
         if ui
-            .add_enabled(enabled, egui::Button::new("Read live SDO"))
+            .add_enabled(enabled, egui::Button::new(action))
             .clicked()
         {
             if let (Some(link), Some(Ok(plan))) = (tx, plan) {
-                let command = TxCommand::CanopenRead(ReadRequest {
+                let command = TxCommand::CanopenSdo(SdoRequest {
                     plan,
                     heartbeat_timeout: Duration::from_millis(u64::from(heartbeat_ms)),
                     exclusive_bench: self.consent,
+                    write_confirmed: self.write && self.write_consent,
                 });
                 self.notice = Some(match link.send(command) {
-                    Ok(()) => "Read queued for worker preflight".into(),
-                    Err(error) => format!("Read not queued: {error:?}"),
+                    Ok(()) => "SDO queued for worker preflight".into(),
+                    Err(error) => format!("SDO not queued: {error:?}"),
                 });
                 self.consent = false;
+                self.write_consent = false;
             }
         }
         if status.busy() {
             if let Some(link) = tx {
-                if ui.button("Cancel read (Stop all TX)").clicked() {
+                if ui.button("Cancel SDO (Stop all TX)").clicked() {
                     link.request_stop_all();
                 }
             }
@@ -204,29 +256,36 @@ impl Form {
             ));
         }
         match &status.phase {
-            ReadPhase::Idle => {}
-            ReadPhase::Preparing => {
+            SdoPhase::Idle => {}
+            SdoPhase::Preparing => {
                 ui.spinner();
                 ui.label("Preflight: waiting for fresh heartbeat and actual receive drain");
             }
-            ReadPhase::Active(state) => {
+            SdoPhase::Active(state) => {
                 ui.spinner();
                 ui.label(state);
             }
-            ReadPhase::AwaitingDrain => {
+            SdoPhase::AwaitingDrain => {
                 ui.label(
                     "Protocol response received — awaiting final hardware and subscriber drain",
                 );
             }
-            ReadPhase::Failed(reason) => {
+            SdoPhase::Failed(reason) => {
                 ui.colored_label(ui.visuals().error_fg_color, reason);
+                if status.plan.is_some_and(|plan| plan.is_write()) {
+                    ui.label("Write outcome unverified. If a frame reached the ECU, the value may have changed. No retry or rollback was sent.");
+                }
             }
-            ReadPhase::Verified(result) => {
+            SdoPhase::Verified(result) | SdoPhase::Acknowledged(result) => {
                 let bytes = &result.bytes;
                 let interpretation = result.interpretation;
                 let completion = result.completion;
                 let echo = result.echo;
-                ui.label("Verified physical SDO upload");
+                if matches!(&status.phase, SdoPhase::Acknowledged(_)) {
+                    ui.label("Physical SDO download acknowledged — readback and persistence not verified");
+                } else {
+                    ui.label("Verified physical SDO upload");
+                }
                 ui.label(format!(
                     "Meaningful length: {:?}; interpretation: {interpretation:?}",
                     completion.size

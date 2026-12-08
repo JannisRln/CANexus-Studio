@@ -593,6 +593,29 @@ impl DescriptionWorkbench {
         .map_err(|error| format!("Selected object: {error:?}"))
     }
 
+    /// Build a typed write plan from the selected validated description.
+    pub(crate) fn selected_write_plan(
+        &self,
+        endpoint: canexus_core::canopen::sdo::client::Endpoint,
+        value: &str,
+    ) -> Result<canexus_core::canopen::tools::live_write::WritePlan, String> {
+        if self.job.is_some() || self.error.is_some() {
+            return Err("Description is loading or has an import error".into());
+        }
+        let loaded = self.loaded.as_ref().ok_or("Import a device description first")?;
+        if loaded.errors != 0 {
+            return Err("Resolve description validation errors before a typed write".into());
+        }
+        let address = self.selected.ok_or("Select an Object Dictionary entry first")?;
+        canexus_core::canopen::tools::live_write::WritePlan::described(
+            endpoint,
+            &loaded.description,
+            address,
+            value,
+        )
+        .map_err(|error| format!("Selected object: {error:?}"))
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
         ui.heading("CANopen device descriptions");

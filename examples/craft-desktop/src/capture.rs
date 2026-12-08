@@ -508,7 +508,7 @@ impl TxLink {
     }
 
     /// Snapshot of the physical SDO operation, without cloning Send rows.
-    pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::ReadStatus {
+    pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::SdoStatus {
         self.status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -833,6 +833,7 @@ impl Capture {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
+            self.tx.request_disarm();
             let _ = stop.try_send(());
         }
     }
@@ -2619,7 +2620,7 @@ fn apply_safety_flags(
             request,
             TxCommand::Start { .. }
                 | TxCommand::SeqStart { .. }
-                | TxCommand::CanopenRead(_)
+                | TxCommand::CanopenSdo(_)
                 | TxCommand::Arm(true)
         ) {
             match bridge {
