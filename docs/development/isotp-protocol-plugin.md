@@ -39,12 +39,13 @@ DEV-DEC-021 remains unchanged.
 | Requirement | Implementation | Evidence planned | Status |
 | --- | --- | --- | --- |
 | REQ-DIAG-001 | Standalone passive/active factory; explicit CAN IDs, addressing and FC settings | Registry round trip, FD/prefix and capacity tests; existing ISO-TP codec/transfer regression tests | Partial, pending CI |
-| REQ-DIAG-004 | Borrowed complete payload and typed PCI/transfer outcomes | Passive and active registry fixtures | Partial; no Trace/Inspector binding |
+| REQ-DIAG-004 | Borrowed complete payload and typed PCI/transfer outcomes | Passive and active registry fixtures | Partial; existing virtual UDS history migrated, no general Trace/Inspector binding |
 | REQ-DIAG-006 | Proposal/confirmation boundary, cancellation and no hardware handles | Duplicate proposal, wrong confirmation, gap and timeout tests | Partial; central live authorization binding not added |
 | REQ-PLG-001/002/010 | Existing internal versioned registry and immutable manifest | Discovery, disable and stale-handle tests | Partial; no public SDK or external ABI |
 
 All four ISO-TP suites (codec/reassembly, active receive, active transmit,
-registry) and the existing UDS/ISO-TP loop regression suite now live in
+registry), the existing UDS/ISO-TP loop regression suite and the new
+registered virtual transport tests now live in
 `crates/canexus-plugin-isotp/tests/`. They are workspace all-target tests.
 Local Rust tooling and repository clone access were unavailable in this
 session. Exact-head Windows/Linux workspace formatting, Clippy, build

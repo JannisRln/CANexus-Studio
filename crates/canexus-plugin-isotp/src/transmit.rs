@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use super::{decode, Addressing, FlowControl, FlowStatus, ParseError, Pci, SeparationTime};
-use canexus_core::can::{payload_len_from_dlc, CanFormat, CanFrame, CanFrameError, CanFrameFlags, CanId};
+use canexus_core::can::{
+    payload_len_from_dlc, CanFormat, CanFrame, CanFrameError, CanFrameFlags, CanId,
+};
 
 /// Optional minimum padding; mandatory CAN FD DLC rounding always uses the byte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

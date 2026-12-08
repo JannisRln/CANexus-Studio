@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
 use canexus_plugin_isotp::receive::{
     ActiveReceiver, FlowPoll, RxConfig, RxError, RxEvent, RxStatus,
 };
@@ -9,7 +10,6 @@ use canexus_plugin_isotp::transmit::{
 use canexus_plugin_isotp::{
     decode, Addressing, FlowControl, FlowStatus, Pci, Progress, ReceiveError, SeparationTime,
 };
-use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
 
 fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
