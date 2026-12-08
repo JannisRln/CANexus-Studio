@@ -101,7 +101,9 @@ impl WorkspaceDefinition {
                     return Err(invalid("cannot remove the last page"));
                 }
                 if !discard_widgets && !pages[index].widgets.is_empty() {
-                    return Err(invalid("nonempty page requires explicit removal confirmation"));
+                    return Err(invalid(
+                        "nonempty page requires explicit removal confirmation",
+                    ));
                 }
                 pages.remove(index);
                 if active == page {
@@ -250,7 +252,11 @@ fn prune_empty_tabs(page: &mut WorkspacePage, id: &str) -> Result<(), LoadError>
         page.root = None;
         return Ok(());
     }
-    if let Some(index) = page.floating_groups.iter().position(|group| group.root == id) {
+    if let Some(index) = page
+        .floating_groups
+        .iter()
+        .position(|group| group.root == id)
+    {
         page.floating_groups.remove(index);
         return Ok(());
     }

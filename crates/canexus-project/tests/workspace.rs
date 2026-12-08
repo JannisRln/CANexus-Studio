@@ -276,7 +276,10 @@ fn page_and_widget_commands_preserve_independent_identity_and_prune_dock_trees()
     assert_eq!(source.nodes.len(), 2);
     let target = &workspace.pages()[1];
     assert_eq!(target.widgets[0].id, "trace-c");
-    assert_eq!(target.widgets[0].configuration, source.widgets[0].configuration);
+    assert_eq!(
+        target.widgets[0].configuration,
+        source.widgets[0].configuration
+    );
     assert_eq!(target.widgets[1].id, "monitor");
 
     workspace
