@@ -156,6 +156,7 @@ impl CanopenPanel {
                         self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
                     }
                 });
+                network.retain_service(service);
                 let available = service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
                 if !available {
                     ui.label("Start a virtual capture to authorize virtual NMT and SDO.");
@@ -224,7 +225,7 @@ impl CanopenPanel {
                         (NmtCommand::ResetNode, "NMT Reset node"),
                         (NmtCommand::ResetCommunication, "NMT Reset communication"),
                     ] {
-                        if ui.add_enabled(network.authorized() && row.connected, egui::Button::new(label)).clicked() {
+                        if ui.add_enabled(available && network.authorized() && row.connected, egui::Button::new(label)).clicked() {
                             self.message = Some(outcome(network.nmt(node, command), |()| "NMT request delivered to virtual node; see reported heartbeat.".into()));
                         }
                     }
@@ -265,7 +266,7 @@ impl CanopenPanel {
                 ui.label("Communication and PDO mapping rows are descriptive. The virtual server exposes 2000:00 and 2001:00.");
                 ui.separator();
                 ui.strong(format!("SDO 0x{:04X}:{:02X}", self.address.index, self.address.subindex));
-                let enabled = network.ready_for_sdo(node);
+                let enabled = available && network.ready_for_sdo(node);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(enabled, egui::Button::new("Read SDO")).clicked() {
                         self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));

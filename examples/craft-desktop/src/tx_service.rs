@@ -851,9 +851,19 @@ impl SdoGate {
         })?;
         if let Some(inner) = &self.inner {
             if inner.live.same_session(live) && inner.live.is_alive() {
-                return Ok(());
+                let approved = live
+                    .with(|service| {
+                        SDO_PERMISSIONS(inner.endpoint).into_iter().all(|permission| {
+                            service.verify_approval(inner.client, live.session, permission).is_ok()
+                        })
+                    })
+                    .map_err(|kind| format!("The capture service is not available ({kind:?})"))?;
+                if approved {
+                    self.last_approved.set(true);
+                    return Ok(());
+                }
             }
-            // The capture changed: the old approval ended with it.
+            // A changed capture or a revoked grant is not an approval.
             self.revoke();
         }
         let endpoint = live.virtual_endpoint.ok_or_else(|| {
@@ -916,7 +926,7 @@ impl SdoGate {
             armed_by_me,
         } = inner;
         let session = live.session;
-        let _ = live.with(|service| {
+        let result = live.with(|service| {
             let scope = Scope::Session(session);
             for permission in SDO_PERMISSIONS(endpoint) {
                 service.revoke(client, scope, permission);
@@ -934,6 +944,31 @@ impl SdoGate {
             }
             service.disconnect(client);
         });
+        if result == Err(ErrorKind::Unavailable) {
+            live.defer_disconnect(client);
+        }
+    }
+
+    /// Drop any old capture approval as soon as the explorer changes session.
+    pub(crate) fn retain_session(&mut self, live: Option<&LiveService>) {
+        if self.inner.as_ref().is_some_and(|inner| {
+            live.is_none_or(|current| !inner.live.same_session(current))
+        }) {
+            self.revoke();
+        }
+    }
+
+    /// A current decision for a virtual NMT dispatch, never a cached UI flag.
+    pub(crate) fn verify_transmit(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| {
+            inner.live.with(|service| {
+                service.verify_approval(
+                    inner.client,
+                    inner.live.session,
+                    Permission::Transmit(inner.endpoint),
+                ).is_ok()
+            }) == Ok(true)
+        })
     }
 
     /// Whether `permission` is still approved right now. While the worker
@@ -2043,6 +2078,46 @@ pub(crate) mod tests {
         assert_eq!(gate.begin().unwrap_err(), ErrorKind::Unavailable);
         assert!(gate.is_approved(true));
         drop(guard);
+        assert!(gate.begin().is_ok());
+    }
+
+    #[test]
+    fn revoked_virtual_sdo_can_be_explicitly_authorized_again() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let old = gate.begin().unwrap();
+        let client = gate.inner.as_ref().unwrap().client;
+        rig.service.lock().revoke(
+            client,
+            Scope::Session(rig.live.session),
+            Permission::DiagnosticRequest(TxEndpoint::Virtual(0)),
+        );
+        assert!(!gate.is_approved(true));
+        gate.approve(Some(&rig.live)).unwrap();
+        assert_ne!(client, gate.inner.as_ref().unwrap().client);
+        assert!(gate.is_approved(true));
+        let fresh = gate.begin().unwrap();
+        assert!(gate.complete(old, vec![1]).is_err());
+        gate.complete(fresh, vec![2]).unwrap();
+    }
+
+    #[test]
+    fn virtual_sdo_revoke_during_worker_lock_is_not_lost() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let guard = rig.service.lock();
+        assert!(!gate.verify_transmit());
+        gate.revoke();
+        assert!(!gate.is_approved(true));
+        drop(guard);
+        let service = rig.service.lock();
+        assert!(service.active_approvals().is_empty());
+        assert!(service.armed_endpoints(rig.live.session).is_empty());
+        drop(service);
+        assert!(gate.begin().is_err());
+        gate.approve(Some(&rig.live)).unwrap();
         assert!(gate.begin().is_ok());
     }
 

@@ -248,7 +248,12 @@ impl Network {
 
     /// Whether the service still approves NMT (`Transmit`) now.
     pub(crate) fn authorized(&self) -> bool {
-        self.gate.is_approved(false)
+        self.gate.is_approved(false) && self.gate.is_approved(true)
+    }
+
+    /// Drop authorization on capture replacement or stop.
+    pub(crate) fn retain_service(&mut self, live: Option<&crate::service_link::LiveService>) {
+        self.gate.retain_session(live);
     }
 
     /// The user's explicit authorization or its withdrawal. `live` is the
@@ -425,7 +430,7 @@ impl Network {
 
     pub(crate) fn nmt(&mut self, node: NodeId, command: NmtCommand) -> Result<(), OperationError> {
         let index = self.index(node)?;
-        if !self.authorized() {
+        if !self.gate.verify_transmit() {
             return Err(OperationError::Unauthorized);
         }
         if self.devices[index].node.state().is_none() {
@@ -441,7 +446,7 @@ impl Network {
                 source: SOURCE,
                 channel: CHANNEL,
                 target,
-                allowed: self.authorized(),
+                allowed: true, // The live service checked the exact transmit grant above.
             },
         )
         .map_err(|_| OperationError::Unauthorized)?;

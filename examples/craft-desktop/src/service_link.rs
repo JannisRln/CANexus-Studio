@@ -57,24 +57,48 @@ const LOCK_ATTEMPTS: u32 = 8;
 
 /// The capture worker's service, shared with entry points that only borrow it
 /// for short non-blocking calls.
-pub struct SharedService(Arc<Mutex<AppService>>);
+pub struct SharedService(Arc<SharedState>);
+
+struct SharedState {
+    service: Mutex<AppService>,
+    // Only the virtual explorer's existing client handles enter here. Each
+    // service acquisition drains them before admitting another client, so
+    // pending cleanup is bounded by the service's live-client limit.
+    disconnects: Mutex<Vec<ClientHandle>>,
+}
+
+impl SharedState {
+    fn drain_disconnects(&self, service: &mut AppService) {
+        let pending = {
+            let mut queue = self.disconnects.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *queue)
+        };
+        for client in pending {
+            service.disconnect(client);
+        }
+    }
+}
 
 impl SharedService {
     /// Wraps the worker's service.
     #[must_use]
     pub fn new(service: AppService) -> Self {
-        Self(Arc::new(Mutex::new(service)))
+        Self(Arc::new(SharedState {
+            service: Mutex::new(service),
+            disconnects: Mutex::new(Vec::new()),
+        }))
     }
 
     /// Locks for the worker. Poisoning is ignored: the service keeps its own
     /// invariants and the worker must still be able to stop everything.
     pub fn lock(&self) -> MutexGuard<'_, AppService> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut service = self.0.service.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.drain_disconnects(&mut service);
+        service
     }
 
     /// A weak handle for UI-side entry points.
-    #[must_use]
-    pub fn downgrade(&self) -> Weak<Mutex<AppService>> {
+    fn downgrade(&self) -> Weak<SharedState> {
         Arc::downgrade(&self.0)
     }
 }
@@ -84,7 +108,7 @@ impl SharedService {
 /// upgrades and every call then fails as a stale handle.
 #[derive(Clone)]
 pub struct LiveService {
-    service: Weak<Mutex<AppService>>,
+    service: Weak<SharedState>,
     /// The project instance of the capture.
     pub project: ProjectHandle,
     /// The capture session (generation) of the worker.
@@ -132,15 +156,31 @@ impl LiveService {
     pub fn with<R>(&self, call: impl FnOnce(&mut AppService) -> R) -> Result<R, ErrorKind> {
         let service = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
         for _ in 0..LOCK_ATTEMPTS {
-            match service.try_lock() {
-                Ok(mut guard) => return Ok(call(&mut guard)),
+            match service.service.try_lock() {
+                Ok(mut guard) => {
+                    service.drain_disconnects(&mut guard);
+                    return Ok(call(&mut guard));
+                }
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Ok(call(&mut poisoned.into_inner()))
+                    let mut guard = poisoned.into_inner();
+                    service.drain_disconnects(&mut guard);
+                    return Ok(call(&mut guard));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::yield_now(),
             }
         }
         Err(ErrorKind::Unavailable)
+    }
+
+    /// Retire the existing virtual GUI client even when the worker is busy.
+    /// No new approval can overtake this cleanup at a later lock acquisition.
+    pub(crate) fn defer_disconnect(&self, client: ClientHandle) {
+        if let Some(service) = self.service.upgrade() {
+            let mut queue = service.disconnects.lock().unwrap_or_else(PoisonError::into_inner);
+            if !queue.contains(&client) {
+                queue.push(client);
+            }
+        }
     }
 }
 
