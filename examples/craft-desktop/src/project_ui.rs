@@ -365,7 +365,9 @@ impl ProjectUi {
                         && (self.open.is_some() || self.error.is_some()),
                     egui::Button::new("Close project"),
                 )
-                .on_hover_text("Clear project resources and local mapping view; keep saved mappings")
+                .on_hover_text(
+                    "Clear project resources and local mapping view; keep saved mappings",
+                )
                 .clicked()
             {
                 close = true;
@@ -407,6 +409,9 @@ impl ProjectUi {
         }
         if self.watch.as_ref().is_some_and(|watch| !watch.is_empty()) {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
+        }
+        if self.close_pending {
+            return;
         }
         if let Some(project) = &self.open {
             egui::CollapsingHeader::new("Project details")

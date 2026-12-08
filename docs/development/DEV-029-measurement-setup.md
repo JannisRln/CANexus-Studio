@@ -9,7 +9,10 @@ save the mapping of every logical channel in the Channel mappings panel.
 Choose an endpoint in the per-logical-channel discovered Vector picker and
 press Save mapping; manual backend/device/channel entry remains available.
 Use backend `vector`, the decimal device serial and the explicit decimal
-hardware channel number printed by discovery. Device-wide selectors and
+physical controller number printed by discovery. This is XL `hwChannel`,
+not the global XL `channelIndex`, which may shift when devices are attached.
+Existing manually entered Vector channel values must be checked and saved
+again if they used the global index; there is no safe automatic migration. Device-wide selectors and
 noncanonical decimal aliases are not accepted by this backend. The preview
 shows logical channel names, assigned desktop channel IDs and configured
 nominal/data bitrates. Start uses exactly that validated plan. The project

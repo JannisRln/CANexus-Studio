@@ -213,7 +213,7 @@ impl Draft {
     fn select_vector(&mut self, row: &ChannelRow) {
         self.backend = "vector".into();
         self.device = row.device.device_id.to_string();
-        self.channel = row.device.channel.to_string();
+        self.channel = row.device.controller.to_string();
     }
 
     /// Validated selector; an empty channel field means the whole device.
@@ -509,11 +509,14 @@ impl ChannelMapUi {
             });
             ui.horizontal_wrapped(|ui| {
                 if row.declared {
-                    let requires_fd = project
-                        .definition
-                        .channels
-                        .get(&row.name)
-                        .is_some_and(|definition| definition.kind == canexus_project::ChannelKind::CanFd);
+                    let requires_fd =
+                        project
+                            .definition
+                            .channels
+                            .get(&row.name)
+                            .is_some_and(|definition| {
+                                definition.kind == canexus_project::ChannelKind::CanFd
+                            });
                     ui.add_enabled_ui(editable && !devices.is_empty(), |ui| {
                         vector_picker(ui, &row.name, draft, devices, requires_fd);
                     });
@@ -569,7 +572,7 @@ fn selectable_vector(row: &ChannelRow, devices: &[ChannelRow], requires_fd: bool
             .iter()
             .filter(|other| {
                 other.device.device_id == row.device.device_id
-                    && other.device.channel == row.device.channel
+                    && other.device.controller == row.device.controller
             })
             .count()
             == 1
@@ -592,7 +595,7 @@ fn vector_picker(
                     ui.selectable_label(
                         draft.backend == "vector"
                             && draft.device == row.device.device_id.to_string()
-                            && draft.channel == row.device.channel.to_string(),
+                            && draft.channel == row.device.controller.to_string(),
                         label,
                     )
                 });
@@ -659,7 +662,7 @@ mod tests {
         let row = ChannelRow {
             device: canexus_hardware::Device {
                 device_id: 4711,
-                channel: 2,
+                channel: 17,
                 controller: 2,
                 capabilities: 0,
             },

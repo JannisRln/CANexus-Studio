@@ -1047,21 +1047,23 @@ fn project_channels(
         }
         let hardware_channel = mapping
             .channel()
-            .ok_or_else(|| format!("{name}: specify the Vector hardware channel number"))?;
+            .ok_or_else(|| format!("{name}: specify the Vector controller channel number"))?;
         let serial = mapping
             .device()
             .parse::<u32>()
             .ok()
             .filter(|value| value.to_string() == mapping.device())
             .ok_or_else(|| format!("{name}: specify a decimal Vector device serial"))?;
-        let channel_number = hardware_channel
+        let controller = hardware_channel
             .parse::<u32>()
             .ok()
             .filter(|value| value.to_string() == hardware_channel)
-            .ok_or_else(|| format!("{name}: specify a decimal Vector hardware channel number"))?;
+            .ok_or_else(|| format!("{name}: specify a decimal Vector controller channel number"))?;
+        // XL channelIndex is global and can change when devices are connected.
+        // Match the physical hwChannel (controller) within the serial instead.
         let mut matches = discovered
             .iter()
-            .filter(|row| row.device.device_id == serial && row.device.channel == channel_number);
+            .filter(|row| row.device.device_id == serial && row.device.controller == controller);
         let row = matches
             .next()
             .ok_or_else(|| format!("{name}: mapped Vector channel is not discovered"))?;
@@ -2085,27 +2087,57 @@ data_bitrate = 2000000
     }
 
     #[test]
+    fn project_mapping_follows_physical_controller_not_global_xl_index() {
+        let project = mapped_project();
+        let mappings = [mapped_row("Drive", "1"), mapped_row("Power", "0")];
+        let mut found = discovered(2);
+        found.channels[0].device.channel = 17;
+        found.channels[1].device.channel = 9;
+        let request = project_channels(&project, &mappings, &found.channels).unwrap();
+        assert_eq!(request[0].device.channel, 9);
+        assert_eq!(request[0].device.controller, 1);
+        assert_eq!(request[1].device.channel, 17);
+        assert_eq!(request[1].device.controller, 0);
+        found.channels[0].device.controller = 1;
+        assert!(project_channels(&project, &mappings, &found.channels).is_err());
+    }
+
+    #[test]
     fn project_open_modes_are_explicit_revision_bound_and_one_shot() {
         let project = mapped_project();
         let mappings = [mapped_row("Drive", "1"), mapped_row("Power", "0")];
         let mut ui = HardwareUi::new();
         ui.set_done(discovered(2));
-        let request = ui.project_request_with_modes(&project, &mappings, 1).unwrap();
+        let request = ui
+            .project_request_with_modes(&project, &mappings, 1)
+            .unwrap();
         assert!(!request.target().can_arm());
 
         ui.set_project_mode(1, 1, true);
-        let request = ui.project_request_with_modes(&project, &mappings, 1).unwrap();
+        let request = ui
+            .project_request_with_modes(&project, &mappings, 1)
+            .unwrap();
         assert!(!request.channels[0].transmit());
         assert!(request.channels[1].transmit());
         assert!(request.target().can_arm());
-        let next_revision = ui.project_request_with_modes(&project, &mappings, 2).unwrap();
+        let next_revision = ui
+            .project_request_with_modes(&project, &mappings, 2)
+            .unwrap();
         assert!(!next_revision.target().can_arm());
 
         ui.clear_project_modes();
-        assert!(!ui.project_request_with_modes(&project, &mappings, 1).unwrap().target().can_arm());
+        assert!(!ui
+            .project_request_with_modes(&project, &mappings, 1)
+            .unwrap()
+            .target()
+            .can_arm());
         ui.set_project_mode(1, 0, true);
         ui.set_done(discovered(2));
-        assert!(!ui.project_request_with_modes(&project, &mappings, 1).unwrap().target().can_arm());
+        assert!(!ui
+            .project_request_with_modes(&project, &mappings, 1)
+            .unwrap()
+            .target()
+            .can_arm());
     }
 
     #[test]
