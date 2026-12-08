@@ -178,6 +178,8 @@ struct Trace {
     matching_rows: usize,
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
+    /// Per-view placement preference; narrow panes keep the inline editors.
+    side_tools: bool,
     /// Unseen-event reference of this view; see `trace_unseen`.
     unseen: trace_unseen::UnseenTracker,
     /// Label of the last report, drawn while the view is not following live.
@@ -211,6 +213,7 @@ impl Default for Trace {
             filters_open: true,
             matching_rows: 0,
             columns_open: false,
+            side_tools: false,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
@@ -839,21 +842,18 @@ impl Panels<'_> {
             if clicked {
                 *jump_to_live = Some(*panel);
             }
-            if *panel == Panel::ComparisonTrace {
-                // The primary view uses the toolbar button; this one freezes
-                // only the comparison view (REQ-TRACE-023/054).
-                let label = if frozen {
-                    "Resume comparison view"
-                } else {
-                    "Freeze comparison view"
-                };
-                if ui
-                    .button(label)
-                    .on_hover_text("Freeze or resume this view only; capture continues.")
-                    .clicked()
-                {
-                    *freeze_toggle = Some(*panel);
-                }
+            let label = match (*panel, frozen) {
+                (Panel::ComparisonTrace, true) => "Resume comparison view",
+                (Panel::ComparisonTrace, false) => "Freeze comparison view",
+                (_, true) => "Resume view",
+                (_, false) => "Freeze view",
+            };
+            if ui
+                .button(label)
+                .on_hover_text("Freeze or resume this Trace only; capture and recording continue.")
+                .clicked()
+            {
+                *freeze_toggle = Some(*panel);
             }
             if trace.mode == TraceMode::Fixed {
                 ui.label(if whole_history_scope(snapshot, page_index) {
@@ -897,6 +897,9 @@ impl Panels<'_> {
             }
             if toggle.clicked() {
                 trace.filters_open = !trace.filters_open;
+                if trace.side_tools && trace.filters_open {
+                    trace.columns_open = false;
+                }
             }
             let columns = ui.selectable_label(trace.columns_open, "Columns");
             if *panel == Panel::ComparisonTrace {
@@ -904,6 +907,9 @@ impl Panels<'_> {
             }
             if columns.clicked() {
                 trace.columns_open = !trace.columns_open;
+                if trace.side_tools && trace.columns_open {
+                    trace.filters_open = false;
+                }
             }
             trace_bus_events::toolbar(
                 ui,
@@ -915,6 +921,25 @@ impl Panels<'_> {
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
+            let side = ui
+                .selectable_label(trace.side_tools, "Side tools")
+                .on_hover_text(
+                    "Move Filters and Columns to a side pane when there is enough space.",
+                );
+            if *panel == Panel::ComparisonTrace {
+                side.clone().accessible_name("Comparison Side tools");
+            }
+            if side.clicked() {
+                trace.side_tools = !trace.side_tools;
+                if trace.side_tools {
+                    if !trace.filters_open && !trace.columns_open {
+                        trace.filters_open = true;
+                    }
+                    if trace.filters_open {
+                        trace.columns_open = false;
+                    }
+                }
+            }
         });
         let mode = trace.mode;
         ui.push_id(mode == TraceMode::Fixed, |ui| {
@@ -936,6 +961,46 @@ impl Panels<'_> {
         mode: TraceMode,
         trace: &mut Trace,
         inspector_source: &mut Panel,
+        panel: &Panel,
+        preset_ui: PresetUi<'_>,
+    ) {
+        let dbc = preset_ui.dbc;
+        let side_width = trace_side_width(trace.side_tools, ui.available_width());
+        if let Some(width) = side_width.filter(|_| trace.filters_open || trace.columns_open) {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        egui::ScrollArea::vertical()
+                            .id_salt("trace-side-tools")
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+                            });
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc),
+                );
+            });
+        } else {
+            Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+            Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc);
+        }
+    }
+
+    fn trace_settings(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        mode: TraceMode,
+        trace: &mut Trace,
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
@@ -1205,8 +1270,22 @@ impl Panels<'_> {
         if columns_open {
             columns_body(ui);
         }
+    }
+
+    fn trace_table(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        mode: TraceMode,
+        trace: &mut Trace,
+        inspector_source: &mut Panel,
+        panel: &Panel,
+        dbc: &[dbc_library::DbcSlot],
+    ) {
         ui.add_space(2.0);
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            // Table cells share exact boundaries, with no gaps between headers
+            // and rows. Long payloads are single-line, not variable-height rows.
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal(|ui| {
                 if trace.expansion.enabled {
                     // Aligns the headers with the disclosure cell of each row.
@@ -1223,17 +1302,29 @@ impl Panels<'_> {
                         let controls = trace.controls.get(mode);
                         (controls.sort, controls.descending)
                     };
-                    let label = if sort == column {
+                    let sorted = sort == column;
+                    let active_filter = trace.controls.get(mode).column_filter_active(column);
+                    // Draw sort/filter indicators as geometry, not font-dependent glyphs.
+                    // Keep the accessible name (and keyboard contract) unchanged.
+                    let accessible_label = if sorted {
                         format!("{label} {}", if descending { "↓" } else { "↑" })
                     } else {
-                        label
+                        label.clone()
                     };
-                    let header = ui.add_sized(
-                        [width, 24.0],
-                        egui::Button::new(label.clone()).sense(egui::Sense::click_and_drag()),
-                    );
+                    let background = ui.painter().add(egui::Shape::Noop);
+                    let header = ui
+                        .add_sized(
+                            [width, 24.0],
+                            egui::Button::new(label.clone())
+                                .truncate()
+                                .corner_radius(0)
+                                .frame_when_inactive(false)
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .accessible_name(accessible_label);
+                    paint_trace_header(ui, &header, background, sorted, descending, active_filter);
                     header.clone().on_hover_text(format!(
-                        "{}Shift+F10 to open column filter",
+                        "{}Click to sort; right-click or Shift+F10 to filter",
                         column_tooltip(column)
                     ));
                     if header.clicked() {
@@ -1538,7 +1629,10 @@ impl Panels<'_> {
                             let response = if column == Column::Sequence {
                                 let response = ui.add_sized(
                                     [width, 25.0],
-                                    egui::Button::selectable(selected, text),
+                                    egui::Button::selectable(selected, text)
+                                        .truncate()
+                                        .corner_radius(0)
+                                        .frame_when_inactive(false),
                                 );
                                 if response.clicked() {
                                     trace.selected = Some(*event);
@@ -1556,10 +1650,14 @@ impl Panels<'_> {
                             } else {
                                 ui.add_sized(
                                     [width, 25.0],
-                                    egui::Label::new(text).sense(egui::Sense::CLICK),
+                                    egui::Label::new(text)
+                                        .truncate()
+                                        .sense(egui::Sense::CLICK),
                                 )
                             };
-                            let response = if column == Column::Time
+                            let response = if column == Column::Data || column == Column::Name {
+                                response.on_hover_text(&cell)
+                            } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
                             {
                                 response.on_hover_ui(|ui| {
@@ -1579,6 +1677,7 @@ impl Panels<'_> {
                                     .selection
                                     .click(row.first_sequence, kind, &rows);
                             }
+                            paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
                                 let controls = trace.controls.get_mut(mode);
                                 let can_filter = column.filterable()
@@ -1627,7 +1726,10 @@ impl Panels<'_> {
                             });
                         }
                     });
-                    if let Some(fill) = trace.tools.row_fill(row.first_sequence, ui.visuals()) {
+                    let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
+                        (this_item % 2 == 1).then_some(ui.visuals().faint_bg_color)
+                    });
+                    if let Some(fill) = fill {
                         ui.painter()
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
@@ -1648,6 +1750,62 @@ impl Panels<'_> {
             }
         });
     }
+}
+
+/// The side editor must never displace the entire table in a small viewport.
+fn trace_side_width(enabled: bool, available: f32) -> Option<f32> {
+    (enabled && available >= 740.0).then(|| (available * 0.26).clamp(210.0, 280.0))
+}
+
+/// Paint one square table header while preserving the original Button interaction.
+fn paint_trace_header(
+    ui: &egui::Ui,
+    header: &egui::Response,
+    background: egui::layers::ShapeIdx,
+    sorted: bool,
+    descending: bool,
+    filtered: bool,
+) {
+    let visuals = ui.visuals();
+    let fill = if sorted {
+        visuals.selection.bg_fill
+    } else {
+        visuals.faint_bg_color
+    };
+    let rect = header.rect;
+    ui.painter()
+        .set(background, egui::Shape::rect_filled(rect, 0.0, fill));
+    paint_trace_cell_divider(ui, rect);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        visuals.widgets.noninteractive.bg_stroke,
+    );
+    let ink = visuals.selection.stroke.color;
+    if sorted {
+        let x = rect.right() - 7.0;
+        let y = rect.center().y;
+        let sign = if descending { 1.0 } else { -1.0 };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x - 3.0, y - sign * 2.0),
+                egui::pos2(x + 3.0, y - sign * 2.0),
+                egui::pos2(x, y + sign * 3.0),
+            ],
+            ink,
+            egui::Stroke::NONE,
+        ));
+    }
+    if filtered {
+        ui.painter()
+            .circle_filled(egui::pos2(rect.left() + 5.0, rect.top() + 5.0), 2.5, ink);
+    }
+}
+
+fn paint_trace_cell_divider(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
 }
 
 /// Columns with an active filter that apply in `mode` (Count and Cycle only in Fixed).
@@ -2011,8 +2169,8 @@ struct App {
     palette_focus_pending: bool,
     palette_return_focus: Option<Option<egui::Id>>,
     palette_focus_ids: Vec<egui::Id>,
-    palette_had_focus: bool,
     dock_focus_pending: bool,
+    workspace_panels_open: bool,
 }
 
 /// Frame source selectable in the capture setup.
@@ -2052,13 +2210,13 @@ struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::StartCapture,
-        label: "Start virtual capture",
-        keywords: "capture start virtual CAN",
+        label: "Start capture",
+        keywords: "capture start virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::StopCapture,
-        label: "Stop virtual capture",
-        keywords: "capture stop virtual CAN",
+        label: "Stop capture",
+        keywords: "capture stop virtual CAN hardware Vector",
     },
     Command {
         id: CommandId::SaveLayout,
@@ -2241,10 +2399,6 @@ fn palette_has_keyboard_focus(focused: Option<egui::Id>, palette_ids: &[egui::Id
     focused.is_some_and(|id| palette_ids.contains(&id))
 }
 
-fn palette_owns_escape(current_focus: bool, had_focus: bool, pointer_clicked: bool) -> bool {
-    current_focus || (had_focus && !pointer_clicked)
-}
-
 fn commands_toolbar_button(
     ui: &mut egui::Ui,
     restore_focus: bool,
@@ -2393,8 +2547,8 @@ impl App {
             palette_focus_pending: false,
             palette_return_focus: None,
             palette_focus_ids: Vec::new(),
-            palette_had_focus: false,
             dock_focus_pending: false,
+            workspace_panels_open: false,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2451,6 +2605,19 @@ impl App {
             self.execute_command(CommandId::DockFloatingPanels);
             ui.ctx().request_repaint();
         }
+        if ui
+            .button("Workspace panels")
+            .on_hover_text("Show or hide the panel-management controls.")
+            .clicked()
+        {
+            self.workspace_panels_open = !self.workspace_panels_open;
+        }
+        if let Some(message) = &self.layout_message {
+            ui.label(message);
+        }
+    }
+
+    fn panel_controls(&mut self, ui: &mut egui::Ui) {
         for (panel, hide, show) in [
             (Panel::Trace, "Hide Trace", "Show Trace"),
             (
@@ -2500,9 +2667,6 @@ impl App {
             ) {
                 self.layout_message = Some(format!("Unable to change panels: {error:?}"));
             }
-        }
-        if let Some(message) = &self.layout_message {
-            ui.label(message);
         }
     }
 
@@ -2785,8 +2949,16 @@ impl App {
         // `egui_wants_keyboard_input` includes every focused widget (buttons too).
         // Only text editors need to keep Ctrl/Command+K for their own editing.
         let editable_focused = ctx.text_edit_focused();
-        let open_shortcut = !editable_focused
+        let open_shortcut = (self.palette_open || !editable_focused)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        if self.palette_open
+            && (open_shortcut
+                || ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            self.close_command_palette(ctx);
+            return;
+        }
         if open_shortcut {
             request_command_palette(
                 &mut self.palette_open,
@@ -2802,15 +2974,6 @@ impl App {
         let focused = ctx.memory(|memory| memory.focused());
         let palette_has_focus =
             focus_search || palette_has_keyboard_focus(focused, &self.palette_focus_ids);
-        // egui gives Escape to the focus manager before this frame's widgets run.
-        // Retain Escape ownership for that one focus-surrender frame, unless a
-        // pointer click has already moved interaction outside the palette.
-        let close = palette_owns_escape(
-            palette_has_focus,
-            self.palette_had_focus,
-            ctx.input(|input| input.pointer.any_click()),
-        ) && ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let navigate_down = palette_has_focus
             && ctx
                 .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
@@ -2821,13 +2984,15 @@ impl App {
         let mut selected = None;
         let mut entries = Vec::new();
         let mut focus_ids = Vec::new();
+        let mut keep_open = true;
         egui::Window::new("Command palette")
+            .open(&mut keep_open)
             .id(egui::Id::unique("command-palette"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
             .show(ctx, |ui| {
-                ui.label("Search commands · ↑/↓ to select · Enter to run · Esc to close");
+                ui.label("Search commands - Up/Down to select - Enter to run - Esc to close");
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
                         .hint_text("Type a command")
@@ -2874,6 +3039,7 @@ impl App {
                                 .add_enabled(
                                     reason.is_none(),
                                     egui::Button::new(text)
+                                        .min_size(egui::vec2(ui.available_width(), 26.0))
                                         .selected(index == self.palette_selected),
                                 )
                                 .on_hover_text(item.keywords);
@@ -2893,9 +3059,7 @@ impl App {
                     });
             });
         self.palette_focus_ids = focus_ids;
-        let current_focus = ctx.memory(|memory| memory.focused());
-        self.palette_had_focus = palette_has_keyboard_focus(current_focus, &self.palette_focus_ids);
-        if close {
+        if !keep_open {
             self.close_command_palette(ctx);
             return;
         }
@@ -2916,7 +3080,6 @@ impl App {
         self.palette_query.clear();
         self.palette_focus_pending = false;
         self.palette_focus_ids.clear();
-        self.palette_had_focus = false;
         if let Some(previous_focus) = self.palette_return_focus.take() {
             match previous_focus {
                 Some(id) => ctx.memory_mut(|memory| memory.request_focus(id)),
@@ -3210,6 +3373,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // eframe's default clear is translucent black, including in Light mode.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.command_palette(ui.ctx());
         self.plugins.poll(ui.ctx());
@@ -3376,26 +3544,18 @@ impl eframe::App for App {
             }
             let (_, commands_clicked) = commands_toolbar_button(ui, restore_focus);
             if let Some(button_id) = commands_clicked {
-                request_command_palette(
-                    &mut self.palette_open,
-                    &mut self.palette_focus_pending,
-                    &mut self.palette_return_focus,
-                    Some(button_id),
-                );
-            }
-            // The toolbar button freezes the primary Trace only; the comparison
-            // view has its own button in its header (REQ-TRACE-023/054).
-            if ui
-                .button(if self.frozen[0].is_some() {
-                    "Resume view"
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
                 } else {
-                    "Freeze view"
-                })
-                .on_hover_text("Freezes the primary Trace; the Comparison Trace has its own button")
-                .clicked()
-            {
-                self.toggle_freeze(0, &snapshot);
+                    request_command_palette(
+                        &mut self.palette_open,
+                        &mut self.palette_focus_pending,
+                        &mut self.palette_return_focus,
+                        Some(button_id),
+                    );
+                }
             }
+            ui.separator();
             let mut theme = ui.options(|options| options.theme_preference);
             ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
             ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
@@ -3403,11 +3563,20 @@ impl eframe::App for App {
             ui.ctx().set_theme(theme);
         });
         ui.horizontal_wrapped(|ui| {
+            ui.strong("Workspace");
             self.layout_controls(ui);
             if ui.button("Plugins").clicked() {
                 self.plugins.open();
             }
         });
+        if self.workspace_panels_open {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Panels");
+                    self.panel_controls(ui);
+                });
+            });
+        }
         self.plugins.window(ui.ctx());
         if self.source_choice == SourceChoice::Vector {
             match self.project.hardware_setup() {
@@ -3686,8 +3855,8 @@ impl eframe::App for App {
             self.request_plot_jump(&snapshot, request);
             ui.ctx().request_repaint();
         }
-        if freeze_toggle == Some(Panel::ComparisonTrace) {
-            self.toggle_freeze(1, &snapshot);
+        if let Some(panel) = freeze_toggle {
+            self.toggle_freeze(usize::from(panel == Panel::ComparisonTrace), &snapshot);
             ui.ctx().request_repaint();
         }
         if let Some(panel) = jump_to_live {
@@ -3899,11 +4068,28 @@ fn configure_theme(ctx: &egui::Context) {
     dark.selection.bg_fill = color(29, 51, 66);
     dark.selection.stroke.color = color(37, 211, 191);
     ctx.set_visuals_of(egui::Theme::Dark, dark);
+
+    // Keep the entire desktop, not just dock bodies, on a readable light palette.
+    let mut light = egui::Visuals::light();
+    light.panel_fill = color(244, 247, 250);
+    light.window_fill = color(255, 255, 255);
+    light.faint_bg_color = color(235, 240, 245);
+    light.extreme_bg_color = color(255, 255, 255);
+    light.widgets.noninteractive.bg_fill = color(235, 240, 245);
+    light.widgets.noninteractive.bg_stroke.color = color(186, 199, 210);
+    light.widgets.noninteractive.fg_stroke.color = color(32, 45, 59);
+    light.widgets.inactive.weak_bg_fill = color(226, 234, 241);
+    light.widgets.inactive.fg_stroke.color = color(32, 45, 59);
+    light.widgets.hovered.weak_bg_fill = color(211, 226, 239);
+    light.selection.bg_fill = color(190, 223, 242);
+    light.selection.stroke.color = color(16, 74, 105);
+    ctx.set_visuals_of(egui::Theme::Light, light);
 }
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let smoke = args.iter().any(|arg| arg == "--smoke");
+    let preview_light = args.iter().any(|arg| arg == "--preview-light");
     let preview_mode = if smoke {
         None
     } else {
@@ -3932,7 +4118,11 @@ fn main() -> eframe::Result {
         Box::new(move |creation| {
             configure_theme(&creation.egui_ctx);
             if preview_mode.is_some() {
-                creation.egui_ctx.set_theme(egui::Theme::Dark);
+                creation.egui_ctx.set_theme(if preview_light {
+                    egui::Theme::Light
+                } else {
+                    egui::Theme::Dark
+                });
             }
             Ok(Box::new(App::new(smoke, preview_mode)))
         }),
@@ -4216,7 +4406,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_keys_are_owned_only_while_a_palette_widget_is_focused() {
+    fn palette_navigation_is_owned_only_while_a_palette_widget_is_focused() {
         let palette_search = egui::Id::unique("palette-search-focus-test");
         let unrelated_button = egui::Id::unique("unrelated-button-focus-test");
         assert!(palette_has_keyboard_focus(
@@ -4228,9 +4418,44 @@ mod tests {
             &[palette_search]
         ));
         assert!(!palette_has_keyboard_focus(None, &[palette_search]));
-        assert!(palette_owns_escape(false, true, false));
-        assert!(!palette_owns_escape(false, true, true));
-        assert!(!palette_owns_escape(false, false, false));
+    }
+
+    #[test]
+    fn escape_dismisses_palette_even_after_focus_leaves_it() {
+        let context = egui::Context::default();
+        let mut app = App::new(false, None);
+        let previous = egui::Id::unique("palette-return-focus");
+        let outside = egui::Id::unique("outside-palette");
+        for focus in [None, Some(outside)] {
+            app.palette_open = true;
+            app.palette_focus_pending = false;
+            app.palette_query = "restore".into();
+            app.palette_return_focus = Some(Some(previous));
+            run_ui_frame(&context, egui::RawInput::default(), |_| {
+                context.memory_mut(|memory| {
+                    if let Some(id) = focus {
+                        memory.request_focus(id);
+                    }
+                });
+            });
+            run_ui_frame(
+                &context,
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_| app.command_palette(&context),
+            );
+            assert!(!app.palette_open);
+            assert!(app.palette_query.is_empty());
+            assert!(app.palette_return_focus.is_none());
+        }
     }
 
     #[test]
@@ -5084,6 +5309,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(presets.len(), 16);
+    }
+
+    #[test]
+    fn side_tools_are_per_view_and_fall_back_in_narrow_panes() {
+        let mut primary = Trace::default();
+        let comparison = Trace::default();
+        primary.side_tools = true;
+        primary.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        assert_eq!(trace_side_width(primary.side_tools, 1000.0), Some(260.0));
+        assert_eq!(trace_side_width(primary.side_tools, 740.0), Some(210.0));
+        assert_eq!(trace_side_width(primary.side_tools, 739.0), None);
+        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), None);
+        assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
+    }
+
+    #[test]
+    fn light_and_dark_clear_colors_match_the_opaque_panel_background() {
+        let context = egui::Context::default();
+        configure_theme(&context);
+        let app = App::new(false, None);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                let visuals = ui.visuals();
+                assert_eq!(
+                    eframe::App::clear_color(&app, visuals),
+                    visuals.panel_fill.to_normalized_gamma_f32()
+                );
+                assert_eq!(visuals.panel_fill.a(), 255);
+                assert_eq!(visuals.dark_mode, theme == egui::Theme::Dark);
+            });
+        }
     }
 
     #[test]

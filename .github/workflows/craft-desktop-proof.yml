@@ -202,8 +202,10 @@ jobs:
             if [[ "$mode" == fixed ]]; then
               flag=--preview-fixed
             fi
-            xvfb-run -a -s '-screen 0 1440x900x24' env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 WINIT_X11_SCALE_FACTOR=1 \
-              bash packaging/screenshot.sh installed/usr/bin/canexus-studio "dist/screenshots/$mode.png" "$flag"
+            for theme in dark light; do
+              xvfb-run -a -s '-screen 0 1440x900x24' env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 WINIT_X11_SCALE_FACTOR=1 \
+                bash packaging/screenshot.sh installed/usr/bin/canexus-studio "dist/screenshots/$mode-$theme.png" "$flag" "$theme"
+            done
           done
       - name: Upload the desktop screenshot
         if: runner.os == 'Linux' && github.event_name == 'pull_request'

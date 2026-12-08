@@ -125,6 +125,13 @@ def ids(expected):
 
 
 def verify_workflow():
+    # The compact shell hides panel-management controls until requested.
+    poll(
+        lambda nodes: True if not any(name == "Hide Inspector" for _, name, _ in nodes) else None,
+        "panel management was expanded on startup",
+    )
+    click("Workspace panels")
+    find("Hide Inspector", "button")
     click("Start")
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
@@ -415,6 +422,7 @@ def verify_trace_filters():
 
     # Keep one Trace visible so the ID and count assertions cannot read the
     # independently filtered Comparison Trace. The Rust suite tests isolation.
+    click("Workspace panels")
     click_at_screen_position("Hide Comparison Trace", "button")
     find("Show Comparison Trace", "button")
     click_at_screen_position("Start", "button")
@@ -502,11 +510,42 @@ def verify_trace_filters():
     click_at_screen_position("Clear filters", "button")
     assert_ids(all_ids)
     verify_keyboard_column_filter(assert_ids, all_ids)
-    print("Passed native Trace ID, numeric and payload expressions, header/cell actions and independent clear")
+
+    # Move the existing view filters into the side tool pane. Geometry and
+    # actual filtering must both work; changing tabs may not clear a filter.
+    click("Side tools", "toggle button")
+    enter("CAN ID", "123")
+    assert_ids({"123"})
+    def side_geometry(nodes):
+        entry = next((node for role, name, node in nodes
+                      if role == "entry" and name == "CAN ID"), None)
+        header = next((node for role, name, node in nodes
+                       if role == "button" and name in
+                       ("Sequence", "Sequence ↑", "Sequence ↓",
+                        "First retained", "First retained ↑", "First retained ↓")), None)
+        if entry is None or header is None:
+            return None
+        e = entry.get_extents(Atspi.CoordType.SCREEN)
+        h = header.get_extents(Atspi.CoordType.SCREEN)
+        return True if e.width > 0 and h.width > 0 and e.x + e.width <= h.x else None
+    poll(side_geometry, "side filter editor is not beside the trace table")
+    click("Columns", "toggle button")
+    find("Reset columns", "button")
+    assert_ids({"123"})
+    poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
+         else None, "Filters and Columns should be exclusive side tabs")
+    click("Filters (1 active)", "toggle button")
+    poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
+         "switching the side editor cleared its filter")
+    click("Side tools", "toggle button")
+    click("Clear filters", "button")
+    assert_ids(all_ids)
+    print("Passed native Trace filters, table headers, side tabs and independent clear")
 
 
 def verify_restart():
     find("Trace", "page tab")
+    click("Workspace panels")
     find("Show Inspector", "button")
     click("Show Inspector")
     find("Inspector", "page tab")
@@ -1280,7 +1319,7 @@ def verify_floating_panels(app):
             ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
             check=True, timeout=5,
         )
-        find("Search commands · ↑/↓ to select · Enter to run · Esc to close", "label")
+        find("Search commands - Up/Down to select - Enter to run - Esc to close", "label")
 
         def focused_search_text(nodes):
             for role, name, node in nodes:
@@ -1318,6 +1357,22 @@ def verify_floating_panels(app):
 
         poll(available_command, f"enabled command {label!r} missing", process=app)
         subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+
+    # Escape must dismiss the palette even after an unrelated widget receives focus.
+    hint = "Search commands - Up/Down to select - Enter to run - Esc to close"
+    subprocess.run(
+        ["xdotool", "windowfocus", root_window, "key", "ctrl+k"],
+        check=True, timeout=5,
+    )
+    find(hint, "label")
+    click_at_screen_position("Light theme", "toggle button")
+    subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
+    poll(
+        lambda nodes: True if not any(name == hint for _, name, _ in nodes) else None,
+        "Escape failed to dismiss the palette after external focus",
+        process=app,
+    )
+    click("Dark theme", "toggle button")
 
     keyboard_command("Float Comparison Trace")
     poll(
