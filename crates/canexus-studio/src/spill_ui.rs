@@ -306,17 +306,31 @@ impl SpillUi {
     pub(crate) fn start_blocker(&self, recording_base: &str) -> Option<&'static str> {
         match self.capture_request(recording_base) {
             Ok(_) => None,
-            Err(error) if error.starts_with("Checking disk history directory") => {
+            Err(_) if self.check_pending(recording_base) => {
                 Some("Checking disk history directory.")
             }
             Err(_) => Some("Disk history settings are invalid."),
         }
     }
 
-    fn check_pending(&self) -> bool {
-        self.check
-            .as_ref()
-            .is_none_or(|check| matches!(check.state, CheckState::Pending(_)))
+    fn check_pending(&self, recording_base: &str) -> bool {
+        let Ok(Some(request)) = self.settings.validate(self.default_dir.as_deref()) else {
+            return false;
+        };
+        let key = (request.directory, recording_base.to_owned());
+        self.check.as_ref().is_none_or(|check| {
+            check.key != key || matches!(check.state, CheckState::Pending(_))
+        })
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.clear_job.is_some()
+            || self.save_job.is_some()
+            || self.save_queued.is_some()
+            || self
+                .check
+                .as_ref()
+                .is_some_and(|check| matches!(check.state, CheckState::Pending(_)))
     }
 
     /// Starts or polls the worker check for the current directory text.
@@ -451,11 +465,7 @@ impl SpillUi {
         let cleared = self.poll_clear();
         self.pump_check(recording_base);
         self.pump_save();
-        if self.clear_job.is_some()
-            || self.save_job.is_some()
-            || self.save_queued.is_some()
-            || (self.settings.enabled && self.check_pending())
-        {
+        if self.has_background_work() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         cleared
@@ -693,6 +703,16 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn invalid_hidden_history_settings_do_not_keep_an_idle_repaint_timer_alive() {
+        let mut ui = SpillUi::with_store(None, None);
+        ui.settings = on("relative/cache", 64);
+        assert!(ui.start_blocker("").is_some());
+        assert!(!ui.check_pending(""));
+        ui.tick(&egui::Context::default(), "");
+        assert!(!ui.has_background_work());
     }
 
     #[test]
