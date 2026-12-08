@@ -314,9 +314,7 @@ impl PhysicalRead {
                 })
             }
             Ok(result) => Ok(result),
-            Err(error)
-                if error.error == host::Error::Owner(OwnerError::ReservedRoute) =>
-            {
+            Err(error) if error.error == host::Error::Owner(OwnerError::ReservedRoute) => {
                 Err(Error::Host(error))
             }
             Err(error) => self.fail(scheduler, Error::Host(error)),
@@ -352,13 +350,9 @@ impl PhysicalRead {
         }
         self.guard(live, scheduler, now)?;
         if let Err(fault) = result {
-            let _ = self.host.report(
-                request,
-                Err(fault),
-                |_| Some(live),
-                scheduler,
-                now,
-            );
+            let _ = self
+                .host
+                .report(request, Err(fault), |_| Some(live), scheduler, now);
             return self.fail(scheduler, Error::Adapter(fault));
         }
         let flight = self.flight.as_mut().expect("matching flight");
@@ -459,7 +453,10 @@ impl PhysicalRead {
         }
         if heartbeat {
             match canopen::decode(&event.value) {
-                Ok(Some(Message::Heartbeat(_, Heartbeat::Operational | Heartbeat::PreOperational))) => {}
+                Ok(Some(Message::Heartbeat(
+                    _,
+                    Heartbeat::Operational | Heartbeat::PreOperational,
+                ))) => {}
                 _ => return self.fail(scheduler, Error::ContextChanged),
             }
         } else if client {
@@ -492,13 +489,10 @@ impl PhysicalRead {
             }
             flight.response = Some(event.timestamp);
         }
-        match self.host.receive(
-            generation,
-            event,
-            |_| Some(live),
-            scheduler,
-            now,
-        ) {
+        match self
+            .host
+            .receive(generation, event, |_| Some(live), scheduler, now)
+        {
             Ok(Routed::Endpoint { result, .. }) => {
                 self.advance_response(result);
             }

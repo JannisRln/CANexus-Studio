@@ -43,7 +43,10 @@ fn config() -> Config {
     }
 }
 
-fn live(endpoint: Endpoint, tx: &TxAuthorization) -> canexus_core::canopen::sdo::scheduler::Live<'_> {
+fn live(
+    endpoint: Endpoint,
+    tx: &TxAuthorization,
+) -> canexus_core::canopen::sdo::scheduler::Live<'_> {
     canexus_core::canopen::sdo::scheduler::Live {
         device: Authorization {
             endpoint,
@@ -65,7 +68,12 @@ fn frame(id: u16, data: [u8; 8]) -> CanFrame {
     .unwrap()
 }
 
-fn observed(direction: EventDirection, value: CanFrame, sequence: u64, ticks: u64) -> Observed<CanFrame> {
+fn observed(
+    direction: EventDirection,
+    value: CanFrame,
+    sequence: u64,
+    ticks: u64,
+) -> Observed<CanFrame> {
     let endpoint = config().endpoint;
     Observed {
         id: RawEventId {
@@ -147,7 +155,12 @@ impl Fixture {
         request
     }
 
-    fn report(&mut self, request: TxRequest, result: Result<(), TxFailure>, time: u64) -> Result<bool, Error> {
+    fn report(
+        &mut self,
+        request: TxRequest,
+        result: Result<(), TxFailure>,
+        time: u64,
+    ) -> Result<bool, Error> {
         self.read.driver_report(
             request.request,
             result,
@@ -167,14 +180,26 @@ impl Fixture {
         )
     }
 
-    fn echo(&mut self, request: TxRequest, sequence: u64, ticks: u64, time: u64) -> Result<bool, Error> {
+    fn echo(
+        &mut self,
+        request: TxRequest,
+        sequence: u64,
+        ticks: u64,
+        time: u64,
+    ) -> Result<bool, Error> {
         self.observe(
             observed(EventDirection::Tx, request.frame, sequence, ticks),
             time,
         )
     }
 
-    fn response(&mut self, data: [u8; 8], sequence: u64, ticks: u64, time: u64) -> Result<bool, Error> {
+    fn response(
+        &mut self,
+        data: [u8; 8],
+        sequence: u64,
+        ticks: u64,
+        time: u64,
+    ) -> Result<bool, Error> {
         self.observe(
             observed(EventDirection::Rx, frame(0x583, data), sequence, ticks),
             time,
@@ -332,10 +357,7 @@ fn foreign_routes_are_ignored_and_competing_master_fails_closed() {
             ms(1),
         )
         .unwrap());
-    assert_eq!(
-        fixture.observe(foreign, 2),
-        Err(Error::CompetingMaster)
-    );
+    assert_eq!(fixture.observe(foreign, 2), Err(Error::CompetingMaster));
     assert_eq!(fixture.scheduler.pending_requests(), 0);
 }
 

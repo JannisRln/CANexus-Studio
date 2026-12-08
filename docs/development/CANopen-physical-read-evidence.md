@@ -36,3 +36,13 @@ wire the gate to the desktop worker and central TX bridge, add explicit
 live Explorer read controls and immutable results/audit, mock and native
 GUI tests, and physical Vector qualification. No full requirement status
 promotion. Exact-head workspace CI and review required before merge.
+
+## Adapter receive-drain evidence
+
+The hardware worker records actual `Poll::Empty` observations, with a saturating
+empty-poll counter and original source sequence. `Health::drained_sequence`
+rejects stale empty observations, newer frames, stopped workers, receive loss,
+submission mismatch and report loss. The consumer must still establish downstream
+delivery and a source-sequence fence; relay remapping is not inferred. Two worker
+unit tests cover positive and fail-closed cases. The desktop does not yet invoke
+this evidence gate. Physical adapter validation remains outstanding.
