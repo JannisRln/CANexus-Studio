@@ -149,3 +149,21 @@ channel, queue overflow and stale subscription after revocation. Desktop
 registration and measurement configuration remain open; the owner must close
 instances on stop/reconnect, poll out-of-band health and forward producer
 loss even when no batch arrives. REQ-J1939-004/005 partial, CI pending.
+
+## Desktop integration increment
+
+Plugin Manager exposes a separate built-in J1939 Network & Diagnostics
+window. The user explicitly selects a source/channel and activates a
+read-only subscription to the current capture generation. A dedicated
+worker registers the functional plugin, obtains only ReceiveCapture and
+polls bounded batches. No native callback executes in the service lock;
+only the trusted built-in decoder and its bounded snapshot sink run there.
+The GUI receives immutable views and shares unchanged DTC arrays. It can
+inspect NAME/address, active and previous lists, lamps, SPN, FMI and
+occurrence without reading capture queues. The capture config reserves a
+second source consumer and 16 queued plus one in-flight batch of headroom.
+Producer loss or a loss observed without a delivery ends the monitor
+conservatively. Close, project change, capture stop and generation changes
+retire the worker; no automatic reconnect or transmission. The window is
+not a Craft dockable instance; project persistence, native GUI acceptance
+and throughput qualification remain open. No requirement promoted.

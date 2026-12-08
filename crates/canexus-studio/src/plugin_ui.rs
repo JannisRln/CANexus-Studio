@@ -27,6 +27,8 @@ use std::{
 
 use crate::service_link::{LiveService, ServiceLink};
 
+mod j1939;
+
 const MAX_PATH: usize = 4096;
 
 #[derive(Clone)]
@@ -218,6 +220,7 @@ pub(crate) struct PluginUi {
     message: Option<String>,
     last_reply: Option<(String, String, String)>,
     pending_reply: Option<(String, String)>,
+    j1939: j1939::Panel,
 }
 
 impl PluginUi {
@@ -245,10 +248,12 @@ impl PluginUi {
             message: None,
             last_reply: None,
             pending_reply: None,
+            j1939: j1939::Panel::default(),
         }
     }
 
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
+        self.j1939.retire();
         self.retire_session();
         // A running capture belongs to the project that started it, not to
         // a newly loaded project. Only a new capture can supply a new binding.
@@ -277,6 +282,7 @@ impl PluginUi {
     /// Called by the application on capture start and final stop.
     /// No plugin is implicitly reactivated across a capture boundary.
     pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
+        self.j1939.retire();
         self.retire_session();
         self.capture = capture;
     }
@@ -316,6 +322,7 @@ impl PluginUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.j1939.poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if let Some(bound) = &self.bound_capture {
             let current = self.capture.as_ref().and_then(ServiceLink::live);
             if !current.is_some_and(|live| live.same_session(bound) && live.is_alive()) {
@@ -433,6 +440,7 @@ impl PluginUi {
     }
 
     pub(crate) fn window(&mut self, ctx: &egui::Context) {
+        self.j1939.window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if !self.open {
             return;
         }
@@ -450,6 +458,11 @@ impl PluginUi {
     }
 
     fn render(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Built-in protocol plugins");
+        if ui.button("J1939 Network & Diagnostics").clicked() {
+            self.j1939.open();
+        }
+        ui.separator();
         let Some(project) = &self.project else {
             ui.label("Open a CANexus project before resolving plugin dependencies.");
             return;
