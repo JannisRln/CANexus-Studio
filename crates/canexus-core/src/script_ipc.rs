@@ -210,9 +210,6 @@ impl Binding {
         } else {
             None
         };
-        if let (Some(dbc), Some(selected)) = (&dbc, selected) {
-            validate_signal_selection(dbc, selected)?;
-        }
         let now = Instant::now();
         if state
             .last_poll
@@ -221,6 +218,9 @@ impl Binding {
             return Err("rate_limited");
         }
         state.last_poll = Some(now);
+        if let (Some(dbc), Some(selected)) = (&dbc, selected) {
+            validate_signal_selection(dbc, selected)?;
+        }
         // Keep authorization and dequeue under the same service guard.
         // Copy at most one bounded page, then release the service before JSON.
         let (frames, overflow, pending) = state.take(limit as usize)?;
@@ -526,9 +526,9 @@ fn decode_signals(
     let mut omitted = 0;
     for outcome in outcomes {
         if selected.is_some_and(|keys| {
-            !keys.iter().any(|key| {
-                key.id() == Some(frame.value.id()) && key.name == outcome.signal.name
-            })
+            !keys
+                .iter()
+                .any(|key| key.id() == Some(frame.value.id()) && key.name == outcome.signal.name)
         }) {
             continue;
         }
