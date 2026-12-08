@@ -521,7 +521,8 @@ def verify_trace_filters():
                       if role == "entry" and name == "CAN ID"), None)
         header = next((node for role, name, node in nodes
                        if role == "button" and name in
-                       ("Sequence", "Sequence ↑", "Sequence ↓")), None)
+                       ("Sequence", "Sequence ↑", "Sequence ↓",
+                        "First retained", "First retained ↑", "First retained ↓")), None)
         if entry is None or header is None:
             return None
         e = entry.get_extents(Atspi.CoordType.SCREEN)
