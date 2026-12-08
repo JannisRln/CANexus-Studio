@@ -201,7 +201,7 @@ impl RecordingTap {
     pub fn submit(&self, delivery: &CaptureBatch) {
         let mut active = lock(&self.recorder);
         if let Some(recorder) = active.as_mut() {
-            if recorder.generation == delivery.generation {
+            if recorder.generation == delivery.generation && recorder.accepting {
                 recorder.writer.submit(delivery);
             }
         } else {
@@ -221,7 +221,7 @@ impl RecordingTap {
         let previous = self.observed_loss.swap(total, Ordering::SeqCst);
         if total > previous {
             if let Some(recorder) = active.as_mut() {
-                if recorder.generation == generation {
+                if recorder.generation == generation && recorder.accepting {
                     recorder.writer.report_upstream_loss(total - previous);
                 }
             } else if let Some(pending) = &mut lock(&self.buffering).pending {
@@ -236,7 +236,10 @@ impl RecordingTap {
     pub fn note_capture_failure(&self, error: &str) {
         let generation = lock(&self.generation);
         if let Some(recorder) = lock(&self.recorder).as_mut() {
-            if *generation == Some(recorder.generation) && recorder.capture_error.is_none() {
+            if *generation == Some(recorder.generation)
+                && recorder.accepting
+                && recorder.capture_error.is_none()
+            {
                 recorder.capture_error = Some(format!("Capture failed: {error}"));
             }
         }
@@ -274,7 +277,8 @@ impl RecordingTap {
         if *generation != Some(recorder.generation) || active.is_some() {
             return Some(recorder);
         }
-        let Some(pending) = pending.filter(|pending| pending.generation == recorder.generation) else {
+        let Some(pending) = pending.filter(|pending| pending.generation == recorder.generation)
+        else {
             return Some(recorder);
         };
         // One lock fences the hand-off from buffered capture to the live
@@ -286,6 +290,7 @@ impl RecordingTap {
         if pending.lost > 0 {
             recorder.writer.report_upstream_loss(pending.lost);
         }
+        recorder.accepting = pending.accepting;
         *active = Some(recorder);
         None
     }
@@ -313,6 +318,7 @@ pub enum RecordingFormat {
 }
 
 struct ActiveRecorder {
+    accepting: bool,
     generation: Generation,
     writer: Writer,
     capture_error: Option<String>,
@@ -758,11 +764,10 @@ impl RecordingController {
         };
         let channels = self.tap.channels();
         let mut settings = self.settings;
-        let Some((queue_batches, notice)) = self.tap.begin_start(
-            generation,
-            trigger_at,
-            settings.queue_batches,
-        ) else {
+        let Some((queue_batches, notice)) =
+            self.tap
+                .begin_start(generation, trigger_at, settings.queue_batches)
+        else {
             self.state = failed("Capture changed before recording start".into());
             return;
         };
@@ -825,7 +830,7 @@ impl RecordingController {
                                             },
                                         })
                                         .collect();
-                                    RollingMdf4Recorder::start(RollingMdf4Config {
+                                    RollingMdf4Recorder::start_with_provenance(RollingMdf4Config {
                                         recording: Mdf4RecordingConfig {
                                             destination,
                                             generation,
@@ -845,6 +850,7 @@ impl RecordingController {
                                 format!("Cannot start recording in {place}: {error}")
                             })?;
                             Ok(ActiveRecorder {
+                                accepting: true,
                                 generation,
                                 writer,
                                 capture_error: None,
@@ -1190,17 +1196,24 @@ mod tests {
             },
             BatchBudget::new(bytes * 32),
             &[SOURCE],
-        ).unwrap();
+        )
+        .unwrap();
         let input = session.input();
         let generation = input.generation();
         tap.set_generation(generation);
         tap.set_epoch(1_700_000_000_000_000_000);
         let resolution = TimestampResolution::new(1, 1).unwrap();
-        tap.set_clock(CaptureClock { anchor_ticks: 0, resolution });
+        tap.set_clock(CaptureClock {
+            anchor_ticks: 0,
+            resolution,
+        });
         let receiver = session.subscribe(SOURCE, 4).unwrap();
         let deliver = |n: u64| {
             let frame = Observed {
-                id: RawEventId { source: SOURCE, sequence: n },
+                id: RawEventId {
+                    source: SOURCE,
+                    sequence: n,
+                },
                 channel: ChannelId::new(0),
                 timestamp: EventTimestamp::new(
                     n * 1_000_000_000,
@@ -1210,7 +1223,13 @@ mod tests {
                     TimestampQuality::Uncorrelated,
                 ),
                 direction: EventDirection::Rx,
-                value: CanFrame::new(CanId::standard(0x123).unwrap(), CanFrameFlags::CLASSIC, 1, &[n as u8]).unwrap(),
+                value: CanFrame::new(
+                    CanId::standard(0x123).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[n as u8],
+                )
+                .unwrap(),
             };
             input.submit(generation, frame).unwrap();
             tap.submit(&receiver.recv_timeout(LIMIT).unwrap());
@@ -1218,7 +1237,11 @@ mod tests {
         for n in 0..=6 {
             deliver(n);
         }
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0, "armed history writes nothing");
+        assert_eq!(
+            fs::read_dir(temp.path()).unwrap().count(),
+            0,
+            "armed history writes nothing"
+        );
         controller.start_triggered(
             ResourceManager::new(manual_profile(16).unwrap()).recorder_budget(),
             Duration::from_secs(6),
@@ -1230,15 +1253,23 @@ mod tests {
         deliver(9); // The stop fence must exclude this observation.
         wait_until("triggered recording finalized", || {
             controller.poll();
-            matches!(controller.view().phase, RecordingPhaseView::Complete | RecordingPhaseView::Failed)
+            matches!(
+                controller.view().phase,
+                RecordingPhaseView::Complete | RecordingPhaseView::Failed
+            )
         });
         let view = controller.view();
         assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
-        assert!(controller.pretrigger_notice.as_ref().is_some_and(|notice| !notice.contains("truncated")));
+        assert!(controller
+            .pretrigger_notice
+            .as_ref()
+            .is_some_and(|notice| !notice.contains("truncated")));
         let directory = view.directory.unwrap();
         let report = inspect_run(&directory, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(report.sealed_packets, 8);
-        let mut reader = PcapNgReader::new(fs::File::open(directory.join("segment-00000000000000000001.pcapng")).unwrap());
+        let mut reader = PcapNgReader::new(
+            fs::File::open(directory.join("segment-00000000000000000001.pcapng")).unwrap(),
+        );
         let mut sequences = Vec::new();
         while let Some(row) = reader.next_frame().unwrap() {
             sequences.push(row.observed.id.sequence);

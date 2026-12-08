@@ -2057,9 +2057,10 @@ fn run(
         }
         _ => 0,
     };
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
-        .checked_mul(batch_bytes)
-        .ok_or("Capture queue headroom overflow")?;
+    let headroom =
+        (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
+            .checked_mul(batch_bytes)
+            .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)
@@ -4220,9 +4221,11 @@ mod tests {
         wait_until("recording started", || {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    LoggingKind::Start => {
-                        recording.trigger_start(true, Some(manager.recorder_budget()), request.origin.at)
-                    }
+                    LoggingKind::Start => recording.trigger_start(
+                        true,
+                        Some(manager.recorder_budget()),
+                        request.origin.at,
+                    ),
                     LoggingKind::Stop => recording.trigger_stop(),
                 };
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
@@ -4235,7 +4238,11 @@ mod tests {
         // A later firing while recording is ignored with a note.
         wait_until("an ignored second start", || {
             for request in link.take_logging() {
-                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()), request.origin.at);
+                let outcome = recording.trigger_start(
+                    true,
+                    Some(manager.recorder_budget()),
+                    request.origin.at,
+                );
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
                     .unwrap();
                 applied.push(outcome);

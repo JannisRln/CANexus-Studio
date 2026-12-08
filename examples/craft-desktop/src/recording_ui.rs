@@ -401,7 +401,7 @@ impl RecordingUi {
                 );
                 ui.selectable_value(&mut self.controller.format, RecordingFormat::Mdf4, "MDF4")
                     .on_hover_text(
-                        "Relative capture time; original source and clock metadata are not stored.",
+                        "Relative replay time; original source and clock metadata are preserved in a companion.",
                     );
                 let mut policy = self.controller.rollover();
                 let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
@@ -427,7 +427,10 @@ impl RecordingUi {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Pre-trigger seconds (0 = off)");
                 let mut seconds = self.controller.pretrigger_seconds();
-                if ui.add(egui::DragValue::new(&mut seconds).range(0..=60)).changed() {
+                if ui
+                    .add(egui::DragValue::new(&mut seconds).range(0..=60))
+                    .changed()
+                {
                     self.controller.set_pretrigger_seconds(seconds);
                 }
                 ui.label("Bounded RAM history: up to 512 capture batches; truncation is reported.");

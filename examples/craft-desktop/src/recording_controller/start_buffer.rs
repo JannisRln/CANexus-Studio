@@ -18,11 +18,21 @@ fn copy(delivery: &CaptureBatch) -> CaptureBatch {
 }
 
 fn first_ns(batch: &CaptureBatch) -> Option<u64> {
-    batch.batch.events().iter().filter_map(|row| row.timestamp.elapsed_ns()).min()
+    batch
+        .batch
+        .events()
+        .iter()
+        .filter_map(|row| row.timestamp.elapsed_ns())
+        .min()
 }
 
 fn last_ns(batch: &CaptureBatch) -> Option<u64> {
-    batch.batch.events().iter().filter_map(|row| row.timestamp.elapsed_ns()).max()
+    batch
+        .batch
+        .events()
+        .iter()
+        .filter_map(|row| row.timestamp.elapsed_ns())
+        .max()
 }
 
 #[derive(Default)]
@@ -88,13 +98,21 @@ impl StartBuffer {
             self.first.get_or_insert(first);
         }
         self.history.push_back(copy(delivery));
-        let retention = Duration::from_secs(self.seconds + HANDOFF_MARGIN_SECONDS).as_nanos() as u64;
+        let retention =
+            Duration::from_secs(self.seconds + HANDOFF_MARGIN_SECONDS).as_nanos() as u64;
         let cutoff = last.saturating_sub(retention);
         while self.history.len() > PRE_BATCHES
-            || self.history.front().and_then(last_ns).is_some_and(|end| end < cutoff)
+            || self
+                .history
+                .front()
+                .and_then(last_ns)
+                .is_some_and(|end| end < cutoff)
         {
             if let Some(old) = self.history.pop_front().and_then(|batch| last_ns(&batch)) {
-                self.discarded_through = Some(self.discarded_through.map_or(old, |previous| previous.max(old)));
+                self.discarded_through = Some(
+                    self.discarded_through
+                        .map_or(old, |previous| previous.max(old)),
+                );
             }
         }
     }
@@ -121,8 +139,7 @@ impl StartBuffer {
                 || self.first.is_none_or(|first| first > cutoff)
                 || self.discarded_through.is_some_and(|end| end >= cutoff);
             batches.extend(self.history.drain(..).filter(|batch| {
-                batch.generation == generation
-                    && last_ns(batch).is_some_and(|last| last >= cutoff)
+                batch.generation == generation && last_ns(batch).is_some_and(|last| last >= cutoff)
             }));
             let frames: usize = batches.iter().map(|batch| batch.batch.len()).sum();
             notice = Some(format!(
