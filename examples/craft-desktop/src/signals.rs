@@ -27,7 +27,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
-    plot::{format_value, PlotState},
+    plot::{format_value, PlotPreferences, PlotState},
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
@@ -325,7 +325,7 @@ impl SignalWorkspace {
             .as_ref()
             .is_some_and(|hub| hub.set_active_origin(origin))
         {
-            self.plot.reset_view();
+            self.plot.reset_session();
         }
     }
 
@@ -334,7 +334,7 @@ impl SignalWorkspace {
         if let Some(hub) = &self.hub {
             hub.reset();
         }
-        self.plot.reset_view();
+        self.plot.reset_session();
     }
 
     /// True while a DBC import runs or project DBCs are queued (repaint hint).
@@ -746,6 +746,14 @@ impl SignalWorkspace {
     }
 
     /// Draws the Plot panel.
+    pub(crate) fn plot_preferences(&self) -> PlotPreferences {
+        self.plot.preferences()
+    }
+
+    pub(crate) fn restore_plot_preferences(&mut self, preferences: PlotPreferences) {
+        self.plot.restore_preferences(preferences);
+    }
+
     pub fn show_plot(&mut self, ui: &mut egui::Ui) {
         let Some(hub) = &self.hub else {
             ui.label("Signal decoder unavailable.");
