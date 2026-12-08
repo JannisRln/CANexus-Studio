@@ -607,4 +607,156 @@ mod tests {
         assert!(paths(&project, &bad).is_err());
         assert_eq!(std::fs::read_dir(checkout).unwrap().count(), 1);
     }
+
+    #[test]
+    fn desktop_manager_activates_independent_native_panel_and_fences_project_switch() {
+        use canexus_core::plugin_host::CONTRACT_VERSION;
+        use std::{fs, process::Command, time::Instant};
+
+        fn wait(manager: &mut PluginUi, ctx: &egui::Context) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                manager.poll(ctx);
+                if manager.job.is_none() && !manager.session.as_ref().is_some_and(Session::busy) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "plugin controller did not respond");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let checkout = base.path().join("ecu");
+        let root = base.path().join("plugins");
+        let stage = base.path().join("stage");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&stage).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = checkout.join("canexus.toml");
+        fs::write(
+            &file,
+            "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.\"example.echo\"]\nminimum=[1,0,0]\nmaximum_exclusive=[2,0,0]\n",
+        )
+        .unwrap();
+        let loaded = canexus_project::load(&file).unwrap();
+        let target = Target::current().unwrap();
+        let target_name = match target {
+            Target::LinuxX86_64 => "linux-x86_64",
+            Target::LinuxAarch64 => "linux-aarch64",
+            Target::WindowsX86_64 => "windows-x86_64",
+            Target::WindowsAarch64 => "windows-aarch64",
+        };
+        let package = root.join("example.echo");
+        fs::create_dir(&package).unwrap();
+        let library = package.join(target.filename());
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/canexus-plugin-native/tests/fixtures/panel.rs");
+        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
+            .arg(source)
+            .arg("-o")
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&library).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 2,
+            "id": "example.echo",
+            "version": [1, 0, 0],
+            "host_contract": CONTRACT_VERSION,
+            "kind": "panel",
+            "capabilities": {
+                "discover_capture": false,
+                "read_capture_health": false,
+                "receive_capture": false
+            },
+            "actions": [
+                {"id": "panel.describe", "title": "Panel description", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "add", "title": "Add", "max_request_bytes": 1, "max_reply_bytes": 1},
+                {"id": "read", "title": "Read", "max_request_bytes": 0, "max_reply_bytes": 16}
+            ],
+            "artifacts": [{
+                "target": target_name,
+                "size": bytes.len(),
+                "sha256": Sha256Digest::of(&bytes).to_string()
+            }]
+        });
+        fs::write(
+            package.join(plugin_package::MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let pin = Pin::candidate(&plugin_package::inspect_package(&package).unwrap(), target)
+            .unwrap();
+        let mut store = Store::default();
+        store.approve(pin.clone()).unwrap();
+        let trust = base.path().join("trust.json");
+        fs::write(&trust, store.encode().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut manager = PluginUi::new();
+        manager.set_project(Some(&loaded));
+        manager.config = Config {
+            root: root.display().to_string(),
+            trust: trust.display().to_string(),
+            stage: stage.display().to_string(),
+        };
+        manager.start_scan();
+        wait(&mut manager, &ctx);
+        assert!(manager.rows[0].activatable);
+        manager.activate(pin.clone());
+        assert!(manager.session.is_none(), "activation needs explicit consent");
+        manager.consent = true;
+        manager.activate(pin);
+        wait(&mut manager, &ctx);
+        assert!(manager.session.is_some(), "{:?}", manager.message);
+        manager.submit(
+            Operation::Create {
+                view: "view-1".into(),
+                panel: "counter".into(),
+            },
+            None,
+        );
+        wait(&mut manager, &ctx);
+        let Status::Bound(token) = manager.snapshot.as_ref().unwrap().views[0].status else {
+            panic!("panel was not bound");
+        };
+        manager.submit(
+            Operation::Invoke {
+                token,
+                control: "increment".into(),
+            },
+            Some(("view-1".into(), "increment".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(
+            manager.last_reply.as_ref().unwrap().2,
+            "[03]"
+        );
+        manager.submit(Operation::Save, None);
+        wait(&mut manager, &ctx);
+        let path = workspace_file(&paths(&Project::from(&loaded), &manager.config).unwrap(), "example.echo");
+        assert!(path.is_file());
+        manager.submit(Operation::Shutdown, None);
+        wait(&mut manager, &ctx);
+        assert!(manager.session.is_none());
+        assert!(manager.message.is_none());
+        manager.start_scan();
+        // Switch while a scan is in flight. Its old result cannot repopulate
+        // the newly opened project's plugin catalog.
+        manager.set_project(None);
+        wait(&mut manager, &ctx);
+        assert!(manager.rows.is_empty() && manager.snapshot.is_none());
+        assert!(!manager.scanned);
+        assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+    }
 }
