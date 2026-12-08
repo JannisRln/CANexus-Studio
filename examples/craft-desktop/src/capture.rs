@@ -32,8 +32,8 @@ use canexus_core::{
     recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
-        CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
-        TypedCaptureInput,
+        CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
+        Subscription, TypedCaptureInput,
     },
     statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
@@ -2285,7 +2285,7 @@ fn run(
         if let Some(hw) = hw.as_deref_mut() {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
-            if bus_store.drain(hw) {
+            if bus_store.drain(hw, tap, input.generation()) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
             if hw.relays() {
@@ -2471,7 +2471,7 @@ fn run(
                     );
                 }
                 // Events queued between the last pass and the join.
-                bus_store.drain(hw);
+                bus_store.drain(hw, tap, input.generation());
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -2721,13 +2721,19 @@ impl BusEventStore {
 
     /// Moves pending events of every hardware channel into the ring; returns
     /// whether anything arrived.
-    fn drain(&mut self, hw: &HardwareRuntime) -> bool {
+    fn drain(&mut self, hw: &HardwareRuntime, tap: &RecordingTap, generation: Generation) -> bool {
         let before = self.ring.version();
         let mut upstream = 0_u64;
         for channel in &hw.channels {
-            self.absorb(|max, sink| channel.worker.drain_bus_events(max, sink));
+            self.absorb(|max, sink| {
+                channel.worker.drain_bus_events(max, |event| {
+                    tap.submit_bus(generation, event);
+                    sink(event);
+                });
+            });
             upstream = upstream.saturating_add(channel.worker.bus_events_dropped());
         }
+        tap.note_bus_loss(generation, upstream);
         self.ring.set_upstream_dropped(upstream);
         self.ring.version() != before
     }

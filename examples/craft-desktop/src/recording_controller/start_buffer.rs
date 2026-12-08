@@ -4,7 +4,10 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use canexus_core::session::{CaptureBatch, Generation};
+use canexus_core::{
+    recording::bus_events::{BusObservation, QUEUE},
+    session::{CaptureBatch, Generation},
+};
 
 pub(super) const PRE_BATCHES: usize = 512;
 pub(super) const MAX_SECONDS: u64 = 60;
@@ -39,6 +42,8 @@ fn last_ns(batch: &CaptureBatch) -> Option<u64> {
 pub(super) struct StartBuffer {
     seconds: u64,
     history: VecDeque<CaptureBatch>,
+    bus_history: VecDeque<BusObservation>,
+    bus_history_lost: u64,
     first: Option<u64>,
     discarded_through: Option<u64>,
     pub(super) pending: Option<Pending>,
@@ -48,6 +53,8 @@ pub(super) struct Pending {
     pub(super) generation: Generation,
     pub(super) batches: VecDeque<CaptureBatch>,
     pub(super) lost: u64,
+    pub(super) bus_events: VecDeque<BusObservation>,
+    pub(super) bus_lost: u64,
     pub(super) accepting: bool,
     limit: usize,
 }
@@ -67,6 +74,8 @@ impl StartBuffer {
 
     pub(super) fn clear_history(&mut self) {
         self.history.clear();
+        self.bus_history.clear();
+        self.bus_history_lost = 0;
         self.first = None;
         self.discarded_through = None;
     }
@@ -117,6 +126,34 @@ impl StartBuffer {
         }
     }
 
+    pub(super) fn offer_bus(&mut self, generation: Generation, event: BusObservation) {
+        if let Some(pending) = &mut self.pending {
+            if pending.generation == generation && pending.accepting {
+                if pending.bus_events.len() == QUEUE {
+                    pending.bus_lost = pending.bus_lost.saturating_add(1);
+                } else {
+                    pending.bus_events.push_back(event);
+                }
+            }
+        } else if self.seconds > 0 {
+            if self.bus_history.len() == QUEUE {
+                self.bus_history.pop_front();
+                self.bus_history_lost = self.bus_history_lost.saturating_add(1);
+            }
+            self.bus_history.push_back(event);
+        }
+    }
+
+    pub(super) fn note_bus_loss(&mut self, generation: Generation, count: u64) {
+        if let Some(pending) = &mut self.pending {
+            if pending.generation == generation && pending.accepting {
+                pending.bus_lost = pending.bus_lost.saturating_add(count);
+            }
+        } else if self.seconds > 0 {
+            self.bus_history_lost = self.bus_history_lost.saturating_add(count);
+        }
+    }
+
     /// The triggering clock is the same single source clock as the desktop
     /// trigger engine. Keep whole overlapping batches in capture order; at
     /// most one batch may extend before the requested boundary in monotonic
@@ -128,6 +165,8 @@ impl StartBuffer {
         live_queue: usize,
     ) -> (usize, Option<String>) {
         let mut batches = VecDeque::new();
+        let mut bus_events = VecDeque::new();
+        let mut bus_lost = 0;
         let mut notice = None;
         let mut limit = live_queue;
         if let Some(at) = trigger_at.filter(|_| self.seconds > 0) {
@@ -141,6 +180,21 @@ impl StartBuffer {
             batches.extend(self.history.drain(..).filter(|batch| {
                 batch.generation == generation && last_ns(batch).is_some_and(|last| last >= cutoff)
             }));
+            let clock = batches
+                .front()
+                .and_then(|batch| batch.batch.events().first())
+                .map(|event| event.timestamp.domain);
+            bus_lost = self.bus_history_lost;
+            for event in self.bus_history.drain(..) {
+                match event.timestamp.elapsed_ns() {
+                    Some(ns) if Some(event.timestamp.domain) == clock => {
+                        if ns >= cutoff {
+                            bus_events.push_back(event);
+                        }
+                    }
+                    _ => bus_lost = bus_lost.saturating_add(1),
+                }
+            }
             let frames: usize = batches.iter().map(|batch| batch.batch.len()).sum();
             notice = Some(format!(
                 "Pre-trigger: requested {} s; {} buffered observations incl. hand-off{}",
@@ -154,6 +208,8 @@ impl StartBuffer {
             generation,
             batches,
             lost: 0,
+            bus_events,
+            bus_lost,
             accepting: true,
             limit,
         });

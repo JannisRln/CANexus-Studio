@@ -379,20 +379,29 @@ impl RollingRecorder {
         {
             return Err(io::Error::other("recording has not completed successfully"));
         }
+        let bus_events = crate::recording::bus_events::companion_count(&self.directory)?;
         let pending = self.directory.join("recording.complete.partial");
         let marker = self.directory.join("recording.complete");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&pending)?;
+        let version = if bus_events.is_some() {
+            "canexus-recording-v2"
+        } else {
+            "canexus-recording-v1"
+        };
         writeln!(
             file,
-            "canexus-recording-v1\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
+            "{version}\nsegments={}\nrecorded={}\nfiltered={}\nbytes={}",
             segments.sealed_segments,
             segments.sealed_events,
             segments.filtered_events,
             segments.sealed_bytes
         )?;
+        if let Some(count) = bus_events {
+            writeln!(file, "bus_events={count}")?;
+        }
         file.sync_all()?;
         drop(file);
         fs::hard_link(&pending, marker)?;

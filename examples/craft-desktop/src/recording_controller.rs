@@ -26,6 +26,7 @@ use canexus_core::{
     event::ChannelId,
     ingest::BatchBudget,
     recording::{
+        bus_events::{BusEventRecorder, BusObservation},
         mdf4::{
             rolling::{RollingMdf4Config, RollingMdf4Recorder},
             Mdf4RecordingConfig, Mdf4Route,
@@ -79,6 +80,7 @@ pub struct RecordingTap {
     epoch_unix_ns: AtomicU64,
     /// Last observed monotonic upstream loss total.
     observed_loss: AtomicU64,
+    observed_bus_loss: AtomicU64,
     /// A hardware capture runs but has not delivered its first frame, so the
     /// clock is not anchored yet.
     awaiting_first_frame: std::sync::atomic::AtomicBool,
@@ -124,6 +126,7 @@ impl RecordingTap {
         lock(&self.buffering).reset();
         *lock(&self.spill_directory) = None;
         self.observed_loss.store(0, Ordering::SeqCst);
+        self.observed_bus_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
         lock(&self.channels).clear();
         self.awaiting_first_frame.store(false, Ordering::SeqCst);
@@ -209,6 +212,43 @@ impl RecordingTap {
         }
     }
 
+    /// Offers a typed bus-state/error observation independently of data frames.
+    pub fn submit_bus(&self, generation: Generation, event: BusObservation) {
+        let current = lock(&self.generation);
+        if *current != Some(generation) {
+            return;
+        }
+        let mut active = lock(&self.recorder);
+        if let Some(recorder) = active.as_mut() {
+            if recorder.generation == generation && recorder.accepting {
+                recorder.submit_bus(event);
+            }
+        } else {
+            lock(&self.buffering).offer_bus(generation, event);
+        }
+    }
+
+    /// Tracks losses in the separate hardware bus-event queue.
+    pub fn note_bus_loss(&self, generation: Generation, total: u64) {
+        let current = lock(&self.generation);
+        if *current != Some(generation) {
+            return;
+        }
+        let mut active = lock(&self.recorder);
+        let previous = self.observed_bus_loss.swap(total, Ordering::SeqCst);
+        if total > previous {
+            if let Some(recorder) = active.as_mut() {
+                if recorder.generation == generation && recorder.accepting {
+                    recorder
+                        .capture_error
+                        .get_or_insert_with(|| "CAN bus events were lost upstream".into());
+                }
+            } else {
+                lock(&self.buffering).note_bus_loss(generation, total - previous);
+            }
+        }
+    }
+
     /// Reports the monotonic total of events lost upstream of the recorder.
     ///
     /// Only increases observed while a recorder is installed are charged to it.
@@ -290,6 +330,14 @@ impl RecordingTap {
         if pending.lost > 0 {
             recorder.writer.report_upstream_loss(pending.lost);
         }
+        for event in pending.bus_events {
+            recorder.submit_bus(event);
+        }
+        if pending.bus_lost > 0 {
+            recorder.capture_error.get_or_insert_with(|| {
+                "CAN bus events lost during recorder startup or prehistory".into()
+            });
+        }
         recorder.accepting = pending.accepting;
         *active = Some(recorder);
         None
@@ -321,7 +369,36 @@ struct ActiveRecorder {
     accepting: bool,
     generation: Generation,
     writer: Writer,
+    bus_events: Option<BusEventRecorder>,
+    filter: CanRecordingFilter,
     capture_error: Option<String>,
+}
+
+impl ActiveRecorder {
+    fn submit_bus(&mut self, event: BusObservation) {
+        // Arbitration ID and CAN format are data-only predicates. Controller
+        // state and protocol errors always remain visible on selected channels.
+        if self
+            .filter
+            .source
+            .is_some_and(|source| source != event.id.source)
+            || self
+                .filter
+                .channel
+                .is_some_and(|channel| channel != event.channel)
+        {
+            return;
+        }
+        if self
+            .bus_events
+            .as_ref()
+            .is_some_and(|sink| !sink.try_submit(event))
+        {
+            self.capture_error.get_or_insert_with(|| {
+                "CAN bus event recorder queue is full or disconnected".into()
+            });
+        }
+    }
 }
 
 enum Writer {
@@ -790,6 +867,8 @@ impl RecordingController {
                         })
                         .and_then(|()| {
                             let place = destination.display().to_string();
+                            let bus_directory = destination.clone();
+                            let bus_budget = budget.clone();
                             let writer = match format {
                                 RecordingFormat::Pcapng => RollingRecorder::start(RollingConfig {
                                     directory: destination,
@@ -849,7 +928,13 @@ impl RecordingController {
                             .map_err(|error| {
                                 format!("Cannot start recording in {place}: {error}")
                             })?;
+                            let bus_events = BusEventRecorder::start(&bus_directory, &bus_budget)
+                                .map_err(|error| {
+                                format!("Cannot record CAN bus events: {error}")
+                            })?;
                             Ok(ActiveRecorder {
+                                bus_events: Some(bus_events),
+                                filter,
                                 accepting: true,
                                 generation,
                                 writer,
@@ -897,6 +982,13 @@ impl RecordingController {
             .spawn(move || {
                 let status = recorder.writer.finish(FINISH_TIMEOUT);
                 let mut error = status_error(status).or(recorder.capture_error.take());
+                if let Some(bus_events) = recorder.bus_events.take() {
+                    if let Err(failure) = bus_events.finish(FINISH_TIMEOUT) {
+                        error.get_or_insert_with(|| {
+                            format!("CAN bus event recording failed: {failure}")
+                        });
+                    }
+                }
                 if error.is_none() && status.phase == RecordingPhase::Complete {
                     if let Err(failure) = recorder.writer.publish_completion() {
                         error = Some(format!("completion marker not written: {failure}"));
@@ -1172,7 +1264,10 @@ mod tests {
     #[test]
     fn triggered_start_records_five_seconds_and_buffers_while_opening() {
         use canexus_core::{
-            can::{CanFrame, CanFrameFlags},
+            can::{
+                bus_event::{CanBusEvent, CanBusState},
+                CanFrame, CanFrameFlags,
+            },
             event::{EventDirection, Observed, RawEventId},
             ingest::{BoundedIngest, IngestConfig},
             recording::{reader::PcapNgReader, recovery::inspect_run},
@@ -1233,6 +1328,29 @@ mod tests {
             };
             input.submit(generation, frame).unwrap();
             tap.submit(&receiver.recv_timeout(LIMIT).unwrap());
+            tap.submit_bus(
+                generation,
+                Observed {
+                    id: RawEventId {
+                        source: SOURCE,
+                        sequence: n,
+                    },
+                    channel: ChannelId::new(0),
+                    timestamp: EventTimestamp::new(
+                        n * 1_000_000_000,
+                        CLOCK_DOMAIN,
+                        resolution,
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanBusEvent::StateChange {
+                        state: CanBusState::ErrorPassive,
+                        tec: 128,
+                        rec: 0,
+                    },
+                },
+            );
         };
         for n in 0..=6 {
             deliver(n);
@@ -1267,6 +1385,16 @@ mod tests {
         let directory = view.directory.unwrap();
         let report = inspect_run(&directory, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(report.sealed_packets, 8);
+        assert_eq!(report.marker.unwrap().bus_events, Some(8));
+        let mut bus = canexus_core::recording::bus_events::BusEventReader::open(
+            &directory.join(canexus_core::recording::bus_events::NAME),
+        )
+        .unwrap();
+        let mut bus_sequences = Vec::new();
+        while let Some(event) = bus.next_event().unwrap() {
+            bus_sequences.push(event.id.sequence);
+        }
+        assert_eq!(bus_sequences, (1..=8).collect::<Vec<_>>());
         let mut reader = PcapNgReader::new(
             fs::File::open(directory.join("segment-00000000000000000001.pcapng")).unwrap(),
         );
