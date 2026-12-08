@@ -4,7 +4,7 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::{
-        j1939::{Config, Dtc, Error, Header, Monitor, Outcome, Pgn, BAM_TIMEOUT, J1939},
+        j1939::{Config, Dtc, Error, Header, Monitor, Name, Outcome, Pgn, BAM_TIMEOUT, J1939},
         Error as HostError, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -437,4 +437,43 @@ fn directed_transport_rejects_ungranted_packets_and_abort() {
         Err(Error::Aborted(3))
     );
     assert_eq!(monitor.pending(), 0);
+}
+
+
+#[test]
+fn name_fields_and_claim_inventory_track_conflicts_and_loss() {
+    let name = Name(
+        (1 << 63) | (3 << 60) | (4 << 56) | (5 << 49) | (6 << 40)
+            | (7 << 35) | (2 << 32) | (100 << 21) | 12345,
+    );
+    assert_eq!(name.identity_number(), 12345);
+    assert_eq!(name.manufacturer_code(), 100);
+    assert_eq!(name.ecu_instance(), 2);
+    assert_eq!(name.function_instance(), 7);
+    assert_eq!(name.function(), 6);
+    assert_eq!(name.vehicle_system(), 5);
+    assert_eq!(name.vehicle_system_instance(), 4);
+    assert_eq!(name.industry_group(), 3);
+    assert!(name.arbitrary_address_capable());
+    let mut monitor = Monitor::new(config()).unwrap();
+    let first = frame(1, 0x18eeff01, &name.0.to_le_bytes());
+    assert!(matches!(monitor.observe(&first, ms(0)), Ok(Outcome::Message(_))));
+    assert_eq!(monitor.claim(1).unwrap().name, name);
+    assert_eq!(monitor.claim(1).unwrap().observation.id, first.id);
+    let contender = frame(2, 0x18eeff01, &42_u64.to_le_bytes());
+    assert!(matches!(monitor.observe(&contender, ms(1)), Ok(Outcome::Message(_))));
+    assert!(monitor.claim(1).unwrap().contested);
+    monitor.note_loss_through(3);
+    assert!(monitor.claim(1).unwrap().uncertain);
+    let moved = frame(4, 0x18eeff02, &42_u64.to_le_bytes());
+    assert!(matches!(monitor.observe(&moved, ms(2)), Ok(Outcome::Message(_))));
+    assert!(monitor.claim(1).is_none());
+    assert_eq!(monitor.claim(2).unwrap().name, Name(42));
+    assert!(!monitor.claim(2).unwrap().uncertain);
+    assert_eq!(monitor.claims().count(), 1);
+    let cannot = frame(5, 0x18eefffe, &42_u64.to_le_bytes());
+    assert!(matches!(monitor.observe(&cannot, ms(3)), Ok(Outcome::Message(_))));
+    assert!(monitor.claim(2).is_none());
+    assert_eq!(monitor.last_cannot_claim().unwrap().name, Name(42));
+    assert!(monitor.claim(254).is_none());
 }

@@ -288,6 +288,69 @@ enum Phase {
     AwaitAck,
 }
 
+
+/// J1939-81 NAME, preserving all 64 bits for arbitration and inspection.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Name(pub u64);
+
+impl Name {
+    /// Extracts the 21-bit identity number.
+    pub const fn identity_number(self) -> u32 {
+        (self.0 & 0x1f_ffff) as u32
+    }
+
+    /// Extracts the 11-bit manufacturer code.
+    pub const fn manufacturer_code(self) -> u16 {
+        ((self.0 >> 21) & 0x7ff) as u16
+    }
+
+    /// Extracts the ECU instance.
+    pub const fn ecu_instance(self) -> u8 {
+        ((self.0 >> 32) & 7) as u8
+    }
+
+    /// Extracts the function instance.
+    pub const fn function_instance(self) -> u8 {
+        ((self.0 >> 35) & 31) as u8
+    }
+
+    /// Extracts the function identifier.
+    pub const fn function(self) -> u8 {
+        (self.0 >> 40) as u8
+    }
+
+    /// Extracts the vehicle system identifier, excluding the reserved bit.
+    pub const fn vehicle_system(self) -> u8 {
+        ((self.0 >> 49) & 127) as u8
+    }
+
+    /// Extracts the vehicle system instance.
+    pub const fn vehicle_system_instance(self) -> u8 {
+        ((self.0 >> 56) & 15) as u8
+    }
+
+    /// Extracts the industry group.
+    pub const fn industry_group(self) -> u8 {
+        ((self.0 >> 60) & 7) as u8
+    }
+
+    /// Reports whether the ECU is arbitrary-address capable.
+    pub const fn arbitrary_address_capable(self) -> bool {
+        self.0 >> 63 != 0
+    }
+}
+
+/// Evidence of a claim, not proof that the ECU is still present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Claim {
+    pub name: Name,
+    pub observation: Provenance,
+    /// Another NAME was observed at this address since the last loss.
+    pub contested: bool,
+    /// Capture loss may have hidden a claim or departure.
+    pub uncertain: bool,
+}
+
 struct Transfer {
     pgn: Pgn,
     phase: Phase,
@@ -306,6 +369,8 @@ pub struct Monitor {
     last_time: Duration,
     last_sequence: Option<u64>,
     expired_total: u64,
+    claims: [Option<Claim>; 254],
+    cannot_claim: Option<Claim>,
 }
 
 fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
@@ -325,7 +390,52 @@ impl Monitor {
             last_time: Duration::ZERO,
             last_sequence: None,
             expired_total: 0,
+            claims: [None; 254],
+            cannot_claim: None,
         })
+    }
+
+    /// Returns the last observed claim at a legal address, including uncertainty.
+    pub fn claim(&self, address: u8) -> Option<Claim> {
+        self.claims.get(usize::from(address)).copied().flatten()
+    }
+
+    /// Iterates occupied address slots in stable ascending address order.
+    pub fn claims(&self) -> impl Iterator<Item = (u8, Claim)> + '_ {
+        self.claims
+            .iter()
+            .enumerate()
+            .filter_map(|(address, claim)| claim.map(|value| (address as u8, value)))
+    }
+
+    /// Last observed Cannot Claim (null address), not an unbounded ECU history.
+    pub fn last_cannot_claim(&self) -> Option<Claim> {
+        self.cannot_claim
+    }
+
+    fn observe_claim(&mut self, source: u8, name: Name, event: &Observed<CanFrame>) {
+        // A NAME observed at a new address invalidates its old association.
+        for (address, entry) in self.claims.iter_mut().enumerate() {
+            if address != usize::from(source) && entry.is_some_and(|claim| claim.name == name) {
+                *entry = None;
+            }
+        }
+        let mut claim = Claim {
+            name,
+            observation: event.into(),
+            contested: false,
+            uncertain: false,
+        };
+        if source == 254 {
+            self.cannot_claim = Some(claim);
+            return;
+        }
+        let slot = &mut self.claims[usize::from(source)];
+        if let Some(previous) = slot {
+            claim.contested = !previous.uncertain
+                && (previous.contested || previous.name != name);
+        }
+        *slot = Some(claim);
     }
 
     /// Number of currently buffered transfers.
@@ -367,6 +477,12 @@ impl Monitor {
         );
         let discarded = self.transfers.len();
         self.transfers.clear();
+        for claim in self.claims.iter_mut().flatten() {
+            claim.uncertain = true;
+        }
+        if let Some(claim) = &mut self.cannot_claim {
+            claim.uncertain = true;
+        }
         discarded
     }
 
@@ -404,17 +520,33 @@ impl Monitor {
         match header.pgn.raw() {
             TP_CM => self.control(event, header, now),
             TP_DT => self.packet(event, header, now),
-            _ => Ok(Outcome::Message(Message {
-                pgn: header.pgn,
-                source: header.source,
-                destination: header.destination,
-                priority: Some(header.priority),
-                channel: event.channel,
-                first: event.into(),
-                last: event.into(),
-                payload: Cow::Borrowed(event.value.data()),
-            })),
+            ADDRESS_CLAIM => {
+                if header.destination != Some(255) {
+                    return Err(Error::InvalidPayload);
+                }
+                let bytes = event
+                    .value
+                    .data()
+                    .try_into()
+                    .map_err(|_| Error::InvalidPayload)?;
+                self.observe_claim(header.source, Name(u64::from_le_bytes(bytes)), event);
+                Ok(Self::single(event, header))
+            }
+            _ => Ok(Self::single(event, header)),
         }
+    }
+
+    fn single(event: &Observed<CanFrame>, header: Header) -> Outcome<'_> {
+        Outcome::Message(Message {
+            pgn: header.pgn,
+            source: header.source,
+            destination: header.destination,
+            priority: Some(header.priority),
+            channel: event.channel,
+            first: event.into(),
+            last: event.into(),
+            payload: Cow::Borrowed(event.value.data()),
+        })
     }
 
     fn control<'a>(
@@ -585,10 +717,7 @@ impl Monitor {
         let done = transfer.payload.len() == transfer.length;
         match transfer.phase {
             Phase::Bam if done => {
-                let transfer = self
-                    .transfers
-                    .remove(&key)
-                    .expect("active transfer");
+                let transfer = self.transfers.remove(&key).expect("active transfer");
                 return Ok(Self::complete(event, key, transfer));
             }
             Phase::Receiving { .. } if done => transfer.phase = Phase::AwaitAck,

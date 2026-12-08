@@ -64,3 +64,13 @@ The 750/1250 ms deadlines are passive inactivity bounds, not a complete
 SAE timing conformance claim. No automatic CTS, ACK or abort is sent.
 The directed success/hold and rejection/abort fixtures extend REQ-J1939-006
 partially. See Linux J1939 transport documentation for the transport model.
+
+## NAME inventory increment
+
+A fixed 254-address inventory retains the latest observed NAME and event
+provenance, records competing claims, removes a NAME's previous address
+association when it moves, and records the last Cannot Claim separately.
+Loss marks all retained claims uncertain. The inventory is not proof of
+presence or a complete arbitration engine; it does not transmit claims.
+The NAME field fixture and conflict/move/loss fixture cover part of
+REQ-J1939-003/006. No requirement status promoted.
