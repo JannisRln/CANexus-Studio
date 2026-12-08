@@ -1015,7 +1015,9 @@ fn project_channels(
         .iter()
         .find(|d| d.key_path == "channels" || d.key_path.starts_with("channels."))
     {
-        return Err(format!("Invalid project channel configuration: {diagnostic}"));
+        return Err(format!(
+            "Invalid project channel configuration: {diagnostic}"
+        ));
     }
     let definitions = &project.definition.channels;
     if definitions.is_empty() || definitions.len() > MAX_HARDWARE_CHANNELS {
@@ -1048,9 +1050,9 @@ fn project_channels(
             .ok()
             .filter(|value| value.to_string() == hardware_channel)
             .ok_or_else(|| format!("{name}: specify a decimal Vector hardware channel number"))?;
-        let mut matches = discovered.iter().filter(|row| {
-            row.device.device_id == serial && row.device.channel == channel_number
-        });
+        let mut matches = discovered
+            .iter()
+            .filter(|row| row.device.device_id == serial && row.device.channel == channel_number);
         let row = matches
             .next()
             .ok_or_else(|| format!("{name}: mapped Vector channel is not discovered"))?;
@@ -1058,7 +1060,9 @@ fn project_channels(
             return Err(format!("{name}: mapped Vector channel is ambiguous"));
         }
         if channels.iter().any(|channel| channel.device == row.device) {
-            return Err(format!("{name}: mapped hardware channel is already assigned"));
+            return Err(format!(
+                "{name}: mapped hardware channel is already assigned"
+            ));
         }
         let fd = definition.kind == ChannelKind::CanFd;
         if fd && !row.device.supports_fd() {
@@ -1946,12 +1950,18 @@ data_bitrate = 2000000
         let mut ui = HardwareUi::new();
         ui.set_done(discovered(2));
         let drive = mapped_row("Drive", "1");
-        assert!(ui.project_request(&project, std::slice::from_ref(&drive)).is_err());
+        assert!(ui
+            .project_request(&project, std::slice::from_ref(&drive))
+            .is_err());
         let mut power = mapped_row("Power", "0");
         power.label = StateLabel::Ambiguous;
-        assert!(ui.project_request(&project, &[drive.clone(), power]).is_err());
+        assert!(ui
+            .project_request(&project, &[drive.clone(), power])
+            .is_err());
         let missing = mapped_row("Power", "9");
-        assert!(ui.project_request(&project, &[drive.clone(), missing]).is_err());
+        assert!(ui
+            .project_request(&project, &[drive.clone(), missing])
+            .is_err());
         let duplicate = mapped_row("Power", "1");
         assert!(ui.project_request(&project, &[drive, duplicate]).is_err());
         assert!(ui.request().is_ok(), "manual setup is independent");
@@ -1983,12 +1993,10 @@ data_bitrate = 2000000
         ] {
             power.selector =
                 Some(canexus_project::DeviceSelector::new(backend, device, channel).unwrap());
-            assert!(project_channels(
-                &project,
-                &[drive.clone(), power.clone()],
-                &found.channels
-            )
-            .is_err());
+            assert!(
+                project_channels(&project, &[drive.clone(), power.clone()], &found.channels)
+                    .is_err()
+            );
         }
     }
 
