@@ -4,7 +4,9 @@
 //! threads. Process isolation is not a security sandbox: only trusted scripts
 //! and locally selected interpreters may be launched. No device API is exposed.
 
+use crate::app_service::ErrorKind;
 use crate::project_path::{ProjectPathContext, ProjectPathError};
+use crate::script_ipc::{Binding, Bridge, ScriptAccess};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -64,6 +66,7 @@ pub enum ScriptError {
     InvalidInterpreter,
     InvalidScript,
     ProjectPath(ProjectPathError),
+    Service(ErrorKind),
     Io(io::Error),
 }
 
@@ -135,6 +138,7 @@ struct ScriptWorker {
     state: ScriptState,
     stdout: OutputReader,
     stderr: OutputReader,
+    bridge: Option<Bridge>,
 }
 
 fn exited(status: ExitStatus) -> ScriptState {
@@ -151,6 +155,11 @@ impl ScriptWorker {
                 self.state = exited(status);
             }
         }
+        if self.state != ScriptState::Running {
+            if let Some(bridge) = &self.bridge {
+                bridge.close();
+            }
+        }
         Ok(self.state)
     }
 
@@ -159,12 +168,18 @@ impl ScriptWorker {
             if let Err(error) = self.child.kill() {
                 if let Some(status) = self.child.try_wait()? {
                     self.state = exited(status);
+                    if let Some(bridge) = &self.bridge {
+                        bridge.close();
+                    }
                     return Ok(self.state);
                 }
                 return Err(error);
             }
             self.child.wait()?;
             self.state = ScriptState::Cancelled;
+            if let Some(bridge) = &self.bridge {
+                bridge.close();
+            }
         }
         Ok(self.state)
     }
@@ -209,6 +224,33 @@ impl ScriptEngine {
         interpreter: &Path,
         approval: LaunchApproval,
     ) -> Result<u32, ScriptError> {
+        self.start_inner(id, project, script, interpreter, approval, None)
+    }
+
+    /// Starts a trusted script with a host-owned, read-only Python API.
+    /// The caller must not hold the application service mutex. All user
+    /// output is redirected to stderr; stdout is reserved for IPC.
+    pub fn start_sdk(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        access: ScriptAccess,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(id, project, script, interpreter, approval, Some(access))
+    }
+
+    fn start_inner(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        access: Option<ScriptAccess>,
+    ) -> Result<u32, ScriptError> {
         if approval != LaunchApproval::TrustedScript {
             return Err(ScriptError::NotApproved);
         }
@@ -231,11 +273,21 @@ impl ScriptEngine {
         }
 
         // Preserve the supplied interpreter path, including venv symlinks.
-        let mut child = Command::new(interpreter)
-            .args(["-E", "-B", "-u"])
+        let binding = access
+            .map(Binding::connect)
+            .transpose()
+            .map_err(ScriptError::Service)?;
+        let mut command = Command::new(interpreter);
+        command.args(["-E", "-B", "-u"]);
+        if binding.is_some() {
+            command.args(["-c", include_str!("script_engine/worker.py")]);
+            command.stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
+        let mut child = command
             .arg(path)
             .current_dir(root)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -248,9 +300,20 @@ impl ScriptEngine {
                 .stderr
                 .take()
                 .ok_or_else(|| io::Error::other("missing script stderr pipe"))?;
-            Ok::<_, io::Error>((OutputReader::spawn(stdout)?, OutputReader::spawn(stderr)?))
+            let stderr = OutputReader::spawn(stderr)?;
+            let (stdout, bridge) = if let Some(binding) = binding {
+                let input = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing script stdin pipe"))?;
+                let bridge = Bridge::spawn(stdout, input, binding)?;
+                (OutputReader::spawn(io::empty())?, Some(bridge))
+            } else {
+                (OutputReader::spawn(stdout)?, None)
+            };
+            Ok::<_, io::Error>((stdout, stderr, bridge))
         })();
-        let (stdout, stderr) = match readers {
+        let (stdout, stderr, bridge) = match readers {
             Ok(readers) => readers,
             Err(error) => {
                 let _ = child.kill();
@@ -266,6 +329,7 @@ impl ScriptEngine {
                 state: ScriptState::Running,
                 stdout,
                 stderr,
+                bridge,
             },
         );
         Ok(pid)
@@ -320,6 +384,12 @@ impl ScriptEngine {
             .status())
     }
 
+    /// Returns whether IPC failed, or None for a plain worker.
+    pub fn ipc_failed(&self, id: u64) -> Result<Option<bool>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker.bridge.as_ref().map(Bridge::failed))
+    }
+
     /// Releases a finished session, discarding any unread output.
     ///
     /// A slot cannot be reused until both readers have finished, bounding
@@ -332,6 +402,7 @@ impl ScriptEngine {
         if worker.poll()? == ScriptState::Running
             || !worker.stdout.thread.is_finished()
             || !worker.stderr.thread.is_finished()
+            || worker.bridge.as_ref().is_some_and(|bridge| !bridge.finished())
         {
             return Err(ScriptError::StillActive);
         }
