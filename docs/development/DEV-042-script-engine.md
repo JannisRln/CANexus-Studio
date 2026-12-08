@@ -31,7 +31,7 @@ The local ChatGPT environment has no Rust toolchain or Git checkout connectivity
 
 ## Next increment
 
-Extend subscriptions to multiple logical channels and other event types, add a deterministic test runner, lifecycle integration with measurement stop/project close, and GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
+Add the deterministic test runner and structured reports, integrate the lifecycle with measurement stop/project close, extend module-specific events, and wire GUI/CLI parity. Coordinate active commands and revocation with the DEV-017 owner before exposing them. Keep native plugin and desktop changes outside this branch.
 
 ## Managed worker IPC — second increment
 
@@ -59,7 +59,7 @@ Tests added: bounded/incomplete frames, extra envelope fields and duplicate JSON
 
 PR #305 initial head `ca76c63`: [Python worker workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48151937867) passed on Windows and Linux; [workspace workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48151937675) project-state jobs passed, Rust jobs stopped at two formatting differences. Commit `32380fc` applied the exact CI-reported corrections; its [Python worker workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48153134566) also passed. Its workspace workflow was superseded/cancelled. New IPC code requires exact-head formatting, Clippy, build, workspace tests and Python worker CI; no new requirement is Verified.
 
-## Live CAN and callbacks — third increment
+## Live CAN and callbacks — third increment (historical API)
 
 Partial REQ-SCR-003/008/009/014, no change to requirement acceptance status.
 
@@ -84,7 +84,7 @@ canexus.run(on_frame=on_frame, on_loss=on_loss)
 
 Previous head `af2e9d5`: [Python worker CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48153963333) passed on Windows/Linux, including the read-only IPC round trip. [Workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48153963330) project-state jobs passed; Rust jobs failed at formatting. Commits `48a2ab1` and `354c922` apply the reported formatting changes. The new CAN callback increment needs fresh exact-head CI. No local Rust toolchain is installed; no merge or requirement completion is claimed.
 
-## DBC signals and callbacks — fourth increment
+## DBC signals and callbacks — fourth increment (historical API)
 
 Partial REQ-SCR-003/017; no requirement status changes.
 
@@ -108,4 +108,34 @@ canexus.run(on_signal=on_signal)
 
 Remaining: project/desktop catalog binding, named signal selection for high-signal-count messages, multiple source/channel mappings, alternate interpretation selection, hot reload of catalog snapshots, cached latest-value lookups, derived signals, signal-change semantics, measurement lifecycle integration, replay clock and full test runner. This increment delivers live decode callbacks, not a complete signal workspace.
 
-Previous head `e16f224`: [Script engine workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570600) passed on Windows and Linux including live CAN callback/overflow/revocation fixtures. [Workspace workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570583) project-state jobs passed; Rust jobs stopped at a single formatting difference, corrected in `14e9a2c`. All fourth-increment changes still need exact-head CI. No local Rust compiler, rustfmt or Clippy available. No merge or Verified status claimed.
+Previous head `e16f224`: [Script engine workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570600) passed on Windows and Linux including live CAN callback/overflow/revocation fixtures. [Workspace workflow](https://github.com/JannisRln/CANexus-Studio/actions/runs/48155570583) project-state jobs passed; Rust jobs stopped at a single formatting difference, corrected in `14e9a2c`. The fourth-increment dedicated worker/IPC tests subsequently passed on both platforms at `835cc6b`. No local Rust compiler, rustfmt or Clippy available. No merge or Verified status claimed.
+
+## Named signal selection, latest-observed cache and logical channels — fifth increment
+
+Partial REQ-SCR-003/004/008/013/017; requirement statuses remain unchanged. The internal API below replaces the historical single-source launch structure in increments three and four.
+
+- The owner now supplies `ScriptAccess.can_channels: Vec<ScriptCanChannel>`, containing up to eight named mappings. Each mapping has a unique logical name, exact runtime source/channel pair and optional immutable DBC catalog matching both identifiers. Duplicate mappings/names, malformed names, mismatched catalogs and exceeded limits fail before client connection. All mappings belong to one capture generation. Grants remain `ReceiveCapture(source)` in DEV-017, deduplicated per source. Partial startup failures disconnect and drop all already-created subscriptions.
+- Each mapped channel owns one bounded subscription (one queued shared batch plus at most one partially consumed budgeted batch). Polls copy at most 32 raw observations or four decoded frames, examine at most 128 observations and filter the exact runtime channel before delivery. A source may have multiple logical channels; the existing capture consumer capacity still applies. Source-level overflow/pending counters conservatively include other channels on that source. No additional unbounded queue, no callback or decoding on the capture thread.
+- `canexus.channels()` lists only currently authorized mappings and DBC availability. `poll_can(channel=...)`, `poll_signals(channel=...)` and `run(channel=...)` consume the chosen logical channel's cursor. A worker launched with multiple channels must always name one; revocation never makes the default silently change. Revoking a source removes all its mapped subscriptions when a poll detects the revocation. Discovery excludes revoked mappings; proactive idle teardown remains open. The callback loop currently operates on one named channel; scripts can poll multiple cursors explicitly. Logical names must be supplied by the future project/desktop binding, not persisted as runtime source IDs.
+- `signal_key(can_id, name, extended=False)` selects an exact typed arbitration ID and DBC signal name. `poll_signals(signals=[...])` and `run(signals=[...], on_signal=...)` accept one to sixteen distinct keys. Selection is validated against the first enabled resource defining the message; unknown names/IDs return an error before any observation is consumed. Filtering happens before the 16-entry response cap, allowing selection of signals near the end of large DBC messages. Entries not selected are not counted as lost; selected entries exceeding size limits still report omission.
+- `SignalCache(keys, channel=...)` retains only one last-observed sample per selected key (maximum sixteen), with exact frame/generation provenance, age since local receipt, source-level overflow, pending observations and last poll error. It is driven by explicit `refresh()` or `run(cache=...)` on the same existing cursor. `get(key)` returns a defensive copy or None before an observation. A decode error replaces a previous valid value; fatal IPC/permission errors clear samples when detected, transient backpressure preserves historical values with an error indicator, and loss is sticky per generation. Multiplex-inactive signals retain their last observation, not an asserted current value. The cache is script-thread-local, not a synchronous ECU read, a guaranteed fresh global signal store, or an independently sampled second subscription.
+
+Example:
+
+```python
+import canexus
+
+speed = canexus.signal_key(0x123, "Speed")
+cache = canexus.SignalCache([speed], channel="powertrain")
+
+def on_timer():
+    sample = cache.get(speed)
+    if sample and not sample["incomplete"] and "physical" in sample["signal"]:
+        print(sample["signal"]["physical"], sample["age_ms"])
+
+canexus.run(cache=cache, on_timer=on_timer, interval_ms=100)
+```
+
+Tests extend the real Python virtual-CAN fixture for unknown signal rejection without dequeuing, cache provenance, loss and copy isolation, a subsequent truncated frame replacing a valid value, permission revocation clearing the cache, named channel discovery, independent same-ID sources, mismatched runtime channel filtering, missing DBC and no implicit channel switch after revocation. The Rust fixture selects signal S16 from a seventeen-signal message with no omission and rejects an unknown extended ID. Dedicated CI passed the cache/selection increment `1b22da1` on Windows/Linux ([run](https://github.com/JannisRln/CANexus-Studio/actions/runs/48159274275)). The subsequent named-channel code `119cf01` passed the Linux dedicated job; exact final-head qualification remains required.
+
+Integration: merged main `9307ebd` into the feature branch as `25d59d2`, preserving concurrent BACKLOG and STATUS updates. A compare against that exact main confirmed only the eight owned PR files were changed, with no deletions. The prior DBC increment `835cc6b` passed both dedicated worker jobs and the full Linux workspace job; Windows workspace was superseded/cancelled by the branch integration. No merge to main, release claim, or Verified requirement status. Local Rust toolchain remains unavailable.
