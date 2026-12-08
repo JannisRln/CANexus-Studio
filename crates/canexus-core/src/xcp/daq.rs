@@ -5,10 +5,7 @@
 //! Commands use the existing single-CTO session and CAN scheduler. No STIM,
 //! dynamic allocation, seed/key, implicit start, or timestamp correlation.
 
-use crate::{
-    can::CanFrame,
-    event::Observed,
-};
+use crate::{can::CanFrame, event::Observed};
 
 use super::{
     can_host::{Notice, Outcome},
@@ -66,9 +63,7 @@ impl Control {
 
     // The session has already checked the complete response length.
     pub(super) fn reply(self, packet: &[u8], order: ByteOrder) -> Reply {
-        let word = |offset: usize| {
-            order.decode_u16([packet[offset], packet[offset + 1]])
-        };
+        let word = |offset: usize| order.decode_u16([packet[offset], packet[offset + 1]]);
         match self {
             Self::ProcessorInfo => Reply::Processor(ProcessorInfo {
                 properties: packet[1],
@@ -466,13 +461,11 @@ impl<'a> Decoder<'a> {
             Outcome::Rejected { code: 0, .. } => {
                 return self.fail(Error::RecoveryRequired);
             }
-            Outcome::Unsolicited(UnsolicitedKind::Event) => {
-                match packet.get(1) {
-                    Some(0x06) => return self.fail(Error::Overload),
-                    Some(0x07) => return self.fail(Error::RecoveryRequired),
-                    _ => return Ok(None),
-                }
-            }
+            Outcome::Unsolicited(UnsolicitedKind::Event) => match packet.get(1) {
+                Some(0x06) => return self.fail(Error::Overload),
+                Some(0x07) => return self.fail(Error::RecoveryRequired),
+                _ => return Ok(None),
+            },
             Outcome::Unsolicited(UnsolicitedKind::Data) => {}
             _ => return Ok(None),
         }
@@ -505,7 +498,12 @@ impl<'a> Decoder<'a> {
         } else {
             0
         };
-        let end = 1 + width + entries.iter().map(|entry| entry.codec.kind().bytes()).sum::<usize>();
+        let end = 1
+            + width
+            + entries
+                .iter()
+                .map(|entry| entry.codec.kind().bytes())
+                .sum::<usize>();
         if packet.len() < end {
             return self.fail(Error::TruncatedDto {
                 expected: end,

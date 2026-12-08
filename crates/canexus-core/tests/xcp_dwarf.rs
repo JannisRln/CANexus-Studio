@@ -2555,7 +2555,11 @@ mod calibration_tests {
                     })
                 );
                 let Receive::Event(notice) = host
-                    .receive(observed(ep, response_bytes, index as u64), &mut scheduler, NOW)
+                    .receive(
+                        observed(ep, response_bytes, index as u64),
+                        &mut scheduler,
+                        NOW,
+                    )
                     .unwrap()
                 else {
                     panic!("expected DAQ discovery reply");
@@ -2607,21 +2611,28 @@ mod calibration_tests {
             let ack = observed(ep, &[0xff, 0x21], 11);
             assert_eq!(
                 host.receive(ack, &mut scheduler, NOW),
-                Ok(Receive::Buffered { endpoint: TX.endpoint })
+                Ok(Receive::Buffered {
+                    endpoint: TX.endpoint
+                })
             );
             let Report::Confirmed {
                 response: Some(start),
                 ..
             } = host
-                .confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host)
+                .confirm(
+                    request.request,
+                    &mut scheduler,
+                    NOW,
+                    NOW,
+                    TimestampOrigin::Host,
+                )
                 .unwrap()
             else {
                 panic!("expected confirmed DAQ start");
             };
             decoder.receive(&start).unwrap();
             let frame = observed(ep, &[0x21, 0x34, 0x12, 100, 0], 12);
-            let Receive::Event(notice) = host.receive(frame, &mut scheduler, NOW).unwrap()
-            else {
+            let Receive::Event(notice) = host.receive(frame, &mut scheduler, NOW).unwrap() else {
                 panic!("expected DAQ notice");
             };
             let dto = decoder.receive(&notice).unwrap().unwrap();
@@ -2640,8 +2651,14 @@ mod calibration_tests {
                 TX,
             );
             assert_eq!(request.frame.data(), &[0xde, 0, 0, 0]);
-            host.confirm(request.request, &mut scheduler, NOW, NOW, TimestampOrigin::Host)
-                .unwrap();
+            host.confirm(
+                request.request,
+                &mut scheduler,
+                NOW,
+                NOW,
+                TimestampOrigin::Host,
+            )
+            .unwrap();
             let Receive::Event(stop) = host
                 .receive(observed(ep, &[0xff, 0x21], 13), &mut scheduler, NOW)
                 .unwrap()

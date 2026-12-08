@@ -102,7 +102,12 @@ fn notice(route: CanEndpoint, outcome: Outcome, data: &[u8], dlc: u8) -> Notice 
 }
 
 fn data(route: CanEndpoint, bytes: &[u8], dlc: u8) -> Notice {
-    notice(route, Outcome::Unsolicited(UnsolicitedKind::Data), bytes, dlc)
+    notice(
+        route,
+        Outcome::Unsolicited(UnsolicitedKind::Data),
+        bytes,
+        dlc,
+    )
 }
 
 fn start(route: CanEndpoint, spec: ListSpec, first_pid: u8) -> Notice {
@@ -154,7 +159,10 @@ fn session(resources: u8, order: ByteOrder) -> Session {
 
 fn processor(session: &mut Session) {
     assert_eq!(
-        session.daq_control(Control::ProcessorInfo).unwrap().as_bytes(),
+        session
+            .daq_control(Control::ProcessorInfo)
+            .unwrap()
+            .as_bytes(),
         &[0xda]
     );
     assert_eq!(
@@ -165,7 +173,10 @@ fn processor(session: &mut Session) {
 
 fn mode(session: &mut Session, flags: u8) {
     assert_eq!(
-        session.daq_control(Control::ListMode(0)).unwrap().as_bytes(),
+        session
+            .daq_control(Control::ListMode(0))
+            .unwrap()
+            .as_bytes(),
         &[0xdf, 0, 0, 0]
     );
     assert_eq!(
@@ -209,7 +220,10 @@ fn predefined_start_requires_current_capability_and_list_mode_evidence() {
     );
     mode(&mut client, 0x10);
     assert_eq!(
-        client.daq_control(Control::StartList(SPEC)).unwrap().as_bytes(),
+        client
+            .daq_control(Control::StartList(SPEC))
+            .unwrap()
+            .as_bytes(),
         &[0xde, 1, 0, 0]
     );
     assert_eq!(
@@ -219,7 +233,10 @@ fn predefined_start_requires_current_capability_and_list_mode_evidence() {
             packet: &[0x21, 0x55],
         })
     );
-    assert_eq!(client.pending_command(), Some(CommandKind::Daq(Control::StartList(SPEC))));
+    assert_eq!(
+        client.pending_command(),
+        Some(CommandKind::Daq(Control::StartList(SPEC)))
+    );
     assert_eq!(
         client.receive(&[0xff, 0x21]),
         Ok(Response::Daq(Reply::Started {
@@ -262,7 +279,10 @@ fn unavailable_daq_and_negative_or_malformed_responses_are_not_success() {
     );
     mode(&mut client, 0x10);
     client.daq_control(Control::StartList(SPEC)).unwrap();
-    assert_eq!(client.receive(&[0xff, 0xfd]), Err(SessionError::UnexpectedResponse));
+    assert_eq!(
+        client.receive(&[0xff, 0xfd]),
+        Err(SessionError::UnexpectedResponse)
+    );
     assert_eq!(client.state(), State::RecoveryRequired);
 }
 
@@ -279,7 +299,10 @@ fn discovery_uses_negotiated_protocol_byte_order() {
         })))
     );
     assert_eq!(
-        client.daq_control(Control::ListMode(0x1234)).unwrap().as_bytes(),
+        client
+            .daq_control(Control::ListMode(0x1234))
+            .unwrap()
+            .as_bytes(),
         &[0xdf, 0, 0x12, 0x34]
     );
     assert_eq!(
@@ -298,7 +321,10 @@ fn discovery_uses_negotiated_protocol_byte_order() {
 fn classic_daq_preserves_capture_provenance_and_first_odt_timestamp_only() {
     let route = route(CanFormat::Classic);
     let odts = [Odt { entries: &[U16] }, Odt { entries: &[I8] }];
-    let lists = [ListLayout { spec: SPEC, odts: &odts }];
+    let lists = [ListLayout {
+        spec: SPEC,
+        odts: &odts,
+    }];
     let mut decoder = Decoder::new(config(route, &lists)).unwrap();
     let frame = data(route, &[0x21, 0xfe, 0xff, 100, 0, 0xaa, 0xaa, 0xaa], 8);
     assert!(decoder.receive(&frame).unwrap().is_none());
@@ -323,7 +349,12 @@ fn classic_daq_preserves_capture_provenance_and_first_odt_timestamp_only() {
     assert_eq!(dto.odt, 1);
     assert_eq!(dto.ecu_timestamp, None);
     assert_eq!(dto.samples().next().unwrap().raw, Ok(RawValue::Signed(-2)));
-    let stop = notice(route, Outcome::Daq(Reply::Stopped { list: 0 }), &[0xff, 0x21], 2);
+    let stop = notice(
+        route,
+        Outcome::Daq(Reply::Stopped { list: 0 }),
+        &[0xff, 0x21],
+        2,
+    );
     decoder.receive(&stop).unwrap();
     assert!(decoder.receive(&frame).unwrap().is_none());
     assert_eq!(
@@ -343,7 +374,10 @@ fn can_fd_keeps_big_endian_clock_and_lossless_integer_bits_separate() {
     };
     let entries = [entry];
     let odts = [Odt { entries: &entries }];
-    let lists = [ListLayout { spec: SPEC, odts: &odts }];
+    let lists = [ListLayout {
+        spec: SPEC,
+        odts: &odts,
+    }];
     let mut decoder = Decoder::new(Config {
         connection: ConnectionInfo {
             byte_order: ByteOrder::BigEndian,
@@ -360,7 +394,10 @@ fn can_fd_keeps_big_endian_clock_and_lossless_integer_bits_separate() {
     decoder.receive(&start(route, SPEC, 1)).unwrap();
     let frame = data(
         route,
-        &[1, 0x12, 0x34, 0x56, 0x78, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcc, 0xcc, 0xcc],
+        &[
+            1, 0x12, 0x34, 0x56, 0x78, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcc, 0xcc,
+            0xcc,
+        ],
         10,
     );
     let dto = decoder.receive(&frame).unwrap().unwrap();
@@ -374,34 +411,61 @@ fn can_fd_keeps_big_endian_clock_and_lossless_integer_bits_separate() {
 fn invalid_layouts_fail_before_start() {
     let route = route(CanFormat::Classic);
     let odts = [Odt { entries: &[U16] }];
-    let lists = [ListLayout { spec: SPEC, odts: &odts }];
+    let lists = [ListLayout {
+        spec: SPEC,
+        odts: &odts,
+    }];
     let duplicate = [lists[0], lists[0]];
-    assert!(matches!(Decoder::new(config(route, &duplicate)), Err(Error::DuplicateList)));
+    assert!(matches!(
+        Decoder::new(config(route, &duplicate)),
+        Err(Error::DuplicateList)
+    ));
     assert!(matches!(
         Decoder::new(Config {
-            processor: ProcessorInfo { key_byte: 0x40, ..PROCESSOR },
+            processor: ProcessorInfo {
+                key_byte: 0x40,
+                ..PROCESSOR
+            },
             ..config(route, &lists)
         }),
         Err(Error::UnsupportedProfile)
     ));
     assert!(matches!(
         Decoder::new(Config {
-            resolution: ResolutionInfo { timestamp_mode: 3, ..RESOLUTION },
+            resolution: ResolutionInfo {
+                timestamp_mode: 3,
+                ..RESOLUTION
+            },
             ..config(route, &lists)
         }),
         Err(Error::InvalidTimestamp)
     ));
     assert!(matches!(
         Decoder::new(Config {
-            connection: ConnectionInfo { max_dto: 4, ..CONNECTION },
+            connection: ConnectionInfo {
+                max_dto: 4,
+                ..CONNECTION
+            },
             ..config(route, &lists)
         }),
         Err(Error::DtoTooLarge)
     ));
-    let invalid = [Entry { conversion: Conversion::Linear { scale: 0.0, offset: 0.0 }, ..U16 }];
+    let invalid = [Entry {
+        conversion: Conversion::Linear {
+            scale: 0.0,
+            offset: 0.0,
+        },
+        ..U16
+    }];
     let invalid_odts = [Odt { entries: &invalid }];
-    let invalid_lists = [ListLayout { spec: SPEC, odts: &invalid_odts }];
-    assert!(matches!(Decoder::new(config(route, &invalid_lists)), Err(Error::InvalidEntry)));
+    let invalid_lists = [ListLayout {
+        spec: SPEC,
+        odts: &invalid_odts,
+    }];
+    assert!(matches!(
+        Decoder::new(config(route, &invalid_lists)),
+        Err(Error::InvalidEntry)
+    ));
 }
 
 #[test]
@@ -410,13 +474,21 @@ fn independent_lists_reserve_unique_pids_and_unmapped_data_is_never_guessed() {
     let odts = [Odt { entries: &[U16] }];
     let second = ListSpec { list: 1, ..SPEC };
     let lists = [
-        ListLayout { spec: SPEC, odts: &odts },
-        ListLayout { spec: second, odts: &odts },
+        ListLayout {
+            spec: SPEC,
+            odts: &odts,
+        },
+        ListLayout {
+            spec: second,
+            odts: &odts,
+        },
     ];
     let mut decoder = Decoder::new(config(route, &lists)).unwrap();
     decoder.receive(&start(route, SPEC, 1)).unwrap();
     assert_eq!(
-        decoder.receive(&data(route, &[2, 0, 0, 1, 0], 5)).unwrap_err(),
+        decoder
+            .receive(&data(route, &[2, 0, 0, 1, 0], 5))
+            .unwrap_err(),
         Error::UnknownPid(2)
     );
     assert!(!decoder.recovery_required());
@@ -431,7 +503,10 @@ fn independent_lists_reserve_unique_pids_and_unmapped_data_is_never_guessed() {
 fn capture_loss_and_ecu_overload_fence_measurements() {
     let route = route(CanFormat::Classic);
     let odts = [Odt { entries: &[U16] }];
-    let lists = [ListLayout { spec: SPEC, odts: &odts }];
+    let lists = [ListLayout {
+        spec: SPEC,
+        odts: &odts,
+    }];
     let cfg = config(route, &lists);
     let mut decoder = Decoder::new(cfg).unwrap();
     decoder.receive(&start(route, SPEC, 1)).unwrap();
@@ -444,28 +519,50 @@ fn capture_loss_and_ecu_overload_fence_measurements() {
     assert!(decoder.receive(&foreign).unwrap().is_none());
     assert_eq!(
         decoder.receive(&data(route, &[1, 0, 0, 1], 4)).unwrap_err(),
-        Error::TruncatedDto { expected: 5, actual: 4 }
+        Error::TruncatedDto {
+            expected: 5,
+            actual: 4
+        }
     );
-    assert_eq!(decoder.receive(&frame).unwrap_err(), Error::RecoveryRequired);
+    assert_eq!(
+        decoder.receive(&frame).unwrap_err(),
+        Error::RecoveryRequired
+    );
 
     let mut decoder = Decoder::new(cfg).unwrap();
     decoder.receive(&start(route, SPEC, 1)).unwrap();
-    let event = notice(route, Outcome::Unsolicited(UnsolicitedKind::Event), &[0xfd, 6], 2);
+    let event = notice(
+        route,
+        Outcome::Unsolicited(UnsolicitedKind::Event),
+        &[0xfd, 6],
+        2,
+    );
     assert_eq!(decoder.receive(&event).unwrap_err(), Error::Overload);
-    assert_eq!(decoder.receive(&frame).unwrap_err(), Error::RecoveryRequired);
+    assert_eq!(
+        decoder.receive(&frame).unwrap_err(),
+        Error::RecoveryRequired
+    );
 
     let mut decoder = Decoder::new(Config {
-        processor: ProcessorInfo { properties: 0x50, ..PROCESSOR },
+        processor: ProcessorInfo {
+            properties: 0x50,
+            ..PROCESSOR
+        },
         ..cfg
     })
     .unwrap();
     decoder.receive(&start(route, SPEC, 1)).unwrap();
     assert_eq!(
-        decoder.receive(&data(route, &[0x81, 0, 0, 100, 0], 5)).unwrap_err(),
+        decoder
+            .receive(&data(route, &[0x81, 0, 0, 100, 0], 5))
+            .unwrap_err(),
         Error::Overload
     );
     let mut decoder = Decoder::new(cfg).unwrap();
     decoder.receive(&start(route, SPEC, 1)).unwrap();
     decoder.invalidate();
-    assert_eq!(decoder.receive(&frame).unwrap_err(), Error::RecoveryRequired);
+    assert_eq!(
+        decoder.receive(&frame).unwrap_err(),
+        Error::RecoveryRequired
+    );
 }

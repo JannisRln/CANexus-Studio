@@ -399,7 +399,9 @@ impl Session {
             return Err(Error::DaqUnavailable);
         }
         if let daq::Control::StartList(spec) = control {
-            if !self.daq_processor.is_some_and(|processor| processor.supports(spec))
+            if !self
+                .daq_processor
+                .is_some_and(|processor| processor.supports(spec))
                 || !self.daq_mode.is_some_and(|mode| mode.matches(spec))
             {
                 return Err(Error::DaqConfigurationUnverified);
@@ -798,7 +800,10 @@ impl Session {
                 self.check_response_length(packet, control.response_len(), maximum)?;
                 let reply = control.reply(packet, self.connection()?.byte_order);
                 if let daq::Reply::Started { first_pid, .. } = reply {
-                    if !self.daq_processor.is_some_and(|processor| first_pid <= processor.max_pid()) {
+                    if !self
+                        .daq_processor
+                        .is_some_and(|processor| first_pid <= processor.max_pid())
+                    {
                         return Err(Error::UnexpectedResponse);
                     }
                 }
