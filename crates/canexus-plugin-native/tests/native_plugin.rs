@@ -800,12 +800,27 @@ fn independent_native_panel_schema_and_commands_survive_view_recreation() {
 
 #[test]
 fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state() {
-    use canexus_core::plugin_host::panel::{Placement, Reply, Status};
+    use canexus_core::{
+        app_service::{
+            AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle,
+            Reply as ServiceReply, Scope, SERVICE_VERSION,
+        },
+        ingest::{BatchBudget, IngestConfig},
+        plugin_host::{
+            panel::{Placement, Reply, Status},
+            ServiceAccess,
+        },
+        session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        },
+        SourceId,
+    };
     use canexus_plugin_native::panel_session::{
-        Error as SessionError, Operation, Prepared, Session, Update,
+        Error as SessionError, Operation, Prepared, ServiceBinding, Session, Update,
     };
     use std::{
-        sync::{Arc, RwLock},
+        sync::{Arc, Mutex, RwLock},
         thread,
         time::{Duration, Instant},
     };
@@ -950,10 +965,93 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
             })
         }
     };
+    // The restored native plugin borrows an already running owner's service.
+    struct Shared(Arc<Mutex<AppService>>);
+    impl ServiceAccess for Shared {
+        fn connect_plugin(
+            &mut self,
+            project: ProjectHandle,
+            expires_at: Instant,
+        ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+            ServiceAccess::connect_plugin(&mut *self.0.lock().unwrap(), project, expires_at)
+        }
+
+        fn validate_plugin_client(
+            &self,
+            project: ProjectHandle,
+            client: ClientHandle,
+        ) -> Result<(), ErrorKind> {
+            ServiceAccess::validate_plugin_client(&*self.0.lock().unwrap(), project, client)
+        }
+
+        fn dispatch_plugin(
+            &mut self,
+            client: ClientHandle,
+            command: Command,
+        ) -> Result<ServiceReply, ErrorKind> {
+            ServiceAccess::dispatch_plugin(&mut *self.0.lock().unwrap(), client, command)
+        }
+
+        fn disconnect_plugin(&mut self, client: ClientHandle) {
+            ServiceAccess::disconnect_plugin(&mut *self.0.lock().unwrap(), client);
+        }
+    }
+
+    let mut owner_service = AppService::new(
+        CaptureProviders::new(false),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 4).unwrap(),
+            flush_after: Duration::from_millis(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(128 * 1024),
+    );
+    let project = owner_service.open_project(&[SourceId::new(1)]).unwrap();
+    let owner = owner_service
+        .connect(
+            project,
+            Origin::Gui,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+    owner_service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let ServiceReply::Started(capture) = owner_service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("capture");
+    };
+    let shared = Arc::new(Mutex::new(owner_service));
+    let binding = ServiceBinding {
+        project,
+        access: Box::new(Shared(Arc::clone(&shared))),
+    };
     // SAFETY: same independently compiled fixture and private stage.
-    let mut restored = unsafe { Session::start(prepare, None) }.unwrap();
+    let mut restored = unsafe { Session::start_bound(prepare, None, Some(binding)) }.unwrap();
     let startup = poll(&mut restored);
     assert_eq!(startup.result, Ok(None));
+    {
+        let service = shared.lock().unwrap();
+        assert!(service.capture(capture).is_some());
+        assert!(service
+            .client_summaries()
+            .iter()
+            .any(|client| client.origin == Origin::Plugin && client.grants == 0));
+    }
     let restored_view = &startup.snapshot.as_ref().unwrap().views[0];
     assert_eq!(restored_view.saved.state(), b"state");
     assert_eq!(restored_view.saved.placement(), Placement::Floating);
@@ -983,4 +1081,9 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     );
     restored.submit(Operation::Shutdown).unwrap();
     assert!(poll(&mut restored).closed);
+    let mut service = shared.lock().unwrap();
+    assert!(service.capture(capture).is_some());
+    assert_eq!(service.client_summaries().len(), 1);
+    service.stop_capture(capture).unwrap();
+    service.close_project(project);
 }

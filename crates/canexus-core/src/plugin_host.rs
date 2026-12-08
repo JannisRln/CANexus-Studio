@@ -162,10 +162,68 @@ pub enum Error {
     Plugin(Fault),
 }
 
+/// Trusted owner-side access to a plugin's application-service client.
+///
+/// Implementations borrowing a shared service must release their lock before
+/// returning. The host never holds a service lock across plugin callbacks.
+/// This is an internal Rust interface, not a native plugin ABI.
+pub trait ServiceAccess {
+    fn connect_plugin(
+        &mut self,
+        project: ProjectHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind>;
+
+    fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        client: ClientHandle,
+    ) -> Result<(), ErrorKind>;
+
+    fn dispatch_plugin(
+        &mut self,
+        client: ClientHandle,
+        command: Command,
+    ) -> Result<Reply, ErrorKind>;
+
+    fn disconnect_plugin(&mut self, client: ClientHandle);
+}
+
+impl ServiceAccess for AppService {
+    fn connect_plugin(
+        &mut self,
+        project: ProjectHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        AppService::connect_plugin(self, project, expires_at).map_err(|error| error.kind())
+    }
+
+    fn validate_plugin_client(
+        &self,
+        project: ProjectHandle,
+        client: ClientHandle,
+    ) -> Result<(), ErrorKind> {
+        AppService::validate_plugin_client(self, project, client)
+    }
+
+    fn dispatch_plugin(
+        &mut self,
+        client: ClientHandle,
+        command: Command,
+    ) -> Result<Reply, ErrorKind> {
+        self.dispatch(client, SERVICE_VERSION, command)
+            .map_err(|error| error.kind())
+    }
+
+    fn disconnect_plugin(&mut self, client: ClientHandle) {
+        self.disconnect(client);
+    }
+}
+
 /// A single plugin invocation can use only its bound, read-only client.
 /// No owner APIs, raw device, scheduler, capture handle or grant API are exposed.
 pub struct Context<'a> {
-    service: &'a mut AppService,
+    service: &'a mut dyn ServiceAccess,
     client: ClientHandle,
     capabilities: Capabilities,
     remaining_calls: usize,
@@ -187,8 +245,8 @@ impl Context<'_> {
             return Err(Error::UndeclaredCapability);
         }
         self.service
-            .dispatch(self.client, SERVICE_VERSION, command)
-            .map_err(|error| Error::Service(error.kind()))
+            .dispatch_plugin(self.client, command)
+            .map_err(Error::Service)
     }
 }
 
@@ -433,7 +491,7 @@ impl<'project> Host<'project> {
     /// cannot retain the application-service client.
     pub fn open(
         &mut self,
-        service: &mut AppService,
+        service: &mut dyn ServiceAccess,
         requirement: Requirement<'_>,
         contract_version: u16,
         lifetime: Duration,
@@ -460,7 +518,7 @@ impl<'project> Host<'project> {
         let (client, lease) = match service.connect_plugin(self.project, expires_at) {
             Ok(binding) => binding,
             Err(error) => {
-                let error = Error::Service(error.kind());
+                let error = Error::Service(error);
                 entry.record(
                     self.limits.diagnostics_per_plugin,
                     Diagnostic {
@@ -471,10 +529,10 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
-        let runtime = match (entry.factory)() {
+        let mut runtime = match (entry.factory)() {
             Ok(runtime) => runtime,
             Err(fault) => {
-                service.disconnect(client);
+                service.disconnect_plugin(client);
                 let error = Error::Plugin(fault);
                 entry.record(
                     self.limits.diagnostics_per_plugin,
@@ -486,6 +544,20 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
+        if let Err(error) = service.validate_plugin_client(self.project, client) {
+            service.disconnect_plugin(client);
+            drop(lease);
+            let _ = runtime.shutdown();
+            let error = Error::Service(error);
+            entry.record(
+                self.limits.diagnostics_per_plugin,
+                Diagnostic {
+                    handle: None,
+                    event: Event::OpenFailed(error),
+                },
+            );
+            return Err(error);
+        }
         self.instances.insert(
             handle,
             Instance {
@@ -550,7 +622,7 @@ impl<'project> Host<'project> {
     /// Enumerate live instance actions with stable qualified command identities.
     /// GUI, CLI and automation can build their presentation from the same
     /// metadata. Disabled or expired instances do not contribute commands.
-    pub fn commands(&self, service: &AppService) -> Vec<CommandBinding<'project>> {
+    pub fn commands(&self, service: &dyn ServiceAccess) -> Vec<CommandBinding<'project>> {
         let mut commands = Vec::new();
         for (&handle, instance) in &self.instances {
             if service
@@ -574,7 +646,7 @@ impl<'project> Host<'project> {
     /// instance cannot inherit a command binding after close/reopen.
     pub fn invoke_command(
         &mut self,
-        service: &mut AppService,
+        service: &mut dyn ServiceAccess,
         binding: CommandBinding<'project>,
         request: &[u8],
         reply: &mut [u8],
@@ -594,7 +666,7 @@ impl<'project> Host<'project> {
     /// On any failure the caller must discard the response.
     pub fn invoke(
         &mut self,
-        service: &mut AppService,
+        service: &mut dyn ServiceAccess,
         handle: Handle,
         action: &str,
         request: &[u8],
@@ -652,9 +724,9 @@ impl<'project> Host<'project> {
 
     /// Revokes access first, then calls shutdown and removes the state.
     /// A failed shutdown is observable and never restores the old handle.
-    pub fn close(&mut self, service: &mut AppService, handle: Handle) -> Result<(), Error> {
+    pub fn close(&mut self, service: &mut dyn ServiceAccess, handle: Handle) -> Result<(), Error> {
         let mut instance = self.instances.remove(&handle).ok_or(Error::StaleHandle)?;
-        service.disconnect(instance.client);
+        service.disconnect_plugin(instance.client);
         drop(instance.lease);
         instance.feeds.clear();
         let result = instance.runtime.shutdown();
@@ -677,7 +749,7 @@ impl<'project> Host<'project> {
 
     /// Closes all instances even if individual shutdown callbacks fail.
     /// Invoke before closing the project and disposing its borrowed resources.
-    pub fn close_all(&mut self, service: &mut AppService) -> ShutdownReport {
+    pub fn close_all(&mut self, service: &mut dyn ServiceAccess) -> ShutdownReport {
         let mut report = ShutdownReport::default();
         while let Some(&handle) = self.instances.keys().next() {
             report.closed += 1;
@@ -691,7 +763,7 @@ impl<'project> Host<'project> {
 
 fn invoke(
     project: ProjectHandle,
-    service: &mut AppService,
+    service: &mut dyn ServiceAccess,
     instance: &mut Instance<'_>,
     manifest: Manifest<'_>,
     action: &str,
@@ -723,6 +795,12 @@ fn invoke(
     let result = instance
         .runtime
         .invoke(action, request, reply, &mut context);
+    // The owner may have stopped the capture or revoked the client while a
+    // callback was running. Never publish a late response from that client.
+    if let Err(error) = service.validate_plugin_client(project, instance.client) {
+        reply.fill(0);
+        return Err(Error::Service(error));
+    }
     match result {
         Ok(len) if len <= reply.len() => Ok(len),
         Ok(_) => {
