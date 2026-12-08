@@ -58,11 +58,11 @@ to avoid collisions with existing parallel PRs.
 
 Passive RTS/CTS follows the forward source/destination pair, validates CTS
 blocks and waits for matching EOM ACK before publishing the payload. Abort,
-loss and invalid sequence discard partial state. CTS hold is supported;
-retransmission requests are rejected (strict sequential monitor profile).
+loss and invalid sequence discard partial state. CTS hold and explicit receiver-requested retransmission of an already
+observed packet range are supported.
 The 750/1250 ms deadlines are passive inactivity bounds, not a complete
 SAE timing conformance claim. No automatic CTS, ACK or abort is sent.
-The directed success/hold and rejection/abort fixtures extend REQ-J1939-006
+The directed success/hold, rewind and rejection/abort fixtures extend REQ-J1939-006
 partially. See Linux J1939 transport documentation for the transport model.
 
 ## NAME inventory increment
@@ -122,3 +122,12 @@ items without changing the existing ASC reader contract.
 Two core fixtures exercise list independence, loss, revalidation, malformed
 DM and NAME reassignment. REQ-J1939-003 remains partial: no active diagnostic
 requests, time-based liveness or SAE Digital Annex metadata. CI pending.
+
+## Directed transport retransmission
+
+An explicit CTS rewind at a block or ACK boundary discards the previously
+buffered suffix and replaces it with the newly granted DT packets. No
+forward skip, unsolicited duplicate, excessive CTS window or mid-block
+rewind is accepted. A complete replacement still requires EOM ACK.
+Two focused fixtures cover a corrected retransmission and a rejected gap.
+Full SAE retry-count and timing conformance remain unqualified.

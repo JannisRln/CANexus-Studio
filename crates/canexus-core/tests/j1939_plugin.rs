@@ -555,3 +555,43 @@ fn diagnostic_inventory_does_not_reassign_evidence_to_new_name() {
     assert_eq!(dm1.dtcs()[0].spn, 2);
     assert!(!dm1.uncertain);
 }
+
+
+#[test]
+fn directed_cts_rewind_replaces_suffix_before_ack() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let rts = directed(1, 1, 2, [0x10, 10, 0, 2, 2]);
+    let cts = directed(2, 2, 1, [0x11, 2, 1, 0xff, 0xff]);
+    let dt1 = directed_packet(3, 1, &[1, 2, 3, 4, 5, 6, 7]);
+    let dt2 = directed_packet(4, 2, &[8, 9, 10]);
+    let rewind = directed(5, 2, 1, [0x11, 1, 2, 0xff, 0xff]);
+    let corrected = directed_packet(6, 2, &[18, 19, 20]);
+    for event in [&rts, &cts, &dt1, &dt2, &rewind, &corrected] {
+        assert_eq!(
+            monitor.observe(event, ms(event.id.sequence * 50)),
+            Ok(Outcome::Pending)
+        );
+    }
+    let ack = directed(7, 2, 1, [0x13, 10, 0, 2, 0xff]);
+    let Outcome::Message(message) = monitor.observe(&ack, ms(350)).unwrap() else {
+        panic!("expected acknowledged retransmission");
+    };
+    assert_eq!(message.first.id, rts.id);
+    assert_eq!(message.last.id, ack.id);
+    assert_eq!(message.payload.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 18, 19, 20]);
+    assert_eq!(monitor.pending(), 0);
+}
+
+#[test]
+fn directed_cts_cannot_skip_unobserved_packets() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    assert_eq!(
+        monitor.observe(&directed(1, 1, 2, [0x10, 10, 0, 2, 2]), ms(0)),
+        Ok(Outcome::Pending)
+    );
+    assert_eq!(
+        monitor.observe(&directed(2, 2, 1, [0x11, 1, 2, 0xff, 0xff]), ms(50)),
+        Err(Error::InvalidControl)
+    );
+    assert_eq!(monitor.pending(), 0);
+}

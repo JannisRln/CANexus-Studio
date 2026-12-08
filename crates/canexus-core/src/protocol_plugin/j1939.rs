@@ -622,18 +622,27 @@ impl Monitor {
                     .get_mut(&key)
                     .ok_or(Error::UnexpectedPacket)?;
                 let count = data[1];
+                let start = u16::from(data[2]);
                 let packets = transfer.length.div_ceil(7) as u16;
-                if transfer.pgn != pgn
-                    || transfer.phase != Phase::AwaitCts
-                    || data[3..5] != [0xff, 0xff]
-                    || u16::from(data[2]) != transfer.next
-                    || count > transfer.max_block
-                    || u16::from(count) > packets + 1 - transfer.next
-                {
+                let valid_window = if count == 0 {
+                    transfer.phase == Phase::AwaitCts && start == transfer.next
+                } else {
+                    matches!(transfer.phase, Phase::AwaitCts | Phase::AwaitAck)
+                        && (1..=packets).contains(&start)
+                        && start <= transfer.next
+                        && count <= transfer.max_block
+                        && u16::from(count) <= packets + 1 - start
+                };
+                if transfer.pgn != pgn || data[3..5] != [0xff, 0xff] || !valid_window {
                     self.transfers.remove(&key);
                     return Err(Error::InvalidControl);
                 }
                 if count != 0 {
+                    // An explicit CTS rewind replaces the previously buffered
+                    // suffix. Never bridge a gap or concatenate stale bytes.
+                    let offset = usize::from(start - 1) * 7;
+                    transfer.payload.truncate(offset);
+                    transfer.next = start;
                     transfer.phase = Phase::Receiving { remaining: count };
                 }
                 transfer.last_time = now;
