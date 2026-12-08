@@ -346,6 +346,7 @@ pub struct StoreState {
     newest_t: Option<f64>,
     last_frame: Option<Instant>,
     revision: u64,
+    data_generation: u64,
     dbc: Arc<DbcSet>,
 }
 
@@ -362,6 +363,7 @@ impl StoreState {
             newest_t: None,
             last_frame: None,
             revision: 0,
+            data_generation: 0,
             dbc: Arc::new(Vec::new()),
         }
     }
@@ -458,8 +460,15 @@ impl StoreState {
         self.revision += 1;
     }
 
+    /// Generation of the retained dataset, changed on session reset or seek.
+    #[must_use]
+    pub fn data_generation(&self) -> u64 {
+        self.data_generation
+    }
+
     /// Clears samples, series, counters and the time origin; keeps selection.
     pub fn reset_data(&mut self) {
+        self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
         self.counters = Counters::default();
         self.origin = None;
