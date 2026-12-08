@@ -93,3 +93,32 @@ Exact default columns; row identity for protocol-level decoded events; whether r
 | REQ-TRACE-028 | Proposed | Local presets can be explicitly promoted into portable shared project configuration. |
 
 Acceptance: two Trace panels show distinct filters and sorts simultaneously; their project panel configurations round-trip in `canexus.toml` (REQ-PROJ-011); saved reusable presets survive restart; personal preset changes cause no ECU Git diff; unavailable plugin-contributed columns are explicitly reported.
+
+
+## Drag-and-drop Pass and Stop filters (owner direction 2026-12-08)
+
+| ID | Priority | Status | Requirement |
+|---|---|---|---|
+| REQ-TRACE-059 | P1 | Accepted | Each Trace provides a dedicated, collapsible Pass/Stop filter area. Users can drag messages or signals from Trace rows, the Inspector or the unified Signal Explorer into it and change filters during a measurement without affecting acquisition, recording or other views. |
+
+This explicit Trace-filter gesture refines REQ-TRACE-010/011/012/018/027 and REQ-SIG-006. It is an exception to the previously undecided assignment gesture in ADR-010 for this specific destination; it does not prescribe gestures for all other widgets. Trace filters are view queries, not Measurement Setup routing blocks, hardware acceptance filters or recorder filters.
+
+### Proposed implementation semantics
+
+- Show separate Pass and Stop drop targets, active/bypassed state, editable rule chips with source, message/signal and condition, individual removal, clear and an accessible keyboard/context-menu alternative. Support multi-selection, reject incompatible drops with an explanation, and do not change filters on a cancelled drag.
+- A dropped CAN message creates an identity rule. A dropped decoded signal creates a signal-presence rule matching parent frames in which that signal is actually present and valid (including multiplexor selection); allow editing to a physical/raw value, range or enum predicate. Do not equate dropping a signal with dropping its entire CAN identifier, and do not redact payload bytes or hide sibling signals in an expanded matching frame.
+- Use typed logical identity (network/channel, ID format, message and database interpretation, signal identity, or provider-specific object identity), not display text or pointers. The typed drop payload is toolkit-independent; unsupported plugin object types are rejected until a compatible query implementation exists.
+- Initial default: an enabled empty Pass list is unrestricted; enabled nonempty Pass rules combine by OR. Enabled Stop rules combine by OR and override Pass matches. Existing column and advanced query predicates combine with this result by AND. Disable/bypass preserves rules. A missing, ambiguous or unavailable binding must be visible and must not silently widen the query: mark the filter configuration unresolved and require correction or explicit bypass. Distinguish invalid or unavailable sample values from ordinary nonmatches.
+- Compile rules against the active interpretation revision and reuse the existing bounded whole-history query pipeline with generation fencing, cancellation and no per-frame GUI work. Apply the same semantics in chronological and Fixed views and in live, replay and offline history; count matching events separately from context-only rows. Preserve the raw history and recording.
+- Save per-instance rule configuration through the project-owned workspace in canexus.toml (REQ-PROJ-011 / ADR-013) on explicit project save; preserve rule identities across reopen and worktrees. Reusable personal presets remain local. Missing providers/resources are reported, not substituted by a same-named signal.
+- A future explicit Measurement Setup routing block may reuse compatible predicates but must have a separate, clearly identified scope and independent authorization/configuration; a Trace drop never creates or modifies such a block.
+
+### Acceptance evidence (pending)
+
+1. Native Windows and Linux: drag a message and a multiplexed signal from Trace, and a signal from Signal Explorer into both filter areas; verify visible rules, value editing, removal, keyboard equivalent and cancelled/incompatible drops.
+2. Deterministic headless query fixtures: empty/disabled rules, multiple Pass and Stop rules, Stop precedence, existing column filter intersection, repeated names on different logical channels, standard/extended IDs, inactive multiplexed signals, decode failures and changed/missing database identities.
+3. Two independent Trace instances over the same source: modify one during continuous capture/recording; verify the other view and unfiltered recording contents are unchanged. Verify chronological and Fixed results, live/replay/offline parity, whole-history queries beyond the current page and stale-query suppression.
+4. Save/reopen project workspace, relocate worktree, reload or remove a referenced database and verify stable identities, explicit unresolved rules, and no new project runtime files.
+5. Exercise the existing large-history performance profile with active rules and rapid edits; report latency, bounded query memory and actual native test results. No promotion to Implemented/Verified or DEV task completion before evidence exists.
+
+Implementation coordination: integrate with DEV-025 instance-keyed Trace and Signal Explorer work, DEV-011 database identity and DEV-029 portable workspace persistence. As of the initial review, PRs #297 and #299 modify shared Trace/query and signal files and #307 modifies project measurement configuration; coordinate after integration instead of duplicating these changes.
