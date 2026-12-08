@@ -699,7 +699,7 @@ print("sdk success")
         fixture.write(
             "denied.py",
             r#"import canexus
-for call in (canexus.project_info, canexus.trace):
+for call in (canexus.project_info, canexus.trace, canexus.poll_can):
     try:
         call()
     except canexus.ScriptApiError as error:
@@ -725,6 +725,7 @@ print("denial success")
                         expires_at: expiry,
                         project_info: approved,
                         trace: approved,
+                        can_source: None,
                     },
                 )
                 .unwrap();
@@ -759,5 +760,172 @@ print("denial success")
         }));
         host.stop_capture(session).unwrap();
         host.disconnect(owner);
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn sdk_can_callbacks_report_overflow_and_revoke() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::session::provider::{ProviderId, StartedProvider};
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        use crate::SourceId;
+
+        let service = service();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let source = SourceId::new(1);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "events.py",
+            r#"import canexus
+import pathlib
+import time
+while not pathlib.Path("published").exists():
+    time.sleep(0.01)
+frames, losses, timers = [], [], []
+canexus.run(on_frame=frames.append, on_loss=losses.append,
+            on_timer=lambda: timers.append(1), interval_ms=10,
+            stop=lambda: bool(frames and timers))
+assert frames[0]["can_id"] == 0x123
+assert frames[0]["data"] == [42]
+assert frames[0]["source"] == 1
+assert frames[0]["direction"] == "rx"
+assert frames[0]["timestamp_origin"] == "Synthetic"
+assert losses == [2], losses
+pathlib.Path("received").touch()
+while not pathlib.Path("revoked").exists():
+    time.sleep(0.01)
+while True:
+    try:
+        canexus.poll_can()
+    except canexus.ScriptApiError as error:
+        if error.code == "unavailable":
+            time.sleep(0.02)
+            continue
+        assert error.code == "permission_denied", error.code
+        break
+    else:
+        raise AssertionError("subscription still authorized")
+print("event success")
+"#,
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "events.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_source: Some(source),
+                },
+            )
+            .unwrap();
+        for sequence in 0..3 {
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId { source, sequence },
+                        channel: ChannelId::new(1),
+                        timestamp: EventTimestamp::new(
+                            sequence,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(0x123).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            1,
+                            &[42],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+            let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(received.batch.events()[0].id.sequence, sequence);
+        }
+        fixture.write("published", "");
+        wait_until(|| fixture.0.join("received").exists());
+        {
+            let mut host = service.lock().unwrap();
+            let client = host
+                .client_summaries()
+                .into_iter()
+                .find(|client| client.origin == Origin::Script)
+                .unwrap()
+                .client;
+            host.revoke(
+                client,
+                Scope::Session(session),
+                Permission::ReceiveCapture(source),
+            );
+        }
+        fixture.write("revoked", "");
+        finished(&mut engine, 1);
+        let mut output = Vec::new();
+        while let Some(chunk) = engine.read_output(1, OutputStream::Stderr).unwrap() {
+            output.extend(chunk);
+        }
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0),
+            },
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(String::from_utf8_lossy(&output).contains("event success"));
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        service.lock().unwrap().stop_capture(session).unwrap();
     }
 }
