@@ -28,3 +28,5 @@ At the pinned egui revision, `egui-winit/src/lib.rs` computes `inner_rect_in_poi
 | Linux Wayland | Validate embedded fallback on a real compositor, including keyboard, layout reload and capture continuity; report compositor limitations on global positions and cross-window drop explicitly. |
 
 Record the exact build SHA, OS/backend, renderer, monitor rectangles and effective scales for every run. Do not equate simulated missing saved geometry with physical monitor hotplug or per-monitor DPI qualification. The new Windows fixture measures the Craft client title strip (18 logical points, scaled with actual HWND DPI) against the OS monitor work area; it does not certify mixed-scale movement.
+
+The Windows layout recovery workflow now also triggers for native monitor tracking, production shell, workspace/project-page layout and dependency changes, for both pull requests and pushes to main. This ensures subsequent layout integration is subject to the same regression fixture rather than testing only edits to the fixture itself.

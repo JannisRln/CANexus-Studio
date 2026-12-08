@@ -4,13 +4,26 @@ on:
     branches: [main]
     paths:
       - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
+      - 'crates/canexus-studio/src/native_monitors.rs'
+      - 'crates/canexus-studio/src/main.rs'
+      - 'crates/canexus-studio/src/workspace_layout.rs'
+      - 'crates/canexus-studio/src/project_pages.rs'
+      - 'crates/canexus-studio/Cargo.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - '.github/workflows/windows-layout-recovery.yml'
   push:
     branches: [main]
     paths:
       - 'crates/canexus-studio/packaging/test_windows_layout_recovery.ps1'
-      - '.github/workflows/windows-layout-recovery.yml'
+      - 'crates/canexus-studio/src/native_monitors.rs'
+      - 'crates/canexus-studio/src/main.rs'
       - 'crates/canexus-studio/src/workspace_layout.rs'
+      - 'crates/canexus-studio/src/project_pages.rs'
+      - 'crates/canexus-studio/Cargo.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - '.github/workflows/windows-layout-recovery.yml'
   workflow_dispatch:
 permissions:
   contents: read
