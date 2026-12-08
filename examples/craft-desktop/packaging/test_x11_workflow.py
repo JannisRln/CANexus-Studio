@@ -1274,6 +1274,62 @@ def verify_floating_panels(app):
     print("Passed Craft panel float/redock, layout save/restore, and Inspector selection")
 
 
+def verify_missing_monitor_recovery(app, root_window):
+    """Restore a v2 layout saved on a now-absent display, on a real X11 window."""
+    screen_width, screen_height = map(
+        int, subprocess.check_output(["xdotool", "getdisplaygeometry"], text=True, timeout=5).split()
+    )
+
+    def recovered_window(_nodes):
+        children = visible_x11_windows(app.pid) - {root_window}
+        if len(children) != 1:
+            return None
+        child = next(iter(children))
+        output = subprocess.check_output(
+            ["xdotool", "getwindowgeometry", "--shell", child], text=True, timeout=5
+        )
+        geometry = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        x, y, width, height = (int(geometry[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+        if x >= 0 and y >= 0 and width > 0 and height > 0 and (
+            x + width <= screen_width and y + height <= screen_height
+        ):
+            return child
+        return None
+
+    child = poll(
+        recovered_window,
+        "saved native Inspector was not recovered onto the connected X11 screen",
+        process=app,
+        timeout=15,
+    )
+    find("Following Trace", "label")
+    click("Start")
+    find("Capturing", "label")
+    before = poll(lambda nodes: n if (n := accepted(nodes)) is not None and n >= 8 else None,
+                  "capture did not advance with the recovered native Inspector")
+    click("Save layout")
+    find("Layout saved", "label")
+    layout_path = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
+    saved = json.loads(layout_path.read_text(encoding="utf-8"))
+    floating = saved["floating"][0]
+    assert floating["id"] == 72831, "recovery changed the floating window identity"
+    assert floating["root"]["panels"] == ["inspector"], "recovery changed panel ownership"
+    assert floating["monitor"]["rect"] == [0, 0, screen_width, screen_height], floating
+    assert floating["monitor"]["scale"] == 1, floating
+    assert floating["monitor"]["name"] != "removed-display", floating
+    assert floating["native"][0] < screen_width and floating["native"][1] < screen_height, floating
+    click("Dock floating panels", "button")
+    poll(lambda _nodes: True if child not in visible_x11_windows(app.pid) else None,
+         "recovered native window did not redock", process=app)
+    poll(lambda nodes: True if (n := accepted(nodes)) is not None and n > before else None,
+         "redocking the recovered window stopped the independent capture")
+    click("Inspector", "page tab")
+    find("Following Trace", "label")
+    click("Stop")
+    find("Stopped", "label")
+    print("Passed native X11 missing-monitor restore, monitor metadata, redock and capture continuity")
+
+
 def trace_drag(source, target):
     sx, sy, sw, sh = source[:4]
     tx, ty, tw, th = target[:4]
@@ -1530,6 +1586,8 @@ def run_on_display(binary, phase):
                 verify_trace_preferences(app)
             elif phase == "floating-panels":
                 verify_floating_panels(app)
+            elif phase == "monitor-recovery":
+                verify_missing_monitor_recovery(app, windows[0])
             elif phase == "trace-live":
                 verify_trace_live()
             elif phase == "trace-loss":
@@ -1648,7 +1706,7 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels", "trace-live", "trace-loss", "canopen-descriptions"),
+                                             "floating-panels", "monitor-recovery", "trace-live", "trace-loss", "canopen-descriptions"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -1660,6 +1718,8 @@ def main():
                         help="run per-view freeze, scroll-away pause, unseen count and eviction acceptance")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
+    parser.add_argument("--monitor-recovery", action="store_true",
+                        help="restore an offscreen native layout on a connected X11 display")
     parser.add_argument("--canopen-descriptions", action="store_true",
                         help="run native CANopen EDS/PDO workbench acceptance")
     args = parser.parse_args()
@@ -1700,6 +1760,26 @@ def main():
         with TemporaryDirectory(prefix="canexus-x11-trace-loss-") as directory:
             run_isolated(binary, "trace-loss", Path(directory),
                          {"CANEXUS_TEST_RETENTION_BATCHES": "4"})
+        return
+
+    if args.monitor_recovery:
+        with TemporaryDirectory(prefix="canexus-x11-monitor-recovery-") as directory:
+            state_path = Path(directory)
+            layout = state_path / "canexus-studio" / "workspace-layout.json"
+            layout.parent.mkdir(parents=True)
+            layout.write_text(json.dumps({
+                "version": 2,
+                "root": {"kind": "tabs", "panels": ["trace"], "active": "trace"},
+                "floating": [{
+                    "id": 72831,
+                    "root": {"kind": "tabs", "panels": ["inspector"], "active": "inspector"},
+                    "rect": [80, 80, 480, 360],
+                    "native": [4080, 100, 480, 360],
+                    "monitor": {"name": "removed-display", "rect": [4000, 0, 1920, 1080],
+                                "scale": 1.0},
+                }],
+            }), encoding="utf-8")
+            run_isolated(binary, "monitor-recovery", state_path)
         return
 
     if args.floating_panels:

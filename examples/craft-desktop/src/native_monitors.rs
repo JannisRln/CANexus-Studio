@@ -60,6 +60,9 @@ impl MonitorTracker {
         if layout.floating.is_empty() || ctx.embed_viewports() {
             self.sample = None;
             self.previous.clear();
+            if self.pending.is_none() {
+                self.started = None;
+            }
             return MonitorUpdate {
                 monitors: Vec::new(),
                 waiting: false,
@@ -155,11 +158,7 @@ impl MonitorTracker {
 /// Convert physical desktop coordinates using a common effective egui scale.
 /// Reject incomplete, oversized, invalid or heterogeneous snapshots rather
 /// than feeding contradictory positions to the native docking renderer.
-fn logical_monitors(
-    physical: &[PhysicalMonitor],
-    native_scale: f32,
-    zoom: f32,
-) -> Vec<Monitor> {
+fn logical_monitors(physical: &[PhysicalMonitor], native_scale: f32, zoom: f32) -> Vec<Monitor> {
     let scale = native_scale * zoom;
     if physical.is_empty()
         || physical.len() > MAX_MONITORS
@@ -227,11 +226,7 @@ fn bar_reachable(window: [f32; 4], monitors: &[Monitor]) -> bool {
 /// Recover only unreachable native windows after a compatible topology change.
 /// Keep the window identity, tab tree, active panel and minimized state intact.
 /// Invalid geometry is rejected atomically.
-fn recover_unreachable(
-    layout: &mut Layout<Panel>,
-    monitors: &[Monitor],
-    root: egui::Rect,
-) -> usize {
+fn recover_unreachable(layout: &mut Layout<Panel>, monitors: &[Monitor], root: egui::Rect) -> usize {
     if !root.is_finite() {
         return 0;
     }
@@ -311,7 +306,12 @@ mod tests {
         .is_empty());
         assert!(logical_monitors(&[physical(0, 0, 1.0)], 1.0, 1.0).is_empty());
         assert!(logical_monitors(&[physical(0, 1920, 1.0)], 1.0, f32::NAN).is_empty());
-        assert!(logical_monitors(&vec![physical(0, 1920, 1.0); MAX_MONITORS + 1], 1.0, 1.0).is_empty());
+        assert!(logical_monitors(
+            &vec![physical(0, 1920, 1.0); MAX_MONITORS + 1],
+            1.0,
+            1.0
+        )
+        .is_empty());
     }
 
     #[test]
@@ -340,7 +340,10 @@ mod tests {
         assert_eq!(layout.floating[0].id, 21);
         assert_eq!(layout.floating[0].root, original_tree);
         assert!(layout.floating[0].minimized);
-        assert_eq!(layout.floating[0].native, Some([1420.0, 100.0, 500.0, 300.0]));
+        assert_eq!(
+            layout.floating[0].native,
+            Some([1420.0, 100.0, 500.0, 300.0])
+        );
         assert_eq!(layout.floating[1], reachable);
         assert!(layout.contains(&Panel::Trace));
         assert_eq!(recover_unreachable(&mut layout, &monitors, root), 0);
