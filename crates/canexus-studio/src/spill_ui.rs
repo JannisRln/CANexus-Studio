@@ -318,9 +318,9 @@ impl SpillUi {
             return false;
         };
         let key = (request.directory, recording_base.to_owned());
-        self.check.as_ref().is_none_or(|check| {
-            check.key != key || matches!(check.state, CheckState::Pending(_))
-        })
+        self.check
+            .as_ref()
+            .is_none_or(|check| check.key != key || matches!(check.state, CheckState::Pending(_)))
     }
 
     fn has_background_work(&self) -> bool {
