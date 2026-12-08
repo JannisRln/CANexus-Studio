@@ -386,10 +386,20 @@ impl StoreState {
     /// No time-domain inference is used; unavailable events return `None`.
     #[must_use]
     pub fn time_for_event(&self, event: &Observed<CanFrame>) -> Option<f64> {
+        self.time_for_selected_event(event, |_| true)
+    }
+
+    /// Restricts exact-event lookup to the requesting view's subscriptions.
+    pub(crate) fn time_for_selected_event(
+        &self,
+        event: &Observed<CanFrame>,
+        includes: impl Fn(&SignalKey) -> bool,
+    ) -> Option<f64> {
         self.series
             .iter()
             .filter(|series| {
-                series.bus.source == event.id.source.get()
+                includes(&series.meta.key)
+                    && series.bus.source == event.id.source.get()
                     && series.bus.channel == event.channel.get()
                     && series.meta.key.message == event.value.id()
             })
