@@ -710,7 +710,10 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(SpillSettings::load(&store).unwrap(), Some(ui.settings.clone()));
+        assert_eq!(
+            SpillSettings::load(&store).unwrap(),
+            Some(ui.settings.clone())
+        );
         assert!(!ui.edits_pending);
     }
 

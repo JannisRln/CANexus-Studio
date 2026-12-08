@@ -320,24 +320,16 @@ impl RecordingUi {
                 "A new recording-* subdirectory is created here for each run. \
                  The default is the OS temp directory; choose a location outside project repositories.",
             );
-            ui.menu_button(
-                match self.controller.format {
-                    RecordingFormat::Pcapng => "PCAPNG ▾",
-                    RecordingFormat::Mdf4 => "MDF4 ▾",
-                },
-                |ui| {
-                    if ui.button("Recording settings").clicked() {
-                        self.settings_open = true;
-                        ui.close();
-                    }
-                    if ui.button("Recover recording").clicked() {
-                        self.recovery_open = true;
-                        ui.close();
-                    }
-                },
-            )
-            .response
-            .on_hover_text("Recording format, filters, rollover and recovery");
+            ui.label(match self.controller.format {
+                RecordingFormat::Pcapng => "Format: PCAPNG",
+                RecordingFormat::Mdf4 => "Format: MDF4",
+            });
+            if ui.button("Recording settings").clicked() {
+                self.settings_open = true;
+            }
+            if ui.button("Recover recording").clicked() {
+                self.recovery_open = true;
+            }
         });
         ui.separator();
         ui.strong("Open an existing recording");

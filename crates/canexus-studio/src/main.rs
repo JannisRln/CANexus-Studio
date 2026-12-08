@@ -2172,6 +2172,8 @@ struct App {
     dock_focus_pending: bool,
     workspace_panels_open: bool,
     setup_section: Option<SetupSection>,
+    setup_focus_pending: bool,
+    setup_restore_focus: Option<SetupSection>,
 }
 
 /// User-local editor navigation, independent of capture and dock layout.
@@ -2603,6 +2605,8 @@ impl App {
             dock_focus_pending: false,
             workspace_panels_open: false,
             setup_section: None,
+            setup_focus_pending: false,
+            setup_restore_focus: None,
         };
         app.recording
             .set_signal_feed(app.signals.feed(signal_store::FeedOrigin::Replay));
@@ -2725,8 +2729,18 @@ impl App {
     }
 
     fn set_setup_section(&mut self, section: Option<SetupSection>) {
-        if self.setup_section == Some(SetupSection::History) && section != self.setup_section {
+        if section == self.setup_section {
+            return;
+        }
+        if self.setup_section == Some(SetupSection::History) {
             self.spill.finish_edit();
+        }
+        if section.is_none() {
+            self.setup_restore_focus = self.setup_section;
+            self.setup_focus_pending = false;
+        } else {
+            self.setup_focus_pending = self.setup_section.is_none();
+            self.setup_restore_focus = None;
         }
         self.setup_section = section;
     }
@@ -2737,6 +2751,7 @@ impl App {
         };
         let mut open = true;
         let mut close_requested = false;
+        let focus_tab = std::mem::take(&mut self.setup_focus_pending);
         egui::Window::new("Measurement setup")
             .id(egui::Id::unique("measurement-setup"))
             .open(&mut open)
@@ -2747,7 +2762,10 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for tab in SetupSection::ALL {
-                        ui.selectable_value(&mut section, tab, tab.tab());
+                        let response = ui.selectable_value(&mut section, tab, tab.tab());
+                        if focus_tab && section == tab {
+                            response.request_focus();
+                        }
                     }
                     ui.separator();
                     close_requested = ui.button("Close setup").clicked();
@@ -2771,7 +2789,8 @@ impl App {
                     }
                     SetupSection::Recording => self.recording.setup(ui),
                     SetupSection::History => {
-                        self.spill.setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
+                        self.spill
+                            .setup(ui, self.capture.is_some(), snapshot.spill.as_ref());
                     }
                 });
             });
@@ -3645,6 +3664,11 @@ impl eframe::App for App {
                     .copied();
             }
         }
+        let recorder_budget = self
+            .resource_manager
+            .as_ref()
+            .ok()
+            .map(ResourceManager::recorder_budget);
         ui.horizontal_wrapped(|ui| {
             ui.heading("CANexus Studio");
             ui.separator();
@@ -3697,6 +3721,8 @@ impl eframe::App for App {
             } else if stop.clicked() {
                 self.execute_command(CommandId::StopCapture);
             }
+            self.recording
+                .capture_controls(ui, capture_running, recorder_budget.clone());
             // The originating tab or Dock button may have disappeared. Return
             // keyboard focus to a stable root control after a successful redock.
             let restore_focus = std::mem::take(&mut self.dock_focus_pending);
@@ -3723,11 +3749,6 @@ impl eframe::App for App {
             ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
             ui.ctx().set_theme(theme);
         });
-        let recorder_budget = self
-            .resource_manager
-            .as_ref()
-            .ok()
-            .map(ResourceManager::recorder_budget);
         ui.horizontal_wrapped(|ui| {
             ui.strong("Workspace");
             self.layout_controls(ui);
@@ -3735,10 +3756,16 @@ impl eframe::App for App {
                 self.plugins.open();
             }
             ui.separator();
-            self.recording
-                .capture_controls(ui, capture_running, recorder_budget.clone());
+            ui.strong("Setup");
+            let restore_focus = self.setup_restore_focus.take();
             for section in SetupSection::ALL {
-                if ui.button(section.action()).clicked() {
+                let response = ui
+                    .button(section.action())
+                    .on_hover_text("Open or close this configuration tab");
+                if restore_focus == Some(section) {
+                    response.request_focus();
+                }
+                if response.clicked() {
                     let target = (self.setup_section != Some(section)).then_some(section);
                     self.set_setup_section(target);
                 }

@@ -404,7 +404,14 @@ impl ProjectUi {
                 project.definition.name,
                 project.diagnostics.len(),
             ))
-            .on_hover_text(project.instance.context().project_dir().display().to_string());
+            .on_hover_text(
+                project
+                    .instance
+                    .context()
+                    .project_dir()
+                    .display()
+                    .to_string(),
+            );
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
