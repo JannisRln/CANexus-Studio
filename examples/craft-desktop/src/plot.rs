@@ -1368,4 +1368,107 @@ mod tests {
         assert!(plot.measurement.is_none());
         assert!(plot.view.is_none());
     }
+    #[test]
+    fn live_and_recorded_replay_have_identical_measurements_and_raw_identity() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            offline_source::{open_recording, OfflinePlayer, Progress, POLL_BATCH},
+            recording_fixtures::{frame, record},
+            signal_store::{FeedOrigin, SeriesMeta},
+        };
+        use canexus_core::recording::{
+            reader::CancelToken,
+            replay::{ReplayState, Speed},
+        };
+        use std::{
+            sync::Arc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let recording = record(dir.path(), 700, 8192);
+        let mut library = DbcLibrary::default();
+        let dbc_id = library.allocate_id();
+        let dbc = "BO_ 356 M: 3 X\n SG_ V : 0|8@1+ (0.5,-10) [-10|120] \"V\" X\n";
+        library
+            .add(
+                import_text(dbc_id, "fixture".into(), None, dbc, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        let slots = library.snapshot();
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&slots));
+            let can_id = CanId::standard(356).unwrap();
+            let message = slots[0].entry.message(can_id).unwrap();
+            state
+                .select(SeriesMeta::new(
+                    dbc_id.get(),
+                    can_id,
+                    &message.message,
+                    &message.message.signals[0],
+                ))
+                .unwrap();
+        });
+
+        let collect = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let samples = hub.with_state(|state| {
+                    state.series().first().map(|series| {
+                        series.samples().iter().copied().collect::<Vec<_>>()
+                    })
+                });
+                if let Some(samples) = samples.filter(|samples| samples.len() == 3) {
+                    return samples;
+                }
+                assert!(Instant::now() < deadline, "decoder did not receive expected samples");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let live_frames: Vec<_> = (0..700).map(frame).collect();
+        hub.feed(FeedOrigin::Live).submit(&live_frames);
+        let live = collect();
+        let mut plot = PlotState::default();
+        plot.measurement = Some((0.0, 0.7));
+        let live_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
+        let live_stats = live_frame.measurements[0].statistics.unwrap();
+        assert_eq!(live_stats.count, 3);
+        assert_eq!(live_stats.minimum, 40.0);
+        assert_eq!(live_stats.maximum, 40.0);
+        assert_eq!(live_stats.mean, 40.0);
+        assert_eq!(live_stats.endpoint_difference, Some(0.0));
+
+        assert!(hub.set_active_origin(FeedOrigin::Replay));
+        let opened = open_recording(
+            &recording,
+            &CancelToken::new(),
+            &Arc::new(Progress::default()),
+        )
+        .unwrap();
+        let mut player = OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap();
+        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        for _ in 0..10_000 {
+            player.poll(Duration::ZERO);
+            if player.status(Duration::ZERO).state == ReplayState::Finished {
+                break;
+            }
+        }
+        assert_eq!(player.status(Duration::ZERO).state, ReplayState::Finished);
+        let replay = collect();
+        assert_eq!(live, replay, "sample times, raw values and source identities");
+        let replay_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
+        assert_eq!(replay_frame.measurements[0].statistics, Some(live_stats));
+        let event = frame(356);
+        plot.focus_frame(&hub, &event);
+        assert_eq!(plot.pinned_event, Some(event.id));
+        let linked = hub.with_state(|state| build_frame(state, &plot, 20, plot.pinned_t));
+        assert_eq!(linked.legend[0].sample.map(|(id, _)| id), Some(event.id));
+        assert_eq!(hub.counters().queue_dropped_frames, 0);
+    }
+
 }
