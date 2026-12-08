@@ -307,6 +307,20 @@ fn execute(out: &mut impl Write, options: Options<'_>) -> Result<bool, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    for (address, ecu) in monitor.diagnostics().ecus() {
+        for snapshot in [&ecu.active, &ecu.previously_active].into_iter().flatten() {
+            writeln!(
+                out,
+                "diagnostic-snapshot sa={address} kind={:?} name={:?} count={} uncertain={} seq={}",
+                snapshot.kind,
+                snapshot.name.map(|name| name.0),
+                snapshot.dtcs().len(),
+                snapshot.uncertain,
+                snapshot.last.id.sequence
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     writeln!(
         out,
         "summary selected={selected} messages={messages} invalid={invalid} skipped={skipped} expired={expired} incomplete={incomplete} discarded={discarded}"

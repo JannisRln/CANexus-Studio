@@ -496,3 +496,62 @@ fn name_fields_and_claim_inventory_track_conflicts_and_loss() {
     assert_eq!(monitor.last_cannot_claim().unwrap().name, Name(42));
     assert!(monitor.claim(254).is_none());
 }
+
+
+#[test]
+fn diagnostic_inventory_keeps_dm1_and_dm2_independent_and_loss_aware() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let claim = frame(1, 0x18eeff01, &42_u64.to_le_bytes());
+    let active = frame(2, 0x18feca01, &[0x40, 0xff, 0xb8, 4, 3, 10, 0xff, 0xff]);
+    let previous = frame(3, 0x18fecb01, &[0, 0xff, 0xb9, 4, 4, 1, 0xff, 0xff]);
+    for event in [&claim, &active, &previous] {
+        monitor.observe(event, ms(event.id.sequence)).unwrap();
+    }
+    let ecu = monitor.diagnostics().ecu(1).unwrap();
+    let dm1 = ecu.active.as_ref().unwrap();
+    assert_eq!(dm1.name, Some(Name(42)));
+    assert_eq!(dm1.last.id, active.id);
+    assert_eq!(dm1.age(ms(8)), Some(ms(6)));
+    assert_eq!(dm1.dtcs()[0].spn, 1208);
+    assert_eq!(ecu.previously_active.as_ref().unwrap().dtcs()[0].spn, 1209);
+    monitor.note_loss_through(4);
+    let ecu = monitor.diagnostics().ecu(1).unwrap();
+    assert!(ecu.active.as_ref().unwrap().uncertain);
+    assert!(ecu.previously_active.as_ref().unwrap().uncertain);
+    let refresh = frame(5, 0x18eeff01, &42_u64.to_le_bytes());
+    let empty = frame(6, 0x18feca01, &[0, 0xff, 0, 0, 0, 0, 0xff, 0xff]);
+    monitor.observe(&refresh, ms(5)).unwrap();
+    monitor.observe(&empty, ms(6)).unwrap();
+    let ecu = monitor.diagnostics().ecu(1).unwrap();
+    assert!(ecu.active.as_ref().unwrap().dtcs().is_empty());
+    assert!(!ecu.active.as_ref().unwrap().uncertain);
+    assert!(ecu.previously_active.as_ref().unwrap().uncertain);
+    let invalid = frame(7, 0x18feca01, &[1, 2]);
+    monitor.observe(&invalid, ms(7)).unwrap();
+    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    assert!(dm1.uncertain);
+    assert_eq!(dm1.last.id, empty.id);
+}
+
+#[test]
+fn diagnostic_inventory_does_not_reassign_evidence_to_new_name() {
+    let mut monitor = Monitor::new(config()).unwrap();
+    let claim = frame(1, 0x18eeff01, &42_u64.to_le_bytes());
+    let active = frame(2, 0x18feca01, &[0, 0xff, 1, 0, 3, 1, 0xff, 0xff]);
+    let moved = frame(3, 0x18eeff02, &42_u64.to_le_bytes());
+    for event in [&claim, &active, &moved] {
+        monitor.observe(event, ms(event.id.sequence)).unwrap();
+    }
+    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    assert!(dm1.uncertain);
+    assert_eq!(dm1.name, Some(Name(42)));
+    assert!(monitor.diagnostics().ecu(2).is_none());
+    let replacement = frame(4, 0x18eeff01, &43_u64.to_le_bytes());
+    let next = frame(5, 0x18feca01, &[0, 0xff, 2, 0, 3, 1, 0xff, 0xff]);
+    monitor.observe(&replacement, ms(4)).unwrap();
+    monitor.observe(&next, ms(5)).unwrap();
+    let dm1 = monitor.diagnostics().ecu(1).unwrap().active.as_ref().unwrap();
+    assert_eq!(dm1.name, Some(Name(43)));
+    assert_eq!(dm1.dtcs()[0].spn, 2);
+    assert!(!dm1.uncertain);
+}

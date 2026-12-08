@@ -105,3 +105,20 @@ DM2 uses PGN 65227 and the existing modern DTC layout (see MicroControl
 J1939 diagnostic documentation https://microcontrol-germany.github.io/j1939-stack/j1939__diag_8h.html).
 REQ-J1939-003/005 partial; no live capture, desktop, active TX or requirement
 promotion. New head CI pending.
+
+## Diagnostic inventory increment
+
+The monitor retains at most two complete lists (DM1/DM2) per legal source
+address, with original NAME association when unambiguous, wire order,
+provenance, observation age, lamps and DTCs. Empty DM1 replaces only the
+active list; DM2 never clears DM1. Capture loss, address moves/conflicts,
+invalid list and failed/expired transport mark evidence uncertain rather
+than inventing a state transition. The CLI outputs end-of-log snapshots.
+The ASC skip fixture now uses a supported reader skip (classic DLC 9),
+while a separate fatal malformed-ID fixture verifies nonzero exit and no
+partial transport output. This distinguishes reader errors from skipped
+items without changing the existing ASC reader contract.
+
+Two core fixtures exercise list independence, loss, revalidation, malformed
+DM and NAME reassignment. REQ-J1939-003 remains partial: no active diagnostic
+requests, time-based liveness or SAE Digital Annex metadata. CI pending.

@@ -83,6 +83,8 @@ fn offline_analysis_reports_name_dm1_dm2_and_reassembled_signals() {
     assert!(text.contains("dtc kind=DM2 sa=1 spn=1209 fmi=4"));
     assert!(text.contains("signal pgn=0x0F004 sa=1 name=\"Value\" raw=9 physical=5.5"));
     assert!(text.contains("claim sa=1 name=0x000000000000002A"));
+    assert!(text.contains("diagnostic-snapshot sa=1 kind=Active name=Some(42) count=1 uncertain=false"));
+    assert!(text.contains("diagnostic-snapshot sa=1 kind=PreviouslyActive name=Some(42) count=1 uncertain=false"));
     assert!(!text.contains("claim sa=2 "));
     assert!(text.contains("summary selected=6 messages=4 invalid=0 skipped=0"));
     assert_eq!(fs::read_to_string(log).unwrap(), LOG);
@@ -118,11 +120,26 @@ fn skipped_input_between_packets_invalidates_transport() {
     let dir = Dir::new();
     let data = LOG.replace(
         "0.14 1 18EBFF01x",
-        "0.12 1 NOTHEX Rx d 1 01\n0.14 1 18EBFF01x",
+        "0.12 1 123 Rx d 9\n0.14 1 18EBFF01x",
     );
     let log = dir.write("loss.asc", &data);
     let text = check(run(&log, ROUTE), 1);
     assert!(!text.contains("message pgn=0x0F004"));
     assert!(text.contains("uncertain=true"));
     assert!(text.contains("skipped=1"));
+}
+
+#[test]
+fn fatal_reader_error_never_publishes_partial_transport() {
+    let dir = Dir::new();
+    let data = LOG.replace(
+        "0.14 1 18EBFF01x",
+        "0.12 1 NOTHEX Rx d 1 01\n0.14 1 18EBFF01x",
+    );
+    let log = dir.write("fatal.asc", &data);
+    let output = run(&log, ROUTE);
+    assert!(!output.stderr.is_empty());
+    let text = check(output, 1);
+    assert!(!text.contains("message pgn=0x0F004"));
+    assert!(!text.contains("summary "));
 }

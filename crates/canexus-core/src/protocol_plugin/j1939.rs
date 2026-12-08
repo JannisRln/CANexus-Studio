@@ -4,6 +4,7 @@
 //! notifications. This module never opens hardware or transmits frames.
 
 pub mod dbc;
+pub mod diagnostics;
 
 use super::{Input, Manifest, ProtocolPlugin, CONTRACT_VERSION};
 use crate::{
@@ -383,6 +384,7 @@ pub struct Monitor {
     expired_total: u64,
     claims: [Option<Claim>; 254],
     cannot_claim: Option<Claim>,
+    diagnostics: diagnostics::Inventory,
 }
 
 fn read_pgn(bytes: &[u8]) -> Result<Pgn, Error> {
@@ -404,6 +406,7 @@ impl Monitor {
             expired_total: 0,
             claims: [None; 254],
             cannot_claim: None,
+            diagnostics: diagnostics::Inventory::default(),
         })
     }
 
@@ -425,11 +428,17 @@ impl Monitor {
         self.cannot_claim
     }
 
+    /// Returns bounded, last-observed diagnostic evidence for this route.
+    pub fn diagnostics(&self) -> &diagnostics::Inventory {
+        &self.diagnostics
+    }
+
     fn observe_claim(&mut self, source: u8, name: Name, event: &Observed<CanFrame>) {
         // A NAME observed at a new address invalidates its old association.
         for (address, entry) in self.claims.iter_mut().enumerate() {
             if address != usize::from(source) && entry.is_some_and(|claim| claim.name == name) {
                 *entry = None;
+                self.diagnostics.invalidate_address(address as u8);
             }
         }
         let mut claim = Claim {
@@ -445,6 +454,13 @@ impl Monitor {
         let slot = &mut self.claims[usize::from(source)];
         if let Some(previous) = slot {
             claim.contested = !previous.uncertain && (previous.contested || previous.name != name);
+            if previous.name != name {
+                self.diagnostics.invalidate_address(source);
+            }
+        } else {
+            // Earlier diagnostics without a known NAME cannot be attributed
+            // retroactively to the newly observed claimant.
+            self.diagnostics.invalidate_address(source);
         }
         *slot = Some(claim);
     }
@@ -475,6 +491,9 @@ impl Monitor {
         });
         let expired = before - self.transfers.len();
         self.expired_total = self.expired_total.saturating_add(expired as u64);
+        if expired != 0 {
+            self.diagnostics.invalidate_all();
+        }
         Ok(expired)
     }
 
@@ -487,6 +506,7 @@ impl Monitor {
         );
         let discarded = self.transfers.len();
         self.transfers.clear();
+        self.diagnostics.invalidate_all();
         for claim in self.claims.iter_mut().flatten() {
             claim.uncertain = true;
         }
@@ -527,7 +547,7 @@ impl Monitor {
         if header.source == 255 || (header.source == 254 && header.pgn.raw() != ADDRESS_CLAIM) {
             return Err(Error::InvalidSource);
         }
-        match header.pgn.raw() {
+        let outcome = match header.pgn.raw() {
             TP_CM => self.control(event, header, now),
             TP_DT => self.packet(event, header, now),
             ADDRESS_CLAIM => {
@@ -543,7 +563,19 @@ impl Monitor {
                 Ok(Self::single(event, header))
             }
             _ => Ok(Self::single(event, header)),
+        };
+        match &outcome {
+            Ok(Outcome::Message(message)) => {
+                let claim = self.claim(message.source);
+                self.diagnostics.observe(message, claim, now);
+            }
+            Err(_) if matches!(header.pgn.raw(), TP_CM | TP_DT) => {
+                // A failed transport might have carried a new diagnostic list.
+                self.diagnostics.invalidate_all();
+            }
+            _ => {}
         }
+        outcome
     }
 
     fn single(event: &Observed<CanFrame>, header: Header) -> Outcome<'_> {
