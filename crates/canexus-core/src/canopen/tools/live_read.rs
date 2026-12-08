@@ -36,6 +36,7 @@ pub enum PlanError {
 pub enum StartError {
     EndpointMismatch,
     InsufficientPayloadCapacity,
+    WritePermission,
     Host(Failure),
 }
 
@@ -81,6 +82,14 @@ impl ReadPlan {
         }
         plan.data_type = object.entry().map(|entry| entry.data_type);
         Ok(plan)
+    }
+
+    /// Bind an immutable selection to the transport owner's generation.
+    /// This does not establish a drain fence or grant transmission permission.
+    #[must_use]
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.endpoint.generation = generation;
+        self
     }
 
     #[must_use]
@@ -240,3 +249,6 @@ impl ReadOperation {
         }
     }
 }
+
+/// Physical read evidence from driver reports and hardware TX echoes.
+pub mod physical;

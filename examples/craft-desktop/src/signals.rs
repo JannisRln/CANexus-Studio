@@ -15,18 +15,19 @@ use std::{
 };
 
 use canexus_core::{
-    can::CanId,
+    can::{CanFrame, CanId},
     dbc::{
         import::{DbcDiagnostic, DbcMessage, DbcSeverity, DbcSignal},
         DbcSourceId,
     },
+    event::{Observed, RawEventId},
 };
 use canexus_project::RevisionedInput;
 use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
-    plot::{format_value, PlotState},
+    plot::{format_value, PlotPreferences, PlotState, SignalBinding},
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
@@ -236,6 +237,53 @@ enum Action {
     ToggleDiagnostics(u64),
 }
 
+/// Returns an exact machine-local resource identity. Failure to resolve an
+/// absolute path is not a match for the bundled demo.
+fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
+    let path = match &slot.entry.path {
+        Some(path) => Some(std::path::absolute(path).ok()?),
+        None => None,
+    };
+    Some(SignalBinding {
+        path,
+        channel: match slot.scope {
+            ChannelScope::All => None,
+            ChannelScope::Channel(channel) => Some(channel),
+        },
+        message: key.message.raw(),
+        extended: key.message.is_extended(),
+        signal: key.signal.clone(),
+    })
+}
+
+fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesMeta> {
+    let id = binding.can_id()?;
+    let mut matching = slots.iter().filter(|slot| {
+        let key = SignalKey {
+            dbc: slot.entry.id.get(),
+            message: id,
+            signal: binding.signal.clone(),
+        };
+        binding_for(slot, &key).as_ref() == Some(binding)
+    });
+    let slot = matching.next()?;
+    if matching.next().is_some() {
+        return None; // Never guess between duplicate resource identities.
+    }
+    let message = slot.entry.message(id)?;
+    let signal = message
+        .message
+        .signals
+        .iter()
+        .find(|signal| signal.name == binding.signal)?;
+    Some(SeriesMeta::new(
+        slot.entry.id.get(),
+        id,
+        &message.message,
+        signal,
+    ))
+}
+
 /// Owns DBCs, the signal store and the plot state shared by both panels.
 pub struct SignalWorkspace {
     hub: Option<SignalHub>,
@@ -264,6 +312,7 @@ pub struct SignalWorkspace {
     rows_key: Option<(u64, String)>,
     revision: u64,
     plot: PlotState,
+    pending_bindings: Vec<SignalBinding>,
 }
 
 impl Default for SignalWorkspace {
@@ -302,6 +351,7 @@ impl SignalWorkspace {
             rows_key: None,
             revision: 0,
             plot: PlotState::default(),
+            pending_bindings: Vec::new(),
         }
     }
 
@@ -324,7 +374,7 @@ impl SignalWorkspace {
             .as_ref()
             .is_some_and(|hub| hub.set_active_origin(origin))
         {
-            self.plot.reset_view();
+            self.plot.reset_session();
         }
     }
 
@@ -333,7 +383,7 @@ impl SignalWorkspace {
         if let Some(hub) = &self.hub {
             hub.reset();
         }
-        self.plot.reset_view();
+        self.plot.reset_session();
     }
 
     /// True while a DBC import runs or project DBCs are queued (repaint hint).
@@ -349,6 +399,27 @@ impl SignalWorkspace {
     /// the others (REQ-PATH-012).
     pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
         let old = std::mem::take(&mut self.project_ids);
+        // Keep selections from the departing project's exact resources pending.
+        if let Some(hub) = &self.hub {
+            let bindings = hub.with_state(|state| {
+                state
+                    .selection()
+                    .iter()
+                    .filter_map(|meta| {
+                        let slot = self.library.slots().iter().find(|slot| {
+                            old.contains(&slot.entry.id.get())
+                                && slot.entry.id.get() == meta.key.dbc
+                        })?;
+                        binding_for(slot, &meta.key)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for binding in bindings {
+                if !self.pending_bindings.contains(&binding) {
+                    self.pending_bindings.push(binding);
+                }
+            }
+        }
         for id in &old {
             self.library.remove(DbcSourceId::new(*id));
         }
@@ -478,6 +549,49 @@ impl SignalWorkspace {
                 state.retain_dbcs(|id| loaded.contains(&id));
             });
         }
+        self.resolve_pending_bindings();
+    }
+
+    fn resolve_pending_bindings(&mut self) {
+        let Some(hub) = &self.hub else { return };
+        let slots = self.library.slots();
+        self.pending_bindings.retain(|binding| {
+            let Some(meta) = resolve_binding(slots, binding) else {
+                return true;
+            };
+            matches!(
+                hub.with_state(|state| state.select(meta)),
+                Err(SelectError::LimitReached)
+            )
+        });
+    }
+
+    fn show_pending_bindings(&mut self, ui: &mut egui::Ui) {
+        if self.pending_bindings.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new("Unresolved plot bindings")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label("Load the matching DBC with its saved channel scope. No file is opened automatically.");
+                for binding in &self.pending_bindings {
+                    let resource = binding.path.as_ref().map_or_else(
+                        || "Bundled demo".to_owned(),
+                        |path| path.display().to_string(),
+                    );
+                    ui.label(format!(
+                        "{} · {} · 0x{:X} {} · {}",
+                        resource,
+                        binding.channel.map_or_else(|| "all channels".to_owned(), |channel| format!("channel {channel}")),
+                        binding.message,
+                        if binding.extended { "extended" } else { "standard" },
+                        binding.signal
+                    ));
+                }
+                if ui.button("Forget unresolved bindings").clicked() {
+                    self.pending_bindings.clear();
+                }
+            });
     }
 
     fn apply(&mut self, actions: Vec<Action>) {
@@ -548,7 +662,25 @@ impl SignalWorkspace {
             &message_ref.message,
             signal,
         );
-        let result = hub.with_state(|state| state.select(meta));
+        let binding = binding_for(slot, &meta.key);
+        let pending_match = binding
+            .as_ref()
+            .is_some_and(|binding| self.pending_bindings.contains(binding));
+        let result = hub.with_state(|state| {
+            if !state.is_selected(&meta.key)
+                && !pending_match
+                && state.selection().len() + self.pending_bindings.len() >= MAX_SELECTED
+            {
+                return Err(SelectError::LimitReached);
+            }
+            state.select(meta)
+        });
+        if !matches!(result, Err(SelectError::LimitReached)) {
+            if let Some(binding) = binding {
+                self.pending_bindings
+                    .retain(|candidate| candidate != &binding);
+            }
+        }
         self.message = match result {
             Ok(()) | Err(SelectError::Duplicate) => None,
             Err(SelectError::LimitReached) => Some(format!(
@@ -614,6 +746,7 @@ impl SignalWorkspace {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         self.load_controls(ui);
+        self.show_pending_bindings(ui);
         let latest = self.latest_views();
         let selected = latest.selected.len();
         ui.horizontal_wrapped(|ui| {
@@ -727,8 +860,84 @@ impl SignalWorkspace {
         }
     }
 
+    /// Moves the plot cursor to an exact decoded raw frame, if retained.
+    pub fn focus_frame(&mut self, event: &Observed<CanFrame>) {
+        if let Some(hub) = &self.hub {
+            self.plot.focus_frame(hub, event);
+        }
+    }
+
+    /// Takes an explicit request to inspect a raw sample.
+    pub fn take_inspection(&mut self) -> Option<(u64, RawEventId)> {
+        self.plot.take_inspection(self.hub.as_ref()?)
+    }
+
+    /// Current decoded dataset generation for an outstanding navigation request.
+    pub(crate) fn data_generation(&self) -> Option<u64> {
+        self.hub
+            .as_ref()
+            .map(|hub| hub.with_state(|state| state.data_generation()))
+    }
+
+    /// Reports the result of raw frame navigation in the plot panel.
+    pub fn report_link(&mut self, message: &str) {
+        self.plot.report_link(message);
+    }
+
+    /// Returns machine-local preferences including unresolved bindings.
+    pub(crate) fn plot_preferences(&self) -> PlotPreferences {
+        let mut preferences = self.plot.preferences();
+        if let Some(hub) = &self.hub {
+            preferences.bindings = hub.with_state(|state| {
+                state
+                    .selection()
+                    .iter()
+                    .filter_map(|meta| {
+                        let slot = self
+                            .library
+                            .slots()
+                            .iter()
+                            .find(|slot| slot.entry.id.get() == meta.key.dbc)?;
+                        binding_for(slot, &meta.key)
+                    })
+                    .collect()
+            });
+        }
+        for binding in &self.pending_bindings {
+            if !preferences.bindings.contains(binding) {
+                preferences.bindings.push(binding.clone());
+            }
+        }
+        // Duplicate imports may share an identity. Persist that identity once;
+        // restoration refuses an ambiguous match rather than choosing a slot.
+        let mut seen = HashSet::new();
+        preferences
+            .bindings
+            .retain(|binding| seen.insert(binding.clone()));
+        preferences
+    }
+
+    pub(crate) fn restore_plot_preferences(&mut self, preferences: PlotPreferences) {
+        self.plot.restore_preferences(&preferences);
+        if let Some(hub) = &self.hub {
+            hub.with_state(|state| {
+                let keys: Vec<_> = state
+                    .selection()
+                    .iter()
+                    .map(|meta| meta.key.clone())
+                    .collect();
+                for key in keys {
+                    state.deselect(&key);
+                }
+            });
+        }
+        self.pending_bindings = preferences.bindings;
+        self.resolve_pending_bindings();
+    }
+
     /// Draws the Plot panel.
     pub fn show_plot(&mut self, ui: &mut egui::Ui) {
+        self.show_pending_bindings(ui);
         let Some(hub) = &self.hub else {
             ui.label("Signal decoder unavailable.");
             return;
@@ -1233,5 +1442,41 @@ mod tests {
         workspace.apply(vec![Action::Remove(id)]);
         assert_eq!(selected(&workspace), 0);
         assert_eq!(tokens("  A  b "), ["a", "b"]);
+    }
+    #[test]
+    fn saved_binding_restores_after_import_id_changes_and_missing_resources() {
+        let mut original = SignalWorkspace::new();
+        original.load_demo_blocking();
+        original.select_by_name("Throttle");
+        let saved = original.plot_preferences();
+        assert_eq!(saved.bindings.len(), 1);
+        let mut restored = SignalWorkspace::new();
+        restored.restore_plot_preferences(saved.clone());
+        assert_eq!(restored.selected_count(), 0);
+        assert_eq!(restored.pending_bindings, saved.bindings);
+        // Keep unresolved selections on a save/restore before the resource arrives.
+        assert_eq!(restored.plot_preferences(), saved);
+        restored.library.allocate_id();
+        restored.load_demo_blocking();
+        assert_eq!(restored.selected_count(), 1);
+        assert!(restored.pending_bindings.is_empty());
+        assert_eq!(restored.plot_preferences(), saved);
+    }
+
+    #[test]
+    fn binding_never_guesses_between_duplicate_dbc_resources_or_channel_scopes() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let saved = workspace.plot_preferences();
+        workspace.load_demo_blocking();
+        workspace.restore_plot_preferences(saved.clone());
+        assert_eq!(workspace.selected_count(), 0);
+        assert_eq!(workspace.pending_bindings.len(), 1);
+        let mut wrong_scope = saved;
+        wrong_scope.bindings[0].channel = Some(2);
+        workspace.restore_plot_preferences(wrong_scope);
+        assert_eq!(workspace.selected_count(), 0);
+        assert_eq!(workspace.pending_bindings.len(), 1);
     }
 }

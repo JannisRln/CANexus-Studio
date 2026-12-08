@@ -3,6 +3,11 @@
 use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 
+mod live_read;
+
+use crate::capture::TxLink;
+use crate::send_engine::canopen::SdoStatus;
+
 use crate::canopen_description::DescriptionWorkbench;
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
@@ -20,6 +25,7 @@ pub(crate) struct CanopenPanel {
     show_descriptions: bool,
     show_live: bool,
     live_timeout_ms: u32,
+    live_read: live_read::Form,
 }
 
 impl Default for CanopenPanel {
@@ -36,6 +42,7 @@ impl Default for CanopenPanel {
             show_descriptions: false,
             show_live: false,
             live_timeout_ms: 1000,
+            live_read: live_read::Form::default(),
         }
     }
 }
@@ -70,11 +77,18 @@ fn outcome<T>(
 }
 
 impl CanopenPanel {
+    /// Clear ephemeral physical TX consent on a new capture.
+    pub(crate) fn reset_live_session(&mut self) {
+        self.live_read.reset_session();
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
         active: bool,
+        read_status: &SdoStatus,
+        tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -104,6 +118,16 @@ impl CanopenPanel {
             }
         });
         if self.show_live {
+            self.descriptions.poll();
+            ui.collapsing("Active SDO read / write (bench)", |ui| {
+                self.live_read.show(
+                    ui,
+                    tx,
+                    read_status,
+                    &self.descriptions,
+                    self.live_timeout_ms,
+                );
+            });
             crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
             return;
         }
@@ -132,12 +156,14 @@ impl CanopenPanel {
                         self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
                     }
                 });
-                let mut authorized = network.authorized();
-                if ui.checkbox(&mut authorized, "Authorize virtual NMT and SDO").changed() {
-                    if let Err(reason) = network.authorize(authorized, service) {
-                        self.message = Some((false, format!("Not authorized: {reason}")));
-                    }
-                    self.message = None;
+                let available = service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
+                if !available {
+                    ui.label("Start a virtual capture to authorize virtual NMT and SDO.");
+                }
+                let mut authorized = available && network.authorized();
+                if ui.add_enabled(available, egui::Checkbox::new(&mut authorized, "Authorize virtual NMT and SDO")).changed() {
+                    self.message = network.authorize(authorized, service).err()
+                        .map(|reason| (false, format!("Not authorized: {reason}")));
                 }
                 ui.separator();
                 ui.strong("Network nodes");

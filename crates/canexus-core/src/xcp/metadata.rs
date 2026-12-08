@@ -695,6 +695,19 @@ pub fn resolve<'catalog, 'elf>(
     if candidates.next().is_some() {
         return Err(ResolutionError::AmbiguousVariable);
     }
+    resolve_root(catalog, root, &selector.steps)
+}
+
+/// Resolve an already uniquely identified variable from the same catalog.
+/// Callers must establish identity and reject duplicates before using this.
+pub(crate) fn resolve_root<'catalog, 'elf>(
+    catalog: &'catalog Catalog<'elf>,
+    root: &'catalog Node<'elf>,
+    steps: &[Step],
+) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {
+    if root.kind != Kind::Variable {
+        return Err(ResolutionError::InvalidSelector);
+    }
     if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported)
         || root.address_class != Fact::Missing
         || root.endianity != Fact::Missing
@@ -725,7 +738,7 @@ pub fn resolve<'catalog, 'elf>(
     }
     let mut offset = 0u64;
     let mut size = root_size;
-    for step in &selector.steps {
+    for step in steps {
         let (next, relative, next_size) = match step {
             Step::Member { name } => {
                 let layout = catalog.member_layout(id, name.as_bytes())?;

@@ -5,7 +5,7 @@ use crate::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
         HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
     },
-    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
+    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     service_link::{
         service_channel, LiveService, ServiceEnds, ServiceLink, ServiceWorker, SharedService,
@@ -36,8 +36,8 @@ use canexus_core::{
     recording::pcapng::{PcapNgClock, PcapNgInterface},
     session::{
         provider::{CaptureProviders, ProviderId, StartedProvider, Transport},
-        CaptureSession, FlushClock, SessionConfig, SessionError, SessionStatus, Subscription,
-        TypedCaptureInput,
+        CaptureSession, FlushClock, Generation, SessionConfig, SessionError, SessionStatus,
+        Subscription, TypedCaptureInput,
     },
     statistics::bus_load::BusBitrates,
     time::{ClockDomainId, TimestampResolution},
@@ -503,6 +503,36 @@ impl TxLink {
         &self.target
     }
 
+    /// Current central TX arm state (not an independent SDO permission).
+    pub(crate) fn canopen_armed(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .armed
+    }
+
+    /// Snapshot of the physical SDO operation, without cloning Send rows.
+    pub(crate) fn canopen_status(&self) -> crate::send_engine::canopen::SdoStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .canopen
+            .clone()
+    }
+
+    /// Unbound route selection. The capture worker assigns the generation.
+    pub(crate) fn canopen_endpoint(
+        channel: ChannelId,
+        node: canexus_core::canopen::NodeId,
+    ) -> canexus_core::canopen::sdo::client::Endpoint {
+        canexus_core::canopen::sdo::client::Endpoint {
+            source: SOURCE,
+            channel,
+            node,
+            generation: 0,
+        }
+    }
+
     /// Latest published transmit status.
     #[must_use]
     pub fn status(&self) -> TxStatus {
@@ -825,6 +855,7 @@ impl Capture {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
+            self.tx.request_disarm();
             let _ = stop.try_send(());
         }
     }
@@ -1900,6 +1931,20 @@ impl CaptureRuntime {
         now: Duration,
     ) {
         match command {
+            TxCommand::CanopenSdo(request) => {
+                if engine.canopen_busy() || engine.canopen_status().used {
+                    engine.note("One admitted CANopen operation per capture");
+                    return;
+                }
+                match self.gate.begin_canopen(&mut self.service.lock(), request) {
+                    Ok(()) => engine.apply(TxCommand::CanopenSdo(request), now),
+                    Err(reason) => engine.refuse_canopen(&reason),
+                }
+                self.gate.finish_canopen(&mut self.service.lock(), engine);
+            }
+            TxCommand::Arm(true) if engine.canopen_busy() => {
+                engine.note("CANopen operation active; cancel before re-arming");
+            }
             TxCommand::Arm(true) => {
                 match self.gate.arm_fresh(&mut self.service.lock(), engine, now) {
                     Ok(()) => engine.apply(TxCommand::Arm(true), now),
@@ -1966,7 +2011,9 @@ impl CaptureRuntime {
 
     /// Keeps the engine and the service in step once per worker pass.
     fn reconcile(&mut self, engine: &mut TxEngine, now: Duration) {
-        self.gate.reconcile(&mut self.service.lock(), engine, now);
+        let mut service = self.service.lock();
+        self.gate.reconcile(&mut service, engine, now);
+        self.gate.reconcile_canopen(&mut service, engine, now);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
@@ -2055,9 +2102,10 @@ fn run(
         }
         _ => 0,
     };
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches)
-        .checked_mul(batch_bytes)
-        .ok_or("Capture queue headroom overflow")?;
+    let headroom =
+        (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
+            .checked_mul(batch_bytes)
+            .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)
@@ -2147,6 +2195,20 @@ fn run(
         status: tx.status,
         last_status: Duration::ZERO,
     };
+    if let Some(hw) = hw.as_deref() {
+        if let [channel] = hw.channels.as_slice() {
+            runtime
+                .engine
+                .update_canopen_context(crate::send_engine::canopen::Context {
+                    source: SOURCE,
+                    channel: ChannelId::new(channel.request.desktop_channel),
+                    generation: epoch,
+                    health: channel.worker.health(),
+                    queue_empty: channel.worker.tx().queued() == 0,
+                    capture_loss: 0,
+                });
+        }
+    }
     runtime.publish(Duration::ZERO, true);
     let mut trigger_runtime = TriggerRuntime {
         host: TriggerHost::new(),
@@ -2187,7 +2249,7 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
-    loop {
+    while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
         if probe.has_request() {
             probe.serve(&history);
@@ -2228,9 +2290,9 @@ fn run(
         if stop_requested {
             capture_runtime.apply_safety(safety_flags, hw.as_deref(), &mut runtime.engine, now);
         }
-        capture_runtime.reconcile(&mut runtime.engine, now);
-        // Requests of the Access & Audit panel and its published snapshot.
+        // Apply queued revocations before checking either TX gate and emitting.
         service_worker.pump(&capture_runtime.service_target(&history), now);
+        capture_runtime.reconcile(&mut runtime.engine, now);
         // Evaluate triggers and dispatch their TX and logging actions on this
         // thread, after the safety flags above, so a disarm or Stop all
         // requested by the UI always wins over a start in the same pass.
@@ -2253,6 +2315,22 @@ fn run(
             );
         }
         trigger_runtime.publish(now, false);
+        if runtime.engine.canopen_busy() {
+            if let Some(hw) = hw.as_deref() {
+                if let [channel] = hw.channels.as_slice() {
+                    runtime
+                        .engine
+                        .update_canopen_context(crate::send_engine::canopen::Context {
+                            source: SOURCE,
+                            channel: ChannelId::new(channel.request.desktop_channel),
+                            generation: epoch,
+                            health: channel.worker.health(),
+                            queue_empty: channel.worker.tx().queued() == 0,
+                            capture_loss: capture_runtime.upstream_loss(&receiver),
+                        });
+                }
+            }
+        }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
@@ -2289,7 +2367,7 @@ fn run(
         if let Some(hw) = hw.as_deref_mut() {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
-            if bus_store.drain(hw) {
+            if bus_store.drain(hw, tap, input.generation()) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
             if hw.relays() {
@@ -2334,6 +2412,9 @@ fn run(
                 }
             }
         }
+        capture_runtime
+            .gate
+            .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2436,6 +2517,14 @@ fn run(
     // drains the relays into the still-live main session) when it stops the
     // session below.
     drop(hw_guard);
+    if runtime.engine.canopen_busy() {
+        runtime
+            .engine
+            .refuse_canopen("Capture stopped before final SDO verification");
+    }
+    capture_runtime
+        .gate
+        .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
     drop(runtime);
     // Entry points sharing the service lose it before the session stops.
     service_worker.close(&capture_runtime.service);
@@ -2477,7 +2566,7 @@ fn run(
                     );
                 }
                 // Events queued between the last pass and the join.
-                bus_store.drain(hw);
+                bus_store.drain(hw, tap, input.generation());
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -2564,7 +2653,10 @@ fn apply_safety_flags(
     while let Ok(request) = tx.commands.try_recv() {
         if !matches!(
             request,
-            TxCommand::Start { .. } | TxCommand::SeqStart { .. } | TxCommand::Arm(true)
+            TxCommand::Start { .. }
+                | TxCommand::SeqStart { .. }
+                | TxCommand::CanopenSdo(_)
+                | TxCommand::Arm(true)
         ) {
             match bridge {
                 Some(bridge) => bridge.apply(engine, request, now),
@@ -2727,13 +2819,19 @@ impl BusEventStore {
 
     /// Moves pending events of every hardware channel into the ring; returns
     /// whether anything arrived.
-    fn drain(&mut self, hw: &HardwareRuntime) -> bool {
+    fn drain(&mut self, hw: &HardwareRuntime, tap: &RecordingTap, generation: Generation) -> bool {
         let before = self.ring.version();
         let mut upstream = 0_u64;
         for channel in &hw.channels {
-            self.absorb(|max, sink| channel.worker.drain_bus_events(max, sink));
+            self.absorb(|max, sink| {
+                channel.worker.drain_bus_events(max, |event| {
+                    tap.submit_bus(generation, event);
+                    sink(event);
+                });
+            });
             upstream = upstream.saturating_add(channel.worker.bus_events_dropped());
         }
+        tap.note_bus_loss(generation, upstream);
         self.ring.set_upstream_dropped(upstream);
         self.ring.version() != before
     }
@@ -4228,9 +4326,11 @@ mod tests {
         wait_until("recording started", || {
             for request in link.take_logging() {
                 let outcome = match request.kind {
-                    LoggingKind::Start => {
-                        recording.trigger_start(true, Some(manager.recorder_budget()))
-                    }
+                    LoggingKind::Start => recording.trigger_start(
+                        true,
+                        Some(manager.recorder_budget()),
+                        request.origin.at,
+                    ),
                     LoggingKind::Stop => recording.trigger_stop(),
                 };
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
@@ -4243,7 +4343,11 @@ mod tests {
         // A later firing while recording is ignored with a note.
         wait_until("an ignored second start", || {
             for request in link.take_logging() {
-                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()));
+                let outcome = recording.trigger_start(
+                    true,
+                    Some(manager.recorder_budget()),
+                    request.origin.at,
+                );
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
                     .unwrap();
                 applied.push(outcome);
@@ -4350,7 +4454,7 @@ mod tests {
         .unwrap();
         wait_until("capture epoch", || recording.tap().epoch().is_some());
         assert_eq!(
-            recording.trigger_start(true, Some(manager.recorder_budget())),
+            recording.trigger_start(true, Some(manager.recorder_budget()), Duration::ZERO),
             LoggingOutcome::StartRequested
         );
         // No tick yet: the recorder is still starting.

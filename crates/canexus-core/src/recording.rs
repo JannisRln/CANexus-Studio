@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub mod bus_events;
 pub mod index_cache;
 pub mod mdf4;
 pub mod pcapng;

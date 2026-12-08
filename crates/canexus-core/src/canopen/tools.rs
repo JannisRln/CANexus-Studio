@@ -300,3 +300,6 @@ pub mod compare;
 
 /// Scheduler-backed read-only operations for live hosts.
 pub mod live_read;
+
+/// Validated typed SDO download selections.
+pub mod live_write;

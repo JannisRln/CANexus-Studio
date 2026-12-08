@@ -8,7 +8,15 @@
 //! of the retained history; the scan that finds those extrema is bounded by
 //! the ring capacity of each signal.
 
+use std::{collections::VecDeque, path::PathBuf};
+
+use canexus_core::{
+    can::{CanFrame, CanId},
+    event::{Observed, RawEventId},
+    statistics::{summarize, SampleStatistics},
+};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
+use serde::{Deserialize, Serialize};
 
 use crate::signal_store::{
     classify, Freshness, Sample, Series, SignalHub, SignalKey, StoreState, STALE_AFTER_S,
@@ -164,12 +172,82 @@ pub fn pan(view: (f64, f64), fraction: f64) -> (f64, f64) {
 }
 
 /// How several signals share the plot area.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LaneMode {
     /// One frame; every signal is scaled to its own min/max.
     Overlay,
     /// One lane per signal, each normalised to its own min/max.
     Lanes,
+}
+
+/// Stable signal binding, independent of the catalog's runtime import ID.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignalBinding {
+    /// Absolute DBC path, or None for the bundled demo.
+    pub(crate) path: Option<PathBuf>,
+    /// None means all channels; otherwise the exact configured channel.
+    pub(crate) channel: Option<u32>,
+    pub(crate) message: u32,
+    pub(crate) extended: bool,
+    pub(crate) signal: String,
+}
+
+impl SignalBinding {
+    pub(crate) fn can_id(&self) -> Option<CanId> {
+        if self.extended {
+            CanId::extended(self.message)
+        } else {
+            CanId::standard(u16::try_from(self.message).ok()?)
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.can_id().is_some()
+            && !self.signal.is_empty()
+            && self.signal.len() <= 1024
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| path.is_absolute() && path.as_os_str().len() <= 8192)
+    }
+}
+
+/// Machine-local plot preferences, independent of the current data epoch.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlotPreferences {
+    pub(crate) lanes: LaneMode,
+    pub(crate) follow: bool,
+    pub(crate) follow_window: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bindings: Vec<SignalBinding>,
+}
+
+impl Default for PlotPreferences {
+    fn default() -> Self {
+        Self {
+            lanes: LaneMode::Overlay,
+            follow: true,
+            follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            bindings: Vec::new(),
+        }
+    }
+}
+
+impl PlotPreferences {
+    pub(crate) fn valid(&self) -> bool {
+        (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
+            && self.bindings.len() <= crate::signal_store::MAX_SELECTED
+            && self.bindings.iter().all(SignalBinding::valid)
+            && self
+                .bindings
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == self.bindings.len()
+    }
 }
 
 /// User-controlled plot view state.
@@ -184,6 +262,12 @@ pub struct PlotState {
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
+    measurement: Option<(f64, f64)>,
+    data_generation: Option<u64>,
+    pinned_t: Option<f64>,
+    pinned_event: Option<RawEventId>,
+    inspection: Option<(u64, RawEventId)>,
+    link_status: Option<String>,
 }
 
 impl Default for PlotState {
@@ -194,6 +278,12 @@ impl Default for PlotState {
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             view: None,
             cursor_t: None,
+            measurement: None,
+            data_generation: None,
+            pinned_t: None,
+            pinned_event: None,
+            inspection: None,
+            link_status: None,
         }
     }
 }
@@ -203,7 +293,82 @@ impl PlotState {
     pub fn reset_view(&mut self) {
         self.follow = true;
         self.follow_window = DEFAULT_FOLLOW_WINDOW_S;
+        self.reset_session();
+    }
+
+    /// Drops data-specific state without changing saved display preferences.
+    pub(crate) fn reset_session(&mut self) {
         self.view = None;
+        self.cursor_t = None;
+        self.measurement = None;
+        self.pinned_t = None;
+        self.pinned_event = None;
+        self.inspection = None;
+        self.link_status = None;
+    }
+
+    pub(crate) fn preferences(&self) -> PlotPreferences {
+        PlotPreferences {
+            lanes: self.lanes,
+            follow: self.follow,
+            follow_window: self.follow_window,
+            bindings: Vec::new(),
+        }
+    }
+
+    pub(crate) fn restore_preferences(&mut self, preferences: &PlotPreferences) {
+        self.reset_session();
+        self.lanes = preferences.lanes;
+        self.follow = preferences.follow;
+        self.follow_window = preferences.follow_window;
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.data_generation.is_some_and(|old| old != generation) {
+            self.cursor_t = None;
+            self.measurement = None;
+            self.pinned_t = None;
+            self.pinned_event = None;
+            self.inspection = None;
+            self.link_status = None;
+        }
+        self.data_generation = Some(generation);
+    }
+
+    /// Moves a pinned cursor only when the exact raw event is retained.
+    /// No nearest-time or foreign-clock approximation is allowed.
+    pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) {
+        hub.with_state(|state| {
+            self.sync_generation(state.data_generation());
+            if let Some(time) = state.time_for_event(event) {
+                let view = self.resolve_view(data_extent(state));
+                let span = view.1 - view.0;
+                self.follow = false;
+                self.view = Some((time - span / 2.0, time + span / 2.0));
+                self.pinned_t = Some(time);
+                self.pinned_event = Some(event.id);
+                self.link_status = Some(format!(
+                    "Linked raw source {} / sequence {}",
+                    event.id.source.get(),
+                    event.id.sequence
+                ));
+            } else {
+                self.pinned_t = None;
+                self.pinned_event = None;
+                self.link_status = Some("Exact decoded sample is not retained.".to_owned());
+            }
+        });
+    }
+
+    /// Takes an explicit Inspector request if its dataset is still current.
+    pub fn take_inspection(&mut self, hub: &SignalHub) -> Option<(u64, RawEventId)> {
+        let (generation, id) = self.inspection.take()?;
+        hub.with_state(|state| (state.data_generation() == generation).then_some((generation, id)))
+    }
+
+    /// Reports whether the raw frame was available to the Inspector.
+    pub fn report_link(&mut self, message: &str) {
+        self.link_status = Some(message.to_owned());
     }
 
     /// Fits all retained data and stops following.
@@ -250,6 +415,7 @@ pub struct LegendEntry {
     pub title: String,
     /// Value (and label) at the cursor, or the latest value.
     pub readout: String,
+    sample: Option<(RawEventId, f64)>,
     /// Samples currently retained.
     pub samples: usize,
     /// Invalid samples retained.
@@ -269,6 +435,7 @@ pub struct Frame {
     pub legend: Vec<LegendEntry>,
     /// Visible time range.
     pub view: (f64, f64),
+    measurements: Vec<RangeSummary>,
 }
 
 /// Formats a physical value compactly.
@@ -306,41 +473,105 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     text
 }
 
+/// Original finite samples in an inclusive measurement interval.
+#[derive(Debug)]
+struct RangeSamples {
+    values: Vec<f64>,
+    invalid: usize,
+    outside_extent: bool,
+}
+
+#[derive(Debug)]
+struct RangeSummary {
+    statistics: Option<SampleStatistics>,
+    invalid: usize,
+    outside_extent: bool,
+}
+
+impl RangeSamples {
+    fn summarize(self) -> RangeSummary {
+        RangeSummary {
+            statistics: summarize(&self.values).ok(),
+            invalid: self.invalid,
+            outside_extent: self.outside_extent,
+        }
+    }
+}
+
+/// Copies only samples inside the interval, never drawing neighbours or
+/// interpolated values. Invalid samples are excluded and counted explicitly.
+fn range_samples(samples: &VecDeque<Sample>, range: (f64, f64)) -> RangeSamples {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let first = samples.partition_point(|sample| sample.t < lo);
+    let last = samples.partition_point(|sample| sample.t <= hi);
+    let mut values = Vec::with_capacity(last - first);
+    let mut invalid = 0;
+    for sample in samples.range(first..last) {
+        if plottable(sample) {
+            values.push(sample.value);
+        } else {
+            invalid += 1;
+        }
+    }
+    let outside_extent = samples.front().is_none_or(|sample| lo < sample.t)
+        || samples.back().is_none_or(|sample| hi > sample.t);
+    RangeSamples {
+        values,
+        invalid,
+        outside_extent,
+    }
+}
+
 /// Store data copied out under the lock, before decimation.
 #[derive(Debug)]
 pub struct Capture {
     view: (f64, f64),
     legend: Vec<LegendEntry>,
     windows: Vec<(usize, Vec<Sample>)>,
+    measurements: Vec<RangeSamples>,
 }
 
-/// Copies the visible window (plus one neighbour per side) of every series
-/// and builds the legend. Cheap: bounded by the ring capacity, no decimation.
-#[must_use]
-pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
+fn data_extent(state: &StoreState) -> Option<(f64, f64)> {
     let extent = state.series().iter().filter_map(Series::time_range).fold(
         None,
         |acc: Option<(f64, f64)>, (lo, hi)| {
             Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
         },
     );
-    let extent = match (extent, state.newest_time()) {
+    match (extent, state.newest_time()) {
         (Some((lo, hi)), Some(newest)) => Some((lo, hi.max(newest))),
         (None, Some(newest)) => Some((0.0, newest)),
         (extent, None) => extent,
-    };
-    let view = plot.resolve_view(extent);
+    }
+}
+
+/// Copies visible windows and optional measurement samples under the store lock.
+/// Both are bounded by the retained ring capacity; reductions run afterwards.
+#[must_use]
+pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Capture {
+    let view = plot.resolve_view(data_extent(state));
     let mut windows = Vec::new();
     let mut legend = Vec::new();
+    let mut measurements = Vec::new();
     for series in state.series() {
         let samples = series.samples();
+        if let Some(range) = plot.measurement {
+            measurements.push(range_samples(samples, range));
+        }
         let first = samples.partition_point(|sample| sample.t < view.0);
         let last = samples.partition_point(|sample| sample.t <= view.1);
         let range = first.saturating_sub(1)..(last + 1).min(samples.len());
         windows.push((series.meta.color, samples.range(range).copied().collect()));
-        let shown = match cursor {
-            Some(t) => series.sample_at(t),
-            None => series.latest.as_ref(),
+        let shown = match (plot.pinned_event, cursor) {
+            (Some(id), Some(t)) => {
+                let first = samples.partition_point(|sample| sample.t < t);
+                let last = samples.partition_point(|sample| sample.t <= t);
+                samples
+                    .range(first..last)
+                    .find(|sample| sample.event_id == id)
+            }
+            (None, Some(t)) => series.sample_at(t),
+            (_, None) => series.latest.as_ref(),
         };
         let unit = if series.meta.unit.is_empty() {
             String::new()
@@ -366,6 +597,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 series.meta.message_name, series.meta.key.signal, unit, bus
             ),
             readout: readout(series, shown),
+            sample: shown.map(|sample| (sample.event_id, sample.t)),
             samples: series.len(),
             invalid: series.invalid,
             evicted: series.evicted,
@@ -376,6 +608,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         view,
         legend,
         windows,
+        measurements,
     }
 }
 
@@ -404,6 +637,11 @@ impl Capture {
             traces,
             legend: self.legend,
             view,
+            measurements: self
+                .measurements
+                .into_iter()
+                .map(RangeSamples::summarize)
+                .collect(),
         }
     }
 }
@@ -469,6 +707,7 @@ impl PlotState {
     /// Draws the plot and returns signals the user removed via the legend.
     pub fn show(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
         let mut removed = Vec::new();
+        let mut measure_visible = false;
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
@@ -483,12 +722,53 @@ impl PlotState {
             if ui.button("Reset view").clicked() {
                 self.reset_view();
             }
-            ui.weak("Wheel: zoom   Drag: pan   Double-click: reset");
+            if ui.button("Measure visible range").clicked() {
+                measure_visible = true;
+            }
+            if self.measurement.is_some() && ui.button("Clear measurement").clicked() {
+                self.measurement = None;
+            }
+            if self.pinned_t.is_some() && ui.button("Clear pinned cursor").clicked() {
+                self.pinned_t = None;
+                self.pinned_event = None;
+                self.link_status = None;
+            }
+            ui.weak("Wheel: zoom   Drag: pan   Click: pin cursor   Double-click: reset");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
-        let cursor = self.cursor_t;
-        let captured = hub.with_state(|state| capture(state, self, cursor));
+        if let Some((a, b)) = &mut self.measurement {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Cursor A");
+                let previous = *a;
+                ui.add(egui::DragValue::new(a).speed(0.01).suffix(" s"));
+                if !a.is_finite() {
+                    *a = previous;
+                }
+                ui.label("Cursor B");
+                let previous = *b;
+                ui.add(egui::DragValue::new(b).speed(0.01).suffix(" s"));
+                if !b.is_finite() {
+                    *b = previous;
+                }
+            });
+        }
+        let captured = hub.with_state(|state| {
+            self.sync_generation(state.data_generation());
+            if measure_visible {
+                self.measurement = Some(self.resolve_view(data_extent(state)));
+            }
+            capture(state, self, self.pinned_t.or(self.cursor_t))
+        });
         let frame = captured.into_frame(width as usize);
+        if let Some(message) = &self.link_status {
+            ui.label(message);
+        }
+        if let Some(time) = self.pinned_t {
+            ui.label(format!("Pinned cursor: {} s", format_value(time)));
+            if self.pinned_event.is_some() {
+                ui.weak("Readouts show only samples from the linked raw frame.");
+            }
+        }
         if frame.legend.is_empty() {
             ui.add_space(8.0);
             ui.label("No signals selected. Tick signals in the Signals panel to plot them.");
@@ -501,6 +781,12 @@ impl PlotState {
                 ui.label(&entry.title);
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));
+                if let Some((id, time)) = entry.sample {
+                    ui.weak(format!("sample {} s", format_value(time)));
+                    if ui.small_button("Inspect sample").clicked() {
+                        self.inspection = self.data_generation.map(|generation| (generation, id));
+                    }
+                }
                 if entry.freshness == Freshness::Stale {
                     ui.weak("stale");
                 }
@@ -522,6 +808,59 @@ impl PlotState {
                 }
             });
         }
+        if let Some((a, b)) = self.measurement {
+            ui.label(format!(
+                "A: {} s · B: {} s · Δt (B − A): {} s",
+                format_value(a),
+                format_value(b),
+                format_value(b - a)
+            ));
+            ui.weak("Retained samples only; arithmetic sample mean; delta = last − first.");
+            egui::CollapsingHeader::new("Measurement results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for (entry, result) in frame.legend.iter().zip(&frame.measurements) {
+                                ui.label(&entry.title);
+                                if let Some(stats) = result.statistics {
+                                    let delta = stats
+                                        .endpoint_difference
+                                        .map_or_else(|| "overflow".to_owned(), format_value);
+                                    ui.monospace(format!(
+                                        "n={} · min={} · max={} · mean={} · Δ={}",
+                                        stats.count,
+                                        format_value(stats.minimum),
+                                        format_value(stats.maximum),
+                                        format_value(stats.mean),
+                                        delta
+                                    ));
+                                } else {
+                                    ui.label("No valid samples in range");
+                                }
+                                if result.invalid > 0 {
+                                    ui.weak(format!("{} invalid samples excluded", result.invalid));
+                                }
+                                if result.outside_extent {
+                                    ui.weak("Range extends beyond retained sample extent");
+                                }
+                            }
+                        });
+                });
+            let counters = hub.counters();
+            if counters.queue_dropped_frames > 0
+                || counters.clock_mismatch > 0
+                || counters.out_of_order > 0
+                || counters.untimed > 0
+                || counters.series_limit > 0
+            {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Signal data is incomplete; see Signals counters.",
+                );
+            }
+        }
         let size = egui::vec2(
             ui.available_width().max(1.0),
             ui.available_height().max(MIN_PLOT_HEIGHT),
@@ -532,7 +871,34 @@ impl PlotState {
             Pos2::new(outer.right() - 4.0, outer.bottom() - BOTTOM_MARGIN),
         );
         self.interact(ui, &response, plot, frame.view);
-        paint(ui, plot, outer, &frame, self.lanes, self.cursor_t);
+        paint(
+            ui,
+            plot,
+            outer,
+            &frame,
+            self.lanes,
+            self.pinned_t.or(self.cursor_t),
+        );
+        if let Some((a, b)) = self.measurement {
+            let painter = ui.painter_at(plot);
+            let span = frame.view.1 - frame.view.0;
+            for (label, time) in [("A", a), ("B", b)] {
+                if (frame.view.0..=frame.view.1).contains(&time) {
+                    let x = plot.left() + ((time - frame.view.0) / span) as f32 * plot.width();
+                    painter.line_segment(
+                        [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                        Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                    );
+                    painter.text(
+                        Pos2::new(x, plot.bottom() - 3.0),
+                        Align2::CENTER_BOTTOM,
+                        label,
+                        FontId::monospace(12.0),
+                        ui.visuals().text_color(),
+                    );
+                }
+            }
+        }
         removed
     }
 
@@ -545,6 +911,11 @@ impl PlotState {
         let hover = response.hover_pos().filter(|pos| plot.contains(*pos));
         self.cursor_t = hover
             .map(|pos| view.0 + span * f64::from((pos.x - plot.left()) / plot.width().max(1.0)));
+        if response.clicked() && self.cursor_t.is_some() {
+            self.pinned_t = self.cursor_t;
+            self.pinned_event = None;
+            self.link_status = None;
+        }
         if let Some(pos) = hover {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -711,6 +1082,10 @@ mod tests {
 
     fn sample(t: f64, value: f64) -> Sample {
         Sample {
+            event_id: RawEventId {
+                source: canexus_core::SourceId::new(1),
+                sequence: 0,
+            },
             t,
             value,
             raw: StoredRaw::Unsigned(0),
@@ -819,6 +1194,7 @@ mod tests {
             view: (0.0, 10.0),
             legend: Vec::new(),
             windows: vec![(0, many)],
+            measurements: Vec::new(),
         }
         .into_frame(20)
         .traces
@@ -913,6 +1289,53 @@ mod tests {
     }
 
     #[test]
+    fn measurement_uses_inclusive_original_range_and_excludes_invalid_samples() {
+        let mut invalid = sample(3.0, 1000.0);
+        invalid.valid = false;
+        let samples = VecDeque::from([
+            sample(0.0, 999.0),
+            sample(1.0, 4.0),
+            sample(2.0, -2.0),
+            invalid,
+            sample(4.0, 8.0),
+            sample(5.0, 2.0),
+            sample(6.0, f64::NAN),
+            sample(7.0, -999.0),
+        ]);
+        let result = range_samples(&samples, (6.0, 1.0)).summarize();
+        let stats = result.statistics.unwrap();
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.minimum, -2.0);
+        assert_eq!(stats.maximum, 8.0);
+        assert_eq!(stats.mean, 3.0);
+        assert_eq!(stats.endpoint_difference, Some(-2.0));
+        assert_eq!(result.invalid, 2);
+        assert!(!result.outside_extent);
+
+        let empty = range_samples(&samples, (8.0, 9.0)).summarize();
+        assert!(empty.statistics.is_none());
+        assert!(empty.outside_extent);
+        let invalid = range_samples(&samples, (3.0, 3.0)).summarize();
+        assert!(invalid.statistics.is_none());
+        assert_eq!(invalid.invalid, 1);
+    }
+
+    #[test]
+    fn new_dataset_invalidates_measurement_and_hover_cursor() {
+        let mut store = StoreState::new(8);
+        let mut plot = PlotState::default();
+        plot.sync_generation(store.data_generation());
+        plot.measurement = Some((1.0, 2.0));
+        plot.cursor_t = Some(1.5);
+        plot.sync_generation(store.data_generation());
+        assert_eq!(plot.measurement, Some((1.0, 2.0)));
+        store.reset_data();
+        plot.sync_generation(store.data_generation());
+        assert!(plot.measurement.is_none());
+        assert!(plot.cursor_t.is_none());
+    }
+
+    #[test]
     fn nice_steps_and_value_formatting() {
         assert_eq!(nice_step(0.7), 1.0);
         assert_eq!(nice_step(1.5), 2.0);
@@ -928,5 +1351,136 @@ mod tests {
     fn palette_slots_are_distinct_within_the_selection_limit() {
         let colors: std::collections::HashSet<_> = (0..16).map(palette).collect();
         assert_eq!(colors.len(), 16);
+    }
+
+    #[test]
+    fn plot_session_reset_preserves_preferences_but_not_cursors() {
+        let preferences = PlotPreferences {
+            lanes: LaneMode::Lanes,
+            follow: false,
+            follow_window: 12.5,
+            bindings: Vec::new(),
+        };
+        let mut plot = PlotState::default();
+        plot.restore_preferences(&preferences);
+        plot.pinned_t = Some(1.0);
+        plot.measurement = Some((1.0, 2.0));
+        plot.view = Some((0.0, 2.0));
+        plot.reset_session();
+        assert_eq!(plot.preferences(), preferences);
+        assert!(plot.pinned_t.is_none());
+        assert!(plot.measurement.is_none());
+        assert!(plot.view.is_none());
+    }
+    #[test]
+    fn live_and_recorded_replay_have_identical_measurements_and_raw_identity() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary},
+            offline_source::{open_recording, OfflinePlayer, Progress, POLL_BATCH},
+            recording_fixtures::{frame, record},
+            signal_store::{FeedOrigin, SeriesMeta},
+        };
+        use canexus_core::recording::{
+            reader::CancelToken,
+            replay::{ReplayState, Speed},
+        };
+        use std::{
+            sync::Arc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let recording = record(dir.path(), 700, 8192);
+        let mut library = DbcLibrary::default();
+        let dbc_id = library.allocate_id();
+        let dbc = "BO_ 356 M: 3 X\n SG_ V : 0|8@1+ (0.5,-10) [-10|120] \"V\" X\n";
+        library
+            .add(
+                import_text(dbc_id, "fixture".into(), None, dbc, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        let slots = library.snapshot();
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&slots));
+            let can_id = CanId::standard(356).unwrap();
+            let message = slots[0].entry.message(can_id).unwrap();
+            state
+                .select(SeriesMeta::new(
+                    dbc_id.get(),
+                    can_id,
+                    &message.message,
+                    &message.message.signals[0],
+                ))
+                .unwrap();
+        });
+
+        let collect = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let samples = hub.with_state(|state| {
+                    state
+                        .series()
+                        .first()
+                        .map(|series| series.samples().iter().copied().collect::<Vec<_>>())
+                });
+                if let Some(samples) = samples.filter(|samples| samples.len() == 3) {
+                    return samples;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "decoder did not receive expected samples"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let live_frames: Vec<_> = (0..700).map(frame).collect();
+        hub.feed(FeedOrigin::Live).submit(&live_frames);
+        let live = collect();
+        let mut plot = PlotState {
+            measurement: Some((0.0, 0.7)),
+            ..PlotState::default()
+        };
+        let live_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
+        let live_stats = live_frame.measurements[0].statistics.unwrap();
+        assert_eq!(live_stats.count, 3);
+        assert_eq!(live_stats.minimum, 40.0);
+        assert_eq!(live_stats.maximum, 40.0);
+        assert_eq!(live_stats.mean, 40.0);
+        assert_eq!(live_stats.endpoint_difference, Some(0.0));
+
+        assert!(hub.set_active_origin(FeedOrigin::Replay));
+        let opened = open_recording(
+            &recording,
+            &CancelToken::new(),
+            &Arc::new(Progress::default()),
+        )
+        .unwrap();
+        let mut player = OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap();
+        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        for _ in 0..10_000 {
+            player.poll(Duration::ZERO);
+            if player.status(Duration::ZERO).state == ReplayState::Finished {
+                break;
+            }
+        }
+        assert_eq!(player.status(Duration::ZERO).state, ReplayState::Finished);
+        let replay = collect();
+        assert_eq!(
+            live, replay,
+            "sample times, raw values and source identities"
+        );
+        let replay_frame = hub.with_state(|state| build_frame(state, &plot, 20, None));
+        assert_eq!(replay_frame.measurements[0].statistics, Some(live_stats));
+        let event = frame(356);
+        plot.focus_frame(&hub, &event);
+        assert_eq!(plot.pinned_event, Some(event.id));
+        let linked = hub.with_state(|state| build_frame(state, &plot, 20, plot.pinned_t));
+        assert_eq!(linked.legend[0].sample.map(|(id, _)| id), Some(event.id));
+        assert_eq!(hub.counters().queue_dropped_frames, 0);
     }
 }

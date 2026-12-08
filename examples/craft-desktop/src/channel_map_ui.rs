@@ -12,7 +12,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
 };
 
@@ -21,6 +21,8 @@ use canexus_project::{
     ResolvedChannel,
 };
 use eframe::egui;
+
+use crate::hardware_source::ChannelRow;
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
 pub(crate) const KNOWN_BACKENDS: [&str; 4] = ["virtual", "socketcan", "pcan", "vector"];
@@ -154,13 +156,12 @@ enum Op {
     },
 }
 
-/// Worker outcome: the project key (built off the UI thread) and the map.
-type JobResult = Result<(ProjectKey, LocalChannelMap), MapError>;
+/// Worker outcome: resolved channel states for the immutable project snapshot.
+type JobResult = Result<Vec<ResolvedChannel>, MapError>;
 
-/// One queued store operation for the project file `project_file`.
+/// One queued store operation for the current project snapshot.
 struct Request {
-    project_file: PathBuf,
-    label: String,
+    project: Arc<LoadedProject>,
     op: Op,
 }
 
@@ -168,12 +169,17 @@ struct Request {
 /// store at `path`. Set/remove re-read the file first, so a concurrent edit by
 /// another instance is not lost wholesale (last writer wins per operation).
 fn run_op(path: &Path, request: &Request) -> JobResult {
-    let key = ProjectKey::from_project_file(&request.project_file)?;
+    let key = ProjectKey::from_project(&request.project)?;
     let mut map = LocalChannelMap::load(path)?;
     match &request.op {
         Op::Load => {}
         Op::Set { channel, selector } => {
-            map.set_mapping(&key, Some(&request.label), channel, selector.clone())?;
+            map.set_mapping(
+                &key,
+                Some(&request.project.definition.name),
+                channel,
+                selector.clone(),
+            )?;
             map.save(path)?;
         }
         Op::Remove { channel } => {
@@ -181,7 +187,15 @@ fn run_op(path: &Path, request: &Request) -> JobResult {
             map.save(path)?;
         }
     }
-    Ok((key, map))
+    // Resolution canonicalizes the project parent; keep that filesystem I/O
+    // on this worker as well, never in the UI poll.
+    let rows = map.resolve(&request.project)?;
+    if ProjectKey::from_project(&request.project)? != key {
+        return Err(MapError::InvalidKey(
+            "project location changed during mapping operation; reload project".into(),
+        ));
+    }
+    Ok(rows)
 }
 
 /// Editable text of one channel row.
@@ -207,6 +221,13 @@ impl Draft {
         }
     }
 
+    /// Populates only the editable draft from a concrete discovered endpoint.
+    fn select_vector(&mut self, row: &ChannelRow) {
+        self.backend = "vector".into();
+        self.device = row.device.device_id.to_string();
+        self.channel = format!("controller:{}", row.device.controller);
+    }
+
     /// Validated selector; an empty channel field means the whole device.
     pub(crate) fn selector(&self) -> Result<DeviceSelector, MapError> {
         let channel = self.channel.trim();
@@ -226,12 +247,12 @@ impl Draft {
 #[derive(Default)]
 pub(crate) struct ChannelMapUi {
     store_path: Option<PathBuf>,
-    project_file: Option<PathBuf>,
-    label: String,
+    project: Option<Arc<LoadedProject>>,
     generation: u64,
+    revision: u64,
     worker: Option<(u64, mpsc::Receiver<JobResult>)>,
     queued: Option<Request>,
-    map: Option<LocalChannelMap>,
+    loaded: bool,
     rows: Vec<DisplayRow>,
     drafts: BTreeMap<String, Draft>,
     message: Option<String>,
@@ -253,14 +274,31 @@ impl ChannelMapUi {
         self.worker.is_some() || self.queued.is_some()
     }
 
-    /// Current display rows.
-    #[cfg(test)]
+    /// Changes on every project load or submitted store edit.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Clears the current project without changing the persistent store.
+    /// The caller must wait for submitted mapping operations to finish.
+    pub(crate) fn close_project(&mut self) {
+        debug_assert!(!self.is_busy());
+        self.generation += 1;
+        self.revision += 1;
+        self.project = None;
+        self.loaded = false;
+        self.rows.clear();
+        self.drafts.clear();
+        self.message = None;
+        self.error = None;
+    }
+
+    /// Current saved mapping rows.
     pub(crate) fn rows(&self) -> &[DisplayRow] {
         &self.rows
     }
 
     /// Last error text.
-    #[cfg(test)]
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -275,17 +313,16 @@ impl ChannelMapUi {
     /// Nothing here touches the filesystem; the key is built on the worker.
     pub(crate) fn start_load(&mut self, project: &LoadedProject) {
         self.generation += 1;
-        self.map = None;
+        self.revision += 1;
+        self.loaded = false;
         self.rows.clear();
         self.drafts.clear();
         self.message = None;
         self.error = None;
-        self.label = project.definition.name.clone();
-        let file = project.instance.project_file().to_path_buf();
-        self.project_file = Some(file.clone());
+        let project = Arc::new(project.clone());
+        self.project = Some(Arc::clone(&project));
         self.queued = Some(Request {
-            project_file: file,
-            label: self.label.clone(),
+            project,
             op: Op::Load,
         });
         self.pump();
@@ -319,8 +356,8 @@ impl ChannelMapUi {
         self.worker = Some((self.generation, receiver));
     }
 
-    /// Polls the worker and re-resolves against `project`.
-    pub(crate) fn poll(&mut self, project: Option<&LoadedProject>) {
+    /// Polls the worker; no filesystem access takes place here.
+    pub(crate) fn poll(&mut self) {
         if let Some((generation, receiver)) = &self.worker {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -334,20 +371,20 @@ impl ChannelMapUi {
                 let current = *generation == self.generation;
                 self.worker = None;
                 if current {
-                    self.apply(result, project);
+                    self.apply(result);
                 }
             }
         }
         self.pump();
     }
 
-    fn apply(&mut self, result: JobResult, project: Option<&LoadedProject>) {
+    fn apply(&mut self, result: JobResult) {
         let path = self.store_path.clone().unwrap_or_default();
         match result {
-            Ok((_key, map)) => {
-                self.map = Some(map);
+            Ok(rows) => {
+                self.loaded = true;
                 self.error = None;
-                self.reresolve(project);
+                self.rebuild_rows(&rows);
             }
             Err(error) => self.error = Some(error_text(&error, &path)),
         }
@@ -355,44 +392,30 @@ impl ChannelMapUi {
 
     /// Rebuilds rows. A row whose mapping did not change keeps its draft, so
     /// unsaved edits of other channels survive a save.
-    fn reresolve(&mut self, project: Option<&LoadedProject>) {
-        let (Some(map), Some(project)) = (&self.map, project) else {
-            return;
-        };
-        match map.resolve(project) {
-            Ok(rows) => {
-                let previous: BTreeMap<String, Option<DeviceSelector>> = self
-                    .rows
-                    .iter()
-                    .map(|r| (r.name.clone(), r.selector.clone()))
-                    .collect();
-                let mut old_drafts = std::mem::take(&mut self.drafts);
-                self.rows = display_rows(&rows);
-                for row in &self.rows {
-                    let unchanged = previous.get(&row.name) == Some(&row.selector);
-                    let draft = match old_drafts.remove(&row.name) {
-                        Some(draft) if unchanged => draft,
-                        _ => Draft::from_selector(row.selector.as_ref()),
-                    };
-                    self.drafts.insert(row.name.clone(), draft);
-                }
-            }
-            Err(error) => {
-                self.rows.clear();
-                self.error = Some(format!("Cannot resolve channels: {error}"));
-            }
+    fn rebuild_rows(&mut self, rows: &[ResolvedChannel]) {
+        let previous: BTreeMap<String, Option<DeviceSelector>> = self
+            .rows
+            .iter()
+            .map(|r| (r.name.clone(), r.selector.clone()))
+            .collect();
+        let mut old_drafts = std::mem::take(&mut self.drafts);
+        self.rows = display_rows(rows);
+        for row in &self.rows {
+            let unchanged = previous.get(&row.name) == Some(&row.selector);
+            let draft = match old_drafts.remove(&row.name) {
+                Some(draft) if unchanged => draft,
+                _ => Draft::from_selector(row.selector.as_ref()),
+            };
+            self.drafts.insert(row.name.clone(), draft);
         }
     }
 
     fn submit(&mut self, op: Op) {
-        let Some(project_file) = self.project_file.clone() else {
+        let Some(project) = self.project.clone() else {
             return;
         };
-        self.queued = Some(Request {
-            project_file,
-            label: self.label.clone(),
-            op,
-        });
+        self.revision += 1;
+        self.queued = Some(Request { project, op });
         self.pump();
     }
 
@@ -432,7 +455,12 @@ impl ChannelMapUi {
     }
 
     /// Draws the mapping section.
-    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+    ) {
         ui.strong("Local channel mappings");
         ui.label(SAFETY_HINT);
         match &self.store_path {
@@ -459,7 +487,7 @@ impl ChannelMapUi {
             ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
-        let editable = self.map.is_some() && !busy;
+        let editable = self.loaded && !busy;
         let mut save = None;
         let mut remove = None;
         for row in &self.rows {
@@ -474,6 +502,17 @@ impl ChannelMapUi {
             });
             ui.horizontal_wrapped(|ui| {
                 if row.declared {
+                    let requires_fd =
+                        project
+                            .definition
+                            .channels
+                            .get(&row.name)
+                            .is_some_and(|definition| {
+                                definition.kind == canexus_project::ChannelKind::CanFd
+                            });
+                    ui.add_enabled_ui(editable && !devices.is_empty(), |ui| {
+                        vector_picker(ui, &row.name, draft, devices, requires_fd);
+                    });
                     backend_combo(ui, &row.name, &mut draft.backend);
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.device)
@@ -519,6 +558,49 @@ impl ChannelMapUi {
     }
 }
 
+/// Checks the same identity and capability conditions used by capture.
+fn selectable_vector(row: &ChannelRow, devices: &[ChannelRow], requires_fd: bool) -> bool {
+    (!requires_fd || row.device.supports_fd())
+        && devices
+            .iter()
+            .filter(|other| {
+                other.device.device_id == row.device.device_id
+                    && other.device.controller == row.device.controller
+            })
+            .count()
+            == 1
+}
+
+fn vector_picker(
+    ui: &mut egui::Ui,
+    logical: &str,
+    draft: &mut Draft,
+    devices: &[ChannelRow],
+    requires_fd: bool,
+) {
+    egui::ComboBox::from_id_salt(("channel-map-vector", logical))
+        .selected_text("Choose discovered Vector channel")
+        .show_ui(ui, |ui| {
+            for row in devices.iter().take(64) {
+                let selectable = selectable_vector(row, devices, requires_fd);
+                let label = row.label();
+                let result = ui.add_enabled_ui(selectable, |ui| {
+                    ui.selectable_label(
+                        draft.backend == "vector"
+                            && draft.device == row.device.device_id.to_string()
+                            && draft.channel == format!("controller:{}", row.device.controller),
+                        label,
+                    )
+                });
+                if result.inner.clicked() {
+                    draft.select_vector(row);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Choose an exact discovered endpoint, then Save mapping. Discover in Vector setup first.");
+}
+
 fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
     egui::ComboBox::from_id_salt(("channel-map-backend", channel))
         .selected_text(backend.as_str())
@@ -553,10 +635,10 @@ mod tests {
         canexus_project::load(&file).expect("project loads")
     }
 
-    fn settle(ui: &mut ChannelMapUi, project: &LoadedProject) {
+    fn settle(ui: &mut ChannelMapUi) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while ui.is_busy() {
-            ui.poll(Some(project));
+            ui.poll();
             assert!(Instant::now() < deadline, "worker timed out");
             thread::sleep(Duration::from_millis(2));
         }
@@ -566,6 +648,27 @@ mod tests {
         let draft = ui.draft_mut(channel).unwrap();
         draft.backend = backend.to_owned();
         draft.device = device.to_owned();
+    }
+
+    #[test]
+    fn discovered_vector_picker_sets_only_draft_and_rejects_ambiguous_or_incompatible_rows() {
+        let row = ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: 4711,
+                channel: 17,
+                controller: 2,
+                capabilities: 0,
+            },
+        };
+        let mut draft = Draft::default();
+        assert!(selectable_vector(&row, &[row], false));
+        assert!(!selectable_vector(&row, &[row], true));
+        assert!(!selectable_vector(&row, &[row, row], false));
+        draft.select_vector(&row);
+        assert_eq!(
+            draft.selector().unwrap(),
+            DeviceSelector::new("vector", "4711", Some("controller:2")).unwrap()
+        );
     }
 
     #[test]
@@ -627,22 +730,22 @@ mod tests {
         let store = sdir.path().join("nested").join(STORE_FILE);
         let mut ui = ChannelMapUi::new(Some(store.clone()));
         ui.start_load(&project);
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert!(ui.error().is_none());
         assert!(ui.rows().iter().all(|r| r.label == StateLabel::Unmapped));
 
         fill(&mut ui, "CAN1", "virtual", "v0");
         ui.save_mapping("CAN1");
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert!(store.is_file());
         assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
         // Same device on CAN2 is ambiguous for both.
         fill(&mut ui, "CAN2", "virtual", "v0");
         ui.save_mapping("CAN2");
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert!(ui.rows().iter().all(|r| r.label == StateLabel::Ambiguous));
         ui.remove_mapping("CAN2");
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
         assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
         // Nothing was written into the project directory.
@@ -656,7 +759,7 @@ mod tests {
         let store = sdir.path().join(STORE_FILE);
         let mut ui = ChannelMapUi::new(Some(store.clone()));
         ui.start_load(&project);
-        settle(&mut ui, &project);
+        settle(&mut ui);
         fill(&mut ui, "CAN1", "Bad Backend", "");
         ui.save_mapping("CAN1");
         assert!(!ui.is_busy());
@@ -673,7 +776,7 @@ mod tests {
             fs::write(&store, text).unwrap();
             let mut ui = ChannelMapUi::new(Some(store.clone()));
             ui.start_load(&project);
-            settle(&mut ui, &project);
+            settle(&mut ui);
             let error = ui.error().expect("load error").to_owned();
             assert!(error.contains("was not overwritten"), "{error}");
             assert!(error.contains(&store.display().to_string()), "{error}");
@@ -684,12 +787,12 @@ mod tests {
             let _ = fs::remove_file(&good);
             let mut ui = ChannelMapUi::new(Some(good.clone()));
             ui.start_load(&project);
-            settle(&mut ui, &project);
+            settle(&mut ui);
             assert!(ui.error().is_none());
             fs::write(&good, text).unwrap();
             fill(&mut ui, "CAN1", "virtual", "v0");
             ui.save_mapping("CAN1");
-            settle(&mut ui, &project);
+            settle(&mut ui);
             assert!(ui.error().unwrap().contains("was not overwritten"));
             assert_eq!(fs::read_to_string(&good).unwrap(), text);
         }
@@ -706,7 +809,7 @@ mod tests {
             .unwrap();
         let mut ui = ChannelMapUi::new(Some(store.clone()));
         ui.start_load(&project);
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert!(ui.error().unwrap().contains("exceeds"));
         assert!(ui.error().unwrap().contains("not overwritten"));
     }
@@ -728,13 +831,13 @@ mod tests {
         map.save(&store).unwrap();
         let mut ui = ChannelMapUi::new(Some(store));
         ui.start_load(&project);
-        settle(&mut ui, &project);
+        settle(&mut ui);
         let stale = ui.rows().iter().find(|r| r.name == "Gone").unwrap();
         assert_eq!(stale.label, StateLabel::Stale);
         // Saving another channel keeps the stale entry.
         fill(&mut ui, "CAN1", "virtual", "v0");
         ui.save_mapping("CAN1");
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert!(ui.rows().iter().any(|r| r.label == StateLabel::Stale));
     }
 
@@ -754,11 +857,11 @@ mod tests {
         let project = project(pdir.path());
         let mut ui = ChannelMapUi::new(Some(sdir.path().join(STORE_FILE)));
         ui.start_load(&project);
-        settle(&mut ui, &project);
+        settle(&mut ui);
         fill(&mut ui, "CAN2", "pcan", "unsaved");
         fill(&mut ui, "CAN1", "virtual", "v0");
         ui.save_mapping("CAN1");
-        settle(&mut ui, &project);
+        settle(&mut ui);
         assert_eq!(ui.rows()[0].label, StateLabel::Mapped);
         let draft = ui.draft_mut("CAN2").unwrap();
         assert_eq!(
@@ -787,7 +890,7 @@ mod tests {
         ui.start_load(&project_a); // worker for A is in flight
         ui.start_load(&project_b); // B is queued behind it, never two workers
         assert!(ui.is_busy());
-        settle(&mut ui, &project_b);
+        settle(&mut ui);
         let names: Vec<_> = ui.rows().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["OnlyB"]);
     }
