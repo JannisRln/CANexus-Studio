@@ -245,7 +245,8 @@ impl RecordingTap {
 }
 
 /// File format selected before a recording starts.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecordingFormat {
     /// Preserve original CAN timestamp and source metadata.
     #[default]
@@ -499,6 +500,27 @@ pub fn default_directory() -> PathBuf {
     std::env::temp_dir().join("canexus-recordings")
 }
 
+/// Parses the exact hexadecimal arbitration ID without consulting a capture.
+pub(crate) fn parse_recording_id(text: &str, extended: bool) -> Result<Option<CanId>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let value = u32::from_str_radix(digits, 16)
+        .map_err(|_| "Recording ID must be hexadecimal".to_owned())?;
+    let id = if extended {
+        CanId::extended(value)
+    } else {
+        u16::try_from(value).ok().and_then(CanId::standard)
+    };
+    id.map(Some)
+        .ok_or_else(|| "Recording ID exceeds the selected CAN ID width".to_owned())
+}
+
 /// Checks the output before creating any directories. Resolves existing path
 /// aliases so changing the recording destination during capture cannot bypass
 /// the independent temporary Trace history policy.
@@ -568,26 +590,8 @@ impl RecordingController {
 
     /// Validates the exact ID selection; blank means every ID.
     pub(crate) fn selected_filter(&self) -> Result<CanRecordingFilter, String> {
-        let text = self.filter_id.trim();
         let mut filter = self.filter;
-        filter.id = if text.is_empty() {
-            None
-        } else {
-            let digits = text
-                .strip_prefix("0x")
-                .or_else(|| text.strip_prefix("0X"))
-                .unwrap_or(text);
-            let value = u32::from_str_radix(digits, 16)
-                .map_err(|_| "Recording ID must be hexadecimal".to_owned())?;
-            Some(
-                if self.extended_id {
-                    CanId::extended(value)
-                } else {
-                    u16::try_from(value).ok().and_then(CanId::standard)
-                }
-                .ok_or_else(|| "Recording ID exceeds the selected CAN ID width".to_owned())?,
-            )
-        };
+        filter.id = parse_recording_id(&self.filter_id, self.extended_id)?;
         if filter
             .channel
             .is_some_and(|channel| !self.channels().contains(&channel.get()))
@@ -680,76 +684,80 @@ impl RecordingController {
         let spawned = thread::Builder::new()
             .name("recording-start".into())
             .spawn(move || {
-                let outcome = validate_output_directory(Path::new(&base), spill_directory.as_deref())
-                    .and_then(|()| {
-                        fs::create_dir_all(&base)
-                            .map_err(|error| format!("Cannot use output directory {base}: {error}"))
-                    })
-                    .and_then(|()| {
-                        let place = destination.display().to_string();
-                        let writer = match format {
-                            RecordingFormat::Pcapng => RollingRecorder::start(RollingConfig {
-                                directory: destination,
-                                interfaces: channels
-                                    .into_iter()
-                                    .map(|channel| PcapNgInterface {
-                                        source: SOURCE,
-                                        channel: ChannelId::new(channel),
-                                        clock,
-                                    })
-                                    .collect(),
-                                filter,
-                                rollover: settings.rollover,
-                                buffer_budget: budget,
-                                queue_batches: settings.queue_batches,
-                                max_events_per_batch: settings.max_events_per_batch,
+                let outcome =
+                    validate_output_directory(Path::new(&base), spill_directory.as_deref())
+                        .and_then(|()| {
+                            fs::create_dir_all(&base).map_err(|error| {
+                                format!("Cannot use output directory {base}: {error}")
                             })
-                            .map(Writer::Pcapng),
-                            RecordingFormat::Mdf4 => {
-                                // A single native capture clock, not a UTC or
-                                // cross-device synchronization assertion.
-                                let reference = generation.clock_epoch(CLOCK_DOMAIN);
-                                let routes = channels
-                                    .into_iter()
-                                    .map(|channel| Mdf4Route {
-                                        source: SOURCE,
-                                        channel: ChannelId::new(channel),
-                                        output_channel: ChannelId::new(channel),
-                                        calibration: ClockCalibration {
-                                            source: reference,
-                                            source_resolution: capture_clock.resolution,
-                                            reference,
-                                            anchor_tick: capture_clock.anchor_ticks,
-                                            anchor_ns: 0,
-                                            rate: capture_clock.resolution,
-                                            valid_ticks: capture_clock.anchor_ticks..=u64::MAX,
-                                            uncertainty_ns: 0,
-                                        },
-                                    })
-                                    .collect();
-                                RollingMdf4Recorder::start(RollingMdf4Config {
-                                    recording: Mdf4RecordingConfig {
-                                        destination,
-                                        generation,
-                                        reference,
-                                        routes,
-                                        filter,
-                                        buffer_budget: budget,
-                                        queue_batches: settings.queue_batches,
-                                        max_events_per_batch: settings.max_events_per_batch,
-                                    },
-                                    rollover: settings.rollover,
-                                })
-                                .map(Writer::Mdf4)
-                            }
-                        }
-                        .map_err(|error| format!("Cannot start recording in {place}: {error}"))?;
-                        Ok(ActiveRecorder {
-                            generation,
-                            writer,
-                            capture_error: None,
                         })
-                    });
+                        .and_then(|()| {
+                            let place = destination.display().to_string();
+                            let writer = match format {
+                                RecordingFormat::Pcapng => RollingRecorder::start(RollingConfig {
+                                    directory: destination,
+                                    interfaces: channels
+                                        .into_iter()
+                                        .map(|channel| PcapNgInterface {
+                                            source: SOURCE,
+                                            channel: ChannelId::new(channel),
+                                            clock,
+                                        })
+                                        .collect(),
+                                    filter,
+                                    rollover: settings.rollover,
+                                    buffer_budget: budget,
+                                    queue_batches: settings.queue_batches,
+                                    max_events_per_batch: settings.max_events_per_batch,
+                                })
+                                .map(Writer::Pcapng),
+                                RecordingFormat::Mdf4 => {
+                                    // A single native capture clock, not a UTC or
+                                    // cross-device synchronization assertion.
+                                    let reference = generation.clock_epoch(CLOCK_DOMAIN);
+                                    let routes = channels
+                                        .into_iter()
+                                        .map(|channel| Mdf4Route {
+                                            source: SOURCE,
+                                            channel: ChannelId::new(channel),
+                                            output_channel: ChannelId::new(channel),
+                                            calibration: ClockCalibration {
+                                                source: reference,
+                                                source_resolution: capture_clock.resolution,
+                                                reference,
+                                                anchor_tick: capture_clock.anchor_ticks,
+                                                anchor_ns: 0,
+                                                rate: capture_clock.resolution,
+                                                valid_ticks: capture_clock.anchor_ticks..=u64::MAX,
+                                                uncertainty_ns: 0,
+                                            },
+                                        })
+                                        .collect();
+                                    RollingMdf4Recorder::start(RollingMdf4Config {
+                                        recording: Mdf4RecordingConfig {
+                                            destination,
+                                            generation,
+                                            reference,
+                                            routes,
+                                            filter,
+                                            buffer_budget: budget,
+                                            queue_batches: settings.queue_batches,
+                                            max_events_per_batch: settings.max_events_per_batch,
+                                        },
+                                        rollover: settings.rollover,
+                                    })
+                                    .map(Writer::Mdf4)
+                                }
+                            }
+                            .map_err(|error| {
+                                format!("Cannot start recording in {place}: {error}")
+                            })?;
+                            Ok(ActiveRecorder {
+                                generation,
+                                writer,
+                                capture_error: None,
+                            })
+                        });
                 *lock(&slot) = Some(outcome);
             });
         self.state = match spawned {

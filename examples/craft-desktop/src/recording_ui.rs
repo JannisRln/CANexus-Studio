@@ -3,11 +3,12 @@
 //! Kept out of `main.rs`: the app only forwards `egui` rows and swaps the
 //! Trace snapshot source while an offline recording is open.
 
+mod preferences;
 mod recovery;
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
@@ -58,6 +59,9 @@ pub struct RecordingUi {
     recovery: recovery::RecoveryUi,
     settings_open: bool,
     recovery_open: bool,
+    preferences_store: Option<PathBuf>,
+    preferences_job: Option<mpsc::Receiver<std::io::Result<()>>>,
+    preferences_message: Option<String>,
     open_path: String,
     open_job: Option<OpenJob>,
     open_message: Option<String>,
@@ -77,12 +81,35 @@ impl RecordingUi {
     /// Creates the UI state with a fresh tap.
     #[must_use]
     pub fn new() -> Self {
+        let store = if cfg!(test) {
+            None
+        } else {
+            crate::workspace_layout::state_dir().map(|directory| directory.join("recording.json"))
+        };
+        Self::with_store(store)
+    }
+
+    fn with_store(store: Option<PathBuf>) -> Self {
         let tap = RecordingTap::new();
+        let mut controller = RecordingController::new(Arc::clone(&tap));
+        let mut preferences_message = None;
+        if let Some(path) = &store {
+            match preferences::Preferences::load(path) {
+                Ok(Some(saved)) => saved.apply(&mut controller),
+                Ok(None) => {}
+                Err(error) => {
+                    preferences_message = Some(format!("Recording settings could not be loaded: {error}"));
+                }
+            }
+        }
         Self {
-            controller: RecordingController::new(Arc::clone(&tap)),
+            controller,
             recovery: recovery::RecoveryUi::default(),
-            settings_open: false,
+            settings_open: preferences_message.is_some(),
             recovery_open: false,
+            preferences_store: store,
+            preferences_job: None,
+            preferences_message,
             tap,
             open_path: String::new(),
             open_job: None,
@@ -142,6 +169,7 @@ impl RecordingUi {
             || self.open_job.is_some()
             || self.controller.is_busy()
             || self.recovery.is_active()
+            || self.preferences_job.is_some()
     }
 
     /// Polls background work. Call once per UI frame.
@@ -155,6 +183,7 @@ impl RecordingUi {
         }
         self.controller.poll();
         self.recovery.poll();
+        self.poll_preferences();
         let mut change = None;
         let finished = self.open_job.as_ref().and_then(OpenJob::take_result);
         match finished {
@@ -445,10 +474,61 @@ impl RecordingUi {
                 );
                 ui.checkbox(&mut self.controller.extended_id, "Extended ID");
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Output directory");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.controller.directory_text)
+                        .desired_width(300.0),
+                );
+            });
+            let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
+            if ui
+                .add_enabled(enabled, egui::Button::new("Save recording settings"))
+                .clicked()
+            {
+                self.save_preferences();
+            }
         });
         if let Err(error) = self.controller.selected_filter() {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+        if let Some(message) = &self.preferences_message {
+            ui.label(message);
+        }
+    }
+
+    fn save_preferences(&mut self) {
+        let Some(path) = self.preferences_store.clone() else {
+            return;
+        };
+        let settings = preferences::Preferences::from_controller(&self.controller);
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("recording-preferences".into())
+            .spawn(move || {
+                let _ = sender.send(settings.save(&path));
+            }) {
+            Ok(_) => {
+                self.preferences_job = Some(receiver);
+                self.preferences_message = Some("Saving recording settings…".into());
+            }
+            Err(error) => {
+                self.preferences_message = Some(format!("Cannot save recording settings: {error}"));
+            }
+        }
+    }
+
+    fn poll_preferences(&mut self) {
+        let Some(job) = &self.preferences_job else {
+            return;
+        };
+        self.preferences_message = Some(match job.try_recv() {
+            Ok(Ok(())) => "Recording settings saved locally".into(),
+            Ok(Err(error)) => format!("Cannot save recording settings: {error}"),
+            Err(mpsc::TryRecvError::Disconnected) => "Recording settings worker stopped".into(),
+            Err(mpsc::TryRecvError::Empty) => return,
+        });
+        self.preferences_job = None;
     }
 
     /// Drops per-recording replay inputs so they cannot leak into another recording.
