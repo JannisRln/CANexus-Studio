@@ -891,9 +891,10 @@ impl ProjectPages {
     }
 
     pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String)> + '_ {
-        self.bindings.iter().filter_map(|binding| {
-            matches!(binding.view, View::Plot(_)).then(|| (binding.panel, binding.title().to_owned()))
-        })
+        self.bindings
+            .iter()
+            .filter(|binding| matches!(binding.view, View::Plot(_)))
+            .map(|binding| (binding.panel, binding.title().to_owned()))
     }
 
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {

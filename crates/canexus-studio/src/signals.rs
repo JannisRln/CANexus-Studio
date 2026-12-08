@@ -1711,8 +1711,19 @@ mod tests {
         );
         assert_eq!(workspace.selected_count(), 1);
         assert_eq!(workspace.project_graphics_preferences(), vec![(a, saved), (b, other)]);
+        workspace.inject_virtual_frames(5);
+        let hub = workspace.hub.as_ref().unwrap();
+        let retained = hub.with_state(|state| state.series()[0].len());
+        assert!(retained > 0);
+        workspace.project_graphics.as_mut().unwrap().target = Some(b);
+        workspace.select_by_name("DriveMode");
+        assert_eq!(workspace.selected_count(), 2);
+        let preferences = workspace.project_graphics_preferences();
+        assert_eq!(preferences[0].1.bindings.len(), 1);
+        assert_eq!(preferences[1].1.bindings.len(), 2);
         workspace.update_project_graphics(vec![(b, "B".into())], |panel| panel == b);
-        assert_eq!(workspace.selected_count(), 1);
+        assert_eq!(workspace.selected_count(), 2);
+        assert_eq!(workspace.hub.as_ref().unwrap().with_state(|state| state.series()[0].len()), retained);
         workspace.update_project_graphics(Vec::new(), |_| false);
         assert_eq!(workspace.selected_count(), 0);
     }

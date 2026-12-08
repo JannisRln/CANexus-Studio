@@ -293,6 +293,12 @@ impl Default for PlotState {
 
 impl PlotState {
     pub(crate) fn set_selection(&mut self, keys: HashSet<SignalKey>) {
+        if self.selection.as_ref() != Some(&keys) {
+            self.pinned_t = None;
+            self.pinned_event = None;
+            self.inspection = None;
+            self.link_status = None;
+        }
         self.selection = Some(keys);
     }
 
@@ -351,7 +357,12 @@ impl PlotState {
     pub fn focus_frame(&mut self, hub: &SignalHub, event: &Observed<CanFrame>) {
         hub.with_state(|state| {
             self.sync_generation(state.data_generation());
-            if let Some(time) = state.time_for_selected_event(event, |key| self.includes(key)) {
+            let time = if self.selection.is_some() {
+                state.time_for_selected_event(event, |key| self.includes(key))
+            } else {
+                state.time_for_event(event)
+            };
+            if let Some(time) = time {
                 let view = self.resolve_view(data_extent(state, self));
                 let span = view.1 - view.0;
                 self.follow = false;
@@ -1297,6 +1308,23 @@ mod tests {
         assert_eq!(frame.legend[0].readout, "9 %");
         assert_eq!(frame.legend[0].freshness, Freshness::Fresh);
         assert_eq!(frame.view.0, 0.0);
+
+        let first = frame.legend[0].key.clone();
+        let second = frame.legend[1].key.clone();
+        let mut a = PlotState::default();
+        let mut b = PlotState::default();
+        a.set_selection(HashSet::from([first.clone()]));
+        b.set_selection(HashSet::from([second.clone()]));
+        a.view = Some((0.1, 0.2));
+        a.follow = false;
+        let a_frame = build_frame(&state, &a, 50, None);
+        let b_frame = build_frame(&state, &b, 50, None);
+        assert_eq!(a_frame.legend.len(), 1);
+        assert_eq!(b_frame.legend.len(), 1);
+        assert_eq!(a_frame.legend[0].key, first);
+        assert_eq!(b_frame.legend[0].key, second);
+        assert_eq!(a_frame.view, (0.1, 0.2));
+        assert_ne!(a_frame.view, b_frame.view);
     }
 
     #[test]
