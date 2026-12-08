@@ -128,7 +128,10 @@ impl ProvenanceWriter {
         let destination = config.destination.join(NAME);
         let mut file = BufWriter::with_capacity(
             PROVENANCE_BUFFER_BYTES,
-            OpenOptions::new().write(true).create_new(true).open(&pending)?,
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pending)?,
         );
         file.write_all(MAGIC)?;
         file.write_all(&(data.len() as u32).to_le_bytes())?;

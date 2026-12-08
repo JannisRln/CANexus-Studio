@@ -381,7 +381,10 @@ impl RunIndex {
     pub fn build(directory: &Path, config: IndexConfig, cancel: &CancelToken) -> Result<Self> {
         let snap = snapshot(directory, config, cancel)?;
         let mut provenance = if snap.marker.provenance {
-            Some(super::provenance::ProvenanceReader::open(&snap.directory, snap.marker.recorded)?)
+            Some(super::provenance::ProvenanceReader::open(
+                &snap.directory,
+                snap.marker.recorded,
+            )?)
         } else {
             None
         };

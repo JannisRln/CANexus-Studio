@@ -20,7 +20,10 @@ use canexus_core::{
         RecordingPhase,
     },
     session::{CaptureSession, FlushClock, SessionConfig},
-    time::{correlation::ClockCalibration, ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    time::{
+        correlation::ClockCalibration, ClockDomainId, EventTimestamp, TimestampOrigin,
+        TimestampQuality, TimestampResolution,
+    },
     SourceId,
 };
 
@@ -33,10 +36,8 @@ impl Drop for Temp {
 
 #[test]
 fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
-    let root = Temp(std::env::temp_dir().join(format!(
-        "canexus-provenance-test-{}",
-        std::process::id()
-    )));
+    let root =
+        Temp(std::env::temp_dir().join(format!("canexus-provenance-test-{}", std::process::id())));
     fs::create_dir(&root.0).unwrap();
     let directory = root.0.join("run");
     let source = SourceId::new(1 << 40);
@@ -100,7 +101,10 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     let mut expected = Vec::new();
     for n in 0..8 {
         let event = Observed {
-            id: RawEventId { source, sequence: n },
+            id: RawEventId {
+                source,
+                sequence: n,
+            },
             channel,
             timestamp: EventTimestamp::new(
                 10 + n,
@@ -109,11 +113,23 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
                 TimestampOrigin::Hardware,
                 TimestampQuality::Uncorrelated,
             ),
-            direction: if n % 2 == 0 { EventDirection::Rx } else { EventDirection::Tx },
-            value: CanFrame::new(CanId::standard(0x123).unwrap(), CanFrameFlags::CLASSIC, 1, &[n as u8]).unwrap(),
+            direction: if n % 2 == 0 {
+                EventDirection::Rx
+            } else {
+                EventDirection::Tx
+            },
+            value: CanFrame::new(
+                CanId::standard(0x123).unwrap(),
+                CanFrameFlags::CLASSIC,
+                1,
+                &[n as u8],
+            )
+            .unwrap(),
         };
         input.submit(generation, event).unwrap();
-        recorder.try_submit(receiver.recv_timeout(wait).unwrap()).unwrap();
+        recorder
+            .try_submit(receiver.recv_timeout(wait).unwrap())
+            .unwrap();
         if event.direction == EventDirection::Rx {
             expected.push(event);
         }
@@ -126,7 +142,10 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     assert_eq!(recorder.finish(wait).phase, RecordingPhase::Complete);
     recorder.publish_completion().unwrap();
     assert_eq!(writer_budget.live_bytes(), 0);
-    assert_eq!(writer_budget.peak_bytes(), MDF4_RECORDING_BUFFER_BYTES + PROVENANCE_BUFFER_BYTES);
+    assert_eq!(
+        writer_budget.peak_bytes(),
+        MDF4_RECORDING_BUFFER_BYTES + PROVENANCE_BUFFER_BYTES
+    );
     let inventory = inspect_run(&directory, &AtomicBool::new(false)).unwrap();
     assert_eq!(inventory.state, RunState::Committed);
     assert!(inventory.marker.unwrap().provenance);
@@ -134,7 +153,10 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     assert!(inventory.sealed_segments > 1);
     let cancel = CancelToken::new();
     let cache = root.0.join("run.cnxmfi");
-    let config = IndexConfig { stride: 1, ..IndexConfig::default() };
+    let config = IndexConfig {
+        stride: 1,
+        ..IndexConfig::default()
+    };
     let index = RunIndex::build(&directory, config, &cancel).unwrap();
     index.save(&cache, &cancel).unwrap();
     let index = std::sync::Arc::new(RunIndex::load(&directory, &cache, config, &cancel).unwrap());
@@ -155,7 +177,12 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     drop(reader);
     let provenance = directory.join("mdf4-provenance.cnxp");
     fs::remove_file(provenance).unwrap();
-    assert_ne!(inspect_run(&directory, &AtomicBool::new(false)).unwrap().state, RunState::Committed);
+    assert_ne!(
+        inspect_run(&directory, &AtomicBool::new(false))
+            .unwrap()
+            .state,
+        RunState::Committed
+    );
     assert!(RunIndex::build(&directory, config, &cancel).is_err());
     session.stop();
 }

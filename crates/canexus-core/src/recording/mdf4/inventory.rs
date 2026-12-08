@@ -364,7 +364,8 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
                 && !provenance_pending
                 && marker.provenance == provenance_present
                 && (!marker.provenance
-                    || super::provenance::ProvenanceReader::open(directory, marker.recorded).is_ok())
+                    || super::provenance::ProvenanceReader::open(directory, marker.recorded)
+                        .is_ok())
                 && (!report.pending_marker || pending_counts == Some(marker))
         }) {
             RunState::Committed
