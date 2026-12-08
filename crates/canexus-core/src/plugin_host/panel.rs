@@ -4,9 +4,9 @@
 //! command dispatcher. Views never own a plugin runtime, capture feed,
 //! grant or toolkit object. The owner persists only local layout/view state.
 
-use super::{CommandBinding, Error as HostError, Handle, Host, Kind, Manifest};
+use super::{CommandBinding, Error as HostError, Handle, Host, Kind, Manifest, ServiceAccess};
 use crate::{
-    app_service::{AppService, ProjectHandle},
+    app_service::ProjectHandle,
     plugin_package::valid_id,
 };
 use serde::{Deserialize, Serialize};
@@ -129,7 +129,7 @@ pub struct Catalog {
 
 fn live_manifest<'project>(
     host: &Host<'project>,
-    service: &AppService,
+    service: &dyn ServiceAccess,
     project: ProjectHandle,
     handle: Handle,
 ) -> Result<Manifest<'project>, Error> {
@@ -219,7 +219,7 @@ impl Catalog {
     /// command dispatcher used for every other plugin command.
     pub fn query(
         host: &mut Host<'_>,
-        service: &mut AppService,
+        service: &mut dyn ServiceAccess,
         instance: Handle,
     ) -> Result<Self, Error> {
         let project = host.project;
@@ -473,7 +473,7 @@ impl Workspace {
     pub fn bind(
         &mut self,
         host: &Host<'_>,
-        service: &AppService,
+        service: &dyn ServiceAccess,
         id: &str,
         catalog: &Catalog,
     ) -> Result<ViewToken, Error> {
@@ -593,7 +593,7 @@ impl Workspace {
     }
 
     /// Drop invalid presentation bindings, not saved records or runtimes.
-    pub fn prune(&mut self, host: &Host<'_>, service: &AppService) -> usize {
+    pub fn prune(&mut self, host: &Host<'_>, service: &dyn ServiceAccess) -> usize {
         let mut count = 0;
         for entry in self.entries.values_mut() {
             if let Some(bound) = &entry.bound {
@@ -612,7 +612,7 @@ impl Workspace {
     pub fn invoke(
         &mut self,
         host: &mut Host<'_>,
-        service: &mut AppService,
+        service: &mut dyn ServiceAccess,
         token: ViewToken,
         control_id: &str,
     ) -> Result<Reply, Error> {
