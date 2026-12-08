@@ -179,3 +179,61 @@ fn independent_project_files_load_their_own_layouts() {
     assert_eq!(std::fs::read_to_string(a).unwrap(), first);
     assert_eq!(std::fs::read_to_string(b).unwrap(), second);
 }
+
+#[test]
+fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
+    use canexus_project::{WorkspaceEdit, WorkspaceSaveOutcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canexus.toml");
+    let original = "\u{feff}# Project comment\nschema_version = 1\nextra = \"kept\"\n[project]\nname = 'ECU' # name comment\n";
+    std::fs::write(&path, original).unwrap();
+    let mut edit = WorkspaceEdit::open(&path).unwrap();
+    assert_eq!(edit.save(None).unwrap(), WorkspaceSaveOutcome::Unchanged);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    let model = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    assert_eq!(
+        edit.save(Some(&model)).unwrap(),
+        WorkspaceSaveOutcome::Updated
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with('\u{feff}'));
+    assert!(saved.contains("# Project comment"));
+    assert!(saved.contains("extra = \"kept\""));
+    assert!(saved.contains("name = 'ECU' # name comment"));
+    assert_eq!(WorkspaceEdit::open(&path).unwrap().workspace(), Some(&model));
+    assert_eq!(
+        edit.save(Some(&model)).unwrap(),
+        WorkspaceSaveOutcome::Unchanged
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+    assert_eq!(edit.save(None).unwrap(), WorkspaceSaveOutcome::Updated);
+    assert!(WorkspaceEdit::open(&path).unwrap().workspace().is_none());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("# name comment"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn explicit_save_refuses_stale_or_unsupported_manifests() {
+    use canexus_project::{WorkspaceEdit, WorkspaceSaveError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canexus.toml");
+    std::fs::write(&path, PROJECT).unwrap();
+    let mut edit = WorkspaceEdit::open(&path).unwrap();
+    let changed = format!("{PROJECT}# external edit\n");
+    std::fs::write(&path, &changed).unwrap();
+    let model = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    assert!(matches!(
+        edit.save(Some(&model)),
+        Err(WorkspaceSaveError::Conflict)
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+
+    let unsupported = format!("{PROJECT}\n[workspace]\nschema_version = 2\n");
+    std::fs::write(&path, &unsupported).unwrap();
+    assert!(WorkspaceEdit::open(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unsupported);
+}

@@ -18,6 +18,7 @@ mod parse;
 mod plugin_requirements;
 mod revision;
 mod workspace;
+mod workspace_save;
 
 use std::fmt;
 use std::fs;
@@ -52,6 +53,8 @@ pub use workspace::{
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition, WorkspacePage,
     MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
 };
+
+pub use workspace_save::{WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome};
 
 /// Largest accepted project file in bytes (1 MiB).
 pub const MAX_PROJECT_FILE_BYTES: u64 = 1_048_576;
@@ -318,6 +321,11 @@ pub fn resolve_resources(
 /// rejected instead of being completed from the process working directory.
 /// Only regular files are read (no blocking on FIFOs or devices).
 pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
+    let text = read_project_text(path)?;
+    load_str(path, &text)
+}
+
+fn read_project_text(path: &Path) -> Result<String, LoadError> {
     ProjectInstance::new(path)?;
     let io_error = |error: io::Error| LoadError::Io {
         kind: error.kind(),
@@ -351,8 +359,7 @@ pub fn load(path: &Path) -> Result<LoadedProject, LoadError> {
             limit: MAX_PROJECT_FILE_BYTES,
         });
     }
-    let text = String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)?;
-    load_str(path, &text)
+    String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)
 }
 
 /// Loads project text already obtained by the caller (for example an

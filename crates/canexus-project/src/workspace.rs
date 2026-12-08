@@ -287,10 +287,10 @@ fn visit<'a>(
     if depth > MAX_DEPTH || !visited.insert(id) {
         return Err(invalid("dock cycle, shared node or excessive depth"));
     }
-    match nodes
+    let node = *nodes
         .get(id)
-        .ok_or_else(|| invalid("unknown dock node reference"))?
-    {
+        .ok_or_else(|| invalid("unknown dock node reference"))?;
+    match node {
         DockNode::Tabs {
             widgets: tabs,
             active,
