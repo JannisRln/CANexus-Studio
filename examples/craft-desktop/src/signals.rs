@@ -862,7 +862,7 @@ impl SignalWorkspace {
     }
 
     /// Takes an explicit request to inspect a raw sample.
-    pub fn take_inspection(&mut self) -> Option<RawEventId> {
+    pub fn take_inspection(&mut self) -> Option<(u64, RawEventId)> {
         self.plot.take_inspection(self.hub.as_ref()?)
     }
 
