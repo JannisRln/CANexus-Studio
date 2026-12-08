@@ -100,6 +100,66 @@ must be verified separately.
   identity includes `transmit_capable`, so a listen-only and a transmit-capable
   open of one device channel need separate grants.
 
+## Contract v2 (core, DEV-DEC-021)
+
+Additive over v1; `SERVICE_VERSION` stays 1 because every v1 command, grant and
+reply is unchanged and plugin-host code compiles unchanged. The one
+behavioural change is that `connect` refuses the external kinds `Mcp` and
+`Assistant` (see adapters below).
+
+- **Permission classes.** Read (discover, health, receive, `QueryTrace`,
+  `ProjectInfo`), capture control (start, stop) and active operations
+  (`ArmTransmit`, `Transmit`, `DiagnosticRequest`, `CalibrationWrite`, each
+  per `TxEndpoint` and session). `Permission::SafetyStop` only labels the
+  descriptor of disarm and stop-all; it can never be granted.
+- **TX authority.** `Command::ArmTransmit`, `DisarmTransmit` and `StopAllTx`
+  (plus owner `stop_all_tx`). Arming needs an exact, session-generation-bound
+  `ArmTransmit(endpoint)` approval granted by the owner; the host applies it
+  through the `TxAuthority` hook (like `PhysicalStarter`), so the service is
+  the only arming path for entry points that adopt it. Existing scheduler and
+  hardware-bridge checks remain a second gate. Disarm and stop-all need no
+  grant, work for every live client of the project, are never rate limited and
+  disarm idempotently, even for a stopped session. A disarm also drops the
+  endpoint's approvals, so re-arming needs a new owner approval. Active
+  operations (`begin_operation` with an active permission) additionally need the
+  endpoint to be armed. Listen-only physical endpoints cannot be approved.
+- **Approvals.** `active_approvals()` lists client, origin, session,
+  generation, endpoint, permission, `since` and whether it is armed. They live
+  in memory only and are never persisted or inherited. They are revoked on
+  session stop, project close, client expiry/disconnect/lease loss
+  (`sweep_expired`, also run by dispatch and connect), stale generation, explicit
+  revoke and disarm; automatic revocations are audited as `ApprovalRevoked`.
+  Arm, disarm, stop-all and every refusal use the existing three audit rings.
+- **Client kinds.** Gui, Cli, Script and Macro may hold active approvals when
+  the owner grants them; Plugin, Mcp and Assistant are refused at grant time and
+  at dispatch.
+- **Async operations.** `begin_operation`, `start_operation`,
+  `complete_operation`/`fail_operation`, `cancel_operation`,
+  `operation_status`. States are pending, running, done, failed, cancelled.
+  Authorization (live client, exact scope generation, exact grant, armed
+  endpoint) is re-checked at begin, at dispatch and at delivery; a revoked
+  approval rejects dispatch, and a result tagged with another scope, delivered
+  after session stop, revocation or cancellation is rejected and dropped.
+  The registry keeps at most 256 records and 16 KiB per result.
+- **Queries.** `QueryTrace` (range, after/before anchor, newest; page capped at
+  256 rows, row data capped at 64 bytes, `next_after` cursor) and `ProjectInfo`
+  (at most 256 resources, bounded strings, live session handles). Both are
+  served by host `TraceProvider` and `ProjectInfoProvider`, without desktop
+  dependencies, and are tagged with the session generation.
+- **Adapters and limits.** `Authenticator` is called by
+  `connect_authenticated` for `Mcp`/`Assistant`; without an installed
+  authenticator, with bad or oversize (over 4 KiB) credentials, or via plain
+  `connect`, the client is denied with `Unauthenticated` and a `ConnectDenied`
+  audit entry. Each client has `ClientLimits` (in-flight operations and a
+  fixed-window command cap; stricter defaults for external kinds, hard
+  ceilings 64 operations and 10000 commands per 10 ms to 60 s window), set only
+  by the owner.
+- **Acceptance fixtures** (`crates/canexus-core/tests/app_service.rs`, virtual
+  fixture): equivalent arm from Gui and Cli with equal audit trails, stale
+  async results, revocation at dispatch and delivery, disarm and stop-all
+  always allowed, plugin/MCP denied, unauthenticated MCP denied, limits,
+  approvals listing and no persistence across a restart.
+
 ## Known gaps (independent review)
 
 - The device open still runs in the desktop worker after the service start,
@@ -111,17 +171,25 @@ must be verified separately.
   refused before any driver load or worker spawn. The service itself still
   does not own the driver handle. Hardware discovery and TX arming are not
   service commands.
+- Pending after contract v2 core (follow-up desktop-migration agent): the
+  desktop, CLI, script, macro and plugin entry points do not yet arm through
+  the service (the desktop still uses its own `TxCommand::Arm`), no concrete
+  `TxAuthority`, `TraceProvider` or `ProjectInfoProvider` is wired, and the
+  service-owned driver handle is not done. The statement above that TX arming
+  is not a service command is superseded by contract v2 for adopting callers.
+  No MCP transport exists; `Authenticator` is only the contract hook. The
+  async registry has no worker pool: the host runs workers and delivers
+  results. Rate limiting is per client, not global.
 - Audit is volatile and in-process; the rejected ring can still lose old
   rejected entries under a flood (counted, not hidden).
 - Expired clients are purged lazily on `connect`; dispatch already denies them.
 
 ## Remaining DEV-017 acceptance
 
-Agree the broader command-permission decision (including inspectable, exact
-active-operation approvals), implement bounded Trace/project query services
-and async operation handles, and migrate remaining GUI/script/plugin/macro
+The command-permission decision (DEV-DEC-021), bounded query services, async
+operation handles, approvals, adapter authentication and limits are implemented
+in the core (contract v2). Still open: migrate remaining GUI/script/plugin/macro
 commands and active TX/diagnostic/calibration entry points to the shared
 boundary without replacing existing scheduler checks. Demonstrate equivalent
-actions from actual independent entry points, stale async results and revocation
-at dispatch; add external adapter authentication and resource limits before
-MCP. DEV-018..021 remain separate and no full requirement is marked Verified.
+actions from actual independent entry points (core fixtures exist; real GUI/CLI
+adoption is pending) and wire the host providers before MCP. DEV-018..021 remain separate and no full requirement is marked Verified.
