@@ -3052,7 +3052,7 @@ impl eframe::App for App {
                 let outcome = match request.kind {
                     trigger_host::LoggingKind::Start => self
                         .recording
-                        .trigger_start(capture_running, recorder_budget.clone()),
+                        .trigger_start(capture_running, recorder_budget.clone(), request.origin.at),
                     trigger_host::LoggingKind::Stop => self.recording.trigger_stop(),
                 };
                 self.trigger.report_logging(request, outcome);

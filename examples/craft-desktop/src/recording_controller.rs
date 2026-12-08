@@ -7,6 +7,9 @@
 //! Starting, failing or stopping a recording never changes what the capture
 //! worker appends to the RAM Trace history.
 
+#[path = "recording_controller/start_buffer.rs"]
+mod start_buffer;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -45,6 +48,8 @@ pub(crate) const CLOCK_DOMAIN: ClockDomainId = ClockDomainId::new(1);
 pub(crate) const CHANNELS: [u32; 2] = [0, 1];
 /// Upper bound for the recorder drain wait on the finalizer thread.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum batches pinned by prehistory, startup and the live writer.
+pub(crate) const RECORDING_HEADROOM_BATCHES: usize = start_buffer::PRE_BATCHES + 64 + 1;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -67,6 +72,7 @@ fn unix_ns_now() -> u64 {
 #[derive(Default)]
 pub struct RecordingTap {
     recorder: Mutex<Option<ActiveRecorder>>,
+    buffering: Mutex<start_buffer::StartBuffer>,
     generation: Mutex<Option<Generation>>,
     spill_directory: Mutex<Option<PathBuf>>,
     /// Unix nanoseconds of tick 0 of the capture clock; zero when not capturing.
@@ -115,6 +121,7 @@ impl RecordingTap {
     pub fn reset_epoch(&self) {
         self.epoch_unix_ns.store(0, Ordering::SeqCst);
         *lock(&self.generation) = None;
+        lock(&self.buffering).reset();
         *lock(&self.spill_directory) = None;
         self.observed_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
@@ -192,10 +199,13 @@ impl RecordingTap {
     /// Never blocks on disk. Admission failure fences the recorder, which the
     /// controller reports; the capture path ignores it by design.
     pub fn submit(&self, delivery: &CaptureBatch) {
-        if let Some(recorder) = lock(&self.recorder).as_mut() {
+        let mut active = lock(&self.recorder);
+        if let Some(recorder) = active.as_mut() {
             if recorder.generation == delivery.generation {
                 recorder.writer.submit(delivery);
             }
+        } else {
+            lock(&self.buffering).offer(delivery);
         }
     }
 
@@ -203,12 +213,20 @@ impl RecordingTap {
     ///
     /// Only increases observed while a recorder is installed are charged to it.
     pub fn note_loss(&self, generation: Generation, total: u64) {
+        let current = lock(&self.generation);
+        if *current != Some(generation) {
+            return;
+        }
         let mut active = lock(&self.recorder);
         let previous = self.observed_loss.swap(total, Ordering::SeqCst);
         if total > previous {
             if let Some(recorder) = active.as_mut() {
                 if recorder.generation == generation {
                     recorder.writer.report_upstream_loss(total - previous);
+                }
+            } else if let Some(pending) = &mut lock(&self.buffering).pending {
+                if pending.generation == generation && pending.accepting {
+                    pending.lost = pending.lost.saturating_add(total - previous);
                 }
             }
         }
@@ -224,12 +242,51 @@ impl RecordingTap {
         }
     }
 
-    fn install(&self, recorder: ActiveRecorder) -> Option<ActiveRecorder> {
+    fn begin_start(
+        &self,
+        generation: Generation,
+        trigger_at: Option<Duration>,
+        queue_batches: usize,
+    ) -> Option<(usize, Option<String>)> {
+        let current = lock(&self.generation);
+        let active = lock(&self.recorder);
+        if *current != Some(generation) || active.is_some() {
+            return None;
+        }
+        Some(lock(&self.buffering).begin(generation, trigger_at, queue_batches))
+    }
+
+    fn cancel_start(&self) {
+        lock(&self.buffering).pending = None;
+    }
+
+    fn fence_start(&self) {
+        let _active = lock(&self.recorder);
+        if let Some(pending) = &mut lock(&self.buffering).pending {
+            pending.accepting = false;
+        }
+    }
+
+    fn install(&self, mut recorder: ActiveRecorder) -> Option<ActiveRecorder> {
         let generation = lock(&self.generation);
-        if *generation != Some(recorder.generation) {
+        let mut active = lock(&self.recorder);
+        let pending = lock(&self.buffering).pending.take();
+        if *generation != Some(recorder.generation) || active.is_some() {
             return Some(recorder);
         }
-        *lock(&self.recorder) = Some(recorder);
+        let Some(pending) = pending.filter(|pending| pending.generation == recorder.generation) else {
+            return Some(recorder);
+        };
+        // One lock fences the hand-off from buffered capture to the live
+        // recorder. The new writer's queue is sized for this entire prefix.
+        // Submission is bounded and never performs disk I/O.
+        for delivery in pending.batches {
+            recorder.writer.submit(&delivery);
+        }
+        if pending.lost > 0 {
+            recorder.writer.report_upstream_loss(pending.lost);
+        }
+        *active = Some(recorder);
         None
     }
 
@@ -487,6 +544,7 @@ pub struct RecordingController {
     pub(crate) filter: CanRecordingFilter,
     pub(crate) filter_id: String,
     pub(crate) extended_id: bool,
+    pub(crate) pretrigger_notice: Option<String>,
     state: State,
     runs: u32,
     /// A stop arrived while the recorder was still starting: applied as soon
@@ -565,6 +623,7 @@ impl RecordingController {
             filter: CanRecordingFilter::default(),
             filter_id: String::new(),
             extended_id: false,
+            pretrigger_notice: None,
             state: State::Idle,
             runs: 0,
             stop_when_started: false,
@@ -574,6 +633,18 @@ impl RecordingController {
     /// Available recording channels, independent of Trace view selection.
     pub(crate) fn channels(&self) -> Vec<u32> {
         self.tap.channels()
+    }
+
+    /// Requested pre-trigger history duration (zero disables extra history).
+    pub(crate) fn pretrigger_seconds(&self) -> u64 {
+        lock(&self.tap.buffering).seconds()
+    }
+
+    /// Changes the pre-trigger history for future firings only.
+    pub(crate) fn set_pretrigger_seconds(&mut self, seconds: u64) {
+        if !self.is_busy() {
+            lock(&self.tap.buffering).configure(seconds);
+        }
     }
 
     /// The policy for the next run (immutable while recording).
@@ -629,9 +700,20 @@ impl RecordingController {
     /// filesystem. Failures end in a failed view; the live capture is never
     /// touched.
     pub fn start(&mut self, budget: BatchBudget) {
+        self.start_inner(budget, None);
+    }
+
+    /// Triggered start includes the configured retained prehistory and
+    /// captures arrivals while the asynchronous writer is being opened.
+    pub fn start_triggered(&mut self, budget: BatchBudget, fired_at: Duration) {
+        self.start_inner(budget, Some(fired_at));
+    }
+
+    fn start_inner(&mut self, budget: BatchBudget, trigger_at: Option<Duration>) {
         if self.is_busy() {
             return;
         }
+        self.pretrigger_notice = None;
         let failed = |message: String| State::Done {
             directory: None,
             counters: Counters::default(),
@@ -675,7 +757,17 @@ impl RecordingController {
             anchor_unix_ns,
         };
         let channels = self.tap.channels();
-        let settings = self.settings;
+        let mut settings = self.settings;
+        let Some((queue_batches, notice)) = self.tap.begin_start(
+            generation,
+            trigger_at,
+            settings.queue_batches,
+        ) else {
+            self.state = failed("Capture changed before recording start".into());
+            return;
+        };
+        settings.queue_batches = queue_batches;
+        self.pretrigger_notice = notice;
         let format = self.format;
         let destination = directory.clone();
         let spill_directory = lock(&self.tap.spill_directory).clone();
@@ -762,7 +854,10 @@ impl RecordingController {
             });
         self.state = match spawned {
             Ok(_) => State::Starting { directory, result },
-            Err(error) => failed(format!("Cannot start recording worker: {error}")),
+            Err(error) => {
+                self.tap.cancel_start();
+                failed(format!("Cannot start recording worker: {error}"))
+            }
         };
     }
 
@@ -772,6 +867,7 @@ impl RecordingController {
     /// by [`Self::poll`] as soon as the recorder is up, so it is never lost.
     pub fn stop(&mut self) {
         if self.is_starting() {
+            self.tap.fence_start();
             self.stop_when_started = true;
             return;
         }
@@ -847,6 +943,7 @@ impl RecordingController {
                         }
                     }
                     Some(Err(message)) => {
+                        self.tap.cancel_start();
                         self.stop_when_started = false;
                         self.state = State::Done {
                             directory: None,
@@ -1064,6 +1161,91 @@ mod tests {
         fs::create_dir(&cache).unwrap();
         std::os::unix::fs::symlink(&cache, &alias).unwrap();
         assert!(validate_output_directory(&alias.join("new"), Some(&cache)).is_err());
+    }
+
+    #[test]
+    fn triggered_start_records_five_seconds_and_buffers_while_opening() {
+        use canexus_core::{
+            can::{CanFrame, CanFrameFlags},
+            event::{EventDirection, Observed, RawEventId},
+            ingest::{BoundedIngest, IngestConfig},
+            recording::{reader::PcapNgReader, recovery::inspect_run},
+            session::{CaptureSession, FlushClock, SessionConfig},
+            time::{EventTimestamp, TimestampOrigin, TimestampQuality},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let tap = RecordingTap::new();
+        let mut controller = RecordingController::new(Arc::clone(&tap));
+        controller.directory_text = temp.path().display().to_string();
+        controller.set_pretrigger_seconds(5);
+        let config = IngestConfig::new(1, 4, 1).unwrap();
+        let bytes = BoundedIngest::<CanFrame>::batch_bytes(config).unwrap();
+        let session = CaptureSession::start(
+            SessionConfig {
+                ingest: config,
+                flush_after: Duration::from_millis(1),
+                stop_grace: LIMIT,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(bytes * 32),
+            &[SOURCE],
+        ).unwrap();
+        let input = session.input();
+        let generation = input.generation();
+        tap.set_generation(generation);
+        tap.set_epoch(1_700_000_000_000_000_000);
+        let resolution = TimestampResolution::new(1, 1).unwrap();
+        tap.set_clock(CaptureClock { anchor_ticks: 0, resolution });
+        let receiver = session.subscribe(SOURCE, 4).unwrap();
+        let deliver = |n: u64| {
+            let frame = Observed {
+                id: RawEventId { source: SOURCE, sequence: n },
+                channel: ChannelId::new(0),
+                timestamp: EventTimestamp::new(
+                    n * 1_000_000_000,
+                    CLOCK_DOMAIN,
+                    resolution,
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                direction: EventDirection::Rx,
+                value: CanFrame::new(CanId::standard(0x123).unwrap(), CanFrameFlags::CLASSIC, 1, &[n as u8]).unwrap(),
+            };
+            input.submit(generation, frame).unwrap();
+            tap.submit(&receiver.recv_timeout(LIMIT).unwrap());
+        };
+        for n in 0..=6 {
+            deliver(n);
+        }
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0, "armed history writes nothing");
+        controller.start_triggered(
+            ResourceManager::new(manual_profile(16).unwrap()).recorder_budget(),
+            Duration::from_secs(6),
+        );
+        // No controller poll: these arrivals must enter the startup hand-off.
+        deliver(7);
+        deliver(8);
+        controller.stop();
+        deliver(9); // The stop fence must exclude this observation.
+        wait_until("triggered recording finalized", || {
+            controller.poll();
+            matches!(controller.view().phase, RecordingPhaseView::Complete | RecordingPhaseView::Failed)
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+        assert!(controller.pretrigger_notice.as_ref().is_some_and(|notice| !notice.contains("truncated")));
+        let directory = view.directory.unwrap();
+        let report = inspect_run(&directory, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(report.sealed_packets, 8);
+        let mut reader = PcapNgReader::new(fs::File::open(directory.join("segment-00000000000000000001.pcapng")).unwrap());
+        let mut sequences = Vec::new();
+        while let Some(row) = reader.next_frame().unwrap() {
+            sequences.push(row.observed.id.sequence);
+        }
+        assert_eq!(sequences, (1..=8).collect::<Vec<_>>());
+        tap.reset_epoch();
+        session.stop();
     }
 
     #[test]

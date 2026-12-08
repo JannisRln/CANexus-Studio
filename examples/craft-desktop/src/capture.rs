@@ -5,7 +5,7 @@ use crate::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
         HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
     },
-    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN},
+    recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
     signal_store::SignalFeed,
     trigger_actions::{dispatch, LoggingQueue},
@@ -2057,7 +2057,7 @@ fn run(
         }
         _ => 0,
     };
-    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches)
+    let headroom = (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
         .checked_mul(batch_bytes)
         .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
@@ -4221,7 +4221,7 @@ mod tests {
             for request in link.take_logging() {
                 let outcome = match request.kind {
                     LoggingKind::Start => {
-                        recording.trigger_start(true, Some(manager.recorder_budget()))
+                        recording.trigger_start(true, Some(manager.recorder_budget()), request.origin.at)
                     }
                     LoggingKind::Stop => recording.trigger_stop(),
                 };
@@ -4235,7 +4235,7 @@ mod tests {
         // A later firing while recording is ignored with a note.
         wait_until("an ignored second start", || {
             for request in link.take_logging() {
-                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()));
+                let outcome = recording.trigger_start(true, Some(manager.recorder_budget()), request.origin.at);
                 link.send(TriggerCommand::LoggingOutcome { request, outcome })
                     .unwrap();
                 applied.push(outcome);
@@ -4342,7 +4342,7 @@ mod tests {
         .unwrap();
         wait_until("capture epoch", || recording.tap().epoch().is_some());
         assert_eq!(
-            recording.trigger_start(true, Some(manager.recorder_budget())),
+            recording.trigger_start(true, Some(manager.recorder_budget()), Duration::ZERO),
             LoggingOutcome::StartRequested
         );
         // No tick yet: the recorder is still starting.
