@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     io,
     mem::size_of,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -23,6 +24,11 @@ use canexus_core::{
     ingest::{
         BatchBudget, BoundedIngest, BudgetedBytes, IngestConfig, IngestError, MemoryProfile,
         PayloadError, ResourceManager, SharedBatch,
+    },
+    plugin_host::{
+        capture::{Batch, Delivery, Poll},
+        Capabilities, Context, Error, Fault, Host, Kind, Limits, Manifest, Requirement, Runtime,
+        CONTRACT_VERSION,
     },
     recording::{Recorder, RecordingFailure, RecordingPhase, RecordingWriter},
     session::{
@@ -500,4 +506,186 @@ fn ethernet_capture_is_read_only_and_disabled_provider_never_gets_a_grant() {
     );
     let session = start(&mut service, client, project, ProviderId::VirtualCan);
     stop(&mut service, client, session);
+}
+
+struct CaptureProbe<'a> {
+    can: &'a AtomicUsize,
+    ethernet: &'a AtomicUsize,
+    expected: &'a [u8],
+}
+
+impl Runtime for CaptureProbe<'_> {
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        _: &mut [u8],
+        _: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        Err(Fault(1))
+    }
+
+    fn on_capture(&mut self, delivery: Delivery<'_>) -> Result<(), Fault> {
+        match delivery.batch {
+            Batch::Can(events) => {
+                assert_eq!(delivery.source, CAN);
+                assert_eq!(events[0].timestamp.domain, CAN_CLOCK);
+                self.can.fetch_add(events.len(), Ordering::Relaxed);
+            }
+            Batch::Ethernet(events) => {
+                assert_eq!(delivery.source, ETH);
+                assert_eq!(events[0].timestamp.domain, ETH_CLOCK);
+                assert_eq!(events[0].value.as_slice(), self.expected);
+                self.ethernet.fetch_add(events.len(), Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn shared_plugin_host_receives_both_transports_and_fences_old_feeds() {
+    let budget = BatchBudget::new(64 * 1024);
+    let mut service = AppService::new(CaptureProviders::new(true), config(), budget.clone());
+    let project = service.open_project(&[CAN, ETH]).unwrap();
+    let client = connect(&mut service, project);
+    let can = start(&mut service, client, project, ProviderId::VirtualCan);
+    let ethernet = start(&mut service, client, project, ProviderId::SyntheticEthernet);
+    let bytes = frame::<1514>();
+    let can_count = AtomicUsize::new(0);
+    let eth_count = AtomicUsize::new(0);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    let manifest = Manifest {
+        id: "fixture.network",
+        version: [1, 0, 0],
+        contract_version: CONTRACT_VERSION,
+        kind: Kind::Protocol,
+        capabilities: Capabilities {
+            discover_capture: false,
+            read_capture_health: false,
+            receive_capture: true,
+        },
+        actions: &[],
+    };
+    host.register(manifest, || {
+        Ok(CaptureProbe {
+            can: &can_count,
+            ethernet: &eth_count,
+            expected: &bytes,
+        })
+    })
+    .unwrap();
+    host.set_enabled(manifest.id, true).unwrap();
+    let instance = host
+        .open(
+            &mut service,
+            Requirement {
+                id: manifest.id,
+                minimum: manifest.version,
+                maximum_exclusive: None,
+            },
+            CONTRACT_VERSION,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        host.subscribe_capture(&service, instance, ethernet, ETH, 1),
+        Err(Error::Service(ErrorKind::PermissionDenied))
+    );
+    for (session, source) in [(can, CAN), (ethernet, ETH)] {
+        host.grant(
+            &mut service,
+            instance,
+            Scope::Session(session),
+            Permission::ReceiveCapture(source),
+        )
+        .unwrap();
+    }
+    let can_feed = host
+        .subscribe_capture(&service, instance, can, CAN, 1)
+        .unwrap();
+    let eth_feed = host
+        .subscribe_capture(&service, instance, ethernet, ETH, 1)
+        .unwrap();
+    let Some(StartedProvider::Can(capture)) = service.capture(can) else {
+        panic!("expected CAN");
+    };
+    let can_input = capture.input();
+    let Some(StartedProvider::Ethernet(capture)) = service.capture(ethernet) else {
+        panic!("expected Ethernet");
+    };
+    let eth_input = capture.input();
+    let can_script = fixtures::mixed_classic_fd();
+    let mut virtual_can = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &can_script,
+    )
+    .unwrap();
+    let eth_script = [fixture(1, &bytes), fixture(2, &bytes)];
+    let mut virtual_eth = adapter(&eth_script);
+    virtual_can.start().unwrap();
+    virtual_eth.start().unwrap();
+    assert!(can_input
+        .poll_virtual(can.generation(), &mut virtual_can, 25)
+        .unwrap());
+    assert!(eth_input
+        .poll_virtual(ethernet.generation(), &mut virtual_eth, 1)
+        .unwrap());
+    assert_eq!(
+        host.poll_capture(&service, instance, can_feed),
+        Ok(Poll::Delivered { events: 1 })
+    );
+    assert_eq!(
+        host.poll_capture(&service, instance, eth_feed),
+        Ok(Poll::Delivered { events: 1 })
+    );
+    assert!(eth_input
+        .poll_virtual(ethernet.generation(), &mut virtual_eth, 2)
+        .unwrap());
+    host.revoke(
+        &mut service,
+        instance,
+        Scope::Session(ethernet),
+        Permission::ReceiveCapture(ETH),
+    )
+    .unwrap();
+    assert_eq!(
+        host.poll_capture(&service, instance, eth_feed),
+        Err(Error::UnknownSubscription)
+    );
+    assert_eq!(eth_count.load(Ordering::Relaxed), 1);
+    assert!(can_input
+        .poll_virtual(can.generation(), &mut virtual_can, 25)
+        .unwrap());
+    assert_eq!(
+        host.poll_capture(&service, instance, can_feed),
+        Ok(Poll::Delivered { events: 1 })
+    );
+    assert_eq!(can_count.load(Ordering::Relaxed), 2);
+    stop(&mut service, client, can);
+    assert_eq!(host.prune_capture(&service), 1);
+    let Reply::Started(restarted) = service
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected restarted capture");
+    };
+    assert_ne!(can.generation(), restarted.generation());
+    assert_eq!(
+        host.subscribe_capture(&service, instance, restarted, CAN, 1),
+        Err(Error::Service(ErrorKind::PermissionDenied))
+    );
+    host.close(&mut service, instance).unwrap();
+    stop(&mut service, client, restarted);
+    stop(&mut service, client, ethernet);
+    assert_eq!(budget.live_bytes(), 0);
 }
