@@ -2078,6 +2078,33 @@ const COMMANDS: &[Command] = &[
         keywords: "workspace panels dock floating return",
     },
     Command {
+        id: CommandId::ShowBusStatistics,
+        label: "Show Bus Statistics",
+        keywords: "bus statistics load fps rate error counters TEC REC",
+    },
+    Command {
+        id: CommandId::ShowAccessAudit,
+        label: "Show Access & Audit",
+        keywords: "access audit approvals revoke service permissions limits query",
+    },
+    // The transmit commands reach the worker through the same Send panel
+    // methods as the buttons, so the application service sees one path.
+    Command {
+        id: CommandId::ArmTransmit,
+        label: "Arm transmission",
+        keywords: "transmit tx arm send",
+    },
+    Command {
+        id: CommandId::DisarmTransmit,
+        label: "Disarm transmission",
+        keywords: "transmit tx disarm send safety",
+    },
+    Command {
+        id: CommandId::StopAllTransmit,
+        label: "Stop all transmission",
+        keywords: "transmit tx stop all send safety",
+    },
+    Command {
         id: CommandId::FloatPanel(Panel::Trace),
         label: "Float Trace",
         keywords: "undock panel window",
@@ -2186,33 +2213,6 @@ const COMMANDS: &[Command] = &[
         id: CommandId::DockPanel(Panel::AccessAudit),
         label: "Dock Access & Audit",
         keywords: "redock panel window",
-    },
-    Command {
-        id: CommandId::ShowBusStatistics,
-        label: "Show Bus Statistics",
-        keywords: "bus statistics load fps rate error counters TEC REC",
-    },
-    Command {
-        id: CommandId::ShowAccessAudit,
-        label: "Show Access & Audit",
-        keywords: "access audit approvals revoke service permissions limits query",
-    },
-    // The transmit commands reach the worker through the same Send panel
-    // methods as the buttons, so the application service sees one path.
-    Command {
-        id: CommandId::ArmTransmit,
-        label: "Arm transmission",
-        keywords: "transmit tx arm send",
-    },
-    Command {
-        id: CommandId::DisarmTransmit,
-        label: "Disarm transmission",
-        keywords: "transmit tx disarm send safety",
-    },
-    Command {
-        id: CommandId::StopAllTransmit,
-        label: "Stop all transmission",
-        keywords: "transmit tx stop all send safety",
     },
 ];
 
@@ -2857,7 +2857,8 @@ impl App {
                             let response = ui
                                 .add_enabled(
                                     reason.is_none(),
-                                    egui::Button::new(text).selected(index == self.palette_selected),
+                                    egui::Button::new(text)
+                                        .selected(index == self.palette_selected),
                                 )
                                 .on_hover_text(item.keywords);
                             focus_ids.push(response.id);
@@ -4106,7 +4107,10 @@ mod tests {
         app.layout.validate().unwrap();
         assert_eq!(app.trace.controls.get(TraceMode::Chronological).id, "123");
         assert_eq!(
-            app.comparison_trace.controls.get(TraceMode::Chronological).id,
+            app.comparison_trace
+                .controls
+                .get(TraceMode::Chronological)
+                .id,
             "456"
         );
         assert!(app
