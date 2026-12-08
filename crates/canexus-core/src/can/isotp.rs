@@ -326,7 +326,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Reassembler<B> {
                 }
                 let count = data.len().min(remaining);
                 let end = pending.progress.received + count;
-                self.buffer.as_mut()[pending.progress.received..end].copy_from_slice(&data[..count]);
+                self.buffer.as_mut()[pending.progress.received..end]
+                    .copy_from_slice(&data[..count]);
                 if end == pending.progress.total {
                     Ok(Outcome::Complete {
                         data: &self.buffer.as_ref()[..end],
