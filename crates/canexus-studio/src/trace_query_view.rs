@@ -10,8 +10,9 @@
 //!
 //! Live semantics: a result is a snapshot as of query start. Events captured
 //! later are counted ("N newer events not included"); the view refreshes on
-//! request, and automatically (at most once per [`AUTO_REFRESH`]) while it
-//! shows the live end (Follow) or a Fixed table.
+//! request, and automatically while it shows the live end (Follow) or a
+//! Fixed table. Exact append-only RAM continuations target 30 Hz; full scans
+//! retain their slower, measured backoff.
 
 use std::{
     sync::{mpsc, Arc, OnceLock},
@@ -30,13 +31,15 @@ use crate::{
     trace_controls::{Column, ModeControls, ModePreferences},
     trace_projection::TraceMode,
     trace_query::{
-        self, HistorySource, PageRows, Progress, QueryError, QueryRequest, QueryResult, QuerySpec,
-        RamSource, RowStat,
+        self, AppendInput, HistorySource, PageRows, Progress, QueryError, QueryRequest, QueryResult,
+        QuerySpec, RamSource, RowStat,
     },
 };
 
-/// Shortest pause between automatic refreshes of a live view.
+/// Shortest pause between full-history automatic scans.
 pub(crate) const AUTO_REFRESH: Duration = Duration::from_secs(1);
+/// Target cadence for bounded incremental RAM updates.
+const LIVE_REFRESH: Duration = Duration::from_millis(33);
 /// Environment variable overriding the result cap of every view.
 pub(crate) const MAX_RESULTS_ENV: &str = "CANEXUS_TRACE_QUERY_RESULTS";
 
@@ -98,6 +101,8 @@ pub(crate) struct QueryState {
     /// Estimated worst case of the scan's working set.
     pub(crate) peak_bytes: usize,
     pub(crate) scanned: u64,
+    /// New frames examined by the last incremental update.
+    pub(crate) incremental_events: Option<usize>,
     /// Whether the view refreshes by itself.
     pub(crate) auto_refresh: bool,
     /// The truncation kept the newest matches.
@@ -129,7 +134,11 @@ impl QueryState {
             return "No matches in the retained history".to_owned();
         }
         let hint = if self.auto_refresh {
-            " · auto-refreshes every ~1 s"
+            if self.incremental_events.is_some() {
+                " · live incremental"
+            } else {
+                " · auto-refreshes every ~1 s"
+            }
         } else {
             ""
         };
@@ -316,18 +325,24 @@ impl ViewQuery {
     /// Makes a snapshot frozen mid-search show something useful: the last
     /// completed page, or an explicit note when there was none.
     pub(crate) fn patch_frozen(&self, frozen: &mut Snapshot, index: usize) {
-        let mid_search = frozen.query[index].as_ref().is_some_and(|query| {
-            let state = &query.state;
-            (state.searching.is_some() && !state.refreshing)
-                || (state.loading_page && frozen_rows(frozen, index).is_empty())
-        });
+        let Some(query) = &frozen.query[index] else {
+            return;
+        };
+        let mid_search = query.state.searching.is_some() || query.state.loading_page;
         if !mid_search {
+            let mut state = query.state.clone();
+            state.auto_refresh = false;
+            frozen.query[index] = Some(Arc::new(QueryView {
+                stats: Arc::clone(&query.stats),
+                state,
+            }));
             return;
         }
         let (events, query) = match &self.last_complete {
             Some((events, query)) => {
                 let mut state = query.state.clone();
                 state.frozen_mid_search = true;
+                state.auto_refresh = false;
                 (
                     Arc::clone(events),
                     Arc::new(QueryView {
@@ -438,13 +453,45 @@ impl ViewQuery {
             .as_ref()
             .is_some_and(|(failed, was_live, _)| *failed == key && *was_live == live);
         let newer = self.newer_events(snapshot, current);
+        // Time filters can become meaningful for old frames when a new clock
+        // origin is published. Until origin revisions are part of the key,
+        // chronological time filtering uses the full-query path.
+        let append = if live
+            && current
+            && !same_running
+            && self.page_job.is_none()
+            && (input.mode == TraceMode::Fixed
+                || (input.follow_tail && input.controls.time_ms.trim().is_empty()))
+        {
+            self.shown.as_ref().and_then(|shown| {
+                let previous_page = self
+                    .cached
+                    .as_ref()
+                    .filter(|cached| cached.generation == shown.generation && cached.key == key)
+                    .map_or_else(Arc::default, |cached| Arc::clone(&cached.rows.events));
+                shown.result.append_input(snapshot, self.page, previous_page)
+            })
+        } else {
+            None
+        };
         let auto = live
             && !input.frozen
             && (input.mode == TraceMode::Fixed || input.follow_tail)
             && newer > 0
             && self.page_job.is_none()
             && self.shown.as_ref().is_some_and(|shown| {
-                shown.finished.elapsed() >= AUTO_REFRESH.max(shown.scan_time * 2)
+                let incremental = append.is_some();
+                let minimum = if incremental {
+                    LIVE_REFRESH
+                } else {
+                    AUTO_REFRESH
+                };
+                let backoff = if incremental == shown.result.incremental_events.is_some() {
+                    shown.scan_time * 2
+                } else {
+                    Duration::ZERO
+                };
+                shown.finished.elapsed() >= minimum.max(backoff)
             });
         let manual = std::mem::take(&mut self.refresh_requested);
         if !same_running && (manual || !failed_here) && (!current || manual || auto) {
@@ -469,7 +516,7 @@ impl ViewQuery {
                 spec,
                 key.clone(),
                 source.clone(),
-                (snapshot, dbc),
+                (snapshot, dbc, append),
                 current,
                 repaint,
             );
@@ -506,11 +553,11 @@ impl ViewQuery {
         spec: QuerySpec,
         key: SpecKey,
         source: HistorySource,
-        context: (&Snapshot, Vec<DbcSlot>),
+        context: (&Snapshot, Vec<DbcSlot>, Option<AppendInput>),
         refresh: bool,
         repaint: Option<&egui::Context>,
     ) {
-        let (snapshot, dbc) = context;
+        let (snapshot, dbc, append) = context;
         if let Some(running) = self.running.take() {
             running.cancel.cancel();
         }
@@ -532,7 +579,10 @@ impl ViewQuery {
         let spawned = thread::Builder::new()
             .name("trace-query".into())
             .spawn(move || {
-                let result = trace_query::run(request);
+                let result = match append {
+                    Some(input) => trace_query::run_append(request, input),
+                    None => trace_query::run(request),
+                };
                 let _ = sender.send((generation, result));
                 if let Some(ctx) = repaint {
                     ctx.request_repaint();
@@ -574,17 +624,39 @@ impl ViewQuery {
                     return;
                 }
                 match outcome {
-                    Ok(result) => {
+                    Ok(mut result) => {
                         let gaps: Arc<[SpillGap]> = result.gaps.clone().into();
+                        let ready_page = result.ready_page.take();
                         self.failed = None;
-                        self.shown = Some(Shown {
+                        let shown = Shown {
                             generation,
                             key: running.key,
                             result: Arc::new(result),
                             gaps,
                             finished: Instant::now(),
                             scan_time: running.started.elapsed(),
-                        });
+                        };
+                        let pages = shown.result.entries.len().div_ceil(ROW_LIMIT).max(1);
+                        let target = if shown.key.keep_last {
+                            pages - 1
+                        } else {
+                            self.page.min(pages - 1)
+                        };
+                        if let Some((page, rows)) = ready_page.filter(|(page, _)| *page == target) {
+                            if let Some(job) = self.page_job.take() {
+                                job.cancel.cancel();
+                            }
+                            self.cached = Some(Cached {
+                                key: shown.key.clone(),
+                                generation,
+                                page,
+                                rows: Arc::new(rows),
+                                summary: result_summary(&shown, page),
+                                gaps: Arc::clone(&shown.gaps),
+                                newest_sequence: shown.result.newest_sequence,
+                            });
+                        }
+                        self.shown = Some(shown);
                     }
                     Err(QueryError::Cancelled) => {}
                     Err(QueryError::Source(message)) => {
@@ -771,6 +843,7 @@ fn result_summary(shown: &Shown, page: usize) -> QueryState {
         peak_bytes: result.peak_bytes,
         kept_last: result.kept_last,
         scanned: result.scanned_events,
+        incremental_events: result.incremental_events,
         page,
         pages: result.entries.len().div_ceil(ROW_LIMIT).max(1),
         from: (page * ROW_LIMIT).min(result.entries.len()),
@@ -784,14 +857,6 @@ fn newer_events_since(now: Option<u64>, then: Option<u64>) -> u64 {
         (Some(now), Some(then)) => now.saturating_sub(then),
         (Some(now), None) => now.saturating_add(1),
         _ => 0,
-    }
-}
-
-fn frozen_rows(snapshot: &Snapshot, index: usize) -> &Arc<[Observed<CanFrame>]> {
-    if index == 0 {
-        &snapshot.rows
-    } else {
-        &snapshot.comparison_rows
     }
 }
 
@@ -1226,6 +1291,59 @@ mod tests {
         assert_eq!(view.generation(), 2);
         assert_eq!((state.total_matches, state.newer_events), (3_500, 0));
         assert!(!state.refreshing);
+    }
+
+    #[test]
+    fn live_append_matches_a_full_query_without_rescanning_history() {
+        for mode in [TraceMode::Fixed, TraceMode::Chronological] {
+            let worker = Worker::start(10_000);
+            let controls = id_filter("100..103");
+            let input = SyncInput {
+                follow_tail: mode == TraceMode::Chronological,
+                ..input(&controls, mode)
+            };
+            let published = |count: u64| Snapshot {
+                rows: ((count.saturating_sub(ROW_LIMIT as u64))..count)
+                    .map(traffic)
+                    .collect(),
+                retained: count as usize,
+                ..worker.snapshot(count - 1)
+            };
+            let mut view = ViewQuery::with_max_results(250);
+            let initial = published(10_000);
+            settle(&mut view, &initial, 0, &input);
+            worker.extra.store(100, Ordering::Relaxed);
+            worker.wait_for(10_100);
+            let newer = published(10_100);
+            view.shown.as_mut().unwrap().finished = Instant::now() - Duration::from_secs(1);
+            let done = settle(&mut view, &newer, 0, &input);
+            let query = done.query[0].as_ref().unwrap();
+            assert_eq!(query.state.incremental_events, Some(100));
+            assert_eq!(query.state.scanned, 10_100);
+
+            let mut reference = ViewQuery::with_max_results(250);
+            let expected = settle(&mut reference, &archive_snapshot(10_100), 0, &input);
+            let expected_query = expected.query[0].as_ref().unwrap();
+            assert_eq!(query.state.total_matches, expected_query.state.total_matches);
+            assert_eq!(done.rows, expected.rows);
+            let stats = |query: &QueryView| {
+                query
+                    .stats
+                    .iter()
+                    .map(|s| (s.first_sequence, s.count, s.cycle_ticks, s.delta_ns))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(stats(query), stats(expected_query));
+
+            let result = &view.shown.as_ref().unwrap().result;
+            let mut evicted = published(10_101);
+            evicted.oldest = Some(1);
+            evicted.retained -= 1;
+            assert!(result.append_input(&evicted, 0, Arc::default()).is_none());
+            let mut missing = published(10_101);
+            missing.retained += 1;
+            assert!(result.append_input(&missing, 0, Arc::default()).is_none());
+        }
     }
 
     #[test]
