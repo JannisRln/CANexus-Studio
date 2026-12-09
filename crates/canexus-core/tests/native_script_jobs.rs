@@ -11,8 +11,14 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     event::ChannelId,
     ingest::{BatchBudget, IngestConfig},
-    script_engine::native_jobs::{NativeTxBinding, NativeTxDefinition, NativeTxJobs},
-    session::{provider::CaptureProviders, provider::ProviderId, FlushClock, SessionConfig},
+    script_engine::native_jobs::{
+        LogicalTxRoute, NativeTxBinding, NativeTxDefinition, NativeTxJobs, PreparedTxAction,
+        PreparedTxBatch, PreparedTxDeclaration, PreparedTxStep,
+    },
+    session::{
+        provider::{CaptureProviders, ProviderId},
+        FlushClock, SessionConfig,
+    },
     time::TimestampOrigin,
     transmit::{TargetKind, TxConfig, TxJobSpec, TxScheduler, TxStep},
     SourceId,
@@ -81,6 +87,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_config(TxConfig::default())
+    }
+
+    fn with_config(config: TxConfig) -> Self {
         let mut service = AppService::new(
             CaptureProviders::new(false),
             SessionConfig {
@@ -117,7 +127,7 @@ impl Rig {
                 endpoint: ENDPOINT,
             })
             .unwrap();
-        let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+        let mut scheduler = TxScheduler::new(config).unwrap();
         scheduler.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
         Self {
             service,
@@ -129,8 +139,13 @@ impl Rig {
     }
 
     fn worker(&mut self, grant: bool) -> ClientHandle {
-        let client = self.service
-            .connect(self.project, Origin::Script, Instant::now() + Duration::from_secs(60))
+        self.worker_until(grant, Instant::now() + Duration::from_secs(60))
+    }
+
+    fn worker_until(&mut self, grant: bool, expires: Instant) -> ClientHandle {
+        let client = self
+            .service
+            .connect(self.project, Origin::Script, expires)
             .unwrap();
         if grant {
             self.service
@@ -306,6 +321,173 @@ fn native_sequence_wait_and_adapter_timeout_are_not_success() {
     let result = rig.result(worker, id);
     assert_eq!(result["outcome"], "failed");
     assert_eq!(result["evidence"]["adapter_timeouts"], 1);
+}
+
+fn declaration(id: u32, name: &str, action: PreparedTxAction) -> PreparedTxDeclaration {
+    PreparedTxDeclaration {
+        id,
+        logical_channel: name.into(),
+        action,
+        deadline_after: Some(ms(500)),
+    }
+}
+
+fn route(name: &str, channel: ChannelId) -> LogicalTxRoute {
+    LogicalTxRoute {
+        name: name.into(),
+        binding: NativeTxBinding {
+            channel,
+            endpoint: TxEndpoint::Virtual(channel.get()),
+        },
+    }
+}
+
+#[test]
+fn prepare_is_inert_and_activation_resolves_logical_routes() {
+    let fd = CanFrame::new(
+        CanId::extended(0x123456).unwrap(),
+        CanFrameFlags::FD,
+        15,
+        &[0xA5; 64],
+    )
+    .unwrap();
+    let batch = PreparedTxBatch::new(vec![declaration(
+        7,
+        "powertrain",
+        PreparedTxAction::Sequence(vec![
+            PreparedTxStep::Wait(ms(10)),
+            PreparedTxStep::Send(fd),
+        ]),
+    )])
+    .unwrap();
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    assert_eq!(rig.tick(ms(100)), 0);
+    let started = rig
+        .jobs
+        .activate_prepared(
+            &mut rig.service,
+            &mut rig.scheduler,
+            worker,
+            batch,
+            &[route("powertrain", CHANNEL)],
+            ms(100),
+        )
+        .unwrap();
+    assert_eq!(started[0].0, 7);
+    assert_eq!(rig.jobs.next_deadline(), Some(ms(600)));
+    assert_eq!(rig.tick(ms(100)), 0);
+    let pending = rig.scheduler.poll(ms(110)).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].frame, fd);
+    rig.jobs
+        .validate_dispatch(&rig.service, &rig.scheduler, &pending[0], ms(110))
+        .unwrap();
+    rig.scheduler
+        .confirm(pending[0].request, ms(110), TimestampOrigin::Synthetic)
+        .unwrap();
+    assert_eq!(rig.tick(ms(110)), 0);
+    assert_eq!(rig.result(worker, started[0].1)["outcome"], "completed");
+}
+
+#[test]
+fn prepared_batch_rolls_back_if_later_endpoint_is_not_authorized() {
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    let second = ChannelId::new(2);
+    rig.scheduler
+        .register_channel(second, TargetKind::Virtual)
+        .unwrap();
+    let batch = PreparedTxBatch::new(vec![
+        declaration(1, "powertrain", PreparedTxAction::OneShot(frame())),
+        declaration(2, "body", PreparedTxAction::OneShot(frame())),
+    ])
+    .unwrap();
+    assert!(rig
+        .jobs
+        .activate_prepared(
+            &mut rig.service,
+            &mut rig.scheduler,
+            worker,
+            batch,
+            &[route("powertrain", CHANNEL), route("body", second)],
+            ms(0),
+        )
+        .is_err());
+    assert_eq!(rig.tick(ms(0)), 0);
+    assert!(rig.scheduler.active_jobs().is_empty());
+}
+
+#[test]
+fn invalid_prepared_definitions_fail_before_any_binding() {
+    assert!(PreparedTxBatch::new(vec![declaration(
+        1,
+        "",
+        PreparedTxAction::OneShot(frame()),
+    )])
+    .is_err());
+    assert!(PreparedTxBatch::new(vec![
+        declaration(1, "a", PreparedTxAction::OneShot(frame())),
+        declaration(1, "b", PreparedTxAction::OneShot(frame())),
+    ])
+    .is_err());
+    assert!(PreparedTxBatch::new(vec![declaration(
+        1,
+        "a",
+        PreparedTxAction::Cyclic {
+            frame: frame(),
+            initial_delay: Duration::ZERO,
+            period: Duration::ZERO,
+            repetitions: None,
+        },
+    )])
+    .is_err());
+}
+
+#[test]
+fn project_close_and_worker_cancellation_withdraw_jobs() {
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    let id = rig.start(worker, cyclic(None), ms(0));
+    rig.jobs
+        .cancel_worker(&mut rig.service, &mut rig.scheduler, worker);
+    assert_eq!(
+        rig.service.operation_status(worker, id).unwrap().state,
+        OperationState::Cancelled
+    );
+    assert_eq!(rig.tick(ms(10)), 0);
+    rig.start(worker, cyclic(None), ms(10));
+    rig.service.close_project(rig.project);
+    assert_eq!(rig.tick(ms(20)), 0);
+}
+
+#[test]
+fn lease_expiry_withdraws_pending_without_worker_commands() {
+    let mut rig = Rig::new();
+    let expires = Instant::now() + Duration::from_secs(2);
+    let worker = rig.worker_until(true, expires);
+    rig.start(worker, cyclic(None), ms(0));
+    let pending = rig.scheduler.poll(ms(10)).unwrap();
+    assert_eq!(pending.len(), 1);
+    std::thread::sleep(expires.saturating_duration_since(Instant::now()) + ms(1));
+    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
+    assert!(!rig.scheduler.is_request_pending(pending[0].request));
+    assert_eq!(rig.tick(ms(20)), 0);
+}
+
+#[test]
+fn event_loss_does_not_report_false_tx_success() {
+    let mut rig = Rig::with_config(TxConfig {
+        max_events: 2,
+        safety_reserve: 1,
+        ..TxConfig::default()
+    });
+    let worker = rig.worker(true);
+    let id = rig.start(worker, cyclic(Some(1)), ms(0));
+    assert_eq!(rig.tick(ms(10)), 1);
+    let result = rig.result(worker, id);
+    assert_eq!(result["outcome"], "indeterminate");
+    assert_eq!(result["event_loss"], true);
 }
 
 #[test]

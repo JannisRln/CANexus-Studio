@@ -15,11 +15,12 @@ use crate::{
         AppService, ClientHandle, OperationId, OperationState, Origin, Permission, Scope,
         SessionHandle, TxEndpoint, SERVICE_VERSION,
     },
+    can::CanFrame,
     event::ChannelId,
     time::TimestampOrigin,
     transmit::{
-        JobId, TxAuthorization, TxError, TxEvent, TxEventKind, TxJobSpec, TxRequest, TxScheduler,
-        TxFailure, TxStep, TxTimestampKind,
+        JobId, TxAuthorization, TxConfig, TxError, TxEvent, TxEventKind, TxFailure, TxJobSpec,
+        TxRequest, TxScheduler, TxStep, TxTimestampKind,
     },
 };
 
@@ -30,6 +31,7 @@ pub const MAX_NATIVE_TX_JOBS: usize = 32;
 #[derive(Debug)]
 pub enum NativeTxError {
     InvalidBinding,
+    InvalidDeclaration,
     InvalidDeadline,
     UnsupportedCondition,
     Capacity,
@@ -57,6 +59,165 @@ impl From<TxError> for NativeTxError {
 pub struct NativeTxBinding {
     pub channel: ChannelId,
     pub endpoint: TxEndpoint,
+}
+
+/// A portable route supplied by the measurement host, not by a worker.
+#[derive(Clone, Debug)]
+pub struct LogicalTxRoute {
+    pub name: String,
+    pub binding: NativeTxBinding,
+}
+
+/// A step in a prepared same-channel transmission sequence.
+#[derive(Clone, Debug)]
+pub enum PreparedTxStep {
+    Send(CanFrame),
+    Wait(Duration),
+}
+
+/// Inert operations that can be declared before a live channel exists.
+/// These are Rust-only candidates, not a frozen Python API.
+#[derive(Clone, Debug)]
+pub enum PreparedTxAction {
+    OneShot(CanFrame),
+    Cyclic {
+        frame: CanFrame,
+        initial_delay: Duration,
+        period: Duration,
+        repetitions: Option<u32>,
+    },
+    Sequence(Vec<PreparedTxStep>),
+}
+
+impl PreparedTxAction {
+    fn bind(&self, channel: ChannelId) -> TxJobSpec {
+        match self {
+            Self::OneShot(frame) => TxJobSpec::OneShot {
+                channel,
+                frame: *frame,
+            },
+            Self::Cyclic {
+                frame,
+                initial_delay,
+                period,
+                repetitions,
+            } => TxJobSpec::Cyclic {
+                channel,
+                frame: *frame,
+                initial_delay: *initial_delay,
+                period: *period,
+                repetitions: *repetitions,
+            },
+            Self::Sequence(steps) => TxJobSpec::Sequence {
+                steps: steps
+                    .iter()
+                    .map(|step| match step {
+                        PreparedTxStep::Send(frame) => TxStep::SendFrame {
+                            channel,
+                            frame: *frame,
+                        },
+                        PreparedTxStep::Wait(duration) => TxStep::Wait(*duration),
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+/// One declaration, with an identity local to its preparation batch.
+/// The relative deadline is measured from activation, not Python startup.
+#[derive(Clone, Debug)]
+pub struct PreparedTxDeclaration {
+    pub id: u32,
+    pub logical_channel: String,
+    pub action: PreparedTxAction,
+    pub deadline_after: Option<Duration>,
+}
+
+/// Bounded validated declarations that cannot access any live service.
+/// Consumed on activation to prevent accidental reuse across generations.
+pub struct PreparedTxBatch {
+    declarations: Vec<PreparedTxDeclaration>,
+}
+
+impl PreparedTxBatch {
+    /// Validates portable names, declaration identities and scheduler shape.
+    /// The actual scheduler validates its configured limits again at start.
+    pub fn new(declarations: Vec<PreparedTxDeclaration>) -> Result<Self, NativeTxError> {
+        if declarations.len() > MAX_NATIVE_TX_JOBS {
+            return Err(NativeTxError::Capacity);
+        }
+        let config = TxConfig::default();
+        for (index, declaration) in declarations.iter().enumerate() {
+            if declaration.id == 0
+                || declaration.logical_channel.is_empty()
+                || declaration.logical_channel.len() > 128
+                || declaration.logical_channel.trim() != declaration.logical_channel
+                || declaration.logical_channel.chars().any(char::is_control)
+                || declarations[..index]
+                    .iter()
+                    .any(|previous| previous.id == declaration.id)
+            {
+                return Err(NativeTxError::InvalidDeclaration);
+            }
+            if declaration
+                .deadline_after
+                .is_some_and(|duration| duration.is_zero())
+            {
+                return Err(NativeTxError::InvalidDeadline);
+            }
+            // Bound the allocation before translating the sequence.
+            if let PreparedTxAction::Sequence(steps) = &declaration.action {
+                if steps.len() > config.max_sequence_steps
+                    || !steps
+                        .iter()
+                        .any(|step| matches!(step, PreparedTxStep::Send(_)))
+                {
+                    return Err(NativeTxError::InvalidDeclaration);
+                }
+            }
+            declaration
+                .action
+                .bind(ChannelId::new(0))
+                .validate(&config)
+                .map_err(TxError::InvalidJob)?;
+        }
+        Ok(Self { declarations })
+    }
+
+    fn bind(
+        self,
+        routes: &[LogicalTxRoute],
+        now: Duration,
+    ) -> Result<Vec<(u32, NativeTxDefinition)>, NativeTxError> {
+        self.declarations
+            .into_iter()
+            .map(|declaration| {
+                let mut matches = routes
+                    .iter()
+                    .filter(|route| route.name == declaration.logical_channel);
+                let route = matches.next().ok_or(NativeTxError::InvalidBinding)?;
+                if matches.next().is_some() {
+                    return Err(NativeTxError::InvalidBinding);
+                }
+                let deadline = declaration
+                    .deadline_after
+                    .map(|duration| {
+                        now.checked_add(duration)
+                            .filter(|value| value.as_nanos() <= u128::from(u64::MAX))
+                            .ok_or(NativeTxError::InvalidDeadline)
+                    })
+                    .transpose()?;
+                let definition = NativeTxDefinition {
+                    binding: route.binding,
+                    spec: declaration.action.bind(route.binding.channel),
+                    deadline,
+                };
+                definition.validate(now)?;
+                Ok((declaration.id, definition))
+            })
+            .collect()
+    }
 }
 
 /// A typed, inert definition. Constructing it performs no transmission.
@@ -169,6 +330,38 @@ impl NativeTxJobs {
             session,
             jobs: BTreeMap::new(),
         }
+    }
+
+    /// Bind and start a prepared batch on the existing measurement worker.
+    /// All definitions bind before any start. If any admission fails, withdraw
+    /// all jobs started by this call before returning; the host must not poll
+    /// the scheduler or release the activation barrier until this returns.
+    pub fn activate_prepared(
+        &mut self,
+        service: &mut AppService,
+        scheduler: &mut TxScheduler,
+        client: ClientHandle,
+        batch: PreparedTxBatch,
+        routes: &[LogicalTxRoute],
+        now: Duration,
+    ) -> Result<Vec<(u32, OperationId)>, NativeTxError> {
+        let definitions = batch.bind(routes, now)?;
+        if definitions.len() > MAX_NATIVE_TX_JOBS.saturating_sub(self.jobs.len()) {
+            return Err(NativeTxError::Capacity);
+        }
+        let mut started = Vec::with_capacity(definitions.len());
+        for (id, definition) in definitions {
+            match self.start(service, scheduler, client, definition, now) {
+                Ok(operation) => started.push((id, operation)),
+                Err(error) => {
+                    for (_, operation) in started {
+                        self.cancel(service, scheduler, client, operation);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(started)
     }
 
     /// Starts a definition only with a live script client and exact TX grant.

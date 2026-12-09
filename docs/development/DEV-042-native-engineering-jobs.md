@@ -12,6 +12,12 @@ the existing `AppService` operation registry for bounded asynchronous
 admission and results. The script's service client is its non-reused worker
 identity; the operation ID is its job correlation ID. A trusted host resolves
 logical channels and supplies the exact runtime channel/endpoint route.
+The inert Rust-only PreparedTxBatch validates declaration IDs, logical names
+and bounded scheduler shape before activation. It resolves all routes before
+start and rolls back already admitted jobs if later admission fails, under
+the host's existing activation barrier (no polling during the transaction).
+The preparation batch is consumed on activation; source/configuration
+revision checks still belong to the existing preparation supervisor.
 One transmit endpoint per job in this increment; no implicit approval,
 arming, launch, acquisition or protocol implementation. A virtual binding
 must name the corresponding endpoint index. Physical route resolution is
@@ -51,8 +57,8 @@ execution or hardware timing qualification.
 | Requirement | Candidate evidence | Status |
 | --- | --- | --- |
 | REQ-SCR-006 / 029, REQ-TX-001 | One-shot/cyclic/sequence via borrowed scheduler, signal update via existing encoder; native periods fixture | Partial, no SDK/host integration |
-| REQ-SCR-028 / 030 | Inert typed definition; exact live client/endpoint/generation check | Partial; prepare declaration IPC and activation barrier pending |
-| REQ-TX-009 / 020, DEV-DEC-021 / 027 | Shared service grants, operation fence, pending withdrawal, disconnect/revoke/stop/stale-generation fixtures | Partial; actual worker crash, lease expiry, project close, final adapter fence and concurrent host integration pending |
+| REQ-SCR-028 / 030 | Inert validated logical declarations, batch activation rollback; exact live client/endpoint/generation check | Partial; prepare declaration IPC and activation barrier pending |
+| REQ-TX-009 / 020, DEV-DEC-021 / 027 | Shared service grants, operation fence, pending withdrawal, disconnect/revoke/stop/stale-generation fixtures | Partial; actual worker crash, final adapter fence and concurrent host integration pending; lease and project-close fixtures authored |
 | REQ-TX-010 / SCR-034 | Aggregate evidence and release microbenchmark target | Partial, unexecuted |
 | REQ-SCR-031 | No execution plan introduced | Proposed, pending integration decision |
 
@@ -62,7 +68,7 @@ with Interactive Generator integrator (#348) and Script Manager (#347).
 Payload updates require central scheduler support, not a duplicate cyclic
 engine. RX waits require an independent source grant; the bridge rejects
 them for now. Signal-trigger conditions, standalone timers, protocol operations,
-logical name validation and stored prepared declarations remain open.
+stored prepared declarations in IPC, DBC resource binding during preparation and public SDK remain open.
 Do not promote DEV-042 or any requirement to Done.
 
 ## Verification
