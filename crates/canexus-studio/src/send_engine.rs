@@ -490,14 +490,9 @@ pub struct TxStatus {
     pub(crate) nmt: nmt::Status,
 }
 
-/// Active DBC job data needed for in-place updates and restarts.
+/// Immutable DBC job routing needed by the service's update authorization.
 struct DbcRun {
     channel: ChannelId,
-    id: CanId,
-    flags: CanFrameFlags,
-    message: Arc<DbcMessage>,
-    values: Vec<(String, f64)>,
-    schedule: Schedule,
 }
 
 struct Running {
@@ -790,7 +785,7 @@ impl TxEngine {
             TxCommand::StopAll => self.stop_every_job(),
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::Start { row, job } => self.start(row, job, now),
-            TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
+            TxCommand::SetSignals { row, values } => self.set_signals(row, values),
             TxCommand::SeqStart { id, def } => {
                 if self.canopen.busy() {
                     self.sequences
@@ -1143,98 +1138,21 @@ impl TxEngine {
             .map(|dbc| dbc.channel.get())
     }
 
-    fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
-        let Some(running) = self.running.get_mut(&row) else {
+    fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>) {
+        let Some(running) = self.running.get(&row) else {
             return;
         };
         let job = running.job;
-        let Some(dbc) = running.dbc.as_mut() else {
+        if running.dbc.is_none() {
             self.status_mut(row).error = Some("Row is not DBC driven".into());
             return;
-        };
-        let same_set = values.len() == dbc.values.len()
-            && values
-                .iter()
-                .all(|(name, _)| dbc.values.iter().any(|(known, _)| known == name));
-        if same_set {
-            let mut failure = None;
-            for (name, value) in &values {
-                let current = dbc.values.iter_mut().find(|(known, _)| known == name);
-                let Some(current) = current else { continue };
-                if current.1 == *value {
-                    continue;
-                }
-                match self.scheduler.update_signal(job, name, *value) {
-                    Ok(()) => current.1 = *value,
-                    Err(error) => failure = Some(format!("{name}: {error:?}")),
-                }
-            }
-            self.status_mut(row).error = failure;
-            return;
         }
-        // A different active set cannot be expressed as signal updates.
-        let Some(Running {
-            dbc: Some(mut previous),
-            job,
-        }) = self.running.remove(&row)
-        else {
-            return;
-        };
-        // Keep the cyclic phase and the remaining count across the restart.
-        let (frames, next_due) = self
+        let failure = self
             .scheduler
-            .active_jobs()
-            .into_iter()
-            .find(|active| active.id == job)
-            .map_or((0, now), |active| {
-                (active.frames_requested, active.next_due)
-            });
-        if let Err(error) = self.scheduler.stop(job) {
-            self.notice = Some(format!("Restart failed: {error:?}"));
-        }
-        self.purge_cancelled();
-        previous.values = values;
-        if let Schedule::Cyclic {
-            period,
-            repetitions,
-            ..
-        } = previous.schedule
-        {
-            let remaining = repetitions
-                .map(|total| u32::try_from(u64::from(total).saturating_sub(frames)).unwrap_or(0));
-            if remaining == Some(0) {
-                self.status_mut(row).state = RowState::Completed;
-                return;
-            }
-            previous.schedule = Schedule::Cyclic {
-                initial_delay: next_due.saturating_sub(now),
-                period,
-                repetitions: remaining,
-            };
-        }
-        let counters = self.rows.get(&row).cloned().unwrap_or_default();
-        self.start(
-            row,
-            RowJob::Dbc {
-                channel: previous.channel,
-                id: previous.id,
-                flags: previous.flags,
-                message: previous.message,
-                values: previous.values,
-                schedule: previous.schedule,
-            },
-            now,
-        );
-        // Counters survive the restart; the error of a failed restart stays.
-        let status = self.status_mut(row);
-        if status.state == RowState::Running {
-            status.requested = counters.requested;
-            status.confirmed = counters.confirmed;
-            status.late = counters.late;
-            status.failed = counters.failed;
-            status.missed = counters.missed;
-            status.last_confirmed = counters.last_confirmed;
-        }
+            .replace_signals(job, values)
+            .err()
+            .map(|error| format!("{error:?}"));
+        self.status_mut(row).error = failure;
     }
 
     fn purge_cancelled(&mut self) {
@@ -1467,7 +1385,7 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
             message,
             values,
             schedule:
-                schedule @ Schedule::Cyclic {
+                Schedule::Cyclic {
                     initial_delay,
                     period,
                     repetitions,
@@ -1478,19 +1396,12 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
                 id,
                 flags,
                 message: (*message).clone(),
-                values: values.clone(),
+                values,
                 initial_delay,
                 period,
                 repetitions,
             },
-            Some(DbcRun {
-                channel,
-                id,
-                flags,
-                message,
-                values,
-                schedule,
-            }),
+            Some(DbcRun { channel }),
         )),
     }
 }
@@ -1943,7 +1854,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_driven_rows_re_encode_in_place_and_restart_on_multiplexor_change() {
+    fn signal_driven_rows_re_encode_in_place_on_multiplexor_change() {
         let (id, message) = demo_message("EngineStatus");
         let mut engine = armed();
         engine.apply(
@@ -1982,7 +1893,7 @@ mod tests {
         assert!(engine.snapshot().rows[&1].error.is_some());
         assert_eq!(run(&mut engine, 16, 25)[0].frame.data(), &[50, 52]);
 
-        // Multiplexor change: the active signal set differs, the job restarts.
+        // Multiplexor change: the active signal set differs, the job remains.
         let (id, message) = demo_message("FdSensorBlock");
         engine.apply(
             TxCommand::Start {
@@ -2002,6 +1913,7 @@ mod tests {
         let first = sent.iter().find(|e| e.frame.data()[0] == 165).unwrap();
         assert_eq!(first.frame.data()[1], 65);
         let before = engine.snapshot().rows[&2].clone();
+        let job_before = engine.running[&2].job;
         engine.apply(
             TxCommand::SetSignals {
                 row: 2,
@@ -2010,8 +1922,9 @@ mod tests {
             at(31),
         );
         let sent = run(&mut engine, 31, 40);
-        let restarted = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
-        assert_eq!(restarted.frame.data()[1], 7);
+        let updated = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
+        assert_eq!(updated.frame.data()[1], 7);
+        assert_eq!(engine.running[&2].job, job_before);
         let after = engine.snapshot().rows[&2].clone();
         assert_eq!(after.state, RowState::Running);
         assert!(after.confirmed >= before.confirmed);
@@ -2066,7 +1979,7 @@ mod tests {
     }
 
     #[test]
-    fn multiplexor_restart_keeps_phase_and_remaining_repetitions() {
+    fn multiplexor_update_keeps_phase_and_remaining_repetitions() {
         let (id, message) = demo_message("FdSensorBlock");
         let mut engine = armed();
         engine.apply(
@@ -2083,7 +1996,7 @@ mod tests {
             },
             Duration::ZERO,
         );
-        // Frames at 0, 10 and 20 ms; the restart at 24 ms precedes slot 30.
+        // Frames at 0, 10 and 20 ms; the update at 24 ms precedes slot 30.
         assert_eq!(run(&mut engine, 0, 24).len(), 3);
         engine.apply(
             TxCommand::SetSignals {
