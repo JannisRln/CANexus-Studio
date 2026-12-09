@@ -126,7 +126,9 @@ impl ViewSink {
 
 impl Sink for ViewSink {
     fn observed(&mut self, message: &Message<'_>, monitor: &Monitor) {
-        self.changed |= self.journal.observe(&mut self.view.timeline, message, monitor);
+        self.changed |= self
+            .journal
+            .observe(&mut self.view.timeline, message, monitor);
         self.view.traffic.observe(message);
         if matches!(message.pgn.raw(), 0xee00 | 0xfeca | 0xfecb) {
             self.changed = true;

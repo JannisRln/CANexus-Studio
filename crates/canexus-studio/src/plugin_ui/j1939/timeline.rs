@@ -83,7 +83,11 @@ impl Event {
     fn summary(&self) -> String {
         match self {
             Self::List { evidence, .. } => {
-                let quality = if evidence.uncertain { " · uncertain" } else { "" };
+                let quality = if evidence.uncertain {
+                    " · uncertain"
+                } else {
+                    ""
+                };
                 format!("{} reported DTCs{quality}", evidence.dtcs.len())
             }
             Self::InvalidList { .. } => "Invalid or unsupported diagnostic list".into(),
@@ -295,13 +299,18 @@ impl Preferences {
                 for entry in &rows[range] {
                     let event = &entry.event;
                     let kind = event.kind().map_or("Capture", Kind::label);
-                    let source = event.source().map_or_else(|| "—".into(), |sa| sa.to_string());
+                    let source = event
+                        .source()
+                        .map_or_else(|| "—".into(), |sa| sa.to_string());
                     let label = format!(
                         "{} · {kind} · SA {source} · {}",
                         event.sequence(),
                         event.summary()
                     );
-                    if ui.selectable_label(self.selected == Some(entry.id), label).clicked() {
+                    if ui
+                        .selectable_label(self.selected == Some(entry.id), label)
+                        .clicked()
+                    {
                         self.selected = Some(entry.id);
                     }
                 }
@@ -339,7 +348,9 @@ fn detail(ui: &mut egui::Ui, event: &Event) {
             ));
             ui.label(format!(
                 "NAME {} · lamp 0x{:02X} · flash 0x{:02X}",
-                evidence.name.map_or_else(|| "Unknown".into(), |name| format!("0x{:016X}", name.0)),
+                evidence
+                    .name
+                    .map_or_else(|| "Unknown".into(), |name| format!("0x{:016X}", name.0)),
                 evidence.lamps,
                 evidence.flash
             ));
@@ -355,7 +366,9 @@ fn detail(ui: &mut egui::Ui, event: &Event) {
                     evidence.uncertain
                 );
                 for dtc in evidence.dtcs.iter() {
-                    let count = dtc.occurrence_count.map_or_else(|| "N/A".into(), |n| n.to_string());
+                    let count = dtc
+                        .occurrence_count
+                        .map_or_else(|| "N/A".into(), |n| n.to_string());
                     let _ = writeln!(text, "{}\t{}\t{count}", dtc.spn, dtc.fmi);
                 }
                 ui.ctx().copy_text(text);
@@ -369,19 +382,25 @@ fn detail(ui: &mut egui::Ui, event: &Event) {
                             "SPN {} · FMI {} · occurrence {}",
                             dtc.spn,
                             dtc.fmi,
-                            dtc.occurrence_count.map_or_else(|| "N/A".into(), |n| n.to_string())
+                            dtc.occurrence_count
+                                .map_or_else(|| "N/A".into(), |n| n.to_string())
                         ));
                     }
                 });
         }
         Event::InvalidList { first, last, .. } => {
-            ui.label(format!("Events {}–{}; no valid list inferred.", first.id.sequence, last.id.sequence));
+            ui.label(format!(
+                "Events {}–{}; no valid list inferred.",
+                first.id.sequence, last.id.sequence
+            ));
         }
         Event::Loss { through } => {
             ui.label(format!("Continuity fenced through source event {through}. Subsequent lists are new observations, not inferred transitions."));
         }
         Event::Malformed { sequence } => {
-            ui.label(format!("Source event {sequence} could not be decoded. Comparison baseline cleared."));
+            ui.label(format!(
+                "Source event {sequence} could not be decoded. Comparison baseline cleared."
+            ));
         }
     }
 }
@@ -402,7 +421,8 @@ mod tests {
             source: SourceId::new(1),
             channel: ChannelId::new(0),
             max_transfers: 2,
-        }).unwrap()
+        })
+        .unwrap()
     }
 
     fn observe(
@@ -429,16 +449,47 @@ mod tests {
         let mut journal = Journal::default();
         let mut history = Timeline::default();
         let data = [0, 0xff, 1, 0, 3, 1, 0xff, 0xff];
-        observe(&mut journal, &mut history, &mut monitor, 1, 0x18feca01, &data);
-        observe(&mut journal, &mut history, &mut monitor, 2, 0x18feca01, &data);
-        observe(&mut journal, &mut history, &mut monitor, 3, 0x18fecb01, &data);
+        observe(
+            &mut journal,
+            &mut history,
+            &mut monitor,
+            1,
+            0x18feca01,
+            &data,
+        );
+        observe(
+            &mut journal,
+            &mut history,
+            &mut monitor,
+            2,
+            0x18feca01,
+            &data,
+        );
+        observe(
+            &mut journal,
+            &mut history,
+            &mut monitor,
+            3,
+            0x18fecb01,
+            &data,
+        );
         assert_eq!(history.len(), 2);
         assert_eq!(history.repeated, 1);
         monitor.note_loss_through(4);
         journal.loss(&mut history, 4);
-        observe(&mut journal, &mut history, &mut monitor, 5, 0x18feca01, &data);
+        observe(
+            &mut journal,
+            &mut history,
+            &mut monitor,
+            5,
+            0x18feca01,
+            &data,
+        );
         assert_eq!(history.len(), 4);
-        assert!(matches!(history.entries[2].event, Event::Loss { through: 4 }));
+        assert!(matches!(
+            history.entries[2].event,
+            Event::Loss { through: 4 }
+        ));
         assert_eq!(history.entries[3].event.sequence(), 5);
     }
 
@@ -453,10 +504,20 @@ mod tests {
             (3, [0, 0xff, 1, 0, 3, 0x80, 0xff, 0xff]),
             (4, [0, 0xff, 0, 0, 0, 0, 0xff, 0xff]),
         ] {
-            observe(&mut journal, &mut history, &mut monitor, sequence, 0x18feca01, &data);
+            observe(
+                &mut journal,
+                &mut history,
+                &mut monitor,
+                sequence,
+                0x18feca01,
+                &data,
+            );
         }
         assert_eq!(history.len(), 4);
-        assert!(matches!(history.entries[2].event, Event::InvalidList { .. }));
+        assert!(matches!(
+            history.entries[2].event,
+            Event::InvalidList { .. }
+        ));
         let Event::List { evidence, .. } = &history.entries[3].event else {
             panic!("expected explicit empty list");
         };
@@ -477,6 +538,10 @@ mod tests {
         assert_eq!(history.evicted, 1);
         assert_eq!(history.entries[0].event.sequence(), 1);
         assert_eq!(snapshot.entries[0].event.sequence(), 0);
-        assert!(matches(&history.entries[CAPACITY - 1].event, Filter::Boundaries, Some(7)));
+        assert!(matches(
+            &history.entries[CAPACITY - 1].event,
+            Filter::Boundaries,
+            Some(7)
+        ));
     }
 }

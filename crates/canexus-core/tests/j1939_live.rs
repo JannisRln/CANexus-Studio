@@ -53,8 +53,9 @@ impl Sink for Probe {
         let mut evidence = self.0.lock().unwrap();
         evidence.ordered.push(("message", message.last.id.sequence));
         if message.pgn.raw() == 0xee00 {
-            evidence.claim_visible_in_callback =
-                monitor.claim(message.source).is_some_and(|claim| claim.name.0 == 42);
+            evidence.claim_visible_in_callback = monitor
+                .claim(message.source)
+                .is_some_and(|claim| claim.name.0 == 42);
         }
     }
 
@@ -236,10 +237,7 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
         let seen = evidence.lock().unwrap();
         assert_eq!(seen.messages.len(), 2);
         assert!(seen.claim_visible_in_callback);
-        assert_eq!(
-            seen.ordered,
-            [("message", 0), ("loss", 4), ("message", 5)]
-        );
+        assert_eq!(seen.ordered, [("message", 0), ("loss", 4), ("message", 5)]);
     }
     host.revoke(
         &mut service,
