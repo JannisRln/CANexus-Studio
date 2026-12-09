@@ -25,6 +25,7 @@ use std::{
 use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
 
 pub(crate) mod canopen;
+pub(crate) mod nmt;
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
@@ -354,6 +355,8 @@ pub enum TxCommand {
     SeqStop(SeqId),
     /// Starts an explicitly confirmed physical CANopen SDO operation.
     CanopenSdo(canopen::SdoRequest),
+    /// Explicit physical CANopen NMT command; worker admission required.
+    CanopenNmt(nmt::Request),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -484,6 +487,7 @@ pub struct TxStatus {
     pub sequence_log: Vec<SeqLogEntry>,
     /// Physical CANopen operation owned by this transmit session.
     pub(crate) canopen: canopen::SdoStatus,
+    pub(crate) nmt: nmt::Status,
 }
 
 /// Active DBC job data needed for in-place updates and restarts.
@@ -516,6 +520,7 @@ pub struct TxEngine {
     now: Duration,
     sequences: SequenceHost,
     canopen: canopen::Controller,
+    nmt: nmt::Controller,
     /// Whether the registered channels are physical.
     physical: bool,
     /// The target of this engine, for per-row channel refusals.
@@ -590,6 +595,7 @@ impl TxEngine {
             now: Duration::ZERO,
             sequences,
             canopen: canopen::Controller::default(),
+            nmt: nmt::Controller::default(),
             physical,
             target: target.clone(),
             forced_disarms: 0,
@@ -652,6 +658,56 @@ impl TxEngine {
     pub(crate) fn refuse_canopen(&mut self, reason: &str) {
         self.canopen.reject(reason, &mut self.scheduler);
         self.purge_cancelled();
+        self.collect_events();
+    }
+
+    pub(crate) fn nmt_status(&self) -> &nmt::Status {
+        self.nmt.status()
+    }
+
+    pub(crate) fn refuse_nmt(&mut self, request: nmt::Request, reason: &str) {
+        self.nmt.refuse(request, reason);
+        self.dirty = true;
+    }
+
+    pub(crate) fn cancel_nmt(&mut self, reason: &str) {
+        self.nmt.cancel(&mut self.scheduler, reason);
+        self.purge_cancelled();
+        self.collect_events();
+        self.dirty = true;
+    }
+
+    pub(crate) fn invalidate_nmt(&mut self, reason: &str) {
+        self.nmt.reject(reason);
+        self.dirty = true;
+    }
+
+    /// Called only by the capture worker after exact service authorization.
+    pub(crate) fn begin_nmt(
+        &mut self,
+        request: nmt::Request,
+        source: canexus_core::SourceId,
+        now: Duration,
+    ) {
+        self.dirty = true;
+        self.now = self.now.max(now);
+        if self.nmt.status().busy() {
+            return;
+        }
+        let problem = if !self.is_armed() || !self.physical {
+            Some("Physical measurement TX is not ready".into())
+        } else if self.canopen.busy() {
+            Some("CANopen SDO owns TX".into())
+        } else {
+            self.target.channel_problem(request.channel.get())
+        };
+        if let Some(reason) = problem {
+            self.refuse_nmt(request, &reason);
+            return;
+        }
+        if let Err(reason) = self.nmt.begin(request, source, &mut self.scheduler, self.now) {
+            self.refuse_nmt(request, &reason);
+        }
         self.collect_events();
     }
 
@@ -759,7 +815,14 @@ impl TxEngine {
                 }
             }
             TxCommand::SeqStop(id) => self.sequences.stop(id, self.now, &mut self.scheduler),
+            TxCommand::CanopenNmt(request) => {
+                self.refuse_nmt(request, "NMT requires capture-worker authorization");
+            }
             TxCommand::CanopenSdo(request) => {
+                if self.nmt.status().busy() {
+                    self.note("NMT command pending");
+                    return;
+                }
                 let armed = self.is_armed() && self.physical;
                 if let Err(reason) = self.canopen.begin(
                     request,
@@ -879,6 +942,7 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
+        self.nmt.cancel(&mut self.scheduler, "Capture stopped before NMT confirmation");
         self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.dispose(reason);
@@ -936,6 +1000,7 @@ impl TxEngine {
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
             canopen: self.canopen.snapshot(),
+            nmt: self.nmt.status().clone(),
         }
     }
 
@@ -1044,6 +1109,7 @@ impl TxEngine {
     }
 
     fn stop_every_job(&mut self) {
+        self.nmt.cancel(&mut self.scheduler, "NMT cancelled by Stop all or disarm");
         self.canopen.cancel(&mut self.scheduler);
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
@@ -1218,9 +1284,11 @@ impl TxEngine {
                 break;
             }
             for event in events {
+                self.nmt.event(&event);
                 self.handle_event(&event);
             }
         }
+        self.nmt.reconcile(&self.scheduler);
     }
 
     fn handle_event(&mut self, event: &TxEvent) {
