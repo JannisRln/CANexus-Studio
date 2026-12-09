@@ -1,5 +1,7 @@
 # ADR-013 — Project pages and widget instances
 
+**Storage update 2026-12-09:** [ADR-014](29-adr-014-modular-project-storage.md) supersedes single-manifest storage, inline workspace schema and shared current-page selection. The page/widget model and lifecycle remain authoritative.
+
 **Date:** 2026-12-08 · **Status:** Accepted product direction; incremental implementation and native verification pending.
 
 ## Decision
@@ -11,17 +13,17 @@ Trace, Inspector, Graphics, Numeric Display, XCP Monitor/Calibration, CANopen Mo
 ## Model and boundaries
 
 - PageId, WidgetInstanceId, WidgetTypeId and DockNodeId are stable, unrelated to egui IDs.
-- The portable project model owns page order, names, active page, instance configuration, tabs, splits and floating intent. It validates unique IDs, tree reachability, active tabs and exactly-once placement. A type whose provider is missing is still a valid portable instance.
+- The portable project model owns independent page order keys, names, instance configuration, tabs, splits and floating intent. Current active page/tab is local. It validates unique IDs, tree reachability, active tabs and exactly-once placement. A type whose provider is missing is still a valid portable instance.
 - A desktop workspace manager translates model transactions to Craft docking. Each instance owns only view state (filters, columns, selected source, bindings, selection and navigation). Shared queries and subscriptions use generation-fenced service APIs. Capture, recording, XCP and CANopen sessions live outside the widget lifecycle.
 - Moves preserve instance ID and state; duplication allocates a fresh ID and copies only portable configuration, never a session, transient selection or permission. Closing an instance releases only its own view subscriptions.
 - Widgets on inactive pages avoid recurring rendering and unnecessary view projections. An independently floating visible window remains visible even if another page is selected. Closing or switching pages cannot interrupt another consumer or recorder.
 - Common Graphics and Numeric widgets accept supported CAN/DBC, XCP, CANopen and future Ethernet signals via logical source bindings. Specialized protocol widgets expose management/diagnostic operations through the same command service. Optional link groups synchronize cursor/selection by logical source and clock quality.
-- Persist project-owned configuration in the single manifest (REQ-PROJ-011). Native monitor identities and absolute device geometry remain local. Missing providers render placeholders without rewriting their configuration. Separate reusable shared dashboard definitions remain supported by ADR-007.
-- Project save is explicit and atomic, must preserve unrelated keys/comments, detect external edits and not rewrite on no-op. Legacy projects with no workspace use a default template; do not copy another project's state. Unsupported workspace schema is refused without destructive fallback.
+- Persist project-owned configuration in independently discovered page files (REQ-PROJ-011, ADR-014). Native monitor identities and absolute device geometry remain local. Missing providers render placeholders without rewriting their configuration. Separate reusable shared dashboard definitions remain supported by ADR-007.
+- Project save is explicit and atomic, must preserve unrelated keys/comments, detect external edits and not rewrite on no-op. Projects with no pages use an in-memory default; unsupported old prototype layouts are diagnosed without migration or destructive fallback.
 
 ## Incremental delivery
 
-1. DEV-029: bounded toolkit-independent project model and parser/canonical serializer. Proposed initial schema: optional [workspace], independent schema_version, active_page, ordered [[workspace.pages]], each containing widgets, dock nodes and floating groups. Stable widget kinds are namespaced strings; versioned widget-specific configuration is opaque to the manifest loader, validated by its provider before application. Splits use integer per-mille ratios, avoiding floating-point serialization instability. This is a schema foundation, not a GUI or atomic-save implementation.
+1. DEV-029: bounded toolkit-independent project model and parser/canonical serializer. Historical prototype schema: inline [workspace]; replace with independently versioned page files per ADR-014, each containing widgets, dock nodes and floating groups. Stable widget kinds are namespaced strings; versioned widget-specific configuration is opaque to the manifest loader, validated by its provider before application. Splits use integer per-mille ratios, avoiding floating-point serialization instability. This is a schema foundation, not a GUI or atomic-save implementation.
 2. DEV-025: replace fixed panel identities and two hard-coded Trace slots with instance-keyed state, bounded dynamic query slots and a shared registry; provide native page tabs, CRUD, widget catalog, drag/move/duplicate, maximize and restore. Preserve existing Trace and native acceptance. Coordinate manifest save with DEV-029.
 3. DEV-022/026: floating page/group lifecycle, monitor recovery, missing/incompatible extension placeholders, native acceptance and public extension contract proof.
 
@@ -30,7 +32,7 @@ Trace, Inspector, Graphics, Numeric Display, XCP Monitor/Calibration, CANopen Mo
 - Create, rename, reorder and remove pages; add three Trace widgets with different filters and sources, two CANopen monitors and an XCP widget. Move and duplicate widgets across pages; verify independent configuration, distinct IDs and unchanged shared acquisition.
 - Mix XCP, CANopen and DBC bindings in common Graphics/Numeric widgets, using virtual sources where possible.
 - Switch pages while recording; verify no session restart, no lost recording continuity due to switching, and no periodic rendering or view queries for hidden widgets. Measure page-switch responsiveness using existing benchmark profiles.
-- Save/reopen project with tab order, splits, independent instance config, floating intent and active page intact; reopen in a second worktree and on Windows/Linux with different monitor topology. No-op save leaves bytes unchanged; saving A cannot modify B.
+- Save/reopen project with tab order, splits, independent instance config, floating intent intact and restore active page from local state; reopen in a second worktree and on Windows/Linux with different monitor topology. No-op save leaves bytes unchanged; saving A cannot modify B.
 - Load unknown widget type, missing provider and unsupported version; retain recoverable instance data or refuse unsupported schema safely. Reject duplicate IDs, orphan nodes, cycles, duplicate placement and invalid split/active-tab values.
 - Restore layouts with transmit disarmed; no script execution, connection initiation or ECU write is implicit. Validate keyboard-only catalog/page navigation and native floating/redocking on supported backends.
 

@@ -11,7 +11,7 @@
 - Proposed priorities and targets are not binding until agreed.
 - Each accepted requirement needs a rationale and measurable acceptance criteria.
 - Preserve IDs when editing; explicitly document superseded requirements.
-- The application's own repository contains these specifications. ECU repositories do **not** contain CANexus documentation, binaries, or runtime data: only a project configuration file is needed.
+- The application's own repository contains these specifications. ECU repositories do **not** contain CANexus documentation, binaries, or runtime data: only the root manifest is mandatory; optional shared files follow ADR-014.
 
 ## Current specifications
 
@@ -44,10 +44,11 @@
 26. [CAN Signal Generator & XCP Readiness (Post-v1)](27-can-signal-generator-xcp-readiness.md)
 
 28. [ADR-013 — Project pages and widget instances](28-adr-013-project-pages-widgets.md)
+29. [ADR-014 — Modular Git-friendly project storage](29-adr-014-modular-project-storage.md)
 
 ## Confirmed requirements since v0.5
 
-- User-defined project pages and independent dockable widgets, stored in the project manifest (owner direction 2026-12-08; ADR-013).
+- User-defined project pages and independent dockable widgets, stored in independently discovered page files (owner direction 2026-12-09; ADR-013/014).
 - A CANalyzer-like Trace Viewer with chronological and fixed/overwrite modes, column sorting and filtering.
 - Unified Signal Explorer with protocol/module-specific views.
 - Manual, cyclic, sequence-based, signal-value-driven and triggered transmission.
@@ -78,7 +79,7 @@ Propose in discussion → write/update Markdown → review contradictions, feasi
 - Independent per-panel Trace presets.
 - Direct-to-standard-format recording; standard choice TBD (MDF4 candidate).
 - Python primary scripting language; external public plugin SDK; GUI and headless CLI testing.
-- Logical channels mapped to local hardware; personal UI settings local, project window layout in `canexus.toml` by default (owner clarification 2026-12-08, REQ-PROJ-011).
+- Logical channels mapped to local hardware; personal UI settings local, project window layout in independently discovered page files (owner clarification 2026-12-09, REQ-PROJ-011).
 - Interactive UI first; project resources load in background.
 
 See [v0.6 decisions and conflict register](11-decisions-v0.6.md).
