@@ -2267,6 +2267,10 @@ pub(crate) mod tests {
         use crate::send_engine::nmt::{Phase, Request};
         use canexus_plugin_canopen::canopen::{NmtCommand, NmtTarget};
         let mut rig = physical_rig(&[OpenMode::Transmit]);
+        // The shared service fixture uses a virtual engine for generic
+        // gate tests. NMT must exercise the actual physical scheduler.
+        let target = physical_request(&[OpenMode::Transmit]).target();
+        rig.engine = TxEngine::with_target(&target);
         let request = Request {
             serial: 1,
             channel: ChannelId::new(0),
@@ -2289,7 +2293,11 @@ pub(crate) mod tests {
             .is_err());
         rig.gate.begin_nmt(&mut rig.service, request).unwrap();
         rig.engine.begin_nmt(request, SOURCE, Duration::ZERO);
-        assert!(rig.engine.nmt_status().busy());
+        assert!(
+            rig.engine.nmt_status().busy(),
+            "{:?}",
+            rig.engine.nmt_status()
+        );
         assert!(rig
             .gate
             .begin_canopen(&mut rig.service, physical_sdo_request(false))
