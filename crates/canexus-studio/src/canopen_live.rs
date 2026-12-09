@@ -497,6 +497,16 @@ impl MonitorFilter {
 }
 
 pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout_ms: &mut u32) {
+    show_selectable(ui, snapshot, active, timeout_ms, None);
+}
+
+pub(crate) fn show_selectable(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    active: bool,
+    timeout_ms: &mut u32,
+    mut selection: Option<&mut crate::canopen_panel::nmt_toolbar::Selection>,
+) {
     ui.heading("Live CANopen");
     ui.label("Passive monitoring — no automatic CANopen transmission.");
     ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
@@ -539,7 +549,14 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
     egui::ScrollArea::both().id_salt("canopen-live-channels").auto_shrink([false, false]).show(ui, |ui| {
         for channel in snapshot.channels.iter() {
             ui.push_id(channel.channel.get(), |ui| {
-                ui.heading(format!("CAN {} — {}", channel.channel.get() + 1, channel.label));
+                let label = format!("CAN {} — {}", channel.channel.get() + 1, channel.label);
+                if let Some(selection) = selection.as_deref_mut() {
+                    if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node.is_none(), label).clicked() {
+                        selection.select_channel(channel.channel);
+                    }
+                } else {
+                    ui.heading(label);
+                }
                 ui.label(format!("Controller {:?}; bus error frames {}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
                     channel.bus_state, channel.bus_error_frames, channel.overflow_reports, channel.rejected_frames, channel.malformed));
                 if channel.faulted { ui.colored_label(ui.visuals().error_fg_color, "Bus-off or capture fault observed; node presence is uncertain."); }
@@ -560,7 +577,14 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                         if !filter.matches(row.node, presence(snapshot, channel, row, timeout)) {
                             continue;
                         }
-                        ui.label(format!("Node {}", row.node.get()));
+                        let label = format!("Node {}", row.node.get());
+                        if let Some(selection) = selection.as_deref_mut() {
+                            if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node == Some(row.node), label).clicked() {
+                                selection.toggle_node(channel.channel, row.node);
+                            }
+                        } else {
+                            ui.label(label);
+                        }
                         let heartbeat = row.report.and_then(|report| report.heartbeat);
                         ui.label(heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?}", report.value)));
                         let presence = presence(snapshot, channel, row, timeout);

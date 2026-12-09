@@ -87,3 +87,19 @@ inventory. One imported description is active at a time; missing bindings
 are retained for repair. No full requirement status promoted. Shared
 project_pages.rs has a narrow configuration change; #317/#318 also modify
 that file, so integrate with explicit review and without replacing their work.
+
+## Selection-driven NMT toolbar (owner clarification)
+
+Replace the previous command dropdown and separate target toggle with a fixed
+NMT toolbar above the scrollable network view. Select a channel heading for
+broadcast (node-ID 0); select a node row for a single-node destination. Clicking
+the selected node again selects its channel only. With no channel selected,
+commands remain disabled. Five labeled vector icons distinguish Start, Stop,
+Pre-operational (sliders), Reset Node (circular arrow) and Reset Communication
+(opposing arrows). Broadcast requires confirmation of the exact command and
+channel; confirmation is discarded on scope change, reset or authorization loss.
+The virtual network dispatches through the existing service gate. Physical
+network selection and toolbar are visible but dispatch disabled pending a
+capture-owned physical NMT implementation; independent passive monitor widgets
+remain read-only. Add selection regression and repair malformed binding source
+reported by CI. Do not mark requirements complete before verification.
