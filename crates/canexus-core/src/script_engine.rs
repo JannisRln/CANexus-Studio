@@ -10,10 +10,10 @@ pub mod test_runner;
 use crate::app_service::ErrorKind;
 use crate::project_path::{ProjectPathContext, ProjectPathError};
 use crate::script_ipc::{Binding, Bridge, ScriptAccess};
+use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
-use std::time::Duration;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,7 +21,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
+use std::time::Duration;
 use test_runner::{TestLimits, TestPhase, TestReport, TestRun, TestSelection};
 
 /// Maximum number of retained sessions, including finished sessions.
@@ -402,11 +402,17 @@ impl ScriptEngine {
         revision: PreparationRevision,
         access: ScriptAccess,
     ) -> Result<(), ScriptError> {
-        let worker = self.sessions.get_mut(&id).ok_or(ScriptError::UnknownSession)?;
+        let worker = self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?;
         if worker.poll()? != ScriptState::Running {
             return Err(ScriptError::InvalidPreparation);
         }
-        worker.bridge.as_ref().ok_or(ScriptError::InvalidPreparation)?
+        worker
+            .bridge
+            .as_ref()
+            .ok_or(ScriptError::InvalidPreparation)?
             .activate_prepared(revision, access)
     }
 
@@ -456,7 +462,12 @@ impl ScriptEngine {
                 }
                 let digest = preparation::source_digest(&path)?;
                 prepared = Some(crate::script_ipc::PreparedControl::new(
-                    source_path, path.clone(), digest, launch.revision, launch.timeout, launch.warmup,
+                    source_path,
+                    path.clone(),
+                    digest,
+                    launch.revision,
+                    launch.timeout,
+                    launch.warmup,
                 ));
                 (Some(launch.access), None)
             }
@@ -1933,7 +1944,10 @@ def start():
             }
         );
         assert!(fixture.0.join("activated").exists());
-        assert_eq!(engine.preparation_status(1).unwrap().unwrap().phase, PreparationPhase::Stopped);
+        assert_eq!(
+            engine.preparation_status(1).unwrap().unwrap().phase,
+            PreparationPhase::Stopped
+        );
         service.lock().unwrap().stop_capture(session).unwrap();
     }
 
@@ -1945,7 +1959,10 @@ def start():
 
         let fixture = Fixture::new();
         fixture.write("syntax.py", "def broken(:\n");
-        fixture.write("dependency.py", "import canexus_missing_fixture_dependency\n");
+        fixture.write(
+            "dependency.py",
+            "import canexus_missing_fixture_dependency\n",
+        );
         fixture.write(
             "ready.py",
             r#"from canexus import measurement
@@ -1977,7 +1994,10 @@ def start():
             ),
             Err(ScriptError::NotApproved)
         ));
-        for (id, name, expected) in [(1, "syntax.py", "SyntaxError"), (2, "dependency.py", "ModuleNotFoundError")] {
+        for (id, name, expected) in [
+            (1, "syntax.py", "SyntaxError"),
+            (2, "dependency.py", "ModuleNotFoundError"),
+        ] {
             engine
                 .prepare(
                     id,
@@ -2004,9 +2024,96 @@ def start():
                 prepare_fixture(&service, project, false),
             )
             .unwrap();
-        assert_eq!(wait_preparation(&mut engine, 3).phase, PreparationPhase::Ready);
+        assert_eq!(
+            wait_preparation(&mut engine, 3).phase,
+            PreparationPhase::Ready
+        );
         assert_eq!(engine.stop(3).unwrap(), ScriptState::Cancelled);
         assert!(!fixture.0.join("warm").exists());
         assert!(!fixture.0.join("activated").exists());
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn prepared_activation_rejects_source_and_configuration_changes() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+        use preparation::PreparationPhase;
+
+        let fixture = Fixture::new();
+        let original = "from canexus import measurement\nfrom pathlib import Path\n@measurement.on_start\ndef start(): Path('activated').touch()\n";
+        fixture.write("check.py", original);
+        let service = service();
+        let (project, session, expiry) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[SourceId::new(1)]).unwrap();
+            let expiry = Instant::now() + Duration::from_secs(60);
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual session");
+            };
+            (project, session, expiry)
+        };
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        for (id, changed_source) in [(1, true), (2, false)] {
+            fixture.write("check.py", original);
+            let mut launch = prepare_fixture(&service, project, false);
+            launch.access.expires_at = expiry;
+            let mut revision = launch.revision;
+            engine
+                .prepare(
+                    id,
+                    &fixture.project(),
+                    "check.py",
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    launch,
+                )
+                .unwrap();
+            assert_eq!(
+                wait_preparation(&mut engine, id).phase,
+                PreparationPhase::Ready
+            );
+            if changed_source {
+                fixture.write("check.py", &format!("{original}\n# edited\n"));
+            } else {
+                revision.configuration += 1;
+            }
+            let mut access = test_access(&service, project);
+            access.session = Some(session);
+            access.expires_at = expiry;
+            assert!(matches!(
+                engine.activate_prepared(id, revision, access),
+                Err(ScriptError::InvalidPreparation)
+            ));
+            finished(&mut engine, id);
+            let status = engine.preparation_status(id).unwrap().unwrap();
+            assert_eq!(status.phase, PreparationPhase::Failed);
+            assert!(status.diagnostic.contains(if changed_source {
+                "source changed"
+            } else {
+                "revision changed"
+            }));
+            assert!(!fixture.0.join("activated").exists());
+        }
+        service.lock().unwrap().stop_capture(session).unwrap();
     }
 }

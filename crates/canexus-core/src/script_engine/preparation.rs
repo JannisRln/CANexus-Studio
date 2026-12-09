@@ -73,7 +73,10 @@ pub(crate) fn source_digest(path: &Path) -> io::Result<String> {
         .take((MAX_PREPARED_SOURCE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_PREPARED_SOURCE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "script exceeds 1 MiB"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "script exceeds 1 MiB",
+        ));
     }
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
