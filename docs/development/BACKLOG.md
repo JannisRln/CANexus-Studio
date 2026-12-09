@@ -64,6 +64,8 @@ Start with the earliest Ready task whose dependencies are satisfied. Update this
 
 ### CANopen integration follow-up (2026-12-08)
 
+[#324](https://github.com/JannisRln/CANexus-Studio/pull/324) integrated as `69802b7a`: bounded EMCY/SDO raw observation history with independent per-widget filters and virtualized rows. All seven exact-head CI jobs passed; exact-main CI pending. Terminal transfer history, replay, custom COB-IDs, global device bindings and physical management remain open. See [history evidence](CANopen-diagnostic-history.md) and STATUS.md. No full requirement promoted.
+
 [#315](https://github.com/JannisRln/CANexus-Studio/pull/315) integrated as `41fc5da0`: standalone CANopen protocol crate, live standard-PDO mapping, node/presence filters, portable EDS/DCF assignments per Network Explorer, typed SDO selection and measurement-gated virtual NMT toolbar. All 16 exact-head CI jobs passed; combined main CI pending. Keep physical NMT, repeated/multi-channel SDO and readback, global device inventory, portable filters, custom PDO COB-IDs, replay/history, native plugin lifecycle and real ECU validation open. See [plugin traceability](CANopen-protocol-plugin.md) and STATUS.md. No full requirement promoted.
 
 [#309](https://github.com/JannisRln/CANexus-Studio/pull/309) integrated as `e2ade0af`: default PDO activity, expanded EMCY details and passive SDO transfer reconstruction; all six exact-head checks passed, merge-commit CI pending. Remaining live EDS/DCF mapping, independent filters, virtual/replay inputs, history, custom/block SDO and physical validation stay open; no task or requirement promoted. See [monitor traceability](CANopen-live-monitor-activity.md) and STATUS.md.
