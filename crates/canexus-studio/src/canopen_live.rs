@@ -9,8 +9,11 @@ use canexus_core::{
 };
 use canexus_hardware::{worker::Health, BusState};
 use canexus_plugin_canopen::{
-    canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
-    monitor::{default_pdo, transfer, PdoActivity},
+    canopen::{
+        pdo::{Decoded, Mapping},
+        sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence,
+    },
+    monitor::{default_pdo, transfer, LatestError, PdoActivity},
 };
 use eframe::egui;
 use std::{
@@ -80,10 +83,64 @@ struct ChannelSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Snapshot {
+    source: Option<SourceId>,
     channels: Arc<[ChannelSnapshot]>,
     elapsed: Duration,
     capture_loss: u64,
     finished: bool,
+}
+
+impl Snapshot {
+    pub(crate) fn source(&self) -> Option<SourceId> {
+        self.source
+    }
+
+    pub(crate) fn pdo_channels(&self) -> impl Iterator<Item = (ChannelId, &str)> {
+        self.channels
+            .iter()
+            .map(|entry| (entry.channel, entry.label.as_str()))
+    }
+
+    /// The interpretation retains original capture provenance and never
+    /// establishes a live device's actual mapping or applied value.
+    pub(crate) fn latest_pdo<'a>(
+        &self,
+        mapping: &'a Mapping,
+    ) -> Result<Option<Decoded<'a>>, LatestError> {
+        let route = mapping.route();
+        if self.source != Some(route.source) {
+            return Ok(None);
+        }
+        let Some(row) = self
+            .channels
+            .iter()
+            .find(|entry| entry.channel == route.channel)
+            .and_then(|entry| entry.rows.iter().find(|row| row.node == route.node))
+        else {
+            return Ok(None);
+        };
+        row.pdo.decode_latest(mapping)
+    }
+
+    pub(crate) fn pdo_uncertain(&self, channel: ChannelId) -> bool {
+        self.capture_loss > 0
+            || self
+                .channels
+                .iter()
+                .find(|entry| entry.channel == channel)
+                .is_none_or(ChannelSnapshot::uncertain)
+    }
+}
+
+impl ChannelSnapshot {
+    fn uncertain(&self) -> bool {
+        self.overflow_reports > 0
+            || self.rejected_frames > 0
+            || self.malformed > 0
+            || self.faulted
+            || self.bus_error_frames > 0
+            || self.bus_state == BusState::BusOff
+    }
 }
 
 #[cfg(test)]
@@ -107,7 +164,7 @@ struct ChannelState {
     sdo: [[u64; 2]; 127],
     sdo_last: [Option<SdoObservation>; 127],
     transfers: Vec<transfer::Tracker>,
-    pdo: [PdoActivity; 127],
+    pdo: Box<[PdoActivity]>,
     overflow_reports: u64,
     rejected_frames: u64,
     malformed: u64,
@@ -160,7 +217,7 @@ impl<'a> Collector<'a> {
                         )
                     })
                     .collect(),
-                pdo: [PdoActivity::default(); 127],
+                pdo: vec![PdoActivity::default(); 127].into_boxed_slice(),
                 overflow_reports: 0,
                 rejected_frames: 0,
                 malformed: 0,
@@ -347,6 +404,7 @@ impl<'a> Collector<'a> {
             })
             .collect();
         *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Snapshot {
+            source: Some(self.source),
             channels: channels.into(),
             elapsed: self.elapsed,
             capture_loss: self.capture_loss,
@@ -367,14 +425,7 @@ fn presence(
     row: &Row,
     timeout: Duration,
 ) -> Presence {
-    if snapshot.capture_loss > 0
-        || channel.overflow_reports > 0
-        || channel.rejected_frames > 0
-        || channel.malformed > 0
-        || channel.faulted
-        || channel.bus_error_frames > 0
-        || channel.bus_state == BusState::BusOff
-    {
+    if snapshot.capture_loss > 0 || channel.uncertain() {
         return Presence::Uncertain;
     }
     let Some(report) = row.report.and_then(|report| report.heartbeat) else {
@@ -385,6 +436,63 @@ fn presence(
         Presence::TimedOut { age }
     } else {
         Presence::Fresh { age }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PresenceFilter {
+    #[default]
+    All,
+    Fresh,
+    Timeout,
+    Uncertain,
+    Unknown,
+}
+
+impl PresenceFilter {
+    fn matches(self, presence: Presence) -> bool {
+        match self {
+            Self::All => true,
+            Self::Fresh => matches!(presence, Presence::Fresh { .. }),
+            Self::Timeout => matches!(presence, Presence::TimedOut { .. }),
+            Self::Uncertain => presence == Presence::Uncertain,
+            Self::Unknown => presence == Presence::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MonitorFilter {
+    node: u8,
+    presence: PresenceFilter,
+    descending: bool,
+}
+
+impl MonitorFilter {
+    fn matches(self, node: NodeId, presence: Presence) -> bool {
+        (self.node == 0 || self.node == node.get()) && self.presence.matches(presence)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Node filter (0 = all)");
+            ui.add(egui::DragValue::new(&mut self.node).range(0..=127))
+                .labelled_by(label.id);
+            ui.label("Presence:");
+            for (value, label) in [
+                (PresenceFilter::All, "All"),
+                (PresenceFilter::Fresh, "Fresh"),
+                (PresenceFilter::Timeout, "Timeout"),
+                (PresenceFilter::Uncertain, "Uncertain"),
+                (PresenceFilter::Unknown, "Unknown"),
+            ] {
+                ui.selectable_value(&mut self.presence, value, label);
+            }
+            ui.checkbox(&mut self.descending, "Descending node ID");
+            if ui.button("Reset monitor filters").clicked() {
+                *self = Self::default();
+            }
+        });
     }
 }
 
@@ -406,6 +514,14 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
             .labelled_by(label.id);
     });
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
+    // Scope transient filter state to the actual widget's UI identity.
+    let filter_id = ui.make_persistent_id("canopen-monitor-filters");
+    let mut filter = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<MonitorFilter>(filter_id).unwrap_or_default());
+    filter.show(ui);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
         ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
         return;
@@ -430,12 +546,19 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                     ui.label("No CANopen heartbeat, EMCY, default SDO or PDO activity observed.");
                     return;
                 }
+                let matching = channel.rows.iter().filter(|row| filter.matches(row.node, presence(snapshot, channel, row, timeout))).count();
+                ui.label(format!("{matching} / {} nodes", channel.rows.len()));
                 egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
                     for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "SDO transfer", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
                         ui.strong(label);
                     }
                     ui.end_row();
-                    for row in &channel.rows {
+                    for index in 0..channel.rows.len() {
+                        let index = if filter.descending { channel.rows.len() - 1 - index } else { index };
+                        let row = &channel.rows[index];
+                        if !filter.matches(row.node, presence(snapshot, channel, row, timeout)) {
+                            continue;
+                        }
                         ui.label(format!("Node {}", row.node.get()));
                         let heartbeat = row.report.and_then(|report| report.heartbeat);
                         ui.label(heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?}", report.value)));
@@ -513,6 +636,21 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn monitor_filters_are_independent_and_distinguish_unknown_from_uncertain() {
+        let node = NodeId::new(3).unwrap();
+        let other = NodeId::new(4).unwrap();
+        let filter = MonitorFilter {
+            node: 3,
+            presence: PresenceFilter::Uncertain,
+            descending: true,
+        };
+        assert!(filter.matches(node, Presence::Uncertain));
+        assert!(!filter.matches(other, Presence::Uncertain));
+        assert!(!filter.matches(node, Presence::Unknown));
+        assert!(MonitorFilter::default().matches(other, Presence::Unknown));
     }
 
     #[test]
