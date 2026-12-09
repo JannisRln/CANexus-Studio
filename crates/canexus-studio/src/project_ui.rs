@@ -859,13 +859,14 @@ impl ProjectUi {
         }
     }
 
-    /// Draws project configuration and mapping editors.
+    /// Draws project navigation and details; demo fixtures retain the legacy editor.
     pub fn setup(
         &mut self,
         ui: &mut egui::Ui,
         dbc_notes: &[String],
         devices: &[crate::hardware_source::ChannelRow],
         workspace_dirty: bool,
+        legacy_measurement_editor: bool,
     ) {
         let can_change_project = !workspace_dirty
             && !self.workspace_busy()
@@ -883,24 +884,50 @@ impl ProjectUi {
             return;
         }
         if self.open.is_some() {
-            egui::CollapsingHeader::new("Measurement configuration")
-                .id_salt("project-measurement-channels")
-                .default_open(true)
-                .show(ui, |ui| self.measurement_channels(ui));
+            if legacy_measurement_editor {
+                egui::CollapsingHeader::new("Measurement configuration")
+                    .id_salt("project-measurement-channels")
+                    .default_open(true)
+                    .show(ui, |ui| self.measurement_configuration(ui, devices, false));
+            } else {
+                ui.label("Use Add widget → Measurement Configuration on a project page.");
+            }
         }
-        let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
         if let Some(project) = &self.open {
             egui::CollapsingHeader::new("Project details")
                 .id_salt("project-details")
                 .show(ui, |ui| details(ui, project, dbc_notes, &self.changes));
-            egui::CollapsingHeader::new("Channel mappings")
-                .id_salt("project-channel-map")
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(mapping_enabled, |ui| {
-                        self.channels.ui(ui, project, devices);
-                    });
-                });
         }
+    }
+
+    /// Renders the shared project draft and local mappings, without owning a capture session.
+    pub(crate) fn measurement_configuration(
+        &mut self,
+        ui: &mut egui::Ui,
+        devices: &[crate::hardware_source::ChannelRow],
+        locked: bool,
+    ) {
+        if self.open.is_none() || self.close_pending {
+            ui.label("Open a project to configure measurement channels.");
+            return;
+        }
+        if locked {
+            ui.label("Stop measurement and recording, and close replay before editing.");
+        }
+        ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
+            self.measurement_channels(ui);
+            let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
+            if let Some(project) = &self.open {
+                egui::CollapsingHeader::new("Channel mappings")
+                    .id_salt("project-channel-map")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(mapping_enabled, |ui| {
+                            self.channels.ui(ui, project, devices);
+                        });
+                    });
+            }
+        });
     }
 
     /// Edits the portable draft only. Physical mappings remain in their own

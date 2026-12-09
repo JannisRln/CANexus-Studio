@@ -31,6 +31,7 @@ use crate::{
 /// Built-in catalog. A known type can still be unavailable in the current renderer.
 pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trace", "Trace"),
+    ("builtin.measurement_configuration", "Measurement Configuration"),
     ("builtin.inspector", "Inspector"),
     ("builtin.graphics", "Graphics"),
     ("builtin.numeric", "Numeric Display"),
@@ -142,6 +143,7 @@ enum View {
     Numeric(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
+    MeasurementConfiguration,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Unavailable(String),
@@ -162,6 +164,10 @@ impl Binding {
     }
     pub(crate) fn title(&self) -> &str {
         &self.instance.title
+    }
+
+    pub(crate) fn is_measurement_configuration(&self) -> bool {
+        matches!(self.view, View::MeasurementConfiguration)
     }
 
     pub(crate) fn render_extra(
@@ -303,6 +309,12 @@ fn read_view(
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
         }
+        "builtin.measurement_configuration" if config.is_empty() => {
+            Ok(View::MeasurementConfiguration)
+        }
+        "builtin.measurement_configuration" => {
+            Err("Measurement Configuration does not accept instance settings".into())
+        }
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
@@ -360,7 +372,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
-        View::Stateless | View::Unavailable(_) => Ok(String::new()),
+        View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => Ok(String::new()),
     }
 }
 
@@ -414,6 +426,7 @@ fn projected_binding(
     let panel = match &view {
         View::Unavailable(_)
         | View::Monitor(_)
+        | View::MeasurementConfiguration
         | View::Xcp(_)
         | View::Trace(_)
         | View::Plot(_)
@@ -843,7 +856,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         "builtin.graphics"
         | "builtin.numeric"
         | "builtin.canopen.monitor"
-        | "builtin.xcp.monitor" => true,
+        | "builtin.xcp.monitor"
+        | "builtin.measurement_configuration" => true,
         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
     }
 }
@@ -1367,7 +1381,8 @@ impl ProjectPages {
                         "builtin.graphics"
                         | "builtin.numeric"
                         | "builtin.canopen.monitor"
-                        | "builtin.xcp.monitor" => true,
+                        | "builtin.xcp.monitor"
+                        | "builtin.measurement_configuration" => true,
                         _ => count == 0,
                     };
                     if ui
@@ -1746,6 +1761,38 @@ mod tests {
             .unwrap();
         assert_eq!(pages.maximized_panel(&other), None);
         assert_eq!(pages.model().pages(), model.pages());
+    }
+
+    #[test]
+    fn measurement_configuration_instances_have_independent_slots_and_no_portable_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let kind = "builtin.measurement_configuration";
+        let first = widget("configuration-a", kind, "Measurement Configuration");
+        let second = widget("configuration-b", kind, "Another configuration view");
+        let mut slots = WidgetSlots::default();
+        let mut used = HashSet::new();
+        let first_binding =
+            projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
+                .unwrap();
+        let second_binding =
+            projected_binding(second.clone(), &mut slots, &mut used, directory.path(), true)
+                .unwrap();
+        assert!(first_binding.is_measurement_configuration());
+        assert!(second_binding.is_measurement_configuration());
+        assert_ne!(first_binding.panel(), second_binding.panel());
+        assert!(first_binding.baseline.is_empty());
+        assert!(second_binding.baseline.is_empty());
+        let mut target = empty_page("target", "Target");
+        target.widgets.push(first.clone());
+        assert!(widget_room(&second, &target));
+
+        let restored =
+            projected_binding(first, &mut slots, &mut HashSet::new(), directory.path(), true)
+                .unwrap();
+        assert_eq!(restored.panel(), first_binding.panel());
+        let mut unsupported = second;
+        unsupported.configuration = "{}".into();
+        assert!(read_view(&unsupported, directory.path(), None).is_err());
     }
 
     #[test]
