@@ -5,6 +5,7 @@
 //! and locally selected interpreters may be launched. No device API is exposed.
 
 pub mod preparation;
+mod process_control;
 pub mod test_runner;
 
 use crate::app_service::ErrorKind;
@@ -220,7 +221,7 @@ fn exited(status: ExitStatus) -> ScriptState {
 impl ScriptWorker {
     fn poll(&mut self) -> io::Result<ScriptState> {
         if self.state == ScriptState::Running {
-            if let Some(status) = self.child.try_wait()? {
+            if let Some(status) = process_control::try_wait(&mut self.child)? {
                 self.state = exited(status);
                 self.natural_exit = Some(classify_exit(status));
                 self.test_exit(status.success());
@@ -260,8 +261,8 @@ impl ScriptWorker {
         state: ScriptState,
         reason: Option<ScriptStopReason>,
     ) -> io::Result<ScriptState> {
-        if let Err(error) = self.child.kill() {
-            if let Some(status) = self.child.try_wait()? {
+        if let Err(error) = process_control::kill(&mut self.child) {
+            if let Some(status) = process_control::try_wait(&mut self.child)? {
                 self.state = exited(status);
                 self.natural_exit = Some(classify_exit(status));
                 self.test_exit(status.success());
@@ -309,8 +310,13 @@ impl ScriptWorker {
 
 impl Drop for ScriptWorker {
     fn drop(&mut self) {
-        let _ = self.stop();
-        // Do not join a pipe reader here: a descendant may still hold the pipe.
+        if self.stop().is_err() && self.state == ScriptState::Running {
+            // Last-resort direct-child cleanup if containment failed. Stop's
+            // explicit error is authoritative; Drop cannot return it.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // Do not join a pipe reader here: an escaped descendant may hold it.
         // Dropping its receiver makes the reader exit on its next successful read.
     }
 }
@@ -333,7 +339,8 @@ pub struct TestLaunch {
 /// Bounded collection of independently owned Python processes.
 ///
 /// Construction is inert. Start requires explicit trusted-owner approval for
-/// every session. Dropping the supervisor terminates its direct children.
+/// every execution session. Linux workers use a dedicated process group;
+/// other platforms currently guarantee direct-child cleanup only.
 /// This is an internal API, not a public plugin ABI.
 #[derive(Default)]
 pub struct ScriptEngine {
@@ -625,11 +632,11 @@ impl ScriptEngine {
         } else if is_prepared {
             command.arg("--canexus-prepare");
         }
-        let mut child = command
+        command
             .current_dir(root)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let mut child = process_control::spawn(&mut command)?;
         let readers = (|| {
             let stdout = child
                 .stdout
@@ -655,7 +662,9 @@ impl ScriptEngine {
         let (stdout, stderr, bridge) = match readers {
             Ok(readers) => readers,
             Err(error) => {
-                let _ = child.kill();
+                if process_control::kill(&mut child).is_err() {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
                 return Err(error.into());
             }
@@ -716,7 +725,8 @@ impl ScriptEngine {
             .stop_reason)
     }
 
-    /// Cancels and reaps a direct child; safe to repeat on a finished session.
+    /// Cancels the worker and reaps its direct child; safe to repeat.
+    /// Linux also signals the worker's original process group.
     ///
     /// This operation may wait for the OS and belongs on a control worker.
     pub fn stop(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
@@ -959,6 +969,41 @@ mod tests {
             Some(WorkerExit::UnixSignal(9))
         );
         engine.remove(1).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn linux_worker_group_releases_inherited_pipes_on_exit_and_stop() {
+        let fixture = Fixture::new();
+        let interpreter = python();
+        let mut engine = ScriptEngine::default();
+        for (id, stop) in [(1, false), (2, true)] {
+            let marker = format!("child-{id}");
+            let source = format!(
+                "import subprocess, sys, time\nfrom pathlib import Path\nsubprocess.Popen([sys.executable, '-c', \"from pathlib import Path; import time; Path('{marker}').touch(); time.sleep(60)\"])\nwhile not Path('{marker}').exists(): time.sleep(0.01)\n{}\n",
+                if stop { "time.sleep(60)" } else { "pass" }
+            );
+            fixture.write("tree.py", &source);
+            engine
+                .start(
+                    id,
+                    &fixture.project(),
+                    "tree.py",
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                )
+                .unwrap();
+            wait_until(|| fixture.0.join(&marker).exists());
+            if stop {
+                assert_eq!(engine.stop(id).unwrap(), ScriptState::Cancelled);
+                assert_eq!(engine.stop(id).unwrap(), ScriptState::Cancelled);
+            }
+            // The descendant holds both output pipes. Without group teardown,
+            // finished() times out before its 60-second lifetime expires.
+            finished(&mut engine, id);
+            engine.remove(id).unwrap();
+        }
     }
 
     #[test]
