@@ -745,3 +745,57 @@ fn granular_mapping_rejects_bad_widths_and_atomic_encoding_errors() {
         })
     );
 }
+
+#[test]
+fn latest_pdo_retains_independent_slots_and_original_mapping_evidence() {
+    use canexus_plugin_canopen::monitor::PdoActivity;
+
+    let first = route(Kind::Transmit);
+    let second = route(Kind::Receive);
+    let mapping = Mapping::compile(first, 9, &dictionary(), &[word(COUNTER, 32)]).unwrap();
+    let mut activity = PdoActivity::default();
+    let first_event = observed(first, frame(first.id, &[42, 0, 0, 0]));
+    activity.observe(&first_event, Duration::from_millis(10));
+    let mut second_event = observed(second, frame(second.id, &[1, 0, 0, 0]));
+    second_event.id.sequence += 1;
+    activity.observe(&second_event, Duration::from_millis(20));
+    assert_eq!(activity.last().unwrap().event.id, second_event.id);
+    let decoded = activity.decode_latest(&mapping).unwrap().unwrap();
+    assert_eq!(decoded.revision, 9);
+    assert_eq!(decoded.evidence.event, first_event.id);
+    assert_eq!(decoded.evidence.timestamp, first_event.timestamp);
+    assert_eq!(decoded.evidence.observed_at, Duration::from_millis(10));
+    assert_eq!(decoded.samples().next().unwrap().value, Value::Unsigned(42));
+}
+
+#[test]
+fn latest_pdo_rejects_custom_routes_and_malformed_payload() {
+    use canexus_plugin_canopen::monitor::{LatestError, PdoActivity};
+
+    let route = route(Kind::Transmit);
+    let mapping = Mapping::compile(route, 1, &dictionary(), &[word(COUNTER, 32)]).unwrap();
+    let mut activity = PdoActivity::default();
+    assert!(activity.decode_latest(&mapping).unwrap().is_none());
+    activity.observe(
+        &observed(route, frame(route.id, &[1])),
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        activity.decode_latest(&mapping),
+        Err(LatestError::Decode(DecodeError::Length { .. }))
+    ));
+    let custom = Mapping::compile(
+        Route {
+            id: CanId::standard(0x321).unwrap(),
+            ..route
+        },
+        2,
+        &dictionary(),
+        &[word(COUNTER, 32)],
+    )
+    .unwrap();
+    assert!(matches!(
+        activity.decode_latest(&custom),
+        Err(LatestError::UnsupportedRoute)
+    ));
+}

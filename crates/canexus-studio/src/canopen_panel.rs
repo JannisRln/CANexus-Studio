@@ -139,6 +139,7 @@ impl CanopenPanel {
     /// Clear ephemeral physical TX consent on a new capture.
     pub(crate) fn reset_live_session(&mut self) {
         self.live_read.reset_session();
+        self.descriptions.reset_live_pdo();
     }
 
     pub(crate) fn show(
@@ -186,6 +187,9 @@ impl CanopenPanel {
                     &self.descriptions,
                     self.live_timeout_ms,
                 );
+            });
+            ui.collapsing("Live PDO mapping inspector", |ui| {
+                self.descriptions.show_live_pdo(ui, live, active);
             });
             crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
             return;

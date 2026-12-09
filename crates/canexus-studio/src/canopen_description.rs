@@ -22,6 +22,8 @@ use std::{
     time::Duration,
 };
 
+mod live_pdo;
+
 const SOURCE: SourceId = SourceId::new(0);
 const CHANNEL: ChannelId = ChannelId::new(0);
 const MAX_PATH: usize = 4096;
@@ -530,6 +532,7 @@ pub(crate) struct DescriptionWorkbench {
     selected: Option<Address>,
     pdo: PdoEditor,
     show_pdo: bool,
+    live_pdo: live_pdo::View,
 }
 
 impl DescriptionWorkbench {
@@ -538,6 +541,7 @@ impl DescriptionWorkbench {
             return;
         }
         self.error = None;
+        self.live_pdo.invalidate();
         let result = if self.path.len() > MAX_PATH || self.path.trim().is_empty() {
             Err("Enter a description path (maximum 4096 bytes).".into())
         } else {
@@ -565,6 +569,32 @@ impl DescriptionWorkbench {
             }
             Err(error) => self.error = Some(error),
         }
+    }
+
+    /// Clear mapping authority on a capture epoch change.
+    pub(crate) fn reset_live_pdo(&mut self) {
+        self.live_pdo.invalidate();
+    }
+
+    pub(crate) fn show_live_pdo(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &crate::canopen_live::Snapshot,
+        active: bool,
+    ) {
+        if self.job.is_some() || self.error.is_some() {
+            ui.label("Description loading or import failed.");
+            return;
+        }
+        let Some(loaded) = &self.loaded else {
+            ui.label("Import an EDS/DCF in Device descriptions first.");
+            return;
+        };
+        if loaded.errors != 0 {
+            ui.label("Resolve description validation errors before decoding.");
+            return;
+        }
+        self.live_pdo.show(ui, loaded, snapshot, active);
     }
 
     /// Snapshot a readable selected object; metadata is not TX permission.
