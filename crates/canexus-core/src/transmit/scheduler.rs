@@ -160,6 +160,24 @@ impl TxScheduler {
         }
     }
 
+    /// Rechecks the same channel authorization used for scheduler admission.
+    pub(crate) fn authorize_channel(
+        &self,
+        channel: ChannelId,
+        auth: &TxAuthorization,
+    ) -> Result<TargetKind, TxError> {
+        let Some((_, kind)) = self.channels.iter().find(|(c, _)| *c == channel) else {
+            return Err(TxError::Denied(TxDenial::UnknownChannel(channel)));
+        };
+        if !auth.covers(channel) {
+            return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(channel)));
+        }
+        if *kind == TargetKind::Physical && !auth.allow_physical() {
+            return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(channel)));
+        }
+        Ok(*kind)
+    }
+
     /// Starts a job. Nothing is transmitted before this explicit call and no
     /// job exists on load. Every transmit channel must be registered, covered
     /// by `auth`, and physical ones need `auth.allow_physical()`.
@@ -257,18 +275,7 @@ impl TxScheduler {
         }
         let mut physical = false;
         for channel in spec.tx_channels() {
-            let Some((_, kind)) = self.channels.iter().find(|(c, _)| *c == channel) else {
-                return Err(TxError::Denied(TxDenial::UnknownChannel(channel)));
-            };
-            if !auth.covers(channel) {
-                return Err(TxError::Denied(TxDenial::ChannelNotAuthorized(channel)));
-            }
-            if *kind == TargetKind::Physical {
-                if !auth.allow_physical() {
-                    return Err(TxError::Denied(TxDenial::PhysicalNotConfirmed(channel)));
-                }
-                physical = true;
-            }
+            physical |= self.authorize_channel(channel, auth)? == TargetKind::Physical;
         }
         spec.validate(&self.config).map_err(TxError::InvalidJob)?;
         if self.jobs.len() >= self.config.max_jobs {
@@ -487,11 +494,7 @@ impl TxScheduler {
     /// Atomically replaces the active signal set of a DBC cyclic job.
     /// The next slot uses the new encoding; failure preserves all old values.
     /// Does not restart the job, reset its slot counter or rewrite issued requests.
-    pub fn replace_signals(
-        &mut self,
-        job: JobId,
-        values: Vec<(String, f64)>,
-    ) -> Result<(), TxError> {
+    pub fn replace_signals(&mut self, job: JobId, values: Vec<(String, f64)>) -> Result<(), TxError> {
         let result = match self.jobs.get_mut(&job) {
             None => Err(TxError::UnknownJob(job)),
             Some(entry) => entry
@@ -805,6 +808,15 @@ impl TxScheduler {
                 frames_requested: e.frames,
             })
             .collect()
+    }
+
+    /// Next deadline of one active job; idle change jobs have no deadline.
+    #[must_use]
+    pub fn job_next_due(&self, job: JobId) -> Option<Duration> {
+        self.jobs
+            .get(&job)
+            .filter(|entry| !entry.runtime.is_waiting_for_change())
+            .map(|entry| Duration::from_nanos(entry.runtime.next_due()))
     }
 
     /// Earliest time any job needs attention, for host sleep planning.
