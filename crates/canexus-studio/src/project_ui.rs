@@ -1012,7 +1012,10 @@ mod tests {
         );
         assert_eq!(current.definition.workspace.as_ref(), Some(&model));
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
-        assert!(directory.path().join("canexus/pages/00000000-0000-4000-8000-000000000001.toml").is_file());
+        assert!(directory
+            .path()
+            .join("canexus/pages/00000000-0000-4000-8000-000000000001.toml")
+            .is_file());
         assert_eq!(fs::read_to_string(&other).unwrap(), original);
 
         let external = format!("{}# external edit\n", fs::read_to_string(&file).unwrap());

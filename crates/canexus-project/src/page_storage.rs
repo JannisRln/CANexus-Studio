@@ -125,7 +125,8 @@ fn decode(path: &Path, text: String) -> Result<PageFile, LoadError> {
         return Err(invalid(path, "unknown page document keys"));
     }
     let mut page = parse_page(&value).map_err(|error| invalid(path, error))?;
-    if !valid_uuid(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str()) {
+    if !valid_uuid(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str())
+    {
         return Err(invalid(path, "filename must match the lowercase page UUID"));
     }
     // Validate before normalizing transient active-tab selection.
@@ -234,10 +235,16 @@ impl PageStore {
             }
             candidate.files.insert(page.id.clone(), file);
         }
-        if candidate.files.values().map(|file| file.text.len()).sum::<usize>()
+        if candidate
+            .files
+            .values()
+            .map(|file| file.text.len())
+            .sum::<usize>()
             > MAX_AGGREGATE_BYTES
         {
-            return Err(WorkspaceSaveError::Edit("aggregate page byte limit exceeded".into()));
+            return Err(WorkspaceSaveError::Edit(
+                "aggregate page byte limit exceeded".into(),
+            ));
         }
         candidate.model()?;
         if ordered(&candidate.files)
@@ -245,7 +252,9 @@ impl PageStore {
             .map(|file| file.page.id.as_str())
             .ne(pages.iter().map(|page| page.id.as_str()))
         {
-            return Err(WorkspaceSaveError::Edit("page order cannot be represented".into()));
+            return Err(WorkspaceSaveError::Edit(
+                "page order cannot be represented".into(),
+            ));
         }
         if candidate == *self {
             return Ok(WorkspaceSaveOutcome::Unchanged);
@@ -304,9 +313,7 @@ fn order_keys(
         };
         lengths[i] = 1;
         for j in 0..i {
-            if indices[j].is_some_and(|earlier| earlier < *index)
-                && lengths[j] + 1 > lengths[i]
-            {
+            if indices[j].is_some_and(|earlier| earlier < *index) && lengths[j] + 1 > lengths[i] {
                 lengths[i] = lengths[j] + 1;
                 parent[i] = Some(j);
             }
@@ -354,12 +361,16 @@ fn order_keys(
         let high = right.map_or(low + i128::from(ORDER_STEP) * (count + 1), i128::from);
         let step = (high - low) / (count + 1);
         if step <= 0 {
-            return Err(WorkspaceSaveError::Edit("page order key gap exhausted".into()));
+            return Err(WorkspaceSaveError::Edit(
+                "page order key gap exhausted".into(),
+            ));
         }
         for (offset, order) in result[start..end].iter_mut().enumerate() {
-            *order = Some(i64::try_from(low + step * (offset as i128 + 1)).map_err(|_| {
-                WorkspaceSaveError::Edit("page order key range exhausted".into())
-            })?);
+            *order = Some(
+                i64::try_from(low + step * (offset as i128 + 1)).map_err(|_| {
+                    WorkspaceSaveError::Edit("page order key range exhausted".into())
+                })?,
+            );
         }
         start = end;
     }
@@ -441,9 +452,9 @@ fn patch_table(
                 // table headers, comments and other keys. Structural changes
                 // replace only the affected collection.
                 if a.len() == b.len()
-                    && a.iter().zip(b).all(|(a, b)| {
-                        identity(a).is_some() && identity(a) == identity(b)
-                    })
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| identity(a).is_some() && identity(a) == identity(b))
                 {
                     for (((old, new), a), b) in old.iter_mut().zip(new.iter()).zip(a).zip(b) {
                         if let (Some(a), Some(b)) = (a.as_table(), b.as_table()) {
@@ -495,7 +506,8 @@ fn publish(
         let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
         temp.write_all(file.text.as_bytes())?;
         if old.is_some() {
-            temp.as_file().set_permissions(fs::metadata(path)?.permissions())?;
+            temp.as_file()
+                .set_permissions(fs::metadata(path)?.permissions())?;
         }
         temp.as_file().sync_all()?;
         check()?;

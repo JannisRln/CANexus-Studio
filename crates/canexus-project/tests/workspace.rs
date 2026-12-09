@@ -5,7 +5,6 @@ use canexus_project::{
 
 const PROJECT: &str = "schema_version = 1\n[project]\nname = \"ECU\"\n";
 
-
 const PAGE_A: &str = "74d04aa2-18b7-4ac5-a669-f53c57d90051";
 const PAGE_B: &str = "48bb2211-5fb2-4ad1-b457-aa7311d72b75";
 
@@ -98,16 +97,28 @@ fn multi_page_round_trip_preserves_instances_and_unknown_providers() {
     std::fs::write(&path, PROJECT).unwrap();
     let workspace = WorkspaceDefinition::new(
         PAGE_B.into(),
-        vec![portable_page(page(), PAGE_A), portable_page(calibration(), PAGE_B)],
+        vec![
+            portable_page(page(), PAGE_A),
+            portable_page(calibration(), PAGE_B),
+        ],
     )
     .unwrap();
     let mut editor = canexus_project::WorkspaceEdit::open(&path).unwrap();
     editor.save(Some(&workspace)).unwrap();
-    let loaded = canexus_project::load(&path).unwrap().definition.workspace.unwrap();
+    let loaded = canexus_project::load(&path)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
     assert!(loaded.same_portable_layout(&workspace));
     assert_eq!(loaded.active_page(), PAGE_A);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PROJECT);
-    assert_eq!(std::fs::read_dir(dir.path().join("canexus/pages")).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("canexus/pages"))
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -175,15 +186,27 @@ fn independent_project_files_load_their_own_layouts() {
     std::fs::write(&b, PROJECT).unwrap();
     let first =
         WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
-    let second = WorkspaceDefinition::new(
-        PAGE_B.into(),
-        vec![portable_page(calibration(), PAGE_B)],
-    )
-    .unwrap();
-    canexus_project::WorkspaceEdit::open(&a).unwrap().save(Some(&first)).unwrap();
-    canexus_project::WorkspaceEdit::open(&b).unwrap().save(Some(&second)).unwrap();
-    let one = canexus_project::load(&a).unwrap().definition.workspace.unwrap();
-    let two = canexus_project::load(&b).unwrap().definition.workspace.unwrap();
+    let second =
+        WorkspaceDefinition::new(PAGE_B.into(), vec![portable_page(calibration(), PAGE_B)])
+            .unwrap();
+    canexus_project::WorkspaceEdit::open(&a)
+        .unwrap()
+        .save(Some(&first))
+        .unwrap();
+    canexus_project::WorkspaceEdit::open(&b)
+        .unwrap()
+        .save(Some(&second))
+        .unwrap();
+    let one = canexus_project::load(&a)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
+    let two = canexus_project::load(&b)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
     assert_eq!(one.active_page(), PAGE_A);
     assert_eq!(two.active_page(), PAGE_B);
     assert_eq!(std::fs::read_to_string(a).unwrap(), PROJECT);
@@ -202,7 +225,8 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert_eq!(edit.save(None).unwrap(), WorkspaceSaveOutcome::Unchanged);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
-    let model = WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
+    let model =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
     assert_eq!(
         edit.save(Some(&model)).unwrap(),
         WorkspaceSaveOutcome::Updated
@@ -212,10 +236,11 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert!(saved.contains("# Project comment"));
     assert!(saved.contains("extra = \"kept\""));
     assert!(saved.contains("name = 'ECU' # name comment"));
-    assert_eq!(
-        WorkspaceEdit::open(&path).unwrap().workspace().unwrap().same_portable_layout(&model),
-        true
-    );
+    assert!(WorkspaceEdit::open(&path)
+        .unwrap()
+        .workspace()
+        .unwrap()
+        .same_portable_layout(&model));
     assert_eq!(
         edit.save(Some(&model)).unwrap(),
         WorkspaceSaveOutcome::Unchanged
@@ -227,7 +252,12 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("# name comment"));
-    assert_eq!(std::fs::read_dir(dir.path().join("canexus/pages")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("canexus/pages"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -240,7 +270,8 @@ fn explicit_save_refuses_stale_or_unsupported_manifests() {
     let mut edit = WorkspaceEdit::open(&path).unwrap();
     let changed = format!("{PROJECT}# external edit\n");
     std::fs::write(&path, &changed).unwrap();
-    let model = WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
+    let model =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
     assert!(matches!(
         edit.save(Some(&model)),
         Err(WorkspaceSaveError::Conflict)

@@ -873,7 +873,9 @@ impl ProjectPages {
         self.slots.contains(panel)
     }
     pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
-        !self.model.same_portable_layout(saved.unwrap_or(&self.initial))
+        !self
+            .model
+            .same_portable_layout(saved.unwrap_or(&self.initial))
     }
 
     pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {

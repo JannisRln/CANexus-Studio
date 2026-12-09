@@ -492,4 +492,3 @@ pub(crate) fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
             .collect::<Result<_, _>>()?,
     })
 }
-
