@@ -40,6 +40,12 @@ pub enum Operation<'a> {
     ContinueIdentity,
     Status,
     Daq(super::daq::Control),
+    BeginDynamicDaq {
+        spec: super::daq::ListSpec,
+        signals: &'a [super::dynamic_daq::Signal<'a>],
+        exclusive: bool,
+    },
+    ContinueDynamicDaq,
     Read(&'a SymbolRef),
     PrepareRawWrite {
         symbol: &'a SymbolRef,
@@ -185,6 +191,11 @@ impl<'a> CanCalibration<'a> {
         self.flight.map(|flight| flight.deadline)
     }
 
+    pub(super) fn dynamic_layout(&self) -> Option<super::dynamic_daq::Layout> {
+        if self.phase() != Phase::Idle { return None; }
+        self.calibration.dynamic_layout(self.endpoint)
+    }
+
     /// The currently admitted job, including its response-wait phase.
     #[must_use]
     pub(super) fn job(&self) -> Option<JobId> {
@@ -288,6 +299,8 @@ impl<'a> CanCalibration<'a> {
             Operation::ContinueIdentity => self.calibration.continue_identity(context),
             Operation::Status => self.calibration.get_status(context),
             Operation::Daq(control) => self.calibration.daq_control(control, context),
+            Operation::BeginDynamicDaq { spec, signals, exclusive } => self.calibration.begin_dynamic_daq(spec, signals, exclusive, context),
+            Operation::ContinueDynamicDaq => self.calibration.continue_dynamic_daq(context),
             Operation::Read(symbol) => self.calibration.read(symbol, context),
             Operation::PrepareRawWrite { symbol, value } => {
                 self.calibration.prepare_raw_write(symbol, value, context)

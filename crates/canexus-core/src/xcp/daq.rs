@@ -33,6 +33,9 @@ pub struct ListSpec {
 pub enum Control {
     ProcessorInfo,
     ResolutionInfo,
+    EventInfo(u16),
+    /// Acknowledgement identity only; direct submission is refused.
+    Configure(super::dynamic_daq::Step),
     ListMode(u16),
     StartList(ListSpec),
     StopList(u16),
@@ -43,6 +46,8 @@ impl Control {
         let (opcode, mode, list) = match self {
             Self::ProcessorInfo => return ([0xda, 0, 0, 0, 0, 0, 0, 0], 1),
             Self::ResolutionInfo => return ([0xd9, 0, 0, 0, 0, 0, 0, 0], 1),
+            Self::EventInfo(event) => (0xd7, 0, event),
+            Self::Configure(step) => return step.request(order),
             Self::ListMode(list) => (0xdf, 0, list),
             Self::StartList(spec) => (0xde, 1, spec.list),
             Self::StopList(list) => (0xde, 0, list),
@@ -57,6 +62,8 @@ impl Control {
     pub(super) const fn response_len(self) -> usize {
         match self {
             Self::ProcessorInfo | Self::ResolutionInfo | Self::ListMode(_) => 8,
+            Self::EventInfo(_) => 7,
+            Self::Configure(_) => 1,
             Self::StartList(_) | Self::StopList(_) => 2,
         }
     }
@@ -80,6 +87,16 @@ impl Control {
                 timestamp_mode: packet[5],
                 timestamp_ticks: word(6),
             }),
+            Self::EventInfo(event) => Reply::Event(super::dynamic_daq::EventInfo {
+                event,
+                properties: packet[1],
+                max_lists: packet[2],
+                name_len: packet[3],
+                cycle: packet[4],
+                unit: packet[5],
+                priority: packet[6],
+            }),
+            Self::Configure(step) => Reply::Configured(step),
             Self::ListMode(list) => Reply::Mode(ListMode {
                 list,
                 flags: packet[1],
@@ -167,6 +184,8 @@ impl ListMode {
 pub enum Reply {
     Processor(ProcessorInfo),
     Resolution(ResolutionInfo),
+    Event(super::dynamic_daq::EventInfo),
+    Configured(super::dynamic_daq::Step),
     Mode(ListMode),
     Started { spec: ListSpec, first_pid: u8 },
     Stopped { list: u16 },
@@ -303,6 +322,14 @@ pub struct Decoder<'a> {
 impl<'a> Decoder<'a> {
     /// Validate every ODT against the negotiated CAN DTO and ECU entry limits.
     pub fn new(config: Config<'a>) -> Result<Self, Error> {
+        Self::new_checked(config, false)
+    }
+
+    pub(super) fn new_dynamic(config: Config<'a>) -> Result<Self, Error> {
+        Self::new_checked(config, true)
+    }
+
+    fn new_checked(config: Config<'a>, dynamic: bool) -> Result<Self, Error> {
         let resolution = config.resolution;
         if config.connection.resources & RESOURCE == 0
             || config.connection.granularity != AddressGranularity::Byte
@@ -321,7 +348,12 @@ impl<'a> Decoder<'a> {
         }
         let mut odt_count = 0;
         for (index, list) in config.lists.iter().enumerate() {
-            if !config.processor.supports(list.spec) || list.odts.is_empty() {
+            let supported = if dynamic {
+                super::dynamic_daq::supports(config.processor, list.spec)
+            } else {
+                config.processor.supports(list.spec)
+            };
+            if !supported || list.odts.is_empty() {
                 return Err(Error::InvalidLayout);
             }
             if config.lists[..index]
@@ -455,7 +487,7 @@ impl<'a> Decoder<'a> {
                 }
                 return Ok(None);
             }
-            Outcome::Connected(_) | Outcome::Disconnected => {
+            Outcome::Daq(Reply::Configured(_)) | Outcome::Connected(_) | Outcome::Disconnected => {
                 return self.fail(Error::RecoveryRequired);
             }
             Outcome::Rejected { code: 0, .. } => {
@@ -463,7 +495,7 @@ impl<'a> Decoder<'a> {
             }
             Outcome::Unsolicited(UnsolicitedKind::Event) => match packet.get(1) {
                 Some(0x06) => return self.fail(Error::Overload),
-                Some(0x07) => return self.fail(Error::RecoveryRequired),
+                Some(0x01 | 0x07) => return self.fail(Error::RecoveryRequired),
                 _ => return Ok(None),
             },
             Outcome::Unsolicited(UnsolicitedKind::Data) => {}
@@ -543,7 +575,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn timestamp_width(
+pub(super) fn timestamp_width(
     processor: ProcessorInfo,
     resolution: ResolutionInfo,
     enabled: bool,

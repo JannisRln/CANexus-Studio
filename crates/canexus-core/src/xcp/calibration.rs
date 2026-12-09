@@ -68,6 +68,10 @@ pub enum Error {
     ReadDenied,
     WriteDenied,
     MismatchNotPresent,
+    /// Dynamic DAQ may alter the complete ECU allocation; explicit exclusive
+    /// ownership and matching firmware identity are mandatory in this profile.
+    DynamicDaqConsentRequired,
+    DynamicDaqIdentityRequired,
     PhysicalLimit,
 }
 
@@ -356,6 +360,36 @@ impl<'a> CalibrationSession<'a> {
         self.authorize(context)?;
         self.ensure_no_identity()?;
         Ok(self.session.daq_control(control)?)
+    }
+
+    /// Begin a single-list dynamic setup from exact, readable logical symbols.
+    /// Exclusive consent covers FREE_DAQ; it never grants TX or memory access.
+    pub fn begin_dynamic_daq(&mut self, spec: super::daq::ListSpec, signals: &[super::dynamic_daq::Signal<'_>], exclusive: bool, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        if !exclusive { return Err(Error::DynamicDaqConsentRequired); }
+        if self.compatibility != Compatibility::Match { return Err(Error::DynamicDaqIdentityRequired); }
+        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
+        }
+        let mut targets = Vec::with_capacity(signals.len());
+        for signal in signals {
+            let target = self.target(signal.symbol, false)?;
+            target.mapped.check_session(&self.session)?;
+            targets.push(super::dynamic_daq::Target { id: signal.id, mapped: target.mapped, conversion: target.metadata.conversion });
+        }
+        Ok(self.session.begin_dynamic_daq(spec, &targets)?)
+    }
+
+    /// Advance only the acknowledged transaction; arbitrary wire steps are refused.
+    pub fn continue_dynamic_daq(&mut self, context: TxContext) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        Ok(self.session.continue_dynamic_daq()?)
+    }
+
+    pub(super) fn dynamic_layout(&self, route: super::can_transport::CanEndpoint) -> Option<super::dynamic_daq::Layout> {
+        self.session.dynamic_daq.as_ref()?.layout(self.config.endpoint, route)
     }
 
     fn target(&self, symbol: &SymbolRef, write: bool) -> Result<Target, Error> {

@@ -393,6 +393,14 @@ impl<'a> CanHost<'a> {
         })
     }
 
+    /// Retrieve the exact acknowledged layout before starting acquisition.
+    /// This is not a reusable permission or an ECU recovery guarantee.
+    #[must_use]
+    pub fn configured_dynamic_daq(&self, endpoint: u64) -> Option<super::dynamic_daq::Layout> {
+        let slot = self.slots.iter().find(|slot| slot.id == endpoint && slot.artifact_current())?;
+        slot.owner.dynamic_layout()
+    }
+
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
         self.slots
