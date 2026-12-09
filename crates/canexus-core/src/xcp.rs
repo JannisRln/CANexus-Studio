@@ -419,6 +419,7 @@ impl Session {
         if let daq::Control::StartList(spec) = control {
             let supported = if let Some(dynamic) = &self.dynamic_daq {
                 dynamic.pending_step().is_none() && !dynamic.started && dynamic.spec == spec
+                    && self.daq_mode.is_some_and(|mode| mode.flags == if spec.timestamp { 0x10 } else { 0 } && mode.priority == 0)
             } else {
                 self.daq_processor.is_some_and(|processor| processor.supports(spec))
             };
@@ -481,6 +482,9 @@ impl Session {
     pub fn get_id(&mut self, kind: u8) -> Result<Command, Error> {
         self.ensure_idle()?;
         self.connection()?;
+        if self.dynamic_daq.is_some() {
+            return Err(Error::DaqConfigurationUnverified);
+        }
         if kind != 0 && kind < 128 {
             return Err(Error::UnsupportedIdentityKind(kind));
         }
@@ -623,6 +627,9 @@ impl Session {
     pub fn disconnect(&mut self) -> Result<Command, Error> {
         self.ensure_idle()?;
         self.connection()?;
+        if self.dynamic_daq.as_ref().is_some_and(|plan| plan.running) {
+            return Err(Error::DaqConfigurationUnverified);
+        }
         Ok(self.start(Pending::Disconnect, [0xfe, 0, 0, 0, 0, 0, 0, 0], 1))
     }
 
