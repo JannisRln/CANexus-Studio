@@ -1261,6 +1261,11 @@ impl ProjectPages {
         &self.windows
     }
 
+    /// The OS window identity must not depend on the selected Page.
+    pub(crate) fn window_namespace(&self) -> egui::Id {
+        egui::Id::new(("project-page-windows", &self.directory))
+    }
+
     pub(crate) fn observe_window(
         &mut self,
         id: u64,
@@ -2132,6 +2137,60 @@ mod tests {
         assert!(widget_room(&inspector, &target));
         target.widgets.push(inspector.clone());
         assert!(!widget_room(&inspector, &target));
+    }
+
+    #[test]
+    fn detached_pages_project_independent_widgets_and_restore_without_orphans() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, mut views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let trace = views.extras[0].0;
+        views.extras[0].1.preferences.chronological.id = "123".into();
+        pages.capture(&layout, &views).unwrap();
+        let namespace = pages.window_namespace();
+        let (layout, views) = pages.apply_window(WindowCommand::Move {
+            page: "analysis".into(),
+            target: WindowTarget::New,
+            onto: None,
+        }).unwrap();
+        assert_eq!(pages.window_namespace(), namespace);
+        assert!(pages.detached[0].layout.contains(&trace));
+        assert!(!layout.contains(&trace));
+        assert_eq!(views.extras[0].1.preferences.chronological.id, "123");
+        let window = pages.detached[0].window.id;
+        let (layout, views) = pages.apply_window(WindowCommand::Move {
+            page: "measurement".into(),
+            target: WindowTarget::Existing(window),
+            onto: None,
+        }).unwrap();
+        assert_eq!(pages.detached.len(), 1);
+        assert_eq!(pages.detached[0].window.pages, ["analysis", "measurement"]);
+        assert!(!pages.contains_visible_panel(&layout, trace));
+        assert!(pages.contains_dynamic_panel(trace));
+        pages.capture(&layout, &views).unwrap();
+        let (layout, views) = pages.apply_window(WindowCommand::Select {
+            window,
+            page: "analysis".into(),
+        }).unwrap();
+        assert!(pages.detached[0].layout.contains(&trace));
+        assert_eq!(views.extras[0].0, trace);
+        pages.capture(&layout, &views).unwrap();
+        let saved = pages.model().clone();
+        let placement = pages.windows().clone();
+        let (restored, _, _) = ProjectPages::open_with_windows(
+            Some(saved.clone()),
+            directory.path().to_path_buf(),
+            placement,
+        ).unwrap();
+        assert_eq!(restored.model(), &saved);
+        assert_eq!(restored.detached[0].window.pages, ["analysis", "measurement"]);
+        let (layout, _) = pages.apply_window(WindowCommand::Close(window)).unwrap();
+        assert!(pages.detached.is_empty());
+        assert!(layout.contains(&trace));
+        assert!(pages.model().pages().iter().all(|page| !page.floating));
     }
 
     #[test]
