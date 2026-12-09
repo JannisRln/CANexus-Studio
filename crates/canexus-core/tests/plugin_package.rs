@@ -645,3 +645,37 @@ fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
     );
     assert_eq!(Store::decode(&store.encode().unwrap()).unwrap(), store);
 }
+
+#[test]
+fn unified_catalog_refuses_native_shadowing_of_a_linked_factory() {
+    use canexus_core::{
+        plugin_host::catalog::{Catalog, Error, Provider},
+        protocol_plugin::{builtin::Xcp, ProtocolPlugin},
+    };
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("installed");
+    write_package(&root.join(ID), ID);
+    let builtins = [Xcp::MANIFEST];
+    let packages = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    let catalog = Catalog::new(&builtins, &packages);
+    let native = catalog.resolve(requirement(), Target::LinuxX86_64).unwrap();
+    assert!(matches!(native, Provider::Native(package) if package.manifest().id() == ID));
+    let builtin = Requirement {
+        id: Xcp::MANIFEST.id,
+        minimum: Xcp::MANIFEST.version,
+        maximum_exclusive: None,
+    };
+    assert_eq!(
+        catalog.resolve(builtin, Target::LinuxX86_64),
+        Ok(Provider::Builtin(Xcp::MANIFEST))
+    );
+
+    // Even an invalid directory with the built-in ID is a collision.
+    fs::create_dir(root.join(Xcp::MANIFEST.id)).unwrap();
+    let packages = plugin_package::discover(&[root]).unwrap();
+    assert_eq!(
+        Catalog::new(&builtins, &packages).resolve(builtin, Target::LinuxX86_64),
+        Err(Error::Duplicate)
+    );
+}

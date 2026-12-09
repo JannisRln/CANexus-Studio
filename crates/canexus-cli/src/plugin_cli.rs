@@ -1,18 +1,25 @@
-//! Read-only project dependency inspection. No library or device is loaded.
+//! Read-only package and project dependency inspection. No library or device is loaded.
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use canexus_core::plugin_package::{self, trust::Store, Target, MAX_ROOTS};
 use canexus_project::{load, PluginState, Severity};
 
-const HELP: &str = "canexus-cli plugins check PROJECT --root ABSOLUTE_DIRECTORY [--root DIRECTORY ...] [--trust-store ABSOLUTE_FILE]\n\
-    Exit 0: all declared metadata compatible and approved; 1: unavailable/unapproved/invalid declaration; 2: usage or I/O failure.\n\
-    Approval is metadata only, not binary integrity or ABI validation. Never executes plugins.";
+const HELP: &str = "canexus-cli plugins check PROJECT --root ABSOLUTE_DIRECTORY [--root DIRECTORY ...] [--trust-store ABSOLUTE_FILE] [--verify-integrity]\n\
+    canexus-cli plugins inspect ABSOLUTE_PACKAGE_DIRECTORY\n\
+    Check exit 0: compatible and approved (and integrity verified if requested); 1: unavailable/unapproved/invalid declaration or failed integrity; 2: usage or catalog/store failure.\n\
+    Inspect verifies all declared artifact digests without approving them (0: valid, 1: invalid, 2: usage).\n\
+    Neither command validates the executable ABI or executes plugins.";
 
 struct Options {
     project: PathBuf,
     roots: Vec<PathBuf>,
     trust: Option<PathBuf>,
+    verify_integrity: bool,
 }
 
 fn parse(arguments: &[OsString]) -> Result<Options, ()> {
@@ -24,12 +31,17 @@ fn parse(arguments: &[OsString]) -> Result<Options, ()> {
     }
     let mut roots = Vec::new();
     let mut trust = None;
-    let (pairs, rest) = options.as_chunks::<2>();
-    if !rest.is_empty() {
-        return Err(());
-    }
-    for [flag, path] in pairs {
-        let path = PathBuf::from(path);
+    let mut verify_integrity = false;
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        if flag == "--verify-integrity" {
+            if verify_integrity {
+                return Err(());
+            }
+            verify_integrity = true;
+            continue;
+        }
+        let path = PathBuf::from(options.next().ok_or(())?);
         if !path.is_absolute() {
             return Err(());
         }
@@ -48,6 +60,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, ()> {
         project: PathBuf::from(project),
         roots,
         trust,
+        verify_integrity,
     })
 }
 
@@ -55,6 +68,16 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
     if matches!(arguments, [arg] if arg == "--help" || arg == "-h") {
         println!("{HELP}");
         return ExitCode::SUCCESS;
+    }
+    if let [sub, directory] = arguments {
+        if sub == "inspect" {
+            let directory = PathBuf::from(directory);
+            if !directory.is_absolute() {
+                eprintln!("{HELP}");
+                return ExitCode::from(2);
+            }
+            return inspect(&directory);
+        }
     }
     let Ok(options) = parse(arguments) else {
         eprintln!("{HELP}");
@@ -66,6 +89,44 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
         Err(error) => {
             eprintln!("canexus-cli: {error}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn inspect(directory: &Path) -> ExitCode {
+    let package = match plugin_package::inspect_package(directory) {
+        Ok(package) => package,
+        Err(error) => {
+            eprintln!("invalid package: {error:?}");
+            return ExitCode::from(1);
+        }
+    };
+    let manifest = package.manifest();
+    let [major, minor, patch] = manifest.version();
+    println!(
+        "{} {}.{}.{} {:?} host-contract={} manifest-sha256={}",
+        manifest.id(),
+        major,
+        minor,
+        patch,
+        manifest.kind(),
+        manifest.host_contract(),
+        package.manifest_digest()
+    );
+    for artifact in manifest.artifacts() {
+        println!(
+            "{:?} {} bytes sha256={}",
+            artifact.target, artifact.size, artifact.sha256
+        );
+    }
+    match plugin_package::verify_integrity(&package) {
+        Ok(()) => {
+            println!("integrity-verified; no approval or ABI validation; no code executed");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("integrity-failed: {error:?}");
+            ExitCode::from(1)
         }
     }
 }
@@ -116,6 +177,21 @@ fn check(options: Options) -> Result<bool, String> {
                     pin.manifest_sha256()
                 );
                 clean &= approved;
+                if options.verify_integrity {
+                    let result = catalog
+                        .resolve(row.requirement.requirement(), target)
+                        .and_then(|package| {
+                            plugin_package::verify_integrity(package)
+                                .map_err(plugin_package::ResolveError::InvalidPackage)
+                        });
+                    match result {
+                        Ok(()) => println!("{} integrity-verified", pin.id()),
+                        Err(error) => {
+                            println!("{} integrity-failed {error:?}", pin.id());
+                            clean = false;
+                        }
+                    }
+                }
             }
         }
     }

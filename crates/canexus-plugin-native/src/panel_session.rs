@@ -472,16 +472,27 @@ where
         return Ok(());
     }
     host.set_enabled(id, true)?;
-    let instance = host.open(
-        service.as_mut(),
-        Requirement {
-            id,
-            minimum: version,
-            maximum_exclusive: None,
-        },
-        CONTRACT_VERSION,
-        MAX_CLIENT_LIFETIME,
-    )?;
+    let requirement = Requirement {
+        id,
+        minimum: version,
+        maximum_exclusive: None,
+    };
+    let instance = if let Some(session) = service.bound_measurement() {
+        host.open_measurement(
+            service.as_mut(),
+            session,
+            requirement,
+            CONTRACT_VERSION,
+            MAX_CLIENT_LIFETIME,
+        )?
+    } else {
+        host.open(
+            service.as_mut(),
+            requirement,
+            CONTRACT_VERSION,
+            MAX_CLIENT_LIFETIME,
+        )?
+    };
     // Always perform explicit shutdown, including invalid schema or receiver loss.
     let outcome: Result<bool, Error> = (|| {
         if cancelled.load(Ordering::Acquire) {

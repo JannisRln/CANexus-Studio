@@ -42,6 +42,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod toolbar_icons;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
@@ -87,6 +88,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use toolbar_icons::{toolbar_icon, ToolbarIcon};
 use trace_controls::{Column, ModeControls, TraceControls};
 use trace_format::{NumberBase, TimeMode, ViewContext};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
@@ -224,10 +226,10 @@ impl Default for Trace {
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
-            filters_open: true,
+            filters_open: false,
             matching_rows: 0,
             columns_open: false,
-            side_tools: false,
+            side_tools: true,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
@@ -510,6 +512,7 @@ struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    plugins: &'a mut plugin_ui::PluginUi,
     project_page: Option<&'a str>,
     maximized_panel: Option<Panel>,
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
@@ -706,6 +709,7 @@ impl DockContent<Panel> for Panels<'_> {
                             self.canopen_live,
                             self.canopen_capture_active,
                             self.project,
+                            self.plugins,
                         )
                     });
                 } else {
@@ -866,12 +870,15 @@ impl Panels<'_> {
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
         let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
-        if ui
-            .add_enabled(
-                !frozen && !pending && older.is_some(),
-                egui::Button::new("Older page"),
-            )
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Older,
+            "Older page",
+            "Older page — show the preceding retained events.",
+            None,
+            !frozen && !pending && older.is_some(),
+        )
+        .clicked()
         {
             trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
             trace.controls.get_mut(trace.mode).follow = false;
@@ -879,18 +886,28 @@ impl Panels<'_> {
         let newer = last
             .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
             .and_then(|last| last.checked_add(1));
-        if ui
-            .add_enabled(
-                !frozen && !pending && newer.is_some(),
-                egui::Button::new("Newer page"),
-            )
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Newer,
+            "Newer page",
+            "Newer page — show the next retained events.",
+            None,
+            !frozen && !pending && newer.is_some(),
+        )
+        .clicked()
         {
             trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
             trace.controls.get_mut(trace.mode).follow = false;
         }
         // Reserve this control in both page paths, even when it is disabled.
-        ui.add_enabled(false, egui::Button::new("Refresh search"));
+        toolbar_icon(
+            ui,
+            ToolbarIcon::Refresh,
+            "Refresh search",
+            "Refresh search is available for whole-history queries.",
+            None,
+            false,
+        );
     }
 
     /// Draws changing paging text in the independent status strip.
@@ -951,33 +968,42 @@ impl Panels<'_> {
         frozen: bool,
     ) {
         let ready = state.searching.is_none() && !state.loading_page;
-        if ui
-            .add_enabled(
-                !frozen && ready && state.page > 0,
-                egui::Button::new("Older page"),
-            )
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Older,
+            "Older page",
+            "Older page — preceding page of query results.",
+            None,
+            !frozen && ready && state.page > 0,
+        )
+        .clicked()
         {
             trace.query.go_page(-1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
-        if ui
-            .add_enabled(
-                !frozen && ready && state.page + 1 < state.pages,
-                egui::Button::new("Newer page"),
-            )
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Newer,
+            "Newer page",
+            "Newer page — next page of query results.",
+            None,
+            !frozen && ready && state.page + 1 < state.pages,
+        )
+        .clicked()
         {
             trace.query.go_page(1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
         let stale = state.newer_events > 0 || state.released > 0;
-        if ui
-            .add_enabled(
-                !frozen && ready && !state.auto_refresh && stale,
-                egui::Button::new("Refresh search"),
-            )
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Refresh,
+            "Refresh search",
+            "Refresh search — update the whole-history query.",
+            None,
+            !frozen && ready && !state.auto_refresh && stale,
+        )
+        .clicked()
         {
             trace.query.request_refresh();
         }
@@ -1043,8 +1069,13 @@ impl Panels<'_> {
                 chronological.accessible_name("Comparison Chronological");
                 fixed.accessible_name("Comparison Fixed");
             }
-            let jump = ui.button("Jump to Live").on_hover_text(
-                "Resume the display and follow the latest matching frame; filters are retained.",
+            let jump = toolbar_icon(
+                ui,
+                ToolbarIcon::Live,
+                "Jump to Live",
+                "Jump to Live — resume and follow the latest matching frame; filters are retained.",
+                None,
+                true,
             );
             let clicked = jump.clicked();
             if *panel == Panel::ComparisonTrace {
@@ -1059,11 +1090,17 @@ impl Panels<'_> {
                 (_, true) => "Resume view",
                 (_, false) => "Freeze view",
             };
-            if ui
-                .button(label)
-                .on_hover_text("Freeze or resume this Trace only; capture and recording continue.")
-                .clicked()
-            {
+            let icon = if frozen {
+                ToolbarIcon::Resume
+            } else {
+                ToolbarIcon::Freeze
+            };
+            let tooltip = if frozen {
+                "Resume view — capture and recording continue independently."
+            } else {
+                "Freeze view — capture and recording continue."
+            };
+            if toolbar_icon(ui, icon, label, tooltip, None, true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
             let mode = trace.mode;
@@ -1087,9 +1124,22 @@ impl Panels<'_> {
             let active = active_filter_columns(controls, mode).len()
                 + usize::from(controls.signal_filter_active())
                 + controls.groups.active_count();
-            let toggle = ui.selectable_label(
-                trace.filters_open,
-                filters_toggle_label(trace.filters_open, active),
+            let filter_name = filters_toggle_label(trace.filters_open, active);
+            let filter_icon = if active > 0 {
+                ToolbarIcon::ActiveFilter
+            } else {
+                ToolbarIcon::Filter
+            };
+            let filter_tooltip = format!(
+                "View filters — {active} active. Show or hide filter settings; capture is unchanged."
+            );
+            let toggle = toolbar_icon(
+                ui,
+                filter_icon,
+                &filter_name,
+                &filter_tooltip,
+                Some(trace.filters_open),
+                true,
             );
             if *panel == Panel::ComparisonTrace {
                 toggle
@@ -1102,7 +1152,14 @@ impl Panels<'_> {
                     trace.columns_open = false;
                 }
             }
-            let columns = ui.selectable_label(trace.columns_open, "Columns");
+            let columns = toolbar_icon(
+                ui,
+                ToolbarIcon::Columns,
+                "Columns",
+                "Columns — configure visibility, widths, presets, time and number format.",
+                Some(trace.columns_open),
+                true,
+            );
             if *panel == Panel::ComparisonTrace {
                 columns.clone().accessible_name("Comparison Columns");
             }
@@ -1121,25 +1178,6 @@ impl Panels<'_> {
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
-            let side = ui
-                .selectable_label(trace.side_tools, "Side tools")
-                .on_hover_text(
-                    "Move Filters and Columns to a side pane when there is enough space.",
-                );
-            if *panel == Panel::ComparisonTrace {
-                side.clone().accessible_name("Comparison Side tools");
-            }
-            if side.clicked() {
-                trace.side_tools = !trace.side_tools;
-                if trace.side_tools {
-                    if !trace.filters_open && !trace.columns_open {
-                        trace.filters_open = true;
-                    }
-                    if trace.filters_open {
-                        trace.columns_open = false;
-                    }
-                }
-            }
         });
     }
 
@@ -1156,6 +1194,13 @@ impl Panels<'_> {
         stable_status_strip(ui, "trace-status", |ui| {
             trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
             ui.label(format!("Matching rows: {}", trace.matching_rows));
+            let controls = trace.controls.get(trace.mode);
+            let active = active_filter_columns(controls, trace.mode).len()
+                + usize::from(controls.signal_filter_active())
+                + controls.groups.active_count();
+            if active > 0 {
+                ui.label(format!("Filters: {active} active"));
+            }
             if trace.mode == TraceMode::Fixed {
                 ui.label(if whole_history_scope(snapshot, index) {
                     "One row per message · counts over the whole retained history"
@@ -1313,7 +1358,16 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                if ui.button("Clear filters").on_hover_text("Clear column and text signal filters; named Pass/Stop groups are retained.").clicked() {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::ClearFilter,
+                    "Clear filters",
+                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
@@ -1378,9 +1432,15 @@ impl Panels<'_> {
                     .iter()
                     .find(|preset| preset.name == trace.selected_preset)
                     .cloned();
-                if ui
-                    .add_enabled(selected_preset.is_some(), egui::Button::new("Apply preset"))
-                    .clicked()
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::Apply,
+                    "Apply preset",
+                    "Apply the selected column preset to this Trace only.",
+                    None,
+                    selected_preset.is_some(),
+                )
+                .clicked()
                 {
                     if let Some(preset) = selected_preset.as_ref() {
                         apply_column_preset(trace, preset);
@@ -1416,7 +1476,16 @@ impl Panels<'_> {
                         .hint_text("New preset name")
                         .desired_width(150.0),
                 );
-                if ui.button("Save preset").clicked() {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::Save,
+                    "Save preset",
+                    "Save the current columns and widths under the entered preset name.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     let name = preset_ui.name.trim().to_owned();
                     match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
                         Ok(()) => {
@@ -1466,7 +1535,8 @@ impl Panels<'_> {
                 trace.reset_columns();
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Sequence stays selectable and can be moved.");
+                    ui.label("Visible columns")
+                        .on_hover_text("Sequence stays selectable and can be moved.");
                     for &(column, label, _) in &OPTIONAL_COLUMNS {
                         if !column.applies_in(mode) {
                             continue;
@@ -1476,20 +1546,37 @@ impl Panels<'_> {
                         }
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                        if !column.applies_in(mode) || !trace.columns.visible(column) {
-                            continue;
+                // Width editors are advanced presentation controls. Their disclosure
+                // is transient, scoped to this Trace and mode, not project data.
+                let widths_id = ui.make_persistent_id("trace-column-widths");
+                let mut widths_open = ui
+                    .data(|data| data.get_temp::<bool>(widths_id))
+                    .unwrap_or(false);
+                let widths = ui
+                    .selectable_label(widths_open, "Column widths")
+                    .on_hover_text("Show exact column width controls (40–500 px).");
+                if *panel == Panel::ComparisonTrace {
+                    widths.clone().accessible_name("Comparison Column widths");
+                }
+                if widths.clicked() {
+                    widths_open = !widths_open;
+                    ui.data_mut(|data| data.insert_temp(widths_id, widths_open));
+                }
+                if widths_open {
+                    ui.horizontal_wrapped(|ui| {
+                        for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
+                            if !column.applies_in(mode) || !trace.columns.visible(column) {
+                                continue;
+                            }
+                            ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(trace.columns.width_mut(column))
+                                    .range(40.0..=500.0)
+                                    .suffix(" px"),
+                            );
                         }
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(trace.columns.width_mut(column))
-                                .range(40.0..=500.0)
-                                .suffix(" px"),
-                        );
-                    }
-                });
-                // Below the width fields so it never moves them.
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     let mut expandable = trace.expansion.enabled;
                     if ui
@@ -1557,6 +1644,11 @@ impl Panels<'_> {
                                 .sense(egui::Sense::click_and_drag()),
                         )
                         .accessible_name(accessible_label);
+                    // Keyboard and accessibility focus must reveal a column
+                    // even when a side editor narrows the horizontal viewport.
+                    if header.gained_focus() {
+                        header.scroll_to_me(Some(egui::Align::Center));
+                    }
                     paint_trace_header(ui, &header, background, sorted, descending, active_filter);
                     header.clone().on_hover_text(format!(
                         "{}Click to sort; right-click or Shift+F10 to filter",
@@ -3064,7 +3156,10 @@ impl App {
             extras: self
                 .extra_traces
                 .iter()
-                .filter(|(panel, _)| self.layout.contains(panel))
+                .filter(|(panel, _)| self.project_pages.as_ref().map_or_else(
+                    || self.layout.contains(panel),
+                    |pages| pages.contains_visible_panel(&self.layout, **panel),
+                ))
                 .map(|(panel, trace)| (*panel, trace.settings()))
                 .collect(),
             plot: self.signals.plot_preferences(),
@@ -3080,7 +3175,9 @@ impl App {
         preserve_runtime: bool,
     ) {
         self.layout = layout;
-        self.native_monitors = native_monitors::MonitorTracker::default();
+        if !preserve_runtime {
+            self.native_monitors = native_monitors::MonitorTracker::default();
+        }
         views.primary.restore(&mut self.trace, false);
         views.comparison.restore(&mut self.comparison_trace, true);
         if !preserve_runtime {
@@ -3090,7 +3187,7 @@ impl App {
         let pages = self.project_pages.as_ref();
         self.extra_traces.retain(|panel, trace| {
             let exists = pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel));
-            if exists && !self.layout.contains(panel) {
+            if exists && !pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel)) {
                 trace.deactivate();
             }
             exists
@@ -3103,7 +3200,7 @@ impl App {
         if let Some(pages) = pages {
             let active = pages
                 .graphics_panels()
-                .filter(|(panel, _, _)| self.layout.contains(panel))
+                .filter(|(panel, _, _)| pages.contains_visible_panel(&self.layout, *panel))
                 .collect();
             self.signals.install_project_graphics(
                 views.graphics,
@@ -3161,19 +3258,18 @@ impl App {
                     Some((self.layout.clone(), self.current_workspace_views()));
             }
             self.project_pages = None;
-            match project_pages::ProjectPages::open(model, directory) {
-                Ok((mut pages, mut layout, mut views)) => {
-                    if pages.has_pages() {
-                        if let Some(navigation) = self.project.navigation() {
-                            let selected = navigation.apply(pages.model());
-                            if let Ok((restored, restored_views)) =
-                                pages.restore_saved(Some(selected))
-                            {
-                                layout = restored;
-                                views = restored_views;
-                            }
-                        }
-                    }
+            let opened = if let Some(navigation) = self.project.navigation() {
+                let model = model.map(|model| navigation.apply(&model));
+                project_pages::ProjectPages::open_with_windows(
+                    model,
+                    directory,
+                    navigation.windows().clone(),
+                )
+            } else {
+                project_pages::ProjectPages::open(model, directory)
+            };
+            match opened {
+                Ok((pages, layout, views)) => {
                     self.project_pages = Some(pages);
                     self.install_workspace_page(layout, views, false);
                     self.layout_message = Some("Project workspace loaded".into());
@@ -3263,6 +3359,7 @@ impl App {
                 pages
                     .bindings
                     .iter()
+                    .chain(pages.detached.iter().flat_map(|page| &page.bindings))
                     .find(|binding| binding.panel() == panel)
             })
             .map_or_else(
@@ -3279,11 +3376,11 @@ impl App {
         let pages = self.project_pages.as_mut().expect("checked above");
         pages.capture(&self.layout, &views)?;
         if pages.has_pages() {
-            self.project.queue_navigation(pages.model());
+            self.project.queue_navigation(pages.model(), pages.windows());
         }
         let active = pages
             .graphics_panels()
-            .filter(|(panel, _, _)| self.layout.contains(panel))
+            .filter(|(panel, _, _)| pages.contains_visible_panel(&self.layout, *panel))
             .collect();
         self.signals
             .update_project_graphics(active, |panel| pages.contains_dynamic_panel(panel));
@@ -3340,18 +3437,27 @@ impl App {
     }
 
     fn apply_page_command(&mut self, command: canexus_project::WorkspaceCommand) {
+        self.apply_page_action(project_pages::PageAction::Workspace(command));
+    }
+
+    fn apply_page_action(&mut self, action: project_pages::PageAction) {
+        if self.project.workspace_busy() {
+            self.layout_message = Some("Wait for the current layout save before editing pages.".into());
+            return;
+        }
         let result = self.sync_project_page().and_then(|()| {
-            self.project_pages
-                .as_mut()
-                .ok_or("Project workspace unavailable")?
-                .apply(command)
+            let pages = self.project_pages.as_mut().ok_or("Project workspace unavailable")?;
+            match action {
+                project_pages::PageAction::Workspace(command) => pages.apply(command),
+                project_pages::PageAction::Window(command) => pages.apply_window(command),
+            }
         });
         match result {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, true);
                 if let Some(pages) = &self.project_pages {
                     if pages.has_pages() {
-                        self.project.queue_navigation(pages.model());
+                        self.project.queue_navigation(pages.model(), pages.windows());
                     }
                 }
                 self.layout_message = None;
@@ -4655,13 +4761,12 @@ impl eframe::App for App {
         self.extra_traces
             .retain(|panel, _| pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel)));
         for (panel, trace) in &mut self.extra_traces {
-            if self.layout.contains(panel)
+            if (self.layout.contains(panel)
                 && (visible(*panel)
-                    || (*panel == self.inspector_source && visible(Panel::Inspector))
-                    || self
-                        .pending_plot_jump
-                        .as_ref()
-                        .is_some_and(|request| request.panel == *panel))
+                    || (*panel == self.inspector_source && visible(Panel::Inspector))))
+                || pages.is_some_and(|pages| pages.detached_trace_visible(*panel))
+                || (pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel))
+                    && self.pending_plot_jump.as_ref().is_some_and(|request| request.panel == *panel))
             {
                 trace.sync(&raw_snapshot, dbc_slots, ui.ctx());
             } else {
@@ -4816,9 +4921,17 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some(pages) = &self.project_pages {
+            if pages.has_pages() && !self.project.workspace_busy() {
+                self.plugins.prune_docked(pages.model());
+            }
+        }
+        let native_widgets = self.plugins.widget_types();
         let page_command = self.project_pages.as_mut().and_then(|pages| {
-            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui))
-                .inner
+            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| {
+                pages.controls(ui, &native_widgets)
+            })
+            .inner
         });
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -5016,7 +5129,8 @@ impl eframe::App for App {
         let comparison_snapshot = self.frozen[1]
             .clone()
             .unwrap_or_else(|| snapshot.comparison_view());
-        let monitor_update = self.native_monitors.poll(frame, ui.ctx(), &mut self.layout);
+        let has_detached_pages = self.project_pages.as_ref().is_some_and(|pages| !pages.detached.is_empty());
+        let monitor_update = self.native_monitors.poll(frame, ui.ctx(), &mut self.layout, has_detached_pages);
         if monitor_update.recovered > 0 {
             self.layout_message = Some(format!(
                 "Recovered {} floating window(s) onto a connected display.",
@@ -5041,66 +5155,193 @@ impl eframe::App for App {
         let project_page = self
             .project_pages
             .as_ref()
+            .filter(|pages| pages.has_root_pages())
             .map(|pages| pages.model().active_page().to_owned());
         let mut widget_chrome_action = None;
-        let mut panels = Panels {
-            snapshot: shown,
-            extra_traces: &mut self.extra_traces,
-            raw_snapshot: &raw_snapshot,
-            project: &self.project,
-            project_bindings: self
-                .project_pages
-                .as_mut()
-                .map(|pages| pages.bindings.as_mut_slice()),
-            project_page: project_page.as_deref(),
-            maximized_panel,
-            widget_chrome_action: &mut widget_chrome_action,
-            comparison_snapshot: &comparison_snapshot,
-            frozen,
-            primary: &mut self.trace,
-            comparison: &mut self.comparison_trace,
-            inspector_source: &mut self.inspector_source,
-            column_presets: &mut self.column_presets,
-            preset_name: &mut self.preset_name,
-            preset_message: &mut self.preset_message,
-            jump_to_live: &mut jump_to_live,
-            freeze_toggle: &mut freeze_toggle,
-            diagnostics: &mut self.diagnostics,
-            canopen: &mut self.canopen,
-            canopen_live: &self.canopen_live,
-            canopen_capture_active: capture_running,
-            canopen_read: &self.canopen_read,
-            canopen_service: canopen_service.clone(),
-            signals: &mut self.signals,
-            send: &mut self.send,
-            tx,
-            trigger: &mut self.trigger,
-            trigger_link,
-            trigger_last: self.trigger_last.clone(),
-            trigger_jump: &mut trigger_jump,
-            plot_jump: &mut plot_jump,
-            bus_stats: &self.bus_stats,
-            bus_stats_capture_active: capture_running,
-            service: service_link.clone(),
+        macro_rules! make_panels {
+            ($bindings:expr, $page:expr, $max:expr, $chrome:expr, $inspector:expr, $canopen:expr) => {
+                Panels {
+                    snapshot: shown,
+                    extra_traces: &mut self.extra_traces,
+                    raw_snapshot: &raw_snapshot,
+                    plugins: &mut self.plugins,
+                    project: &self.project,
+                    project_bindings: $bindings,
+                    project_page: $page,
+                    maximized_panel: $max,
+                    widget_chrome_action: $chrome,
+                    comparison_snapshot: &comparison_snapshot,
+                    frozen,
+                    primary: &mut self.trace,
+                    comparison: &mut self.comparison_trace,
+                    inspector_source: $inspector,
+                    column_presets: &mut self.column_presets,
+                    preset_name: &mut self.preset_name,
+                    preset_message: &mut self.preset_message,
+                    jump_to_live: &mut jump_to_live,
+                    freeze_toggle: &mut freeze_toggle,
+                    diagnostics: &mut self.diagnostics,
+                    canopen: $canopen,
+                    canopen_live: &self.canopen_live,
+                    canopen_capture_active: capture_running,
+                    canopen_read: &self.canopen_read,
+                    canopen_service: canopen_service.clone(),
+                    signals: &mut self.signals,
+                    send: &mut self.send,
+                    tx: tx.clone(),
+                    trigger: &mut self.trigger,
+                    trigger_link: trigger_link.clone(),
+                    trigger_last: self.trigger_last.clone(),
+                    trigger_jump: &mut trigger_jump,
+                    plot_jump: &mut plot_jump,
+                    bus_stats: &self.bus_stats,
+                    bus_stats_capture_active: capture_running,
+                    service: service_link.clone(),
+                }
+            };
+        }
+        let actions = {
+            let mut panels = make_panels!(
+                self.project_pages.as_mut().map(|pages| pages.bindings.as_mut_slice()),
+                project_page.as_deref(),
+                maximized_panel,
+                &mut widget_chrome_action,
+                &mut self.inspector_source,
+                &mut self.canopen
+            );
+            if let Some(panel) = maximized_panel {
+                ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
+                Vec::new()
+            } else {
+                DockArea::new(dock_id)
+                    .native_windows(project_page.is_none())
+                    .monitors(monitor_update.monitors.clone())
+                    .show_content(ui, rendered_layout, &style, &mut panels)
+                    .actions
+            }
         };
-        let actions = if let Some(panel) = maximized_panel {
-            ui.push_id((dock_id, "maximized", panel), |ui| {
-                panels.body(ui, &panel);
-            });
-            Vec::new()
-        } else {
-            DockArea::new(dock_id)
-                .monitors(monitor_update.monitors)
-                .show_content(ui, rendered_layout, &style, &mut panels)
-                .actions
-        };
+        let mut detached_commands = Vec::new();
+        let mut detached_changed = false;
+        let mut geometries = Vec::new();
+        if let Some(pages) = &mut self.project_pages {
+            let model = pages.model().clone();
+            let namespace = pages.window_namespace();
+            let placement = pages.windows().clone();
+            let busy = self.project.workspace_busy();
+            let context = ui.ctx().clone();
+            for window in &mut pages.detached {
+                let page = window.window.active.clone();
+                let window_id = window.window.id;
+                let viewport = egui::ViewportId::from_hash_of((namespace, window_id));
+                let area = egui::Id::new((namespace, window_id, &page));
+                let size = window.initial_size.unwrap_or([900, 600]);
+                let title = format!("CANexus Studio | Window {window_id}");
+                let mut builder = egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([size[0] as f32, size[1] as f32])
+                    .with_min_inner_size([320.0, 240.0]);
+                if let Some(position) = window.initial_position {
+                    if native_monitors::page_position_reachable(position, size, &monitor_update.monitors) {
+                        builder = builder.with_position([position[0] as f32, position[1] as f32]);
+                    }
+                }
+                let (command, chrome, actions, geometry) = context.show_viewport_immediate(
+                    viewport,
+                    builder,
+                    |ui, class| {
+                        if ui.input(|input| input.viewport().close_requested()) {
+                            if busy {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                            } else {
+                                return (
+                                    Some(project_pages::PageAction::Window(project_pages::WindowCommand::Close(window_id))),
+                                    None, Vec::new(), None,
+                                );
+                            }
+                        }
+                        if class == egui::ViewportClass::EmbeddedWindow {
+                            ui.label("Native windows are unavailable on this backend; using an embedded window.");
+                        }
+                        let command = ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets)).inner;
+                        let mut chrome = None;
+                        let maximized = window.maximized.filter(|panel| window.layout.contains(panel));
+                        let mut panels = make_panels!(
+                            Some(window.bindings.as_mut_slice()),
+                            Some(page.as_str()),
+                            maximized,
+                            &mut chrome,
+                            &mut window.inspector_source,
+                            &mut window.canopen
+                        );
+                        let actions = if let Some(panel) = maximized {
+                            ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
+                            Vec::new()
+                        } else {
+                            let style = DockStyle::from_ui(ui);
+                            DockArea::new(area)
+                                .native_windows(false)
+                                .show_content(ui, &window.layout, &style, &mut panels)
+                                .actions
+                        };
+                        let geometry = if class == egui::ViewportClass::EmbeddedWindow {
+                            None
+                        } else {
+                            ui.input(|input| {
+                                let info = input.viewport();
+                                info.inner_rect.zip(info.outer_rect).and_then(|(inner, outer)| {
+                                    if !inner.is_finite() || !outer.is_finite() {
+                                        return None;
+                                    }
+                                    Some(([inner.width().round() as u32, inner.height().round() as u32],
+                                        [outer.left().round() as i32, outer.top().round() as i32]))
+                                })
+                            })
+                        };
+                        (command, chrome, actions, geometry)
+                    },
+                );
+                if let Some((size, position)) = geometry {
+                    if !monitor_update.monitors.is_empty() && !native_monitors::page_position_reachable(position, size, &monitor_update.monitors) {
+                        if let Some(recovered) = native_monitors::recover_page_position(size, &monitor_update.monitors) {
+                            context.send_viewport_cmd_to(viewport, egui::ViewportCommand::OuterPosition(egui::pos2(recovered[0] as f32, recovered[1] as f32)));
+                            geometries.push((window_id, size, Some(recovered)));
+                        }
+                    } else {
+                        geometries.push((window_id, size, (!monitor_update.monitors.is_empty()).then_some(position)));
+                    }
+                }
+                detached_changed |= !actions.is_empty();
+                if let Err(error) = window.layout.apply_all(actions, panel_permissions) {
+                    self.error = Some(format!("{error:?}"));
+                }
+                if let Some(command) = command {
+                    detached_commands.push(command);
+                } else if let Some(chrome) = chrome {
+                    match chrome {
+                        project_pages::WidgetChromeAction::ToggleMaximize(panel) => {
+                            window.maximized = (window.maximized != Some(panel)).then_some(panel);
+                            context.request_repaint_of(viewport);
+                        }
+                        project_pages::WidgetChromeAction::Close(widget) => {
+                            detached_commands.push(project_pages::PageAction::Workspace(canexus_project::WorkspaceCommand::RemoveWidget { widget }));
+                        }
+                    }
+                }
+            }
+            for (id, size, position) in geometries {
+                pages.observe_window(id, size, position);
+            }
+            if pages.has_pages() {
+                self.project.queue_navigation(pages.model(), pages.windows());
+            }
+        }
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
         let dock_changed = !actions.is_empty();
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
-        } else if dock_changed {
+        } else if dock_changed || detached_changed {
             if let Err(error) = self.sync_project_page() {
                 self.layout_message = Some(format!("Unable to validate project layout: {error}"));
             }
@@ -5127,7 +5368,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         if let Some(command) = page_command {
-            self.apply_page_command(command);
+            self.apply_page_action(command);
             ui.ctx().request_repaint();
         } else if let Some(action) = widget_chrome_action {
             match action {
@@ -5142,6 +5383,10 @@ impl eframe::App for App {
                     });
                 }
             }
+            ui.ctx().request_repaint();
+        }
+        for command in detached_commands {
+            self.apply_page_action(command);
             ui.ctx().request_repaint();
         }
         self.workspace_close_guard(ui.ctx());
@@ -6778,7 +7023,9 @@ mod tests {
         assert_eq!(trace_side_width(primary.side_tools, 1000.0), Some(260.0));
         assert_eq!(trace_side_width(primary.side_tools, 740.0), Some(210.0));
         assert_eq!(trace_side_width(primary.side_tools, 739.0), None);
-        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), None);
+        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), Some(260.0));
+        assert!(!comparison.filters_open);
+        assert!(!comparison.columns_open);
         assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
     }
 
@@ -6803,10 +7050,7 @@ mod tests {
 
     #[test]
     fn comparison_view_collapses_filters_by_default_without_touching_state() {
-        assert!(
-            Trace::default().filters_open,
-            "primary keeps its filters visible"
-        );
+        assert!(!Trace::default().filters_open, "primary starts collapsed");
         const { assert!(!COMPARISON_FILTERS_OPEN_BY_DEFAULT) };
         const { assert!(DEFAULT_TRACE_SPLIT > 0.4 && DEFAULT_TRACE_SPLIT < 0.7) };
         let mut collapsed = Trace {
@@ -6850,7 +7094,7 @@ mod tests {
         saved.fixed.data = "12 AB".into();
         apply_saved_trace_preferences(&mut primary, &mut comparison, None, Some(saved));
         assert!(comparison.filters_open, "restored filter must be visible");
-        assert!(primary.filters_open);
+        assert!(!primary.filters_open);
         assert_eq!(
             comparison_filters_accessible_name(2),
             "Comparison Filters (2 active)"
