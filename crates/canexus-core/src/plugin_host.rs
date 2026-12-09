@@ -561,7 +561,8 @@ impl<'project> Host<'project> {
     }
 
     /// Opens a fresh deny-by-default client and runtime. A failed factory
-    /// cannot retain the application-service client.
+    /// cannot retain the application-service client. A measurement-bound
+    /// service always opens a measurement-bound runtime.
     pub fn open(
         &mut self,
         service: &mut dyn ServiceAccess,
@@ -569,6 +570,9 @@ impl<'project> Host<'project> {
         contract_version: u16,
         lifetime: Duration,
     ) -> Result<Handle, Error> {
+        if let Some(session) = service.bound_measurement() {
+            return self.open_measurement(service, session, requirement, contract_version, lifetime);
+        }
         self.open_inner(service, None, requirement, contract_version, lifetime)
     }
 
