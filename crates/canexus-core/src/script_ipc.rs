@@ -1,6 +1,8 @@
 //! Internal, versioned JSON-line IPC for trusted Python workers.
 //! Stdout is protocol-only; stderr carries user output.
 
+mod data_transport;
+
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
@@ -21,6 +23,7 @@ use crate::script_engine::{
 };
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
+use data_transport::DataTransport;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1158,7 +1161,25 @@ fn error_reply(id: u64, code: &str) -> Value {
     json!({"version": IPC_VERSION, "id": id, "error": {"code": code}})
 }
 
-fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) -> io::Result<()> {
+fn is_data_method(method: &str) -> bool {
+    matches!(
+        method,
+        "poll_can" | "poll_signals" | "wait_can" | "wait_signals"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenDataParams {
+    token: String,
+}
+
+fn serve(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    binding: &Binding,
+    mut execute: impl FnMut(&Request) -> Result<Value, &'static str>,
+) -> io::Result<()> {
     let mut previous = 0;
     while !binding.closed.load(Ordering::Acquire) {
         let Some(request) = read_request(&mut reader)? else {
@@ -1171,7 +1192,7 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
             ));
         }
         previous = request.id;
-        let reply = match binding.execute(&request) {
+        let reply = match execute(&request) {
             Ok(result) => json!({"version": IPC_VERSION, "id": request.id, "result": result}),
             Err(code) => error_reply(request.id, code),
         };
@@ -1200,6 +1221,7 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
 pub(super) struct Bridge {
     binding: Arc<Binding>,
     failed: Arc<AtomicBool>,
+    data: Arc<DataTransport>,
     thread: JoinHandle<()>,
 }
 
@@ -1211,24 +1233,47 @@ impl Bridge {
     ) -> io::Result<Self> {
         let binding = Arc::new(binding);
         let failed = Arc::new(AtomicBool::new(false));
+        let data = Arc::new(DataTransport::default());
+        let thread_data = Arc::clone(&data);
         let thread_binding = Arc::clone(&binding);
         let thread_failed = Arc::clone(&failed);
         let thread = thread::Builder::new()
             .name("canexus-script-ipc".into())
             .spawn(move || {
-                if serve(BufReader::new(output), input, &thread_binding).is_err() {
+                let result = serve(BufReader::new(output), input, &thread_binding, |request| {
+                    if request.version != IPC_VERSION {
+                        return Err("incompatible_version");
+                    }
+                    if thread_binding.closed.load(Ordering::Acquire) {
+                        return Err("unknown_client");
+                    }
+                    if is_data_method(&request.method) {
+                        return Err("wrong_transport");
+                    }
+                    if request.method == "open_data" {
+                        let params: OpenDataParams = serde_json::from_value(request.params.clone())
+                            .map_err(|_| "invalid_params")?;
+                        let port = thread_data.open(&thread_binding, &params.token)?;
+                        return Ok(json!({"port": port, "transport": "loopback_json_v1"}));
+                    }
+                    thread_binding.execute(request)
+                });
+                if result.is_err() {
                     thread_failed.store(true, Ordering::Release);
                 }
+                thread_data.close();
                 thread_binding.close();
             })?;
         Ok(Self {
             binding,
             failed,
+            data,
             thread,
         })
     }
 
     pub(super) fn close(&self) {
+        self.data.close();
         self.binding.close();
     }
 
@@ -1252,11 +1297,11 @@ impl Bridge {
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.thread.is_finished()
+        self.thread.is_finished() && self.data.finished()
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire) || self.data.failed()
     }
 }
 

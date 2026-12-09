@@ -3,6 +3,8 @@ import copy
 import json
 import os
 import runpy
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -22,8 +24,6 @@ _wire_in = sys.stdin.buffer
 os.dup2(2, 1)
 sys.stdout = sys.stderr
 sys.stdin = open(os.devnull, encoding="utf-8")
-_lock = threading.Lock()
-_next_id = 0
 
 
 class ScriptApiError(RuntimeError):
@@ -34,44 +34,98 @@ class ScriptApiError(RuntimeError):
         self.code = code
 
 
-def _call(method, params):
-    global _next_id
-    with _lock:
-        _next_id += 1
-        request = json.dumps(
-            {"version": _VERSION, "id": _next_id, "method": method, "params": params},
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8") + b"\n"
-        if len(request) > _MAX_REQUEST:
-            raise ScriptApiError("request_too_large")
-        try:
-            _wire_out.write(request)
-            _wire_out.flush()
-            line = _wire_in.readline(_MAX_RESPONSE + 1)
-        except OSError as error:
-            raise ScriptApiError("connection_closed") from error
-        if not line:
-            raise ScriptApiError("connection_closed")
-        if len(line) > _MAX_RESPONSE or not line.endswith(b"\n"):
-            raise ScriptApiError("invalid_response")
-        try:
-            reply = json.loads(line)
-        except (ValueError, UnicodeError) as error:
-            raise ScriptApiError("invalid_response") from error
-        if (
-            not isinstance(reply, dict)
-            or reply.get("version") != _VERSION
-            or reply.get("id") != _next_id
-            or ("result" in reply) == ("error" in reply)
-        ):
-            raise ScriptApiError("invalid_response")
-        if "error" in reply:
-            error = reply["error"]
-            if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+class _Wire:
+    """Independent ordered request/reply stream with a bounded frame size."""
+
+    def __init__(self, reader, writer):
+        self._reader = reader
+        self._writer = writer
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._broken = False
+
+    def call(self, method, params):
+        with self._lock:
+            if self._broken:
+                raise ScriptApiError("connection_closed")
+            self._next_id += 1
+            request = json.dumps(
+                {"version": _VERSION, "id": self._next_id,
+                 "method": method, "params": params},
+                separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8") + b"\n"
+            if len(request) > _MAX_REQUEST:
+                raise ScriptApiError("request_too_large")
+            try:
+                self._writer.write(request)
+                self._writer.flush()
+                line = self._reader.readline(_MAX_RESPONSE + 1)
+            except OSError as error:
+                self._broken = True
+                raise ScriptApiError("connection_closed") from error
+            if not line:
+                self._broken = True
+                raise ScriptApiError("connection_closed")
+            if len(line) > _MAX_RESPONSE or not line.endswith(b"\n"):
+                self._broken = True
                 raise ScriptApiError("invalid_response")
-            raise ScriptApiError(error["code"])
-        return reply["result"]
+            try:
+                reply = json.loads(line)
+            except (ValueError, UnicodeError) as error:
+                self._broken = True
+                raise ScriptApiError("invalid_response") from error
+            if (
+                not isinstance(reply, dict)
+                or reply.get("version") != _VERSION
+                or reply.get("id") != self._next_id
+                or ("result" in reply) == ("error" in reply)
+            ):
+                self._broken = True
+                raise ScriptApiError("invalid_response")
+            if "error" in reply:
+                error = reply["error"]
+                if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+                    self._broken = True
+                    raise ScriptApiError("invalid_response")
+                raise ScriptApiError(error["code"])
+            return reply["result"]
+
+
+_control = _Wire(_wire_in, _wire_out)
+
+
+def _call(method, params):
+    return _control.call(method, params)
+
+
+def _open_data():
+    # The secret crosses only the inherited control pipe and the loopback
+    # authentication exchange, never project configuration or process args.
+    token = secrets.token_hex(32)
+    info = _call("open_data", {"token": token})
+    if info.get("transport") != "loopback_json_v1":
+        raise ScriptApiError("unsupported_data_transport")
+    try:
+        connection = socket.create_connection(("127.0.0.1", info["port"]), timeout=5)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        connection.sendall(token.encode("ascii") + b"\n")
+        reader = connection.makefile("rb")
+        if reader.readline(4) != b"OK\n":
+            raise ScriptApiError("data_authentication_failed")
+        connection.settimeout(None)
+        return connection, _Wire(reader, connection.makefile("wb"))
+    except OSError as error:
+        raise ScriptApiError("data_unavailable") from error
+
+
+# Establish the independent stream before loading any project code, including
+# authorized Prepare. A live binding is still mandatory for actual delivery.
+_data_socket, _data = _open_data()
+
+
+def transport_info():
+    """Report the negotiated transport; no implicit downgrade is performed."""
+    return {"control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
 
 
 def ping():
@@ -110,7 +164,7 @@ def poll_can(limit=32, *, channel=None):
     """Read live CAN observations and cumulative subscription overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _call("poll_can", {"limit": limit, **_channel_params(channel)})
+    return _data.call("poll_can", {"limit": limit, **_channel_params(channel)})
 
 
 def _wait_timeout(timeout_ms):
@@ -130,7 +184,7 @@ def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE
     """Wait for a bounded live CAN batch or deadline, without periodic polling."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _call("wait_can", {
+    return _data.call("wait_can", {
         "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
         "max_bytes": _byte_budget(max_bytes, False), **_channel_params(channel),
     })
@@ -176,7 +230,7 @@ def poll_signals(limit=4, *, signals=None, channel=None):
     Shares the same cursor as poll_can; do not alternate them to duplicate
     delivery. Each frame has signals and signals_omitted fields.
     """
-    return _call("poll_signals", _signal_page_params(limit, signals, channel))
+    return _data.call("poll_signals", _signal_page_params(limit, signals, channel))
 
 
 def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
@@ -185,7 +239,7 @@ def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
     params = _signal_page_params(limit, signals, channel)
     params["timeout_ms"] = _wait_timeout(timeout_ms)
     params["max_bytes"] = _byte_budget(max_bytes, True)
-    return _call("wait_signals", params)
+    return _data.call("wait_signals", params)
 
 
 class SignalCache:
@@ -375,6 +429,7 @@ sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
 sdk.channels = channels
+sdk.transport_info = transport_info
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
 sdk.poll_signals = poll_signals

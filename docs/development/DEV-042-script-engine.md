@@ -218,3 +218,13 @@ def handle_batch(page):
 
 canexus.run(channel="powertrain", on_batch=handle_batch, batch_size=16)
 ```
+
+## Independent control/data transport — tenth increment
+
+Partial REQ-SCR-032/036/037. The inherited stdin/stdout protocol is the control/result channel; a single separately authenticated IPv4 loopback connection carries all live CAN/DBC snapshot and wait requests. It is negotiated before importing project code or executing preparation. The worker's OS-backed `secrets.token_hex(32)` capability passes through the inherited control pipe; the host binds only 127.0.0.1 on an ephemeral port, accepts one matching capability, rejects wrong peers (at most eight attempts within five seconds), then closes the listener. No token in project files, command-line arguments, logs or environment. Local privileged processes and trusted user code are not sandboxed. This is not a remote access API.
+
+The two streams have independent request IDs, locks, bounded JSON envelopes and host threads. The control stream rejects data methods; the data stream rejects control and test methods. Only one data reader owns the subscription cursor, preventing concurrent wait/poll consumption. Prepared workers may negotiate transport without any live grant; data methods are rejected until activation. Existing exact scope/lease/source checks, condition wake, page budgets and loss reporting remain in place. `canexus.transport_info()` reports the effective paths. An unavailable loopback endpoint fails explicitly; no silent downgrade or external network exposure. The supervisor shuts down the socket and detaches the subscription on stop; data thread termination is included in worker removal readiness. Authentication time is bounded separately; an unauthenticated peer can still delay handshake within the startup deadline.
+
+Regression fixtures verify a control ping completes during an empty live-data wait, invalid capability rejection, single-use negotiation, wrong-transport command refusal and cleanup. This remains a portable JSON baseline, not a low-copy or qualified high-performance transport. Native fixed-width buffers, optional fallback policy, explicit multi-channel subscription registration, resource accounting and comparative benchmarks remain open. No new dependency or alternate interpreter.
+
+Windows shutdown qualification: the accepted socket is explicitly blocking; a bounded idle-read timeout with an internal cancellation check prevents an indefinitely blocked reader if cloned-socket shutdown does not interrupt a pending Winsock read. Partial request bytes remain in the buffered reader across timeout retries. This is a socket cancellation deadline, not periodic CAN polling. Exact-head tests required.
