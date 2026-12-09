@@ -1089,6 +1089,18 @@ impl AppService {
         if !client.allows_scope(scope) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        // Capture control belongs to the measurement owner, including when
+        // a plugin uses a project-scoped client rather than a live adapter.
+        if client.origin == Origin::Plugin
+            && matches!(
+                permission,
+                Permission::StartCapture(_)
+                    | Permission::StartPhysical(_)
+                    | Permission::StopCapture
+            )
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if client.plugin_measurement.is_some()
             && !matches!(
                 permission,

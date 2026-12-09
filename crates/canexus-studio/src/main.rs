@@ -3156,10 +3156,12 @@ impl App {
             extras: self
                 .extra_traces
                 .iter()
-                .filter(|(panel, _)| self.project_pages.as_ref().map_or_else(
-                    || self.layout.contains(panel),
-                    |pages| pages.contains_visible_panel(&self.layout, **panel),
-                ))
+                .filter(|(panel, _)| {
+                    self.project_pages.as_ref().map_or_else(
+                        || self.layout.contains(panel),
+                        |pages| pages.contains_visible_panel(&self.layout, **panel),
+                    )
+                })
                 .map(|(panel, trace)| (*panel, trace.settings()))
                 .collect(),
             plot: self.signals.plot_preferences(),
@@ -3187,7 +3189,9 @@ impl App {
         let pages = self.project_pages.as_ref();
         self.extra_traces.retain(|panel, trace| {
             let exists = pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel));
-            if exists && !pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel)) {
+            if exists
+                && !pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel))
+            {
                 trace.deactivate();
             }
             exists
@@ -3376,7 +3380,8 @@ impl App {
         let pages = self.project_pages.as_mut().expect("checked above");
         pages.capture(&self.layout, &views)?;
         if pages.has_pages() {
-            self.project.queue_navigation(pages.model(), pages.windows());
+            self.project
+                .queue_navigation(pages.model(), pages.windows());
         }
         let active = pages
             .graphics_panels()
@@ -3442,11 +3447,15 @@ impl App {
 
     fn apply_page_action(&mut self, action: project_pages::PageAction) {
         if self.project.workspace_busy() {
-            self.layout_message = Some("Wait for the current layout save before editing pages.".into());
+            self.layout_message =
+                Some("Wait for the current layout save before editing pages.".into());
             return;
         }
         let result = self.sync_project_page().and_then(|()| {
-            let pages = self.project_pages.as_mut().ok_or("Project workspace unavailable")?;
+            let pages = self
+                .project_pages
+                .as_mut()
+                .ok_or("Project workspace unavailable")?;
             match action {
                 project_pages::PageAction::Workspace(command) => pages.apply(command),
                 project_pages::PageAction::Window(command) => pages.apply_window(command),
@@ -3457,7 +3466,8 @@ impl App {
                 self.install_workspace_page(layout, views, true);
                 if let Some(pages) = &self.project_pages {
                     if pages.has_pages() {
-                        self.project.queue_navigation(pages.model(), pages.windows());
+                        self.project
+                            .queue_navigation(pages.model(), pages.windows());
                     }
                 }
                 self.layout_message = None;
@@ -4766,7 +4776,10 @@ impl eframe::App for App {
                     || (*panel == self.inspector_source && visible(Panel::Inspector))))
                 || pages.is_some_and(|pages| pages.detached_trace_visible(*panel))
                 || (pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel))
-                    && self.pending_plot_jump.as_ref().is_some_and(|request| request.panel == *panel))
+                    && self
+                        .pending_plot_jump
+                        .as_ref()
+                        .is_some_and(|request| request.panel == *panel))
             {
                 trace.sync(&raw_snapshot, dbc_slots, ui.ctx());
             } else {
@@ -4922,7 +4935,7 @@ impl eframe::App for App {
             }
         });
         if let Some(pages) = &self.project_pages {
-            if pages.has_pages() && !self.project.workspace_busy() {
+            if !self.project.workspace_busy() {
                 self.plugins.prune_docked(pages.model());
             }
         }
@@ -5129,8 +5142,13 @@ impl eframe::App for App {
         let comparison_snapshot = self.frozen[1]
             .clone()
             .unwrap_or_else(|| snapshot.comparison_view());
-        let has_detached_pages = self.project_pages.as_ref().is_some_and(|pages| !pages.detached.is_empty());
-        let monitor_update = self.native_monitors.poll(frame, ui.ctx(), &mut self.layout, has_detached_pages);
+        let has_detached_pages = self
+            .project_pages
+            .as_ref()
+            .is_some_and(|pages| !pages.detached.is_empty());
+        let monitor_update =
+            self.native_monitors
+                .poll(frame, ui.ctx(), &mut self.layout, has_detached_pages);
         if monitor_update.recovered > 0 {
             self.layout_message = Some(format!(
                 "Recovered {} floating window(s) onto a connected display.",
@@ -5202,7 +5220,9 @@ impl eframe::App for App {
         }
         let actions = {
             let mut panels = make_panels!(
-                self.project_pages.as_mut().map(|pages| pages.bindings.as_mut_slice()),
+                self.project_pages
+                    .as_mut()
+                    .map(|pages| pages.bindings.as_mut_slice()),
                 project_page.as_deref(),
                 maximized_panel,
                 &mut widget_chrome_action,
@@ -5241,7 +5261,11 @@ impl eframe::App for App {
                     .with_inner_size([size[0] as f32, size[1] as f32])
                     .with_min_inner_size([320.0, 240.0]);
                 if let Some(position) = window.initial_position {
-                    if native_monitors::page_position_reachable(position, size, &monitor_update.monitors) {
+                    if native_monitors::page_position_reachable(
+                        position,
+                        size,
+                        &monitor_update.monitors,
+                    ) {
                         builder = builder.with_position([position[0] as f32, position[1] as f32]);
                     }
                 }
@@ -5301,13 +5325,31 @@ impl eframe::App for App {
                     },
                 );
                 if let Some((size, position)) = geometry {
-                    if !monitor_update.monitors.is_empty() && !native_monitors::page_position_reachable(position, size, &monitor_update.monitors) {
-                        if let Some(recovered) = native_monitors::recover_page_position(size, &monitor_update.monitors) {
-                            context.send_viewport_cmd_to(viewport, egui::ViewportCommand::OuterPosition(egui::pos2(recovered[0] as f32, recovered[1] as f32)));
+                    if !monitor_update.monitors.is_empty()
+                        && !native_monitors::page_position_reachable(
+                            position,
+                            size,
+                            &monitor_update.monitors,
+                        )
+                    {
+                        if let Some(recovered) =
+                            native_monitors::recover_page_position(size, &monitor_update.monitors)
+                        {
+                            context.send_viewport_cmd_to(
+                                viewport,
+                                egui::ViewportCommand::OuterPosition(egui::pos2(
+                                    recovered[0] as f32,
+                                    recovered[1] as f32,
+                                )),
+                            );
                             geometries.push((window_id, size, Some(recovered)));
                         }
                     } else {
-                        geometries.push((window_id, size, (!monitor_update.monitors.is_empty()).then_some(position)));
+                        geometries.push((
+                            window_id,
+                            size,
+                            (!monitor_update.monitors.is_empty()).then_some(position),
+                        ));
                     }
                 }
                 detached_changed |= !actions.is_empty();
@@ -5323,7 +5365,9 @@ impl eframe::App for App {
                             context.request_repaint_of(viewport);
                         }
                         project_pages::WidgetChromeAction::Close(widget) => {
-                            detached_commands.push(project_pages::PageAction::Workspace(canexus_project::WorkspaceCommand::RemoveWidget { widget }));
+                            detached_commands.push(project_pages::PageAction::Workspace(
+                                canexus_project::WorkspaceCommand::RemoveWidget { widget },
+                            ));
                         }
                     }
                 }
@@ -5332,7 +5376,8 @@ impl eframe::App for App {
                 pages.observe_window(id, size, position);
             }
             if pages.has_pages() {
-                self.project.queue_navigation(pages.model(), pages.windows());
+                self.project
+                    .queue_navigation(pages.model(), pages.windows());
             }
         }
         // Register Send row edits made in this pass before the worker can

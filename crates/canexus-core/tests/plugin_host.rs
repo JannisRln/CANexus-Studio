@@ -775,9 +775,35 @@ fn health_grants_are_generation_scoped_for_both_transport_providers() {
 struct RevocableService {
     service: AppService,
     live: Arc<AtomicBool>,
+    bound: Option<SessionHandle>,
 }
 
 impl ServiceAccess for RevocableService {
+    fn bound_measurement(&self) -> Option<SessionHandle> {
+        self.bound
+    }
+
+    fn connect_measurement_plugin(
+        &mut self,
+        project: ProjectHandle,
+        session: SessionHandle,
+        expiry: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        self.validate_plugin_measurement(project, session)?;
+        ServiceAccess::connect_measurement_plugin(&mut self.service, project, session, expiry)
+    }
+
+    fn validate_plugin_measurement(
+        &self,
+        project: ProjectHandle,
+        session: SessionHandle,
+    ) -> Result<(), ErrorKind> {
+        if self.bound != Some(session) {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        ServiceAccess::validate_plugin_measurement(&self.service, project, session)
+    }
+
     fn connect_plugin(
         &mut self,
         project: ProjectHandle,
@@ -835,6 +861,7 @@ fn shared_service_rejects_and_clears_a_reply_after_owner_retirement() {
     let mut access = RevocableService {
         service,
         live: Arc::clone(&live),
+        bound: None,
     };
     let mut host = Host::new(project, Limits::default()).unwrap();
     host.register(MANIFEST, move || Ok(LateReply(Arc::clone(&live))))
@@ -853,4 +880,95 @@ fn shared_service_rejects_and_clears_a_reply_after_owner_retirement() {
     assert_eq!(host.health(handle).unwrap().failed_calls, 1);
     host.close(&mut access, handle).unwrap();
     assert!(access.service.client_summaries().is_empty());
+}
+
+#[test]
+fn generic_open_inherits_the_service_measurement_and_retires_on_stop() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + LIFETIME)
+        .unwrap();
+    let provider = ProviderId::VirtualCan;
+    service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(provider),
+        )
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture { project, provider },
+        )
+        .unwrap()
+    else {
+        panic!("expected capture session");
+    };
+    service.disconnect(owner);
+    let mut access = RevocableService {
+        service,
+        live: Arc::new(AtomicBool::new(true)),
+        bound: Some(session),
+    };
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || Ok(LateReply(Arc::new(AtomicBool::new(true)))))
+        .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handle = host
+        .open(&mut access, requirement(), CONTRACT_VERSION, LIFETIME)
+        .unwrap();
+    assert_eq!(
+        access.service.client_summaries()[0].plugin_measurement,
+        Some(session)
+    );
+    access.service.stop_capture(session).unwrap();
+    assert!(access.service.client_summaries().is_empty());
+    assert_eq!(host.reap_measurements(&mut access).closed, 1);
+    assert_eq!(host.health(handle), Err(Error::StaleHandle));
+    assert_eq!(
+        host.open(&mut access, requirement(), CONTRACT_VERSION, LIFETIME),
+        Err(Error::Service(ErrorKind::StaleHandle))
+    );
+}
+
+#[test]
+fn project_scoped_plugin_cannot_get_capture_control_grants() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + LIFETIME)
+        .unwrap();
+    let provider = ProviderId::VirtualCan;
+    service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(provider),
+        )
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture { project, provider },
+        )
+        .unwrap()
+    else {
+        panic!("expected capture session");
+    };
+    let (client, _lease) =
+        ServiceAccess::connect_plugin(&mut service, project, Instant::now() + LIFETIME).unwrap();
+    for (scope, permission) in [
+        (Scope::Project(project), Permission::StartCapture(provider)),
+        (Scope::Session(session), Permission::StopCapture),
+    ] {
+        assert_eq!(
+            service.grant(client, scope, permission).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    service.stop_capture(session).unwrap();
 }

@@ -609,10 +609,17 @@ pub(crate) struct DetachedPage {
 
 fn empty_projection() -> Projection {
     Projection {
-        layout: Layout { root: None, floating: Vec::new() },
+        layout: Layout {
+            root: None,
+            floating: Vec::new(),
+        },
         bindings: Vec::new(),
         views: Views::default(),
-        graph: Graph { root: None, nodes: Vec::new(), floating: Vec::new() },
+        graph: Graph {
+            root: None,
+            nodes: Vec::new(),
+            floating: Vec::new(),
+        },
     }
 }
 
@@ -636,43 +643,66 @@ fn build_detached(
     previous: &mut Vec<DetachedPage>,
 ) -> Result<Vec<DetachedPage>, String> {
     // All projections must succeed before retiring any live window.
-    let projections = windows.groups().iter().map(|window| {
-        let page = model.pages().iter().find(|page| page.id == window.active)
-            .ok_or("Detached window has no active page")?;
-        Ok::<_, String>((window.clone(), project(page, directory, slots)?))
-    }).collect::<Result<Vec<_>, _>>()?;
-    Ok(projections.into_iter().map(|(window, projection)| {
-        let inspector = projection.views.extras.first().map_or(Panel::Trace, |(panel, _)| *panel);
-        let mut detached = previous.iter().position(|old| old.window.id == window.id)
-            .map(|index| previous.remove(index))
-            .unwrap_or_else(|| DetachedPage {
-                initial_size: window.size,
-                initial_position: window.position,
-                window: window.clone(),
-                layout: Layout { root: None, floating: Vec::new() },
-                bindings: Vec::new(),
-                graph: projection.graph.clone(),
-                views: Views::default(),
-                canopen: Default::default(),
-                inspector_source: inspector,
-                maximized: None,
-            });
-        if detached.window.active != window.active || detached.bindings.is_empty() {
-            detached.canopen.restore_view_preferences(projection.views.canopen.clone());
-            detached.inspector_source = inspector;
-            detached.maximized = None;
-        }
-        detached.window = window;
-        detached.layout = projection.layout;
-        detached.bindings = projection.bindings;
-        detached.graph = projection.graph;
-        detached.views = projection.views;
-        if !detached.layout.contains(&detached.inspector_source) {
-            detached.inspector_source = inspector;
-        }
-        detached.maximized = detached.maximized.filter(|panel| detached.layout.contains(panel));
-        detached
-    }).collect())
+    let projections = windows
+        .groups()
+        .iter()
+        .map(|window| {
+            let page = model
+                .pages()
+                .iter()
+                .find(|page| page.id == window.active)
+                .ok_or("Detached window has no active page")?;
+            Ok::<_, String>((window.clone(), project(page, directory, slots)?))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(projections
+        .into_iter()
+        .map(|(window, projection)| {
+            let inspector = projection
+                .views
+                .extras
+                .first()
+                .map_or(Panel::Trace, |(panel, _)| *panel);
+            let mut detached = previous
+                .iter()
+                .position(|old| old.window.id == window.id)
+                .map(|index| previous.remove(index))
+                .unwrap_or_else(|| DetachedPage {
+                    initial_size: window.size,
+                    initial_position: window.position,
+                    window: window.clone(),
+                    layout: Layout {
+                        root: None,
+                        floating: Vec::new(),
+                    },
+                    bindings: Vec::new(),
+                    graph: projection.graph.clone(),
+                    views: Views::default(),
+                    canopen: Default::default(),
+                    inspector_source: inspector,
+                    maximized: None,
+                });
+            if detached.window.active != window.active || detached.bindings.is_empty() {
+                detached
+                    .canopen
+                    .restore_view_preferences(projection.views.canopen.clone());
+                detached.inspector_source = inspector;
+                detached.maximized = None;
+            }
+            detached.window = window;
+            detached.layout = projection.layout;
+            detached.bindings = projection.bindings;
+            detached.graph = projection.graph;
+            detached.views = projection.views;
+            if !detached.layout.contains(&detached.inspector_source) {
+                detached.inspector_source = inspector;
+            }
+            detached.maximized = detached
+                .maximized
+                .filter(|panel| detached.layout.contains(panel));
+            detached
+        })
+        .collect())
 }
 
 fn combined_views(mut root: Views, detached: &[DetachedPage]) -> Views {
@@ -1014,11 +1044,7 @@ fn drop_on_page(
     }
 }
 
-fn window_menu(
-    ui: &mut egui::Ui,
-    page: &str,
-    windows: &WindowPlacement,
-) -> Option<WindowCommand> {
+fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Option<WindowCommand> {
     let source = windows.window_for(page);
     let mut command = None;
     if source.is_some() && ui.button("Return page to main window").clicked() {
@@ -1041,7 +1067,10 @@ fn window_menu(
         if Some(target.id) == source {
             continue;
         }
-        if ui.button(format!("Move page to window {}", target.id)).clicked() {
+        if ui
+            .button(format!("Move page to window {}", target.id))
+            .clicked()
+        {
             command = Some(WindowCommand::Move {
                 page: page.to_owned(),
                 target: WindowTarget::Existing(target.id),
@@ -1162,9 +1191,7 @@ fn capture_projection(
             }
             Panel::Plot => binding.view = View::Plot(views.plot.clone()),
             Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-            Panel::ProjectWidget(_)
-                if matches!(binding.view, View::Plot(_) | View::Numeric(_)) =>
-            {
+            Panel::ProjectWidget(_) if matches!(binding.view, View::Plot(_) | View::Numeric(_)) => {
                 if let Some((_, settings)) = views
                     .graphics
                     .iter()
@@ -1280,12 +1307,7 @@ impl ProjectPages {
         egui::Id::new(("project-page-windows", &self.directory))
     }
 
-    pub(crate) fn observe_window(
-        &mut self,
-        id: u64,
-        size: [u32; 2],
-        position: Option<[i32; 2]>,
-    ) {
+    pub(crate) fn observe_window(&mut self, id: u64, size: [u32; 2], position: Option<[i32; 2]>) {
         self.windows.observe(id, size, position);
     }
 
@@ -1294,15 +1316,21 @@ impl ProjectPages {
     }
 
     pub(crate) fn contains_visible_panel(&self, root: &Layout<Panel>, panel: Panel) -> bool {
-        root.contains(&panel) || self.detached.iter().any(|page| page.layout.contains(&panel))
+        root.contains(&panel)
+            || self
+                .detached
+                .iter()
+                .any(|page| page.layout.contains(&panel))
     }
 
     pub(crate) fn detached_trace_visible(&self, panel: Panel) -> bool {
         self.detached.iter().any(|page| {
-            let visible = |target| page.maximized.map_or_else(
-                || crate::trace_panel_visible(&page.layout, target),
-                |maximized| maximized == target,
-            );
+            let visible = |target| {
+                page.maximized.map_or_else(
+                    || crate::trace_panel_visible(&page.layout, target),
+                    |maximized| maximized == target,
+                )
+            };
             visible(panel) || (page.inspector_source == panel && visible(Panel::Inspector))
         })
     }
@@ -1375,7 +1403,10 @@ impl ProjectPages {
                 views,
                 &self.directory,
             )?;
-            let index = pages.iter().position(|page| page.id == active).expect("active page");
+            let index = pages
+                .iter()
+                .position(|page| page.id == active)
+                .expect("active page");
             pages[index] = captured.0.clone();
             Some((captured.1, captured.2))
         } else {
@@ -1386,17 +1417,27 @@ impl ProjectPages {
         };
         let mut secondary = Vec::new();
         for window in &self.detached {
-            let page = pages.iter_mut().find(|page| page.id == window.window.active)
+            let page = pages
+                .iter_mut()
+                .find(|page| page.id == window.window.active)
                 .ok_or("Detached page disappeared")?;
             let mut view = views.clone();
             view.canopen = window.canopen.view_preferences();
             let (updated, bindings, graph) = capture_projection(
-                page, &window.bindings, &window.graph, &window.layout, &view, &self.directory,
+                page,
+                &window.bindings,
+                &window.graph,
+                &window.layout,
+                &view,
+                &self.directory,
             )?;
             *page = updated;
             secondary.push((bindings, graph));
         }
-        let model = self.model.replace_layout(active, pages).map_err(|error| error.to_string())?;
+        let model = self
+            .model
+            .replace_layout(active, pages)
+            .map_err(|error| error.to_string())?;
         self.slots.retain(&model);
         self.model = model;
         self.maximized = self.maximized.filter(|panel| layout.contains(panel));
@@ -1451,7 +1492,13 @@ impl ProjectPages {
         windows.reconcile(&mut model)?;
         let mut slots = self.slots.clone();
         let projection = root_projection(&model, &self.directory, &mut slots)?;
-        let detached = build_detached(&model, &windows, &self.directory, &mut slots, &mut self.detached)?;
+        let detached = build_detached(
+            &model,
+            &windows,
+            &self.directory,
+            &mut slots,
+            &mut self.detached,
+        )?;
         let views = combined_views(projection.views, &detached);
         slots.retain(&model);
         self.slots = slots;
@@ -1521,7 +1568,10 @@ impl ProjectPages {
                                     tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
                                     if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
                                         window_action = drop_on_page(
-                                            &self.model, &self.windows, source.as_ref(), &page.id,
+                                            &self.model,
+                                            &self.windows,
+                                            source.as_ref(),
+                                            &page.id,
                                         );
                                     }
                                 }
@@ -1624,8 +1674,12 @@ impl ProjectPages {
                 ui.menu_button("Detached windows", |ui| {
                     for window in self.windows.groups() {
                         ui.label(format!("Window {}: {}", window.id, window.pages.join(", ")));
-                        if ui.button(format!("Return window {} pages to main", window.id)).clicked() {
-                            window_action = Some(PageAction::Window(WindowCommand::Close(window.id)));
+                        if ui
+                            .button(format!("Return window {} pages to main", window.id))
+                            .clicked()
+                        {
+                            window_action =
+                                Some(PageAction::Window(WindowCommand::Close(window.id)));
                             ui.close();
                         }
                     }
@@ -1709,7 +1763,8 @@ impl ProjectPages {
                 }
                 let page = active_page(&self.model);
                 for widget in native {
-                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query) {
+                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query)
+                    {
                         continue;
                     }
                     matches += 1;
@@ -1966,7 +2021,10 @@ fn native_add_button(
     total: usize,
 ) -> Option<WorkspaceCommand> {
     if !ui
-        .add_enabled(total < MAX_WORKSPACE_WIDGETS, egui::Button::new(&widget.title))
+        .add_enabled(
+            total < MAX_WORKSPACE_WIDGETS,
+            egui::Button::new(&widget.title),
+        )
         .on_hover_text(&widget.binding.plugin)
         .clicked()
     {
@@ -2009,19 +2067,25 @@ impl DetachedPage {
         native: &[NativeWidgetType],
     ) -> Option<PageAction> {
         let mut action = None;
-        let page = model.pages().iter().find(|page| page.id == self.window.active)?;
+        let page = model
+            .pages()
+            .iter()
+            .find(|page| page.id == self.window.active)?;
         egui::ScrollArea::horizontal()
             .id_salt(("native-page-tabs", self.window.id))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for id in &self.window.pages {
-                        let Some(tab_page) = model.pages().iter().find(|page| page.id == *id) else {
+                        let Some(tab_page) = model.pages().iter().find(|page| page.id == *id)
+                        else {
                             continue;
                         };
                         ui.push_id(id, |ui| {
-                            let tab = ui.add(egui::Button::selectable(id == &page.id, &tab_page.name)
-                                .sense(egui::Sense::click_and_drag()));
+                            let tab = ui.add(
+                                egui::Button::selectable(id == &page.id, &tab_page.name)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
                             if tab.clicked() && id != &page.id {
                                 action = Some(PageAction::Window(WindowCommand::Select {
                                     window: self.window.id,
@@ -2038,17 +2102,36 @@ impl DetachedPage {
                                 if let Some(command) = window_menu(ui, id, windows) {
                                     action = Some(PageAction::Window(command));
                                 }
-                                let index = model.pages().iter().position(|page| page.id == *id).unwrap();
-                                if ui.add_enabled(index > 0, egui::Button::new("Move page left")).clicked() {
-                                    action = Some(PageAction::Workspace(WorkspaceCommand::ReorderPage {
-                                        page: id.clone(), index: index - 1,
-                                    }));
+                                let index = model
+                                    .pages()
+                                    .iter()
+                                    .position(|page| page.id == *id)
+                                    .unwrap();
+                                if ui
+                                    .add_enabled(index > 0, egui::Button::new("Move page left"))
+                                    .clicked()
+                                {
+                                    action = Some(PageAction::Workspace(
+                                        WorkspaceCommand::ReorderPage {
+                                            page: id.clone(),
+                                            index: index - 1,
+                                        },
+                                    ));
                                     ui.close();
                                 }
-                                if ui.add_enabled(index + 1 < model.pages().len(), egui::Button::new("Move page right")).clicked() {
-                                    action = Some(PageAction::Workspace(WorkspaceCommand::ReorderPage {
-                                        page: id.clone(), index: index + 1,
-                                    }));
+                                if ui
+                                    .add_enabled(
+                                        index + 1 < model.pages().len(),
+                                        egui::Button::new("Move page right"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(PageAction::Workspace(
+                                        WorkspaceCommand::ReorderPage {
+                                            page: id.clone(),
+                                            index: index + 1,
+                                        },
+                                    ));
                                     ui.close();
                                 }
                             });
@@ -2064,47 +2147,78 @@ impl DetachedPage {
                 }
                 ui.separator();
                 let title_id = egui::Id::new(("detached-page-title", &page.id));
-                let mut title = ui.ctx().data_mut(|data| data.get_temp::<String>(title_id))
+                let mut title = ui
+                    .ctx()
+                    .data_mut(|data| data.get_temp::<String>(title_id))
                     .unwrap_or_else(|| page.name.clone());
                 let label = ui.label("Display title");
                 ui.text_edit_singleline(&mut title).labelled_by(label.id);
-                ui.ctx().data_mut(|data| data.insert_temp(title_id, title.clone()));
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(title_id, title.clone()));
                 if ui.button("Rename display title").clicked() {
                     action = Some(PageAction::Workspace(WorkspaceCommand::RenamePage {
-                        page: page.id.clone(), name: title,
+                        page: page.id.clone(),
+                        name: title,
                     }));
                     ui.ctx().data_mut(|data| data.remove::<String>(title_id));
                     ui.close();
                 }
                 let confirm_id = egui::Id::new(("detached-page-delete", &page.id));
-                let mut confirmed = ui.ctx().data_mut(|data| data.get_temp::<bool>(confirm_id)).unwrap_or(false);
+                let mut confirmed = ui
+                    .ctx()
+                    .data_mut(|data| data.get_temp::<bool>(confirm_id))
+                    .unwrap_or(false);
                 ui.checkbox(&mut confirmed, "Remove page and its widgets");
-                ui.ctx().data_mut(|data| data.insert_temp(confirm_id, confirmed));
-                if ui.add_enabled(model.pages().len() > 1 && (page.widgets.is_empty() || confirmed), egui::Button::new("Delete page")).clicked() {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(confirm_id, confirmed));
+                if ui
+                    .add_enabled(
+                        model.pages().len() > 1 && (page.widgets.is_empty() || confirmed),
+                        egui::Button::new("Delete page"),
+                    )
+                    .clicked()
+                {
                     action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
-                        page: page.id.clone(), discard_widgets: confirmed,
+                        page: page.id.clone(),
+                        discard_widgets: confirmed,
                     }));
                     ui.ctx().data_mut(|data| data.remove::<bool>(confirm_id));
                     ui.close();
                 }
             });
             ui.menu_button("Add widget", |ui| {
-                let total = model.pages().iter().map(|page| page.widgets.len()).sum::<usize>();
+                let total = model
+                    .pages()
+                    .iter()
+                    .map(|page| page.widgets.len())
+                    .sum::<usize>();
                 for &(kind, label) in CATALOG {
                     let instance = WidgetInstance {
-                        id: String::new(), kind: kind.into(), title: label.into(),
-                        configuration_version: 1, configuration: String::new(),
+                        id: String::new(),
+                        kind: kind.into(),
+                        title: label.into(),
+                        configuration_version: 1,
+                        configuration: String::new(),
                     };
-                    if ui.add_enabled(total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page), egui::Button::new(label)).clicked() {
+                    if ui
+                        .add_enabled(
+                            total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
+                            egui::Button::new(label),
+                        )
+                        .clicked()
+                    {
                         match fresh_id() {
                             Ok(id) => {
                                 action = Some(PageAction::Workspace(WorkspaceCommand::AddWidget {
-                                    page: page.id.clone(), tabs: target_tabs(page),
+                                    page: page.id.clone(),
+                                    tabs: target_tabs(page),
                                     widget: WidgetInstance { id, ..instance },
                                 }));
                                 ui.close();
                             }
-                            Err(error) => { ui.label(error); }
+                            Err(error) => {
+                                ui.label(error);
+                            }
                         }
                     }
                 }
@@ -2118,10 +2232,19 @@ impl DetachedPage {
                 for widget in &page.widgets {
                     ui.menu_button(&widget.title, |ui| {
                         for target in model.pages().iter().filter(|target| target.id != page.id) {
-                            if ui.add_enabled(widget_room(widget, target), egui::Button::new(&target.name)).clicked() {
-                                action = Some(PageAction::Workspace(WorkspaceCommand::MoveWidget {
-                                    widget: widget.id.clone(), page: target.id.clone(), tabs: target_tabs(target),
-                                }));
+                            if ui
+                                .add_enabled(
+                                    widget_room(widget, target),
+                                    egui::Button::new(&target.name),
+                                )
+                                .clicked()
+                            {
+                                action =
+                                    Some(PageAction::Workspace(WorkspaceCommand::MoveWidget {
+                                        widget: widget.id.clone(),
+                                        page: target.id.clone(),
+                                        tabs: target_tabs(target),
+                                    }));
                                 ui.close();
                             }
                         }
@@ -2182,9 +2305,14 @@ mod tests {
                 page: drag.source.clone(),
             })
             .unwrap();
-        assert!(move_widget_on_tab(&model, &WindowPlacement::default(), &drag, &drag.source).is_none());
-        assert!(move_widget_on_tab(&model, &WindowPlacement::default(), &drag, "missing").is_none());
-        let command = move_widget_on_tab(&model, &WindowPlacement::default(), &drag, "target").unwrap();
+        assert!(
+            move_widget_on_tab(&model, &WindowPlacement::default(), &drag, &drag.source).is_none()
+        );
+        assert!(
+            move_widget_on_tab(&model, &WindowPlacement::default(), &drag, "missing").is_none()
+        );
+        let command =
+            move_widget_on_tab(&model, &WindowPlacement::default(), &drag, "target").unwrap();
         model.apply(command).unwrap();
         let instances: Vec<_> = model
             .pages()
@@ -2228,30 +2356,36 @@ mod tests {
         views.extras[0].1.preferences.chronological.id = "123".into();
         pages.capture(&layout, &views).unwrap();
         let namespace = pages.window_namespace();
-        let (layout, views) = pages.apply_window(WindowCommand::Move {
-            page: "analysis".into(),
-            target: WindowTarget::New,
-            onto: None,
-        }).unwrap();
+        let (layout, views) = pages
+            .apply_window(WindowCommand::Move {
+                page: "analysis".into(),
+                target: WindowTarget::New,
+                onto: None,
+            })
+            .unwrap();
         assert_eq!(pages.window_namespace(), namespace);
         assert!(pages.detached[0].layout.contains(&trace));
         assert!(!layout.contains(&trace));
         assert_eq!(views.extras[0].1.preferences.chronological.id, "123");
         let window = pages.detached[0].window.id;
-        let (layout, views) = pages.apply_window(WindowCommand::Move {
-            page: "measurement".into(),
-            target: WindowTarget::Existing(window),
-            onto: None,
-        }).unwrap();
+        let (layout, views) = pages
+            .apply_window(WindowCommand::Move {
+                page: "measurement".into(),
+                target: WindowTarget::Existing(window),
+                onto: None,
+            })
+            .unwrap();
         assert_eq!(pages.detached.len(), 1);
         assert_eq!(pages.detached[0].window.pages, ["analysis", "measurement"]);
         assert!(!pages.contains_visible_panel(&layout, trace));
         assert!(pages.contains_dynamic_panel(trace));
         pages.capture(&layout, &views).unwrap();
-        let (layout, views) = pages.apply_window(WindowCommand::Select {
-            window,
-            page: "analysis".into(),
-        }).unwrap();
+        let (layout, views) = pages
+            .apply_window(WindowCommand::Select {
+                window,
+                page: "analysis".into(),
+            })
+            .unwrap();
         assert!(pages.detached[0].layout.contains(&trace));
         assert_eq!(views.extras[0].0, trace);
         pages.capture(&layout, &views).unwrap();
@@ -2261,9 +2395,13 @@ mod tests {
             Some(saved.clone()),
             directory.path().to_path_buf(),
             placement,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(restored.model(), &saved);
-        assert_eq!(restored.detached[0].window.pages, ["analysis", "measurement"]);
+        assert_eq!(
+            restored.detached[0].window.pages,
+            ["analysis", "measurement"]
+        );
         let (layout, _) = pages.apply_window(WindowCommand::Close(window)).unwrap();
         assert!(pages.detached.is_empty());
         assert!(layout.contains(&trace));
@@ -2680,7 +2818,9 @@ mod tests {
             .unwrap();
         assert!(!layout.contains(&key));
         assert!(pages.detached[0].layout.contains(&key));
-        assert!(matches!(&pages.detached[0].bindings[0].view, View::Native(value) if value == &provider));
+        assert!(
+            matches!(&pages.detached[0].bindings[0].view, View::Native(value) if value == &provider)
+        );
         pages.capture(&layout, &views).unwrap();
         let (layout, views) = pages.apply_window(WindowCommand::Close(window)).unwrap();
         assert!(layout.contains(&key));

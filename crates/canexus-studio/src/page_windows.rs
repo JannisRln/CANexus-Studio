@@ -82,7 +82,10 @@ impl WindowPlacement {
                 return false;
             }
             window.pages.retain(|id| {
-                model.pages().iter().any(|page| page.id == *id && page.floating)
+                model
+                    .pages()
+                    .iter()
+                    .any(|page| page.id == *id && page.floating)
                     && members.insert(id.clone())
             });
             if window.pages.is_empty() {
@@ -91,9 +94,9 @@ impl WindowPlacement {
             if !window.pages.contains(&window.active) {
                 window.active.clone_from(&window.pages[0]);
             }
-            window.size = window.size.filter(|[w, h]| {
-                (320..=8192).contains(w) && (240..=8192).contains(h)
-            });
+            window.size = window
+                .size
+                .filter(|[w, h]| (320..=8192).contains(w) && (240..=8192).contains(h));
             window.position = window.position.filter(|[x, y]| {
                 (-100_000..=100_000).contains(x) && (-100_000..=100_000).contains(y)
             });
@@ -114,12 +117,23 @@ impl WindowPlacement {
         // Page order remains portable and determines the order within each window.
         for window in &mut self.groups {
             window.pages.sort_by_key(|id| {
-                model.pages().iter().position(|page| page.id == *id).unwrap_or(usize::MAX)
+                model
+                    .pages()
+                    .iter()
+                    .position(|page| page.id == *id)
+                    .unwrap_or(usize::MAX)
             });
         }
-        if model.pages().iter().any(|page| page.id == model.active_page() && page.floating) {
+        if model
+            .pages()
+            .iter()
+            .any(|page| page.id == model.active_page() && page.floating)
+        {
             if let Some(page) = model.pages().iter().find(|page| !page.floating) {
-                model.apply(WorkspaceCommand::SelectPage { page: page.id.clone() })
+                model
+                    .apply(WorkspaceCommand::SelectPage {
+                        page: page.id.clone(),
+                    })
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -172,22 +186,38 @@ impl WindowPlacement {
                     }
                 }
                 let (active, mut pages) = draft.clone().into_parts();
-                let item = pages.iter_mut().find(|item| item.id == page).expect("checked page");
+                let item = pages
+                    .iter_mut()
+                    .find(|item| item.id == page)
+                    .expect("checked page");
                 item.floating = destination.is_some();
-                let active = if destination.is_none() { page.clone() } else { active };
-                draft = draft.replace_layout(active, pages).map_err(|error| error.to_string())?;
+                let active = if destination.is_none() {
+                    page.clone()
+                } else {
+                    active
+                };
+                draft = draft
+                    .replace_layout(active, pages)
+                    .map_err(|error| error.to_string())?;
                 if let Some(onto) = onto {
                     if next.window_for(&onto) != destination {
                         return Err("Page drop destination changed".into());
                     }
-                    let index = draft.pages().iter().position(|item| item.id == onto)
+                    let index = draft
+                        .pages()
+                        .iter()
+                        .position(|item| item.id == onto)
                         .ok_or("Unknown target page")?;
-                    draft.apply(WorkspaceCommand::ReorderPage { page, index })
+                    draft
+                        .apply(WorkspaceCommand::ReorderPage { page, index })
                         .map_err(|error| error.to_string())?;
                 }
             }
             WindowCommand::Select { window, page } => {
-                let group = next.groups.iter_mut().find(|group| group.id == window)
+                let group = next
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.id == window)
                     .ok_or("Unknown window")?;
                 if !group.pages.contains(&page) {
                     return Err("Page is not in this window".into());
@@ -195,7 +225,10 @@ impl WindowPlacement {
                 group.active = page;
             }
             WindowCommand::Close(id) => {
-                let index = next.groups.iter().position(|group| group.id == id)
+                let index = next
+                    .groups
+                    .iter()
+                    .position(|group| group.id == id)
                     .ok_or("Unknown window")?;
                 let group = next.groups.remove(index);
                 let (_, mut pages) = draft.clone().into_parts();
@@ -204,7 +237,8 @@ impl WindowPlacement {
                         page.floating = false;
                     }
                 }
-                draft = draft.replace_layout(group.active, pages)
+                draft = draft
+                    .replace_layout(group.active, pages)
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -236,16 +270,20 @@ mod tests {
     fn model() -> WorkspaceDefinition {
         WorkspaceDefinition::new(
             "a".into(),
-            ["a", "b", "c"].into_iter().map(|id| WorkspacePage {
-                id: id.into(),
-                name: id.into(),
-                floating: false,
-                root: None,
-                widgets: vec![],
-                nodes: vec![],
-                floating_groups: vec![],
-            }).collect(),
-        ).unwrap()
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|id| WorkspacePage {
+                    id: id.into(),
+                    name: id.into(),
+                    floating: false,
+                    root: None,
+                    widgets: vec![],
+                    nodes: vec![],
+                    floating_groups: vec![],
+                })
+                .collect(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -253,17 +291,39 @@ mod tests {
         let mut model = model();
         let original = model.clone();
         let mut windows = WindowPlacement::default();
-        windows.apply(&mut model, WindowCommand::Move {
-            page: "a".into(), target: WindowTarget::New, onto: None,
-        }).unwrap();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "a".into(),
+                    target: WindowTarget::New,
+                    onto: None,
+                },
+            )
+            .unwrap();
         let id = windows.groups()[0].id;
         assert_eq!(model.active_page(), "b");
-        windows.apply(&mut model, WindowCommand::Move {
-            page: "b".into(), target: WindowTarget::Existing(id), onto: None,
-        }).unwrap();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "b".into(),
+                    target: WindowTarget::Existing(id),
+                    onto: None,
+                },
+            )
+            .unwrap();
         assert_eq!(windows.groups()[0].pages, ["a", "b"]);
         assert_eq!(model.active_page(), "c");
-        windows.apply(&mut model, WindowCommand::Select { window: id, page: "a".into() }).unwrap();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Select {
+                    window: id,
+                    page: "a".into(),
+                },
+            )
+            .unwrap();
         windows.apply(&mut model, WindowCommand::Close(id)).unwrap();
         assert!(windows.groups().is_empty());
         assert_eq!(model, original);
@@ -273,19 +333,38 @@ mod tests {
     fn failed_move_is_atomic_and_saved_groups_recover_missing_members() {
         let mut model = model();
         let mut windows = WindowPlacement::default();
-        windows.apply(&mut model, WindowCommand::Move {
-            page: "b".into(), target: WindowTarget::New, onto: None,
-        }).unwrap();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "b".into(),
+                    target: WindowTarget::New,
+                    onto: None,
+                },
+            )
+            .unwrap();
         let saved = windows.clone();
         let before = model.clone();
-        assert!(windows.apply(&mut model, WindowCommand::Move {
-            page: "a".into(), target: WindowTarget::Existing(999), onto: None,
-        }).is_err());
+        assert!(windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "a".into(),
+                    target: WindowTarget::Existing(999),
+                    onto: None,
+                }
+            )
+            .is_err());
         assert_eq!(windows, saved);
         assert_eq!(model, before);
         let encoded = serde_json::to_string(&windows).unwrap();
         let mut restored: WindowPlacement = serde_json::from_str(&encoded).unwrap();
-        model.apply(WorkspaceCommand::RemovePage { page: "b".into(), discard_widgets: true }).unwrap();
+        model
+            .apply(WorkspaceCommand::RemovePage {
+                page: "b".into(),
+                discard_widgets: true,
+            })
+            .unwrap();
         restored.reconcile(&mut model).unwrap();
         assert!(restored.groups().is_empty());
         assert_eq!(model.pages().len(), 2);

@@ -269,18 +269,20 @@ pub(crate) fn page_position_reachable(
     monitors: &[Monitor],
 ) -> bool {
     bar_reachable(
-        [position[0] as f32, position[1] as f32, size[0] as f32, size[1] as f32],
+        [
+            position[0] as f32,
+            position[1] as f32,
+            size[0] as f32,
+            size[1] as f32,
+        ],
         monitors,
     )
 }
 
-pub(crate) fn recover_page_position(
-    size: [u32; 2],
-    monitors: &[Monitor],
-) -> Option<[i32; 2]> {
-    let monitor = monitors.iter().find(|monitor| {
-        monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT
-    })?;
+pub(crate) fn recover_page_position(size: [u32; 2], monitors: &[Monitor]) -> Option<[i32; 2]> {
+    let monitor = monitors
+        .iter()
+        .find(|monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT)?;
     let [x, y, width, height] = monitor.rect;
     let offset_x = ((width - size[0] as f32) / 2.0).max(0.0);
     let offset_y = ((height - size[1] as f32) / 2.0).max(0.0);
