@@ -171,11 +171,12 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
+        ui.heading("CANopen");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(
                     !self.show_descriptions && !self.show_live,
-                    "Virtual network",
+                    "Simulation",
                 )
                 .clicked()
             {
@@ -183,14 +184,14 @@ impl CanopenPanel {
                 self.show_descriptions = false;
             }
             if ui
-                .selectable_label(self.show_descriptions, "Device descriptions")
+                .selectable_label(self.show_descriptions, "Device setup")
                 .clicked()
             {
                 self.show_live = false;
                 self.show_descriptions = true;
             }
             if ui
-                .selectable_label(self.show_live, "Live CANopen")
+                .selectable_label(self.show_live, "Live network")
                 .clicked()
             {
                 self.show_descriptions = false;
@@ -206,7 +207,7 @@ impl CanopenPanel {
                     self.show_descriptions = true;
                 }
             });
-            ui.collapsing("Active SDO read / write (bench)", |ui| {
+            ui.collapsing("Object Dictionary · SDO read / write", |ui| {
                 self.live_read.show(
                     ui,
                     tx,
@@ -215,7 +216,7 @@ impl CanopenPanel {
                     self.live_timeout_ms,
                 );
             });
-            ui.collapsing("Live PDO mapping inspector", |ui| {
+            ui.collapsing("Process data · PDO inspector", |ui| {
                 self.descriptions.show_live_pdo(ui, live, active);
             });
             crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);

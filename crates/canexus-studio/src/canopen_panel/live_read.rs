@@ -77,7 +77,7 @@ impl Form {
         ui: &mut egui::Ui,
         tx: Option<&TxLink>,
         status: &SdoStatus,
-        descriptions: &DescriptionWorkbench,
+        descriptions: &mut DescriptionWorkbench,
         heartbeat_ms: u32,
     ) {
         ui.label("Explicit SDO upload or typed download on a dedicated single-channel CANopen bench. Both send CAN frames. One admitted operation per capture; no automatic retry.");
@@ -111,11 +111,12 @@ impl Form {
                 {
                     self.consent = false;
                 }
-                if ui
-                    .checkbox(&mut self.described, "Use selected EDS/DCF object")
-                    .changed()
+                if ui.selectable_value(&mut self.described, false, "Raw read").changed()
+                    || ui.selectable_value(&mut self.described, true, "EDS/DCF object").changed()
                 {
                     self.consent = false;
+                    self.write_consent = false;
+                    self.confirmed_plan = None;
                 }
             });
             if ui.checkbox(&mut self.write, "Write selected EDS/DCF object").changed() {
@@ -129,6 +130,20 @@ impl Form {
                 let label = ui.label("New value (EDS scalar syntax)");
                 ui.add(egui::TextEdit::singleline(&mut self.value).char_limit(128))
                     .labelled_by(label.id);
+            }
+            if self.described {
+                if let Some((bound_channel, node)) = descriptions.selected_route() {
+                    ui.label(format!("Assigned device: CAN {} / node {node}", bound_channel + 1));
+                    if ui.button("Use assigned node").clicked() {
+                        self.node = node;
+                        self.consent = false;
+                        self.write_consent = false;
+                    }
+                }
+                descriptions.show_object_picker(ui);
+                if let Some(summary) = descriptions.object_summary() {
+                    ui.label(summary);
+                }
             }
             if !self.described && !self.write {
                 ui.horizontal_wrapped(|ui| {

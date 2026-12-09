@@ -64,6 +64,7 @@ impl View {
         loaded: &Loaded,
         snapshot: &Snapshot,
         active: bool,
+        assigned_channel: Option<ChannelId>,
     ) {
         ui.label("Interpret an observed PDO with the imported description. EDS defaults and DCF values do not prove the actual live mapping.");
         ui.label("Read only; no mapping change or bus transmission. Default PDO1–4 only.");
@@ -82,6 +83,12 @@ impl View {
             ui.label("No capture available.");
             return;
         }
+        if let Some(channel) = assigned_channel {
+            if self.channel != Some(channel) {
+                self.channel = Some(channel);
+                self.invalidate();
+            }
+        }
         let old = (self.channel, self.kind, self.number);
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("live-pdo-channel")
@@ -91,6 +98,9 @@ impl View {
                 ))
                 .show_ui(ui, |ui| {
                     for (id, label) in snapshot.pdo_channels() {
+                        if assigned_channel.is_some_and(|channel| channel != id) {
+                            continue;
+                        }
                         ui.selectable_value(
                             &mut self.channel,
                             Some(id),

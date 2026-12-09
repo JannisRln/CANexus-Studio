@@ -702,7 +702,12 @@ impl DescriptionWorkbench {
             ui.label("Resolve description validation errors before decoding.");
             return;
         }
-        self.live_pdo.show(ui, loaded, snapshot, active);
+        if self.project_dir.is_some() && self.loaded_binding.is_none() {
+            ui.label("Load a validated device assignment first.");
+            return;
+        }
+        let channel = self.loaded_binding.as_ref().map(|binding| ChannelId::new(binding.channel));
+        self.live_pdo.show(ui, loaded, snapshot, active, channel);
     }
 
     pub(crate) fn selected_route(&self) -> Option<(u32, u8)> {
@@ -848,7 +853,7 @@ impl DescriptionWorkbench {
         self.poll();
         ui.heading("CANopen device descriptions");
         self.show_bindings(ui);
-        ui.label("Read-only manual import. A description is not evidence of a connected device.");
+        ui.label("Read-only device description. A file is not evidence of a connected device.");
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(if self.project_dir.is_some() { "Project-relative EDS/DCF" } else { "Absolute EDS/DCF file" });
             ui.add_enabled(
