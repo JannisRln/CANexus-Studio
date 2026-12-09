@@ -78,9 +78,17 @@ impl Provider for &Package {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanError<E> {
     Limit,
-    InvalidDependency { required_by: String },
-    DuplicateDependency { required_by: String, id: String },
-    IdentityMismatch { expected: String, actual: String },
+    InvalidDependency {
+        required_by: String,
+    },
+    DuplicateDependency {
+        required_by: String,
+        id: String,
+    },
+    IdentityMismatch {
+        expected: String,
+        actual: String,
+    },
     Resolution {
         id: String,
         required_by: Option<String>,
@@ -149,7 +157,11 @@ impl<P: Provider> State<P> {
                 actual: id.to_owned(),
             });
         }
-        if let Some(start) = self.visiting.iter().position(|active| active.as_str() == id) {
+        if let Some(start) = self
+            .visiting
+            .iter()
+            .position(|active| active.as_str() == id)
+        {
             let mut cycle = self.visiting[start..].to_vec();
             cycle.push(id.to_owned());
             return Err(PlanError::Cycle(cycle));
