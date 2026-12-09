@@ -524,6 +524,15 @@ impl TxLink {
             .clone()
     }
 
+    /// Latest NMT operation without cloning the ordinary Send state.
+    pub(crate) fn nmt_status(&self) -> crate::send_engine::nmt::Status {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nmt
+            .clone()
+    }
+
     /// Unbound route selection. The capture worker assigns the generation.
     pub(crate) fn canopen_endpoint(
         channel: ChannelId,
@@ -1941,9 +1950,28 @@ impl CaptureRuntime {
         engine: &mut TxEngine,
         command: TxCommand,
         now: Duration,
+        nmt_ready: bool,
     ) {
         match command {
+            TxCommand::CanopenNmt(request) => {
+                if engine.nmt_status().busy() {
+                    return;
+                }
+                if !nmt_ready || !engine.is_armed() || engine.canopen_busy() {
+                    engine.refuse_nmt(request, "NMT requires a running, healthy authorized CANopen channel and fresh selected-node heartbeat");
+                    return;
+                }
+                match self.gate.begin_nmt(&mut self.service.lock(), request) {
+                    Ok(()) => engine.begin_nmt(request, SOURCE, now),
+                    Err(reason) => engine.refuse_nmt(request, &reason),
+                }
+                self.gate.finish_nmt(&mut self.service.lock(), engine);
+            }
             TxCommand::CanopenSdo(request) => {
+                if engine.nmt_status().busy() {
+                    engine.note("NMT command pending");
+                    return;
+                }
                 if engine.canopen_busy() || engine.canopen_status().used {
                     engine.note("One admitted CANopen operation per capture");
                     return;
@@ -1997,6 +2025,7 @@ impl CaptureRuntime {
     fn record_stop_all(&mut self, engine: &mut TxEngine) {
         let mut service = self.service.lock();
         self.gate.finish_canopen(&mut service, engine);
+        self.gate.finish_nmt(&mut service, engine);
         service.stop_measurement_tx_jobs(self.handle);
     }
 
@@ -2016,6 +2045,7 @@ impl CaptureRuntime {
         let mut service = self.service.lock();
         self.gate.reconcile(&mut service, engine, now);
         self.gate.reconcile_canopen(&mut service, engine, now);
+        self.gate.reconcile_nmt(&mut service, engine);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
@@ -2356,6 +2386,19 @@ fn run(
                 }
             }
         }
+        // Recheck actual channel health and upstream loss before NMT dispatch.
+        if runtime.engine.nmt_status().busy() {
+            let request = runtime.engine.nmt_status().request.expect("pending NMT request");
+            let healthy = hw.as_deref().is_some_and(|hw| {
+                hw.channels.iter().any(|channel| {
+                    channel.request.desktop_channel == request.channel.get()
+                        && crate::send_engine::nmt::healthy(&channel.worker.health())
+                }) && hw.relay_loss() == 0
+            });
+            if !healthy || capture_runtime.upstream_loss(&receiver) != 0 {
+                runtime.engine.cancel_nmt("NMT channel health or capture evidence lost");
+            }
+        }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
@@ -2440,6 +2483,9 @@ fn run(
         capture_runtime
             .gate
             .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
+        capture_runtime
+            .gate
+            .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2517,11 +2563,26 @@ fn run(
         if commands_open {
             match tx.commands.recv_timeout(wait) {
                 Ok(request) => {
+                    let nmt_ready = if let TxCommand::CanopenNmt(nmt) = &request {
+                        !stop_flag.load(Ordering::SeqCst)
+                            && capture_runtime.upstream_loss(&receiver) == 0
+                            && hw.as_deref().is_some_and(|hw| {
+                                hw.relay_loss() == 0
+                                    && hw.channels.iter().any(|channel| {
+                                        channel.request.desktop_channel == nmt.channel.get()
+                                            && crate::send_engine::nmt::healthy(&channel.worker.health())
+                                    })
+                            })
+                            && canopen.nmt_ready(*nmt, clock.elapsed())
+                    } else {
+                        false
+                    };
                     capture_runtime.apply_tx(
                         hw.as_deref(),
                         &mut runtime.engine,
                         request,
                         clock.elapsed(),
+                        nmt_ready,
                     );
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2550,6 +2611,10 @@ fn run(
     capture_runtime
         .gate
         .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
+    runtime.engine.cancel_nmt("Capture stopped before NMT confirmation");
+    capture_runtime
+        .gate
+        .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
     drop(runtime);
     // Entry points sharing the service lose it before the session stops.
     service_worker.close(&capture_runtime.service);
@@ -2681,6 +2746,7 @@ fn apply_safety_flags(
             TxCommand::Start { .. }
                 | TxCommand::SeqStart { .. }
                 | TxCommand::CanopenSdo(_)
+                | TxCommand::CanopenNmt(_)
                 | TxCommand::Arm(true)
         ) {
             match bridge {

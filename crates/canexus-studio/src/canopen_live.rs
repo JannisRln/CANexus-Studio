@@ -315,6 +315,32 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Worker-side device evidence for a manual NMT command. Broadcast is
+    /// explicitly confirmed and scoped to one configured healthy channel.
+    pub(crate) fn nmt_ready(
+        &self,
+        request: crate::send_engine::nmt::Request,
+        now: Duration,
+    ) -> bool {
+        if !request.valid() || self.capture_loss != 0 {
+            return false;
+        }
+        let Some(channel) = self.channels.iter().find(|state| state.channel == request.channel) else {
+            return false;
+        };
+        if channel.uncertain() {
+            return false;
+        }
+        match request.target {
+            canexus_plugin_canopen::canopen::NmtTarget::All => true,
+            canexus_plugin_canopen::canopen::NmtTarget::Node(node) => channel
+                .monitor
+                .node(node)
+                .and_then(|report| report.heartbeat)
+                .is_some_and(|report| now.saturating_sub(report.observed_at) < request.heartbeat_timeout),
+        }
+    }
+
     pub(crate) fn health(&mut self, channel: ChannelId, health: &Health) {
         if let Some(state) = self
             .channels

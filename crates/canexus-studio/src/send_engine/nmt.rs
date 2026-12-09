@@ -14,15 +14,19 @@ use std::time::Duration;
 /// Explicit user intent, scoped to a logical channel in the current capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Request {
+    pub serial: u64,
     pub channel: ChannelId,
     pub target: NmtTarget,
     pub command: NmtCommand,
     pub broadcast_confirmed: bool,
+    pub heartbeat_timeout: Duration,
 }
 
 impl Request {
     pub(crate) fn valid(self) -> bool {
-        self.target != NmtTarget::All || self.broadcast_confirmed
+        (self.target != NmtTarget::All || self.broadcast_confirmed)
+            && (Duration::from_millis(100)..=Duration::from_secs(10))
+                .contains(&self.heartbeat_timeout)
     }
 }
 
@@ -70,7 +74,7 @@ impl Controller {
         }
         self.status.request = Some(request);
         if !request.valid() {
-            self.reject("Explicit broadcast confirmation required");
+            self.reject("Invalid NMT target confirmation or heartbeat timeout");
             return Err("Explicit broadcast confirmation required".into());
         }
         let proposal = nmt::plan(
@@ -122,7 +126,7 @@ impl Controller {
 
     pub(super) fn cancel(&mut self, scheduler: &mut TxScheduler, reason: &str) {
         if let Some(job) = self.job.take() {
-            let _ = scheduler.stop(job);
+            scheduler.withdraw_job(job);
             self.status.phase = Phase::Failed(reason.into());
         }
     }
@@ -135,7 +139,7 @@ impl Controller {
             TxEventKind::Confirmed { job, .. } if *job == expected => {
                 self.job = None;
                 self.status.phase = match event.timestamp {
-                    canexus_core::transmit::TxTimestampKind::Confirmed(TimestampOrigin::Host) => {
+                    canexus_core::transmit::TxTimestampKind::Confirmation(TimestampOrigin::Host) => {
                         Phase::DriverAccepted
                     }
                     _ => Phase::Failed("Missing physical driver acceptance".into()),
@@ -156,4 +160,19 @@ impl Controller {
             self.reject("NMT finished without retained driver confirmation");
         }
     }
+}
+
+/// Conservative live controller readiness; unknown or faulted buses refuse NMT.
+pub(crate) fn healthy(health: &canexus_hardware::worker::Health) -> bool {
+    health.phase == canexus_hardware::worker::Phase::Running
+        && health.fault.is_none()
+        && health.close_fault.is_none()
+        && health.caps.is_some_and(|caps| caps.transmit && !caps.shared_without_init)
+        && health.tx_armed
+        && health.bus.state == canexus_hardware::BusState::ErrorActive
+        && health.bus.chip_state_reports > 0
+        && health.bus.error_frames == 0
+        && health.driver_overflow_reports == 0
+        && health.rejected_frames == 0
+        && health.tx_reports_dropped == 0
 }

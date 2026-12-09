@@ -198,6 +198,7 @@ pub struct TxGate {
     armed: bool,
     /// Exactly one explicit physical SDO operation, with its independent grant.
     canopen: Option<(ClientHandle, OperationId, Permission)>,
+    nmt: Option<(ClientHandle, OperationId, Permission)>,
 }
 
 impl TxGate {
@@ -243,6 +244,7 @@ impl TxGate {
             shared,
             armed: false,
             canopen: None,
+            nmt: None,
         }
     }
 
@@ -438,7 +440,7 @@ impl TxGate {
         service: &mut AppService,
         request: SdoRequest,
     ) -> Result<(), String> {
-        if self.canopen.is_some() {
+        if self.canopen.is_some() || self.nmt.is_some() {
             return Err("A CANopen operation is already approved".into());
         }
         if !request.exclusive_bench || (request.plan.is_write() && !request.write_confirmed) {
@@ -475,6 +477,88 @@ impl TxGate {
                 Err(describe(&error))
             }
         }
+    }
+
+    /// Grant one explicit NMT intent the exact physical diagnostic endpoint.
+    pub(crate) fn begin_nmt(
+        &mut self,
+        service: &mut AppService,
+        request: crate::send_engine::nmt::Request,
+    ) -> Result<(), String> {
+        if self.canopen.is_some() || self.nmt.is_some() {
+            return Err("A CANopen operation is already approved".into());
+        }
+        if !request.valid() {
+            return Err("Invalid NMT confirmation or heartbeat timeout".into());
+        }
+        let channel = request.channel.get();
+        self.check_start(service, &[channel])?;
+        let client = self.client().ok_or("No live TX client")?;
+        let endpoint = self.endpoint_of(channel).ok_or("No physical TX endpoint")?;
+        if !matches!(endpoint, TxEndpoint::Physical(_)) {
+            return Err("Physical NMT requires a physical endpoint".into());
+        }
+        let scope = Scope::Session(self.session);
+        let permission = Permission::DiagnosticRequest(endpoint);
+        service
+            .grant(client, scope, permission)
+            .map_err(|error| describe(&error))?;
+        let admitted = (|| {
+            let id = service.begin_operation(client, SERVICE_VERSION, scope, permission)?;
+            service.start_operation(client, id)?;
+            Ok::<_, ServiceError>(id)
+        })();
+        match admitted {
+            Ok(id) => {
+                self.nmt = Some((client, id, permission));
+                Ok(())
+            }
+            Err(error) => {
+                service.revoke(client, scope, permission);
+                Err(describe(&error))
+            }
+        }
+    }
+
+    /// Recheck the operation-specific grant before every scheduler pass.
+    pub(crate) fn reconcile_nmt(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+    ) {
+        if let Some((client, _, permission)) = self.nmt {
+            if let Err(error) = service.verify_approval(client, self.session, permission) {
+                engine.cancel_nmt(&format!("NMT approval lost: {}", describe(&error)));
+                self.finish_nmt(service, engine);
+            }
+        } else if engine.nmt_status().busy() {
+            engine.cancel_nmt("No live application-service NMT operation");
+        }
+    }
+
+    /// Record adapter acceptance (not ECU state) and release the exact grant.
+    pub(crate) fn finish_nmt(&mut self, service: &mut AppService, engine: &mut TxEngine) {
+        let Some((client, id, permission)) = self.nmt else {
+            return;
+        };
+        let status = engine.nmt_status();
+        if status.busy() {
+            return;
+        }
+        let scope = Scope::Session(self.session);
+        let result = if status.phase == crate::send_engine::nmt::Phase::DriverAccepted {
+            service.complete_operation(id, scope, Vec::new())
+        } else {
+            service.fail_operation(id, scope, ErrorKind::ProviderFailure)
+        };
+        self.nmt = None;
+        if let Err(error) = result {
+            engine.invalidate_nmt(&format!(
+                "NMT result not accepted by service: {}",
+                describe(&error)
+            ));
+        }
+        service.revoke(client, scope, permission);
     }
 
     /// Check the exact service approval on every worker pass, before the
