@@ -266,154 +266,41 @@ struct ScanJob {
     receiver: mpsc::Receiver<Result<Vec<Row>, String>>,
 }
 
-pub(crate) struct PluginUi {
-    open: bool,
-    project: Option<Project>,
-    generation: u64,
-    config: Config,
-    rows: Vec<Row>,
-    scanned: bool,
-    consent: bool,
-    job: Option<ScanJob>,
+/// One independently scheduled provider. A busy native callback cannot
+/// consume another provider's command slot or overwrite its view replies.
+struct ActivePanel {
     session: Option<Session>,
-    capture: Option<ServiceLink>,
     bound_capture: Option<LiveService>,
     snapshot: Option<Snapshot>,
     message: Option<String>,
     last_reply: Option<(String, String, String)>,
     pending_reply: Option<(String, String)>,
     dock_replies: BTreeMap<String, (String, String)>,
-    j1939: j1939::Panel,
 }
 
-impl PluginUi {
-    pub(crate) fn new() -> Self {
-        let config = crate::workspace_layout::state_dir()
-            .map(|dir| Config {
-                root: dir.join("plugins").display().to_string(),
-                trust: dir.join("plugin-trust.json").display().to_string(),
-                stage: dir.join("plugin-stage").display().to_string(),
-            })
-            .unwrap_or_default();
+impl ActivePanel {
+    fn new(session: Session, live: Option<LiveService>) -> Self {
         Self {
-            open: false,
-            project: None,
-            generation: 0,
-            config,
-            rows: Vec::new(),
-            scanned: false,
-            consent: false,
-            job: None,
-            session: None,
-            capture: None,
-            bound_capture: None,
+            session: Some(session),
+            bound_capture: live,
             snapshot: None,
             message: None,
             last_reply: None,
             pending_reply: None,
             dock_replies: BTreeMap::new(),
-            j1939: j1939::Panel::default(),
         }
     }
 
-    pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
-        self.j1939.retire();
-        self.retire_session();
-        // A running capture belongs to the project that started it, not to
-        // a newly loaded project. Only a new capture can supply a new binding.
-        self.capture = None;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("project generation exhausted");
-        self.project = project.map(Project::from);
-        self.rows.clear();
-        self.scanned = false;
-        self.consent = false;
-        self.message = None;
-        self.last_reply = None;
-        self.pending_reply = None;
-    }
-    fn retire_session(&mut self) {
-        self.session = None;
-        self.bound_capture = None;
-        self.snapshot = None;
-        self.consent = false;
-        self.pending_reply = None;
-        self.last_reply = None;
-        self.dock_replies.clear();
+    fn busy(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::busy)
     }
 
-    /// Called by the application on capture start and final stop.
-    /// No plugin is implicitly reactivated across a capture boundary.
-    pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
-        self.j1939.retire();
-        self.retire_session();
-        self.capture = capture;
-    }
-
-    pub(crate) fn open(&mut self) {
-        self.open = true;
-    }
-
-    fn start_scan(&mut self) {
-        let Some(project) = self.project.clone() else {
-            return;
-        };
-        if self.job.is_some() || self.session.is_some() {
-            return;
-        }
-        let config = self.config.clone();
-        let worker_config = config.clone();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        match thread::Builder::new()
-            .name("canexus-plugin-catalog".into())
-            .spawn(move || {
-                let _ = sender.send(scan(&project, &worker_config));
-            }) {
-            Ok(_) => {
-                self.job = Some(ScanJob {
-                    generation: self.generation,
-                    config,
-                    receiver,
-                });
-                self.rows.clear();
-                self.scanned = false;
-                self.consent = false;
-                self.message = None;
-            }
-            Err(error) => self.message = Some(error.to_string()),
-        }
-    }
-
-    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
-        self.j1939
-            .poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
+    fn poll(&mut self, capture: Option<&ServiceLink>) -> bool {
         if let Some(bound) = &self.bound_capture {
-            let current = self.capture.as_ref().and_then(ServiceLink::live);
+            let current = capture.and_then(ServiceLink::live);
             if !current.is_some_and(|live| live.same_session(bound) && live.is_alive()) {
-                self.retire_session();
                 self.message = Some("Capture ended; activate the plugin again".into());
-            }
-        }
-        if let Some(job) = &self.job {
-            let result = match job.receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Catalog worker stopped".into())),
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                let current = job.generation == self.generation && job.config == self.config;
-                self.job = None;
-                if current {
-                    match result {
-                        Ok(rows) => {
-                            self.rows = rows;
-                            self.scanned = true;
-                        }
-                        Err(error) => self.message = Some(error),
-                    }
-                }
+                return false;
             }
         }
         if let Some(update) = self.session.as_mut().and_then(Session::poll) {
@@ -440,58 +327,10 @@ impl PluginUi {
             }
             self.pending_reply = None;
             if update.closed {
-                self.retire_session();
+                return false;
             }
         }
-        if self.job.is_some() || self.session.as_ref().is_some_and(Session::busy) {
-            ctx.request_repaint_after(Duration::from_millis(30));
-        }
-    }
-
-    fn activate(&mut self, pin: Pin) {
-        if !self.consent || self.session.is_some() || !self.scanned {
-            return;
-        }
-        let Some(project) = self.project.clone() else {
-            return;
-        };
-        if project.invalid
-            || !self
-                .rows
-                .iter()
-                .any(|row| row.activatable && row.pin.as_ref() == Some(&pin))
-        {
-            return;
-        }
-        let live = if let Some(capture) = &self.capture {
-            let Some(live) = capture.live().filter(LiveService::is_alive) else {
-                self.message = Some("Capture service not ready; retry activation".into());
-                return;
-            };
-            Some(live)
-        } else {
-            None
-        };
-        let binding = live.clone().map(|access| ServiceBinding {
-            project: access.project,
-            access: Box::new(access),
-        });
-        let config = self.config.clone();
-        // SAFETY: explicit local-owner consent is tied to the exact approved
-        // pin; preparation rechecks identity and external protected staging.
-        // Native code and its dependencies are trusted, not sandboxed.
-        match unsafe { Session::start_bound(move || prepare(project, config, pin), None, binding) }
-        {
-            Ok(session) => {
-                self.session = Some(session);
-                self.bound_capture = live;
-                self.snapshot = None;
-                self.message = None;
-                self.last_reply = None;
-            }
-            Err(error) => self.message = Some(format!("{error:?}")),
-        }
-        self.consent = false;
+        true
     }
 
     fn submit(&mut self, operation: Operation, reply: Option<(String, String)>) {
@@ -547,7 +386,11 @@ impl PluginUi {
             .pages()
             .iter()
             .flat_map(|page| &page.widgets)
-            .filter(|widget| widget.kind == NATIVE_WIDGET_KIND)
+            .filter(|widget| {
+                widget.kind == NATIVE_WIDGET_KIND
+                    && serde_json::from_str::<NativeWidget>(&widget.configuration)
+                        .is_ok_and(|binding| binding.plugin == snapshot.plugin_id)
+            })
             .map(|widget| dock_view_id(&widget.id))
             .collect();
         let orphan = snapshot.views.iter().find(|view| {
@@ -575,9 +418,7 @@ impl PluginUi {
         else {
             ui.label(format!("Plugin {} is not active.", binding.plugin));
             ui.label("The saved widget remains in the project.");
-            if ui.button("Open Plugin Manager").clicked() {
-                self.open();
-            }
+            ui.spinner();
             return;
         };
         if !snapshot
@@ -665,112 +506,9 @@ impl PluginUi {
         }
     }
 
-    pub(crate) fn window(&mut self, ctx: &egui::Context) {
-        self.j1939
-            .window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
-        if !self.open {
-            return;
-        }
-        let mut open = self.open;
-        egui::Window::new("Plugin Manager")
-            .open(&mut open)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
-            });
-        self.open = open;
-        if self.job.is_some() || self.session.as_ref().is_some_and(Session::busy) {
-            ctx.request_repaint_after(Duration::from_millis(30));
-        }
-    }
-
-    fn render(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Built-in protocol plugins");
-        for manifest in BUILTINS {
-            let [a, b, c] = manifest.version;
-            ui.label(format!("{} {a}.{b}.{c}", manifest.id));
-        }
-        if ui.button("J1939 Network & Diagnostics").clicked() {
-            self.j1939.open();
-        }
-        ui.separator();
-        let Some(project) = &self.project else {
-            ui.label("Open a CANexus project before resolving plugin dependencies.");
-            return;
-        };
-        ui.label(format!("Project: {}", project.file.display()));
-        if project.invalid {
-            ui.label("Invalid plugin declarations; activation blocked.");
-        }
-        if project.requirements.is_empty() {
-            ui.label("No plugin dependencies declared in canexus.toml.");
-        }
-        let active = self.session.is_some();
-        let busy = self.session.as_ref().is_some_and(Session::busy);
-        let before = self.config.clone();
-        ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
-            for (label, text) in [
-                ("Installed package root", &mut self.config.root),
-                ("Local approval file", &mut self.config.trust),
-                (
-                    "Private local stage/state directory",
-                    &mut self.config.stage,
-                ),
-            ] {
-                ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .char_limit(MAX_PATH)
-                        .desired_width(520.0),
-                );
-            }
-        });
-        if before != self.config {
-            self.scanned = false;
-            self.rows.clear();
-            self.consent = false;
-        }
-        if ui
-            .add_enabled(
-                !active && self.job.is_none(),
-                egui::Button::new("Scan plugin requirements"),
-            )
-            .clicked()
-        {
-            self.start_scan();
-        }
-        if self.job.is_some() {
-            ui.spinner();
-        }
-        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No capture or transmit permissions are available here.");
-        ui.add_enabled_ui(self.scanned && !active, |ui| {
-            ui.checkbox(&mut self.consent, "I trust the selected native binary, all dependencies and ABI, and control the protected local stage directory.");
-        });
-        let mut selected = None;
-        for row in &self.rows {
-            ui.push_id(&row.id, |ui| {
-                ui.group(|ui| {
-                    ui.strong(&row.id);
-                    ui.label(&row.status);
-                    if let Some(pin) = &row.pin {
-                        ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
-                        if ui
-                            .add_enabled(
-                                row.activatable && self.consent && !active,
-                                egui::Button::new("Activate"),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(pin.clone());
-                        }
-                    }
-                });
-            });
-        }
-        if let Some(pin) = selected {
-            self.activate(pin);
-        }
-        if active {
+    fn render_manager(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        if self.session.is_some() {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -857,6 +595,360 @@ impl PluginUi {
     }
 }
 
+pub(crate) struct PluginUi {
+    open: bool,
+    project: Option<Project>,
+    generation: u64,
+    config: Config,
+    rows: Vec<Row>,
+    scanned: bool,
+    consent: bool,
+    job: Option<ScanJob>,
+    active: BTreeMap<String, ActivePanel>,
+    capture: Option<ServiceLink>,
+    message: Option<String>,
+    provider_messages: BTreeMap<String, String>,
+    j1939: j1939::Panel,
+}
+
+impl PluginUi {
+    pub(crate) fn new() -> Self {
+        let config = crate::workspace_layout::state_dir()
+            .map(|dir| Config {
+                root: dir.join("plugins").display().to_string(),
+                trust: dir.join("plugin-trust.json").display().to_string(),
+                stage: dir.join("plugin-stage").display().to_string(),
+            })
+            .unwrap_or_default();
+        Self {
+            open: false,
+            project: None,
+            generation: 0,
+            config,
+            rows: Vec::new(),
+            scanned: false,
+            consent: false,
+            job: None,
+            active: BTreeMap::new(),
+            capture: None,
+            message: None,
+            provider_messages: BTreeMap::new(),
+            j1939: j1939::Panel::default(),
+        }
+    }
+
+    pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
+        self.j1939.retire();
+        self.retire_session();
+        // A running capture belongs to the project that started it, not to
+        // a newly loaded project. Only a new capture can supply a new binding.
+        self.capture = None;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("project generation exhausted");
+        self.project = project.map(Project::from);
+        self.rows.clear();
+        self.scanned = false;
+        self.consent = false;
+        self.message = None;
+    }
+    fn retire_session(&mut self) {
+        self.active.clear();
+        self.provider_messages.clear();
+        self.consent = false;
+    }
+
+    /// Called by the application on capture start and final stop.
+    /// No plugin is implicitly reactivated across a capture boundary.
+    pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
+        self.j1939.retire();
+        self.retire_session();
+        self.capture = capture;
+    }
+
+    pub(crate) fn open(&mut self) {
+        self.open = true;
+    }
+
+    fn start_scan(&mut self) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if self.job.is_some() || !self.active.is_empty() {
+            return;
+        }
+        let config = self.config.clone();
+        let worker_config = config.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("canexus-plugin-catalog".into())
+            .spawn(move || {
+                let _ = sender.send(scan(&project, &worker_config));
+            }) {
+            Ok(_) => {
+                self.job = Some(ScanJob {
+                    generation: self.generation,
+                    config,
+                    receiver,
+                });
+                self.rows.clear();
+                self.scanned = false;
+                self.consent = false;
+                self.message = None;
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.j1939
+            .poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
+        if let Some(job) = &self.job {
+            let result = match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Catalog worker stopped".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let current = job.generation == self.generation && job.config == self.config;
+                self.job = None;
+                if current {
+                    match result {
+                        Ok(rows) => {
+                            self.rows = rows;
+                            self.scanned = true;
+                        }
+                        Err(error) => self.message = Some(error),
+                    }
+                }
+            }
+        }
+        let capture = self.capture.as_ref();
+        let messages = &mut self.provider_messages;
+        self.active.retain(|id, panel| {
+            let alive = panel.poll(capture);
+            if !alive {
+                if let Some(message) = panel.message.take() {
+                    messages.insert(id.clone(), message);
+                }
+            }
+            alive
+        });
+        if self.job.is_some() || self.active.values().any(ActivePanel::busy) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    fn activate(&mut self, pin: Pin) {
+        if !self.consent || self.active.contains_key(pin.id()) || !self.scanned {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if project.invalid
+            || !self
+                .rows
+                .iter()
+                .any(|row| row.activatable && row.pin.as_ref() == Some(&pin))
+        {
+            return;
+        }
+        let live = if let Some(capture) = &self.capture {
+            let Some(live) = capture.live().filter(LiveService::is_alive) else {
+                self.message = Some("Capture service not ready; retry activation".into());
+                return;
+            };
+            Some(live)
+        } else {
+            None
+        };
+        let binding = live.clone().map(|access| ServiceBinding {
+            project: access.project,
+            access: Box::new(access),
+        });
+        let config = self.config.clone();
+        let id = pin.id().to_owned();
+        // SAFETY: explicit local-owner consent is tied to the exact approved
+        // pin; preparation rechecks identity and external protected staging.
+        // Native code and its dependencies are trusted, not sandboxed.
+        match unsafe { Session::start_bound(move || prepare(project, config, pin), None, binding) }
+        {
+            Ok(session) => {
+                self.active.insert(id.clone(), ActivePanel::new(session, live));
+                self.provider_messages.remove(&id);
+                self.message = None;
+            }
+            Err(error) => self.message = Some(format!("{error:?}")),
+        }
+        self.consent = false;
+    }
+
+    /// Only verified descriptors from independently activated providers.
+    pub(crate) fn widget_types(&self) -> Vec<NativeWidgetType> {
+        self.active
+            .values()
+            .flat_map(ActivePanel::widget_types)
+            .collect()
+    }
+
+    pub(crate) fn prune_docked(&mut self, model: &WorkspaceDefinition) {
+        for panel in self.active.values_mut() {
+            panel.prune_docked(model);
+        }
+    }
+
+    pub(crate) fn render_docked(
+        &mut self,
+        ui: &mut egui::Ui,
+        widget: &str,
+        binding: &NativeWidget,
+    ) {
+        if let Some(panel) = self.active.get_mut(&binding.plugin) {
+            ui.push_id(widget, |ui| panel.render_docked(ui, widget, binding));
+        } else {
+            ui.label(format!("Plugin {} is not active.", binding.plugin));
+            ui.label("The saved widget remains in the project.");
+            if let Some(message) = self.provider_messages.get(&binding.plugin) {
+                ui.label(message);
+            }
+            if ui.button("Open Plugin Manager").clicked() {
+                self.open();
+            }
+        }
+    }
+
+    pub(crate) fn window(&mut self, ctx: &egui::Context) {
+        self.j1939
+            .window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
+        if !self.open {
+            return;
+        }
+        let mut open = self.open;
+        egui::Window::new("Plugin Manager")
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
+            });
+        self.open = open;
+        if self.job.is_some() || self.active.values().any(ActivePanel::busy) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    fn render(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Built-in protocol plugins");
+        for manifest in BUILTINS {
+            let [a, b, c] = manifest.version;
+            ui.label(format!("{} {a}.{b}.{c}", manifest.id));
+        }
+        if ui.button("J1939 Network & Diagnostics").clicked() {
+            self.j1939.open();
+        }
+        ui.separator();
+        let Some(project) = &self.project else {
+            ui.label("Open a CANexus project before resolving plugin dependencies.");
+            return;
+        };
+        ui.label(format!("Project: {}", project.file.display()));
+        if project.invalid {
+            ui.label("Invalid plugin declarations; activation blocked.");
+        }
+        if project.requirements.is_empty() {
+            ui.label("No plugin dependencies declared in canexus.toml.");
+        }
+        let active = !self.active.is_empty();
+        let before = self.config.clone();
+        ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
+            for (label, text) in [
+                ("Installed package root", &mut self.config.root),
+                ("Local approval file", &mut self.config.trust),
+                (
+                    "Private local stage/state directory",
+                    &mut self.config.stage,
+                ),
+            ] {
+                ui.label(label);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .char_limit(MAX_PATH)
+                        .desired_width(520.0),
+                );
+            }
+        });
+        if before != self.config {
+            self.scanned = false;
+            self.rows.clear();
+            self.consent = false;
+        }
+        if ui
+            .add_enabled(
+                !active && self.job.is_none(),
+                egui::Button::new("Scan plugin requirements"),
+            )
+            .clicked()
+        {
+            self.start_scan();
+        }
+        if self.job.is_some() {
+            ui.spinner();
+        }
+        ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No capture or transmit permissions are available here.");
+        ui.add_enabled_ui(self.scanned, |ui| {
+            ui.checkbox(&mut self.consent, "I trust the selected native binary, all dependencies and ABI, and control the protected local stage directory.");
+        });
+        let mut selected = None;
+        for row in &self.rows {
+            ui.push_id(&row.id, |ui| {
+                ui.group(|ui| {
+                    ui.strong(&row.id);
+                    ui.label(&row.status);
+                    if let Some(message) = self.provider_messages.get(&row.id) {
+                        ui.label(message);
+                    }
+                    if let Some(pin) = &row.pin {
+                        ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
+                        if ui
+                            .add_enabled(
+                                row.activatable && self.consent && !self.active.contains_key(&row.id),
+                                egui::Button::new("Activate"),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(pin.clone());
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(pin) = selected {
+            self.activate(pin);
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+        let mut detach = None;
+        for (id, panel) in &mut self.active {
+            ui.push_id(id, |ui| {
+                ui.heading(id);
+                panel.render_manager(ui);
+                if panel.busy() && ui.button("Disconnect busy plugin").clicked() {
+                    detach = Some(id.clone());
+                }
+            });
+        }
+        if let Some(id) = detach {
+            // Dropping the controller invalidates all its view tokens without
+            // joining native code. The worker retains its bounded slot until exit.
+            self.active.remove(&id);
+            self.provider_messages
+                .insert(id, "Disconnected; native worker may still be running".into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,7 +1002,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 manager.poll(ctx);
-                if manager.job.is_none() && !manager.session.as_ref().is_some_and(Session::busy) {
+                if manager.job.is_none() && !manager.active.values().any(ActivePanel::busy) {
                     break;
                 }
                 assert!(
@@ -936,7 +1028,7 @@ mod tests {
         let file = checkout.join("canexus.toml");
         fs::write(
             &file,
-            "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.\"example.echo\"]\nminimum=[1,0,0]\nmaximum_exclusive=[2,0,0]\n",
+            "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.\"example.echo\"]\nminimum=[1,0,0]\nmaximum_exclusive=[2,0,0]\n[plugins.\"example.other\"]\nminimum=[1,0,0]\nmaximum_exclusive=[2,0,0]\n",
         )
         .unwrap();
         let loaded = canexus_project::load(&file).unwrap();
@@ -997,8 +1089,46 @@ mod tests {
         .unwrap();
         let pin =
             Pin::candidate(&plugin_package::inspect_package(&package).unwrap(), target).unwrap();
+        let other_package = root.join("example.other");
+        fs::create_dir(&other_package).unwrap();
+        let other_source = build.join("other.rs");
+        fs::write(
+            &other_source,
+            fs::read_to_string(&source)
+                .unwrap()
+                .replace("example.echo", "example.other"),
+        )
+        .unwrap();
+        let other_library = other_package.join(target.filename());
+        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
+            .arg(&other_source)
+            .arg("-o")
+            .arg(&other_library)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let other_bytes = fs::read(&other_library).unwrap();
+        let mut other_manifest = manifest.clone();
+        other_manifest["id"] = serde_json::json!("example.other");
+        other_manifest["artifacts"][0]["size"] = serde_json::json!(other_bytes.len());
+        other_manifest["artifacts"][0]["sha256"] =
+            serde_json::json!(Sha256Digest::of(&other_bytes).to_string());
+        fs::write(
+            other_package.join(plugin_package::MANIFEST_FILE),
+            serde_json::to_vec(&other_manifest).unwrap(),
+        )
+        .unwrap();
+        let other_pin =
+            Pin::candidate(&plugin_package::inspect_package(&other_package).unwrap(), target)
+                .unwrap();
         let mut store = Store::default();
         store.approve(pin.clone()).unwrap();
+        store.approve(other_pin.clone()).unwrap();
         let trust = base.path().join("trust.json");
         fs::write(&trust, store.encode().unwrap()).unwrap();
         let ctx = egui::Context::default();
@@ -1014,14 +1144,14 @@ mod tests {
         assert!(manager.rows[0].activatable);
         manager.activate(pin.clone());
         assert!(
-            manager.session.is_none(),
+            manager.active.is_empty(),
             "activation needs explicit consent"
         );
         manager.consent = true;
         manager.activate(pin);
         wait(&mut manager, &ctx);
-        assert!(manager.session.is_some(), "{:?}", manager.message);
-        manager.submit(
+        assert!(manager.active.contains_key("example.echo"), "{:?}", manager.message);
+        manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Create {
                 view: "view-1".into(),
                 panel: "counter".into(),
@@ -1029,10 +1159,10 @@ mod tests {
             None,
         );
         wait(&mut manager, &ctx);
-        let Status::Bound(token) = manager.snapshot.as_ref().unwrap().views[0].status else {
+        let Status::Bound(token) = manager.active["example.echo"].snapshot.as_ref().unwrap().views[0].status else {
             panic!("panel was not bound");
         };
-        manager.submit(
+        manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Invoke {
                 token,
                 control: "increment".into(),
@@ -1040,7 +1170,7 @@ mod tests {
             Some(("view-1".into(), "increment".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(manager.last_reply.as_ref().unwrap().2, "[03]");
+        assert_eq!(manager.active["example.echo"].last_reply.as_ref().unwrap().2, "[03]");
 
         // Independently built native schema contributes an actual Craft
         // widget type; the worker state is shared, view identities are not.
@@ -1048,10 +1178,36 @@ mod tests {
         assert_eq!(types.len(), 1);
         assert_eq!(types[0].title, "Native counter");
         let binding = types[0].binding.clone();
+        manager.consent = true;
+        manager.activate(other_pin);
+        wait(&mut manager, &ctx);
+        assert_eq!(manager.active.len(), 2);
+        assert_eq!(manager.widget_types().len(), 2);
+        // Both workers can accept a command before either is polled.
+        for provider in ["example.echo", "example.other"] {
+            manager.active.get_mut(provider).unwrap().submit(
+                Operation::Create {
+                    view: "parallel".into(),
+                    panel: "counter".into(),
+                },
+                None,
+            );
+        }
+        assert!(manager.active.values().all(ActivePanel::busy));
+        wait(&mut manager, &ctx);
+        for provider in ["example.echo", "example.other"] {
+            manager.active.get_mut(provider).unwrap().submit(
+                Operation::Remove {
+                    view: "parallel".into(),
+                },
+                None,
+            );
+        }
+        wait(&mut manager, &ctx);
         let first = dock_view_id("widget-a");
         let second = dock_view_id("widget-b");
         for id in [&first, &second] {
-            manager.submit(
+            manager.active.get_mut("example.echo").unwrap().submit(
                 Operation::Create {
                     view: id.clone(),
                     panel: binding.panel.clone(),
@@ -1061,7 +1217,7 @@ mod tests {
             wait(&mut manager, &ctx);
         }
         let token_for = |manager: &PluginUi, id: &str| {
-            let view = manager
+            let view = manager.active["example.echo"]
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -1077,7 +1233,7 @@ mod tests {
         let first_token = token_for(&manager, &first);
         let second_token = token_for(&manager, &second);
         assert_ne!(first_token, second_token);
-        manager.submit(
+        manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Invoke {
                 token: first_token,
                 control: "value".into(),
@@ -1085,8 +1241,8 @@ mod tests {
             Some((first.clone(), "value".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(manager.dock_replies[&first].1, "3");
-        assert!(!manager.dock_replies.contains_key(&second));
+        assert_eq!(manager.active["example.echo"].dock_replies[&first].1, "3");
+        assert!(!manager.active["example.echo"].dock_replies.contains_key(&second));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             manager.render_docked(ui, "widget-a", &binding);
             manager.render_docked(ui, "widget-b", &binding);
@@ -1123,28 +1279,33 @@ mod tests {
         .unwrap();
         manager.prune_docked(&model);
         wait(&mut manager, &ctx);
-        assert!(!manager.dock_replies.contains_key(&first));
-        assert_eq!(manager.snapshot.as_ref().unwrap().views.len(), 2);
+        assert!(!manager.active["example.echo"].dock_replies.contains_key(&first));
+        assert_eq!(manager.active["example.echo"].snapshot.as_ref().unwrap().views.len(), 2);
         assert_eq!(token_for(&manager, &second), second_token);
-        manager.submit(Operation::Save, None);
+        manager.active.get_mut("example.echo").unwrap().submit(Operation::Save, None);
         wait(&mut manager, &ctx);
         let path = workspace_file(
             &paths(&Project::from(&loaded), &manager.config).unwrap(),
             "example.echo",
         );
         assert!(path.is_file());
-        manager.submit(Operation::Shutdown, None);
+        manager.active.get_mut("example.echo").unwrap().submit(Operation::Shutdown, None);
         wait(&mut manager, &ctx);
-        assert!(manager.session.is_none());
+        assert!(!manager.active.contains_key("example.echo"));
+        assert!(manager.active.contains_key("example.other"));
+        assert_eq!(manager.widget_types().len(), 1);
         assert!(manager.message.is_none());
+        manager.active.get_mut("example.other").unwrap().submit(Operation::Shutdown, None);
+        wait(&mut manager, &ctx);
+        assert!(manager.active.is_empty());
         manager.start_scan();
         // Switch while a scan is in flight. Its old result cannot repopulate
         // the newly opened project's plugin catalog.
         manager.set_project(None);
         wait(&mut manager, &ctx);
-        assert!(manager.rows.is_empty() && manager.snapshot.is_none());
+        assert!(manager.rows.is_empty() && manager.active.is_empty());
         assert!(manager.widget_types().is_empty());
-        assert!(manager.dock_replies.is_empty());
+        assert!(manager.active.is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
     }
