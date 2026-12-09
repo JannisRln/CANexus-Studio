@@ -1366,7 +1366,11 @@ impl Panels<'_> {
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
                 ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
             });
-            if ui.button("Analysis columns").on_hover_text("Show message name, direction and DLC with a wide data column.").clicked() {
+            if ui
+                .button("Analysis columns")
+                .on_hover_text("Show message name, direction and DLC with a wide data column.")
+                .clicked()
+            {
                 trace.columns = workspace_layout::TraceColumns::analysis();
                 trace.selected_preset.clear();
             }
