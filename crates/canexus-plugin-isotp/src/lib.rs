@@ -6,9 +6,11 @@
 //! notification, monotonic clocks and confirmed transmission.
 
 pub mod codec;
+pub mod monitor;
 pub mod plugin;
 pub mod reassembly;
 pub mod receive;
+pub mod runtime;
 pub mod transmit;
 pub mod virtual_link;
 

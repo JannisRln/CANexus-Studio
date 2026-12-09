@@ -61,6 +61,18 @@ pub trait Sink: Send {
     /// Called only with complete messages on the explicitly selected route.
     fn message(&mut self, _message: &Message<'_>) {}
 
+    /// Called after the monitor has updated the inventory for this message.
+    /// Existing sinks can continue implementing only `message`.
+    fn observed(&mut self, message: &Message<'_>, _monitor: &Monitor) {
+        self.message(message);
+    }
+
+    /// Called at the loss fence before any subsequent observation is delivered.
+    fn loss(&mut self, _sequence: u64) {}
+
+    /// Called for a malformed route observation that could not be decoded.
+    fn malformed(&mut self, _sequence: u64) {}
+
     /// Called once per accepted delivery, after all diagnostic state updates.
     fn batch(&mut self, _monitor: &Monitor, _report: Report) {}
 
@@ -119,6 +131,7 @@ impl<S: Sink> Live<S> {
     pub fn note_loss_through(&mut self, sequence: u64) {
         self.fence = Some(self.fence.map_or(sequence, |last| last.max(sequence)));
         self.monitor.note_loss_through(sequence);
+        self.sink.loss(sequence);
     }
 
     fn invalidate(&mut self) {
@@ -191,12 +204,15 @@ impl<S: Sink> Live<S> {
             match self.monitor.observe(event, now) {
                 Ok(Outcome::Message(message)) => {
                     report.messages += 1;
-                    self.sink.message(&message);
+                    self.sink.observed(&message, &self.monitor);
                 }
                 Ok(Outcome::Ignored | Outcome::Pending) => {}
                 Err(Error::NonMonotonicTime) => return Err(FeedError::ClockDiscontinuity),
                 Err(Error::StaleObservation) => return Err(FeedError::RegressingSequence),
-                Err(_) => report.malformed += 1,
+                Err(_) => {
+                    report.malformed += 1;
+                    self.sink.malformed(sequence);
+                }
             }
         }
         self.sink.batch(&self.monitor, report);
