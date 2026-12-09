@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_ROWS: usize = 1024;
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
-const WIDTH: f32 = 1250.0;
+const WIDTH: f32 = 1450.0;
 
 /// A stable message key within the owning widget.
 pub type MessageId = u64;
@@ -253,10 +253,12 @@ fn decode_clipboard(text: &str, remaining: usize) -> Result<Vec<Draft>, String> 
     }
     for row in &rows {
         row.validate().map_err(str::to_owned)?;
+        if row.dbc.is_some() {
+            return Err("DBC clipboard rows require the resource-aware host importer".into());
+        }
         if row.name.len() > 256
             || row.group.len() > 256
             || row.channel.len() > 256
-            || row.dbc.as_ref().is_some_and(|key| key.len() > 1024)
         {
             return Err("Clipboard field exceeds its size limit".into());
         }
@@ -408,7 +410,7 @@ impl GeneratorUi {
                 self.header(ui, Sort::Group, "Group", 80.0);
                 self.header(ui, Sort::Channel, "Channel", 100.0);
                 self.header(ui, Sort::Id, "CAN ID", 75.0);
-                ui.add_sized([125.0, 22.0], egui::Label::new("Frame / flags"));
+                ui.add_sized([150.0, 22.0], egui::Label::new("Frame / flags"));
                 ui.add_sized([42.0, 22.0], egui::Label::new("DLC"));
                 ui.add_sized([190.0, 22.0], egui::Label::new("Payload (hex)"));
                 self.header(ui, Sort::Cycle, "Cycle ms", 70.0);
@@ -416,17 +418,24 @@ impl GeneratorUi {
                 ui.label("TX status / actions");
             });
             let order = ordered(rows, self.sort, self.descending);
-            let mut lines = Vec::new();
+            // A prefix index costs one entry per message, even when a large
+            // DBC message is expanded. Only visible signal rows are visited.
+            let mut ends = Vec::with_capacity(order.len());
+            let mut total = 0usize;
             for &index in &order {
-                lines.push((index, None));
+                total = total.saturating_add(1);
                 if self.expanded.contains(&rows[index].id) {
-                    lines.extend((0..rows[index].signals.len()).map(|signal| (index, Some(signal))));
+                    total = total.saturating_add(rows[index].signals.len());
                 }
+                ends.push(total);
             }
             let height = ui.spacing().interact_size.y.max(24.0);
-            egui::ScrollArea::vertical().id_salt("messages").show_rows(ui, height, lines.len(), |ui, visible| {
-                for (index, signal) in lines[visible].iter().copied() {
-                    let row = &rows[index];
+            egui::ScrollArea::vertical().id_salt("messages").show_rows(ui, height, total, |ui, visible| {
+                for line in visible {
+                    let position = ends.partition_point(|&end| end <= line);
+                    let start = if position == 0 { 0 } else { ends[position - 1] };
+                    let signal = (line - start).checked_sub(1);
+                    let row = &rows[order[position]];
                     ui.push_id(row.id, |ui| {
                         if let Some(signal_index) = signal {
                             let signal = &row.signals[signal_index];
@@ -478,13 +487,21 @@ impl GeneratorUi {
                                 ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
                                     text(ui, &mut draft.can_id, 75.0, 10);
                                 });
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(150.0, height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled(draft.dbc.is_none(), egui::Checkbox::new(&mut draft.extended, "Ext"));
+                                        ui.checkbox(&mut draft.fd, "FD");
+                                        if !draft.fd {
+                                            draft.brs = false;
+                                        }
+                                        ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
+                                    },
+                                );
                                 ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
-                                    ui.checkbox(&mut draft.extended, "Ext");
+                                    ui.add_sized([42.0, height], egui::DragValue::new(&mut draft.dlc).range(0..=15));
                                 });
-                                ui.checkbox(&mut draft.fd, "FD");
-                                if !draft.fd { draft.brs = false; }
-                                ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
-                                ui.add_enabled(draft.dbc.is_none(), egui::DragValue::new(&mut draft.dlc).range(0..=15));
                                 text(ui, &mut draft.payload, 190.0, 256);
                                 ui.add_sized([70.0, height], egui::DragValue::new(&mut draft.cycle_ms).range(1..=3_600_000));
                                 egui::ComboBox::from_id_salt("mode").width(120.0).selected_text(draft.mode.label()).show_ui(ui, |ui| {
@@ -589,6 +606,9 @@ mod tests {
         assert!(decode_clipboard(&text, 0).is_err());
         assert!(decode_clipboard(&"x".repeat(MAX_CLIPBOARD_BYTES + 1), 1).is_err());
         assert!(decode_clipboard("[{\"active\":true}]", 1).is_err());
+        let bound = Draft { dbc: Some("network/message".into()), ..Draft::default() };
+        let bound = serde_json::to_string(&vec![bound]).unwrap();
+        assert!(decode_clipboard(&bound, 1).is_err());
     }
 
     #[test]
