@@ -282,7 +282,9 @@ mod tests {
             Err(RuntimeResolutionError::IncompatibleIdentity)
         );
         probe.soabi = selection.expected_abi.clone();
-        selection.required_packages.insert("numpy".into(), "2.2.6".into());
+        selection
+            .required_packages
+            .insert("numpy".into(), "2.2.6".into());
         assert_eq!(
             selection.resolve(&probe, QualifiedCapabilities::default()),
             Err(RuntimeResolutionError::IncompatiblePackage)
