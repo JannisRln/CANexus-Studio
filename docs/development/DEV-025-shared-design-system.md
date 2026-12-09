@@ -1,0 +1,22 @@
+# DEV-025: Shared design system and desktop workspace UX
+
+Status: implementation candidate, native acceptance pending. This increment does not complete DEV-025, DEV-029 or DEV-039.
+
+## Implemented
+- Production and component showcase share dark/light palettes. Semantic text colors retain explicit state labels; contrast tests cover normal panel surfaces.
+- Main window: compact theme menu, separate measurement and workspace groups, direct access to bus statistics and audit from View, and warning-colored acquisition-loss counters distinct from retention eviction.
+- Workspace: single-row horizontally scrollable page tabs, active page and widget count, searchable widget catalog with stable existing widget kinds and explicit disabled reasons, accessible page/widget rename labels. Existing workspace commands, persistence and capture lifetimes remain unchanged.
+- Local channel mappings: explicit backend, device and channel labels, semantic state colors, editing disabled while loading or saving; no authorization or mapping schema change.
+- Virtual Diagnostics: named input fields, wrapping controls, bounded-height history and explicit positive/negative/blocked/failed outcome labels. The existing UDS request model and permission checks remain unchanged.
+
+## Traceability and acceptance
+| Requirement | Evidence in this increment | Remaining |
+|---|---|---|
+| REQ-UX-007, REQ-UX-014 | Shared palette, menu access, labeled fields, contrast unit tests | Native keyboard, screen reader and high-DPI visual acceptance |
+| REQ-UX-015/016/017 | Existing workspace commands retained; catalog matching and resize/no-model-mutation tests | Native many-page navigation, add/move/duplicate, project save/reopen, capture and recording continuity |
+| REQ-PROJ-012 | Labeled local channel mapping editor, no store or authorization changes | Native mapping edit and busy-state regression |
+| REQ-DIAG-007 | Form/raw request controls and explicit result labels; outcome-label regression test | Native UDS form/raw workflow; real hardware out of scope |
+
+Use the production executable and showcase at 100%, 150% and 200% scale on Windows and Linux. Exercise narrow/wide docks, theme switching, many pages, empty search and limits, virtual capture with simultaneous page changes, and mapped/unmapped/ambiguous channel status. Record actual test evidence before acceptance. No native screenshots or full accessibility conformance are claimed.
+
+The separate Bus Statistics increment is PR #316. Trace filter groups already integrated into the base are preserved. XCP, CANopen, J1939 plugin work and full measurement configuration remain separately owned. No plugin API, capture scheduler, hardware or manifest schema changes are made here. Local Rust tools and a Git checkout are unavailable; GitHub Actions must provide formatting, lint, build and test evidence. Do not merge before the exact candidate has passed all applicable checks.
