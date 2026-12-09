@@ -70,7 +70,7 @@ pub(crate) struct TraceControls {
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TracePreferences {
     pub(crate) chronological: ModePreferences,
@@ -82,8 +82,18 @@ pub(crate) struct TracePreferences {
     /// 0 for files saved when `time_ms` counted raw clock milliseconds; 1 for
     /// milliseconds since the first frame. Old expressions are dropped on load.
     pub(crate) time_filter_version: u8,
-    #[serde(skip_serializing_if = "FilterGroups::is_default")]
+    #[serde(skip_serializing_if = "FilterGroups::is_starter")]
     pub(crate) groups: FilterGroups,
+}
+
+impl Default for TracePreferences {
+    fn default() -> Self {
+        Self {
+            // Missing version in older files still means the old time grammar.
+            time_filter_version: 0,
+            ..TraceControls::default().preferences()
+        }
+    }
 }
 
 /// Current meaning of the saved Time filter.
@@ -365,7 +375,7 @@ impl Default for ModeControls {
             sort: Column::Sequence,
             descending: false,
             follow: true,
-            groups: FilterGroups::default(),
+            groups: FilterGroups::starter(),
         }
     }
 }
