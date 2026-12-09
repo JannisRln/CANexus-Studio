@@ -1131,6 +1131,12 @@ import time
 while not pathlib.Path("published").exists():
     time.sleep(0.01)
 assert [c["name"] for c in canexus.channels()] == ["powertrain", "body"]
+power_stats = canexus.subscription_stats(channel="powertrain")
+body_stats = canexus.subscription_stats(channel="body")
+assert power_stats["subscription_id"] != body_stats["subscription_id"]
+assert power_stats["pending_events"] == 1
+assert power_stats["overflow_events"] == 2
+assert body_stats["pending_events"] == 1 and body_stats["overflow_events"] == 0
 for call, code in (
     (canexus.poll_can, "channel_required"),
     (lambda: canexus.poll_can(channel="missing"), "unknown_channel"),
@@ -1200,6 +1206,10 @@ while True:
     else:
         break
 assert body["frames"] == [] and body["pending_events"] == 0
+assert body["overflow_events"] == 0
+body_stats = canexus.subscription_stats(channel="body")
+assert body_stats["received_events"] == 1 and body_stats["overflow_events"] == 0
+assert body_stats["pending_events"] == 0 and body_stats["peak_pending_batches"] == 1
 while True:
     try:
         page = cache.refresh()
@@ -2158,6 +2168,10 @@ assert started.wait(1)
 time.sleep(0.05)
 assert canexus.ping() == {"ipc_version": 1}
 assert worker.is_alive(), "control request was serialized behind data wait"
+stats = canexus.subscription_stats()
+assert stats["pending_events"] == 0 and stats["overflow_events"] == 0
+assert stats["queue_capacity_batches"] == 1
+assert worker.is_alive(), "consumer diagnostics blocked behind data wait"
 worker.join(3)
 assert not worker.is_alive()
 assert len(results) == 1 and not results[0]["frames"], results
