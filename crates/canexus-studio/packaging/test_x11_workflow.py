@@ -1618,6 +1618,8 @@ def verify_trace_columns(app):
     find("Comparison Trace", "page tab")
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
+    click("Column widths", "toggle button")
+    click("Comparison Column widths", "toggle button")
 
     default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     wait_for_trace_orders(default, default, "initial Trace headers should match defaults")
@@ -1691,6 +1693,8 @@ def verify_trace_columns(app):
 def verify_trace_columns_restart():
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
+    click("Column widths", "toggle button")
+    click("Comparison Column widths", "toggle button")
     default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (s)", "Format", "Data"]
     wait_for_trace_orders(default, expected_comparison,
