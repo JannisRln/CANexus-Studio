@@ -1923,6 +1923,73 @@ def test_unselected():
     }
 
     #[test]
+    fn project_script_service_denies_wrong_scope_and_reserves_capacity() {
+        use service::{Readiness, ScriptPolicy, ScriptService, ScriptServiceError};
+
+        let application = service();
+        let other_application = service();
+        let source = crate::SourceId::new(1);
+        let project = application.lock().unwrap().open_project(&[source]).unwrap();
+        let other_project = other_application
+            .lock()
+            .unwrap()
+            .open_project(&[source])
+            .unwrap();
+        let fixture = Fixture::new();
+        let mut scripts = ScriptService::new(project, Arc::clone(&application));
+        scripts.register(1, ScriptPolicy::Required).unwrap();
+        scripts.register(2, ScriptPolicy::Optional).unwrap();
+        assert!(matches!(
+            scripts.prepare(
+                1,
+                &fixture.project(),
+                "not-executed.py",
+                Path::new("not-executed"),
+                LaunchApproval::Denied,
+                prepare_fixture(&other_application, other_project, false),
+            ),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+        assert!(matches!(
+            scripts.prepare(
+                1,
+                &fixture.project(),
+                "not-executed.py",
+                Path::new("not-executed"),
+                LaunchApproval::Denied,
+                prepare_fixture(&application, project, false),
+            ),
+            Err(ScriptServiceError::Worker(ScriptError::NotApproved))
+        ));
+        assert_eq!(
+            scripts.readiness(),
+            vec![(1, Readiness::Failed), (2, Readiness::Pending)]
+        );
+        assert!(matches!(
+            scripts.disable_optional(1),
+            Err(ScriptServiceError::Required)
+        ));
+        scripts.disable_optional(2).unwrap();
+        for id in 3..=MAX_SCRIPT_SESSIONS as u64 {
+            scripts.register(id, ScriptPolicy::Optional).unwrap();
+        }
+        assert!(matches!(
+            scripts.start_sdk(
+                100,
+                &fixture.project(),
+                "not-executed.py",
+                Path::new("not-executed"),
+                LaunchApproval::TrustedScript,
+                test_access(&application, project),
+            ),
+            Err(ScriptServiceError::Capacity)
+        ));
+        assert!(scripts.stop_all().is_empty());
+        scripts.reset().unwrap();
+        assert!(scripts.readiness().is_empty());
+    }
+
+    #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
     fn project_script_group_releases_all_bindings_or_none() {
         use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
@@ -2092,7 +2159,7 @@ def start():
                     )
                     .unwrap();
                 wait_until(|| {
-                    scripts.poll_all();
+                    let _ = scripts.poll_all();
                     fixture.0.join("received1").exists() && fixture.0.join("received2").exists()
                 });
             }
