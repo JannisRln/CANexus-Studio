@@ -333,6 +333,14 @@ pub trait Runtime: Send {
     fn shutdown(&mut self) -> Result<(), Fault> {
         Ok(())
     }
+
+    /// Report a terminal runtime fault after a callback. Unlike an ordinary
+    /// action error, this permanently fences the instance's client and feeds.
+    /// The owner must open a new instance to recover. Implementations must
+    /// return promptly without I/O.
+    fn terminal_fault(&self) -> Option<Fault> {
+        None
+    }
 }
 
 /// Observable state of a live instance.
@@ -399,10 +407,20 @@ struct Instance<'project> {
     client: ClientHandle,
     measurement: Option<SessionHandle>,
     // Drop the lease before dropping plugin state, even on implicit disposal.
-    lease: Arc<()>,
+    lease: Option<Arc<()>>,
+    terminal_fault: Option<Fault>,
     feeds: BTreeMap<capture::FeedId, capture::Feed>,
     runtime: Box<dyn Runtime + 'project>,
     health: Health,
+}
+
+impl Instance<'_> {
+    fn fence_fault(&mut self, fault: Fault) {
+        self.terminal_fault = Some(fault);
+        self.health.last_error = Some(Error::Plugin(fault));
+        self.lease.take();
+        self.feeds.clear();
+    }
 }
 
 /// Owner-local plugin runtime for one project instance.
@@ -429,6 +447,9 @@ fn validate_instance(
     project: ProjectHandle,
     instance: &Instance<'_>,
 ) -> Result<(), ErrorKind> {
+    if instance.terminal_fault.is_some() {
+        return Err(ErrorKind::StaleHandle);
+    }
     if let Some(session) = instance.measurement {
         service.validate_plugin_measurement(project, session)?;
     }
@@ -665,7 +686,8 @@ impl<'project> Host<'project> {
                 plugin_id: manifest.id,
                 client,
                 measurement,
-                lease,
+                lease: Some(lease),
+                terminal_fault: None,
                 feeds: BTreeMap::new(),
                 runtime,
                 health: Health::default(),
@@ -935,7 +957,7 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(instance.plugin_id)
             .ok_or(Error::MissingPlugin)?;
-        let result = invoke(
+        let mut result = invoke(
             self.project,
             service,
             instance,
@@ -944,6 +966,12 @@ impl<'project> Host<'project> {
             request,
             reply,
         );
+        if let Some(fault) = instance.runtime.terminal_fault() {
+            instance.fence_fault(fault);
+            service.disconnect_plugin(instance.client);
+            reply.fill(0);
+            result = Err(Error::Plugin(fault));
+        }
         match result {
             Ok(_) => {
                 instance.health.successful_calls =
@@ -970,6 +998,29 @@ impl<'project> Host<'project> {
             .get(&handle)
             .map(|instance| instance.health)
             .ok_or(Error::StaleHandle)
+    }
+
+    /// Terminal faults retain diagnostic state but never live access.
+    pub fn terminal_fault(&self, handle: Handle) -> Result<Option<Fault>, Error> {
+        self.instances
+            .get(&handle)
+            .map(|instance| instance.terminal_fault)
+            .ok_or(Error::StaleHandle)
+    }
+
+    /// Reap all invalid clients, including project-only clients, on the owner
+    /// worker. A faulted handle is never reactivated or assigned a new lease.
+    pub fn reap_invalid(&mut self, service: &mut dyn ServiceAccess) -> ShutdownReport {
+        let handles = self
+            .instances
+            .iter()
+            .filter_map(|(&handle, instance)| {
+                validate_instance(service, self.project, instance)
+                    .is_err()
+                    .then_some(handle)
+            })
+            .collect();
+        self.close_handles(service, handles)
     }
 
     /// Retained plugin-local evidence in insertion order, with loss count.
