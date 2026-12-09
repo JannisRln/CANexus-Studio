@@ -340,8 +340,13 @@ impl TraceTools {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
-        let button = ui.button("Export…").on_hover_text(
-            "Export the displayed rows, all retained history or the selection as ASC, BLF or CSV.",
+        let button = crate::toolbar_icons::toolbar_icon(
+            ui,
+            crate::toolbar_icons::ToolbarIcon::Export,
+            "Export…",
+            "Export displayed rows, all retained history or the selection as ASC, BLF or CSV.",
+            None,
+            true,
         );
         if comparison {
             button.clone().accessible_name("Comparison Export");

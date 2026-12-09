@@ -134,6 +134,7 @@ def ids(expected):
 
 
 def verify_workflow():
+    click("Filters", "toggle button")
     # The compact shell hides panel-management controls until requested.
     poll(
         lambda nodes: True if not any(name == "Hide Inspector" for _, name, _ in nodes) else None,
@@ -335,8 +336,8 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
                     continue
             return node
 
-    # Both Trace views have the same Active filters button. Focus the anchor
-    # in the requested pane, not whichever happens to be enumerated first.
+    # Toolbar and settings actions can occur in multiple Trace views. Focus
+    # the anchor in the requested pane, not whichever is enumerated first.
     anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
     poll(lambda nodes: True if (
@@ -434,6 +435,7 @@ def verify_trace_filters():
     click("Workspace panels")
     click_at_screen_position("Hide Comparison Trace", "button")
     find("Show Comparison Trace", "button")
+    click("Filters", "toggle button")
     click_at_screen_position("Start", "button")
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None),
@@ -520,9 +522,8 @@ def verify_trace_filters():
     assert_ids(all_ids)
     verify_keyboard_column_filter(assert_ids, all_ids)
 
-    # Move the existing view filters into the side tool pane. Geometry and
-    # actual filtering must both work; changing tabs may not clear a filter.
-    click("Side tools", "toggle button")
+    # The filter icon already opened the side editor. Geometry and actual
+    # filtering must both work; changing tabs may not clear a filter.
     enter("CAN ID", "123")
     assert_ids({"123"})
     def side_geometry(nodes):
@@ -538,6 +539,15 @@ def verify_trace_filters():
         h = header.get_extents(Atspi.CoordType.SCREEN)
         return True if e.width > 0 and h.width > 0 and e.x + e.width <= h.x else None
     poll(side_geometry, "side filter editor is not beside the trace table")
+    # Closing is presentation-only: the active query and marker must survive.
+    click("Filters", "toggle button")
+    poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
+         else None, "closing Filters did not hide the editor")
+    find("Filters (1 active)", "toggle button")
+    assert_ids({"123"})
+    click("Filters (1 active)", "toggle button")
+    poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
+         "reopening the filter editor lost its expression")
     click("Columns", "toggle button")
     find("Reset columns", "button")
     assert_ids({"123"})
@@ -546,8 +556,8 @@ def verify_trace_filters():
     click("Filters (1 active)", "toggle button")
     poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
          "switching the side editor cleared its filter")
-    click("Side tools", "toggle button")
     click("Clear filters", "button")
+    click("Filters", "toggle button")
     assert_ids(all_ids)
     print("Passed native Trace filters, table headers, side tabs and independent clear")
 
@@ -776,9 +786,31 @@ def click_trace_header(panel, column, times=1):
             f"no active sort in {panel} Trace",
         )
         direction = "↓" if before == (column, "↑") else "↑"
-        x, y = trace_header_position(panel, column)
-        subprocess.run(["xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1"],
-                       check=True, timeout=5)
+        # A wide Data column or open sidebar can clip Count at the right
+        # edge. Focus the actual header and activate it with a native key;
+        # coordinate clicks on its unclipped accessibility bounds can hit
+        # another panel instead. Pointer coverage remains in trace-filters
+        # and the dedicated column drag/reorder tests.
+        def header_node(nodes):
+            for role, name, node in nodes:
+                if role != "button":
+                    continue
+                base = name.rsplit(" ", 1)[0] if name.endswith((" ↑", " ↓")) else name
+                if base == "First retained":
+                    base = "Sequence"
+                if base != column:
+                    continue
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+                if trace_panel_contains_y(panel, rect.y):
+                    return node
+        node = poll(header_node, f"no {column!r} header in {panel} Trace")
+        assert node.grab_focus(), f"cannot focus {panel} {column!r} header"
+        def header_focused(nodes):
+            target = header_node(nodes)
+            return True if target is not None and target.get_state_set().contains(
+                Atspi.StateType.FOCUSED) else None
+        poll(header_focused, f"{panel} {column!r} header did not receive focus")
+        subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
         poll(
             lambda nodes: (
                 True
@@ -825,7 +857,8 @@ def verify_trace_preferences(app):
     click("Stop")
     find("Stopped", "label")
 
-    # The Comparison Trace starts with its filter row collapsed.
+    # Both Trace filters start collapsed.
+    click("Filters", "toggle button")
     assert poll(
         lambda nodes: next(
             (n for r, name, n in nodes
@@ -1127,7 +1160,12 @@ def verify_trace_live():
     print("Passed scroll-away pause, unseen count and Jump to Live", flush=True)
 
     # --- Keyboard sort pauses only the sorted view; Jump to Live resumes it. ---
-    tab_to_accessible("Active filters: 0", "Sequence ↑", panel="primary")
+    # The filter editor starts closed. Use the always-present toolbar action
+    # as a Tab anchor, rather than opening settings just to reach the table.
+    find("Filters", "toggle button")
+    poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
+         else None, "primary filter editor should remain closed during live navigation")
+    tab_to_accessible("Export…", "Sequence ↑", panel="primary")
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↓") else None,
          "Space on the focused Sequence header did not sort descending")
@@ -1369,6 +1407,9 @@ def verify_floating_panels(app):
 
         poll(available_command, f"enabled command {label!r} missing", process=app)
         subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+
+    # Open the Trace editor explicitly before testing external input focus.
+    click("Filters", "toggle button")
 
     # Escape must dismiss the palette even after an unrelated widget receives focus.
     hint = "Search commands - Up/Down to select - Enter to run - Esc to close"
@@ -1673,6 +1714,8 @@ def verify_trace_columns(app):
     find("Comparison Trace", "page tab")
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
+    click("Column widths", "toggle button")
+    click("Comparison Column widths", "toggle button")
 
     default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     wait_for_trace_orders(default, default, "initial Trace headers should match defaults")
@@ -1746,6 +1789,8 @@ def verify_trace_columns(app):
 def verify_trace_columns_restart():
     click("Columns", "toggle button")
     click("Comparison Columns", "toggle button")
+    click("Column widths", "toggle button")
+    click("Comparison Column widths", "toggle button")
     default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (s)", "Format", "Data"]
     wait_for_trace_orders(default, expected_comparison,
