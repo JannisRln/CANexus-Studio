@@ -701,7 +701,11 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
             tab_page(
                 "xcp",
                 "XCP",
-                vec![widget("xcp-1", "builtin.xcp.monitor", "XCP Measurement & Monitor")],
+                vec![widget(
+                    "xcp-1",
+                    "builtin.xcp.monitor",
+                    "XCP Measurement & Monitor",
+                )],
             ),
             tab_page(
                 "canopen",

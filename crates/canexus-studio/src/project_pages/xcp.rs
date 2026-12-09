@@ -95,8 +95,8 @@ struct ScalarFacts {
 }
 
 fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFacts, String> {
-    let resolved = metadata::resolve(catalog, &selection.key())
-        .map_err(|error| format!("{error:?}"))?;
+    let resolved =
+        metadata::resolve(catalog, &selection.key()).map_err(|error| format!("{error:?}"))?;
     let ty = resolved.ty();
     if ty.kind != Kind::BaseType {
         return Err(format!("{:?}: select a supported static scalar", ty.kind));
@@ -161,14 +161,14 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
     let catalog = Catalog::parse(artifact.bytes(), dwarf::Limits::default())
         .map_err(|error| format!("DWARF catalog: {error:?}"))?;
     if catalog.nodes().is_empty() {
-        return Err("No supported DWARF entries. Select a firmware ELF built with debug information.".into());
+        return Err(
+            "No supported DWARF entries. Select a firmware ELF built with debug information."
+                .into(),
+        );
     }
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| format!("ELF build identity: {error:?}"))?
-        .map_or_else(
-            || "Unavailable".into(),
-            |id| crate::diagnostics::hex(id),
-        );
+        .map_or_else(|| "Unavailable".into(), |id| crate::diagnostics::hex(id));
     let mut candidates = Vec::new();
     let mut total = 0usize;
     for node in catalog.nodes().iter().filter(|node| {
@@ -205,9 +205,9 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
         .iter()
         .map(|selection| scalar_facts(&catalog, selection))
         .collect();
-    artifact
-        .verify_contents()
-        .map_err(|error| format!("ELF changed during inspection: {error:?}. Reload the project."))?;
+    artifact.verify_contents().map_err(|error| {
+        format!("ELF changed during inspection: {error:?}. Reload the project.")
+    })?;
     Ok(Page {
         request,
         build_id,
@@ -346,9 +346,15 @@ impl XcpView {
             && self.prescaler != 0
             && DTO_SIZES.contains(&self.max_dto)
             && matches!(self.timestamp_bytes, 0 | 1 | 2 | 4)
-            && self.artifact.as_ref().is_none_or(|value| value.len() <= 4096)
+            && self
+                .artifact
+                .as_ref()
+                .is_none_or(|value| value.len() <= 4096)
             && self.selected.len() <= MAX_SELECTIONS
-            && self.selected.iter().all(|selection| selection.key().is_valid())
+            && self
+                .selected
+                .iter()
+                .all(|selection| selection.key().is_valid())
             && self.selected.iter().collect::<HashSet<_>>().len() == self.selected.len()
             && serde_json::to_string(self).is_ok_and(|value| value.len() <= MAX_CONFIG_BYTES)
     }
@@ -366,7 +372,11 @@ impl XcpView {
         let source = if self.source.is_empty() {
             None
         } else {
-            Some(self.source.parse().map_err(|_| "Invalid capture source ID")?)
+            Some(
+                self.source
+                    .parse()
+                    .map_err(|_| "Invalid capture source ID")?,
+            )
         };
         Ok((request, response, source))
     }
@@ -447,9 +457,13 @@ impl XcpView {
 
         self.poll(&mut state, project);
         match state.tab {
-            Tab::Setup => egui::ScrollArea::vertical().show(ui, |ui| {
-                self.setup(ui, &mut state, project);
-            }).inner,
+            Tab::Setup => {
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| {
+                        self.setup(ui, &mut state, project);
+                    })
+                    .inner
+            }
             Tab::Packets => self.packets(ui, snapshot),
         }
     }
@@ -462,11 +476,14 @@ impl XcpView {
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
         let current = self.current_artifact(project).is_some();
-        if state.page.as_ref().is_some_and(|page| {
-            !current || Some(&page.request.artifact) != self.artifact.as_ref()
-        }) {
+        if state
+            .page
+            .as_ref()
+            .is_some_and(|page| !current || Some(&page.request.artifact) != self.artifact.as_ref())
+        {
             state.page = None;
-            state.message = Some("ELF selection or resource changed. Inspect again after reload.".into());
+            state.message =
+                Some("ELF selection or resource changed. Inspect again after reload.".into());
         }
         let Some(job) = state.job.as_ref() else {
             return;
@@ -578,14 +595,23 @@ impl XcpView {
         let mut search = false;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Find variable");
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut state.search)
-                    .char_limit(MAX_SEARCH_BYTES)
-                    .desired_width(200.0)
-                    .hint_text("Exact name substring"),
-            ).labelled_by(label.id);
-            search = ui.add_enabled(current && state.job.is_none(), egui::Button::new("Inspect ELF")).clicked()
-                || (current && state.job.is_none() && input.lost_focus()
+            let input = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.search)
+                        .char_limit(MAX_SEARCH_BYTES)
+                        .desired_width(200.0)
+                        .hint_text("Exact name substring"),
+                )
+                .labelled_by(label.id);
+            search = ui
+                .add_enabled(
+                    current && state.job.is_none(),
+                    egui::Button::new("Inspect ELF"),
+                )
+                .clicked()
+                || (current
+                    && state.job.is_none()
+                    && input.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             if state.job.is_some() {
                 ui.spinner();
@@ -606,7 +632,13 @@ impl XcpView {
                 ui.label("Showing previous search; Inspect ELF to apply the new filter.");
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(state.job.is_none() && page.request.offset > 0, egui::Button::new("Previous")).clicked() {
+                if ui
+                    .add_enabled(
+                        state.job.is_none() && page.request.offset > 0,
+                        egui::Button::new("Previous"),
+                    )
+                    .clicked()
+                {
                     navigate = Some(page.request.offset.saturating_sub(PAGE_SIZE));
                 }
                 ui.label(format!(
@@ -615,38 +647,76 @@ impl XcpView {
                     if page.candidates.is_empty() { 0 } else { page.request.offset + page.candidates.len() },
                     page.total
                 ));
-                if ui.add_enabled(state.job.is_none() && page.request.offset + PAGE_SIZE < page.total, egui::Button::new("Next")).clicked() {
+                if ui
+                    .add_enabled(
+                        state.job.is_none() && page.request.offset + PAGE_SIZE < page.total,
+                        egui::Button::new("Next"),
+                    )
+                    .clicked()
+                {
                     navigate = Some(page.request.offset + PAGE_SIZE);
                 }
             });
             if page.candidates.is_empty() {
                 ui.label("No matching named DWARF variables.");
             } else {
-                egui::ScrollArea::both().id_salt("xcp-symbol-results").max_height(240.0).show(ui, |ui| {
-                    egui::Grid::new("xcp-catalog-grid").striped(true).show(ui, |ui| {
-                        for heading in ["Variable / scope", "Compilation unit", "Representation", ""] {
-                            ui.strong(heading);
-                        }
-                        ui.end_row();
-                        for (index, row) in page.candidates.iter().enumerate() {
-                            ui.push_id(index, |ui| {
-                                ui.label(&row.name);
-                                ui.label(row.selection.as_ref().map_or("Unresolved", |selection| selection.unit.as_str()));
-                                match &row.facts {
-                                    Ok(facts) => ui.label(format!("{} B · {}", facts.bytes, facts.representation)),
-                                    Err(error) => ui.label(error),
-                                };
-                                let already = row.selection.as_ref().is_some_and(|selection| self.selected.contains(selection));
-                                if ui.add_enabled(!already && row.facts.is_ok() && self.selected.len() < MAX_SELECTIONS, egui::Button::new(if already { "Added" } else { "Add" }))
-                                    .on_hover_text("Add this logical scalar to the local DAQ draft")
-                                    .clicked() {
-                                    add = row.selection.clone();
+                egui::ScrollArea::both()
+                    .id_salt("xcp-symbol-results")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("xcp-catalog-grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for heading in
+                                    ["Variable / scope", "Compilation unit", "Representation", ""]
+                                {
+                                    ui.strong(heading);
+                                }
+                                ui.end_row();
+                                for (index, row) in page.candidates.iter().enumerate() {
+                                    ui.push_id(index, |ui| {
+                                        ui.label(&row.name);
+                                        ui.label(
+                                            row.selection
+                                                .as_ref()
+                                                .map_or("Unresolved", |selection| {
+                                                    selection.unit.as_str()
+                                                }),
+                                        );
+                                        match &row.facts {
+                                            Ok(facts) => ui.label(format!(
+                                                "{} B · {}",
+                                                facts.bytes, facts.representation
+                                            )),
+                                            Err(error) => ui.label(error),
+                                        };
+                                        let already =
+                                            row.selection.as_ref().is_some_and(|selection| {
+                                                self.selected.contains(selection)
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                !already
+                                                    && row.facts.is_ok()
+                                                    && self.selected.len() < MAX_SELECTIONS,
+                                                egui::Button::new(if already {
+                                                    "Added"
+                                                } else {
+                                                    "Add"
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Add this logical scalar to the local DAQ draft",
+                                            )
+                                            .clicked()
+                                        {
+                                            add = row.selection.clone();
+                                        }
+                                    });
+                                    ui.end_row();
                                 }
                             });
-                            ui.end_row();
-                        }
                     });
-                });
             }
         }
         if let Some(offset) = navigate {
@@ -658,14 +728,15 @@ impl XcpView {
                 state.focus = Some(self.selected.len() - 1);
             } else {
                 self.selected.pop();
-                state.message = Some("DAQ selection exceeds the portable configuration limit.".into());
+                state.message =
+                    Some("DAQ selection exceeds the portable configuration limit.".into());
             }
         }
 
         ui.separator();
         ui.strong("2  Measurement draft");
         ui.small("Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
-        let old_ids = (self.event.clone(), self.list.clone());
+        let old_assumptions = (self.event.clone(), self.list.clone(), self.prescaler, self.max_dto, self.timestamp_bytes);
         ui.horizontal_wrapped(|ui| {
             let event = ui.label("Event channel");
             ui.add(egui::TextEdit::singleline(&mut self.event).char_limit(5).desired_width(66.0).hint_text("Unknown")).labelled_by(event.id);
@@ -674,14 +745,14 @@ impl XcpView {
             let prescaler = ui.label("Prescaler");
             ui.add(egui::DragValue::new(&mut self.prescaler).range(1..=255)).labelled_by(prescaler.id);
         });
-        if (&self.event, &self.list) != (&old_ids.0, &old_ids.1) && !self.valid() {
-            (self.event, self.list) = old_ids;
-            ui.label("List/event edit exceeds the portable configuration or input limit.");
-        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Assumed MAX_DTO");
             egui::ComboBox::from_id_salt("xcp-max-dto")
-                .selected_text(if self.max_dto == 8 { "8 B (Classic / FD)".into() } else { format!("{} B (FD)", self.max_dto) })
+                .selected_text(if self.max_dto == 8 {
+                    "8 B (Classic / FD)".into()
+                } else {
+                    format!("{} B (FD)", self.max_dto)
+                })
                 .show_ui(ui, |ui| {
                     for size in DTO_SIZES {
                         ui.selectable_value(&mut self.max_dto, size, format!("{size} B"));
@@ -696,25 +767,55 @@ impl XcpView {
                     }
                 });
         });
+        if (&self.event, &self.list, self.prescaler, self.max_dto, self.timestamp_bytes) != (&old_assumptions.0, &old_assumptions.1, old_assumptions.2, old_assumptions.3, old_assumptions.4) && !self.valid() {
+            (self.event, self.list, self.prescaler, self.max_dto, self.timestamp_bytes) = old_assumptions;
+            ui.label("Draft edit exceeds the portable configuration or input limit.");
+        }
         ui.small("Absolute PID, 1-byte header; packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.");
-        let facts: Vec<_> = self.selected.iter().map(|selection| {
-            state.page.as_ref().and_then(|page| page.facts(selection))
-        }).collect();
-        let widths: Option<Vec<_>> = facts.iter().map(|fact| {
-            fact.and_then(|result| result.as_ref().ok()).map(|fact| fact.bytes)
-        }).collect();
-        let plan = widths.as_ref().map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
+        let facts: Vec<_> = self
+            .selected
+            .iter()
+            .map(|selection| state.page.as_ref().and_then(|page| page.facts(selection)))
+            .collect();
+        let widths: Option<Vec<_>> = facts
+            .iter()
+            .map(|fact| {
+                fact.and_then(|result| result.as_ref().ok())
+                    .map(|fact| fact.bytes)
+            })
+            .collect();
+        let plan = widths
+            .as_ref()
+            .map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
         let mut selected_action = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} / {MAX_SELECTIONS} measurements", self.selected.len()));
-            if ui.add_enabled(current && state.job.is_none() && !self.selected.is_empty(), egui::Button::new("Validate selection")).clicked() {
+            ui.label(format!(
+                "{} / {MAX_SELECTIONS} measurements",
+                self.selected.len()
+            ));
+            if ui
+                .add_enabled(
+                    current && state.job.is_none() && !self.selected.is_empty(),
+                    egui::Button::new("Validate selection"),
+                )
+                .clicked()
+            {
                 selected_action = Some(Edit::Validate);
             }
             if let Some(index) = state.focus.filter(|&index| index < self.selected.len()) {
-                if ui.add_enabled(index > 0, egui::Button::new("Move up")).clicked() {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Move up"))
+                    .clicked()
+                {
                     selected_action = Some(Edit::Move(index, index - 1));
                 }
-                if ui.add_enabled(index + 1 < self.selected.len(), egui::Button::new("Move down")).clicked() {
+                if ui
+                    .add_enabled(
+                        index + 1 < self.selected.len(),
+                        egui::Button::new("Move down"),
+                    )
+                    .clicked()
+                {
                     selected_action = Some(Edit::Move(index, index + 1));
                 }
                 if ui.button("Remove selected").clicked() {
@@ -725,31 +826,62 @@ impl XcpView {
         if self.selected.is_empty() {
             ui.label("Add static scalar symbols from the catalog. No target access occurs.");
         } else {
-            egui::ScrollArea::both().id_salt("xcp-selected").max_height(220.0).show(ui, |ui| {
-                egui::Grid::new("xcp-draft-grid").striped(true).show(ui, |ui| {
-                    for heading in ["Measurement", "Compilation unit", "ELF facts", "ODT", "Offset"] {
-                        ui.strong(heading);
-                    }
-                    ui.end_row();
-                    for (index, selection) in self.selected.iter().enumerate() {
-                        ui.push_id(index, |ui| {
-                            if ui.selectable_label(state.focus == Some(index), selection.label()).clicked() {
-                                state.focus = Some(index);
+            egui::ScrollArea::both()
+                .id_salt("xcp-selected")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("xcp-draft-grid")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for heading in [
+                                "Measurement",
+                                "Compilation unit",
+                                "ELF facts",
+                                "ODT",
+                                "Offset",
+                            ] {
+                                ui.strong(heading);
                             }
-                            ui.label(&selection.unit);
-                            match facts[index] {
-                                Some(Ok(fact)) => ui.label(format!("{} B · {}", fact.bytes, fact.representation)),
-                                Some(Err(error)) => ui.label(error),
-                                None => ui.label("Not validated / stale"),
-                            };
-                            let placement = plan.as_ref().and_then(|plan| plan.as_ref().ok()).and_then(|plan| plan.get(index));
-                            ui.label(placement.map_or_else(|| "—".into(), |entry| entry.odt.to_string()));
-                            ui.label(placement.map_or_else(|| "—".into(), |entry| entry.offset.to_string()));
+                            ui.end_row();
+                            for (index, selection) in self.selected.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.focus == Some(index),
+                                            selection.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.focus = Some(index);
+                                    }
+                                    ui.label(&selection.unit);
+                                    match facts[index] {
+                                        Some(Ok(fact)) => ui.label(format!(
+                                            "{} B · {}",
+                                            fact.bytes, fact.representation
+                                        )),
+                                        Some(Err(error)) => ui.label(error),
+                                        None => ui.label("Not validated / stale"),
+                                    };
+                                    let placement = plan
+                                        .as_ref()
+                                        .and_then(|plan| plan.as_ref().ok())
+                                        .and_then(|plan| plan.get(index));
+                                    ui.label(
+                                        placement.map_or_else(
+                                            || "—".into(),
+                                            |entry| entry.odt.to_string(),
+                                        ),
+                                    );
+                                    ui.label(placement.map_or_else(
+                                        || "—".into(),
+                                        |entry| entry.offset.to_string(),
+                                    ));
+                                });
+                                ui.end_row();
+                            }
                         });
-                        ui.end_row();
-                    }
                 });
-            });
         }
         match &plan {
             Some(Ok(entries)) if !entries.is_empty() => {
@@ -757,7 +889,9 @@ impl XcpView {
                 let bytes: usize = widths.as_ref().map_or(0, |widths| widths.iter().sum());
                 ui.label(format!("Estimated: {odts} ODTs · {bytes} signal bytes per acquisition cycle (excludes PID, clock and CAN padding)."));
             }
-            Some(Err(error)) => { ui.label(*error); }
+            Some(Err(error)) => {
+                ui.label(*error);
+            }
             _ => {}
         }
         match selected_action {
@@ -792,39 +926,67 @@ impl XcpView {
             ui.label("Enter the two configured XCP CAN identifiers to display matching packets.");
             return;
         };
-        ui.label(format!("Capture generation {} · receiver loss {} · page {} frames", snapshot.epoch, snapshot.receiver_loss, snapshot.rows.len()));
+        ui.label(format!(
+            "Capture generation {} · receiver loss {} · page {} frames",
+            snapshot.epoch,
+            snapshot.receiver_loss,
+            snapshot.rows.len()
+        ));
         if snapshot.receiver_loss != 0 {
             ui.label("Capture loss present: this packet view cannot prove complete ECU state.");
         }
         let mut count = 0;
         egui::ScrollArea::both().show(ui, |ui| {
-            egui::Grid::new("xcp-packet-grid").striped(true).show(ui, |ui| {
-                for heading in ["Source / sequence", "Raw ticks", "Route", "CAN ID / format", "Packet", "Data"] {
-                    ui.strong(heading);
-                }
-                ui.end_row();
-                for event in snapshot.rows.iter().rev().filter(|event| {
-                    let id = event.value.id();
-                    event.channel.get() == self.channel
-                        && source.is_none_or(|source| event.id.source.get() == source)
-                        && id.is_extended() == self.extended
-                        && (id.raw() == request || id.raw() == response)
-                }).take(128) {
-                    count += 1;
-                    let master = event.value.id().raw() == request;
-                    ui.monospace(format!("{} / {}", event.id.source.get(), event.id.sequence));
-                    ui.monospace(event.timestamp.ticks.to_string());
-                    ui.label(format!("{} {:?}", if master { "Master" } else { "Slave" }, event.direction));
-                    ui.monospace(format!("{:X} {:?}", event.value.id().raw(), event.value.flags().format));
-                    ui.label(if event.value.flags().remote {
-                        "Remote frame (not XCP)"
-                    } else {
-                        packet_label(master, event.value.data().first().copied())
-                    });
-                    ui.monospace(crate::diagnostics::hex(event.value.data()));
+            egui::Grid::new("xcp-packet-grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    for heading in [
+                        "Source / sequence",
+                        "Raw ticks",
+                        "Route",
+                        "CAN ID / format",
+                        "Packet",
+                        "Data",
+                    ] {
+                        ui.strong(heading);
+                    }
                     ui.end_row();
-                }
-            });
+                    for event in snapshot
+                        .rows
+                        .iter()
+                        .rev()
+                        .filter(|event| {
+                            let id = event.value.id();
+                            event.channel.get() == self.channel
+                                && source.is_none_or(|source| event.id.source.get() == source)
+                                && id.is_extended() == self.extended
+                                && (id.raw() == request || id.raw() == response)
+                        })
+                        .take(128)
+                    {
+                        count += 1;
+                        let master = event.value.id().raw() == request;
+                        ui.monospace(format!("{} / {}", event.id.source.get(), event.id.sequence));
+                        ui.monospace(event.timestamp.ticks.to_string());
+                        ui.label(format!(
+                            "{} {:?}",
+                            if master { "Master" } else { "Slave" },
+                            event.direction
+                        ));
+                        ui.monospace(format!(
+                            "{:X} {:?}",
+                            event.value.id().raw(),
+                            event.value.flags().format
+                        ));
+                        ui.label(if event.value.flags().remote {
+                            "Remote frame (not XCP)"
+                        } else {
+                            packet_label(master, event.value.data().first().copied())
+                        });
+                        ui.monospace(crate::diagnostics::hex(event.value.data()));
+                        ui.end_row();
+                    }
+                });
         });
         if count == 0 {
             ui.label("No matching packets in the current page.");
@@ -859,7 +1021,9 @@ fn pack(widths: &[usize], max_dto: u8, timestamp: u8) -> Result<Vec<Placement>, 
     let mut entries = Vec::with_capacity(widths.len());
     for &width in widths {
         if !matches!(width, 1 | 2 | 4 | 8) || width + 1 > capacity {
-            return Err("A scalar does not fit in one DTO. Select a larger assumed MAX_DTO or remove it.");
+            return Err(
+                "A scalar does not fit in one DTO. Select a larger assumed MAX_DTO or remove it.",
+            );
         }
         if offset + width > capacity {
             if entries.is_empty() {
@@ -897,6 +1061,65 @@ mod tests {
     use super::*;
 
     mod fixture;
+
+    #[test]
+    fn native_widget_renders_empty_loaded_and_packet_views_in_both_themes() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        ).unwrap();
+        std::fs::write(dir.path().join("firmware.elf"), fixture::dwarf_fixture(0x2000)).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut project = ProjectUi::with_store_path(None);
+        let mut view = XcpView::default();
+        let snapshot = Snapshot::default();
+        let render = |view: &mut XcpView, project: &ProjectUi, ctx: &egui::Context| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_min_size(egui::vec2(640.0, 420.0));
+                view.show(ui, &snapshot, project);
+            });
+            output.textures_delta.clear();
+        };
+        render(&mut view, &project, &ctx);
+        project.request_open(&manifest.display().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while project.is_loading() {
+            let _ = project.poll();
+            assert!(Instant::now() < deadline, "project load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(project.open_project().is_some());
+        view.artifact = Some("firmware.elf".into());
+        view.selected.push(Selection {
+            root: "speed".into(),
+            unit: "motor.c".into(),
+            scope: Vec::new(),
+        });
+        // Use the real resource worker and poll, exactly as the widget does.
+        view.start(&mut view.runtime.borrow_mut(), &project, &ctx, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while view.runtime.borrow().job.is_some() {
+            view.poll(&mut view.runtime.borrow_mut(), &project);
+            assert!(Instant::now() < deadline, "ELF inspection timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(view.runtime.borrow().page.is_some());
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            view.runtime.borrow_mut().tab = Tab::Setup;
+            render(&mut view, &project, &ctx);
+            view.request_id = "600".into();
+            view.response_id = "601".into();
+            view.runtime.borrow_mut().tab = Tab::Packets;
+            render(&mut view, &project, &ctx);
+        }
+        assert_eq!(view.selected.len(), 1);
+    }
 
     #[test]
     fn actual_project_elf_catalog_resolves_static_scalars_and_rejects_ambiguous_or_dynamic() {
@@ -942,7 +1165,8 @@ mod tests {
     fn legacy_monitor_settings_remain_readable() {
         let view: XcpView = serde_json::from_str(
             r#"{"channel":2,"request_id":"600","response_id":"601","extended":false}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(view.valid());
         assert_eq!(view.route(), Ok((0x600, 0x601, None)));
         assert_eq!(view.prescaler, 1);
@@ -968,15 +1192,21 @@ mod tests {
 
     #[test]
     fn draft_packing_accounts_for_pid_timestamp_and_scalar_boundaries() {
-        assert_eq!(pack(&[2, 4, 1], 8, 2).unwrap(), vec![
-            Placement { odt: 0, offset: 3 },
-            Placement { odt: 1, offset: 1 },
-            Placement { odt: 1, offset: 5 },
-        ]);
-        assert_eq!(pack(&[8, 4], 16, 4).unwrap(), vec![
-            Placement { odt: 0, offset: 5 },
-            Placement { odt: 1, offset: 1 },
-        ]);
+        assert_eq!(
+            pack(&[2, 4, 1], 8, 2).unwrap(),
+            vec![
+                Placement { odt: 0, offset: 3 },
+                Placement { odt: 1, offset: 1 },
+                Placement { odt: 1, offset: 5 },
+            ]
+        );
+        assert_eq!(
+            pack(&[8, 4], 16, 4).unwrap(),
+            vec![
+                Placement { odt: 0, offset: 5 },
+                Placement { odt: 1, offset: 1 },
+            ]
+        );
         assert!(pack(&[8], 8, 0).is_err());
         assert!(pack(&[4], 8, 4).is_err());
         assert!(pack(&[0], 8, 0).is_err());
@@ -985,7 +1215,10 @@ mod tests {
 
     #[test]
     fn packet_labels_do_not_claim_confirmed_state_or_decoded_dto() {
-        assert_eq!(packet_label(false, Some(0)), "DTO candidate (layout unknown)");
+        assert_eq!(
+            packet_label(false, Some(0)),
+            "DTO candidate (layout unknown)"
+        );
         assert_eq!(packet_label(false, Some(0xff)), "Positive CTO candidate");
         assert_eq!(packet_label(true, Some(0xde)), "START_STOP_DAQ_LIST");
         assert_eq!(packet_label(true, None), "Empty (not XCP)");

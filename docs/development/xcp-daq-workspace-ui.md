@@ -51,6 +51,8 @@ Desktop unit tests cover actual portable DWARF fixture inspection, resource
 replacement refusal/reload, runtime-only source IDs and duplicate isolation,
 legacy JSON, source-qualified route validation,
 ODT byte-budget preview, unverified packet classifications and portable
-selection round-trip/duplicate rejection. Windows/Linux workspace and
+selection round-trip/duplicate rejection, plus egui rendering of empty,
+loaded and packet states in both themes with the actual resource worker.
+Windows/Linux workspace and
 native desktop CI required. Manual/native feature-specific accessibility
 and large-ELF response-time qualification remain separate gates.
