@@ -38,9 +38,10 @@ fn valid(value: &Preferences) -> bool {
             && (path.is_empty() || Path::new(path).is_absolute())
     };
     value.enabled.len() <= MAX_RESOURCES_PER_KIND
-        && value.enabled.iter().all(|entry| {
-            !entry.is_empty() && entry.len() <= MAX_RESOURCE_LEN
-        })
+        && value
+            .enabled
+            .iter()
+            .all(|entry| !entry.is_empty() && entry.len() <= MAX_RESOURCE_LEN)
         && path_valid(&value.interpreter)
         && path_valid(&value.editor)
 }
@@ -61,7 +62,11 @@ fn location(dir: &Path, project: &Path) -> io::Result<(PathBuf, String)> {
     if !dir.is_absolute() || !project.is_absolute() {
         return Err(invalid("local preference paths must be absolute"));
     }
-    let root = fs::canonicalize(project.parent().ok_or_else(|| invalid("missing project root"))?)?;
+    let root = fs::canonicalize(
+        project
+            .parent()
+            .ok_or_else(|| invalid("missing project root"))?,
+    )?;
     let mut existing = dir;
     loop {
         match fs::symlink_metadata(existing) {
@@ -72,13 +77,17 @@ fn location(dir: &Path, project: &Path) -> io::Result<(PathBuf, String)> {
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                existing = existing.parent().ok_or_else(|| invalid("invalid local directory"))?;
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| invalid("invalid local directory"))?;
             }
             Err(error) => return Err(error),
         }
     }
     if fs::canonicalize(existing)?.starts_with(&root) {
-        return Err(invalid("script preferences must be outside the ECU project"));
+        return Err(invalid(
+            "script preferences must be outside the ECU project",
+        ));
     }
     let key = ProjectKey::from_project_file(project)
         .map_err(|error| invalid(&format!("project identity: {error:?}")))?;
@@ -101,20 +110,26 @@ pub(super) fn load(dir: &Path, project: &Path) -> io::Result<Option<Preferences>
         return Err(invalid("invalid script preference file"));
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    fs::File::open(&path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("script preferences exceed byte limit"));
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if record.schema_version != 1 || record.project != key || !valid(&record.preferences) {
-        return Err(invalid("foreign, invalid or incompatible script preferences"));
+        return Err(invalid(
+            "foreign, invalid or incompatible script preferences",
+        ));
     }
     Ok(Some(record.preferences))
 }
 
 pub(super) fn save(dir: &Path, project: &Path, preferences: &Preferences) -> io::Result<()> {
     if !valid(preferences) {
-        return Err(invalid("invalid script preferences; executable paths must be absolute"));
+        return Err(invalid(
+            "invalid script preferences; executable paths must be absolute",
+        ));
     }
     let (path, key) = location(dir, project)?;
     let previous = load(dir, project)?;
@@ -125,7 +140,8 @@ pub(super) fn save(dir: &Path, project: &Path, preferences: &Preferences) -> io:
         schema_version: 1,
         project: key,
         preferences: preferences.clone(),
-    }).map_err(io::Error::other)?;
+    })
+    .map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("script preferences exceed byte limit"));
     }
@@ -136,7 +152,9 @@ pub(super) fn save(dir: &Path, project: &Path, preferences: &Preferences) -> io:
     temp.as_file().sync_all()?;
     // Refuse to overwrite a file changed since the first read.
     if load(dir, project)? != previous {
-        return Err(invalid("local script preferences changed; reopen the project"));
+        return Err(invalid(
+            "local script preferences changed; reopen the project",
+        ));
     }
     temp.persist(&path).map_err(|error| error.error)?;
     Ok(())

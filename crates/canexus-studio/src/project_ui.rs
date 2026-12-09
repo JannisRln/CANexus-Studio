@@ -230,7 +230,10 @@ impl ProjectUi {
             job: None,
             open: None,
             scripts: RefCell::new(crate::script_ui::ScriptUi::with_store(
-                store_path.as_deref().and_then(Path::parent).map(|dir| dir.join("script-preferences")),
+                store_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|dir| dir.join("script-preferences")),
             )),
             script_save: None,
             workspace_edit: None,
@@ -422,7 +425,9 @@ impl ProjectUi {
         thread::Builder::new()
             .name("project-script-save".into())
             .spawn(move || {
-                let result = editor.save_scripts(&references).map_err(|error| error.to_string());
+                let result = editor
+                    .save_scripts(&references)
+                    .map_err(|error| error.to_string());
                 let _ = sender.send((editor, result));
             })
             .map_err(|error| error.to_string())?;
@@ -445,34 +450,62 @@ impl ProjectUi {
                         // other resource revisions so the watcher still
                         // reports external edits, and preserve page drafts.
                         project.definition.resources.remove(&ResourceKind::Scripts);
-                        if let Some(references) = loaded.definition.resources.get(&ResourceKind::Scripts) {
-                            project.definition.resources.insert(ResourceKind::Scripts, references.clone());
+                        if let Some(references) =
+                            loaded.definition.resources.get(&ResourceKind::Scripts)
+                        {
+                            project
+                                .definition
+                                .resources
+                                .insert(ResourceKind::Scripts, references.clone());
                         }
-                        project.resources.retain(|resource| resource.kind != ResourceKind::Scripts);
-                        project.resources.extend(loaded.resources.into_iter()
-                            .filter(|resource| resource.kind == ResourceKind::Scripts));
-                        project.resources.sort_by_key(|resource| (resource.kind, resource.index));
+                        project
+                            .resources
+                            .retain(|resource| resource.kind != ResourceKind::Scripts);
+                        project.resources.extend(
+                            loaded
+                                .resources
+                                .into_iter()
+                                .filter(|resource| resource.kind == ResourceKind::Scripts),
+                        );
+                        project
+                            .resources
+                            .sort_by_key(|resource| (resource.kind, resource.index));
                         let script_diagnostic = |diagnostic: &Diagnostic| {
                             diagnostic.key_path == "resources.scripts"
                                 || diagnostic.key_path.starts_with("resources.scripts[")
                                 || diagnostic.key_path.starts_with("resources.scripts.")
                         };
-                        project.diagnostics.retain(|diagnostic| !script_diagnostic(diagnostic));
-                        project.diagnostics.extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
+                        project
+                            .diagnostics
+                            .retain(|diagnostic| !script_diagnostic(diagnostic));
+                        project
+                            .diagnostics
+                            .extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
                         self.watch_generation += 1;
                         self.watch = Some(Arc::new(ResourceWatch::new(project)));
                         self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
-                        self.changes.retain(|(kind, _), _| *kind != ResourceKind::Scripts);
-                        self.scripts.get_mut().references_saved(project, match outcome {
-                            WorkspaceSaveOutcome::Unchanged => "Script references unchanged".into(),
-                            WorkspaceSaveOutcome::Updated => "Script references saved in canexus.toml".into(),
-                        });
+                        self.changes
+                            .retain(|(kind, _), _| *kind != ResourceKind::Scripts);
+                        self.scripts.get_mut().references_saved(
+                            project,
+                            match outcome {
+                                WorkspaceSaveOutcome::Unchanged => {
+                                    "Script references unchanged".into()
+                                }
+                                WorkspaceSaveOutcome::Updated => {
+                                    "Script references saved in canexus.toml".into()
+                                }
+                            },
+                        );
                     }
                     self.workspace_edit = Some(editor);
                     self.publish_facts();
                 }
                 Some((_, Err(error))) => self.scripts.get_mut().reference_edit_failed(error),
-                None => self.scripts.get_mut().reference_edit_failed("Save worker stopped unexpectedly".into()),
+                None => self
+                    .scripts
+                    .get_mut()
+                    .reference_edit_failed("Save worker stopped unexpectedly".into()),
             }
         }
         if let Some(references) = self.scripts.get_mut().take_reference_edit() {

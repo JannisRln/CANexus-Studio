@@ -236,7 +236,9 @@ impl WorkspaceEdit {
             return Ok((WorkspaceSaveOutcome::Unchanged, loaded));
         }
         if scripts.len() > MAX_RESOURCES_PER_KIND {
-            return Err(WorkspaceSaveError::Edit("too many script references".into()));
+            return Err(WorkspaceSaveError::Edit(
+                "too many script references".into(),
+            ));
         }
         let instance = ProjectInstance::new(&self.path)?;
         for (index, script) in scripts.iter().enumerate() {
@@ -247,13 +249,17 @@ impl WorkspaceEdit {
                 || script.len() > MAX_RESOURCE_LEN
                 || scripts[..index].contains(script)
             {
-                return Err(WorkspaceSaveError::Edit("invalid or duplicate script reference".into()));
+                return Err(WorkspaceSaveError::Edit(
+                    "invalid or duplicate script reference".into(),
+                ));
             }
             let input = instance
                 .input(script)
                 .map_err(|error| WorkspaceSaveError::Edit(format!("script path: {error:?}")))?;
             if input.path().extension().and_then(|value| value.to_str()) != Some("py") {
-                return Err(WorkspaceSaveError::Edit("expected a project-local .py file".into()));
+                return Err(WorkspaceSaveError::Edit(
+                    "expected a project-local .py file".into(),
+                ));
             }
             input.open()?;
         }
@@ -318,7 +324,10 @@ fn without_scripts(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
         .unwrap_or(text)
         .parse()
         .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
-    if let Some(resources) = table.get_mut("resources").and_then(toml::Value::as_table_mut) {
+    if let Some(resources) = table
+        .get_mut("resources")
+        .and_then(toml::Value::as_table_mut)
+    {
         resources.remove("scripts");
         if resources.is_empty() {
             table.remove("resources");
@@ -653,7 +662,6 @@ mod channel_tests {
     }
 }
 
-
 #[cfg(test)]
 mod script_reference_tests {
     use super::*;
@@ -665,18 +673,36 @@ mod script_reference_tests {
         let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['bus.dbc'] # keep this\nscripts = ['a.py'] # keep comment\n[channels.powertrain]\ntype = 'can'\nbitrate = 500000\n";
         fs::write(&path, text).unwrap();
         for script in ["a.py", "b.py"] {
-            fs::write(dir.path().join(script), "raise RuntimeError('must never execute')").unwrap();
+            fs::write(
+                dir.path().join(script),
+                "raise RuntimeError('must never execute')",
+            )
+            .unwrap();
         }
         let mut editor = WorkspaceEdit::open(&path).unwrap();
-        let (outcome, loaded) = editor.save_scripts(&["a.py".into(), "b.py".into()]).unwrap();
+        let (outcome, loaded) = editor
+            .save_scripts(&["a.py".into(), "b.py".into()])
+            .unwrap();
         assert_eq!(outcome, WorkspaceSaveOutcome::Updated);
-        assert_eq!(loaded.definition.resources[&crate::ResourceKind::Scripts], ["a.py", "b.py"]);
+        assert_eq!(
+            loaded.definition.resources[&crate::ResourceKind::Scripts],
+            ["a.py", "b.py"]
+        );
         let edited = fs::read_to_string(&path).unwrap();
         assert!(edited.contains("dbc = ['bus.dbc'] # keep this"));
         assert!(edited.contains("name = 'ECU'"));
         assert!(edited.contains("bitrate = 500000"));
-        assert_eq!(without_scripts(text).unwrap(), without_scripts(&edited).unwrap());
-        assert_eq!(editor.save_scripts(&["a.py".into(), "b.py".into()]).unwrap().0, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(
+            without_scripts(text).unwrap(),
+            without_scripts(&edited).unwrap()
+        );
+        assert_eq!(
+            editor
+                .save_scripts(&["a.py".into(), "b.py".into()])
+                .unwrap()
+                .0,
+            WorkspaceSaveOutcome::Unchanged
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
         assert!(editor.save_scripts(&["../escape.py".into()]).is_err());
         assert!(editor.save_scripts(&["missing.py".into()]).is_err());
@@ -684,7 +710,10 @@ mod script_reference_tests {
         assert!(dir.path().join("a.py").is_file());
         let externally_edited = fs::read_to_string(&path).unwrap() + "\n# external edit\n";
         fs::write(&path, &externally_edited).unwrap();
-        assert!(matches!(editor.save_scripts(&[]), Err(WorkspaceSaveError::Conflict)));
+        assert!(matches!(
+            editor.save_scripts(&[]),
+            Err(WorkspaceSaveError::Conflict)
+        ));
         assert_eq!(fs::read_to_string(&path).unwrap(), externally_edited);
     }
 }

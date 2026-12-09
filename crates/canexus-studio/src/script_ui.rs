@@ -13,7 +13,9 @@ use canexus_core::{
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
     SourceId,
 };
-use canexus_project::{LoadedProject, ProjectInput, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
+use canexus_project::{
+    LoadedProject, ProjectInput, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN,
+};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -286,10 +288,9 @@ fn update_run(engine: &mut ScriptEngine, id: u64, run: &mut Running) -> bool {
             run.view.state = match state {
                 ScriptState::Exited { success: true, .. } => "Finished".into(),
                 ScriptState::Exited { code, .. } => format!("Failed (exit {code:?})"),
-                ScriptState::Cancelled => format!(
-                    "Stopped ({:?})",
-                    engine.stop_reason(id).ok().flatten()
-                ),
+                ScriptState::Cancelled => {
+                    format!("Stopped ({:?})", engine.stop_reason(id).ok().flatten())
+                }
                 ScriptState::TimedOut => "Timed out".into(),
                 ScriptState::Running => unreachable!(),
             };
@@ -297,7 +298,11 @@ fn update_run(engine: &mut ScriptEngine, id: u64, run: &mut Running) -> bool {
             // Retain a visible busy state if a descendant holds a pipe open.
             let streams_finished = [OutputStream::Stdout, OutputStream::Stderr]
                 .into_iter()
-                .all(|stream| engine.output_status(id, stream).is_ok_and(|status| status.finished));
+                .all(|stream| {
+                    engine
+                        .output_status(id, stream)
+                        .is_ok_and(|status| status.finished)
+                });
             if streams_finished {
                 drain(engine, id, &mut run.view);
             }
@@ -372,11 +377,15 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
                     Err("Project changed before preference operation".into())
                 } else {
                     match request.action {
-                        PreferenceAction::Load => preferences::load(&request.directory, &request.project)
-                            .map_err(|error| error.to_string()),
-                        PreferenceAction::Save(value) => preferences::save(&request.directory, &request.project, &value)
-                            .map(|()| Some(value))
-                            .map_err(|error| error.to_string()),
+                        PreferenceAction::Load => {
+                            preferences::load(&request.directory, &request.project)
+                                .map_err(|error| error.to_string())
+                        }
+                        PreferenceAction::Save(value) => {
+                            preferences::save(&request.directory, &request.project, &value)
+                                .map(|()| Some(value))
+                                .map_err(|error| error.to_string())
+                        }
                     }
                 };
                 let _ = request.reply.send(result);
@@ -416,12 +425,10 @@ impl Worker {
     }
 
     fn send(&self, request: Request) -> Result<(), String> {
-        self.sender
-            .try_send(request)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => "Script command queue is full".into(),
-                mpsc::TrySendError::Disconnected(_) => "Script control worker stopped".into(),
-            })
+        self.sender.try_send(request).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => "Script command queue is full".into(),
+            mpsc::TrySendError::Disconnected(_) => "Script control worker stopped".into(),
+        })
     }
 }
 
@@ -550,8 +557,10 @@ impl ScriptUi {
                         if path.extension()?.to_str()? != "py" {
                             return None;
                         }
-                        let parts: Option<Vec<_>> =
-                            path.components().map(|part| part.as_os_str().to_str()).collect();
+                        let parts: Option<Vec<_>> = path
+                            .components()
+                            .map(|part| part.as_os_str().to_str())
+                            .collect();
                         Some(parts?.join("/"))
                     });
                     rows.push(Row {
@@ -582,14 +591,17 @@ impl ScriptUi {
     }
 
     pub(crate) fn references_saved(&mut self, project: &LoadedProject, notice: String) {
-        let selected = self.selected
+        let selected = self
+            .selected
             .and_then(|index| self.rows.get(index))
             .map(|row| row.expression.clone());
         let mut previous = std::mem::take(&mut self.rows);
         self.rows = Self::project_rows(Some(project));
         for row in &mut self.rows {
             if let Some(index) = previous.iter().position(|old| {
-                old.expression == row.expression && old.input == row.input && old.relative == row.relative
+                old.expression == row.expression
+                    && old.input == row.input
+                    && old.relative == row.relative
             }) {
                 // All runs are terminal before reference editing. Preserve
                 // enable selection and results only for retained sources.
@@ -599,7 +611,8 @@ impl ScriptUi {
                 row.cases = old.cases;
             }
         }
-        self.selected = selected.and_then(|selected| self.rows.iter().position(|row| row.expression == selected));
+        self.selected = selected
+            .and_then(|selected| self.rows.iter().position(|row| row.expression == selected));
         if self.selected.is_none() && !self.rows.is_empty() {
             self.selected = Some(0);
         }
@@ -622,9 +635,11 @@ impl ScriptUi {
 
     pub(crate) fn set_live(&mut self, live: Option<LiveService>) {
         let live = live.filter(|live| live.virtual_endpoint.is_some() && live.is_alive());
-        if self.blocked_live.as_ref().is_some_and(|blocked| {
-            live.as_ref().is_some_and(|live| blocked.same_session(live))
-        }) {
+        if self
+            .blocked_live
+            .as_ref()
+            .is_some_and(|blocked| live.as_ref().is_some_and(|live| blocked.same_session(live)))
+        {
             return;
         }
         self.blocked_live = None;
@@ -648,7 +663,12 @@ impl ScriptUi {
 
     fn current_preferences(&self) -> Preferences {
         Preferences {
-            enabled: self.rows.iter().filter(|row| row.enabled).map(|row| row.expression.clone()).collect(),
+            enabled: self
+                .rows
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.expression.clone())
+                .collect(),
             interpreter: self.interpreter.trim().into(),
             editor: self.editor.trim().into(),
         }
@@ -658,7 +678,10 @@ impl ScriptUi {
         if self.preference_job.is_some() {
             return Err("A local preference operation is already in progress".into());
         }
-        let directory = self.preferences_dir.clone().ok_or("No local state directory")?;
+        let directory = self
+            .preferences_dir
+            .clone()
+            .ok_or("No local state directory")?;
         let project = self.project_file.clone().ok_or("Open a project first")?;
         let loading = matches!(&action, PreferenceAction::Load);
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -710,7 +733,11 @@ impl ScriptUi {
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         self.poll_preferences(ctx);
-        if self.worker.as_ref().is_some_and(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished)) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished))
+        {
             self.worker = None;
             self.approved = false;
             for row in &self.rows {
@@ -725,7 +752,11 @@ impl ScriptUi {
             ctx.request_repaint_after(TICK);
         }
         if let Some(notice) = &self.editor_notice {
-            let ready = notice.try_lock().ok().filter(|value| !value.is_empty()).map(|value| value.clone());
+            let ready = notice
+                .try_lock()
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| value.clone());
             if let Some(ready) = ready {
                 self.notice = ready;
                 self.editor_notice = None;
@@ -750,8 +781,15 @@ impl ScriptUi {
 
     fn start(&mut self, index: usize, tests: Option<TestSelection>) -> Result<(), String> {
         let row = self.rows.get(index).ok_or("Select a script")?;
-        if self.saving_references || self.preference_job.as_ref().is_some_and(|(loading, _)| *loading)
-            || !self.approved || !row.enabled || row.busy() {
+        if self.saving_references
+            || self
+                .preference_job
+                .as_ref()
+                .is_some_and(|(loading, _)| *loading)
+            || !self.approved
+            || !row.enabled
+            || row.busy()
+        {
             return Err("Enable the script and explicitly approve this launch".into());
         }
         let interpreter = PathBuf::from(self.interpreter.trim());
@@ -760,7 +798,11 @@ impl ScriptUi {
         }
         let discovery = matches!(&tests, Some(TestSelection::Discover));
         let live = if self.use_live && !discovery {
-            Some(self.live.clone().ok_or("Start a virtual measurement first")?)
+            Some(
+                self.live
+                    .clone()
+                    .ok_or("Start a virtual measurement first")?,
+            )
         } else {
             None
         };
@@ -770,7 +812,10 @@ impl ScriptUi {
             id,
             context: self.context.clone().ok_or("Open a project first")?,
             input: row.input.clone().ok_or("Invalid project script path")?,
-            relative: row.relative.clone().ok_or("Expected a project-local .py file")?,
+            relative: row
+                .relative
+                .clone()
+                .ok_or("Expected a project-local .py file")?,
             interpreter,
             live,
             tests,
@@ -791,7 +836,11 @@ impl ScriptUi {
         }
         let notice = Arc::new(Mutex::new(String::new()));
         let request = Request::Edit(Edit {
-            input: row.input.clone().filter(|_| row.runnable()).ok_or("Invalid script")?,
+            input: row
+                .input
+                .clone()
+                .filter(|_| row.runnable())
+                .ok_or("Invalid script")?,
             editor,
             project_open: Arc::clone(&self.project_open),
             ticket: Arc::clone(&notice),
@@ -803,13 +852,19 @@ impl ScriptUi {
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
         ui.heading("Script Manager");
-        ui.label("Enable selects scripts for explicit execution. Opening a project never runs code.");
+        ui.label(
+            "Enable selects scripts for explicit execution. Opening a project never runs code.",
+        );
         ui.small("Trusted CPython processes are not an OS sandbox. No application TX, calibration or diagnostic write grants are issued.");
         if self.context.is_none() {
             ui.label("Open a project to manage its scripts.");
             return;
         }
-        if self.preference_job.as_ref().is_some_and(|(loading, _)| *loading) {
+        if self
+            .preference_job
+            .as_ref()
+            .is_some_and(|(loading, _)| *loading)
+        {
             ui.label("Loading local script preferences…");
             return;
         }
@@ -819,27 +874,41 @@ impl ScriptUi {
             && !self.rows.iter().any(Row::busy);
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Python source");
-            ui.add(egui::TextEdit::singleline(&mut self.new_reference)
-                .char_limit(MAX_RESOURCE_LEN)
-                .hint_text("scripts/my_test.py"))
-                .labelled_by(label.id);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_reference)
+                    .char_limit(MAX_RESOURCE_LEN)
+                    .hint_text("scripts/my_test.py"),
+            )
+            .labelled_by(label.id);
             let expression = self.new_reference.trim();
             let valid = !expression.is_empty()
                 && expression.len() <= MAX_RESOURCE_LEN
                 && !self.rows.iter().any(|row| row.expression == expression)
                 && self.rows.len() < MAX_RESOURCES_PER_KIND;
-            if ui.add_enabled(can_edit && valid, egui::Button::new("Add reference")).clicked() {
-                let mut references: Vec<_> = self.rows.iter().map(|row| row.expression.clone()).collect();
+            if ui
+                .add_enabled(can_edit && valid, egui::Button::new("Add reference"))
+                .clicked()
+            {
+                let mut references: Vec<_> =
+                    self.rows.iter().map(|row| row.expression.clone()).collect();
                 references.push(expression.into());
                 self.queue_references(references);
             }
-            if ui.add_enabled(can_edit && !self.saving_references && self.selected.is_some(),
-                egui::Button::new("Remove selected reference"))
+            if ui
+                .add_enabled(
+                    can_edit && !self.saving_references && self.selected.is_some(),
+                    egui::Button::new("Remove selected reference"),
+                )
                 .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
-                .clicked() {
-                let references = self.rows.iter().enumerate()
+                .clicked()
+            {
+                let references = self
+                    .rows
+                    .iter()
+                    .enumerate()
                     .filter(|(index, _)| Some(*index) != self.selected)
-                    .map(|(_, row)| row.expression.clone()).collect();
+                    .map(|(_, row)| row.expression.clone())
+                    .collect();
                 self.queue_references(references);
             }
         });
@@ -855,19 +924,26 @@ impl ScriptUi {
         }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("CPython executable");
-            if ui.add(egui::TextEdit::singleline(&mut self.interpreter)
-                .char_limit(4096)
-                .hint_text("Absolute path to python / python.exe"))
-                .labelled_by(label.id).changed() {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.interpreter)
+                        .char_limit(4096)
+                        .hint_text("Absolute path to python / python.exe"),
+                )
+                .labelled_by(label.id)
+                .changed()
+            {
                 self.approved = false;
             }
         });
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("External editor executable");
-            ui.add(egui::TextEdit::singleline(&mut self.editor)
-                .char_limit(4096)
-                .hint_text("Absolute path to Code / VS Code"))
-                .labelled_by(label.id);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.editor)
+                    .char_limit(4096)
+                    .hint_text("Absolute path to Code / VS Code"),
+            )
+            .labelled_by(label.id);
         });
         let previous_mode = self.use_live;
         ui.horizontal_wrapped(|ui| {
@@ -900,15 +976,23 @@ impl ScriptUi {
                     row.enable(false);
                 }
             }
-            if ui.add_enabled(busy != 0, egui::Button::new("Stop all scripts")).clicked() {
+            if ui
+                .add_enabled(busy != 0, egui::Button::new("Stop all scripts"))
+                .clicked()
+            {
                 self.stop_all();
             }
         });
         let current = self.current_preferences();
         let prefs_dirty = self.saved_preferences.as_ref() != Some(&current);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
-                egui::Button::new("Save local script preferences")).clicked() {
+            if ui
+                .add_enabled(
+                    self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
+                    egui::Button::new("Save local script preferences"),
+                )
+                .clicked()
+            {
                 if let Err(error) = self.request_preferences(PreferenceAction::Save(current)) {
                     self.notice = error;
                 }
@@ -921,14 +1005,27 @@ impl ScriptUi {
                 "Local selection saved"
             });
         });
-        ui.checkbox(&mut self.approved, "I trust the Python code launched by the next action");
+        ui.checkbox(
+            &mut self.approved,
+            "I trust the Python code launched by the next action",
+        );
         let can_launch = self.approved
             && !self.saving_references
             && PathBuf::from(self.interpreter.trim()).is_absolute()
             && (!self.use_live || self.live.is_some());
-        if ui.add_enabled(can_launch && enabled > 0, egui::Button::new("Run enabled scripts")).clicked() {
-            let indices: Vec<_> = self.rows.iter().enumerate()
-                .filter_map(|(index, row)| (row.enabled && !row.busy()).then_some(index)).collect();
+        if ui
+            .add_enabled(
+                can_launch && enabled > 0,
+                egui::Button::new("Run enabled scripts"),
+            )
+            .clicked()
+        {
+            let indices: Vec<_> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| (row.enabled && !row.busy()).then_some(index))
+                .collect();
             let mut started = 0;
             let mut errors = Vec::new();
             for index in indices {
@@ -938,41 +1035,61 @@ impl ScriptUi {
                 }
             }
             self.approved = false;
-            self.notice = format!("{started} queued; {} refused{}", errors.len(),
-                errors.first().map_or_else(String::new, |error| format!(": {error}")));
+            self.notice = format!(
+                "{started} queued; {} refused{}",
+                errors.len(),
+                errors
+                    .first()
+                    .map_or_else(String::new, |error| format!(": {error}"))
+            );
         }
         ui.separator();
-        ui.add(egui::TextEdit::singleline(&mut self.filter)
-            .char_limit(256).hint_text("Filter scripts…"));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .char_limit(256)
+                .hint_text("Filter scripts…"),
+        );
         let filter = self.filter.to_lowercase();
-        egui::ScrollArea::vertical().id_salt("scripts-list").max_height(240.0).show(ui, |ui| {
-            for (index, row) in self.rows.iter_mut().enumerate() {
-                if !row.expression.to_lowercase().contains(&filter) {
-                    continue;
-                }
-                ui.push_id(index, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let mut enabled = row.enabled;
-                        if ui.add_enabled(row.runnable(), egui::Checkbox::new(&mut enabled, "Enabled")).changed() {
-                            row.enable(enabled);
-                            self.approved = false;
-                        }
-                        if ui.selectable_label(self.selected == Some(index), &row.expression).clicked() {
-                            self.selected = Some(index);
-                            self.approved = false;
-                        }
-                        let status = row.run.as_ref().and_then(Ticket::snapshot);
-                        if !row.runnable() {
-                            ui.label("Invalid path");
-                        } else if let Some(status) = status {
-                            ui.label(&status.state);
-                        } else {
-                            ui.label(if row.enabled { "Ready" } else { "Disabled" });
-                        }
+        egui::ScrollArea::vertical()
+            .id_salt("scripts-list")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                for (index, row) in self.rows.iter_mut().enumerate() {
+                    if !row.expression.to_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut enabled = row.enabled;
+                            if ui
+                                .add_enabled(
+                                    row.runnable(),
+                                    egui::Checkbox::new(&mut enabled, "Enabled"),
+                                )
+                                .changed()
+                            {
+                                row.enable(enabled);
+                                self.approved = false;
+                            }
+                            if ui
+                                .selectable_label(self.selected == Some(index), &row.expression)
+                                .clicked()
+                            {
+                                self.selected = Some(index);
+                                self.approved = false;
+                            }
+                            let status = row.run.as_ref().and_then(Ticket::snapshot);
+                            if !row.runnable() {
+                                ui.label("Invalid path");
+                            } else if let Some(status) = status {
+                                ui.label(&status.state);
+                            } else {
+                                ui.label(if row.enabled { "Ready" } else { "Disabled" });
+                            }
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
         ui.separator();
         let Some(index) = self.selected.filter(|index| *index < self.rows.len()) else {
             return;
@@ -990,53 +1107,99 @@ impl ScriptUi {
             }
             ui.horizontal_wrapped(|ui| {
                 let ready = can_launch && row.enabled && !busy;
-                if ui.add_enabled(ready, egui::Button::new("Run script")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Run script"))
+                    .clicked()
+                {
                     launch = Some(None);
                 }
-                if ui.add_enabled(ready, egui::Button::new("Discover tests")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Discover tests"))
+                    .clicked()
+                {
                     launch = Some(Some(TestSelection::Discover));
                 }
-                if ui.add_enabled(ready, egui::Button::new("Run all tests")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Run all tests"))
+                    .clicked()
+                {
                     launch = Some(Some(TestSelection::All));
                 }
-                if ui.add_enabled(busy, egui::Button::new("Stop script")).clicked() {
+                if ui
+                    .add_enabled(busy, egui::Button::new("Stop script"))
+                    .clicked()
+                {
                     row.stop();
                 }
-                if ui.add_enabled(row.runnable() && !busy && self.editor_notice.is_none(), egui::Button::new("Open in editor")).clicked() {
+                if ui
+                    .add_enabled(
+                        row.runnable() && !busy && self.editor_notice.is_none(),
+                        egui::Button::new("Open in editor"),
+                    )
+                    .clicked()
+                {
                     edit = true;
                 }
             });
             if let Some(view) = view {
-                ui.label(format!("{}{}", view.state, view.pid.map_or_else(String::new, |pid| format!(" · PID {pid}"))));
+                ui.label(format!(
+                    "{}{}",
+                    view.state,
+                    view.pid
+                        .map_or_else(String::new, |pid| format!(" · PID {pid}"))
+                ));
                 if let Some(report) = &view.report {
                     ui.separator();
                     ui.strong(format!("Test results · {:?}", report.phase));
                     if !report.diagnostic.is_empty() {
                         ui.label(&report.diagnostic);
                     }
-                    egui::ScrollArea::vertical().id_salt("script-test-cases").max_height(220.0).show(ui, |ui| {
-                        for case in &report.cases {
-                            ui.push_id(&case.name, |ui| {
-                                let mut selected = row.cases.contains(&case.name);
-                                if ui.checkbox(&mut selected, format!("{} · line {} · {:?} · {} ms",
-                                    case.name, case.line, case.outcome, case.duration_ms)).changed() {
-                                    if selected {
-                                        row.cases.insert(case.name.clone());
-                                    } else {
-                                        row.cases.remove(&case.name);
+                    egui::ScrollArea::vertical()
+                        .id_salt("script-test-cases")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for case in &report.cases {
+                                ui.push_id(&case.name, |ui| {
+                                    let mut selected = row.cases.contains(&case.name);
+                                    if ui
+                                        .checkbox(
+                                            &mut selected,
+                                            format!(
+                                                "{} · line {} · {:?} · {} ms",
+                                                case.name,
+                                                case.line,
+                                                case.outcome,
+                                                case.duration_ms
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        if selected {
+                                            row.cases.insert(case.name.clone());
+                                        } else {
+                                            row.cases.remove(&case.name);
+                                        }
                                     }
-                                }
-                                if !case.detail.is_empty() {
-                                    ui.small(&case.detail);
-                                }
-                            });
-                        }
-                    });
+                                    if !case.detail.is_empty() {
+                                        ui.small(&case.detail);
+                                    }
+                                });
+                            }
+                        });
                     ui.horizontal_wrapped(|ui| {
-                        let names: Vec<_> = report.cases.iter()
-                            .filter(|case| row.cases.contains(&case.name)).map(|case| case.name.clone()).collect();
-                        if ui.add_enabled(can_launch && row.enabled && !busy && !names.is_empty(),
-                            egui::Button::new("Run selected tests")).clicked() {
+                        let names: Vec<_> = report
+                            .cases
+                            .iter()
+                            .filter(|case| row.cases.contains(&case.name))
+                            .map(|case| case.name.clone())
+                            .collect();
+                        if ui
+                            .add_enabled(
+                                can_launch && row.enabled && !busy && !names.is_empty(),
+                                egui::Button::new("Run selected tests"),
+                            )
+                            .clicked()
+                        {
                             launch = Some(Some(TestSelection::Only(names)));
                         }
                         if ui.button("Copy JSON report").clicked() {
@@ -1057,22 +1220,35 @@ impl ScriptUi {
                     if view.read_failed.iter().any(|failed| *failed) {
                         ui.label("Output reader failed; output may be incomplete");
                     }
-                    ui.small(format!("{} bytes dropped · {} bytes trimmed",
-                        view.dropped.iter().fold(0u64, |sum, value| sum.saturating_add(*value)),
-                        view.evicted.iter().fold(0u64, |sum, value| sum.saturating_add(*value))));
+                    ui.small(format!(
+                        "{} bytes dropped · {} bytes trimmed",
+                        view.dropped
+                            .iter()
+                            .fold(0u64, |sum, value| sum.saturating_add(*value)),
+                        view.evicted
+                            .iter()
+                            .fold(0u64, |sum, value| sum.saturating_add(*value))
+                    ));
                     if ui.button("Copy output").clicked() {
-                        ui.ctx().copy_text(format!("{}\n{}", String::from_utf8_lossy(&view.stdout),
-                            String::from_utf8_lossy(&view.stderr)));
+                        ui.ctx().copy_text(format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&view.stdout),
+                            String::from_utf8_lossy(&view.stderr)
+                        ));
                     }
                 });
-                egui::ScrollArea::vertical().id_salt("script-output").max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
-                    if !view.stdout.is_empty() {
-                        ui.monospace(String::from_utf8_lossy(&view.stdout).as_ref());
-                    }
-                    if !view.stderr.is_empty() {
-                        ui.monospace(String::from_utf8_lossy(&view.stderr).as_ref());
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("script-output")
+                    .max_height(240.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if !view.stdout.is_empty() {
+                            ui.monospace(String::from_utf8_lossy(&view.stdout).as_ref());
+                        }
+                        if !view.stderr.is_empty() {
+                            ui.monospace(String::from_utf8_lossy(&view.stderr).as_ref());
+                        }
+                    });
             }
         }
         if let Some(tests) = launch {
@@ -1123,7 +1299,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("canexus.toml");
         std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"test.py\"]\n").unwrap();
-        std::fs::write(dir.path().join("test.py"), "raise RuntimeError('must not run')").unwrap();
+        std::fs::write(
+            dir.path().join("test.py"),
+            "raise RuntimeError('must not run')",
+        )
+        .unwrap();
         let project = canexus_project::load(&file).unwrap();
         let mut ui = ScriptUi::default();
         ui.set_project(Some(&project));
@@ -1149,7 +1329,10 @@ mod tests {
                 if predicate(&view) {
                     return view;
                 }
-                assert!(Instant::now() < deadline, "worker did not complete: {view:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not complete: {view:?}"
+                );
             }
             assert!(Instant::now() < deadline, "worker snapshot unavailable");
             thread::sleep(Duration::from_millis(20));
@@ -1184,17 +1367,23 @@ mod tests {
         assert_eq!(report.phase, TestPhase::Discovered);
         assert_eq!(report.cases.len(), 2);
         assert!(!dir.path().join("imported").exists());
-        ui.start(0, Some(TestSelection::Only(vec!["test_pass".into()]))).unwrap();
+        ui.start(0, Some(TestSelection::Only(vec!["test_pass".into()])))
+            .unwrap();
         let view = wait_for(ui.rows[0].run.as_ref().unwrap(), |view| !view.busy);
         let report = view.report.as_ref().expect("test report");
         assert_eq!(report.phase, TestPhase::Finished);
         assert_eq!(report.exit_code(), Some(0));
-        assert!(report.cases.iter().any(|case| case.name == "test_pass" && case.outcome == TestOutcome::Passed));
+        assert!(report
+            .cases
+            .iter()
+            .any(|case| case.name == "test_pass" && case.outcome == TestOutcome::Passed));
         assert!(dir.path().join("imported").exists());
         ui.rows[1].enable(true);
         ui.start(1, None).unwrap();
         let ticket = ui.rows[1].run.as_ref().unwrap().clone();
-        wait_for(&ticket, |view| view.pid.is_some() && dir.path().join("running").exists());
+        wait_for(&ticket, |view| {
+            view.pid.is_some() && dir.path().join("running").exists()
+        });
         ui.rows[1].enable(false);
         let view = wait_for(&ticket, |view| !view.busy);
         assert!(view.state.starts_with("Stopped"), "{view:?}");
@@ -1202,5 +1391,4 @@ mod tests {
         assert!(ui.rows.is_empty());
         assert!(!ui.approved);
     }
-
 }
