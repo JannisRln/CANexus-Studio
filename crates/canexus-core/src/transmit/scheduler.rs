@@ -27,6 +27,19 @@ pub struct TxRequest {
     pub requested_at: Duration,
 }
 
+/// Refusal of a live literal-frame update.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FrameUpdateError {
+    /// The job is no longer active.
+    UnknownJob(JobId),
+    /// The job is a one-shot, sequence, DBC or waveform job.
+    NotEditable,
+    /// ID, frame flags or DLC differ from the admitted frame.
+    IncompatibleFrame,
+    /// The supplied host time is invalid.
+    Clock(TxError),
+}
+
 /// Visible description of a running job (REQ-TX-007).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveJob {
@@ -40,7 +53,7 @@ pub struct ActiveJob {
     pub physical: bool,
     /// Start time.
     pub started_at: Duration,
-    /// Next time the job needs attention.
+    /// Next time the job needs attention; an idle change job uses u64::MAX ns.
     pub next_due: Duration,
     /// Frames requested so far.
     pub frames_requested: u64,
@@ -159,6 +172,36 @@ impl TxScheduler {
         self.start_with_pattern(spec, auth, now, None)
     }
 
+    /// Starts an event-driven literal-frame job with an initial baseline.
+    ///
+    /// Starting never emits a frame. A changed encoded payload schedules one
+    /// request; multiple updates before polling coalesce into the latest value.
+    /// The job uses normal admission, limits and central cancellation.
+    /// Listings classify it as cyclic; use `is_on_change` to distinguish it.
+    pub fn start_on_change(
+        &mut self,
+        channel: ChannelId,
+        frame: CanFrame,
+        auth: &TxAuthorization,
+        now: Duration,
+    ) -> Result<JobId, TxError> {
+        let job = self.start(
+            TxJobSpec::Cyclic {
+                channel,
+                frame,
+                initial_delay: Duration::ZERO,
+                period: Duration::from_nanos(1),
+                repetitions: None,
+            },
+            auth,
+            now,
+        )?;
+        if let Some(entry) = self.jobs.get_mut(&job) {
+            entry.runtime.set_on_change();
+        }
+        Ok(job)
+    }
+
     /// Starts a compiled signal pattern through ordinary cyclic TX admission.
     /// No encoding, allocation of samples or waveform evaluation occurs in poll.
     /// Authorization, pending requests, catch-up and central stop are shared.
@@ -260,12 +303,23 @@ impl TxScheduler {
     ///
     /// Stops early when `max_pending` requests await confirmation.
     pub fn poll(&mut self, now: Duration) -> Result<Vec<TxRequest>, TxError> {
+        let mut out = Vec::new();
+        self.poll_into(now, &mut out)?;
+        Ok(out)
+    }
+
+    /// Polls into a caller-owned reusable batch, replacing its previous contents.
+    /// After reserving `max_batch` entries the batch need not allocate again.
+    pub fn poll_into(&mut self, now: Duration, out: &mut Vec<TxRequest>) -> Result<(), TxError> {
+        out.clear();
         self.advance(now)?;
         let now_ns = self.now;
-        let mut out = Vec::new();
         while out.len() < self.config.max_batch {
             let mut best: Option<(u64, JobId)> = None;
             for (id, entry) in &self.jobs {
+                if entry.runtime.is_waiting_for_change() {
+                    continue;
+                }
                 let due = entry.runtime.next_due();
                 if due <= now_ns && best.is_none_or(|(d, _)| due < d) {
                     best = Some((due, *id));
@@ -276,9 +330,9 @@ impl TxScheduler {
                 self.stats.backpressure_polls += 1;
                 break;
             }
-            self.run_step(id, now_ns, &mut out)?;
+            self.run_step(id, now_ns, out)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn run_step(
@@ -428,6 +482,51 @@ impl TxScheduler {
             );
         }
         result
+    }
+
+    /// Atomically replaces the active signal set of a DBC cyclic job.
+    /// The next slot uses the new encoding; failure preserves all old values.
+    /// Does not restart the job, reset its slot counter or rewrite issued requests.
+    pub fn replace_signals(
+        &mut self,
+        job: JobId,
+        values: Vec<(String, f64)>,
+    ) -> Result<(), TxError> {
+        let result = match self.jobs.get_mut(&job) {
+            None => Err(TxError::UnknownJob(job)),
+            Some(entry) => entry
+                .runtime
+                .replace_signals(values)
+                .unwrap_or(Err(TxError::NotSignalDriven(job))),
+        };
+        if let Err(error) = &result {
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::Rejected {
+                    job: Some(job),
+                    error: error.clone(),
+                },
+            );
+        }
+        result
+    }
+
+    /// Updates the encoded payload of a literal cyclic or change-driven job.
+    /// The channel, ID, flags and DLC are immutable. Already-issued requests
+    /// retain their original contents. Returns false for an identical frame.
+    pub fn update_frame(
+        &mut self,
+        job: JobId,
+        frame: CanFrame,
+        now: Duration,
+    ) -> Result<bool, FrameUpdateError> {
+        self.advance(now).map_err(FrameUpdateError::Clock)?;
+        self.jobs
+            .get_mut(&job)
+            .ok_or(FrameUpdateError::UnknownJob(job))?
+            .runtime
+            .update_frame(frame, self.now)
     }
 
     /// Stops one job.
@@ -713,9 +812,18 @@ impl TxScheduler {
     pub fn next_due(&self) -> Option<Duration> {
         self.jobs
             .values()
+            .filter(|e| !e.runtime.is_waiting_for_change())
             .map(|e| e.runtime.next_due())
             .min()
             .map(Duration::from_nanos)
+    }
+
+    /// Whether the active job emits only after a changed encoded payload.
+    #[must_use]
+    pub fn is_on_change(&self, job: JobId) -> bool {
+        self.jobs
+            .get(&job)
+            .is_some_and(|entry| entry.runtime.is_on_change())
     }
 
     /// Whether an active cyclic job owns a compiled generator pattern.
