@@ -8,9 +8,7 @@ use canexus_core::{
     SourceId,
 };
 use canexus_plugin_canopen::canopen::{
-    sdo::{
-        self, ConfigError, DecodeError, Direction, Error, Mode, Monitor, Object, Side, Update,
-    },
+    sdo::{self, ConfigError, DecodeError, Direction, Error, Mode, Monitor, Object, Side, Update},
     NodeId,
 };
 use std::time::Duration;

@@ -18,9 +18,7 @@ use canexus_plugin_canopen::canopen::{
         },
     },
     tools::{
-        live_read::{
-            Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError,
-        },
+        live_read::{Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError},
         observation,
     },
     Heartbeat, NodeId,

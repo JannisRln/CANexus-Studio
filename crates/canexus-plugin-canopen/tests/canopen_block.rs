@@ -1,13 +1,11 @@
 //! Independent block SDO wire vectors and bounded transfer tests.
 
-use canexus_core::{
-    can::{CanFrame, CanFrameFlags, CanId},
-};
+use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
 use canexus_plugin_canopen::canopen::{
     sdo::{
         block::{
-            crc16, decode_control, decode_segment, Ack, BlockSize, Control, End, Error,
-            Received, Receiver, Segment, Sender,
+            crc16, decode_control, decode_segment, Ack, BlockSize, Control, End, Error, Received,
+            Receiver, Segment, Sender,
         },
         Object, Side,
     },

@@ -23,8 +23,7 @@ use canexus_plugin_canopen::canopen::{
         virtual_node::{self, Access, Fixture, Length, Node},
         Object,
     },
-    Emergency, Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, NodeSnapshot,
-    Presence,
+    Emergency, Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, NodeSnapshot, Presence,
 };
 use std::{collections::VecDeque, time::Duration};
 

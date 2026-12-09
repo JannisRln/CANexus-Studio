@@ -8,6 +8,7 @@ use canexus_core::{
     transmit::{TargetKind, TxAuthorization, TxConfig, TxRequest, TxScheduler},
     SourceId,
 };
+use canexus_hardware::{Adapter, BusHealth, BusState, Channel, OpenMode, Poll, Timing, TxOutcome};
 use canexus_plugin_canopen::canopen::{
     sdo::{
         client::{Authorization, Config, Endpoint, Permission, Request},
@@ -16,7 +17,6 @@ use canexus_plugin_canopen::canopen::{
     },
     Heartbeat, NetworkMonitor, NodeId, Presence,
 };
-use canexus_hardware::{Adapter, BusHealth, BusState, Channel, OpenMode, Poll, Timing, TxOutcome};
 use std::{
     env, thread,
     time::{Duration, Instant},

@@ -520,8 +520,7 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
         .ctx()
         .data_mut(|data| data.get_temp::<MonitorFilter>(filter_id).unwrap_or_default());
     filter.show(ui);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(filter_id, filter));
+    ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
         ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
         return;

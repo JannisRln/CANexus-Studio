@@ -11,6 +11,10 @@ use canexus_core::{
     transmit::{RequestId, TxAuthorization, TxFailure, TxRequest, TxScheduler},
     SourceId,
 };
+use canexus_hardware::{
+    worker::{Health, Phase},
+    BusState,
+};
 use canexus_plugin_canopen::canopen::{
     self,
     sdo::{
@@ -22,10 +26,6 @@ use canexus_plugin_canopen::canopen::{
         Interpretation,
     },
     Heartbeat, Message, NmtTarget,
-};
-use canexus_hardware::{
-    worker::{Health, Phase},
-    BusState,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -588,10 +588,12 @@ mod tests {
         event::RawEventId,
         time::{ClockDomainId, EventTimestamp, TimestampResolution},
     };
-    use canexus_plugin_canopen::canopen::{dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId};
     use canexus_hardware::{
         worker::{TxFault, TxReport},
         BusHealth, ChannelCaps,
+    };
+    use canexus_plugin_canopen::canopen::{
+        dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId,
     };
     use std::{cell::RefCell, collections::VecDeque, time::Instant};
 
