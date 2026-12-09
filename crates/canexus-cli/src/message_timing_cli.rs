@@ -119,7 +119,10 @@ fn execute(options: Options<'_>) -> Result<bool, String> {
         if event.timestamp.quality == TimestampQuality::Discontinuous
             || last_stamp.is_some_and(|last| {
                 last.origin != event.timestamp.origin
-                    || event.timestamp.delta_ticks(last).is_none_or(|delta| delta < 0)
+                    || event
+                        .timestamp
+                        .delta_ticks(last)
+                        .is_none_or(|delta| delta < 0)
             })
         {
             monitor.mark_gap();
