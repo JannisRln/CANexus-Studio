@@ -5,6 +5,7 @@
 //! and locally selected interpreters may be launched. No device API is exposed.
 
 pub mod preparation;
+pub mod runtime_profile;
 pub mod test_runner;
 
 use crate::app_service::ErrorKind;
