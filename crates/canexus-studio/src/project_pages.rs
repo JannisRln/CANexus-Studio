@@ -43,6 +43,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trigger", "Trigger"),
     ("builtin.bus_statistics", "Bus Statistics"),
     ("builtin.access_audit", "Access & Audit"),
+    ("builtin.scripts", "Script Manager"),
 ];
 
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
@@ -144,6 +145,7 @@ enum View {
     Stateless,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
+    Scripts,
     Unavailable(String),
 }
 
@@ -177,6 +179,7 @@ impl Binding {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
             View::Xcp(view) => view.show(ui, snapshot, project),
+            View::Scripts => project.show_scripts(ui),
             View::Unavailable(reason) => {
                 ui.heading(&self.instance.title);
                 ui.label(reason.as_str());
@@ -321,6 +324,8 @@ fn read_view(
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
             Ok(View::Xcp(Box::new(value)))
         }
+        "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
+        "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
         _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
@@ -360,7 +365,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
-        View::Stateless | View::Unavailable(_) => Ok(String::new()),
+        View::Scripts | View::Stateless | View::Unavailable(_) => Ok(String::new()),
     }
 }
 
@@ -415,6 +420,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::Xcp(_)
+        | View::Scripts
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_) => slots.panel(&instance.id)?,
@@ -843,7 +849,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         "builtin.graphics"
         | "builtin.numeric"
         | "builtin.canopen.monitor"
-        | "builtin.xcp.monitor" => true,
+        | "builtin.xcp.monitor"
+        | "builtin.scripts" => true,
         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
     }
 }
@@ -1367,7 +1374,8 @@ impl ProjectPages {
                         "builtin.graphics"
                         | "builtin.numeric"
                         | "builtin.canopen.monitor"
-                        | "builtin.xcp.monitor" => true,
+                        | "builtin.xcp.monitor"
+                        | "builtin.scripts" => true,
                         _ => count == 0,
                     };
                     if ui

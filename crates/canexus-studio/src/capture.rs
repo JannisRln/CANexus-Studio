@@ -61,7 +61,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SOURCE: SourceId = SourceId::new(1);
+pub(crate) const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;

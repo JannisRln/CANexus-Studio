@@ -8,6 +8,7 @@
 //! kinds are listed with their status.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     io,
     path::{Component, Path, PathBuf},
@@ -173,6 +174,7 @@ pub struct ProjectUi {
     recent: RecentProjects,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
+    scripts: RefCell<crate::script_ui::ScriptUi>,
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
@@ -221,6 +223,7 @@ impl ProjectUi {
             ),
             job: None,
             open: None,
+            scripts: RefCell::default(),
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
@@ -302,6 +305,22 @@ impl ProjectUi {
     #[must_use]
     pub fn open_project(&self) -> Option<&LoadedProject> {
         self.open.as_ref()
+    }
+
+    /// Synchronizes the project-wide controller even when no widget is visible.
+    pub(crate) fn poll_scripts(
+        &self,
+        live: Option<crate::service_link::LiveService>,
+        ctx: &egui::Context,
+    ) {
+        let mut scripts = self.scripts.borrow_mut();
+        scripts.set_live(live);
+        scripts.poll(ctx);
+    }
+
+    /// Renders a view of the shared manager; closing it never stops scripts.
+    pub(crate) fn show_scripts(&self, ui: &mut egui::Ui) {
+        self.scripts.borrow_mut().show(ui);
     }
 
     /// True only while the project resource watcher has not reported a change.
@@ -607,6 +626,7 @@ impl ProjectUi {
         self.poll_navigation_save();
         if self.close_pending {
             self.close_pending = false;
+            self.scripts.get_mut().set_project(None);
             self.open = None;
             self.workspace_edit = None;
             self.workspace_message = None;
@@ -657,6 +677,7 @@ impl ProjectUi {
                     self.changes.clear();
                     self.scan_error = None;
                     self.channels.start_load(&project);
+                    self.scripts.get_mut().set_project(Some(&project));
                     self.open = Some(project);
                     self.publish_facts();
                     return Some(dbcs);
