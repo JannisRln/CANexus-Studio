@@ -24,6 +24,7 @@ mod plot;
 mod plugin_ui;
 mod project_navigation;
 mod project_pages;
+mod project_start;
 mod project_ui;
 mod recording_controller;
 #[cfg(test)]
@@ -2302,6 +2303,8 @@ struct App {
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
     project: project_ui::ProjectUi,
+    project_first: bool,
+    active_project_file: Option<PathBuf>,
     project_pages: Option<project_pages::ProjectPages>,
     standalone_workspace: Option<(Layout<Panel>, project_pages::Views)>,
     workspace_exit_pending: bool,
@@ -2660,7 +2663,16 @@ fn command_unavailable_reason(
 }
 
 impl App {
+    #[cfg(test)]
     fn new(smoke: bool, preview_mode: Option<TraceMode>) -> Self {
+        Self::new_with_project_mode(smoke, preview_mode, false)
+    }
+
+    fn new_with_project_mode(
+        smoke: bool,
+        preview_mode: Option<TraceMode>,
+        project_first: bool,
+    ) -> Self {
         let layout_path = if smoke || preview_mode.is_some() {
             None
         } else {
@@ -2708,7 +2720,14 @@ impl App {
             ),
         };
         let mut app = Self {
-            layout,
+            layout: if project_first {
+                Layout {
+                    root: None,
+                    floating: Vec::new(),
+                }
+            } else {
+                layout
+            },
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
@@ -2741,6 +2760,8 @@ impl App {
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
             project: project_ui::ProjectUi::new(),
+            project_first,
+            active_project_file: None,
             project_pages: None,
             standalone_workspace: None,
             workspace_exit_pending: false,
@@ -2818,11 +2839,31 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                self.menu_command(
-                    ui,
-                    CommandId::OpenSetup(SetupSection::Project),
-                    "Open project setup",
-                );
+                if self.project_first {
+                    if ui.button("New project…").clicked() {
+                        self.project.show_new_project(true);
+                        self.set_setup_section(Some(SetupSection::Project));
+                        ui.close();
+                    }
+                    if ui.button("Open project…").clicked() {
+                        self.project.show_new_project(false);
+                        self.set_setup_section(Some(SetupSection::Project));
+                        ui.close();
+                    }
+                    if ui.button("Close project…").clicked() {
+                        self.project.show_new_project(false);
+                        self.set_setup_section(Some(SetupSection::Project));
+                        ui.close();
+                    }
+                    self.menu_command(ui, CommandId::SaveLayout, "Save project");
+                    ui.separator();
+                } else {
+                    self.menu_command(
+                        ui,
+                        CommandId::OpenSetup(SetupSection::Project),
+                        "Open project setup",
+                    );
+                }
                 self.menu_command(
                     ui,
                     CommandId::OpenSetup(SetupSection::Recording),
@@ -2988,6 +3029,31 @@ impl App {
     }
 
     fn install_open_project_workspace(&mut self) {
+        let file = self
+            .project
+            .open_project()
+            .map(|project| project.instance.project_file().to_path_buf());
+        if self.project_first && self.active_project_file != file {
+            self.output = Arc::new(Mutex::new(Snapshot::default()));
+            self.page_requests = Arc::new(Mutex::new(PageRequests::default()));
+            self.spill_pager.invalidate();
+            self.trace.query.reset();
+            self.comparison_trace.query.reset();
+            self.reset_session_view();
+            self.signals.reset_session();
+            self.trace.bookmarks.borrow_mut().begin_live_session();
+            self.bus_stats = bus_stats::BusStatsSnapshot::default();
+            self.canopen_live = canopen_live::Snapshot::default();
+            self.canopen_read = send_engine::canopen::SdoStatus::default();
+            self.canopen.reset_live_session();
+            self.send = send_panel::SendPanel::new();
+            self.trigger = trigger_panel::TriggerPanel::new();
+            self.trigger_last = None;
+            self.diagnostics = diagnostics_panel::DiagnosticsPanel::default();
+            self.hardware.clear_project_modes();
+            self.error = None;
+            self.active_project_file = file;
+        }
         let project = self.project.open_project().map(|project| {
             (
                 project.definition.workspace.clone(),
@@ -2995,19 +3061,22 @@ impl App {
             )
         });
         if let Some((model, directory)) = project {
-            if self.standalone_workspace.is_none() {
+            if !self.project_first && self.standalone_workspace.is_none() {
                 self.standalone_workspace =
                     Some((self.layout.clone(), self.current_workspace_views()));
             }
             self.project_pages = None;
             match project_pages::ProjectPages::open(model, directory) {
                 Ok((mut pages, mut layout, mut views)) => {
-                    if let Some(navigation) = self.project.navigation() {
-                        let selected = navigation.apply(pages.model());
-                        if let Ok((restored, restored_views)) = pages.restore_saved(Some(selected))
-                        {
-                            layout = restored;
-                            views = restored_views;
+                    if pages.has_pages() {
+                        if let Some(navigation) = self.project.navigation() {
+                            let selected = navigation.apply(pages.model());
+                            if let Ok((restored, restored_views)) =
+                                pages.restore_saved(Some(selected))
+                            {
+                                layout = restored;
+                                views = restored_views;
+                            }
                         }
                     }
                     self.project_pages = Some(pages);
@@ -3028,7 +3097,18 @@ impl App {
             }
         } else {
             self.project_pages = None;
-            if let Some((layout, views)) = self.standalone_workspace.take() {
+            if self.project_first {
+                self.install_workspace_page(
+                    Layout {
+                        root: None,
+                        floating: Vec::new(),
+                    },
+                    project_pages::Views::default(),
+                    false,
+                );
+                self.set_setup_section(None);
+                self.palette_open = false;
+            } else if let Some((layout, views)) = self.standalone_workspace.take() {
                 self.install_workspace_page(layout, views, false);
             }
             self.layout_message = None;
@@ -3103,7 +3183,9 @@ impl App {
         let views = self.current_workspace_views();
         let pages = self.project_pages.as_mut().expect("checked above");
         pages.capture(&self.layout, &views)?;
-        self.project.queue_navigation(pages.model());
+        if pages.has_pages() {
+            self.project.queue_navigation(pages.model());
+        }
         let active = pages
             .graphics_panels()
             .filter(|(panel, _, _)| self.layout.contains(panel))
@@ -3132,7 +3214,8 @@ impl App {
             let model = self
                 .project_pages
                 .as_ref()
-                .ok_or("Project workspace unavailable")?
+                .filter(|pages| pages.has_pages())
+                .ok_or("Create a project page before saving the workspace")?
                 .model()
                 .clone();
             self.project.request_workspace_save(model)
@@ -3172,7 +3255,9 @@ impl App {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, true);
                 if let Some(pages) = &self.project_pages {
-                    self.project.queue_navigation(pages.model());
+                    if pages.has_pages() {
+                        self.project.queue_navigation(pages.model());
+                    }
                 }
                 self.layout_message = None;
             }
@@ -3365,10 +3450,29 @@ impl App {
                 ui.push_id(section.tab(), |ui| match section {
                     SetupSection::Device => self.device_setup(ui),
                     SetupSection::Project => {
-                        let locked =
-                            self.capture.is_some() && self.source_choice == SourceChoice::Vector;
+                        let locked = self.capture.is_some()
+                            && (self.project_first || self.source_choice == SourceChoice::Vector)
+                            || self.project_first
+                                && (self.recording.is_active() || self.recording.is_offline_open());
                         ui.add_enabled_ui(!locked, |ui| {
                             let dirty = self.project_workspace_dirty();
+                            if dirty && self.project_first {
+                                ui.horizontal_wrapped(|ui| {
+                                    let busy = self.project.workspace_busy();
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Save project"))
+                                        .clicked()
+                                    {
+                                        self.save_project_workspace();
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Discard unsaved layout"))
+                                        .clicked()
+                                    {
+                                        self.restore_project_workspace();
+                                    }
+                                });
+                            }
                             self.project.setup(
                                 ui,
                                 self.signals.project_notes(),
@@ -3377,7 +3481,7 @@ impl App {
                             );
                         });
                         if locked {
-                            ui.label("Project measurement setup locked during capture.");
+                            ui.label("Stop measurement and recording, and close replay before switching projects.");
                         }
                     }
                     SetupSection::Recording => self.recording.setup(ui),
@@ -3437,6 +3541,12 @@ impl App {
     }
 
     fn start(&mut self) {
+        if self.project_first
+            && (self.project.open_project().is_none() || self.project.workspace_busy())
+        {
+            self.error = Some("Open a project before starting measurement.".into());
+            return;
+        }
         let hardware_request = if self.source_choice == SourceChoice::Vector {
             Some(self.hardware_request())
         } else {
@@ -3500,6 +3610,21 @@ impl App {
     }
 
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
+        if self.project_first
+            && self.project.open_project().is_none()
+            && !matches!(id, CommandId::About | CommandId::OpenSetup(SetupSection::Project))
+        {
+            return Some("Create or open a project first.");
+        }
+        if self.project_first && id == CommandId::StartCapture && self.project.workspace_busy() {
+            return Some("Wait for the project operation to finish.");
+        }
+        if self.project_first
+            && matches!(id, CommandId::SaveLayout | CommandId::ShowBusStatistics | CommandId::ShowAccessAudit)
+            && self.project_pages.as_ref().is_none_or(|pages| !pages.has_pages())
+        {
+            return Some("Create a project page first.");
+        }
         if self.project.open_project().is_some() {
             match id {
                 CommandId::SaveLayout | CommandId::RestoreLayout => {
@@ -4260,7 +4385,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if !self.about_open {
+        if !self.about_open && (!self.project_first || self.project.open_project().is_some()) {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
@@ -4302,6 +4427,16 @@ impl eframe::App for App {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
             self.install_open_project_workspace();
+            if self.project_first && self.setup_section == Some(SetupSection::Project) {
+                self.set_setup_section(None);
+            }
+        }
+        if self.project_first && self.project.open_project().is_none() {
+            self.project.welcome(ui);
+            if self.project.is_loading() {
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+            return;
         }
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
@@ -5070,6 +5205,9 @@ fn main() -> eframe::Result {
     }
     let smoke = args.iter().any(|arg| arg == "--smoke");
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
+    // Explicit standalone fixtures keep the native rendering qualification
+    // independent of project configuration. Normal launches are project-first.
+    let demo_workspace = args.iter().any(|arg| arg == "--demo-workspace");
     let preview_mode = if smoke {
         None
     } else {
@@ -5104,7 +5242,12 @@ fn main() -> eframe::Result {
                     egui::Theme::Dark
                 });
             }
-            Ok(Box::new(App::new(smoke, preview_mode)))
+            let project_first = !smoke && preview_mode.is_none() && !demo_workspace;
+            Ok(Box::new(App::new_with_project_mode(
+                smoke,
+                preview_mode,
+                project_first,
+            )))
         }),
     )
 }
@@ -5791,6 +5934,18 @@ mod tests {
     }
 
     #[test]
+    fn production_start_requires_project_and_has_no_standalone_panels() {
+        let mut app = App::new_with_project_mode(false, None, true);
+        assert!(app.layout.root.is_none());
+        assert!(app.layout.floating.is_empty());
+        assert!(app.project.open_project().is_none());
+        assert!(app.command_availability(CommandId::StartCapture).is_some());
+        assert!(app.command_availability(CommandId::SaveLayout).is_some());
+        app.start();
+        assert!(app.capture.is_none());
+    }
+
+    #[test]
     fn standalone_inspector_keeps_comparison_source() {
         let mut app = App::new(false, None);
         app.inspector_source = Panel::ComparisonTrace;
@@ -5804,7 +5959,11 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let (pages, layout, views) =
-            project_pages::ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+            project_pages::ProjectPages::open(
+                Some(project_pages::sample_project_workspace().unwrap()),
+                directory.path().to_path_buf(),
+            )
+            .unwrap();
         let first = views.extras[0].0;
         let second = views.extras[1].0;
         let mut app = App::new(false, None);
