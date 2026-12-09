@@ -104,6 +104,7 @@ pub enum Error {
     WrongTransport,
     WrongSubscription,
     LossCounterRegressed,
+    InvalidLossWatermark,
     NonMonotonicTime,
     StaleObservation,
     UnexpectedPluginOutcome,
@@ -143,6 +144,7 @@ pub struct Monitor {
     last_sequence: Option<u64>,
     last_time: Option<Duration>,
     subscription: Option<(SubscriptionId, u64)>,
+    loss_through: Option<u64>,
     closed: bool,
 }
 
@@ -222,6 +224,7 @@ impl Monitor {
             last_sequence: None,
             last_time: None,
             subscription: None,
+            loss_through: None,
             closed: false,
         })
     }
@@ -244,7 +247,7 @@ impl Monitor {
         i: usize,
         reason: ResetReason,
         emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    ) {
         let stream = &mut self.streams[i];
         let progress = stream.instance.abort_gap();
         if let (Some(first), Some(progress)) = (stream.first.take(), progress) {
@@ -255,18 +258,16 @@ impl Monitor {
                 reason,
             });
         }
-        Ok(())
     }
 
     fn reset_all(
         &mut self,
         reason: ResetReason,
         emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    ) {
         for i in 0..self.streams.len() {
-            self.reset_stream(i, reason, emit)?;
+            self.reset_stream(i, reason, emit);
         }
-        Ok(())
     }
 
     fn expire_stream(
@@ -274,12 +275,11 @@ impl Monitor {
         i: usize,
         now: Duration,
         emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    ) {
         let stream = &self.streams[i];
         if stream.first.is_some() && now.saturating_sub(stream.last_data) >= stream.config.timeout {
-            self.reset_stream(i, ResetReason::Timeout, emit)?;
+            self.reset_stream(i, ResetReason::Timeout, emit);
         }
-        Ok(())
     }
 
     /// Expires incomplete messages even when no frames arrive. The owner
@@ -293,7 +293,7 @@ impl Monitor {
         self.check(generation, now)?;
         self.last_time = Some(now);
         for i in 0..self.streams.len() {
-            self.expire_stream(i, now, &mut emit)?;
+            self.expire_stream(i, now, &mut emit);
         }
         Ok(())
     }
@@ -306,14 +306,15 @@ impl Monitor {
         mut emit: impl FnMut(Notice<'_>),
     ) -> Result<(), Error> {
         self.check(generation, self.last_time.unwrap_or_default())?;
-        self.reset_all(ResetReason::CaptureLoss, &mut emit)
+        self.reset_all(ResetReason::CaptureLoss, &mut emit);
+        Ok(())
     }
 
     /// Permanently fences this monitor and reports incomplete transfers.
     /// A new capture generation must construct a new monitor.
     pub fn close(&mut self, mut emit: impl FnMut(Notice<'_>)) -> Result<(), Error> {
         if !self.closed {
-            self.reset_all(ResetReason::Stopped, &mut emit)?;
+            self.reset_all(ResetReason::Stopped, &mut emit);
             self.streams.clear();
             self.index.clear();
             self.closed = true;
@@ -341,7 +342,8 @@ impl Monitor {
     /// The first delivery binds this instance to one subscription. Replacing
     /// that feed requires closing and opening a fresh monitor. Increased
     /// consumer loss counters conservatively invalidate pending messages;
-    /// source sequences independently fence the precise gap in queued data.
+    /// queued frames through the latest loss watermark are discarded, and
+    /// source sequences independently detect additional gaps.
     ///
     /// The host must additionally report upstream producer rejections and
     /// close the runtime when the feed is revoked, detached or stopped.
@@ -361,22 +363,38 @@ impl Monitor {
         };
         self.validate_events(generation, events, now)?;
         let id = delivery.status.id;
-        let lost = delivery.status.delivery.dropped_events;
-        if let Some((bound, previous)) = self.subscription {
+        let stats = delivery.status.delivery;
+        let lost = stats.dropped_events;
+        let previous = if let Some((bound, previous)) = self.subscription {
             if bound != id {
                 return Err(Error::WrongSubscription);
             }
-            if lost < previous {
-                return Err(Error::LossCounterRegressed);
+            previous
+        } else {
+            0
+        };
+        if lost < previous {
+            return Err(Error::LossCounterRegressed);
+        }
+        if lost > previous {
+            let loss = stats.last_loss.ok_or(Error::InvalidLossWatermark)?;
+            if loss.source != self.source || loss.first_sequence > loss.last_sequence {
+                return Err(Error::InvalidLossWatermark);
             }
-            if lost > previous {
-                self.notify_loss(generation, &mut emit)?;
-            }
-        } else if lost != 0 {
             self.notify_loss(generation, &mut emit)?;
+            self.loss_through = Some(
+                self.loss_through
+                    .map_or(loss.last_sequence, |old| old.max(loss.last_sequence)),
+            );
         }
         self.subscription = Some((id, lost));
-        self.process_events(generation, events, now, &mut emit)
+        let skip = self.loss_through.map_or(0, |fence| {
+            events.partition_point(|event| event.id.sequence <= fence)
+        });
+        if skip != 0 {
+            self.last_sequence = Some(events[skip - 1].id.sequence);
+        }
+        self.process_events(generation, &events[skip..], now, &mut emit)
     }
 
     fn validate_events(
@@ -437,7 +455,7 @@ impl Monitor {
                         next: event.id.sequence,
                     },
                     &mut emit,
-                )?;
+                );
             }
         }
         self.last_sequence = Some(event.id.sequence);
@@ -452,7 +470,7 @@ impl Monitor {
         let Some(i) = selected.copied() else {
             return Ok(());
         };
-        self.expire_stream(i, now, &mut emit)?;
+        self.expire_stream(i, now, &mut emit);
         let stream = &mut self.streams[i];
         let instance = &mut stream.instance;
         let current = Provenance::new(generation, event);
