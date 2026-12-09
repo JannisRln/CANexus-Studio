@@ -110,7 +110,7 @@ pub struct ProjectDefinition {
     pub channels: BTreeMap<String, ChannelDefinition>,
     /// Portable external plugin dependencies, without paths or permissions.
     pub plugins: PluginRequirements,
-    /// Portable project pages and widgets; absent in legacy project files.
+    /// Pages discovered beside the root manifest; not serialized into it.
     pub workspace: Option<WorkspaceDefinition>,
 }
 
@@ -153,7 +153,8 @@ impl ProjectDefinition {
     /// timestamps and no instance-specific data (REQ-PATH-005/010). Output
     /// parsed again and re-serialized is byte-identical.
     ///
-    /// This writes only the validated v1 model. Unknown keys, rejected
+    /// Workspace pages are saved separately by [`crate::WorkspaceEdit`].
+    /// This writes only the validated v1 root model. Unknown keys, rejected
     /// channels and skipped resource entries are NOT written, and comments and
     /// hand formatting are lost. Never use it to overwrite a loaded file
     /// unless [`crate::LoadedProject::can_save_without_dropping_data`] is true.
@@ -202,9 +203,6 @@ impl ProjectDefinition {
             }
         }
         self.plugins.write_toml(&mut out);
-        if let Some(workspace) = &self.workspace {
-            workspace.write_toml(&mut out);
-        }
         out
     }
 }

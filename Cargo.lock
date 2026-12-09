@@ -596,6 +596,7 @@ name = "canexus-project"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "getrandom",
  "tempfile",
  "toml",
  "toml_edit",

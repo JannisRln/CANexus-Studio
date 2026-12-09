@@ -15,6 +15,7 @@ mod elf_watch;
 mod expression;
 mod input;
 mod parse;
+mod page_storage;
 mod plugin_requirements;
 mod revision;
 mod workspace;
@@ -41,6 +42,7 @@ pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use elf_artifact::{ElfArtifact, ElfArtifactError, ElfRevisionMonitor, MAX_ELF_BYTES};
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
+pub use page_storage::new_workspace_id;
 pub use parse::{
     parse_definition, valid_channel_name, validate_channel_definitions, DATA_BITRATE_RANGE,
     NOMINAL_BITRATE_RANGE,
@@ -373,13 +375,23 @@ fn read_project_text(path: &Path) -> Result<String, LoadError> {
 /// Shares all parsing and resolution with [`load`]; the text size is bounded
 /// by [`MAX_PROJECT_FILE_BYTES`] as well.
 pub fn load_str(project_file: &Path, text: &str) -> Result<LoadedProject, LoadError> {
+    let pages = page_storage::PageStore::read(project_file)?;
+    load_str_with_pages(project_file, text, pages.model()?)
+}
+
+fn load_str_with_pages(
+    project_file: &Path,
+    text: &str,
+    workspace: Option<WorkspaceDefinition>,
+) -> Result<LoadedProject, LoadError> {
     let instance = ProjectInstance::new(project_file)?;
     if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
         return Err(LoadError::TooLarge {
             limit: MAX_PROJECT_FILE_BYTES,
         });
     }
-    let (definition, mut diagnostics) = parse_definition(text)?;
+    let (mut definition, mut diagnostics) = parse_definition(text)?;
+    definition.workspace = workspace;
     let (resources, resource_diagnostics) = resolve_resources(&instance, &definition);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {
