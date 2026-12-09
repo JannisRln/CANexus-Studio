@@ -8,9 +8,9 @@ use canexus_project::{
 };
 
 const ROOT: &str = "schema_version = 1\n[project]\nname = 'ECU' # keep\n";
-const A: &str = "74d04aa2-18b7-4ac5-a669-f53c57d90051";
-const B: &str = "48bb2211-5fb2-4ad1-b457-aa7311d72b75";
-const C: &str = "0c12e740-efbd-4cd7-8cb1-9981c315a234";
+const A: &str = "engine";
+const B: &str = "diagnostics";
+const C: &str = "measurement";
 
 fn page(id: &str, name: &str) -> WorkspacePage {
     WorkspacePage {
@@ -145,7 +145,7 @@ fn invalid_fragments_and_old_inline_layout_fail_without_writes() {
 }
 
 #[test]
-fn generated_ids_are_independent_uuid_v4() {
+fn generated_widget_ids_are_independent_uuid_v4() {
     let first = new_workspace_id().unwrap();
     let second = new_workspace_id().unwrap();
     assert_ne!(first, second);
@@ -223,7 +223,10 @@ fn three_way_merge_combines_independent_fields_and_pages() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = init(dir.path());
     let original = model(vec![page(A, "A")]);
-    WorkspaceEdit::open(&manifest).unwrap().save(Some(&original)).unwrap();
+    WorkspaceEdit::open(&manifest)
+        .unwrap()
+        .save(Some(&original))
+        .unwrap();
     let mut left = WorkspaceEdit::open(&manifest).unwrap();
     let mut right = WorkspaceEdit::open(&manifest).unwrap();
     let left_draft = model(vec![page(A, "Left"), page(B, "B")]);
@@ -244,14 +247,55 @@ fn overlapping_field_and_delete_edit_conflicts_leave_files_intact() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = init(dir.path());
     let original = model(vec![page(A, "A"), page(B, "B")]);
-    WorkspaceEdit::open(&manifest).unwrap().save(Some(&original)).unwrap();
+    WorkspaceEdit::open(&manifest)
+        .unwrap()
+        .save(Some(&original))
+        .unwrap();
     let mut left = WorkspaceEdit::open(&manifest).unwrap();
     let mut right = WorkspaceEdit::open(&manifest).unwrap();
     let mut deleting = WorkspaceEdit::open(&manifest).unwrap();
-    left.save(Some(&model(vec![page(A, "Left"), page(B, "B")]))).unwrap();
+    left.save(Some(&model(vec![page(A, "Left"), page(B, "B")])))
+        .unwrap();
     let before = fs::read_to_string(page_path(dir.path(), A)).unwrap();
-    let error = right.save(Some(&model(vec![page(A, "Right"), page(B, "B")]))).unwrap_err();
+    let error = right
+        .save(Some(&model(vec![page(A, "Right"), page(B, "B")])))
+        .unwrap_err();
     assert!(matches!(error, WorkspaceSaveError::Edit(_)));
     assert!(deleting.save(Some(&model(vec![page(B, "B")]))).is_err());
-    assert_eq!(fs::read_to_string(page_path(dir.path(), A)).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(page_path(dir.path(), A)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn explicit_page_names_are_portable_and_collision_safe() {
+    use canexus_project::valid_page_name;
+
+    for valid in ["analysis", "engine-analysis", "can_fd_2"] {
+        assert!(valid_page_name(valid), "{valid}");
+    }
+    for invalid in ["", ".", "..", "Engine", "engine.toml", "engine/trace", "con", "aux", "com1", "lpt9", "2engine", "ä"] {
+        assert!(!valid_page_name(invalid), "{invalid}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let mut left = WorkspaceEdit::open(&manifest).unwrap();
+    let mut right = WorkspaceEdit::open(&manifest).unwrap();
+    let mut draft = model(vec![page(A, "Engine")]);
+    left.save(Some(&draft)).unwrap();
+    assert!(page_path(dir.path(), A).is_file());
+    assert!(right.save(Some(&model(vec![page(A, "Other engine")]))).is_err());
+    assert!(draft.apply(WorkspaceCommand::AddPage {
+        id: A.into(),
+        name: "Duplicate".into(),
+    }).is_err());
+    let before = page_path(dir.path(), A);
+    draft.apply(WorkspaceCommand::RenamePage {
+        page: A.into(),
+        name: "Engine analysis".into(),
+    }).unwrap();
+    left.save(Some(&draft)).unwrap();
+    assert!(before.is_file());
+    assert_eq!(fs::read_dir(dir.path().join("canexus/pages")).unwrap().count(), 1);
 }

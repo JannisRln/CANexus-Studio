@@ -73,6 +73,7 @@ pub struct FloatingGroup {
 /// A named, ordered workspace page, with its own dock tree and widgets.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspacePage {
+    /// User-defined portable file stem; stable across display-title changes.
     pub id: String,
     pub name: String,
     pub floating: bool,
@@ -104,6 +105,35 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Validates a user-chosen page file stem for Windows, Linux and Git.
+///
+/// Names use 1–64 lowercase ASCII letters, digits, hyphens or underscores,
+/// start with a letter, and exclude Windows device names. They are never
+/// generated from a counter or UUID.
+#[must_use]
+pub fn valid_page_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return false;
+    }
+    if matches!(name, "con" | "prn" | "aux" | "nul") {
+        return false;
+    }
+    for prefix in ["com", "lpt"] {
+        if let Some(suffix) = name.strip_prefix(prefix) {
+            if suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 256 && !label.chars().any(char::is_control)
 }
@@ -118,7 +148,9 @@ impl WorkspaceDefinition {
         let mut widget_ids = BTreeSet::new();
         let mut total_config = 0usize;
         for page in &pages {
-            if !valid_id(&page.id) || !page_ids.insert(page.id.as_str()) || !valid_label(&page.name)
+            if !valid_page_name(&page.id)
+                || !page_ids.insert(page.id.as_str())
+                || !valid_label(&page.name)
             {
                 return Err(invalid("invalid or duplicate page identity/name"));
             }

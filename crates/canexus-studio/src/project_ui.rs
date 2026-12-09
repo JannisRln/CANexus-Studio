@@ -36,7 +36,12 @@ const MAX_PATH_BYTES: usize = 4096;
 const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// A project load running on its own thread.
-type OpenedProject = (LoadedProject, WorkspaceEdit, Option<Navigation>, Option<String>);
+type OpenedProject = (
+    LoadedProject,
+    WorkspaceEdit,
+    Option<Navigation>,
+    Option<String>,
+);
 
 struct ProjectJob {
     receiver: mpsc::Receiver<Result<OpenedProject, String>>,
@@ -68,7 +73,9 @@ impl ProjectJob {
                         let (navigation, warning) = match navigation_dir.as_deref() {
                             Some(dir) => match project_navigation::load(dir, &file) {
                                 Ok(navigation) => (navigation, None),
-                                Err(error) => (None, Some(format!("Local navigation unavailable: {error}"))),
+                                Err(error) => {
+                                    (None, Some(format!("Local navigation unavailable: {error}")))
+                                }
                             },
                             None => (None, None),
                         };
@@ -114,7 +121,11 @@ impl ResourceScanJob {
     }
 }
 
-type WorkspaceSaveResult = (WorkspaceEdit, WorkspaceDefinition, Result<WorkspaceSaveOutcome, String>);
+type WorkspaceSaveResult = (
+    WorkspaceEdit,
+    WorkspaceDefinition,
+    Result<WorkspaceSaveOutcome, String>,
+);
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type ChannelSaveResult = (
     WorkspaceEdit,
@@ -170,7 +181,10 @@ impl ProjectUi {
             workspace_message: None,
             workspace_merge: None,
             workspace_merge_pending: false,
-            navigation_dir: store_path.as_deref().and_then(Path::parent).map(|dir| dir.join("project-navigation")),
+            navigation_dir: store_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("project-navigation")),
             navigation: None,
             navigation_save: None,
             navigation_pending: None,
@@ -377,13 +391,17 @@ impl ProjectUi {
             return;
         };
         let (sender, receiver) = mpsc::sync_channel(1);
-        match thread::Builder::new().name("project-local-navigation".into()).spawn(move || {
-            let result = project_navigation::save(&dir, &project, &navigation)
-                .map_err(|error| error.to_string());
-            let _ = sender.send(result);
-        }) {
+        match thread::Builder::new()
+            .name("project-local-navigation".into())
+            .spawn(move || {
+                let result = project_navigation::save(&dir, &project, &navigation)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            }) {
             Ok(_) => self.navigation_save = Some(receiver),
-            Err(error) => self.workspace_message = Some(format!("Unable to save local navigation: {error}")),
+            Err(error) => {
+                self.workspace_message = Some(format!("Unable to save local navigation: {error}"))
+            }
         }
     }
 
@@ -391,16 +409,23 @@ impl ProjectUi {
         if let Some(receiver) = &self.navigation_save {
             match receiver.try_recv() {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => self.workspace_message = Some(format!("Unable to save local navigation: {error}")),
+                Ok(Err(error)) => {
+                    self.workspace_message =
+                        Some(format!("Unable to save local navigation: {error}"))
+                }
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => self.workspace_message = Some("Local navigation worker stopped".into()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workspace_message = Some("Local navigation worker stopped".into())
+                }
             }
             self.navigation_save = None;
         }
         self.start_navigation_save();
     }
 
-    pub(crate) fn take_workspace_merge(&mut self) -> Option<(WorkspaceDefinition, WorkspaceDefinition)> {
+    pub(crate) fn take_workspace_merge(
+        &mut self,
+    ) -> Option<(WorkspaceDefinition, WorkspaceDefinition)> {
         self.workspace_merge.take()
     }
 
@@ -485,7 +510,11 @@ impl ProjectUi {
 
     /// Schedules an explicit close; submitted store edits are not discarded.
     fn request_close(&mut self) {
-        if !self.workspace_busy() && !self.channels.is_busy() && !self.channel_draft_dirty() && !self.navigation_busy() {
+        if !self.workspace_busy()
+            && !self.channels.is_busy()
+            && !self.channel_draft_dirty()
+            && !self.navigation_busy()
+        {
             self.close_pending = true;
         }
     }
@@ -1094,9 +1123,9 @@ mod tests {
         let mut signals = SignalWorkspace::new();
         open(&mut ui, &mut signals, &file);
         let model = WorkspaceDefinition::new(
-            "00000000-0000-4000-8000-000000000001".into(),
+            "analysis".into(),
             vec![WorkspacePage {
-                id: "00000000-0000-4000-8000-000000000001".into(),
+                id: "analysis".into(),
                 name: "Analysis".into(),
                 floating: false,
                 root: None,
@@ -1124,7 +1153,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         assert!(directory
             .path()
-            .join("canexus/pages/00000000-0000-4000-8000-000000000001.toml")
+            .join("canexus/pages/analysis.toml")
             .is_file());
         assert_eq!(fs::read_to_string(&other).unwrap(), original);
 

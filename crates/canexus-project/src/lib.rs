@@ -56,7 +56,8 @@ pub use revision::{
 };
 
 pub use workspace::{
-    DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition, WorkspacePage,
+    valid_page_name, DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition,
+    WorkspacePage,
     MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
 };
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item};
 
-use crate::workspace::{clear_tab_selection, parse_page, write_page_toml};
+use crate::workspace::{clear_tab_selection, parse_page, valid_page_name, write_page_toml};
 use crate::{
     input, read_project_text, LoadError, ProjectInstance, WorkspaceDefinition, WorkspacePage,
     WorkspaceSaveError, WorkspaceSaveOutcome, MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES,
@@ -33,7 +33,7 @@ fn io_error(path: &Path, error: io::Error) -> LoadError {
     }
 }
 
-/// Generates an independent random UUID v4 for new page or widget instances.
+/// Generates an independent random UUID v4 for new widget instances.
 /// Fails explicitly if the OS random source is unavailable.
 pub fn new_workspace_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
@@ -50,17 +50,6 @@ pub fn new_workspace_id() -> Result<String, String> {
             0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
         ]),
     ))
-}
-
-fn valid_uuid(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(index, b)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
 }
 
 fn directory(path: &Path, create: bool) -> Result<Option<PathBuf>, LoadError> {
@@ -129,9 +118,9 @@ fn decode_table(path: &Path, mut root: Table) -> Result<(WorkspacePage, Option<i
         return Err(invalid(path, "unknown page document keys"));
     }
     let mut page = parse_page(&value).map_err(|error| invalid(path, error))?;
-    if !valid_uuid(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str())
+    if !valid_page_name(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str())
     {
-        return Err(invalid(path, "filename must match the lowercase page UUID"));
+        return Err(invalid(path, "filename must match the user-defined portable page name"));
     }
     // Validate before normalizing transient active-tab selection.
     WorkspaceDefinition::new(page.id.clone(), vec![page.clone()])
@@ -197,7 +186,10 @@ impl PageStore {
                 return Err(invalid(&path, "duplicate page identity"));
             }
         }
-        Ok(Self { files, pending: None })
+        Ok(Self {
+            files,
+            pending: None,
+        })
     }
 
     pub(crate) fn model(&self) -> Result<Option<WorkspaceDefinition>, LoadError> {
@@ -244,7 +236,8 @@ impl PageStore {
             };
             if !same {
                 return Err(WorkspaceSaveError::Edit(
-                    "a partial save is pending; retry its original draft or reload before editing".into(),
+                    "a partial save is pending; retry its original draft or reload before editing"
+                        .into(),
                 ));
             }
             Self {
@@ -315,17 +308,14 @@ impl PageStore {
         Ok(WorkspaceSaveOutcome::Updated)
     }
 
-    fn prepare(
-        &self,
-        desired: Option<&WorkspaceDefinition>,
-    ) -> Result<Self, WorkspaceSaveError> {
+    fn prepare(&self, desired: Option<&WorkspaceDefinition>) -> Result<Self, WorkspaceSaveError> {
         let pages = desired.map_or(&[][..], WorkspaceDefinition::pages);
         let orders = order_keys(&self.files, pages)?;
         let mut candidate = Self::default();
         for (page, order) in pages.iter().zip(orders) {
-            if !valid_uuid(&page.id) {
+            if !valid_page_name(&page.id) {
                 return Err(WorkspaceSaveError::Edit(format!(
-                    "page {} requires a lowercase UUID",
+                    "page {} requires a valid user-defined portable page name",
                     page.id
                 )));
             }
@@ -360,8 +350,16 @@ impl PageStore {
     }
 
     fn validate(&self) -> Result<(), WorkspaceSaveError> {
-        if self.files.values().map(|file| file.text.len()).sum::<usize>() > MAX_AGGREGATE_BYTES
-            || self.files.values().any(|file| file.text.len() as u64 > MAX_PROJECT_FILE_BYTES)
+        if self
+            .files
+            .values()
+            .map(|file| file.text.len())
+            .sum::<usize>()
+            > MAX_AGGREGATE_BYTES
+            || self
+                .files
+                .values()
+                .any(|file| file.text.len() as u64 > MAX_PROJECT_FILE_BYTES)
         {
             return Err(WorkspaceSaveError::Edit("page byte budget exceeded".into()));
         }
@@ -369,7 +367,6 @@ impl PageStore {
         Ok(())
     }
 }
-
 
 /// A cooperating writer lock is outside the checkout. Canonicalizing the
 /// project parent gives independent worktrees independent locks. The file is
@@ -394,13 +391,19 @@ fn writer_lock(project: &Path) -> Result<File, WorkspaceSaveError> {
     }
     let metadata = fs::symlink_metadata(&dir)?;
     if input::is_link(&metadata) || !metadata.is_dir() {
-        return Err(WorkspaceSaveError::Edit("unsafe page lock directory".into()));
+        return Err(WorkspaceSaveError::Edit(
+            "unsafe page lock directory".into(),
+        ));
     }
     // Stable FNV-1a key, not used as a security identifier. A hash collision
     // can only serialize unrelated projects; it cannot redirect page writes.
     let mut hash = 0xcbf29ce484222325u64;
     let key = root.to_string_lossy();
-    let key = if cfg!(windows) { key.to_lowercase() } else { key.into_owned() };
+    let key = if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.into_owned()
+    };
     for byte in key.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
@@ -414,7 +417,12 @@ fn writer_lock(project: &Path) -> Result<File, WorkspaceSaveError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
     file.try_lock().map_err(|error| {
         WorkspaceSaveError::Edit(format!("another page writer is active: {error:?}"))
     })?;
@@ -428,7 +436,10 @@ fn merge_stores(
 ) -> Result<PageStore, WorkspaceSaveError> {
     let order_changed = |store: &PageStore| {
         baseline.files.iter().any(|(id, original)| {
-            store.files.get(id).is_some_and(|file| file.order != original.order)
+            store
+                .files
+                .get(id)
+                .is_some_and(|file| file.order != original.order)
         })
     };
     if order_changed(draft) && order_changed(disk) {
@@ -436,7 +447,9 @@ fn merge_stores(
             "conflicting page reorder; resolve the order explicitly".into(),
         ));
     }
-    let ids: BTreeSet<_> = baseline.files.keys()
+    let ids: BTreeSet<_> = baseline
+        .files
+        .keys()
         .chain(draft.files.keys())
         .chain(disk.files.keys())
         .cloned()
@@ -475,14 +488,15 @@ fn merge_page(
     desired: &PageFile,
     external: &PageFile,
 ) -> Result<PageFile, WorkspaceSaveError> {
-    let value = |file: &PageFile| {
-        table(path, &write_page_toml(&file.page, file.order)).map(Value::Table)
-    };
+    let value =
+        |file: &PageFile| table(path, &write_page_toml(&file.page, file.order)).map(Value::Table);
     let original = value(original)?;
     let desired = value(desired)?;
     let current = value(external)?;
-    let merged = merge_value(Some(&original), Some(&desired), Some(&current), "page")
-        .map_err(|field| WorkspaceSaveError::Edit(format!("{}: conflicting field {field}", path.display())))?;
+    let merged =
+        merge_value(Some(&original), Some(&desired), Some(&current), "page").map_err(|field| {
+            WorkspaceSaveError::Edit(format!("{}: conflicting field {field}", path.display()))
+        })?;
     let Some(Value::Table(merged)) = merged else {
         return Err(invalid(path, "invalid merged page").into());
     };
@@ -535,8 +549,8 @@ fn merge_value(
             let mut array = Vec::with_capacity(a.len());
             for ((a, b), c) in a.iter().zip(b).zip(c) {
                 let path = format!("{field}.{}", identity(a).unwrap_or("?"));
-                let value = merge_value(Some(a), Some(b), Some(c), &path)?
-                    .ok_or_else(|| path.clone())?;
+                let value =
+                    merge_value(Some(a), Some(b), Some(c), &path)?.ok_or_else(|| path.clone())?;
                 array.push(value);
             }
             return Ok(Some(Value::Array(array)));
@@ -558,8 +572,8 @@ fn order_keys(
         .collect();
     // Unordered external pages are valid. When inserting or reordering
     // across them, give only those previously unordered pages explicit keys.
-    let stable = indices.iter().all(Option::is_some)
-        && indices.windows(2).all(|pair| pair[0] < pair[1]);
+    let stable =
+        indices.iter().all(Option::is_some) && indices.windows(2).all(|pair| pair[0] < pair[1]);
     let indices: Vec<_> = indices
         .into_iter()
         .map(|index| index.filter(|&index| stable || old[index].order.is_some()))
@@ -731,10 +745,14 @@ fn patch_table(
                     for (index, new_table) in new.iter().enumerate() {
                         let desired = &b[index];
                         let mut entry = new_table.clone();
-                        if let Some(index) = a.iter().position(|old| identity(old) == identity(desired)) {
+                        if let Some(index) =
+                            a.iter().position(|old| identity(old) == identity(desired))
+                        {
                             if let Some(old_table) = old.get(index) {
                                 entry = old_table.clone();
-                                if let (Some(a), Some(b)) = (a[index].as_table(), desired.as_table()) {
+                                if let (Some(a), Some(b)) =
+                                    (a[index].as_table(), desired.as_table())
+                                {
                                     patch_table(&mut entry, new_table, a, b);
                                 }
                                 if let Some(position) = new_table.position() {
@@ -811,7 +829,6 @@ fn publish(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,10 +850,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("canexus.toml");
         fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
-        let a = "00000000-0000-4000-8000-000000000001";
-        let b = "00000000-0000-4000-8000-000000000002";
-        let c = "00000000-0000-4000-8000-000000000003";
-        let d = "00000000-0000-4000-8000-000000000004";
+        let a = "analysis";
+        let b = "measurement";
+        let c = "diagnostics";
+        let d = "external";
         let original = WorkspaceDefinition::new(a.into(), vec![page(a, "A")]).unwrap();
         let mut store = PageStore::read(&project).unwrap();
         store.save(&project, Some(&original)).unwrap();
@@ -850,13 +867,15 @@ mod tests {
         )
         .unwrap();
         let mut count = 0;
-        let error = store.save_with(&project, Some(&draft), |project, path, old, new| {
-            count += 1;
-            if count == 2 {
-                return Err(io::Error::other("injected write failure").into());
-            }
-            publish(project, path, old, new)
-        }).unwrap_err();
+        let error = store
+            .save_with(&project, Some(&draft), |project, path, old, new| {
+                count += 1;
+                if count == 2 {
+                    return Err(io::Error::other("injected write failure").into());
+                }
+                publish(project, path, old, new)
+            })
+            .unwrap_err();
         assert!(error.to_string().contains("partial page save"));
         assert_eq!(store.files, PageStore::read_files(&project).unwrap().files);
         assert!(store.pending.is_some());

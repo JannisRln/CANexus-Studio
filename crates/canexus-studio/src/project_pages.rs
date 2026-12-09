@@ -723,14 +723,14 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
             tabs("comparison", &["trace-2", "signals-1"]),
             tabs("tools", &["inspector-1", "stats-1", "send-1", "trigger-1"]),
         ],
-        ..empty_page("00000000-0000-4000-8000-000000000001", "Analysis")
+        ..empty_page("analysis", "Analysis")
     };
     WorkspaceDefinition::new(
-        "00000000-0000-4000-8000-000000000001".into(),
+        "analysis".into(),
         vec![
             analysis,
             tab_page(
-                "00000000-0000-4000-8000-000000000002",
+                "measurement",
                 "Measurement",
                 vec![
                     widget("graphics-1", "builtin.graphics", "Graphics"),
@@ -738,7 +738,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 ],
             ),
             tab_page(
-                "00000000-0000-4000-8000-000000000003",
+                "xcp",
                 "XCP",
                 vec![widget(
                     "xcp-1",
@@ -747,7 +747,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 )],
             ),
             tab_page(
-                "00000000-0000-4000-8000-000000000004",
+                "canopen",
                 "CANopen",
                 vec![
                     widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
@@ -755,7 +755,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 ],
             ),
             tab_page(
-                "00000000-0000-4000-8000-000000000005",
+                "diagnostics",
                 "Diagnostics",
                 vec![widget(
                     "diagnostics-1",
@@ -798,6 +798,8 @@ pub(crate) struct ProjectPages {
     slots: WidgetSlots,
     graph: Graph,
     name_input: String,
+    new_page_name: String,
+    new_page_title: String,
     catalog_query: String,
     selected_widget: String,
     widget_title: String,
@@ -827,6 +829,8 @@ impl ProjectPages {
                 slots,
                 graph: projection.graph,
                 name_input,
+                new_page_name: String::new(),
+                new_page_title: String::new(),
                 catalog_query: String::new(),
                 selected_widget: String::new(),
                 widget_title: String::new(),
@@ -1036,25 +1040,49 @@ impl ProjectPages {
                 active_page(&self.model).widgets.len()
             ));
             ui.separator();
-            if ui
-                .add_enabled(
-                    self.model.pages().len() < MAX_WORKSPACE_PAGES,
-                    egui::Button::new("+ Page"),
+            ui.menu_button("+ Page", |ui| {
+                let name = ui.label("Page file name (required)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_page_name)
+                        .char_limit(64)
+                        .hint_text("engine-analysis"),
                 )
-                .clicked()
-            {
-                let id = match fresh_id() {
-                    Ok(id) => id,
-                    Err(error) => {
-                        ui.label(error);
-                        return;
-                    }
-                };
-                command = Some(WorkspaceCommand::AddPage {
-                    name: format!("Page {}", self.model.pages().len() + 1),
-                    id,
-                });
-            }
+                .labelled_by(name.id);
+                ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
+                let title = ui.label("Display title (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_page_title)
+                        .char_limit(128)
+                        .hint_text("Engine analysis"),
+                )
+                .labelled_by(title.id);
+                let valid = canexus_project::valid_page_name(&self.new_page_name);
+                let duplicate = self.model.pages().iter().any(|page| page.id == self.new_page_name);
+                if duplicate {
+                    ui.label("This page file name already exists.");
+                }
+                if valid && !duplicate {
+                    ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
+                }
+                if ui
+                    .add_enabled(
+                        valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
+                        egui::Button::new("Create page"),
+                    )
+                    .clicked()
+                {
+                    let id = self.new_page_name.clone();
+                    let name = if self.new_page_title.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        self.new_page_title.trim().to_owned()
+                    };
+                    command = Some(WorkspaceCommand::AddPage { id, name });
+                    self.new_page_name.clear();
+                    self.new_page_title.clear();
+                    ui.close();
+                }
+            });
             ui.menu_button("Add widget", |ui| {
                 let search_label = ui.label("Search widgets");
                 ui.horizontal(|ui| {
@@ -1131,14 +1159,15 @@ impl ProjectPages {
             });
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
-                let name_label = ui.label("Page name");
+                ui.label(format!("File: canexus/pages/{}.toml", page.id));
+                let name_label = ui.label("Display title");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
                         .char_limit(128)
                         .hint_text("Page name"),
                 )
                 .labelled_by(name_label.id);
-                if ui.button("Rename page").clicked() {
+                if ui.button("Rename display title").clicked() {
                     command = Some(WorkspaceCommand::RenamePage {
                         page: page.id.clone(),
                         name: self.name_input.clone(),
@@ -1417,7 +1446,7 @@ mod tests {
 
         let (_, analysis) = pages
             .apply(WorkspaceCommand::SelectPage {
-                page: "00000000-0000-4000-8000-000000000001".into(),
+                page: "analysis".into(),
             })
             .unwrap();
         assert_eq!(analysis.extras[0].0, first);

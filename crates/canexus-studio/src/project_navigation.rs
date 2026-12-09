@@ -25,17 +25,35 @@ struct Record {
 
 impl Navigation {
     pub(crate) fn from_workspace(model: &WorkspaceDefinition) -> Self {
-        let tabs = model.pages().iter().map(|page| {
-            let tabs = page.nodes.iter().filter_map(|node| {
-                if let DockNode::Tabs { id, widgets, active } = node {
-                    widgets.get(*active).map(|widget| (id.clone(), widget.clone()))
-                } else {
-                    None
-                }
-            }).collect();
-            (page.id.clone(), tabs)
-        }).collect();
-        Self { active_page: model.active_page().into(), tabs }
+        let tabs = model
+            .pages()
+            .iter()
+            .map(|page| {
+                let tabs = page
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        if let DockNode::Tabs {
+                            id,
+                            widgets,
+                            active,
+                        } = node
+                        {
+                            widgets
+                                .get(*active)
+                                .map(|widget| (id.clone(), widget.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                (page.id.clone(), tabs)
+            })
+            .collect();
+        Self {
+            active_page: model.active_page().into(),
+            tabs,
+        }
     }
 
     pub(crate) fn apply(&self, model: &WorkspaceDefinition) -> WorkspaceDefinition {
@@ -48,10 +66,16 @@ impl Navigation {
                 continue;
             };
             for node in &mut page.nodes {
-                if let DockNode::Tabs { id, widgets, active } = node {
-                    if let Some(index) = tabs.get(id).and_then(|selected| {
-                        widgets.iter().position(|widget| widget == selected)
-                    }) {
+                if let DockNode::Tabs {
+                    id,
+                    widgets,
+                    active,
+                } = node
+                {
+                    if let Some(index) = tabs
+                        .get(id)
+                        .and_then(|selected| widgets.iter().position(|widget| widget == selected))
+                    {
                         *active = index;
                     }
                 }
@@ -82,12 +106,18 @@ fn location(dir: &Path, project: &Path) -> io::Result<(PathBuf, String)> {
     if !dir.is_absolute() || !project.is_absolute() {
         return Err(error("navigation paths must be absolute"));
     }
-    let project_root = fs::canonicalize(project.parent().ok_or_else(|| error("missing project parent"))?)?;
+    let project_root = fs::canonicalize(
+        project
+            .parent()
+            .ok_or_else(|| error("missing project parent"))?,
+    )?;
     // Check existing ancestors before creating any directory. Do not follow
     // a local-state symlink into an ECU checkout.
     let mut existing = dir;
     while !existing.exists() {
-        existing = existing.parent().ok_or_else(|| error("invalid navigation directory"))?;
+        existing = existing
+            .parent()
+            .ok_or_else(|| error("invalid navigation directory"))?;
     }
     let metadata = fs::symlink_metadata(existing)?;
     if linked(&metadata) || !metadata.is_dir() {
@@ -97,7 +127,10 @@ fn location(dir: &Path, project: &Path) -> io::Result<(PathBuf, String)> {
     if canonical.starts_with(&project_root) {
         return Err(error("navigation state must be outside the project"));
     }
-    let key = project.to_str().ok_or_else(|| error("non-UTF-8 project path"))?.to_owned();
+    let key = project
+        .to_str()
+        .ok_or_else(|| error("non-UTF-8 project path"))?
+        .to_owned();
     let mut hash = 0xcbf29ce484222325u64;
     for byte in key.bytes() {
         hash ^= u64::from(byte);
@@ -117,13 +150,17 @@ pub(crate) fn load(dir: &Path, project: &Path) -> io::Result<Option<Navigation>>
         return Err(error("invalid navigation state file"));
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    fs::File::open(&path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(error("navigation state exceeds byte limit"));
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if record.schema_version != 1 || record.project != key {
-        return Err(error("navigation state belongs to another project or schema"));
+        return Err(error(
+            "navigation state belongs to another project or schema",
+        ));
     }
     Ok(Some(record.navigation))
 }
@@ -136,7 +173,8 @@ pub(crate) fn save(dir: &Path, project: &Path, navigation: &Navigation) -> io::R
         schema_version: 1,
         project: key,
         navigation: navigation.clone(),
-    }).map_err(io::Error::other)?;
+    })
+    .map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(error("navigation state exceeds byte limit"));
     }
@@ -182,7 +220,14 @@ mod tests {
         let selected = WorkspaceDefinition::new("two".into(), model.pages().to_vec()).unwrap();
         let navigation = Navigation::from_workspace(&selected);
         save(&local, &pa, &navigation).unwrap();
-        assert_eq!(load(&local, &pa).unwrap().unwrap().apply(&model).active_page(), "two");
+        assert_eq!(
+            load(&local, &pa)
+                .unwrap()
+                .unwrap()
+                .apply(&model)
+                .active_page(),
+            "two"
+        );
         assert!(load(&local, &pb).unwrap().is_none());
         assert_eq!(fs::read_dir(&a).unwrap().count(), 1);
         assert!(save(&a.join("local"), &pa, &navigation).is_err());

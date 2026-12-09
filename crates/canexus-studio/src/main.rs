@@ -3004,7 +3004,8 @@ impl App {
                 Ok((mut pages, mut layout, mut views)) => {
                     if let Some(navigation) = self.project.navigation() {
                         let selected = navigation.apply(pages.model());
-                        if let Ok((restored, restored_views)) = pages.restore_saved(Some(selected)) {
+                        if let Ok((restored, restored_views)) = pages.restore_saved(Some(selected))
+                        {
                             layout = restored;
                             views = restored_views;
                         }
@@ -4304,18 +4305,24 @@ impl eframe::App for App {
         }
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
-                && self.project_pages.as_ref().is_some_and(|pages| {
-                    pages.model().same_portable_layout(&submitted)
-                })
+                && self
+                    .project_pages
+                    .as_ref()
+                    .is_some_and(|pages| pages.model().same_portable_layout(&submitted))
             {
                 if let Some(pages) = &mut self.project_pages {
                     match pages.restore_saved(Some(saved)) {
                         Ok((layout, views)) => {
                             self.install_workspace_page(layout, views, true);
                             self.project.acknowledge_workspace_merge();
-                            self.layout_message = Some("Independent external page edits merged".into());
+                            self.layout_message =
+                                Some("Independent external page edits merged".into());
                         }
-                        Err(error) => self.layout_message = Some(format!("Merged layout saved but cannot be displayed: {error}")),
+                        Err(error) => {
+                            self.layout_message = Some(format!(
+                                "Merged layout saved but cannot be displayed: {error}"
+                            ))
+                        }
                     }
                 }
             } else {

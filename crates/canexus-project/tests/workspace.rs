@@ -5,8 +5,8 @@ use canexus_project::{
 
 const PROJECT: &str = "schema_version = 1\n[project]\nname = \"ECU\"\n";
 
-const PAGE_A: &str = "74d04aa2-18b7-4ac5-a669-f53c57d90051";
-const PAGE_B: &str = "48bb2211-5fb2-4ad1-b457-aa7311d72b75";
+const PAGE_A: &str = "engine";
+const PAGE_B: &str = "diagnostics";
 
 fn portable_page(mut page: WorkspacePage, id: &str) -> WorkspacePage {
     page.id = id.into();

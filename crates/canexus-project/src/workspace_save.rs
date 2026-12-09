@@ -129,12 +129,18 @@ impl WorkspaceEdit {
                     continue;
                 };
                 for node in &mut page.nodes {
-                    if let crate::DockNode::Tabs { id, widgets, active } = node {
+                    if let crate::DockNode::Tabs {
+                        id,
+                        widgets,
+                        active,
+                    } = node
+                    {
                         if let Some(crate::DockNode::Tabs {
                             widgets: old_widgets,
                             active: old_active,
                             ..
-                        }) = previous.nodes.iter().find(|node| node.id() == id.as_str()) {
+                        }) = previous.nodes.iter().find(|node| node.id() == id.as_str())
+                        {
                             if widgets == old_widgets {
                                 *active = *old_active;
                             }
