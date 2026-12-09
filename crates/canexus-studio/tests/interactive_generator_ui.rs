@@ -47,10 +47,10 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                     };
                     let _ = context.run_ui(input, |ui| {
                         ui.columns(2, |columns| {
-                            for (column, (key, state)) in columns.iter_mut().zip([
-                                ("first", &mut first),
-                                ("second", &mut second),
-                            ]) {
+                            for (column, (key, state)) in columns
+                                .iter_mut()
+                                .zip([("first", &mut first), ("second", &mut second)])
+                            {
                                 assert!(state
                                     .show(
                                         column,
