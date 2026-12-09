@@ -322,7 +322,8 @@ impl PluginUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
-        self.j1939.poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
+        self.j1939
+            .poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if let Some(bound) = &self.bound_capture {
             let current = self.capture.as_ref().and_then(ServiceLink::live);
             if !current.is_some_and(|live| live.same_session(bound) && live.is_alive()) {
@@ -440,7 +441,8 @@ impl PluginUi {
     }
 
     pub(crate) fn window(&mut self, ctx: &egui::Context) {
-        self.j1939.window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
+        self.j1939
+            .window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if !self.open {
             return;
         }

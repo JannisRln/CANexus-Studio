@@ -1,14 +1,13 @@
 //! Built-in J1939 desktop view. The optional protocol consumer runs on a
 //! separate worker and borrows only the existing authorized capture service.
 
-use crate::{
-    capture::J1939_QUEUE_BATCHES,
-    service_link::LiveService,
-};
+use crate::{capture::J1939_QUEUE_BATCHES, service_link::LiveService};
 use canexus_core::{
     app_service::{AppService, ErrorKind, Permission, Scope},
     event::ChannelId,
-    plugin_host::{capture::Poll, Host, Limits, Requirement, CONTRACT_VERSION, MAX_CLIENT_LIFETIME},
+    plugin_host::{
+        capture::Poll, Host, Limits, Requirement, CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
+    },
     protocol_plugin::j1939::{
         diagnostics::Snapshot,
         live::{Live, Report, Sink, MANIFEST},
@@ -226,7 +225,13 @@ fn worker(
             )
             .map_err(|e| format!("{e:?}"))?;
             let feed = host
-                .subscribe_capture(service, instance, session, config.source, J1939_QUEUE_BATCHES)
+                .subscribe_capture(
+                    service,
+                    instance,
+                    session,
+                    config.source,
+                    J1939_QUEUE_BATCHES,
+                )
                 .map_err(|e| format!("Cannot subscribe: {e:?}"))?;
             Ok((feed, baseline))
         })?;
@@ -240,7 +245,9 @@ fn worker(
                 let poll = host
                     .poll_capture(service, instance, feed)
                     .map_err(|e| format!("Capture feed: {e:?}"))?;
-                let status = host.capture_status(instance, feed).map_err(|e| format!("{e:?}"))?;
+                let status = host
+                    .capture_status(instance, feed)
+                    .map_err(|e| format!("{e:?}"))?;
                 let reported = output.lock().expect("J1939 view").dropped;
                 if status.delivery.dropped_events != reported {
                     // Loss after the callback snapshot (or while the queue is
@@ -258,7 +265,9 @@ fn worker(
         }
         Ok(())
     })();
-    let closed = host.close(&mut live, instance).map_err(|e| format!("{e:?}"));
+    let closed = host
+        .close(&mut live, instance)
+        .map_err(|e| format!("{e:?}"));
     result.and(closed)
 }
 
@@ -331,13 +340,19 @@ impl Panel {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let output = Arc::new(Mutex::new(Arc::new(View::default())));
-        let (worker_live, worker_stop, worker_output) = (live.clone(), stop.clone(), output.clone());
+        let (worker_live, worker_stop, worker_output) =
+            (live.clone(), stop.clone(), output.clone());
         match thread::Builder::new()
             .name("canexus-j1939-monitor".into())
             .spawn(move || worker(worker_live, config, worker_stop, worker_output))
         {
             Ok(thread) => {
-                self.job = Some(Job { live, stop, output, thread: Some(thread) });
+                self.job = Some(Job {
+                    live,
+                    stop,
+                    output,
+                    thread: Some(thread),
+                });
                 self.retiring = false;
                 self.notice = "Monitoring selected route; observations only.".into();
             }
@@ -393,17 +408,37 @@ impl Panel {
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Source ID");
-                ui.add(egui::TextEdit::singleline(&mut self.source).char_limit(20).desired_width(90.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.source)
+                        .char_limit(20)
+                        .desired_width(90.0),
+                );
                 ui.label("Channel ID");
-                ui.add(egui::TextEdit::singleline(&mut self.channel).char_limit(10).desired_width(60.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.channel)
+                        .char_limit(10)
+                        .desired_width(60.0),
+                );
             });
-            if ui.add_enabled(live.is_some(), egui::Button::new("Activate read-only monitor")).clicked() {
+            if ui
+                .add_enabled(
+                    live.is_some(),
+                    egui::Button::new("Activate read-only monitor"),
+                )
+                .clicked()
+            {
                 if let Some(live) = live {
                     self.start(live);
                 }
             }
         });
-        if ui.add_enabled(self.job.is_some() && !self.retiring, egui::Button::new("Deactivate")).clicked() {
+        if ui
+            .add_enabled(
+                self.job.is_some() && !self.retiring,
+                egui::Button::new("Deactivate"),
+            )
+            .clicked()
+        {
             self.retire();
         }
         ui.label(&self.notice);
@@ -414,62 +449,93 @@ impl Panel {
         ));
         ui.separator();
         ui.heading("Observed ECUs");
-        egui::ScrollArea::vertical().id_salt("j1939-ecus").max_height(240.0).show(ui, |ui| {
-            egui::Grid::new("j1939-ecu-grid").striped(true).show(ui, |ui| {
-                for title in ["SA", "NAME (last claim)", "Evidence", "DM1", "DM2"] {
-                    ui.strong(title);
-                }
-                ui.end_row();
-                for (&address, row) in &self.view.rows {
-                    ui.selectable_value(&mut self.selected, address, address.to_string());
-                    ui.label(row.claim.map_or_else(|| "Unknown".into(), |claim| format!("0x{:016X}", claim.name.0)));
-                    ui.label(match row.claim {
-                        Some(claim) if claim.uncertain => "Uncertain",
-                        Some(claim) if claim.contested => "Contested",
-                        Some(_) => "Observed",
-                        None => "No claim observed",
+        egui::ScrollArea::vertical()
+            .id_salt("j1939-ecus")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                egui::Grid::new("j1939-ecu-grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for title in ["SA", "NAME (last claim)", "Evidence", "DM1", "DM2"] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for (&address, row) in &self.view.rows {
+                            ui.selectable_value(&mut self.selected, address, address.to_string());
+                            ui.label(row.claim.map_or_else(
+                                || "Unknown".into(),
+                                |claim| format!("0x{:016X}", claim.name.0),
+                            ));
+                            ui.label(match row.claim {
+                                Some(claim) if claim.uncertain => "Uncertain",
+                                Some(claim) if claim.contested => "Contested",
+                                Some(_) => "Observed",
+                                None => "No claim observed",
+                            });
+                            ui.label(
+                                row.active
+                                    .as_ref()
+                                    .map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()),
+                            );
+                            ui.label(
+                                row.previous
+                                    .as_ref()
+                                    .map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()),
+                            );
+                            ui.end_row();
+                        }
                     });
-                    ui.label(row.active.as_ref().map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()));
-                    ui.label(row.previous.as_ref().map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()));
-                    ui.end_row();
-                }
             });
-        });
         ui.separator();
         ui.heading(format!("Diagnostics — SA {}", self.selected));
         let Some(row) = self.view.rows.get(&self.selected) else {
             ui.label("Select an observed ECU.");
             return;
         };
-        egui::ScrollArea::vertical().id_salt("j1939-dtcs").max_height(360.0).show(ui, |ui| {
-            for (label, list) in [("DM1 — active", &row.active), ("DM2 — previously active", &row.previous)] {
-                ui.strong(label);
-                let Some(list) = list else {
-                    ui.label("No list observed.");
-                    continue;
-                };
-                ui.label(format!(
-                    "{} | event {} | NAME {:?} | lamps 0x{:02X} | flash 0x{:02X}",
-                    if list.uncertain { "Uncertain" } else { "Last observed" },
-                    list.sequence, list.name, list.lamps, list.flash
-                ));
-                egui::Grid::new(label).striped(true).show(ui, |ui| {
-                    for title in ["SPN", "FMI", "Occurrence"] {
-                        ui.strong(title);
-                    }
-                    ui.end_row();
-                    for dtc in list.dtcs.iter() {
-                        ui.label(dtc.spn.to_string());
-                        ui.label(dtc.fmi.to_string());
-                        ui.label(dtc.occurrence_count.map_or_else(|| "N/A".into(), |count| count.to_string()));
+        egui::ScrollArea::vertical()
+            .id_salt("j1939-dtcs")
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for (label, list) in [
+                    ("DM1 — active", &row.active),
+                    ("DM2 — previously active", &row.previous),
+                ] {
+                    ui.strong(label);
+                    let Some(list) = list else {
+                        ui.label("No list observed.");
+                        continue;
+                    };
+                    ui.label(format!(
+                        "{} | event {} | NAME {:?} | lamps 0x{:02X} | flash 0x{:02X}",
+                        if list.uncertain {
+                            "Uncertain"
+                        } else {
+                            "Last observed"
+                        },
+                        list.sequence,
+                        list.name,
+                        list.lamps,
+                        list.flash
+                    ));
+                    egui::Grid::new(label).striped(true).show(ui, |ui| {
+                        for title in ["SPN", "FMI", "Occurrence"] {
+                            ui.strong(title);
+                        }
                         ui.end_row();
-                    }
-                });
-            }
-        });
+                        for dtc in list.dtcs.iter() {
+                            ui.label(dtc.spn.to_string());
+                            ui.label(dtc.fmi.to_string());
+                            ui.label(
+                                dtc.occurrence_count
+                                    .map_or_else(|| "N/A".into(), |count| count.to_string()),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                }
+            });
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -484,14 +550,19 @@ mod tests {
             provider::{CaptureProviders, ProviderId},
             FlushClock, SessionConfig,
         },
-        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
     };
 
     const SOURCE: SourceId = SourceId::new(1);
 
     fn event(sequence: u64, id: u32, bytes: &[u8]) -> Observed<CanFrame> {
         Observed {
-            id: RawEventId { source: SOURCE, sequence },
+            id: RawEventId {
+                source: SOURCE,
+                sequence,
+            },
             channel: ChannelId::new(0),
             direction: EventDirection::Rx,
             timestamp: EventTimestamp::new(
@@ -527,7 +598,8 @@ mod tests {
             source: SOURCE,
             channel: ChannelId::new(0),
             max_transfers: 2,
-        }).unwrap();
+        })
+        .unwrap();
         let claim = event(0, 0x18eeff01, &42_u64.to_le_bytes());
         let dm1 = event(1, 0x18feca01, &[0, 0xff, 1, 0, 3, 1, 0xff, 0xff]);
         monitor.observe(&claim, Duration::ZERO).unwrap();
@@ -536,7 +608,13 @@ mod tests {
         let first = output.lock().unwrap().clone();
         let first = first.rows[&1].active.as_ref().unwrap();
         monitor.note_loss_through(2);
-        sink.batch(&monitor, Report { dropped: 1, ..Report::default() });
+        sink.batch(
+            &monitor,
+            Report {
+                dropped: 1,
+                ..Report::default()
+            },
+        );
         let second = output.lock().unwrap().clone();
         let second = second.rows[&1].active.as_ref().unwrap();
         assert!(Arc::ptr_eq(&first.dtcs, &second.dtcs));
@@ -561,18 +639,32 @@ mod tests {
         );
         let project = service.open_project(&[SOURCE]).unwrap();
         let client = service
-            .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
             .unwrap();
-        service.grant(
-            client,
-            Scope::Project(project),
-            Permission::StartCapture(ProviderId::VirtualCan),
-        ).unwrap();
-        let Reply::Started(session) = service.dispatch(
-            client,
-            SERVICE_VERSION,
-            Command::StartCapture { project, provider: ProviderId::VirtualCan },
-        ).unwrap() else { panic!("expected virtual capture"); };
+        service
+            .grant(
+                client,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected virtual capture");
+        };
         let Some(StartedProvider::Can(capture)) = service.capture(session) else {
             panic!("expected CAN capture");
         };
@@ -600,7 +692,11 @@ mod tests {
         }
         wait(|| {
             panel.poll(&ctx, Some(live.clone()));
-            panel.view.rows.get(&1).is_some_and(|row| row.active.is_some())
+            panel
+                .view
+                .rows
+                .get(&1)
+                .is_some_and(|row| row.active.is_some())
         });
         assert_eq!(panel.view.rows[&1].active.as_ref().unwrap().dtcs[0].spn, 1);
         // Project/capture replacement must clear old evidence before the

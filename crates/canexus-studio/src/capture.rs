@@ -2106,8 +2106,7 @@ fn run(
         }
         _ => 0,
     };
-    let headroom =
-        (CAPTURE_QUEUE_BATCHES
+    let headroom = (CAPTURE_QUEUE_BATCHES
         + 2
         + J1939_QUEUE_BATCHES
         + 1
@@ -2115,7 +2114,7 @@ fn run(
         + relay_batches
         + RECORDING_HEADROOM_BATCHES)
         .checked_mul(batch_bytes)
-            .ok_or("Capture queue headroom overflow")?;
+        .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)
