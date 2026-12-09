@@ -1507,6 +1507,15 @@ mod tests {
     }
 
     #[test]
+    fn typed_buffer_budget_is_validated_before_consuming() {
+        assert_eq!(binary_wait_limit(128, 1167), Err("invalid_byte_budget"));
+        assert_eq!(binary_wait_limit(128, 1168), Ok(1));
+        assert_eq!(binary_wait_limit(128, 1312), Ok(2));
+        assert_eq!(binary_wait_limit(128, MAX_RESPONSE_BYTES), Ok(128));
+        assert_eq!(binary_wait_limit(128, MAX_RESPONSE_BYTES + 1), Err("invalid_byte_budget"));
+    }
+
+    #[test]
     fn wait_page_byte_budget_is_bounded_before_dequeue() {
         use crate::can::CanFrameFlags;
         use crate::event::RawEventId;
