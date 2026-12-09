@@ -30,13 +30,19 @@ use canexus_core::{
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
-    trace_spill::{GapReason, SpillConfig, SpillGap, SpillQuery, SpilledPage, TraceSpill},
+    trace_spill::{
+        GapReason, SpillConfig, SpillGap, SpillPhase, SpillQuery, SpillStats, SpilledPage, TraceSpill,
+    },
     SourceId,
 };
 
 const SOURCE: SourceId = SourceId::new(7);
 const DOMAIN: ClockDomainId = ClockDomainId::new(9);
 const WAIT: Duration = Duration::from_secs(10);
+// Concurrent disk-heavy fixtures can take longer to seal and read back
+// every segment on shared Windows CI runners. This is a correctness wait,
+// not a throughput or production stop-latency target.
+const SPILL_DRAIN_WAIT: Duration = Duration::from_secs(60);
 const IDS: [u32; 4] = [0x100, 0x200, 0x300, 0x400];
 const BATCH_EVENTS: usize = 8;
 const BATCHES: u64 = 400;
@@ -210,6 +216,14 @@ fn recorder(root: &TempRoot, filter: CanRecordingFilter) -> RollingRecorder {
     .unwrap()
 }
 
+fn drain_spill(spill: &TraceSpill) -> SpillStats {
+    let stats = spill.stop(SPILL_DRAIN_WAIT);
+    assert!(!stats.stop_timed_out, "spill drain timed out: {stats:?}");
+    assert_eq!(stats.phase, SpillPhase::Stopped, "{stats:?}");
+    assert_eq!(stats.queued_batches, 0, "{stats:?}");
+    stats
+}
+
 /// RAM history plus optional spill: the Trace data path under test.
 struct Trace {
     history: TraceHistory<CanFrame>,
@@ -309,8 +323,7 @@ fn on_off_spills_older_pages_and_writes_no_recording() {
     }
     let evicted = trace.history.stats().evicted_events;
     assert!(evicted > 0);
-    let stopped = trace.spill.as_ref().unwrap().stop(WAIT);
-    assert!(!stopped.stop_timed_out);
+    let stopped = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!(stopped.written_events, evicted);
     assert_eq!(stopped.dropped_batches + stopped.failed_batches, 0);
     assert!(stopped.segments > 1);
@@ -401,7 +414,7 @@ fn on_on_recording_filter_does_not_filter_trace_and_cache_clear_keeps_recording(
     assert!(recorded.iter().all(|row| row.id.sequence < half * 8));
 
     // The Trace (spill + RAM) still contains every other ID.
-    let stopped = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stopped = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!(stopped.written_events, trace.history.stats().evicted_events);
     let (spilled, gaps) = trace.spilled_rows();
     assert!(gaps.is_empty());
@@ -435,7 +448,7 @@ fn quota_eviction_is_bounded_and_reported_as_gaps() {
         trace.append(&data);
     }
     let evicted = trace.history.stats().evicted_events;
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert!(stats.bytes <= quota);
     assert!(stats.quota_evicted_segments > 0);
     let on_disk: u64 = cache_pcapng(&root)
@@ -480,7 +493,7 @@ fn spill_destination_failure_is_counted_and_recording_is_unaffected() {
     }
     assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
     recorder.publish_completion().unwrap();
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
 
     // Spill service reports its own failure; capture was never blocked.
     assert_eq!(stats.failed_events, trace.history.stats().evicted_events);
@@ -529,7 +542,7 @@ fn recording_destination_failure_is_reported_and_spill_is_unaffected() {
         RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
     );
     let evicted = trace.history.stats().evicted_events;
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!(stats.written_events, evicted);
     assert_eq!((stats.write_errors, stats.failed_batches), (0, 0));
     let (rows, gaps) = trace.spilled_rows();
@@ -564,7 +577,7 @@ fn full_queue_drops_without_blocking_and_reports_loss() {
         2 * BATCH_EVENTS as u64 * size_of::<Observed<CanFrame>>() as u64
     );
     spill.set_paused(false);
-    let stats = spill.stop(WAIT);
+    let stats = drain_spill(&spill);
     assert_eq!(stats.queued_event_bytes, 0);
     assert_eq!(stats.dropped_batches, refused);
     assert_eq!(stats.written_batches, accepted);
@@ -644,7 +657,7 @@ fn two_instances_share_a_cache_directory_without_interference() {
     let second = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
     assert_ne!(first.directory(), second.directory());
     first.sink().submit(batch(0)).unwrap();
-    first.stop(WAIT);
+    drain_spill(&first);
     // Starting a third instance must not touch the others' files.
     let third = TraceSpill::start(spill_config(&root, 4 << 20)).unwrap();
     let page = first
@@ -731,7 +744,7 @@ fn recording_storage_full_mid_stream_is_reported_and_spill_and_trace_continue() 
         RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
     );
     let evicted = trace.history.stats().evicted_events;
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!(stats.written_events, evicted);
     assert_eq!((stats.write_errors, stats.storage_full_errors), (0, 0));
     let (rows, gaps) = trace.spilled_rows();
@@ -776,7 +789,7 @@ fn rolling_recording_failure_after_closed_segment_keeps_it_intact() {
 
     // Trace capture and its spill saw every event regardless.
     let evicted = trace.history.stats().evicted_events;
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!((stats.written_events, stats.write_errors), (evicted, 0));
 }
 
@@ -855,7 +868,7 @@ fn real_volume_pcapng_failure_preserves_sealed_segments_and_healthy_trace() {
     volume.release();
 
     let evicted = trace.history.stats().evicted_events;
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert_eq!((stats.written_events, stats.write_errors), (evicted, 0));
     let (rows, gaps) = trace.spilled_rows();
     assert!(gaps.is_empty());
@@ -920,7 +933,7 @@ fn real_volume_cache_failure_recovers_without_interrupting_recording() {
     let recorded = read_recording(&healthy.recording());
     assert_eq!(recorded.len() as u64, total_events());
     assert_contiguous(&recorded, 0);
-    let stats = trace.spill.as_ref().unwrap().stop(WAIT);
+    let stats = drain_spill(trace.spill.as_ref().unwrap());
     assert!(stats.written_events > failed.written_events);
     assert!(stats.storage_full_errors >= failed.storage_full_errors);
     let (_, gaps) = trace.spilled_rows();
@@ -1080,7 +1093,7 @@ fn native_mdf4_four_storage_modes_preserve_independent_history_and_recording() {
         let ram = trace.ram_rows();
         assert_contiguous(&ram, total_events() - ram.len() as u64);
         if let Some(spill) = &trace.spill {
-            let stats = spill.stop(WAIT);
+            let stats = drain_spill(spill);
             assert_eq!(stats.written_events, trace.history.stats().evicted_events);
             assert_eq!(stats.dropped_events + stats.failed_events, 0);
             let (mut rows, gaps) = trace.spilled_rows();

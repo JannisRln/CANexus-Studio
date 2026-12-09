@@ -127,6 +127,7 @@ pub enum Outcome {
     Read(Observation),
     WritePrepared,
     Written,
+    Daq(super::daq::Reply),
     Rejected { command: CommandKind, code: u8 },
     Unsolicited(UnsolicitedKind),
 }
@@ -142,6 +143,7 @@ impl From<Event<'_>> for Outcome {
             Event::Read(observation) => Self::Read(observation),
             Event::WritePrepared => Self::WritePrepared,
             Event::Written => Self::Written,
+            Event::Daq(reply) => Self::Daq(reply),
             Event::Rejected { command, code } => Self::Rejected { command, code },
             Event::Unsolicited { kind, .. } => Self::Unsolicited(kind),
         }
