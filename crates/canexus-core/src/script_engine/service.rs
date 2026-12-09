@@ -5,7 +5,7 @@
 
 use super::{
     preparation::{PreparationPhase, PreparationRevision, PrepareLaunch},
-    LaunchApproval, ScriptEngine, ScriptError, ScriptState, MAX_SCRIPT_SESSIONS,
+    LaunchApproval, ScriptEngine, ScriptError, ScriptState, TestLaunch, MAX_SCRIPT_SESSIONS,
 };
 use crate::{
     app_service::{AppService, ProjectHandle, SessionHandle},
@@ -13,7 +13,7 @@ use crate::{
     script_ipc::ScriptAccess,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -85,6 +85,7 @@ pub struct ScriptService {
     engine: ScriptEngine,
     application: Arc<Mutex<AppService>>,
     entries: BTreeMap<u64, Entry>,
+    manual: BTreeSet<u64>,
     active: Option<SessionHandle>,
     stopped: bool,
 }
@@ -98,6 +99,7 @@ impl ScriptService {
             engine: ScriptEngine::default(),
             application,
             entries: BTreeMap::new(),
+            manual: BTreeSet::new(),
             active: None,
             stopped: false,
         }
@@ -108,10 +110,10 @@ impl ScriptService {
         if self.active.is_some() || self.stopped {
             return Err(ScriptServiceError::InvalidState);
         }
-        if self.entries.contains_key(&id) {
+        if self.entries.contains_key(&id) || self.manual.contains(&id) {
             return Err(ScriptServiceError::Duplicate);
         }
-        if self.entries.len() >= MAX_SCRIPT_SESSIONS {
+        if self.entries.len() + self.manual.len() >= MAX_SCRIPT_SESSIONS {
             return Err(ScriptServiceError::Capacity);
         }
         self.entries.insert(
@@ -122,6 +124,90 @@ impl ScriptService {
                 state: Readiness::Pending,
             },
         );
+        Ok(())
+    }
+
+    fn validate_manual(&self, id: u64, access: &ScriptAccess) -> Result<(), ScriptServiceError> {
+        if self.stopped {
+            return Err(ScriptServiceError::InvalidState);
+        }
+        if access.project != self.project
+            || !Arc::ptr_eq(&access.service, &self.application)
+            || access
+                .session
+                .is_some_and(|session| session.project() != self.project)
+            || self
+                .active
+                .is_some_and(|active| access.session.is_some_and(|session| session != active))
+        {
+            return Err(ScriptServiceError::InvalidScope);
+        }
+        if self.entries.contains_key(&id) || self.manual.contains(&id) {
+            return Err(ScriptServiceError::Duplicate);
+        }
+        if self.entries.len() + self.manual.len() >= MAX_SCRIPT_SESSIONS {
+            return Err(ScriptServiceError::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Launch an explicitly approved manual SDK script using the same project
+    /// identity, application service and worker budget as prepared scripts.
+    pub fn start_sdk(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        access: ScriptAccess,
+    ) -> Result<u32, ScriptServiceError> {
+        self.validate_manual(id, &access)?;
+        let pid = self
+            .engine
+            .start_sdk(id, project, script, interpreter, approval, access)
+            .map_err(ScriptServiceError::Worker)?;
+        self.manual.insert(id);
+        Ok(pid)
+    }
+
+    /// Discover or run test functions through the same bounded supervisor.
+    pub fn start_tests(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        launch: TestLaunch,
+    ) -> Result<u32, ScriptServiceError> {
+        self.validate_manual(id, &launch.access)?;
+        let pid = self
+            .engine
+            .start_tests(id, project, script, interpreter, approval, launch)
+            .map_err(ScriptServiceError::Worker)?;
+        self.manual.insert(id);
+        Ok(pid)
+    }
+
+    /// Poll one worker on the control thread, enforcing its lifecycle fences.
+    pub fn poll(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        self.engine.poll(id)
+    }
+
+    /// Cancel one worker without stopping capture or other workers.
+    pub fn stop(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        self.engine.stop(id)
+    }
+
+    /// Reclaim a finished manual or test worker. Prepared workers remain
+    /// registered until the measurement plan is reset.
+    pub fn remove_manual(&mut self, id: u64) -> Result<(), ScriptServiceError> {
+        if !self.manual.contains(&id) {
+            return Err(ScriptServiceError::UnknownScript);
+        }
+        self.engine.remove(id).map_err(ScriptServiceError::Worker)?;
+        self.manual.remove(&id);
         Ok(())
     }
 
@@ -301,6 +387,10 @@ impl ScriptService {
                 self.engine.remove(id).map_err(ScriptServiceError::Worker)?;
                 entry.started = false;
             }
+        }
+        let manual: Vec<_> = self.manual.iter().copied().collect();
+        for id in manual {
+            self.remove_manual(id)?;
         }
         self.entries.clear();
         self.stopped = false;
