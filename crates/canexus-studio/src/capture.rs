@@ -2006,8 +2006,23 @@ impl CaptureRuntime {
                     },
                 }
             }
-            // A signal change can restart the job (multiplexor change): that
-            // is a start and needs the same dispatch-time approval.
+            // Live edits retain their job but still require current endpoint approval.
+            TxCommand::Interactive(request) => {
+                let serial = request.serial;
+                let allowed = engine.interactive_channels(&request).and_then(|channels| {
+                    if channels.is_empty() {
+                        Ok(())
+                    } else {
+                        self.gate
+                            .check_start(&self.service.lock(), &channels)
+                            .map_err(canexus_core::transmit::interactive::InteractiveError::HostDenied)
+                    }
+                });
+                match allowed {
+                    Ok(()) => apply_command(hw, engine, TxCommand::Interactive(request), now),
+                    Err(error) => engine.refuse_interactive(serial, error),
+                }
+            }
             TxCommand::SetSignals { row, values } if engine.is_armed() => {
                 let approved = match engine.dbc_row_channel(row) {
                     Some(channel) => self.gate.check_start(&self.service.lock(), &[channel]),
@@ -2285,6 +2300,7 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
+    runtime.engine.bind_interactive(capture_runtime.handle.generation());
     // All channels have opened, the scheduler is empty and the capture
     // resources are ready. Never enable TX on a stopped or faulted startup.
     if target.can_arm() && !stop_flag.load(Ordering::Acquire) {
@@ -2757,6 +2773,7 @@ fn apply_safety_flags(
                 | TxCommand::SeqStart { .. }
                 | TxCommand::CanopenSdo(_)
                 | TxCommand::CanopenNmt(_)
+                | TxCommand::Interactive(_)
                 | TxCommand::Arm(true)
         ) {
             match bridge {
