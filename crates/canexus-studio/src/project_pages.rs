@@ -1578,11 +1578,11 @@ mod tests {
 
     #[test]
     fn named_trace_filter_groups_are_portable_and_mode_independent() {
-        use crate::trace_filter_groups::{DbcBinding, FilterKind, Target};
+        use crate::trace_filter_groups::{DbcBinding, Target};
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let mut view = TraceView::default();
-        let key = view.preferences.groups.add_group(FilterKind::Pass).unwrap();
+        let key = view.preferences.groups.groups[0].key;
         let target = Target {
             id: 0x123,
             extended: false,
