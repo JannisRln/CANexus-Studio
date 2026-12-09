@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use super::transmit::{EncodeError, TxLink};
 use super::{
-    decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, ReceiveError,
-    Receiver, SeparationTime,
+    decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, Reassembler,
+    ReceiveError, SeparationTime,
 };
-use crate::can::{CanFrame, CanId};
+use canexus_core::can::{CanFrame, CanId};
 
 /// Configuration for one receive transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,9 +103,9 @@ enum Phase {
 /// on capture loss. Input timestamps must use the same monotonic scheduler
 /// clock as confirmations. No authorization, retries or physical TX are
 /// provided. A completed message is not overwritten by later traffic.
-pub struct ActiveReceiver<'a> {
+pub struct ReceiveTransfer<B> {
     config: RxConfig,
-    receiver: Receiver<'a>,
+    receiver: Reassembler<B>,
     cts: CanFrame,
     overflow: CanFrame,
     phase: Phase,
@@ -113,13 +113,16 @@ pub struct ActiveReceiver<'a> {
     index: u32,
 }
 
-impl<'a> ActiveReceiver<'a> {
+/// Compatibility alias for an active receiver borrowing the caller's buffer.
+pub type ActiveReceiver<'a> = ReceiveTransfer<&'a mut [u8]>;
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> ReceiveTransfer<B> {
     /// Validates configuration and pre-encodes both possible FC frames.
     ///
     /// The buffer is the exact maximum accepted payload size. A zero-capacity
     /// buffer or zero timeout is invalid. No frame is proposed on construction.
-    pub fn new(config: RxConfig, buffer: &'a mut [u8], now: Duration) -> Result<Self, RxError> {
-        if buffer.is_empty()
+    pub fn new(config: RxConfig, buffer: B, now: Duration) -> Result<Self, RxError> {
+        if buffer.as_ref().is_empty()
             || config.flow_timeout.is_zero()
             || config.consecutive_timeout.is_zero()
         {
@@ -143,7 +146,7 @@ impl<'a> ActiveReceiver<'a> {
             .map_err(RxError::Encode)?;
         Ok(Self {
             config,
-            receiver: Receiver::new(config.data_id, config.data_addressing, buffer),
+            receiver: Reassembler::new(config.data_id, config.data_addressing, buffer),
             cts,
             overflow,
             phase: Phase::Ready,
