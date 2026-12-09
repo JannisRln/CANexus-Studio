@@ -163,7 +163,6 @@ type ChannelSaveResult = (
     Result<WorkspaceSaveOutcome, String>,
 );
 
-/// State of the project control.
 /// Bounded shared history of edits to the portable channel draft.
 #[derive(Default)]
 struct ChannelHistory {
@@ -198,6 +197,7 @@ impl ChannelHistory {
     }
 }
 
+/// State of the project control.
 pub struct ProjectUi {
     path_text: String,
     creating: bool,
@@ -975,7 +975,9 @@ impl ProjectUi {
     fn channel_overview(&self, ui: &mut egui::Ui) -> Option<String> {
         use crate::channel_map_ui::StateLabel;
 
-        let id = ui.id().with("measurement-channel-selection");
+        let id = ui
+            .id()
+            .with(("measurement-channel-selection", self.watch_generation));
         let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
         if selected
             .as_ref()
@@ -1031,7 +1033,7 @@ impl ProjectUi {
                     };
                     let response = ui.label(status);
                     if let Some(row) = row {
-                        response.on_hover_text(&row.detail);
+                        let _ = response.on_hover_text(&row.detail);
                     }
                     ui.end_row();
                 }
