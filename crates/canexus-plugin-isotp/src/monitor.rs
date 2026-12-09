@@ -9,8 +9,8 @@ use std::{collections::HashMap, time::Duration};
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
-    protocol_plugin::{Error as HostError, Handle, OpenError, Registry, CONTRACT_VERSION},
     plugin_host::capture::{Batch, Delivery},
+    protocol_plugin::{Error as HostError, Handle, OpenError, Registry, CONTRACT_VERSION},
     session::{CaptureBatch, Generation, SubscriptionId},
     time::EventTimestamp,
     SourceId,
@@ -64,7 +64,10 @@ pub enum ResetReason {
     /// Explicit capture/consumer loss reported by the owner.
     CaptureLoss,
     /// A source-local sequence was skipped.
-    SequenceGap { previous: u64, next: u64 },
+    SequenceGap {
+        previous: u64,
+        next: u64,
+    },
     Timeout,
     /// Owner requested stop or detach.
     Stopped,
@@ -160,7 +163,9 @@ impl Monitor {
             if config.capacity == 0 || config.capacity > MAX_PAYLOAD || config.timeout.is_zero() {
                 return Err(Error::InvalidLimits);
             }
-            total = total.checked_add(config.capacity).ok_or(Error::PayloadBudget)?;
+            total = total
+                .checked_add(config.capacity)
+                .ok_or(Error::PayloadBudget)?;
             if total > payload_budget {
                 return Err(Error::PayloadBudget);
             }
@@ -205,7 +210,12 @@ impl Monitor {
                 last_data: Duration::ZERO,
             });
             index.insert(
-                (config.channel, config.direction, config.id, prefix(config.addressing)),
+                (
+                    config.channel,
+                    config.direction,
+                    config.id,
+                    prefix(config.addressing),
+                ),
                 i,
             );
         }
@@ -315,7 +325,9 @@ impl Monitor {
         if !self.closed {
             self.reset_all(ResetReason::Stopped, &mut emit)?;
             for stream in &self.streams {
-                self.registry.close(stream.handle).map_err(Error::Registry)?;
+                self.registry
+                    .close(stream.handle)
+                    .map_err(Error::Registry)?;
             }
             self.streams.clear();
             self.index.clear();
@@ -449,7 +461,8 @@ impl Monitor {
         let normal = (event.channel, event.direction, id, None);
         let selected = self.index.get(&normal).or_else(|| {
             let address = *event.value.data().first()?;
-            self.index.get(&(event.channel, event.direction, id, Some(address)))
+            self.index
+                .get(&(event.channel, event.direction, id, Some(address)))
         });
         let Some(i) = selected.copied() else {
             return Ok(());
@@ -478,7 +491,11 @@ impl Monitor {
             }
             Ok(Outcome::Complete { interrupted, .. }) => {
                 let previous = stream.first.take();
-                Some(if interrupted { current } else { previous.unwrap_or(current) })
+                Some(if interrupted {
+                    current
+                } else {
+                    previous.unwrap_or(current)
+                })
             }
             Ok(Outcome::FlowControl(_)) => None,
             Err(_) => {
