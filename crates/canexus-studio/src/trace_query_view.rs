@@ -233,6 +233,9 @@ struct Cached {
     generation: u64,
     page: usize,
     rows: Arc<PageRows>,
+    summary: QueryState,
+    gaps: Arc<[SpillGap]>,
+    newest_sequence: Option<u64>,
 }
 
 /// Rows and display state of a finished page.
@@ -494,11 +497,7 @@ impl ViewQuery {
         let (true, Some(shown)) = (current, &self.shown) else {
             return 0;
         };
-        match (snapshot.newest, shown.result.newest_sequence) {
-            (Some(now), Some(then)) => now.saturating_sub(then),
-            (Some(now), None) => now.saturating_add(1),
-            _ => 0,
-        }
+        newer_events_since(snapshot.newest, shown.result.newest_sequence)
     }
 
     fn start(
@@ -615,16 +614,19 @@ impl ViewQuery {
             match job.receiver.try_recv() {
                 Ok(Ok(rows)) => {
                     let job = self.page_job.take().expect("polled job");
-                    if self
+                    if let Some(shown) = self
                         .shown
                         .as_ref()
-                        .is_some_and(|shown| shown.generation == job.generation)
+                        .filter(|shown| shown.generation == job.generation && shown.key == *key)
                     {
                         self.cached = Some(Cached {
                             key: key.clone(),
                             generation: job.generation,
                             page: job.page,
                             rows: Arc::new(rows),
+                            summary: result_summary(shown, job.page),
+                            gaps: Arc::clone(&shown.gaps),
+                            newest_sequence: shown.result.newest_sequence,
                         });
                     }
                 }
@@ -706,11 +708,39 @@ impl ViewQuery {
         input: &SyncInput<'_>,
         live: bool,
     ) {
-        let mut state = QueryState {
-            auto_refresh: live && (input.mode == TraceMode::Fixed || input.follow_tail),
-            ..QueryState::default()
-        };
+        let mut state = QueryState::default();
         let current = self.shown.as_ref().filter(|shown| shown.key == *key);
+        let mut events = Arc::default();
+        let mut stats: Arc<[RowStat]> = Arc::default();
+        let mut gaps: Arc<[SpillGap]> = Arc::default();
+        if let Some(shown) = current {
+            // A live refresh may change the tail page number. Keep the last
+            // materialised page and its own summary until the replacement is
+            // complete. Never pair old rows with a newer index's counters.
+            let cached = self.cached.as_ref().filter(|cached| {
+                cached.key == *key
+                    && (cached.page == self.page
+                        || (input.follow_tail && cached.generation != shown.generation))
+            });
+            if let Some(cached) = cached {
+                state = cached.summary.clone();
+                state.newer_events =
+                    newer_events_since(snapshot.newest, cached.newest_sequence);
+                events = Arc::clone(&cached.rows.events);
+                stats = Arc::clone(&cached.rows.stats);
+                gaps = Arc::clone(&cached.gaps);
+                state.released = cached.rows.released;
+                state.released_range = cached.rows.released_range;
+                state.loading_page =
+                    cached.generation != shown.generation || cached.page != self.page;
+            } else {
+                state = result_summary(shown, self.page);
+                state.newer_events = self.newer_events(snapshot, true);
+                gaps = Arc::clone(&shown.gaps);
+                state.loading_page = true;
+            }
+        }
+        state.auto_refresh = live && (input.mode == TraceMode::Fixed || input.follow_tail);
         if let Some(running) = &self.running {
             state.searching = Some(running.progress.fraction());
             state.refreshing = running.refresh && current.is_some();
@@ -720,39 +750,6 @@ impl ViewQuery {
                 state.error = Some(message.clone());
             }
         }
-        let mut events = Arc::default();
-        let mut stats: Arc<[RowStat]> = Arc::default();
-        let mut gaps: Arc<[SpillGap]> = Arc::default();
-        if let Some(shown) = current {
-            let result = &shown.result;
-            state.total_matches = result.total_matches;
-            state.truncated_at = result.truncated().then_some(result.max_results);
-            state.newer_events = self.newer_events(snapshot, true);
-            state.notes = result.notes.clone().into();
-            state.memory_bytes = result.memory_bytes;
-            state.peak_bytes = result.peak_bytes;
-            state.kept_last = result.kept_last;
-            state.scanned = result.scanned_events;
-            state.page = self.page;
-            state.pages = result.entries.len().div_ceil(ROW_LIMIT).max(1);
-            state.from = (self.page * ROW_LIMIT).min(result.entries.len());
-            state.to = ((self.page + 1) * ROW_LIMIT).min(result.entries.len());
-            gaps = Arc::clone(&shown.gaps);
-            match self
-                .cached
-                .as_ref()
-                .filter(|cached| cached.key == *key && cached.page == self.page)
-            {
-                Some(cached) => {
-                    events = Arc::clone(&cached.rows.events);
-                    stats = Arc::clone(&cached.rows.stats);
-                    state.released = cached.rows.released;
-                    state.released_range = cached.rows.released_range;
-                    state.loading_page = cached.generation != shown.generation;
-                }
-                None => state.loading_page = true,
-            }
-        }
         snapshot.gaps[index] = gaps;
         if index == 0 {
             snapshot.rows = events;
@@ -760,6 +757,33 @@ impl ViewQuery {
             snapshot.comparison_rows = events;
         }
         snapshot.query[index] = Some(Arc::new(QueryView { stats, state }));
+    }
+}
+
+/// Metadata that belongs to a materialised page, not to a later index.
+fn result_summary(shown: &Shown, page: usize) -> QueryState {
+    let result = &shown.result;
+    QueryState {
+        total_matches: result.total_matches,
+        truncated_at: result.truncated().then_some(result.max_results),
+        notes: result.notes.clone().into(),
+        memory_bytes: result.memory_bytes,
+        peak_bytes: result.peak_bytes,
+        kept_last: result.kept_last,
+        scanned: result.scanned_events,
+        page,
+        pages: result.entries.len().div_ceil(ROW_LIMIT).max(1),
+        from: (page * ROW_LIMIT).min(result.entries.len()),
+        to: ((page + 1) * ROW_LIMIT).min(result.entries.len()),
+        ..QueryState::default()
+    }
+}
+
+fn newer_events_since(now: Option<u64>, then: Option<u64>) -> u64 {
+    match (now, then) {
+        (Some(now), Some(then)) => now.saturating_sub(then),
+        (Some(now), None) => now.saturating_add(1),
+        _ => 0,
     }
 }
 
@@ -1202,6 +1226,49 @@ mod tests {
         assert_eq!(view.generation(), 2);
         assert_eq!((state.total_matches, state.newer_events), (3_500, 0));
         assert!(!state.refreshing);
+    }
+
+    #[test]
+    fn following_refresh_keeps_the_old_page_until_the_new_tail_is_ready() {
+        let count = ROW_LIMIT as u64;
+        let worker = Worker::start(count);
+        let controls = id_filter("100..10C");
+        let input = SyncInput {
+            follow_tail: true,
+            ..input(&controls, TraceMode::Chronological)
+        };
+        let mut view = ViewQuery::default();
+        let initial = settle(&mut view, &worker.snapshot(count - 1), 0, &input);
+        assert_eq!(initial.rows.len(), ROW_LIMIT);
+
+        worker.extra.store(1, Ordering::Relaxed);
+        worker.wait_for(ROW_LIMIT + 1);
+        let newer = worker.snapshot(count);
+        let mut replacement = ViewQuery::default();
+        let finished = settle(&mut replacement, &newer, 0, &input);
+        assert_eq!(finished.rows.len(), 1);
+        // Model the deterministic interval between index completion and page
+        // materialisation, without depending on worker thread scheduling.
+        let mut shown = replacement.shown.take().unwrap();
+        shown.generation = view.generation + 1;
+        view.shown = Some(shown);
+        view.page = 1;
+        let key = view.spec_key(&input);
+        let mut loading = newer.clone();
+        view.place(&key, &mut loading, 0, &input, true);
+        let state = &loading.query[0].as_ref().unwrap().state;
+        assert!(state.loading_page);
+        assert!(Arc::ptr_eq(&loading.rows, &initial.rows));
+        assert_eq!((state.page, state.total_matches, state.newer_events), (0, count, 1));
+
+        let mut cached = replacement.cached.take().unwrap();
+        cached.generation = view.generation + 1;
+        view.cached = Some(cached);
+        view.place(&key, &mut loading, 0, &input, true);
+        let state = &loading.query[0].as_ref().unwrap().state;
+        assert!(!state.loading_page);
+        assert_eq!((state.page, state.total_matches, state.newer_events), (1, count + 1, 0));
+        assert!(Arc::ptr_eq(&loading.rows, &finished.rows));
     }
 
     #[test]

@@ -276,7 +276,6 @@ pub(crate) fn toolbar(
     view: &mut BusEventView,
     mode: TraceMode,
     comparison: bool,
-    lost: u64,
 ) {
     let fixed = mode == TraceMode::Fixed;
     let response = ui.add_enabled(
@@ -301,6 +300,10 @@ pub(crate) fn toolbar(
     if response.clicked() {
         view.show = !view.show;
     }
+}
+
+/// Displays bus-event loss independently of the toolbar's button geometry.
+pub(crate) fn loss_status(ui: &mut egui::Ui, lost: u64) {
     if lost > 0 {
         ui.label(
             egui::RichText::new(format!("Bus events lost: {lost}"))

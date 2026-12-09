@@ -349,6 +349,10 @@ impl TraceTools {
         if button.clicked() {
             self.export.open = true;
         }
+    }
+
+    /// Draws changing selection and export feedback outside the toolbar.
+    pub(crate) fn status(&mut self, ui: &mut egui::Ui) {
         if !self.selection.is_empty() {
             ui.label(format!("{} selected", self.selection.len()));
         }
@@ -581,10 +585,10 @@ impl TraceTools {
             if ui.button("Next match").on_hover_text("F3").clicked() {
                 next = true;
             }
-            ui.label(search.count_label());
             if ui.button("Close search").on_hover_text("Esc").clicked() {
                 close = true;
             }
+            ui.label(search.count_label());
         });
         if close {
             self.search.close();
