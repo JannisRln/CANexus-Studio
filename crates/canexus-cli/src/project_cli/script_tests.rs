@@ -32,11 +32,12 @@ use canexus_core::{
 };
 
 pub(super) const HELP: &str = "\
-  canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> --trust-script
+  canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> [--trust-script]
     [--discover | --case NAME ...] [--virtual-can] [--format json|junit] [--suite-timeout-ms N] [--case-timeout-ms N]
     Explicitly execute trusted Python test_ functions; no implicit package install.
     CANexus opens only virtual fixtures. Python retains OS user privileges.
     --virtual-can supplies the fixed mixed Classic/FD fixture on virtual0 and virtual1.
+    --trust-script is mandatory for execution; discovery still needs a trusted local interpreter.
     --discover lists test functions without importing or executing the source (JSON only).
     --case selects exact names, repeatable; execution follows file order.
     Default deadlines: 300000 ms suite, 30000 ms case (case <= suite).
