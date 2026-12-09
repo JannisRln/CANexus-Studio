@@ -371,6 +371,13 @@ fn checked_metadata(path: &Path) -> Result<Metadata, Problem> {
     if is_link(&metadata) {
         return Err(Problem::Link);
     }
+    // Reject links and Windows junctions in the owner-selected path as well
+    // as the leaf. This remains a preflight, not a race-proof open primitive.
+    for ancestor in path.ancestors().skip(1).filter(|path| path.is_absolute()) {
+        if is_link(&fs::symlink_metadata(ancestor)?) {
+            return Err(Problem::Link);
+        }
+    }
     Ok(metadata)
 }
 
