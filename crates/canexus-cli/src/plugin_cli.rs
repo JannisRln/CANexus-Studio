@@ -1,7 +1,7 @@
 //! Owner-selected local package operations and diagnostics. No native code is loaded.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -127,11 +127,11 @@ fn operation(result: Result<(), String>) -> ExitCode {
     }
 }
 
-fn digest(argument: &OsString) -> Option<Sha256Digest> {
+fn digest(argument: &OsStr) -> Option<Sha256Digest> {
     Sha256Digest::parse(argument.to_str()?).ok()
 }
 
-fn version(argument: &OsString) -> Option<Version> {
+fn version(argument: &OsStr) -> Option<Version> {
     let mut parts = argument.to_str()?.split('.');
     let mut version = [0; 3];
     for component in &mut version {
