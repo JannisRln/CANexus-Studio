@@ -633,9 +633,9 @@ impl Client {
         self.project == scope.project()
             && match scope {
                 Scope::Project(_) => true,
-                Scope::Session(session) => self
-                    .plugin_measurement
-                    .is_none_or(|bound| bound == session),
+                Scope::Session(session) => {
+                    self.plugin_measurement.is_none_or(|bound| bound == session)
+                }
             }
     }
 
