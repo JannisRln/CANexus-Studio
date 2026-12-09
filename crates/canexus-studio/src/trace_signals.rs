@@ -35,7 +35,7 @@ pub(crate) const MAX_CHILD_LINES: usize = 64;
 /// Most signals listed by the Inspector for one frame.
 pub(crate) const MAX_INSPECTOR_SIGNALS: usize = 512;
 /// Height in points of a frame row and of a child line.
-pub(crate) const LINE_HEIGHT: f32 = 25.0;
+pub(crate) const LINE_HEIGHT: f32 = 22.0;
 
 /// Give every virtual line its own height budget. A centered horizontal
 /// scope otherwise inherits the entire remaining viewport and stretches
