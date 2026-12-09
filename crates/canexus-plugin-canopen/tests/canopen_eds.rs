@@ -206,6 +206,14 @@ fn eds_defaults_compile_and_decode_real_frame() {
     assert_eq!(decoded.evidence.event, observation.id);
     assert_eq!(decoded.evidence.timestamp, observation.timestamp);
     assert_eq!(decoded.revision, 42);
+
+    let mut activity = canexus_plugin_canopen::monitor::PdoActivity::default();
+    activity.observe(&observation, Duration::from_millis(10));
+    let decoded = activity.decode_latest(&mapping).unwrap().unwrap();
+    let values: Vec<_> = decoded.samples().map(|sample| sample.value).collect();
+    assert_eq!(values, [Value::Signed(-2), Value::Boolean(true)]);
+    assert_eq!(decoded.evidence.event, observation.id);
+    assert_eq!(decoded.evidence.observed_at, Duration::from_millis(10));
 }
 
 #[test]
