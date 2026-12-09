@@ -36,7 +36,8 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                 }];
                 for confirmed in [0, 1, 100_000] {
                     let mut rows = rows.clone();
-                    rows[0].status.confirmed = confirmed;
+                    rows[0].status.synthetic_confirmed = confirmed;
+                    rows[0].status.requested = confirmed;
                     let input = egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
