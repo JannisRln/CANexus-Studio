@@ -324,7 +324,9 @@ impl<T> HistoryProbe<T> {
         if state.closed {
             return Err(SequencePageError::Closed);
         }
-        state.pages.retain(|request| request.live.strong_count() != 0);
+        state
+            .pages
+            .retain(|request| request.live.strong_count() != 0);
         let live = reserve_ticket(&mut state.page_slots, MAX_PENDING_SEQUENCE_PAGES)
             .ok_or(SequencePageError::Busy)?;
         state.pages.push_back(SequencePageRequest {
@@ -367,7 +369,9 @@ impl<T> HistoryProbe<T> {
             let Some(mut state) = self.try_state() else {
                 return;
             };
-            state.pages.retain(|request| request.live.strong_count() != 0);
+            state
+                .pages
+                .retain(|request| request.live.strong_count() != 0);
             let count = state.pages.len().min(PAGES_PER_PASS);
             let requests: Vec<_> = state.pages.drain(..count).collect();
             self.shared
@@ -470,10 +474,8 @@ mod tests {
 
     #[test]
     fn capture_service_does_not_wait_for_request_lock() {
-        let history = TraceHistory::<u8>::new(
-            SourceId::new(1),
-            HistoryLimits::new(1024, 2, 1).unwrap(),
-        );
+        let history =
+            TraceHistory::<u8>::new(SourceId::new(1), HistoryLimits::new(1024, 2, 1).unwrap());
         let probe = HistoryProbe::new();
         let view = probe.request().unwrap();
         let page = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
