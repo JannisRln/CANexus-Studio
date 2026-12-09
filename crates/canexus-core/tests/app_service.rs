@@ -141,6 +141,59 @@ fn same_dispatcher_denies_every_origin_until_explicitly_granted() {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, ProviderId::VirtualCan);
         assert!(!providers[0].transmit);
+        if origin == Origin::Plugin {
+            // Plugins may discover and observe, but capture control belongs
+            // to the measurement owner even for project-scoped clients.
+            assert_eq!(
+                host.grant(
+                    client,
+                    Scope::Project(project),
+                    Permission::StartCapture(ProviderId::VirtualCan),
+                )
+                .unwrap_err()
+                .kind(),
+                ErrorKind::PermissionDenied
+            );
+            error(run(&mut host, client, command), ErrorKind::PermissionDenied);
+            let owner = connect(&mut host, project, Origin::Gui);
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let handle = start(&mut host, owner, project, ProviderId::VirtualCan);
+            assert_eq!(
+                host.grant(client, Scope::Session(handle), Permission::StopCapture)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied
+            );
+            error(
+                run(&mut host, client, Command::StopCapture(handle)),
+                ErrorKind::PermissionDenied,
+            );
+            error(
+                run(&mut host, client, Command::ReadHealth(handle)),
+                ErrorKind::PermissionDenied,
+            );
+            host.grant(client, Scope::Session(handle), Permission::ReadHealth)
+                .unwrap();
+            assert!(matches!(
+                run(&mut host, client, Command::ReadHealth(handle)).unwrap(),
+                Reply::Health(_)
+            ));
+            assert_eq!(host.audit().last().unwrap().origin, Some(origin));
+            host.grant(owner, Scope::Session(handle), Permission::StopCapture)
+                .unwrap();
+            assert!(matches!(
+                run(&mut host, owner, Command::StopCapture(handle)).unwrap(),
+                Reply::Stopped(_)
+            ));
+            host.disconnect(owner);
+            host.disconnect(client);
+            continue;
+        }
         host.grant(
             client,
             Scope::Project(project),
