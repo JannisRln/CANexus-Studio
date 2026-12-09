@@ -99,6 +99,7 @@ pub enum TrustError {
     MalformedStore,
     UnsupportedStore(u16),
     Unapproved,
+    UnresolvedDependencies,
     Resolve(ResolveError),
     Package(Problem),
 }
@@ -286,6 +287,12 @@ impl Store {
         package
             .check(requirement, target)
             .map_err(TrustError::Resolve)?;
+        // Until the common measurement owner consumes a complete plan and
+        // controls dependency activation, this legacy single-image path must
+        // not bypass the newly declared dependencies.
+        if !package.manifest().dependencies().is_empty() {
+            return Err(TrustError::UnresolvedDependencies);
+        }
         let pin = Pin::candidate(package, target)?;
         if !self.is_approved(&pin) {
             return Err(TrustError::Unapproved);
