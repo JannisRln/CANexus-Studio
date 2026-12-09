@@ -16,6 +16,64 @@ pub const NOMINAL_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 10_000..=1_000_
 /// Accepted CAN FD data-phase bitrate range in bit/s.
 pub const DATA_BITRATE_RANGE: std::ops::RangeInclusive<u32> = 10_000..=12_000_000;
 
+/// Whether a logical channel name is representable by schema v1.
+#[must_use]
+pub fn valid_channel_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CHANNEL_NAME_LEN
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Checks typed channel settings without serialization or filesystem access.
+///
+/// Returns the first invalid field, in logical channel name order. A CAN FD
+/// channel may omit its data bitrate in the portable schema; individual
+/// hardware backends can impose stricter readiness checks.
+pub fn validate_channel_definitions(
+    channels: &BTreeMap<String, ChannelDefinition>,
+) -> Result<(), String> {
+    if channels.len() > MAX_CHANNELS {
+        return Err(format!(
+            "channels: too many channels (maximum {MAX_CHANNELS})"
+        ));
+    }
+    for (name, channel) in channels {
+        if !valid_channel_name(name) {
+            return Err("channel names use 1-64 ASCII letters, digits, `_` or `-`".into());
+        }
+        if !NOMINAL_BITRATE_RANGE.contains(&channel.bitrate) {
+            return Err(format!(
+                "channels.{name}.bitrate: bitrate must be within 10000..=1000000 bit/s"
+            ));
+        }
+        if let Some(message) =
+            data_bitrate_problem(channel.kind, channel.bitrate, channel.data_bitrate)
+        {
+            return Err(format!("channels.{name}.data_bitrate: {message}"));
+        }
+    }
+    Ok(())
+}
+
+fn data_bitrate_problem(
+    kind: ChannelKind,
+    bitrate: u32,
+    data: Option<u32>,
+) -> Option<&'static str> {
+    let data = data?;
+    if kind == ChannelKind::Can {
+        Some("data_bitrate is only valid for type `canfd`")
+    } else if !DATA_BITRATE_RANGE.contains(&data) {
+        Some("data_bitrate must be within 10000..=12000000 bit/s")
+    } else if data < bitrate {
+        Some("data_bitrate must not be lower than bitrate")
+    } else {
+        None
+    }
+}
+
 fn schema_error(key_path: &str, message: &str) -> LoadError {
     LoadError::Schema {
         key_path: key_path.to_owned(),
@@ -181,12 +239,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             }
             for (name, value) in table {
                 let path = format!("channels.{name}");
-                let valid_name = !name.is_empty()
-                    && name.len() <= MAX_CHANNEL_NAME_LEN
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                if !valid_name {
+                if !valid_channel_name(name) {
                     diagnostics.push(Diagnostic::new(
                         Severity::Error,
                         DiagnosticCode::InvalidValue,
@@ -311,29 +364,59 @@ fn parse_channel(
     };
     let data_path = format!("{path}.data_bitrate");
     let data_bitrate = rate(fields, "data_bitrate", path, out)?;
-    if let Some(data) = data_bitrate {
-        let problem = if kind == ChannelKind::Can {
-            Some("data_bitrate is only valid for type `canfd`")
-        } else if !DATA_BITRATE_RANGE.contains(&data) {
-            Some("data_bitrate must be within 10000..=12000000 bit/s")
-        } else if data < bitrate {
-            Some("data_bitrate must not be lower than bitrate")
-        } else {
-            None
-        };
-        if let Some(message) = problem {
-            out.push(Diagnostic::new(
-                Severity::Error,
-                DiagnosticCode::InvalidBitrate,
-                data_path,
-                message,
-            ));
-            return None;
-        }
+    if let Some(message) = data_bitrate_problem(kind, bitrate, data_bitrate) {
+        out.push(Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::InvalidBitrate,
+            data_path,
+            message,
+        ));
+        return None;
     }
     Some(ChannelDefinition {
         kind,
         bitrate,
         data_bitrate,
     })
+}
+
+#[cfg(test)]
+mod channel_validation_tests {
+    use super::*;
+
+    #[test]
+    fn typed_validation_matches_portable_parser() {
+        for kind in [ChannelKind::Can, ChannelKind::CanFd] {
+            for bitrate in [0, 10_000, 500_000, 1_000_000, 1_000_001] {
+                for data_bitrate in [
+                    None,
+                    Some(0),
+                    Some(10_000),
+                    Some(2_000_000),
+                    Some(12_000_001),
+                ] {
+                    let channels = BTreeMap::from([(
+                        "Bus".into(),
+                        ChannelDefinition {
+                            kind,
+                            bitrate,
+                            data_bitrate,
+                        },
+                    )]);
+                    let text =
+                        ProjectDefinition::new("ecu".into(), BTreeMap::new(), channels.clone())
+                            .to_toml_string();
+                    let (parsed, diagnostics) = parse_definition(&text).unwrap();
+                    assert_eq!(
+                        validate_channel_definitions(&channels).is_ok(),
+                        diagnostics.is_empty() && parsed.channels == channels
+                    );
+                }
+            }
+        }
+        assert!(!valid_channel_name(""));
+        assert!(!valid_channel_name("bad name"));
+        assert!(!valid_channel_name(&"a".repeat(MAX_CHANNEL_NAME_LEN + 1)));
+        assert!(valid_channel_name("CAN_FD-2"));
+    }
 }

@@ -41,7 +41,10 @@ pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use elf_artifact::{ElfArtifact, ElfArtifactError, ElfRevisionMonitor, MAX_ELF_BYTES};
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
-pub use parse::{parse_definition, DATA_BITRATE_RANGE, NOMINAL_BITRATE_RANGE};
+pub use parse::{
+    parse_definition, valid_channel_name, validate_channel_definitions, DATA_BITRATE_RANGE,
+    NOMINAL_BITRATE_RANGE,
+};
 pub use plugin_requirements::{
     PluginRequirement, PluginRequirementError, PluginRequirements, PluginResolution, PluginState,
     PreparePluginError, MAX_PROJECT_PLUGINS,

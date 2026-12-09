@@ -6,11 +6,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use toml_edit::DocumentMut;
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use crate::{
-    load_str, parse_definition, read_project_text, ChannelDefinition, LoadError, LoadedProject,
-    ProjectDefinition, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    load_str, parse_definition, read_project_text, validate_channel_definitions, ChannelDefinition,
+    LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -163,9 +163,8 @@ impl WorkspaceEdit {
             return Ok(WorkspaceSaveOutcome::Unchanged);
         }
 
-        let replacement = ProjectDefinition::new(current.name, BTreeMap::new(), channels.clone())
-            .to_toml_string();
-        let edited = replace_section(&self.original, &replacement, "channels")?;
+        validate_channel_definitions(channels).map_err(WorkspaceSaveError::Edit)?;
+        let edited = edit_channels(&self.original, &current.channels, channels)?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
                 limit: MAX_PROJECT_FILE_BYTES,
@@ -265,11 +264,13 @@ fn edit_document(
     })
 }
 
-/// Replace only a named TOML section, preserving unrelated syntax and the BOM.
-fn replace_section(
+/// Update individual fields instead of regenerating the entire channel section.
+/// Retained tables, keys, comments and unchanged numeric/string spelling keep
+/// their original decoration. New channel names are appended in sorted order.
+fn edit_channels(
     original: &str,
-    replacement: &str,
-    section: &str,
+    current: &BTreeMap<String, ChannelDefinition>,
+    desired: &BTreeMap<String, ChannelDefinition>,
 ) -> Result<String, WorkspaceSaveError> {
     let bom = original.starts_with('\u{feff}');
     let mut document: DocumentMut = original
@@ -277,12 +278,55 @@ fn replace_section(
         .unwrap_or(original)
         .parse()
         .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    let mut replacement: DocumentMut = replacement
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    document.as_table_mut().remove(section);
-    if let Some(item) = replacement.as_table_mut().remove(section) {
-        document.as_table_mut().insert(section, item);
+    if desired.is_empty() {
+        document.as_table_mut().remove("channels");
+    } else {
+        if !document.as_table().contains_key("channels") {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            document
+                .as_table_mut()
+                .insert("channels", Item::Table(table));
+        }
+        let section = document["channels"]
+            .as_table_like_mut()
+            .ok_or_else(|| WorkspaceSaveError::Edit("channels must be a table".into()))?;
+        for name in current.keys().filter(|name| !desired.contains_key(*name)) {
+            section.remove(name);
+        }
+        for (name, channel) in desired {
+            if let Some(previous) = current.get(name) {
+                if previous == channel {
+                    continue;
+                }
+                let fields = section
+                    .get_mut(name)
+                    .and_then(Item::as_table_like_mut)
+                    .ok_or_else(|| WorkspaceSaveError::Edit(format!("missing channel {name}")))?;
+                if previous.kind != channel.kind {
+                    set_channel_field(fields, "type", value(channel.kind.key()));
+                }
+                if previous.bitrate != channel.bitrate {
+                    set_channel_field(fields, "bitrate", value(i64::from(channel.bitrate)));
+                }
+                if previous.data_bitrate != channel.data_bitrate {
+                    if let Some(rate) = channel.data_bitrate {
+                        set_channel_field(fields, "data_bitrate", value(i64::from(rate)));
+                    } else {
+                        fields.remove("data_bitrate");
+                    }
+                }
+            } else {
+                let mut fields = Table::new();
+                fields.set_dotted(section.is_dotted());
+                fields.insert("type", value(channel.kind.key()));
+                fields.insert("bitrate", value(i64::from(channel.bitrate)));
+                if let Some(rate) = channel.data_bitrate {
+                    fields.insert("data_bitrate", value(i64::from(rate)));
+                }
+                section.insert(name, Item::Table(fields));
+            }
+        }
     }
     let edited = document.to_string();
     Ok(if bom {
@@ -290,6 +334,17 @@ fn replace_section(
     } else {
         edited
     })
+}
+
+fn set_channel_field(fields: &mut dyn TableLike, key: &str, mut replacement: Item) {
+    if let Some(existing) = fields.get_mut(key) {
+        if let (Some(old), Some(new)) = (existing.as_value(), replacement.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        *existing = replacement;
+    } else {
+        fields.insert(key, replacement);
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +405,96 @@ mod channel_tests {
             .0
             .channels
             .is_empty());
+    }
+
+    #[test]
+    fn changing_one_rate_preserves_retained_channel_comments_and_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let original = concat!(
+            "\u{feff}schema_version = 1\n",
+            "[project]\nname = 'ecu'\n",
+            "# Z channel is intentionally first\n[channels.Z]\n",
+            "type = 'can' # keep kind spelling\n",
+            "bitrate  =  500_000 # nominal rate\n",
+            "# untouched channel\n[channels.A]\n",
+            "type = 'canfd'\nbitrate = 0x7a120\ndata_bitrate = 2_000_000\n",
+        );
+        fs::write(&path, original).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let mut channels = parse_definition(original).unwrap().0.channels;
+        channels.get_mut("Z").unwrap().bitrate = 250_000;
+        assert_eq!(
+            edit.save_channels(&channels).unwrap(),
+            WorkspaceSaveOutcome::Updated
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("500_000 # nominal rate", "250000 # nominal rate")
+        );
+    }
+
+    #[test]
+    fn inline_and_dotted_channels_support_add_update_and_remove() {
+        for original in [
+            concat!(
+                "schema_version = 1\n",
+                "channels = { A = { type = 'can', bitrate = 500000 } }\n",
+                "[project]\nname = 'ecu'\n",
+            ),
+            concat!(
+                "schema_version = 1\n",
+                "channels.A.type = 'can'\nchannels.A.bitrate = 500000\n",
+                "[project]\nname = 'ecu'\n",
+            ),
+            concat!(
+                "schema_version = 1\n",
+                "[project]\nname = 'ecu'\n",
+                "[channels]\nA = { type = 'can', bitrate = 500000 }\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("canexus.toml");
+            fs::write(&path, original).unwrap();
+            let mut edit = WorkspaceEdit::open(&path).unwrap();
+            let mut channels = parse_definition(original).unwrap().0.channels;
+            channels.insert("A".into(), channel());
+            channels.insert("B".into(), channel());
+            assert_eq!(
+                edit.save_channels(&channels).unwrap(),
+                WorkspaceSaveOutcome::Updated
+            );
+            let updated = fs::read_to_string(&path).unwrap();
+            assert_eq!(parse_definition(&updated).unwrap().0.channels, channels);
+            assert_eq!(
+                without_section(original, "channels").unwrap(),
+                without_section(&updated, "channels").unwrap()
+            );
+            channels.remove("A");
+            channels.get_mut("B").unwrap().kind = ChannelKind::Can;
+            channels.get_mut("B").unwrap().data_bitrate = None;
+            edit.save_channels(&channels).unwrap();
+            assert_eq!(
+                parse_definition(&fs::read_to_string(&path).unwrap())
+                    .unwrap()
+                    .0
+                    .channels,
+                channels
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_typed_draft_is_rejected_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        fs::write(&path, ORIGINAL).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let channels = (0..=crate::MAX_CHANNELS)
+            .map(|index| (format!("Bus{index}"), channel()))
+            .collect();
+        assert!(edit.save_channels(&channels).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
     }
 
     #[test]
