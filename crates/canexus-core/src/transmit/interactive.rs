@@ -98,7 +98,7 @@ pub struct StartMessage {
 #[derive(Clone, Debug)]
 pub enum InteractiveAction {
     Start(StartMessage),
-    /// All enabled entries must be admissible; otherwise none can transmit.
+    /// All supplied entries must be enabled and admissible; otherwise none can transmit.
     StartGroup(Vec<StartMessage>),
     Stop(MessageKey),
     StopGroup {
@@ -218,6 +218,8 @@ pub struct MessageCounters {
     pub deadline_misses: u64,
     pub max_lateness: Duration,
     pub last_lateness: Option<Duration>,
+    /// Maximum absolute change of consecutive request lateness values.
+    pub max_request_jitter: Duration,
     pub last_confirmation: Option<(Duration, TimestampOrigin)>,
     pub last_failure: Option<TxFailure>,
     pub evidence_incomplete: bool,
@@ -565,11 +567,9 @@ impl InteractiveRuntime {
             if !matches(key, status) {
                 continue;
             }
-            if let Some(run) = status.run {
-                if scheduler.withdraw_job(run.job) {
-                    status.state = MessageState::Stopped;
-                    count += 1;
-                }
+            if status.run.is_some_and(|run| scheduler.withdraw_job(run.job)) {
+                status.state = MessageState::Stopped;
+                count += 1;
             }
         }
         count
@@ -586,8 +586,8 @@ impl InteractiveRuntime {
     }
 
     /// Permanently retires the registry at measurement/project shutdown.
-    pub fn close(&mut self, scheduler: &TxScheduler) {
-        self.mark_central_stop(scheduler);
+    pub fn close(&mut self, scheduler: &mut TxScheduler) {
+        self.stop_matching(scheduler, |_, _| true);
         self.closed = true;
     }
 
@@ -614,6 +614,9 @@ impl InteractiveRuntime {
         match &event.kind {
             TxEventKind::Requested { late, .. } => {
                 counters.requested += 1;
+                if let Some(previous) = counters.last_lateness {
+                    counters.max_request_jitter = counters.max_request_jitter.max(previous.abs_diff(*late));
+                }
                 counters.last_lateness = Some(*late);
                 counters.max_lateness = counters.max_lateness.max(*late);
                 counters.deadline_misses += u64::from(*late > late_tolerance);
