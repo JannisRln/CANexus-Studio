@@ -2141,13 +2141,26 @@ def start():
             "wait.py",
             r#"import canexus
 from pathlib import Path
+import threading
 import time
 
-# No live observations: the blocking wait returns at the deadline.
-start = time.monotonic()
-page = canexus.wait_can(timeout_ms=40, max_bytes=4096)
-assert not page["frames"], page
-assert time.monotonic() - start >= 0.02
+assert canexus.transport_info() == {
+    "control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
+# A control request must complete while a separate live-data wait is pending.
+started = threading.Event()
+results = []
+def receive_empty():
+    started.set()
+    results.append(canexus.wait_can(timeout_ms=1000, max_bytes=4096))
+worker = threading.Thread(target=receive_empty)
+worker.start()
+assert started.wait(1)
+time.sleep(0.05)
+assert canexus.ping() == {"ipc_version": 1}
+assert worker.is_alive(), "control request was serialized behind data wait"
+worker.join(3)
+assert not worker.is_alive()
+assert len(results) == 1 and not results[0]["frames"], results
 Path("waiting").touch()
 batches = []
 def receive(page):

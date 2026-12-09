@@ -177,4 +177,93 @@ mod tests {
         changed[TOKEN_BYTES - 1] = b'b';
         assert!(!same_token(&changed, &token));
     }
+
+    #[test]
+    fn loopback_capability_is_one_use_and_data_plane_rejects_control() {
+        use crate::app_service::AppService;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::script_ipc::{ScriptAccess, IPC_VERSION};
+        use crate::session::{
+            provider::CaptureProviders, FlushClock, SessionConfig,
+        };
+        use crate::SourceId;
+        use std::io::BufRead;
+
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let binding = Arc::new(
+            Binding::connect(
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: None,
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    project_info: false,
+                    trace: false,
+                    can_channels: Vec::new(),
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let data = Arc::new(DataTransport::default());
+        let token = "a".repeat(TOKEN_BYTES);
+        let port = data.open(&binding, &token).unwrap();
+        assert_eq!(data.open(&binding, &token), Err("data_already_open"));
+        let connect = || {
+            let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+        };
+
+        // A wrong capability cannot consume the live stream.
+        let mut wrong = connect();
+        wrong.write_all(format!("{}\n", "b".repeat(TOKEN_BYTES)).as_bytes()).unwrap();
+        let mut response = Vec::new();
+        // Windows may report reset rather than clean EOF.
+        let result = wrong.read_to_end(&mut response);
+        assert!(response.is_empty(), "{response:?}");
+        if let Err(error) = result {
+            assert!(matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted));
+        }
+
+        let mut socket = connect();
+        socket.write_all(format!("{token}\n").as_bytes()).unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut ack = String::new();
+        reader.read_line(&mut ack).unwrap();
+        assert_eq!(ack, "OK\n");
+        let request = format!(
+            "{{\"version\":{IPC_VERSION},\"id\":1,\"method\":\"ping\",\"params\":{{}}}}\n"
+        );
+        socket.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], "wrong_transport");
+
+        data.close();
+        binding.close();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !data.finished() {
+            assert!(Instant::now() < deadline, "data thread did not terminate");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!data.failed());
+    }
 }
