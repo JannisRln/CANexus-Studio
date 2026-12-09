@@ -994,7 +994,8 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
-        self.file_name_input.clone_from(&active_page(&self.model).id);
+        self.file_name_input
+            .clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1013,7 +1014,8 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
-        self.file_name_input.clone_from(&active_page(&self.model).id);
+        self.file_name_input
+            .clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1180,9 +1182,11 @@ impl ProjectPages {
                 )
                 .labelled_by(file_label.id);
                 let valid = canexus_project::valid_page_name(&self.file_name_input);
-                let duplicate = self.model.pages().iter().any(|other| {
-                    other.id != page.id && other.id == self.file_name_input
-                });
+                let duplicate = self
+                    .model
+                    .pages()
+                    .iter()
+                    .any(|other| other.id != page.id && other.id == self.file_name_input);
                 if ui
                     .add_enabled(
                         valid && !duplicate && self.file_name_input != page.id,

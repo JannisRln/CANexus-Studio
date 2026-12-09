@@ -324,7 +324,6 @@ fn explicit_page_names_are_portable_and_collision_safe() {
     );
 }
 
-
 #[test]
 fn explicit_file_rename_preserves_comments_order_and_widget_identity() {
     let dir = tempfile::tempdir().unwrap();
