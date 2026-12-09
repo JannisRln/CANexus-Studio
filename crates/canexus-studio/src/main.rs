@@ -1625,6 +1625,11 @@ impl Panels<'_> {
                                 .sense(egui::Sense::click_and_drag()),
                         )
                         .accessible_name(accessible_label);
+                    // Keyboard and accessibility focus must reveal a column
+                    // even when a side editor narrows the horizontal viewport.
+                    if header.gained_focus() {
+                        header.scroll_to_me(Some(egui::Align::Center));
+                    }
                     paint_trace_header(ui, &header, background, sorted, descending, active_filter);
                     header.clone().on_hover_text(format!(
                         "{}Click to sort; right-click or Shift+F10 to filter",

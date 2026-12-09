@@ -1790,11 +1790,11 @@ public static class CanexusKeyboardNative {
         }
         $window = Get-ApplicationWindow -Process $application
         [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
-        [void] (Focus-TargetByTab -Process $application -Name 'Filters' `
-            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds ([Math]::Max($TimeoutSeconds, 90)))
-        Send-TargetKey -Process $application -Keys ' '
-        [void] (Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds)
         if ($KeyboardOnly) {
+            [void] (Focus-TargetByTab -Process $application -Name 'Filters' `
+                -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds ([Math]::Max($TimeoutSeconds, 90)))
+            Send-TargetKey -Process $application -Keys ' '
+            [void] (Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds)
             $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
             Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
             return

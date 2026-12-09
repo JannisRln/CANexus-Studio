@@ -786,9 +786,31 @@ def click_trace_header(panel, column, times=1):
             f"no active sort in {panel} Trace",
         )
         direction = "↓" if before == (column, "↑") else "↑"
-        x, y = trace_header_position(panel, column)
-        subprocess.run(["xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1"],
-                       check=True, timeout=5)
+        # A wide Data column or open sidebar can clip Count at the right
+        # edge. Focus the actual header and activate it with a native key;
+        # coordinate clicks on its unclipped accessibility bounds can hit
+        # another panel instead. Pointer coverage remains in trace-filters
+        # and the dedicated column drag/reorder tests.
+        def header_node(nodes):
+            for role, name, node in nodes:
+                if role != "button":
+                    continue
+                base = name.rsplit(" ", 1)[0] if name.endswith((" ↑", " ↓")) else name
+                if base == "First retained":
+                    base = "Sequence"
+                if base != column:
+                    continue
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+                if trace_panel_contains_y(panel, rect.y):
+                    return node
+        node = poll(header_node, f"no {column!r} header in {panel} Trace")
+        assert node.grab_focus(), f"cannot focus {panel} {column!r} header"
+        def header_focused(nodes):
+            target = header_node(nodes)
+            return True if target is not None and target.get_state_set().contains(
+                Atspi.StateType.FOCUSED) else None
+        poll(header_focused, f"{panel} {column!r} header did not receive focus")
+        subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
         poll(
             lambda nodes: (
                 True

@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn icon_buttons_keep_geometry_across_labels_and_states() {
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             ui.horizontal(|ui| {
                 let plain = toolbar_icon(
                     ui,
@@ -175,5 +175,6 @@ mod tests {
                 assert!(!disabled.enabled());
             });
         });
+        output.textures_delta.clear();
     }
 }
