@@ -81,8 +81,9 @@ pub enum ScriptServiceError {
 /// script before preparation. This is not a capture provider or TX scheduler.
 pub struct ScriptService {
     project: ProjectHandle,
-    application: Arc<Mutex<AppService>>,
+    // Drop workers while the application service is still retained.
     engine: ScriptEngine,
+    application: Arc<Mutex<AppService>>,
     entries: BTreeMap<u64, Entry>,
     active: Option<SessionHandle>,
     stopped: bool,
@@ -94,8 +95,8 @@ impl ScriptService {
     pub fn new(project: ProjectHandle, application: Arc<Mutex<AppService>>) -> Self {
         Self {
             project,
-            application,
             engine: ScriptEngine::default(),
+            application,
             entries: BTreeMap::new(),
             active: None,
             stopped: false,
