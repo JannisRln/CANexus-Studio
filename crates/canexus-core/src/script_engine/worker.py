@@ -609,6 +609,7 @@ sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
 sdk.SignalCache = SignalCache
 sdk.run = run
+_install_runtime_support(sdk)
 sys.modules["canexus"] = sdk
 
 script = sys.argv[1]
