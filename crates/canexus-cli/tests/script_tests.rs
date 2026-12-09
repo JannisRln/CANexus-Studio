@@ -186,7 +186,6 @@ def test_two(): Path("two").touch()
     assert!(!fixture.0.join("one").exists());
 }
 
-
 /// Compare the portable report contract, not elapsed wall-clock durations.
 #[test]
 #[ignore = "requires Python; executed by script-engine CI"]
@@ -289,10 +288,7 @@ def test_skip():
                         can_channels: Vec::new(),
                     },
                     limits: TestLimits::default(),
-                    selection: TestSelection::Only(vec![
-                        "test_skip".into(),
-                        "test_pass".into(),
-                    ]),
+                    selection: TestSelection::Only(vec!["test_skip".into(), "test_pass".into()]),
                 },
             )
             .unwrap();
@@ -397,7 +393,10 @@ fn qualification_cli_reports_crash_timeout_and_missing_dependency() {
         );
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let report = String::from_utf8(output.stdout).unwrap();
-        assert!(report.contains(&format!("\"phase\":\"{phase}\"")), "{report}");
+        assert!(
+            report.contains(&format!("\"phase\":\"{phase}\"")),
+            "{report}"
+        );
         assert!(
             report.contains(&format!("\"outcome\":\"{outcome}\"")),
             "{report}"
@@ -721,11 +720,14 @@ os._exit(7)
         let frame = reader.next_frame().unwrap().unwrap().observed;
         assert_eq!(frame.id.sequence, sequence);
         assert_eq!(frame.value.data(), &[sequence as u8; 8]);
-        assert_eq!(frame.value.flags().format, if sequence % 2 == 0 {
-            canexus_core::can::CanFormat::Classic
-        } else {
-            canexus_core::can::CanFormat::Fd
-        });
+        assert_eq!(
+            frame.value.flags().format,
+            if sequence % 2 == 0 {
+                canexus_core::can::CanFormat::Classic
+            } else {
+                canexus_core::can::CanFormat::Fd
+            }
+        );
     }
     assert!(reader.next_frame().unwrap().is_none());
 }
