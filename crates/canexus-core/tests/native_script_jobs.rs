@@ -108,14 +108,26 @@ impl Rig {
         service.set_tx_authority(Box::new(Authority));
         let project = service.open_project(&[SourceId::new(1)]).unwrap();
         let owner = service
-            .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
             .unwrap();
         let provider = ProviderId::VirtualCan;
         service
-            .grant(owner, Scope::Project(project), Permission::StartCapture(provider))
+            .grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(provider),
+            )
             .unwrap();
         let Reply::Started(session) = service
-            .dispatch(owner, SERVICE_VERSION, Command::StartCapture { project, provider })
+            .dispatch(
+                owner,
+                SERVICE_VERSION,
+                Command::StartCapture { project, provider },
+            )
             .unwrap()
         else {
             panic!("expected virtual measurement");
@@ -123,16 +135,26 @@ impl Rig {
         // This fixture supplies the current service's internal readiness gate.
         // No script is granted ArmTransmit or capture-control permission.
         service
-            .grant(owner, Scope::Session(session), Permission::ArmTransmit(ENDPOINT))
+            .grant(
+                owner,
+                Scope::Session(session),
+                Permission::ArmTransmit(ENDPOINT),
+            )
             .unwrap();
         service
-            .dispatch(owner, SERVICE_VERSION, Command::ArmTransmit {
-                session,
-                endpoint: ENDPOINT,
-            })
+            .dispatch(
+                owner,
+                SERVICE_VERSION,
+                Command::ArmTransmit {
+                    session,
+                    endpoint: ENDPOINT,
+                },
+            )
             .unwrap();
         let mut scheduler = TxScheduler::new(config).unwrap();
-        scheduler.register_channel(CHANNEL, TargetKind::Virtual).unwrap();
+        scheduler
+            .register_channel(CHANNEL, TargetKind::Virtual)
+            .unwrap();
         Self {
             service,
             project,
@@ -153,7 +175,11 @@ impl Rig {
             .unwrap();
         if grant {
             self.service
-                .grant(client, Scope::Session(self.session), Permission::Transmit(ENDPOINT))
+                .grant(
+                    client,
+                    Scope::Session(self.session),
+                    Permission::Transmit(ENDPOINT),
+                )
                 .unwrap();
         }
         client
@@ -171,7 +197,8 @@ impl Rig {
     }
 
     fn tick(&mut self, now: Duration) -> usize {
-        self.jobs.reconcile(&mut self.service, &mut self.scheduler, now);
+        self.jobs
+            .reconcile(&mut self.service, &mut self.scheduler, now);
         let requests = self.scheduler.poll(now).unwrap();
         for request in &requests {
             self.jobs
@@ -205,8 +232,15 @@ fn no_grant_or_implicit_start() {
     let worker = rig.worker(false);
     let prepared = cyclic(Some(3));
     assert_eq!(rig.tick(ms(0)), 0);
-    assert!(rig.jobs
-        .start(&mut rig.service, &mut rig.scheduler, worker, prepared, ms(0))
+    assert!(rig
+        .jobs
+        .start(
+            &mut rig.service,
+            &mut rig.scheduler,
+            worker,
+            prepared,
+            ms(0)
+        )
         .is_err());
     assert_eq!(rig.tick(ms(100)), 0);
 }
@@ -235,14 +269,18 @@ fn worker_disconnect_withdraws_pending_and_preserves_another_job() {
     let live = rig.worker(true);
     let dead_id = rig.start(dead, cyclic(None), ms(0));
     let live_id = rig.start(live, cyclic(Some(2)), ms(0));
-    assert!(!rig.jobs.cancel(&mut rig.service, &mut rig.scheduler, live, dead_id));
+    assert!(!rig
+        .jobs
+        .cancel(&mut rig.service, &mut rig.scheduler, live, dead_id));
     let pending = rig.scheduler.poll(ms(10)).unwrap();
     assert_eq!(pending.len(), 2);
     // Models the service disconnect after the worker supervisor detects exit.
     rig.service.disconnect(dead);
-    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
+    rig.jobs
+        .reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
     assert!(!rig.scheduler.is_request_pending(pending[0].request));
-    assert!(rig.jobs
+    assert!(rig
+        .jobs
         .validate_dispatch(&rig.service, &rig.scheduler, &pending[0], ms(10))
         .is_err());
     assert!(rig.scheduler.is_request_pending(pending[1].request));
@@ -258,16 +296,25 @@ fn worker_disconnect_withdraws_pending_and_preserves_another_job() {
 fn deadline_withdraws_pending_one_shot_before_dispatch() {
     let mut rig = Rig::new();
     let worker = rig.worker(true);
-    let id = rig.start(worker, definition(TxJobSpec::OneShot {
-        channel: CHANNEL,
-        frame: frame(),
-    }, Some(ms(5))), ms(0));
+    let id = rig.start(
+        worker,
+        definition(
+            TxJobSpec::OneShot {
+                channel: CHANNEL,
+                frame: frame(),
+            },
+            Some(ms(5)),
+        ),
+        ms(0),
+    );
     let pending = rig.scheduler.poll(ms(0)).unwrap();
     assert_eq!(rig.jobs.next_deadline(), Some(ms(5)));
-    assert!(rig.jobs
+    assert!(rig
+        .jobs
         .validate_dispatch(&rig.service, &rig.scheduler, &pending[0], ms(5))
         .is_err());
-    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(5));
+    rig.jobs
+        .reconcile(&mut rig.service, &mut rig.scheduler, ms(5));
     assert!(!rig.scheduler.is_request_pending(pending[0].request));
     rig.deliver();
     assert_eq!(rig.result(worker, id)["outcome"], "deadline_expired");
@@ -286,7 +333,11 @@ fn stop_all_and_revocation_prevent_stale_work() {
         OperationState::Cancelled
     );
     let id = rig.start(worker, cyclic(None), ms(10));
-    rig.service.revoke(worker, Scope::Session(rig.session), Permission::Transmit(ENDPOINT));
+    rig.service.revoke(
+        worker,
+        Scope::Session(rig.session),
+        Permission::Transmit(ENDPOINT),
+    );
     assert_eq!(rig.tick(ms(20)), 0);
     assert_eq!(
         rig.service.operation_status(worker, id).unwrap().state,
@@ -301,8 +352,15 @@ fn stopped_measurement_refuses_stale_generation() {
     rig.start(worker, cyclic(None), ms(0));
     rig.service.stop_capture(rig.session).unwrap();
     assert_eq!(rig.tick(ms(10)), 0);
-    assert!(rig.jobs
-        .start(&mut rig.service, &mut rig.scheduler, worker, cyclic(None), ms(10))
+    assert!(rig
+        .jobs
+        .start(
+            &mut rig.service,
+            &mut rig.scheduler,
+            worker,
+            cyclic(None),
+            ms(10)
+        )
         .is_err());
 }
 
@@ -310,16 +368,28 @@ fn stopped_measurement_refuses_stale_generation() {
 fn native_sequence_wait_and_adapter_timeout_are_not_success() {
     let mut rig = Rig::new();
     let worker = rig.worker(true);
-    let id = rig.start(worker, definition(TxJobSpec::Sequence {
-        steps: vec![TxStep::Wait(ms(10)), TxStep::SendFrame {
-            channel: CHANNEL,
-            frame: frame(),
-        }],
-    }, None), ms(0));
+    let id = rig.start(
+        worker,
+        definition(
+            TxJobSpec::Sequence {
+                steps: vec![
+                    TxStep::Wait(ms(10)),
+                    TxStep::SendFrame {
+                        channel: CHANNEL,
+                        frame: frame(),
+                    },
+                ],
+            },
+            None,
+        ),
+        ms(0),
+    );
     assert!(rig.scheduler.poll(ms(0)).unwrap().is_empty());
     let pending = rig.scheduler.poll(ms(10)).unwrap();
     assert_eq!(pending.len(), 1);
-    rig.scheduler.expire_pending(Duration::from_secs(6)).unwrap();
+    rig.scheduler
+        .expire_pending(Duration::from_secs(6))
+        .unwrap();
     // A final scheduler step may still be needed to complete the sequence.
     assert_eq!(rig.tick(Duration::from_secs(6)), 0);
     let result = rig.result(worker, id);
@@ -358,10 +428,7 @@ fn prepare_is_inert_and_activation_resolves_logical_routes() {
     let batch = PreparedTxBatch::new(vec![declaration(
         7,
         "powertrain",
-        PreparedTxAction::Sequence(vec![
-            PreparedTxStep::Wait(ms(10)),
-            PreparedTxStep::Send(fd),
-        ]),
+        PreparedTxAction::Sequence(vec![PreparedTxStep::Wait(ms(10)), PreparedTxStep::Send(fd)]),
     )])
     .unwrap();
     let mut rig = Rig::new();
@@ -424,11 +491,9 @@ fn prepared_batch_rolls_back_if_later_endpoint_is_not_authorized() {
 
 #[test]
 fn invalid_prepared_definitions_fail_before_any_binding() {
-    assert!(PreparedTxBatch::new(vec![declaration(
-        1,
-        "",
-        PreparedTxAction::OneShot(frame()),
-    )])
+    assert!(PreparedTxBatch::new(vec![
+        declaration(1, "", PreparedTxAction::OneShot(frame()),)
+    ])
     .is_err());
     assert!(PreparedTxBatch::new(vec![
         declaration(1, "a", PreparedTxAction::OneShot(frame())),
@@ -474,7 +539,8 @@ fn lease_expiry_withdraws_pending_without_worker_commands() {
     let pending = rig.scheduler.poll(ms(10)).unwrap();
     assert_eq!(pending.len(), 1);
     std::thread::sleep(expires.saturating_duration_since(Instant::now()) + ms(1));
-    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
+    rig.jobs
+        .reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
     assert!(!rig.scheduler.is_request_pending(pending[0].request));
     assert_eq!(rig.tick(ms(20)), 0);
 }
@@ -561,10 +627,24 @@ fn signal_update_is_owned_and_preserves_scheduler_phase() {
     rig.deliver();
     assert!(rig
         .jobs
-        .update_signal(&rig.service, &mut rig.scheduler, other, id, ("Speed", 0.0), ms(5))
+        .update_signal(
+            &rig.service,
+            &mut rig.scheduler,
+            other,
+            id,
+            ("Speed", 0.0),
+            ms(5)
+        )
         .is_err());
     rig.jobs
-        .update_signal(&rig.service, &mut rig.scheduler, worker, id, ("Speed", 100.0), ms(5))
+        .update_signal(
+            &rig.service,
+            &mut rig.scheduler,
+            worker,
+            id,
+            ("Speed", 100.0),
+            ms(5),
+        )
         .unwrap();
     assert!(rig.scheduler.poll(ms(9)).unwrap().is_empty());
     let last = rig.scheduler.poll(ms(10)).unwrap();
@@ -593,10 +673,13 @@ fn revocation_and_regrant_cannot_resurrect_a_pending_operation() {
         .jobs
         .validate_dispatch(&rig.service, &rig.scheduler, &pending[0], ms(10))
         .is_err());
-    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
+    rig.jobs
+        .reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
     assert!(!rig.scheduler.is_request_pending(pending[0].request));
-    assert_eq!(rig.service.operation_status(worker, old).unwrap().state,
-        OperationState::Cancelled);
+    assert_eq!(
+        rig.service.operation_status(worker, old).unwrap().state,
+        OperationState::Cancelled
+    );
     let new = rig.start(worker, cyclic(Some(1)), ms(10));
     assert_ne!(old, new);
     assert_eq!(rig.tick(ms(20)), 1);
@@ -635,6 +718,8 @@ fn benchmark_native_periods_without_worker_ipc() {
         assert_eq!(rig.tick(ms(u64::from(index) * 10)), 1);
     }
     let elapsed = began.elapsed();
-    println!("{count} native periods in {elapsed:?}; {:.0} periods/s",
-        f64::from(count) / elapsed.as_secs_f64());
+    println!(
+        "{count} native periods in {elapsed:?}; {:.0} periods/s",
+        f64::from(count) / elapsed.as_secs_f64()
+    );
 }
