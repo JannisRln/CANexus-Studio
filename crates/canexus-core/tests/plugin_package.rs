@@ -645,3 +645,73 @@ fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
     );
     assert_eq!(Store::decode(&store.encode().unwrap()).unwrap(), store);
 }
+
+#[test]
+fn update_verifies_all_artifacts_and_requires_exact_previous_identity() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let source = fixture.0.join("source");
+    let replacement = fixture.0.join("replacement");
+    write_package(&source, ID);
+    write_package(&replacement, ID);
+    let previous = plugin_package::install(&root, &source).unwrap();
+    let digest = previous.manifest_digest();
+    let mut next = manifest(ID);
+    next["version"] = json!([1, 3, 0]);
+    write_manifest(&replacement, &next);
+
+    let wrong = plugin_package::Sha256Digest::of(b"not the previous manifest");
+    assert_eq!(
+        plugin_package::update(&root, &replacement, wrong)
+            .unwrap_err()
+            .problem,
+        Problem::ManifestChanged
+    );
+    assert_eq!(
+        plugin_package::update(&root, &source, digest)
+            .unwrap_err()
+            .problem,
+        Problem::VersionChanged
+    );
+    // Corruption of the non-selected target must also prevent publication.
+    fs::write(replacement.join(Target::WindowsX86_64.filename()), b"wrong").unwrap();
+    let error = plugin_package::update(&root, &replacement, digest).unwrap_err();
+    assert_eq!(error.problem, Problem::DigestMismatch(Target::WindowsX86_64));
+    assert_eq!(error.retained_stage, None);
+    assert_eq!(
+        plugin_package::inspect_package(&root.join(ID)).unwrap(),
+        previous
+    );
+    fs::write(replacement.join(Target::WindowsX86_64.filename()), b"probe").unwrap();
+
+    fs::write(root.join(".canexus-package-lock"), b"other writer").unwrap();
+    assert_eq!(
+        plugin_package::update(&root, &replacement, digest)
+            .unwrap_err()
+            .problem,
+        Problem::Locked
+    );
+    fs::remove_file(root.join(".canexus-package-lock")).unwrap();
+
+    let update = plugin_package::update(&root, &replacement, digest).unwrap();
+    assert_eq!(update.package.manifest().version(), [1, 3, 0]);
+    assert_eq!(update.retained_previous, None);
+    assert_ne!(update.package.manifest_digest(), digest);
+    assert_eq!(
+        plugin_package::uninstall_exact(&root, ID, [1, 3, 0], digest),
+        Err(Problem::ManifestChanged)
+    );
+    assert_eq!(
+        plugin_package::uninstall_exact(
+            &root,
+            ID,
+            [1, 3, 0],
+            update.package.manifest_digest()
+        )
+        .unwrap()
+        .retained_stage,
+        None
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(replacement.join(MANIFEST_FILE).exists());
+}
