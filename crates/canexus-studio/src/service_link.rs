@@ -237,6 +237,19 @@ impl ServiceAccess for LiveService {
         })
     }
 
+    fn validate_plugin_measurement(
+        &self,
+        project: ProjectHandle,
+        session: SessionHandle,
+    ) -> Result<(), ErrorKind> {
+        if project != self.project || session != self.session {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.plugin_service(|service| {
+            ServiceAccess::validate_plugin_measurement(service, project, session)
+        })
+    }
+
     fn dispatch_plugin(
         &mut self,
         client: ClientHandle,

@@ -351,3 +351,86 @@ fn plugin_failure_detaches_only_its_feed_and_never_stops_capture() {
     host.close(&mut service, instance).unwrap();
     service.stop_capture(can).unwrap();
 }
+
+#[test]
+fn measurement_instances_cannot_inherit_other_generations_or_survive_stop() {
+    let mut service = make_service();
+    let project = service.open_project(&[SOURCE]).unwrap();
+    let can = start(&mut service, project, ProviderId::VirtualCan);
+    let ethernet = start(&mut service, project, ProviderId::SyntheticEthernet);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    register(&mut host, false);
+    let instance = host
+        .open_measurement(
+            &mut service,
+            can,
+            requirement(),
+            CONTRACT_VERSION,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let other = host
+        .open_measurement(
+            &mut service,
+            ethernet,
+            requirement(),
+            CONTRACT_VERSION,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        host.grant(
+            &mut service,
+            instance,
+            Scope::Session(ethernet),
+            Permission::ReceiveCapture(SOURCE),
+        ),
+        Err(Error::Service(ErrorKind::PermissionDenied))
+    );
+    assert_eq!(
+        host.subscribe_capture(&service, instance, ethernet, SOURCE, 1),
+        Err(Error::Service(ErrorKind::PermissionDenied))
+    );
+    host.grant(
+        &mut service,
+        instance,
+        Scope::Session(can),
+        Permission::ReceiveCapture(SOURCE),
+    )
+    .unwrap();
+    let feed = host
+        .subscribe_capture(&service, instance, can, SOURCE, 1)
+        .unwrap();
+    let binding = host
+        .commands(&service)
+        .into_iter()
+        .find(|binding| binding.instance == instance)
+        .unwrap();
+    service.stop_capture(can).unwrap();
+    assert_eq!(host.commands(&service).len(), 1);
+    assert_eq!(
+        host.invoke_command(&mut service, binding, &[], &mut [0; 24]),
+        Err(Error::Service(ErrorKind::StaleHandle))
+    );
+    assert!(host.poll_capture(&service, instance, feed).is_err());
+    let report = host.reap_measurements(&mut service);
+    assert_eq!((report.closed, report.failed), (1, 0));
+    assert_eq!(host.health(instance), Err(Error::StaleHandle));
+    assert!(host.health(other).is_ok());
+    assert!(service.capture(ethernet).is_some());
+    let report = host.retire_measurement(&mut service, ethernet);
+    assert_eq!((report.closed, report.failed), (1, 0));
+    assert_eq!(host.health(other), Err(Error::StaleHandle));
+    assert!(service.capture(ethernet).is_some());
+    assert_eq!(
+        host.open_measurement(
+            &mut service,
+            can,
+            requirement(),
+            CONTRACT_VERSION,
+            Duration::from_secs(60),
+        ),
+        Err(Error::Service(ErrorKind::StaleHandle))
+    );
+    service.stop_capture(ethernet).unwrap();
+}
