@@ -1343,9 +1343,9 @@ mod tests {
 
     #[test]
     fn channel_filter_skips_unrelated_batches_and_counts_only_matches() {
+        use crate::can::{CanFrameFlags, CanId};
         use crate::event::{ChannelId, EventDirection};
         use crate::time::{EventTimestamp, TimestampOrigin, TimestampQuality};
-        use crate::can::{CanFrameFlags, CanId};
 
         let source = SourceId::new(1);
         let selected = ChannelId::new(1);
@@ -1357,8 +1357,8 @@ mod tests {
             clock: FlushClock::Manual,
         };
         let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
-        let session = CaptureSession::start(config, BatchBudget::new(batch_bytes * 4), &[source])
-            .unwrap();
+        let budget = BatchBudget::new(batch_bytes * 4);
+        let session = CaptureSession::start(config, budget, &[source]).unwrap();
         let filtered = session.subscribe_channel(source, selected, 1).unwrap();
         let recorder = session.subscribe(source, 2).unwrap();
         let input = session.input();
