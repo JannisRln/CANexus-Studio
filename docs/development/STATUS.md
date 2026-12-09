@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-032 message timing analysis — integrated increment
+
+- [#323](https://github.com/JannisRln/CANexus-Studio/pull/323) squash-merged as `9f767cafd4d19c41826a36b35f37b72155e00a7a` on 2026-12-09. Bounded source/channel/ID/direction-qualified cycle timing, jitter, timeout evidence and loss fences; streaming offline CLI for ASC/BLF/MDF4/PCAPNG.
+- Exact PR head `3eb2482`: all four Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48239184007) jobs passed; [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48239183916) and [recording validation](https://github.com/JannisRln/CANexus-Studio/actions/runs/48239183973) passed. Initial formatting failures corrected. No local Rust execution claimed.
+- Exact merge-commit [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48240771540), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48240771638), [script](https://github.com/JannisRln/CANexus-Studio/actions/runs/48240771594) and [recording](https://github.com/JannisRln/CANexus-Studio/actions/runs/48240771664) CI started; conclusions pending at this snapshot.
+- DEV-032 remains In Progress: live/replay binding, DBC cycle-time policy, native statistics window and physical acceptance remain open. No requirement promoted. See [integration scope](DEV-032-message-timing.md).
+
 **Owner direction (2026-12-08):** DEV-DEC-027 / REQ-TX-020 replaces mandatory manual TX arming with measurement-bound readiness. Existing implementation still uses the former arm gates; DEV-012/010/017 integration, protocol callers, GUI/CLI and Windows/Linux regression evidence remain pending. No requirement verification or Rust change is claimed by this documentation update.
 
 ## DEV-029 portable measurement channel editor — integrated increment
