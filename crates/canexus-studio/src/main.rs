@@ -4403,7 +4403,7 @@ impl eframe::App for App {
             .map(ResourceManager::recorder_budget);
         self.menu_bar(ui);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("CANexus Studio");
+            ui.strong("Measurement");
             ui.separator();
             let selectable = self.capture.is_none();
             let before = self.source_choice;
@@ -4477,11 +4477,27 @@ impl eframe::App for App {
             }
             ui.separator();
             let mut theme = ui.options(|options| options.theme_preference);
-            ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
-            ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
-            ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
+            ui.menu_button(
+                match theme {
+                    egui::ThemePreference::System => "Theme: System",
+                    egui::ThemePreference::Dark => "Theme: Dark",
+                    egui::ThemePreference::Light => "Theme: Light",
+                },
+                |ui| {
+                    for (value, label) in [
+                        (egui::ThemePreference::System, "System theme"),
+                        (egui::ThemePreference::Dark, "Dark theme"),
+                        (egui::ThemePreference::Light, "Light theme"),
+                    ] {
+                        if ui.selectable_value(&mut theme, value, label).clicked() {
+                            ui.close();
+                        }
+                    }
+                },
+            );
             ui.ctx().set_theme(theme);
         });
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Workspace");
             self.layout_controls(ui);
@@ -4549,7 +4565,17 @@ impl eframe::App for App {
                 Some(_) => "Capturing",
                 None => "Stopped",
             };
-            ui.strong(state);
+            match state {
+                "Capturing" => {
+                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                }
+                "Stopping" => {
+                    ui.colored_label(ui.visuals().warn_fg_color, state);
+                }
+                _ => {
+                    ui.strong(state);
+                }
+            }
             if snapshot.waiting_for_release {
                 ui.label("Waiting for previous capture memory release");
             }
@@ -4557,10 +4583,18 @@ impl eframe::App for App {
                 // A stray test variable must never silently shrink retention.
                 ui.label(cap);
             }
-            ui.label(format!(
+            let counters = format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
-            ));
+            );
+            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+                ui.colored_label(ui.visuals().warn_fg_color, counters)
+            } else {
+                ui.label(counters)
+            };
+            counter_response.on_hover_text(
+                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
+            );
             match &self.resource_manager {
                 Ok(manager) => {
                     let usage = manager.usage();
