@@ -818,8 +818,8 @@ impl TriggerPanel {
 
     fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
         ui.label(
-            "Not available: Invoke script. Start TX requires measurement TX readiness \
-             in the Send panel; a trigger never arms it. Stop TX is always allowed. Start \
+            "Not available: Invoke script. Start TX requires measurement TX readiness; \
+             a trigger never enables it. Stop TX is always allowed. Start \
              logging applies on the next UI frame and does not record earlier frames.",
         );
         let stats = &status.actions;

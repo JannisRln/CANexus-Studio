@@ -1957,7 +1957,7 @@ impl CaptureRuntime {
             }
             TxCommand::StopAll => {
                 apply_command(hw, engine, TxCommand::StopAll, now);
-                self.service.lock().stop_measurement_tx_jobs(self.handle);
+                self.record_stop_all(engine);
             }
             TxCommand::Arm(false) => {
                 apply_command(hw, engine, TxCommand::Arm(false), now);
@@ -1992,14 +1992,20 @@ impl CaptureRuntime {
         }
     }
 
+    fn record_stop_all(&mut self, engine: &mut TxEngine) {
+        let mut service = self.service.lock();
+        self.gate.finish_canopen(&mut service, engine);
+        service.stop_measurement_tx_jobs(self.handle);
+    }
+
     /// Mirrors safety requests after the scheduler and adapter queues have
     /// been stopped. Ordinary Stop all does not revoke channel readiness.
-    fn apply_safety(&mut self, flags: u8) {
+    fn apply_safety(&mut self, flags: u8, engine: &mut TxEngine) {
         if flags & SAFETY_DISARM != 0 {
             self.gate.disarm(&mut self.service.lock());
         }
         if flags & SAFETY_STOP_ALL != 0 {
-            self.service.lock().stop_measurement_tx_jobs(self.handle);
+            self.record_stop_all(engine);
         }
     }
 
@@ -2252,7 +2258,9 @@ fn run(
             })
         });
         if faulted {
-            runtime.engine.refuse_arm("Hardware fault at measurement start");
+            runtime
+                .engine
+                .refuse_arm("Hardware fault at measurement start");
         } else {
             capture_runtime.establish_tx_readiness(&mut runtime.engine, clock.elapsed());
         }
@@ -2298,7 +2306,7 @@ fn run(
         );
         let stop_requested = safety_flags != 0;
         if stop_requested {
-            capture_runtime.apply_safety(safety_flags);
+            capture_runtime.apply_safety(safety_flags, &mut runtime.engine);
         }
         // Apply queued revocations before checking either TX gate and emitting.
         service_worker.pump(&capture_runtime.service_target(&history), now);
@@ -3677,7 +3685,6 @@ mod tests {
     fn stop_all_cancels_jobs_but_preserves_measurement_readiness() {
         let mut harness = Harness::start();
         harness.wait_for("ready", |h| h.tx.status().armed);
-        harness.wait_for("armed", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {

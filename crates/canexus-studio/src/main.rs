@@ -5629,7 +5629,9 @@ mod tests {
 
         for snapshot in [&by_buttons, &by_palette] {
             assert!(!snapshot.approvals.is_empty());
-            assert!(audit_shape(snapshot).iter().any(|line| line.contains("tx.arm")));
+            assert!(audit_shape(snapshot)
+                .iter()
+                .any(|line| line.contains("tx.arm")));
         }
         buttons.execute_command(CommandId::StopCapture);
         palette.execute_command(CommandId::StopCapture);
@@ -5640,7 +5642,9 @@ mod tests {
     #[test]
     fn stop_all_is_unavailable_without_a_capture() {
         let mut app = App::new(false, None);
-        assert!(app.command_availability(CommandId::StopAllTransmit).is_some());
+        assert!(app
+            .command_availability(CommandId::StopAllTransmit)
+            .is_some());
         app.execute_command(CommandId::StopAllTransmit);
         assert!(app.capture.is_none());
     }

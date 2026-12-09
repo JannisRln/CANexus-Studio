@@ -384,7 +384,6 @@ impl TxGate {
 
     /// Central stop through the service, with the owner stop as fallback. It
     /// always ends disarmed (the service defines stop-all that way).
-    #[cfg(test)]
     pub fn stop_all(&mut self, service: &mut AppService) {
         let by_client = self.client().is_some_and(|client| {
             service

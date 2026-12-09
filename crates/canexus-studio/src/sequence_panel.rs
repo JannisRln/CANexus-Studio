@@ -716,7 +716,10 @@ mod tests {
         let (link, receiver) = TxLink::detached();
         let mut panel = valid_panel();
         assert!(!panel.start(0, &rows(), false, Some(&link)));
-        assert_eq!(panel.message.as_deref(), Some("Transmission unavailable; check measurement status"));
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Transmission unavailable; check measurement status")
+        );
         assert!(!panel.start(0, &rows(), true, None));
         assert_eq!(
             panel.message.as_deref(),

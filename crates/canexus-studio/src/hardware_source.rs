@@ -2105,7 +2105,7 @@ mod tests {
             "RX 42",
             "overflow reports 3",
             "bus status events 2",
-            "ARMED",
+            "ready",
             "accepted 5",
             "queue-full 1",
         ] {

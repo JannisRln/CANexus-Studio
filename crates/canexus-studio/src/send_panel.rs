@@ -1096,7 +1096,10 @@ mod tests {
         let mut panel = SendPanel::new();
         assert!(!panel.armed);
         assert!(!panel.start_row(0, Some(&link)));
-        assert_eq!(panel.message.as_deref(), Some("Transmission unavailable; check measurement status"));
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Transmission unavailable; check measurement status")
+        );
         assert!(queued(&receiver).is_empty());
         assert!(!panel.start_row(0, None));
         panel.set_status(TxStatus {
@@ -1104,7 +1107,10 @@ mod tests {
             ..TxStatus::default()
         });
         assert!(panel.armed);
-        assert!(queued(&receiver).is_empty(), "readiness itself queues nothing");
+        assert!(
+            queued(&receiver).is_empty(),
+            "readiness itself queues nothing"
+        );
         assert!(panel.start_row(0, Some(&link)));
         let commands = queued(&receiver);
         let TxCommand::Start { row, job } = &commands[0] else {
